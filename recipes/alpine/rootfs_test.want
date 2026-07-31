@@ -1,3 +1,0 @@
-local alpine = import "./alpine.libsonnet";
-
-alpine.rootfs(alpine.ARCH_AMD64)

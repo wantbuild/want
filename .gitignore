@@ -1,3 +1,2 @@
-bootstrap
-**testcache
-build/out
+zig-out
+.zig-cache

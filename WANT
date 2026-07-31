@@ -1,13 +1,3 @@
-local want = import "@want";
-
 {
-  namespace: {
-    "want": want.blob(importstr "@want"),
-  },
-  ignore: want.union([
-      want.prefix("build/out"),
-      want.unit(".git"),
-      want.prefix(".git/"),
-      want.prefix("src/internal/op/qemuops/testcache"),
-  ]),
+	deps: {},
 }

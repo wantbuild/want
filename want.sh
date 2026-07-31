@@ -1,4 +1,5 @@
-#!/bin/sh
+#!/usr/bin/env bash
+set -euo pipefail
 
-export CGO_ENABLED=0
-go run -v ./cmd/want "$@"
+zig build
+exec ./zig-out/bin/want "$@"

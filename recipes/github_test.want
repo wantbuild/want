@@ -1,3 +1,0 @@
-local github = import "./github.libsonnet";
-
-github.repo("blobcache", "glfs", "21b8a58b3cf89de82e24ec54abe2aab0afb9b2fa")
