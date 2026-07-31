@@ -5,18 +5,25 @@ pub const AST = struct {
     end: u32,
     tag: ASTValue,
 
+    pub const SExpr = []AST;
+    pub const Product = []AST;
+    pub const Array = []AST;
+    pub const Symbol = []const u8;
+    pub const String = []const u8;
+    pub const Number = f64;
+
     pub const ASTValue = union(enum) {
-        SExpr: []AST,
+        SExpr: SExpr,
         Newline,
         Comment: Comment,
-        Product: []AST,
-        Array: []AST,
+        Product: AST.Product,
+        Array: Array,
         Map: Map,
         Ref: Ref,
         Prim: Prim,
-        Symbol: []const u8,
-        String: []const u8,
-        Number: f64,
+        Symbol: Symbol,
+        String: String,
+        Number: Number,
     };
 
     pub const Ref = struct {
@@ -36,6 +43,9 @@ pub const AST = struct {
         eval,
         apply,
         let,
+        interact,
+        post,
+        load,
     };
 
     pub fn deinit(self: *AST, allocator: std.mem.Allocator) void {
@@ -73,16 +83,14 @@ pub const AST = struct {
 pub const VM = @import("vm.zig").VM;
 pub const Value = @import("vm.zig").Value;
 pub const Product = @import("vm.zig").Product;
+pub const List = @import("vm.zig").List;
+pub const StringValue = @import("vm.zig").String;
 pub const SporeType = @import("vm.zig").SporeType;
 pub const Proc = @import("vm.zig").Proc;
-pub const Symbol = @import("vm.zig").Symbol;
 pub const Scope = @import("vm.zig").Scope;
 pub const CID = @import("vm.zig").CID;
 pub const VMRef = @import("vm.zig").Ref;
-pub const ToB = @import("vm.zig").ToB;
-pub const Entry = @import("vm.zig").Entry;
-pub const Tree = @import("vm.zig").Tree;
-pub const Task = @import("vm.zig").Task;
+pub const Port = @import("vm.zig").Port;
 pub const Sum = @import("vm.zig").Sum;
 
 pub const Parser = @import("parser.zig").Parser;

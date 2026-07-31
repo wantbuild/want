@@ -3,18 +3,35 @@ const AST = @import("root.zig").AST;
 
 pub const Value = union(enum) {
     Ref: Ref,
-    Tree: Tree,
-    Task: Task,
+    String: String,
+    List: List,
+    Port: Port,
     Product: Product,
     Sum: Sum,
     Proc: Proc,
+
+    pub fn @"type"(self: Value) Type {
+        return switch (self) {
+            .Ref => .Ref,
+            .String => .String,
+            .List => .List,
+            .Port => .Port,
+            .Product => .Product,
+            .Sum => .Sum,
+            .Proc => .Proc,
+        };
+    }
 };
 
 pub const Product = []Value;
+pub const List = []Value;
+pub const String = []const u8;
+pub const Type = SporeType;
 pub const SporeType = union(enum) {
     Ref,
-    Tree,
-    Task,
+    String,
+    List,
+    Port,
     Product,
     Sum,
     Proc,
@@ -25,12 +42,16 @@ pub const SporeType = union(enum) {
                 .Ref => true,
                 else => false,
             },
-            .Tree => switch (value) {
-                .Tree => true,
+            .String => switch (value) {
+                .String => true,
                 else => false,
             },
-            .Task => switch (value) {
-                .Task => true,
+            .List => switch (value) {
+                .List => true,
+                else => false,
+            },
+            .Port => switch (value) {
+                .Port => true,
                 else => false,
             },
             .Product => switch (value) {
@@ -62,34 +83,33 @@ pub const Scope = std.HashMapUnmanaged(
     std.hash_map.default_max_load_percentage,
 );
 
+pub const Store = std.HashMapUnmanaged(
+    Ref,
+    Value,
+    RefContext,
+    std.hash_map.default_max_load_percentage,
+);
+
 pub const CID = [32]u8;
 
 pub const Ref = struct {
     cid: CID,
 };
 
-pub const ToB = union(enum) {
-    Tree: Tree,
-    Ref: Ref,
+pub const PortFunc = *const fn (vm: *VM, value: Value) anyerror!Value;
+
+pub const Port = struct {
+    func: PortFunc,
 };
 
-pub const Entry = struct {
-    mode: u32,
-    key: []const u8,
-    value: ToB,
-};
+const RefContext = struct {
+    pub fn hash(_: RefContext, key: Ref) u64 {
+        return std.hash.Wyhash.hash(0, std.mem.asBytes(&key.cid));
+    }
 
-pub const Tree = struct {
-    nodes: []const Entry,
-};
-
-pub const Task = struct {
-    op: Op,
-    input: *Value,
-
-    pub const Op = enum {
-        nop,
-    };
+    pub fn eql(_: RefContext, a: Ref, b: Ref) bool {
+        return std.mem.eql(u8, a.cid[0..], b.cid[0..]);
+    }
 };
 
 pub const Sum = struct {
@@ -100,8 +120,10 @@ pub const Sum = struct {
 pub const VM = struct {
     const State = struct {
         eval_steps: u64 = 0,
-        scopes: std.ArrayListUnmanaged(Scope) = .{},
+        next_ref_id: u64 = 1,
+        scopes: std.ArrayListUnmanaged(Scope) = .empty,
         env: Scope = .{},
+        store: Store = .{},
     };
 
     backing_allocator: std.mem.Allocator,
@@ -132,18 +154,33 @@ pub const VM = struct {
         self.state = .{};
     }
 
-    fn _eval(self: *VM, source: []const u8, ast: AST) !Value {
+    fn _eval(self: *VM, source: []const u8, ast: AST) anyerror!Value {
         self.state.eval_steps += 1;
 
         return switch (ast.tag) {
             .SExpr => |nodes| self.evalSExpr(source, nodes),
             .Symbol => |symbol| self.evalSymbol(symbol),
             .Prim => |prim| self.evalPrim(prim),
+            .Ref => |ref| .{ .Ref = .{ .cid = ref.cid } },
+            .String => |string| .{ .String = string },
+            .Array => |nodes| self.evalArray(source, nodes),
+            .Map => error.@"don't know what to do with map",
             else => error.NotImplemented,
         };
     }
 
-    fn evalSExpr(self: *VM, source: []const u8, nodes: []AST) !Value {
+    fn evalArray(self: *VM, source: []const u8, nodes: []AST) !Value {
+        const allocator = self.arena.allocator();
+        const values = try allocator.alloc(Value, nodes.len);
+
+        for (nodes, 0..) |node, i| {
+            values[i] = try self._eval(source, node);
+        }
+
+        return .{ .List = values };
+    }
+
+    fn evalSExpr(self: *VM, source: []const u8, nodes: []AST) anyerror!Value {
         if (nodes.len == 0) return error.EmptySExpr;
 
         const proc = try self.evalFunction(source, nodes[0]);
@@ -160,10 +197,39 @@ pub const VM = struct {
         return self.apply(proc, values);
     }
 
-    pub fn apply(self: *VM, proc: Proc, product: Product) Value {
-        _ = self;
-        _ = proc;
-        return .{ .Product = product };
+    pub fn apply(self: *VM, proc: Proc, product: Product) !Value {
+        return switch (try primFromProc(proc)) {
+            .interact => {
+                if (product.len != 2) return error.InvalidArity;
+
+                const port = switch (product[0]) {
+                    .Port => |p| p,
+                    else => return error.ExpectedPort,
+                };
+
+                return try port.func(self, product[1]);
+            },
+            else => {
+                return .{ .Product = product };
+            },
+        };
+    }
+
+    pub fn post(self: *VM, value: Value) !Ref {
+        var cid: CID = [_]u8{0} ** 32;
+        const id = self.state.next_ref_id;
+        self.state.next_ref_id += 1;
+        std.mem.writeInt(u64, cid[0..8], id, .little);
+
+        const ref_value: Ref = .{ .cid = cid };
+        try self.state.store.put(self.arena.allocator(), ref_value, value);
+        return ref_value;
+    }
+
+    pub fn load(self: *VM, ty: Type, ref_value: Ref) !Value {
+        const value = self.state.store.get(ref_value) orelse return error.UnknownRef;
+        if (!ty.contains(value)) return error.TypeMismatch;
+        return value;
     }
 
     fn evalFunction(self: *VM, source: []const u8, node: AST) !Proc {
@@ -182,6 +248,18 @@ pub const VM = struct {
                 },
                 .let => .{
                     .cid = cidForPrim(.let),
+                    .type = .Proc,
+                },
+                .interact => .{
+                    .cid = cidForPrim(.interact),
+                    .type = .Proc,
+                },
+                .post => .{
+                    .cid = cidForPrim(.post),
+                    .type = .Proc,
+                },
+                .load => .{
+                    .cid = cidForPrim(.load),
                     .type = .Proc,
                 },
             },
@@ -204,6 +282,18 @@ pub const VM = struct {
                 },
                 .let => .{
                     .cid = cidForPrim(.let),
+                    .type = .Proc,
+                },
+                .interact => .{
+                    .cid = cidForPrim(.interact),
+                    .type = .Proc,
+                },
+                .post => .{
+                    .cid = cidForPrim(.post),
+                    .type = .Proc,
+                },
+                .load => .{
+                    .cid = cidForPrim(.load),
                     .type = .Proc,
                 },
             },
@@ -229,8 +319,10 @@ pub const VM = struct {
 
         try self.state.scopes.append(allocator, scope);
         defer {
-            const popped_scope = self.state.scopes.pop();
-            popped_scope.deinit(allocator);
+            if (self.state.scopes.pop()) |popped_scope_const| {
+                var popped_scope = popped_scope_const;
+                popped_scope.deinit(allocator);
+            }
         }
 
         return self._eval(source, body_ast);
@@ -260,6 +352,21 @@ fn cidForPrim(prim: AST.Prim) CID {
         .eval => 1,
         .apply => 2,
         .let => 3,
+        .interact => 4,
+        .post => 5,
+        .load => 6,
     };
     return cid;
+}
+
+fn primFromProc(proc: Proc) !AST.Prim {
+    return switch (proc.cid[0]) {
+        1 => .eval,
+        2 => .apply,
+        3 => .let,
+        4 => .interact,
+        5 => .post,
+        6 => .load,
+        else => error.UnknownProc,
+    };
 }

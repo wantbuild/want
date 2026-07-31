@@ -44,6 +44,9 @@ fn printNode(writer: *std.Io.Writer, ast: root.AST, top_level: bool) anyerror!vo
             .eval => try writer.writeAll("!eval"),
             .apply => try writer.writeAll("!apply"),
             .let => try writer.writeAll("!let"),
+            .interact => try writer.writeAll("!interact"),
+            .post => try writer.writeAll("!post"),
+            .load => try writer.writeAll("!load"),
         },
         .Symbol => |symbol| try writer.writeAll(symbol),
         .String => |string| {

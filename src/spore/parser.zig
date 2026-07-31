@@ -280,6 +280,12 @@ pub const Parser = struct {
             root.AST.Prim.apply
         else if (std.mem.eql(u8, prim_symbol, "let"))
             root.AST.Prim.let
+        else if (std.mem.eql(u8, prim_symbol, "interact"))
+            root.AST.Prim.interact
+        else if (std.mem.eql(u8, prim_symbol, "post"))
+            root.AST.Prim.post
+        else if (std.mem.eql(u8, prim_symbol, "load"))
+            root.AST.Prim.load
         else
             return error.UnknownPrim;
 
