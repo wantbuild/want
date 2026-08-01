@@ -1,15 +1,15 @@
-const ExecModule = struct {
+const ExecImpl = struct {
     module: type,
 };
 
-const exec_modules = [_]ExecModule{
+const exec_modules = [_]ExecImpl{
     .{ .module = @import("wantvm.zig") },
 };
 
 pub const Task = buildTaskType(exec_modules[0..]);
 pub const Executors = buildExecutorsType(exec_modules[0..]);
 
-fn buildTaskType(comptime modules: []const ExecModule) type {
+fn buildTaskType(comptime modules: []const ExecImpl) type {
     if (modules.len == 0) {
         @compileError("src/exec requires at least one module exposing Task");
     }
@@ -24,7 +24,7 @@ fn buildTaskType(comptime modules: []const ExecModule) type {
     return out;
 }
 
-fn buildExecutorsType(comptime modules: []const ExecModule) type {
+fn buildExecutorsType(comptime modules: []const ExecImpl) type {
     if (modules.len == 0) {
         @compileError("src/exec requires at least one module exposing Executor");
     }

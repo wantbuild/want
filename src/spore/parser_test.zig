@@ -6,7 +6,7 @@ test "parser table" {
     var parser = spore.Parser.init(allocator);
     defer parser.deinit();
 
-    const ASTTag = std.meta.Tag(spore.AST.ASTValue);
+    const ASTTag = std.meta.Tag(spore.AST.Node);
     const Case = struct {
         source: []const u8,
         expected: union(enum) {

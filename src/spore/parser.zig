@@ -1,5 +1,5 @@
 const std = @import("std");
-const root = @import("root.zig");
+const ast = @import("ast.zig");
 
 pub const Parser = struct {
     const Self = @This();
@@ -15,14 +15,14 @@ pub const Parser = struct {
         _ = self;
     }
 
-    pub fn compileStr(self: *Self, source: []const u8) !root.AST {
+    pub fn compileStr(self: *Self, source: []const u8) !ast.AST {
         var index: usize = 0;
         return self.parseSExpr(source, &index);
     }
 
-    fn parseSExpr(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseSExpr(self: *Self, source: []const u8, index: *usize) !ast.AST {
         const start = index.*;
-        var nodes = std.ArrayList(root.AST).empty;
+        var nodes = std.ArrayList(ast.AST).empty;
         defer nodes.deinit(self.allocator);
         errdefer deinitNodeSlice(self.allocator, nodes.items);
 
@@ -53,7 +53,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseValue(self: *Self, source: []const u8, index: *usize) anyerror!root.AST {
+    fn parseValue(self: *Self, source: []const u8, index: *usize) anyerror!ast.AST {
         self.skipWhitespace(source, index);
         if (index.* >= source.len) return error.UnexpectedEnd;
 
@@ -75,17 +75,17 @@ pub const Parser = struct {
         return self.parseSymbol(source, index);
     }
 
-    fn parseParenSExpr(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseParenSExpr(self: *Self, source: []const u8, index: *usize) !ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '(');
 
-        var nodes = std.ArrayList(root.AST).empty;
+        var nodes = std.ArrayList(ast.AST).empty;
         defer nodes.deinit(self.allocator);
         errdefer deinitNodeSlice(self.allocator, nodes.items);
 
         self.skipHorizontalWhitespace(source, index);
         if (self.consumeIf(source, index, ')')) {
-            const empty = try self.allocator.alloc(root.AST, 0);
+            const empty = try self.allocator.alloc(ast.AST, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -127,17 +127,17 @@ pub const Parser = struct {
         };
     }
 
-    fn parseProduct(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseProduct(self: *Self, source: []const u8, index: *usize) !ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '{');
 
-        var nodes = std.ArrayList(root.AST).empty;
+        var nodes = std.ArrayList(ast.AST).empty;
         defer nodes.deinit(self.allocator);
         errdefer deinitNodeSlice(self.allocator, nodes.items);
 
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, '}')) {
-            const empty = try self.allocator.alloc(root.AST, 0);
+            const empty = try self.allocator.alloc(ast.AST, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -167,17 +167,17 @@ pub const Parser = struct {
         };
     }
 
-    fn parseArray(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseArray(self: *Self, source: []const u8, index: *usize) !ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '[');
 
-        var nodes = std.ArrayList(root.AST).empty;
+        var nodes = std.ArrayList(ast.AST).empty;
         defer nodes.deinit(self.allocator);
         errdefer deinitNodeSlice(self.allocator, nodes.items);
 
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, ']')) {
-            const empty = try self.allocator.alloc(root.AST, 0);
+            const empty = try self.allocator.alloc(ast.AST, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -207,17 +207,17 @@ pub const Parser = struct {
         };
     }
 
-    fn parseMap(self: *Self, source: []const u8, index: *usize) anyerror!root.AST {
+    fn parseMap(self: *Self, source: []const u8, index: *usize) anyerror!ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '{');
 
-        var entries = std.ArrayList(root.AST.Pair).empty;
+        var entries = std.ArrayList(ast.AST.Pair).empty;
         defer entries.deinit(self.allocator);
         errdefer deinitPairSlice(self.allocator, entries.items);
 
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, '}')) {
-            const empty = try self.allocator.alloc(root.AST.Pair, 0);
+            const empty = try self.allocator.alloc(ast.AST.Pair, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -255,7 +255,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseSymbol(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseSymbol(self: *Self, source: []const u8, index: *usize) !ast.AST {
         _ = self;
         const start = index.*;
         const symbol = try consumeSymbol(source, index);
@@ -267,7 +267,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parsePrim(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parsePrim(self: *Self, source: []const u8, index: *usize) !ast.AST {
         _ = self;
         const start = index.*;
         if (index.* >= source.len or source[index.*] != '!') return error.ExpectedPrim;
@@ -291,21 +291,29 @@ pub const Parser = struct {
 
         const prim_symbol = source[prim_start .. index.* - @intFromBool(has_bang_suffix)];
         const prim = if (std.mem.eql(u8, prim_symbol, "eval") and !has_bang_suffix)
-            root.AST.Prim.eval
+            ast.AST.Prim.eval
         else if (std.mem.eql(u8, prim_symbol, "apply") and !has_bang_suffix)
-            root.AST.Prim.apply
+            ast.AST.Prim.apply
         else if (std.mem.eql(u8, prim_symbol, "let") and !has_bang_suffix)
-            root.AST.Prim.let
-        else if (std.mem.eql(u8, prim_symbol, "def") and !has_bang_suffix)
-            root.AST.Prim.def
+            ast.AST.Prim.let
+        else if (std.mem.eql(u8, prim_symbol, "const") and !has_bang_suffix)
+            ast.AST.Prim.@"const"
         else if (std.mem.eql(u8, prim_symbol, "interact") and !has_bang_suffix)
-            root.AST.Prim.interact
+            ast.AST.Prim.interact
         else if (std.mem.eql(u8, prim_symbol, "post") and !has_bang_suffix)
-            root.AST.Prim.post
+            ast.AST.Prim.post
         else if (std.mem.eql(u8, prim_symbol, "load") and !has_bang_suffix)
-            root.AST.Prim.load
+            ast.AST.Prim.load
         else if (std.mem.eql(u8, prim_symbol, "proc") and has_bang_suffix)
-            root.AST.Prim.proc_bang
+            ast.AST.Prim._proc
+        else if (std.mem.eql(u8, prim_symbol, "List") and !has_bang_suffix)
+            ast.AST.Prim.List
+        else if (std.mem.eql(u8, prim_symbol, "Array") and !has_bang_suffix)
+            ast.AST.Prim.Array
+        else if (std.mem.eql(u8, prim_symbol, "Product") and !has_bang_suffix)
+            ast.AST.Prim.Product
+        else if (std.mem.eql(u8, prim_symbol, "Sum") and !has_bang_suffix)
+            ast.AST.Prim.Sum
         else
             return error.UnknownPrim;
 
@@ -316,7 +324,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseString(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseString(self: *Self, source: []const u8, index: *usize) !ast.AST {
         _ = self;
         const start = index.*;
         try expectQuotedString(source, index);
@@ -328,7 +336,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseRef(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseRef(self: *Self, source: []const u8, index: *usize) !ast.AST {
         _ = self;
         const start = index.*;
         if (index.* >= source.len or source[index.*] != '@') return error.ExpectedRef;
@@ -360,7 +368,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseNumber(self: *Self, source: []const u8, index: *usize) !root.AST {
+    fn parseNumber(self: *Self, source: []const u8, index: *usize) !ast.AST {
         _ = self;
         const start = index.*;
         try consumeNumber(source, index);
@@ -394,7 +402,7 @@ pub const Parser = struct {
         }
     }
 
-    fn parseNewline(self: *Self, source: []const u8, index: *usize) ?root.AST {
+    fn parseNewline(self: *Self, source: []const u8, index: *usize) ?ast.AST {
         _ = self;
         if (index.* + 1 >= source.len) return null;
         if (source[index.*] != '\n' or source[index.* + 1] != '\n') return null;
@@ -411,7 +419,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseComment(self: *Self, source: []const u8, index: *usize) ?root.AST {
+    fn parseComment(self: *Self, source: []const u8, index: *usize) ?ast.AST {
         _ = self;
         if (index.* + 1 >= source.len) return null;
         if (source[index.*] != '/' or source[index.* + 1] != '/') return null;
@@ -459,13 +467,13 @@ pub const Parser = struct {
     }
 };
 
-fn deinitNodeSlice(allocator: std.mem.Allocator, nodes: []root.AST) void {
+fn deinitNodeSlice(allocator: std.mem.Allocator, nodes: []ast.AST) void {
     for (nodes) |*node| {
         node.deinit(allocator);
     }
 }
 
-fn deinitPairSlice(allocator: std.mem.Allocator, pairs: []root.AST.Pair) void {
+fn deinitPairSlice(allocator: std.mem.Allocator, pairs: []ast.AST.Pair) void {
     for (pairs) |*pair| {
         pair.left.deinit(allocator);
         pair.right.deinit(allocator);

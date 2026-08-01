@@ -1,12 +1,12 @@
 const std = @import("std");
-const root = @import("root.zig");
+const ast_mod = @import("ast.zig");
 
-pub fn printAst(writer: *std.Io.Writer, ast: root.AST) !void {
+pub fn printAst(writer: *std.Io.Writer, ast: ast_mod.AST) !void {
     try printNode(writer, ast, true);
 }
 
-fn printNode(writer: *std.Io.Writer, ast: root.AST, top_level: bool) anyerror!void {
-    switch (ast.tag) {
+fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerror!void {
+    switch (node.tag) {
         .SExpr => |nodes| {
             if (!top_level) try writer.writeByte('(');
             try printNodeList(writer, nodes, " ");
@@ -44,11 +44,16 @@ fn printNode(writer: *std.Io.Writer, ast: root.AST, top_level: bool) anyerror!vo
             .eval => try writer.writeAll("!eval"),
             .apply => try writer.writeAll("!apply"),
             .let => try writer.writeAll("!let"),
-            .def => try writer.writeAll("!def"),
+            .@"const" => try writer.writeAll("!const"),
             .interact => try writer.writeAll("!interact"),
             .post => try writer.writeAll("!post"),
             .load => try writer.writeAll("!load"),
-            .proc_bang => try writer.writeAll("!proc!"),
+            ._proc => try writer.writeAll("!proc!"),
+            .List => try writer.writeAll("!List"),
+            .Array => try writer.writeAll("!Array"),
+            .Product => try writer.writeAll("!Product"),
+            .Sum => try writer.writeAll("!Sum"),
+            .Distinct => try writer.writeAll("!Distinct"),
         },
         .Symbol => |symbol| try writer.writeAll(symbol),
         .String => |string| {
@@ -69,7 +74,7 @@ fn printNode(writer: *std.Io.Writer, ast: root.AST, top_level: bool) anyerror!vo
     }
 }
 
-fn printNodeList(writer: *std.Io.Writer, nodes: []const root.AST, separator: []const u8) anyerror!void {
+fn printNodeList(writer: *std.Io.Writer, nodes: []const ast_mod.AST, separator: []const u8) anyerror!void {
     for (nodes, 0..) |node, i| {
         if (i != 0) try writer.writeAll(separator);
         try printNode(writer, node, false);
