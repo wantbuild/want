@@ -221,7 +221,7 @@ pub const Parser = struct {
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .tag = .{ .Map = empty },
+                .tag = .{ .Table = empty },
             };
         }
 
@@ -251,7 +251,7 @@ pub const Parser = struct {
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Map = owned },
+            .tag = .{ .Table = owned },
         };
     }
 
@@ -273,19 +273,39 @@ pub const Parser = struct {
         if (index.* >= source.len or source[index.*] != '!') return error.ExpectedPrim;
         index.* += 1;
 
-        const prim_symbol = try consumeSymbol(source, index);
-        const prim = if (std.mem.eql(u8, prim_symbol, "eval"))
+        if (index.* >= source.len or !isSymbolStart(source[index.*])) return error.ExpectedSymbol;
+        const prim_start = index.*;
+        index.* += 1;
+        while (index.* < source.len and isSymbolContinue(source[index.*])) {
+            index.* += 1;
+        }
+
+        const has_bang_suffix = if (index.* < source.len and source[index.*] == '!') blk: {
+            index.* += 1;
+            break :blk true;
+        } else false;
+
+        if (index.* < source.len and !isDelimiter(source[index.*])) {
+            return error.InvalidSymbol;
+        }
+
+        const prim_symbol = source[prim_start .. index.* - @intFromBool(has_bang_suffix)];
+        const prim = if (std.mem.eql(u8, prim_symbol, "eval") and !has_bang_suffix)
             root.AST.Prim.eval
-        else if (std.mem.eql(u8, prim_symbol, "apply"))
+        else if (std.mem.eql(u8, prim_symbol, "apply") and !has_bang_suffix)
             root.AST.Prim.apply
-        else if (std.mem.eql(u8, prim_symbol, "let"))
+        else if (std.mem.eql(u8, prim_symbol, "let") and !has_bang_suffix)
             root.AST.Prim.let
-        else if (std.mem.eql(u8, prim_symbol, "interact"))
+        else if (std.mem.eql(u8, prim_symbol, "def") and !has_bang_suffix)
+            root.AST.Prim.def
+        else if (std.mem.eql(u8, prim_symbol, "interact") and !has_bang_suffix)
             root.AST.Prim.interact
-        else if (std.mem.eql(u8, prim_symbol, "post"))
+        else if (std.mem.eql(u8, prim_symbol, "post") and !has_bang_suffix)
             root.AST.Prim.post
-        else if (std.mem.eql(u8, prim_symbol, "load"))
+        else if (std.mem.eql(u8, prim_symbol, "load") and !has_bang_suffix)
             root.AST.Prim.load
+        else if (std.mem.eql(u8, prim_symbol, "proc") and has_bang_suffix)
+            root.AST.Prim.proc_bang
         else
             return error.UnknownPrim;
 

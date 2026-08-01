@@ -24,7 +24,7 @@ fn printNode(writer: *std.Io.Writer, ast: root.AST, top_level: bool) anyerror!vo
             try printNodeList(writer, nodes, ", ");
             try writer.writeByte(']');
         },
-        .Map => |pairs| {
+        .Table => |pairs| {
             try writer.writeByte('{');
             for (pairs, 0..) |pair, i| {
                 if (i != 0) try writer.writeAll(", ");
@@ -44,9 +44,11 @@ fn printNode(writer: *std.Io.Writer, ast: root.AST, top_level: bool) anyerror!vo
             .eval => try writer.writeAll("!eval"),
             .apply => try writer.writeAll("!apply"),
             .let => try writer.writeAll("!let"),
+            .def => try writer.writeAll("!def"),
             .interact => try writer.writeAll("!interact"),
             .post => try writer.writeAll("!post"),
             .load => try writer.writeAll("!load"),
+            .proc_bang => try writer.writeAll("!proc!"),
         },
         .Symbol => |symbol| try writer.writeAll(symbol),
         .String => |string| {

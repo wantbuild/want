@@ -34,7 +34,7 @@ test "parser table" {
         .{ .source = "\n\n", .expected = .{ .tag = .Newline } },
         .{ .source = "// note\n", .expected = .{ .tag = .Comment } },
         .{ .source = "{}", .expected = .{ .tag = .Product } },
-        .{ .source = "{key: value}", .expected = .{ .tag = .Map } },
+        .{ .source = "{key: value}", .expected = .{ .tag = .Table } },
         .{ .source = "[]", .expected = .{ .tag = .Array } },
         .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .Ref } },
         .{ .source = "42", .expected = .{ .tag = .Number } },

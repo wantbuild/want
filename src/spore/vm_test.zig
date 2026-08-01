@@ -20,6 +20,7 @@ test "vm eval table" {
         .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .ref = [_]u8{0} ** 32 } },
         .{ .source = "[]", .expected = .{ .list_len = 0 } },
         .{ .source = "!eval", .expected = .{ .proc_cid_0 = 1 } },
+        .{ .source = "(!proc! {x: String} String)", .expected = .{ .proc_cid_0 = 7 } },
         .{ .source = "(!interact p \"ping\")", .needs_port_env = true, .expected = .{ .string = "ping" } },
     };
 
@@ -43,9 +44,10 @@ test "vm eval table" {
 
         var env: spore.Scope = .{};
         defer env.deinit(allocator);
+        var port_data: u8 = 0;
 
         if (case.needs_port_env) {
-            try env.put(allocator, "p", .{ .Port = .{ .func = echoPort } });
+            try env.put(allocator, "p", .{ .Port = spore.portFromFunc(@ptrCast(&port_data), echoPort) });
         }
 
         const value = try vm.eval(env, case.source, node);
@@ -71,7 +73,8 @@ test "vm eval table" {
     }
 }
 
-fn echoPort(vm: *spore.VM, value: spore.Value) anyerror!spore.Value {
+fn echoPort(data: *anyopaque, vm: *spore.VM, value: spore.Value) anyerror!spore.Value {
+    _ = data;
     _ = vm;
     return value;
 }
@@ -126,7 +129,7 @@ test "vm let table" {
         };
 
         const map_ast = switch (map_node.tag) {
-            .Map => |map| map,
+            .Table => |table| table,
             else => return error.ExpectedMap,
         };
 

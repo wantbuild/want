@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 
 pub const Spore = @import("spore/root.zig");
+pub const Exec = @import("exec/root.zig");
 pub const System = @import("want/sys.zig").System;
 
 pub fn printAnotherMessage(writer: *Io.Writer) Io.Writer.Error!void {
@@ -15,4 +16,6 @@ test "basic test" {
 test {
     _ = @import("spore/parser_test.zig");
     _ = @import("spore/print_test.zig");
+    _ = @import("spore/mycelium_test.zig");
+    _ = @import("spore/vm_test.zig");
 }

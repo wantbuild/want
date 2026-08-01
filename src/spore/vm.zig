@@ -1,84 +1,42 @@
 const std = @import("std");
 const AST = @import("root.zig").AST;
+const mycelium = @import("mycelium.zig");
 
-pub const Value = union(enum) {
-    Ref: Ref,
-    String: String,
-    List: List,
-    Port: Port,
-    Product: Product,
-    Sum: Sum,
-    Proc: Proc,
+pub const Value = mycelium.Value;
+pub const Product = mycelium.Product;
+pub const List = mycelium.List;
+pub const String = mycelium.String;
+pub const Type = mycelium.Type;
+pub const SporeType = mycelium.SporeType;
+pub const Proc = mycelium.Proc;
+pub const PortFunc = mycelium.PortFunc;
+pub const Port = mycelium.Port;
+pub const Sum = mycelium.Sum;
 
-    pub fn @"type"(self: Value) Type {
-        return switch (self) {
-            .Ref => .Ref,
-            .String => .String,
-            .List => .List,
-            .Port => .Port,
-            .Product => .Product,
-            .Sum => .Sum,
-            .Proc => .Proc,
-        };
-    }
-};
+const VMPortFunc = *const fn (data: *anyopaque, vm: *VM, value: Value) anyerror!Value;
 
-pub const Product = []Value;
-pub const List = []Value;
-pub const String = []const u8;
-pub const Type = SporeType;
-pub const SporeType = union(enum) {
-    Ref,
-    String,
-    List,
-    Port,
-    Product,
-    Sum,
-    Proc,
-
-    pub fn contains(self: SporeType, value: Value) bool {
-        return switch (self) {
-            .Ref => switch (value) {
-                .Ref => true,
-                else => false,
-            },
-            .String => switch (value) {
-                .String => true,
-                else => false,
-            },
-            .List => switch (value) {
-                .List => true,
-                else => false,
-            },
-            .Port => switch (value) {
-                .Port => true,
-                else => false,
-            },
-            .Product => switch (value) {
-                .Product => true,
-                else => false,
-            },
-            .Sum => switch (value) {
-                .Sum => true,
-                else => false,
-            },
-            .Proc => switch (value) {
-                .Proc => true,
-                else => false,
-            },
-        };
-    }
-};
-
-pub const Proc = struct {
-    cid: CID,
-    type: SporeType,
-};
+pub fn portFromFunc(data: *anyopaque, func: VMPortFunc) Port {
+    return .{
+        .data = data,
+        .func = @ptrCast(func),
+        .type = .{
+            .req = &unknown_type,
+            .resp = &unknown_type,
+        },
+    };
+}
 
 pub const Symbol = []const u8;
 pub const Scope = std.HashMapUnmanaged(
     Symbol,
     Value,
+    std.hash_map.StringContext,
+    std.hash_map.default_max_load_percentage,
+);
+
+pub const TypeScope = std.HashMapUnmanaged(
+    Symbol,
+    Type,
     std.hash_map.StringContext,
     std.hash_map.default_max_load_percentage,
 );
@@ -90,16 +48,13 @@ pub const Store = std.HashMapUnmanaged(
     std.hash_map.default_max_load_percentage,
 );
 
-pub const CID = [32]u8;
+pub const CID = mycelium.CID;
+pub const Ref = mycelium.Ref;
 
-pub const Ref = struct {
-    cid: CID,
-};
+const VMProcFunc = *const fn (data: *anyopaque, vm: *VM, product: Product) anyerror!Value;
 
-pub const PortFunc = *const fn (vm: *VM, value: Value) anyerror!Value;
-
-pub const Port = struct {
-    func: PortFunc,
+const ProcClosure = struct {
+    signature: TypeScope,
 };
 
 const RefContext = struct {
@@ -110,11 +65,6 @@ const RefContext = struct {
     pub fn eql(_: RefContext, a: Ref, b: Ref) bool {
         return std.mem.eql(u8, a.cid[0..], b.cid[0..]);
     }
-};
-
-pub const Sum = struct {
-    data: *Value,
-    tag: u32,
 };
 
 pub const VM = struct {
@@ -164,7 +114,7 @@ pub const VM = struct {
             .Ref => |ref| .{ .Ref = .{ .cid = ref.cid } },
             .String => |string| .{ .String = string },
             .Array => |nodes| self.evalArray(source, nodes),
-            .Map => error.@"don't know what to do with map",
+            .Table => error.@"don't know what to do with map",
             else => error.NotImplemented,
         };
     }
@@ -183,6 +133,14 @@ pub const VM = struct {
     fn evalSExpr(self: *VM, source: []const u8, nodes: []AST) anyerror!Value {
         if (nodes.len == 0) return error.EmptySExpr;
 
+        if (nodes[0].tag == .Prim) {
+            switch (nodes[0].tag.Prim) {
+                .proc_bang => return self.evalProcBang(source, nodes[1..]),
+                .def => return self.evalDef(source, nodes[1..]),
+                else => {},
+            }
+        }
+
         const proc = try self.evalFunction(source, nodes[0]);
 
         const arg_count = nodes.len - 1;
@@ -198,21 +156,7 @@ pub const VM = struct {
     }
 
     pub fn apply(self: *VM, proc: Proc, product: Product) !Value {
-        return switch (try primFromProc(proc)) {
-            .interact => {
-                if (product.len != 2) return error.InvalidArity;
-
-                const port = switch (product[0]) {
-                    .Port => |p| p,
-                    else => return error.ExpectedPort,
-                };
-
-                return try port.func(self, product[1]);
-            },
-            else => {
-                return .{ .Product = product };
-            },
-        };
+        return try callProc(proc.@"fn", proc.data, self, product);
     }
 
     pub fn post(self: *VM, value: Value) !Ref {
@@ -237,32 +181,7 @@ pub const VM = struct {
         _ = source;
 
         return switch (node.tag) {
-            .Prim => |prim| switch (prim) {
-                .eval => .{
-                    .cid = cidForPrim(.eval),
-                    .type = .Proc,
-                },
-                .apply => .{
-                    .cid = cidForPrim(.apply),
-                    .type = .Proc,
-                },
-                .let => .{
-                    .cid = cidForPrim(.let),
-                    .type = .Proc,
-                },
-                .interact => .{
-                    .cid = cidForPrim(.interact),
-                    .type = .Proc,
-                },
-                .post => .{
-                    .cid = cidForPrim(.post),
-                    .type = .Proc,
-                },
-                .load => .{
-                    .cid = cidForPrim(.load),
-                    .type = .Proc,
-                },
-            },
+            .Prim => |prim| procForPrim(prim),
             else => error.ExpectedFunction,
         };
     }
@@ -271,37 +190,93 @@ pub const VM = struct {
         _ = self;
 
         return .{
-            .Proc = switch (prim) {
-                .eval => .{
-                    .cid = cidForPrim(.eval),
-                    .type = .Proc,
-                },
-                .apply => .{
-                    .cid = cidForPrim(.apply),
-                    .type = .Proc,
-                },
-                .let => .{
-                    .cid = cidForPrim(.let),
-                    .type = .Proc,
-                },
-                .interact => .{
-                    .cid = cidForPrim(.interact),
-                    .type = .Proc,
-                },
-                .post => .{
-                    .cid = cidForPrim(.post),
-                    .type = .Proc,
-                },
-                .load => .{
-                    .cid = cidForPrim(.load),
-                    .type = .Proc,
-                },
+            .Proc = procForPrim(prim),
+        };
+    }
+
+    fn evalProcBang(self: *VM, source: []const u8, args: []const AST) !Value {
+        _ = source;
+        if (args.len < 2) return error.InvalidArity;
+
+        const map_ast = switch (args[0].tag) {
+            .Table => |table| table,
+            else => return error.ExpectedMap,
+        };
+
+        const allocator = self.arena.allocator();
+        var signature: TypeScope = .{};
+        errdefer signature.deinit(allocator);
+        const input_members = try allocator.alloc(Type, map_ast.len);
+        var i: usize = 0;
+
+        for (map_ast) |pair| {
+            const key = switch (pair.left.tag) {
+                .Symbol => |name| name,
+                else => return error.ExpectedSymbolKey,
+            };
+            const value_type = try self.parseTypeAst(pair.right);
+            try signature.put(allocator, key, value_type);
+            input_members[i] = value_type;
+            i += 1;
+        }
+
+        const input_type = try allocator.create(Type);
+        input_type.* = .{ .Product = input_members };
+
+        const output_value_type = try self.parseTypeAst(args[1]);
+        const output_type = try allocator.create(Type);
+        output_type.* = output_value_type;
+
+        const proc_type: mycelium.ProcType = .{
+            .input = input_type,
+            .output = output_type,
+        };
+
+        const closure = try allocator.create(ProcClosure);
+        closure.* = .{ .signature = signature };
+
+        return .{
+            .Proc = .{
+                .cid = cidForPrim(.proc_bang),
+                .data = @ptrCast(closure),
+                .@"fn" = procClosureApply,
+                ._type = proc_type,
             },
         };
     }
 
-    pub fn let(self: *VM, source: []const u8, map_ast: AST.Map, body_ast: AST) !Value {
-        const entries = map_ast;
+    fn evalDef(self: *VM, source: []const u8, args: []const AST) !Value {
+        if (args.len != 2) return error.InvalidArity;
+
+        const symbol = switch (args[0].tag) {
+            .Symbol => |name| name,
+            else => return error.ExpectedSymbolKey,
+        };
+
+        const value = try self._eval(source, args[1]);
+        try self.define(symbol, value);
+        return value;
+    }
+
+    fn parseTypeAst(self: *VM, node: AST) !Type {
+        _ = self;
+        return switch (node.tag) {
+            .Symbol => |name| {
+                if (std.mem.eql(u8, name, "String")) return .String;
+                if (std.mem.eql(u8, name, "Ref")) return .{ .Ref = .{ .element = &unknown_type } };
+                if (std.mem.eql(u8, name, "List")) return .{ .List = .{ .element = &unknown_type } };
+                if (std.mem.eql(u8, name, "Product")) return .{ .Product = unknown_product_members[0..] };
+                if (std.mem.eql(u8, name, "Sum")) return .{ .Sum = unknown_sum_members[0..] };
+                if (std.mem.eql(u8, name, "Proc")) return .{ .Proc = procTypeForPrim(.proc_bang) };
+                if (std.mem.eql(u8, name, "Port")) return .{ .Port = .{ .req = &unknown_type, .resp = &unknown_type } };
+                return error.UnknownType;
+            },
+            else => error.ExpectedType,
+        };
+    }
+
+    pub fn let(self: *VM, source: []const u8, table_ast: AST.Table, body_ast: AST) !Value {
+        const entries = table_ast;
 
         const allocator = self.arena.allocator();
         var scope: Scope = .{};
@@ -344,6 +319,17 @@ pub const VM = struct {
 
         return error.UnknownSymbol;
     }
+
+    fn define(self: *VM, symbol: Symbol, value: Value) !void {
+        const allocator = self.arena.allocator();
+        if (self.state.scopes.items.len == 0) {
+            const scope: Scope = .{};
+            try self.state.scopes.append(allocator, scope);
+        }
+
+        const scope = &self.state.scopes.items[self.state.scopes.items.len - 1];
+        try scope.put(allocator, symbol, value);
+    }
 };
 
 fn cidForPrim(prim: AST.Prim) CID {
@@ -355,18 +341,63 @@ fn cidForPrim(prim: AST.Prim) CID {
         .interact => 4,
         .post => 5,
         .load => 6,
+        .proc_bang => 7,
+        .def => 8,
     };
     return cid;
 }
 
-fn primFromProc(proc: Proc) !AST.Prim {
-    return switch (proc.cid[0]) {
-        1 => .eval,
-        2 => .apply,
-        3 => .let,
-        4 => .interact,
-        5 => .post,
-        6 => .load,
-        else => error.UnknownProc,
+const unknown_sum_members: [0]Type = .{};
+const unknown_product_members: [0]Type = .{};
+const unknown_type: Type = .{ .Sum = unknown_sum_members[0..] };
+
+fn procTypeForPrim(prim: AST.Prim) mycelium.ProcType {
+    _ = prim;
+    return .{
+        .input = &unknown_type,
+        .output = &unknown_type,
     };
 }
+
+fn procForPrim(prim: AST.Prim) Proc {
+    return .{
+        .cid = cidForPrim(prim),
+        .data = @ptrCast(&builtin_proc_data),
+        .@"fn" = switch (prim) {
+            .interact => interactApply,
+            else => passthroughApply,
+        },
+        ._type = procTypeForPrim(prim),
+    };
+}
+
+fn callProc(func: mycelium.ProcFunc, data: *anyopaque, vm: *VM, product: Product) anyerror!Value {
+    return try func(data, @ptrCast(vm), product);
+}
+
+fn passthroughApply(data: *anyopaque, vm_raw: *anyopaque, product: Product) anyerror!Value {
+    _ = data;
+    _ = vm_raw;
+    return .{ .Product = product };
+}
+
+fn interactApply(data: *anyopaque, vm_raw: *anyopaque, product: Product) anyerror!Value {
+    _ = data;
+    if (product.len != 2) return error.InvalidArity;
+
+    const port = switch (product[0]) {
+        .Port => |p| p,
+        else => return error.ExpectedPort,
+    };
+
+    return try port.func(port.data, vm_raw, product[1]);
+}
+
+fn procClosureApply(data: *anyopaque, vm_raw: *anyopaque, product: Product) anyerror!Value {
+    _ = vm_raw;
+    const closure: *ProcClosure = @ptrCast(@alignCast(data));
+    _ = closure;
+    return .{ .Product = product };
+}
+
+var builtin_proc_data: u8 = 0;
