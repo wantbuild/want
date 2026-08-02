@@ -25,6 +25,9 @@ pub const State = struct {
     last_mouse_pos: c.ImVec2,
     content_width: f32,
     borderActive: bool,
+    watchlist_check: ?*const fn (*anyopaque, []const u8) bool,
+    watchlist_ctx: ?*anyopaque,
+    selected_paths: std.StringHashMapUnmanaged(void),
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -71,10 +74,16 @@ pub const State = struct {
             .last_mouse_pos = .{ .x = -1, .y = -1 },
             .content_width = 0,
             .borderActive = false,
+            .watchlist_check = null,
+            .watchlist_ctx = null,
+            .selected_paths = .{},
         };
     }
 
     pub fn deinit(self: *State) void {
+        var it = self.selected_paths.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        self.selected_paths.deinit(self.allocator);
         self.visible.deinit();
         self.allocator.free(self.wd_path);
         freeNode(self.allocator, self.root);
@@ -202,29 +211,52 @@ pub const State = struct {
     }
 
     pub fn cursorToggle(self: *State) void {
-        if (self.selected) |sel| {
-            sel.checked = !sel.checked;
+        if (self.selected) |_| {
+            const rel = self.buildPath() catch return;
+            defer self.allocator.free(rel);
+            const result = self.selected_paths.getOrPutContext(self.allocator, rel, .{}) catch return;
+            if (result.found_existing) {
+                self.allocator.free(result.key_ptr.*);
+                _ = self.selected_paths.removeContext(rel, .{});
+            } else {
+                result.key_ptr.* = self.allocator.dupe(u8, rel) catch {
+                    _ = self.selected_paths.removeContext(rel, .{});
+                    return;
+                };
+            }
         }
     }
 
     fn buildPath(self: *State) ![]const u8 {
-        const rel = try selectedPath(self, self.allocator);
-        return std.fs.path.joinZ(self.allocator, &.{ self.wd_path, rel });
+        return selectedPath(self, self.allocator);
     }
 
     fn renderEntry(self: *State, node: *Node, depth: usize, is_selected: bool, mouse_moved: bool) void {
         var label_buf: [2048]u8 = undefined;
         var pos: usize = 0;
 
-        const checkbox = if (node.kind == .file)
-            if (node.checked) "[x]" else "[ ]"
-        else
-            "   ";
-        for (checkbox) |ch| {
-            label_buf[pos] = ch;
-            pos += 1;
-        }
+        label_buf[pos] = ' ';
+        pos += 1;
+        label_buf[pos] = ' ';
+        pos += 1;
 
+        const rel = nodePath(node, self.allocator) catch &.{};
+        defer if (rel.len > 0) self.allocator.free(rel);
+
+        const in_watchlist = if (self.watchlist_check) |check|
+            check(self.watchlist_ctx.?, rel)
+        else
+            false;
+        label_buf[pos] = if (in_watchlist) 'W' else ' ';
+        pos += 1;
+
+        label_buf[pos] = ' ';
+        pos += 1;
+        label_buf[pos] = ' ';
+        pos += 1;
+
+        label_buf[pos] = ' ';
+        pos += 1;
         label_buf[pos] = ' ';
         pos += 1;
 
@@ -261,14 +293,30 @@ pub const State = struct {
             self.selected = node;
         }
 
-        if (node.kind == .dir) {
-            const font_size = c.ImGui_GetFontSize();
-            const line_h = c.ImGui_GetTextLineHeight();
-            const half_s = font_size * 0.2;
-            const color = c.ImGui_GetColorU32(c.ImGuiCol_Text);
-            const cx = cursor.x + font_size * 4 * 0.4;
+        const font_size = c.ImGui_GetFontSize();
+        const line_h = c.ImGui_GetTextLineHeight();
+        const color = c.ImGui_GetColorU32(c.ImGuiCol_Text);
+        const dl = c.ImGui_GetWindowDrawList();
+        const half_s = font_size * 0.2;
+
+        if (rel.len > 0 and self.selected_paths.contains(rel)) {
+            const cx = cursor.x + font_size * 0.5;
             const cy = cursor.y + line_h * 0.5;
-            const dl = c.ImGui_GetWindowDrawList();
+            c.ImDrawList_AddLine(dl,
+                .{ .x = cx - half_s, .y = cy },
+                .{ .x = cx - half_s * 0.3, .y = cy + half_s * 1.3 },
+                color,
+            );
+            c.ImDrawList_AddLine(dl,
+                .{ .x = cx - half_s * 0.3, .y = cy + half_s * 1.3 },
+                .{ .x = cx + half_s * 1.5, .y = cy - half_s * 1.0 },
+                color,
+            );
+        }
+
+        if (node.kind == .dir) {
+            const cx = cursor.x + font_size * 5 * 0.4;
+            const cy = cursor.y + line_h * 0.5;
 
             if (node.expanded) {
                 c.ImDrawList_AddTriangleFilled(dl,
@@ -348,8 +396,10 @@ fn insertEntry(root: *Node, allocator: std.mem.Allocator, rel_path: []const u8, 
 }
 
 pub fn selectedPath(self: *const State, allocator: std.mem.Allocator) ![]const u8 {
-    const node = self.selected orelse return error.NoSelection;
+        return nodePath(self.selected orelse return error.NoSelection, allocator);
+    }
 
+    fn nodePath(node: *const Node, allocator: std.mem.Allocator) ![]const u8 {
     var depth: usize = 0;
     var cur: ?*const Node = node;
     while (cur) |n| : (cur = n.parent) {

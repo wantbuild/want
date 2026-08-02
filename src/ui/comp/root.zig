@@ -2,19 +2,22 @@ const std = @import("std");
 const c = @import("c");
 const filetree = @import("filetree.zig");
 const inspector = @import("inspector.zig");
+const watchlist = @import("watchlist.zig");
 const region = @import("../region.zig");
 const watermark = @import("watermark.zig");
 
-pub const Panel = enum { tree, inspector };
+pub const Focus = enum { left, right };
+pub const RightPane = enum { inspector, watchlist };
 
 pub const State = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     file_tree: filetree.State,
     inspector_state: inspector.State,
-    active_panel: Panel,
+    watchlist_state: watchlist.State,
+    focus: Focus,
+    right_pane: ?RightPane,
     wd_path: []const u8,
-    inspector_path: ?[]const u8,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !State {
         const tree = try filetree.State.init(alloc, io, dir);
@@ -23,14 +26,15 @@ pub const State = struct {
             .io = io,
             .file_tree = tree,
             .inspector_state = inspector.State.init(alloc),
-            .active_panel = .tree,
+            .watchlist_state = try watchlist.State.init(alloc),
+            .focus = .left,
+            .right_pane = null,
             .wd_path = tree.wd_path,
-            .inspector_path = null,
         };
     }
 
     pub fn deinit(self: *State) void {
-        if (self.inspector_path) |p| self.alloc.free(p);
+        self.watchlist_state.deinit();
         self.inspector_state.deinit();
         self.file_tree.deinit();
     }
@@ -40,78 +44,109 @@ pub const State = struct {
     }
 
     pub fn cursorUp(self: *State) void {
-        switch (self.active_panel) {
-            .tree => {
+        switch (self.focus) {
+            .left => {
                 if (self.file_tree.cursorUp()) |path| {
                     self.setInspectorPath(path);
                 }
             },
-            .inspector => self.inspector_state.cursorUp(),
+            .right => {
+                if (self.right_pane) |rp| switch (rp) {
+                    .inspector => self.inspector_state.cursorUp(),
+                    .watchlist => self.watchlist_state.cursorUp(),
+                };
+            },
         }
     }
 
     pub fn cursorDown(self: *State) void {
-        switch (self.active_panel) {
-            .tree => {
+        switch (self.focus) {
+            .left => {
                 if (self.file_tree.cursorDown()) |path| {
                     self.setInspectorPath(path);
                 }
             },
-            .inspector => self.inspector_state.cursorDown(),
+            .right => {
+                if (self.right_pane) |rp| switch (rp) {
+                    .inspector => self.inspector_state.cursorDown(),
+                    .watchlist => self.watchlist_state.cursorDown(),
+                };
+            },
         }
     }
 
     pub fn cursorLeft(self: *State) void {
-        switch (self.active_panel) {
-            .tree => {
+        switch (self.focus) {
+            .left => {
                 if (self.file_tree.cursorLeft()) |path| {
                     self.setInspectorPath(path);
                 }
             },
-            .inspector => self.inspector_state.cursorLeft(),
+            .right => {
+                if (self.right_pane) |rp| switch (rp) {
+                    .inspector => self.inspector_state.cursorLeft(),
+                    .watchlist => self.watchlist_state.cursorLeft(),
+                };
+            },
         }
     }
 
     pub fn cursorRight(self: *State) void {
-        switch (self.active_panel) {
-            .tree => {
+        switch (self.focus) {
+            .left => {
                 if (self.file_tree.cursorRight()) |path| {
                     self.setInspectorPath(path);
                 }
             },
-            .inspector => self.inspector_state.cursorRight(),
+            .right => {
+                if (self.right_pane) |rp| switch (rp) {
+                    .inspector => self.inspector_state.cursorRight(),
+                    .watchlist => self.watchlist_state.cursorRight(),
+                };
+            },
         }
     }
 
     pub fn cursorToggle(self: *State) void {
-        switch (self.active_panel) {
-            .tree => self.file_tree.cursorToggle(),
-            .inspector => self.inspector_state.cursorToggle(),
+        switch (self.focus) {
+            .left => self.file_tree.cursorToggle(),
+            .right => {
+                if (self.right_pane) |rp| switch (rp) {
+                    .inspector => self.inspector_state.cursorToggle(),
+                    .watchlist => self.watchlist_state.cursorToggle(),
+                };
+            },
         }
     }
 
     fn setInspectorPath(self: *State, path: []const u8) void {
-        if (self.inspector_path) |p| {
-            if (std.mem.eql(u8, p, path)) {
-                self.alloc.free(path);
-                return;
-            }
-            self.alloc.free(p);
-        }
-        self.inspector_path = path;
-
-        if (self.active_panel == .inspector) {
-            self.inspector_state.update(self.io, path);
-        }
+        self.inspector_state.changePath(self.io, self.wd_path, path);
+        self.alloc.free(path);
     }
 
-    fn activateInspector(self: *State) void {
-        if (self.active_panel == .inspector) return;
-        self.active_panel = .inspector;
+    fn toggleWatchlist(self: *State) void {
+        const rel = filetree.selectedPath(&self.file_tree, self.alloc) catch return;
+        self.watchlist_state.toggle(rel);
+        self.alloc.free(rel);
+    }
 
-        if (self.inspector_path) |p| {
-            self.inspector_state.update(self.io, p);
-        }
+    fn showInspector(self: *State) void {
+        self.right_pane = .inspector;
+        self.focus = .right;
+
+        const rel = filetree.selectedPath(&self.file_tree, self.alloc) catch return;
+        self.inspector_state.changePath(self.io, self.wd_path, rel);
+        self.alloc.free(rel);
+    }
+
+    fn showWatchlist(self: *State) void {
+        self.right_pane = .watchlist;
+        self.focus = .right;
+    }
+
+    fn watchlistCheckFn(ctx: *anyopaque, path: []const u8) bool {
+        const ws: *watchlist.State = @ptrCast(@alignCast(ctx));
+        return ws.contains(path);
     }
 
     pub fn render(self: *State) void {
@@ -126,10 +161,14 @@ pub const State = struct {
         else
             200;
 
-        self.file_tree.borderActive = self.active_panel == .tree;
-        self.inspector_state.borderActive = self.active_panel == .inspector;
+        self.file_tree.borderActive = self.focus == .left;
+        self.inspector_state.borderActive = self.focus == .right and self.right_pane != null and self.right_pane.? == .inspector;
+        self.watchlist_state.borderActive = self.focus == .right and self.right_pane != null and self.right_pane.? == .watchlist;
 
-        const tree_border: c.ImVec4 = if (self.active_panel == .tree)
+        self.file_tree.watchlist_check = watchlistCheckFn;
+        self.file_tree.watchlist_ctx = @ptrCast(&self.watchlist_state);
+
+        const tree_border: c.ImVec4 = if (self.focus == .left)
             .{ .x = 0.25, .y = 0.30, .z = 0.50, .w = 1.0 }
         else
             .{ .x = 0.08, .y = 0.08, .z = 0.12, .w = 1.0 };
@@ -137,10 +176,10 @@ pub const State = struct {
         if (c.ImGui_BeginChild("tree", .{ .x = tree_w, .y = 0 }, c.ImGuiChildFlags_Borders, c.ImGuiWindowFlags_NoScrollbar)) {
             defer c.ImGui_EndChild();
             if (c.ImGui_IsWindowFocused(0)) {
-                self.active_panel = .tree;
+                self.focus = .left;
             }
             self.file_tree.render();
-            if (self.active_panel != .tree) {
+            if (self.focus != .left) {
                 const r = c.ImGui_GetWindowPos();
                 const s = c.ImGui_GetWindowSize();
                 watermark.render(region.Region{ .x = r.x, .y = r.y, .w = s.x, .h = s.y }, "Press ESC to focus", alpha);
@@ -149,21 +188,31 @@ pub const State = struct {
         c.ImGui_PopStyleColor();
 
         c.ImGui_SameLine();
-        const inspector_border: c.ImVec4 = if (self.active_panel == .inspector)
+        const right_border: c.ImVec4 = if (self.focus == .right)
             .{ .x = 0.25, .y = 0.30, .z = 0.50, .w = 1.0 }
         else
             .{ .x = 0.08, .y = 0.08, .z = 0.12, .w = 1.0 };
-        c.ImGui_PushStyleColorImVec4(c.ImGuiCol_Border, inspector_border);
-        if (c.ImGui_BeginChild("inspector", .{ .x = 0, .y = 0 }, c.ImGuiChildFlags_Borders, c.ImGuiWindowFlags_None)) {
+        c.ImGui_PushStyleColorImVec4(c.ImGuiCol_Border, right_border);
+        if (c.ImGui_BeginChild("right", .{ .x = 0, .y = 0 }, c.ImGuiChildFlags_Borders, c.ImGuiWindowFlags_None)) {
             defer c.ImGui_EndChild();
             if (c.ImGui_IsWindowFocused(0)) {
-                self.active_panel = .inspector;
+                self.focus = .right;
             }
             const r = c.ImGui_GetWindowPos();
             const s = c.ImGui_GetWindowSize();
-            self.inspector_state.render(region.Region{ .x = r.x, .y = r.y, .w = s.x, .h = s.y });
-            if (self.active_panel != .inspector) {
-                watermark.render(region.Region{ .x = r.x, .y = r.y, .w = s.x, .h = s.y }, "Press i to focus", alpha);
+            const child_r = region.Region{ .x = r.x, .y = r.y, .w = s.x, .h = s.y };
+
+            if (self.right_pane) |rp| switch (rp) {
+                .inspector => {
+                    self.inspector_state.render(child_r);
+                },
+                .watchlist => {
+                    self.watchlist_state.render(child_r);
+                },
+            } else {
+                const half_h = s.y * 0.5;
+                watermark.render(region.Region{ .x = r.x, .y = r.y, .w = s.x, .h = half_h }, "Press i to inspect", alpha);
+                watermark.render(region.Region{ .x = r.x, .y = r.y + half_h, .w = s.x, .h = half_h }, "Press CTRL+W to watch", alpha);
             }
         }
         c.ImGui_PopStyleColor();
@@ -173,7 +222,9 @@ pub const State = struct {
         if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_LeftArrow, false)) self.cursorLeft();
         if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_RightArrow, false)) self.cursorRight();
         if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Space, false)) self.cursorToggle();
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_I, false)) self.activateInspector();
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Escape, false)) self.active_panel = .tree;
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_I, false)) self.showInspector();
+        if (c.ImGui_IsKeyChordPressed(c.ImGuiKey_W)) self.toggleWatchlist();
+        if (c.ImGui_IsKeyChordPressed(c.ImGuiMod_Ctrl | c.ImGuiKey_W)) self.showWatchlist();
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Escape, false)) self.focus = .left;
     }
 };
