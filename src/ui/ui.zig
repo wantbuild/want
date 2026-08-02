@@ -86,7 +86,7 @@ pub const UI = struct {
             }
 
             if (rebuild_needed) {
-                self.state.root_state.rebuild() catch {};
+                self.state.root_state.apply(.files_changed);
                 rebuild_needed = false;
             }
 

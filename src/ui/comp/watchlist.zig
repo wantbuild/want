@@ -1,69 +1,50 @@
 const std = @import("std");
 const c = @import("c");
-const region = @import("../region.zig");
+const framectx = @import("../framectx.zig");
 
 const PathList = std.array_list.Managed([]const u8);
 
 pub const State = struct {
-    allocator: std.mem.Allocator,
     paths: PathList,
     selected: usize,
-    borderActive: bool,
 
     pub fn init(allocator: std.mem.Allocator) !State {
         const paths = try PathList.initCapacity(allocator, 0);
         return .{
-            .allocator = allocator,
             .paths = paths,
             .selected = 0,
-            .borderActive = false,
         };
     }
 
-    pub fn deinit(self: *State) void {
-        for (self.paths.items) |p| self.allocator.free(p);
+    pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+        for (self.paths.items) |p| allocator.free(p);
         self.paths.deinit();
     }
 
-    pub fn render(self: *State, r: region.Region) void {
-        _ = r;
-        if (self.paths.items.len == 0) {
-            return;
-        }
+    pub fn draw(self: *const State, ctx: framectx.FrameCtx) void {
+        if (self.paths.items.len == 0) return;
 
-        for (self.paths.items, 0..) |path, i| {
-            self.renderEntry(path, i);
+        const line_h = c.ImGui_GetTextLineHeight();
+        var y: f32 = 0;
+        for (self.paths.items) |path| {
+            const card_bg: c.ImU32 = ctx.color(c.ImGuiCol_ChildBg);
+            ctx.rectFilled(0, y, 1, line_h + 8, card_bg);
+            ctx.text(8, y + 4, path);
+            y += line_h + 12;
         }
     }
 
-    fn renderEntry(self: *State, path: []const u8, index: usize) void {
-        _ = self;
-        _ = index;
-
-        const card_bg: c.ImVec4 = .{ .x = 0.12, .y = 0.12, .z = 0.15, .w = 1.0 };
-        c.ImGui_PushStyleColorImVec4(c.ImGuiCol_ChildBg, card_bg);
-        c.ImGui_PushStyleVarImVec2(c.ImGuiStyleVar_WindowPadding, .{ .x = 8, .y = 4 });
-
-        if (c.ImGui_BeginChild("watchitem", .{ .x = 0, .y = 0 }, c.ImGuiChildFlags_AutoResizeY | c.ImGuiChildFlags_FrameStyle, c.ImGuiWindowFlags_None)) {
-            defer c.ImGui_EndChild();
-            c.ImGui_TextUnformattedEx(path.ptr, @as([*c]const u8, @ptrCast(path.ptr + path.len)));
-        }
-
-        c.ImGui_PopStyleVar();
-        c.ImGui_PopStyleColor();
-    }
-
-    pub fn toggle(self: *State, path: []const u8) void {
+    pub fn toggle(self: *State, allocator: std.mem.Allocator, path: []const u8) void {
         for (self.paths.items, 0..) |existing, i| {
             if (std.mem.eql(u8, existing, path)) {
-                self.allocator.free(existing);
+                allocator.free(existing);
                 _ = self.paths.orderedRemove(i);
                 return;
             }
         }
-        const duped = self.allocator.dupe(u8, path) catch return;
+        const duped = allocator.dupe(u8, path) catch return;
         self.paths.append(duped) catch {
-            self.allocator.free(duped);
+            allocator.free(duped);
             return;
         };
     }
