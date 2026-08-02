@@ -1,5 +1,4 @@
 const std = @import("std");
-const c = @import("c");
 const framectx = @import("../framectx.zig");
 const os = std.os;
 
@@ -26,7 +25,7 @@ pub const State = struct {
         if (self.pending_path) |p| allocator.free(p);
     }
 
-    pub fn changePath(self: *State, allocator: std.mem.Allocator, io: std.Io, wd_path: []const u8, rel_path: ?[]const u8) void {
+    pub fn changePath(self: *State, allocator: std.mem.Allocator, io: std.Io, time: f64, wd_path: []const u8, rel_path: ?[]const u8) void {
         _ = io;
         self.wd_path = wd_path;
         const p = rel_path orelse return;
@@ -35,12 +34,12 @@ pub const State = struct {
             allocator.free(prev);
         }
         self.pending_path = allocator.dupeZ(u8, p) catch return;
-        self.pending_time = c.ImGui_GetTime();
+        self.pending_time = time;
     }
 
-    pub fn update(self: *State, allocator: std.mem.Allocator) void {
+    pub fn update(self: *State, allocator: std.mem.Allocator, time: f64) void {
         if (self.pending_path) |path| {
-            if (c.ImGui_GetTime() - self.pending_time > 0.15 or self.content == null) {
+            if (time - self.pending_time > 0.15 or self.content == null) {
                 self.pending_path = null;
                 readFile(self, allocator, path);
             }

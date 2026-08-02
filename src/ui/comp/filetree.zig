@@ -1,5 +1,4 @@
 const std = @import("std");
-const c = @import("c");
 const git = @import("../git.zig");
 const framectx = @import("../framectx.zig");
 
@@ -213,10 +212,11 @@ fn selectedIndex(self: *const State) ?usize {
     }
 
 pub fn draw(self: *const State, allocator: std.mem.Allocator, ctx: framectx.FrameCtx) f32 {
-        const font_size = c.ImGui_GetFontSize();
-        const line_h = c.ImGui_GetTextLineHeight();
-        const text_color = ctx.color(c.ImGuiCol_Text);
+        const font_size = ctx.fontSize();
+        const line_h = ctx.lineHeight();
+        const text_color = ctx.color(framectx.Col.Text);
         const half_s = font_size * 0.2;
+        const col_w = font_size * 0.4;
 
         var max_w: f32 = 0;
         var label_buf: [2048]u8 = undefined;
@@ -231,9 +231,10 @@ pub fn draw(self: *const State, allocator: std.mem.Allocator, ctx: framectx.Fram
             const checked = rel.len > 0 and self.selected_paths.contains(rel);
             const in_wl = if (self.watchlist_check) |check| check(self.watchlist_ctx.?, rel) else false;
 
-            const label = buildLabel(node, depth, &label_buf);
-            const label_size = c.ImGui_CalcTextSize(@ptrCast(label.ptr));
-            const entry_w = label_size.x;
+const label = buildLabel(node, depth, &label_buf);
+
+            const label_size = ctx.textSize(@ptrCast(label.ptr));
+            const entry_w = 7 * col_w + label_size.x;
             if (entry_w > max_w) max_w = entry_w;
 
             self.drawEntry(ctx, label, node.kind, node.expanded, y, is_selected, checked, in_wl, font_size, half_s, line_h, text_color);
@@ -249,6 +250,10 @@ pub fn draw(self: *const State, allocator: std.mem.Allocator, ctx: framectx.Fram
         }
         for (node.name) |ch| {
             buf[pos] = ch;
+            pos += 1;
+        }
+        if (node.kind == .dir) {
+            buf[pos] = '/';
             pos += 1;
         }
         buf[pos] = 0;
@@ -268,12 +273,12 @@ pub fn draw(self: *const State, allocator: std.mem.Allocator, ctx: framectx.Fram
         font_size: f32,
         half_s: f32,
         line_h: f32,
-        text_color: c.ImU32,
+        text_color: framectx.U32,
     ) void {
         const col_w = font_size * 0.4;
 
         if (is_selected) {
-            ctx.rectFilled(0, y, self.content_width, line_h, ctx.color(c.ImGuiCol_Header));
+            ctx.rectFilled(0, y, self.content_width, line_h, ctx.color(framectx.Col.Header));
         }
 
         if (checked) {

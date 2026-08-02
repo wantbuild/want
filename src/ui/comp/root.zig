@@ -71,7 +71,7 @@ pub const State = struct {
         switch (self.focus) {
             .left => {
                 if (self.file_tree.cursorUp(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, self.wd_path, path);
+                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
                     self.alloc.free(path);
                 }
             },
@@ -86,7 +86,7 @@ pub const State = struct {
         switch (self.focus) {
             .left => {
                 if (self.file_tree.cursorDown(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, self.wd_path, path);
+                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
                     self.alloc.free(path);
                 }
             },
@@ -101,7 +101,7 @@ pub const State = struct {
         switch (self.focus) {
             .left => {
                 if (self.file_tree.cursorLeft(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, self.wd_path, path);
+                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
                     self.alloc.free(path);
                 }
             },
@@ -116,7 +116,7 @@ pub const State = struct {
         switch (self.focus) {
             .left => {
                 if (self.file_tree.cursorRight(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, self.wd_path, path);
+                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
                     self.alloc.free(path);
                 }
             },
@@ -147,7 +147,7 @@ pub const State = struct {
         self.right_pane = .inspector;
         self.focus = .right;
         const rel = filetree.selectedPath(&self.file_tree, self.alloc) catch return;
-        self.inspector_state.changePath(self.alloc, self.io, self.wd_path, rel);
+        self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, rel);
         self.alloc.free(rel);
     }
 
@@ -160,7 +160,7 @@ pub const State = struct {
         const ctx = framectx.FrameCtx.init();
 
         self.file_tree.buildVisible();
-        self.inspector_state.update(self.alloc);
+        self.inspector_state.update(self.alloc, c.ImGui_GetTime());
         self.file_tree.watchlist_check = watchlistCheckFn;
         self.file_tree.watchlist_ctx = @ptrCast(&self.watchlist_state);
 
@@ -177,10 +177,10 @@ pub const State = struct {
         if (c.ImGui_IsKeyChordPressed(c.ImGuiMod_Ctrl | c.ImGuiKey_W)) self.apply(.show_watchlist);
         if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Escape, false)) self.apply(.focus_tree);
 
-        self.drawTree(ctx);
+        self.draw(ctx);
     }
 
-    fn drawTree(self: *State, ctx: framectx.FrameCtx) void {
+    fn draw(self: *State, ctx: framectx.FrameCtx) void {
         const alpha: f32 = @floatCast(0.50 + 0.30 * @sin(ctx.time * 1.25));
 
         const tree_border: c.ImVec4 = if (self.focus == .left)
@@ -201,7 +201,7 @@ pub const State = struct {
                 if (tree_ctx.mouseIn(r)) {
                     self.file_tree.setSelectedIndex(i);
                     if (self.file_tree.buildPath(self.alloc) catch null) |path| {
-                        self.inspector_state.changePath(self.alloc, self.io, self.wd_path, path);
+                        self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
                         self.alloc.free(path);
                     }
                 }

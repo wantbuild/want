@@ -15,6 +15,15 @@ pub const Region = struct {
 
 pub const Mouse = enum { up, pressed, held, released };
 
+pub const Col = struct {
+    pub const Text = c.ImGuiCol_Text;
+    pub const Header = c.ImGuiCol_Header;
+    pub const Border = c.ImGuiCol_Border;
+    pub const ChildBg = c.ImGuiCol_ChildBg;
+};
+pub const U32 = c.ImU32;
+pub const Vec2 = c.ImVec2;
+
 pub const FrameCtx = struct {
     region: Region,
     mouse: c.ImVec2,
@@ -56,6 +65,22 @@ pub const FrameCtx = struct {
             .draw_list = self.draw_list,
             .style = self.style,
         };
+    }
+
+    pub fn fontSize(_: FrameCtx) f32 {
+        return c.ImGui_GetFontSize();
+    }
+
+    pub fn lineHeight(_: FrameCtx) f32 {
+        return c.ImGui_GetTextLineHeight();
+    }
+
+    pub fn textSize(_: FrameCtx, txt: [*c]const u8) c.ImVec2 {
+        return c.ImGui_CalcTextSize(txt);
+    }
+
+    pub fn setFontScale(_: FrameCtx, scale: f32) void {
+        c.ImGui_SetWindowFontScale(scale);
     }
 
     pub fn relativeMouse(self: FrameCtx) c.ImVec2 {

@@ -1,5 +1,4 @@
 const std = @import("std");
-const c = @import("c");
 const framectx = @import("../framectx.zig");
 
 const PathList = std.array_list.Managed([]const u8);
@@ -24,10 +23,10 @@ pub const State = struct {
     pub fn draw(self: *const State, ctx: framectx.FrameCtx) void {
         if (self.paths.items.len == 0) return;
 
-        const line_h = c.ImGui_GetTextLineHeight();
+        const line_h = ctx.lineHeight();
         var y: f32 = 0;
         for (self.paths.items) |path| {
-            const card_bg: c.ImU32 = ctx.color(c.ImGuiCol_ChildBg);
+            const card_bg = ctx.color(framectx.Col.ChildBg);
             ctx.rectFilled(0, y, 1, line_h + 8, card_bg);
             ctx.text(8, y + 4, path);
             y += line_h + 12;
