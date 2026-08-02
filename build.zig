@@ -1,4 +1,17 @@
 const std = @import("std");
+const cimgui = @import("cimgui_zig");
+
+fn addIncludePathsToTranslateC(translate_c: *std.Build.Step.TranslateC, lib: *std.Build.Step.Compile) void {
+    for (lib.root_module.include_dirs.items) |*included| {
+        switch (included.*) {
+            .path => translate_c.addIncludePath(included.path),
+            .config_header_step => translate_c.addConfigHeader(included.config_header_step),
+            .path_system => translate_c.addSystemIncludePath(included.path_system),
+            .other_step => addIncludePathsToTranslateC(translate_c, included.other_step),
+            else => unreachable,
+        }
+    }
+}
 
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
@@ -16,6 +29,26 @@ pub fn build(b: *std.Build) void {
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+
+    const cimgui_dep = b.dependency("cimgui_zig", .{
+        .target = target,
+        .optimize = optimize,
+        .platforms = &[_]cimgui.Platform{cimgui.Platform.GLFW},
+        .renderers = &[_]cimgui.Renderer{cimgui.Renderer.OpenGL3},
+    });
+
+    const translate_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/ui/c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const cimgui_lib = cimgui_dep.artifact("cimgui");
+    addIncludePathsToTranslateC(translate_c, cimgui_lib);
+    const c_module = translate_c.createModule();
+    c_module.linkLibrary(cimgui_lib);
+c_module.linkSystemLibrary("GL", .{});
+
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
     // target and optimize options) will be listed when running `zig build --help`
@@ -65,12 +98,8 @@ pub fn build(b: *std.Build) void {
             // List of modules available for import in source files part of the
             // root module.
             .imports = &.{
-                // Here "want2" is the name you will use in your source code to
-                // import this module (e.g. `@import("want2")`). The name is
-                // repeated because you are allowed to rename your imports, which
-                // can be extremely useful in case of collisions (which can happen
-                // importing modules from different packages).
                 .{ .name = "want", .module = mod },
+                .{ .name = "c", .module = c_module },
             },
         }),
     });

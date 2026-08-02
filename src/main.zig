@@ -19,6 +19,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, command, "ui")) {
+        var ui = try @import("ui/ui.zig").UI.init(&system, arena, io, dir);
+        ui.run();
+        return;
+    }
+
     return error.UnknownCommand;
 }
 
