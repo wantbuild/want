@@ -5,6 +5,7 @@ const inspector = @import("inspector.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
 const watermark = @import("watermark.zig");
+const wantfs = @import("../../wantfs.zig");
 
 pub const Action = union(enum) {
     cursor_up,
@@ -16,64 +17,69 @@ pub const Action = union(enum) {
     show_inspector,
     show_watchlist,
     focus_tree,
-    files_changed,
+    selection_changed,
+    update_fs: wantfs.FS,
 };
 
 pub const Focus = enum { left, right };
 pub const RightPane = enum { inspector, watchlist };
 
 pub const State = struct {
-    alloc: std.mem.Allocator,
-    io: std.Io,
     file_tree: filetree.State,
     inspector_state: inspector.State,
     watchlist_state: watchlist.State,
     focus: Focus,
     right_pane: ?RightPane,
-    wd_path: []const u8,
+    wd_path: [:0]const u8,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !State {
-        const tree = try filetree.State.init(alloc, io, dir);
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_len = try std.Io.Dir.realPath(dir, io, &cwd_buf);
+        const wd_path = try alloc.dupeZ(u8, cwd_buf[0..cwd_len]);
         return .{
-            .alloc = alloc,
-            .io = io,
-            .file_tree = tree,
+            .file_tree = filetree.State.init(),
             .inspector_state = inspector.State.init(),
             .watchlist_state = try watchlist.State.init(alloc),
             .focus = .left,
             .right_pane = null,
-            .wd_path = tree.wd_path,
+            .wd_path = wd_path,
         };
     }
 
-    pub fn deinit(self: *State) void {
-        self.watchlist_state.deinit(self.alloc);
-        self.inspector_state.deinit(self.alloc);
-        self.file_tree.deinit(self.alloc);
+    pub fn deinit(self: *State, alloc: std.mem.Allocator) void {
+        self.watchlist_state.deinit(alloc);
+        self.inspector_state.deinit(alloc);
+        self.file_tree.deinit(alloc);
+        alloc.free(self.wd_path);
     }
 
-    pub fn apply(self: *State, action: Action) void {
+    pub fn apply(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64, action: Action) void {
         switch (action) {
-            .cursor_up => self.applyCursorUp(),
-            .cursor_down => self.applyCursorDown(),
-            .cursor_left => self.applyCursorLeft(),
-            .cursor_right => self.applyCursorRight(),
-            .cursor_toggle => self.applyCursorToggle(),
-            .toggle_watchlist => self.applyToggleWatchlist(),
-            .show_inspector => self.applyShowInspector(),
+            .cursor_up => self.applyCursorUp(alloc, io, time),
+            .cursor_down => self.applyCursorDown(alloc, io, time),
+            .cursor_left => self.applyCursorLeft(alloc, io, time),
+            .cursor_right => self.applyCursorRight(alloc, io, time),
+            .cursor_toggle => self.applyCursorToggle(alloc),
+            .toggle_watchlist => self.applyToggleWatchlist(alloc),
+            .show_inspector => self.applyShowInspector(alloc, io, time),
             .show_watchlist => self.applyShowWatchlist(),
             .focus_tree => self.focus = .left,
-            .files_changed => self.file_tree.rebuild(self.alloc, self.io) catch {},
+            .selection_changed => self.applySelectionChanged(alloc, io, time),
+            .update_fs => |fs| self.applyUpdateFS(alloc, io, time, fs),
         }
     }
 
-    fn applyCursorUp(self: *State) void {
+    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64, fs: wantfs.FS) void {
+        defer freeFS(alloc, fs);
+        self.file_tree.replaceFromFS(alloc, fs) catch return;
+        self.applySelectionChanged(alloc, io, time);
+    }
+
+    fn applyCursorUp(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
         switch (self.focus) {
             .left => {
-                if (self.file_tree.cursorUp(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
-                    self.alloc.free(path);
-                }
+                _ = self.file_tree.cursorUp();
+                self.applySelectionChanged(alloc, io, time);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorUp(),
@@ -82,13 +88,11 @@ pub const State = struct {
         }
     }
 
-    fn applyCursorDown(self: *State) void {
+    fn applyCursorDown(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
         switch (self.focus) {
             .left => {
-                if (self.file_tree.cursorDown(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
-                    self.alloc.free(path);
-                }
+                _ = self.file_tree.cursorDown();
+                self.applySelectionChanged(alloc, io, time);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorDown(),
@@ -97,12 +101,12 @@ pub const State = struct {
         }
     }
 
-    fn applyCursorLeft(self: *State) void {
+    fn applyCursorLeft(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
         switch (self.focus) {
             .left => {
-                if (self.file_tree.cursorLeft(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
-                    self.alloc.free(path);
+                if (self.file_tree.cursorLeft()) |_| {
+                    self.file_tree.rebuildVisible(alloc) catch {};
+                    self.applySelectionChanged(alloc, io, time);
                 }
             },
             .right => if (self.right_pane) |rp| switch (rp) {
@@ -112,12 +116,12 @@ pub const State = struct {
         }
     }
 
-    fn applyCursorRight(self: *State) void {
+    fn applyCursorRight(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
         switch (self.focus) {
             .left => {
-                if (self.file_tree.cursorRight(self.alloc)) |path| {
-                    self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
-                    self.alloc.free(path);
+                if (self.file_tree.cursorRight()) |_| {
+                    self.file_tree.rebuildVisible(alloc) catch {};
+                    self.applySelectionChanged(alloc, io, time);
                 }
             },
             .right => if (self.right_pane) |rp| switch (rp) {
@@ -127,9 +131,9 @@ pub const State = struct {
         }
     }
 
-    fn applyCursorToggle(self: *State) void {
+    fn applyCursorToggle(self: *State, alloc: std.mem.Allocator) void {
         switch (self.focus) {
-            .left => self.file_tree.cursorToggle(self.alloc),
+            .left => self.file_tree.cursorToggle(alloc),
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorToggle(),
                 .watchlist => self.watchlist_state.cursorToggle(),
@@ -137,18 +141,15 @@ pub const State = struct {
         }
     }
 
-    fn applyToggleWatchlist(self: *State) void {
-        const rel = filetree.selectedPath(&self.file_tree, self.alloc) catch return;
-        self.watchlist_state.toggle(self.alloc, rel);
-        self.alloc.free(rel);
+    fn applyToggleWatchlist(self: *State, alloc: std.mem.Allocator) void {
+        const rel = self.file_tree.currentSelectedPath() orelse return;
+        self.watchlist_state.toggle(alloc, rel);
     }
 
-    fn applyShowInspector(self: *State) void {
+    fn applyShowInspector(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
         self.right_pane = .inspector;
         self.focus = .right;
-        const rel = filetree.selectedPath(&self.file_tree, self.alloc) catch return;
-        self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, rel);
-        self.alloc.free(rel);
+        self.applySelectionChanged(alloc, io, time);
     }
 
     fn applyShowWatchlist(self: *State) void {
@@ -156,31 +157,36 @@ pub const State = struct {
         self.focus = .right;
     }
 
-    pub fn render(self: *State) void {
+    fn applySelectionChanged(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
+        const rel = self.file_tree.currentSelectedPath();
+        self.inspector_state.changePath(alloc, io, time, self.wd_path, rel);
+    }
+
+    pub fn render(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         const ctx = framectx.FrameCtx.init();
 
-        self.file_tree.buildVisible();
-        self.inspector_state.update(self.alloc, c.ImGui_GetTime());
+        self.inspector_state.update(alloc, c.ImGui_GetTime());
         self.file_tree.watchlist_check = watchlistCheckFn;
         self.file_tree.watchlist_ctx = @ptrCast(&self.watchlist_state);
 
         c.ImGui_TextUnformatted(self.wd_path.ptr);
         c.ImGui_Separator();
 
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_UpArrow, true)) self.apply(.cursor_up);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_DownArrow, true)) self.apply(.cursor_down);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_LeftArrow, false)) self.apply(.cursor_left);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_RightArrow, false)) self.apply(.cursor_right);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Space, false)) self.apply(.cursor_toggle);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_I, false)) self.apply(.show_inspector);
-        if (c.ImGui_IsKeyChordPressed(c.ImGuiKey_W)) self.apply(.toggle_watchlist);
-        if (c.ImGui_IsKeyChordPressed(c.ImGuiMod_Ctrl | c.ImGuiKey_W)) self.apply(.show_watchlist);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Escape, false)) self.apply(.focus_tree);
+        const now = c.ImGui_GetTime();
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_UpArrow, true)) self.apply(alloc, io, now, .cursor_up);
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_DownArrow, true)) self.apply(alloc, io, now, .cursor_down);
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_LeftArrow, false)) self.apply(alloc, io, now, .cursor_left);
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_RightArrow, false)) self.apply(alloc, io, now, .cursor_right);
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Space, false)) self.apply(alloc, io, now, .cursor_toggle);
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_I, false)) self.apply(alloc, io, now, .show_inspector);
+        if (c.ImGui_IsKeyChordPressed(c.ImGuiKey_W)) self.apply(alloc, io, now, .toggle_watchlist);
+        if (c.ImGui_IsKeyChordPressed(c.ImGuiMod_Ctrl | c.ImGuiKey_W)) self.apply(alloc, io, now, .show_watchlist);
+        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Escape, false)) self.apply(alloc, io, now, .focus_tree);
 
-        self.draw(ctx);
+        self.draw(alloc, io, ctx);
     }
 
-    fn draw(self: *State, ctx: framectx.FrameCtx) void {
+    fn draw(self: *State, alloc: std.mem.Allocator, io: std.Io, ctx: framectx.FrameCtx) void {
         const alpha: f32 = @floatCast(0.50 + 0.30 * @sin(ctx.time * 1.25));
 
         const tree_border: c.ImVec4 = if (self.focus == .left)
@@ -196,22 +202,22 @@ pub const State = struct {
 
             const line_h = c.ImGui_GetTextLineHeight();
             var i: usize = 0;
+            const prev_sel = self.file_tree.selected;
             while (i < self.file_tree.visible.items.len) : (i += 1) {
                 const r = framectx.Region{ .x = 0, .y = @as(f32, @floatFromInt(i)) * line_h, .w = 1, .h = line_h };
                 if (tree_ctx.mouseIn(r)) {
                     self.file_tree.setSelectedIndex(i);
-                    if (self.file_tree.buildPath(self.alloc) catch null) |path| {
-                        self.inspector_state.changePath(self.alloc, self.io, c.ImGui_GetTime(), self.wd_path, path);
-                        self.alloc.free(path);
-                    }
                 }
                 if (tree_ctx.mouseOver(r) and ctx.mouse_state == .pressed) {
                     self.file_tree.setSelectedIndex(i);
                     self.focus = .left;
                 }
             }
+            if (prev_sel != self.file_tree.selected) {
+                self.apply(alloc, io, c.ImGui_GetTime(), .selection_changed);
+            }
 
-            self.file_tree.content_width = self.file_tree.draw(self.alloc, tree_ctx);
+            self.file_tree.content_width = self.file_tree.draw(tree_ctx);
         }
         c.ImGui_PopStyleColor();
 
@@ -248,3 +254,10 @@ pub const State = struct {
         return ws.contains(path);
     }
 };
+
+fn freeFS(alloc: std.mem.Allocator, fs: wantfs.FS) void {
+    for (fs.entries) |entry| {
+        alloc.free(entry.key.path);
+    }
+    alloc.free(fs.entries);
+}

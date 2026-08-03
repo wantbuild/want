@@ -1,0 +1,152 @@
+const std = @import("std");
+const myc = @import("mycelium.zig");
+const stores = @import("stores.zig");
+
+// MAX_PATH_LEN
+pub const MAX_PATH_LEN = 4096;
+
+// PathSize is used to store the number of bytes in a path.
+pub const PathSize = u16;
+
+pub const Path = []const u8;
+
+// PathBuf is a constant sized buffer capable of holding
+// the longest possible Path.
+pub const PathBuf = [MAX_PATH_LEN]u8;
+
+pub const Key = struct {
+    path: []const u8,
+    end_at: u64, // zero for infos, > 0 for extents
+};
+
+pub const Value = union(enum) {
+    info: Info,
+    extent: Extent,
+};
+
+pub const Info = struct {
+    mode: u32,
+};
+
+pub const Extent = struct {
+    ref: myc.Ref,
+    len: u32,
+};
+
+// Entry is an entry in the filesystem.
+pub const Entry = struct {
+    key: Key,
+    value: Value,
+
+    pub fn is_valid(self: *Entry) bool {
+        switch (self.value) {
+            .info => return self.key.end_at == 0,
+            .extent => return self.key.end_at > 0,
+        }
+    }
+
+    pub fn to_wire(self: Entry, prev: Key) WireEntry {
+        std.debug.assert(self.key.path.len <= MAX_PATH_LEN);
+        std.debug.assert(prev.path.len <= MAX_PATH_LEN);
+        std.debug.assert(self.key.end_at >= prev.end_at);
+
+        const common_len = commonPrefixLen(prev.path, self.key.path);
+
+        return .{
+            .key = .{
+                .backup = @intCast(prev.path.len - common_len),
+                .append = self.key.path[common_len..],
+                .end_at_delta = @intCast(self.key.end_at - prev.end_at),
+            },
+            .value = self.value,
+        };
+    }
+
+    pub fn from_wire(alloc: std.mem.Allocator, prev: ?Key, went: WireEntry) !Entry {
+        const prev_path = if (prev) |p| p.path else "";
+        const prev_end_at = if (prev) |p| p.end_at else 0;
+
+        if (went.key.backup > prev_path.len) return error.InvalidWireBackup;
+
+        const keep_len = prev_path.len - went.key.backup;
+        const path_len = keep_len + went.key.append.len;
+        if (path_len > MAX_PATH_LEN) return error.PathTooLong;
+
+        const path = try alloc.alloc(u8, path_len);
+        if (keep_len > 0) @memcpy(path[0..keep_len], prev_path[0..keep_len]);
+        if (went.key.append.len > 0) @memcpy(path[keep_len..], went.key.append);
+
+        const end_at = std.math.add(u64, prev_end_at, went.key.end_at_delta) catch return error.InvalidWireEndAtDelta;
+
+        var out = Entry{
+            .key = .{
+                .path = path,
+                .end_at = end_at,
+            },
+            .value = went.value,
+        };
+        if (!out.is_valid()) {
+            alloc.free(path);
+            return error.InvalidWireEntry;
+        }
+        return out;
+    }
+};
+
+fn commonPrefixLen(a: []const u8, b: []const u8) usize {
+    const n = @min(a.len, b.len);
+    var i: usize = 0;
+    while (i < n and a[i] == b[i]) : (i += 1) {}
+    return i;
+}
+
+// WireKey is the delta-encoded representation used on the wire.
+const WireKey = struct {
+    // backup is the number of bytes to remove.
+    backup: u16,
+    // append is the new bytes to append to the path.
+    append: []const u8,
+    // end_at_delta is added to the previous end_at.
+    end_at_delta: u32,
+};
+
+// WireEntry is an entry in wire format.
+pub const WireEntry = struct {
+    key: WireKey,
+    value: Value,
+
+    // read parses a u32 from buf, checks that that many bytes exist
+    // slices those bytes, and calls unmarshal.
+    pub fn read(buf: []const u8) !struct { WireEntry, u32 } {
+        _ = buf;
+        return error.NotImplemented;
+    }
+
+    // unmarshal parses the WireEntry from bytes.
+    pub fn unmarshal(buf: []const u8) !WireEntry {
+        _ = buf;
+        return error.NotImplemented;
+    }
+
+    pub fn marshal(buf: []u8) !u32 {
+        _ = buf;
+        return error.NotImplemented;
+    }
+};
+
+// An Segment is a contiguous region of the filesystem.
+pub const Segment = struct {
+    first: Key,
+    entries: []const Entry,
+
+    // read_file reads the contents of a file starting at offset.
+    pub fn read_file(self: Segment, p: Path, offset: u64, buf: []u8) !u32 {
+        _ = self;
+        _ = p;
+        _ = offset;
+        _ = buf;
+        return error.NotImplemented;
+    }
+};
+
+pub const FS = Segment;

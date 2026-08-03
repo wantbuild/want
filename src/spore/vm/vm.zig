@@ -1,5 +1,6 @@
 const std = @import("std");
 const myc = @import("../../mycelium.zig");
+const stores = @import("../../stores.zig");
 
 pub const Expr = union(enum) {
     pub const Apply = struct {
@@ -12,7 +13,7 @@ pub const Expr = union(enum) {
     };
     pub const Load = struct {
         _type: myc.AnyType,
-        ref: myc.Ref,
+        cid: stores.CID,
     };
     pub const Interact = struct {
         port: *Expr,
@@ -33,42 +34,29 @@ const Value = struct {
     data: []const u8,
 };
 
-const RefContext = struct {
-    pub fn hash(_: RefContext, key: myc.Ref) u64 {
-        return std.hash.Wyhash.hash(0, std.mem.asBytes(&key.cid));
-    }
-
-    pub fn eql(_: RefContext, a: myc.Ref, b: myc.Ref) bool {
-        return a.cid == b.cid;
-    }
-};
-
-const Store = std.HashMapUnmanaged(myc.Ref, []const u8, RefContext, std.hash_map.default_max_load_percentage);
-
 pub const VM = struct {
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
-    store: Store,
-    next_ref_id: u64,
-    ro_store: myc.RO,
+    mem: stores.Mem,
+    ro: stores.RO,
 
     pub fn init(gpa: std.mem.Allocator) VM {
         return .{
             .allocator = gpa,
             .arena = std.heap.ArenaAllocator.init(gpa),
-            .store = .{},
-            .next_ref_id = 1,
-            .ro_store = undefined,
+            .mem = stores.Mem.init(gpa),
+            .ro = undefined,
         };
     }
 
     pub fn deinit(self: *VM) void {
+        self.mem.deinit();
         self.arena.deinit();
     }
 
-    pub fn eval(self: *VM, ro: myc.RO, expr: Expr) anyerror!myc.AnyValue {
+    pub fn eval(self: *VM, ro: stores.RO, expr: Expr) anyerror!myc.AnyValue {
         self.reset();
-        self.ro_store = ro;
+        self.ro = ro;
         const copied = try self.deepCopyExpr(expr);
         return self._eval(copied.*);
     }
@@ -76,17 +64,23 @@ pub const VM = struct {
     fn reset(self: *VM) void {
         self.arena.deinit();
         self.arena = std.heap.ArenaAllocator.init(self.allocator);
-        self.store = .{};
-        self.next_ref_id = 1;
+        self.mem.deinit();
+        self.mem = stores.Mem.init(self.allocator);
     }
 
-    fn loadData(self: *VM, ref: myc.Ref, buf: []u8) ?[]const u8 {
-        if (self.store.get(ref)) |data| return data;
-        if (!self.ro_store.loadRaw(ref, buf)) return null;
-        const alloc = self.arena.allocator();
-        const data_copy = alloc.dupe(u8, buf) catch return null;
-        self.store.put(alloc, ref, data_copy) catch return null;
-        return data_copy;
+    fn loadData(self: *VM, cid: stores.CID, buf: []u8) ?[]const u8 {
+        if (self.mem.rw().get(cid, buf)) |n| {
+            return buf[0..n];
+        } else |_| {}
+        if (self.ro.get(cid, buf)) |n| {
+            _ = self.mem.rw().post(buf[0..n]) catch {};
+            return buf[0..n];
+        } else |_| {}
+        return null;
+    }
+
+    fn postData(self: *VM, data: []const u8) !stores.CID {
+        return self.mem.rw().post(data);
     }
 
     fn deepCopyExpr(self: *VM, expr: Expr) anyerror!*Expr {
@@ -119,7 +113,7 @@ pub const VM = struct {
     fn evalApply(self: *VM, a: Expr.Apply) anyerror!myc.AnyValue {
         const in_value = try self._eval(a.in.*);
         var buf: [@sizeOf(myc.AnyType)]u8 = undefined;
-        const proc_data = self.loadData(a.proc.ref, buf[0..]) orelse return error.UnknownRef;
+        const proc_data = self.loadData(a.proc.ref.cid, buf[0..]) orelse return error.UnknownRef;
         const output_type = bytesAsAnyType(proc_data);
         return .{ ._type = output_type, .ref = in_value.ref };
     }
@@ -128,31 +122,31 @@ pub const VM = struct {
         const ty_value = try self._eval(c.ty.*);
         const data_value = try self._eval(c.data.*);
         var ty_buf: [@sizeOf(myc.AnyType)]u8 = undefined;
-        const ty_data = self.loadData(ty_value.ref, ty_buf[0..]) orelse return error.UnknownRef;
+        const ty_data = self.loadData(ty_value.ref.cid, ty_buf[0..]) orelse return error.UnknownRef;
         const any_type = bytesAsAnyType(ty_data);
         var data_buf: [4096]u8 = undefined;
-        const data_bytes = self.loadData(data_value.ref, data_buf[0..]) orelse return error.UnknownRef;
+        const data_bytes = self.loadData(data_value.ref.cid, data_buf[0..]) orelse return error.UnknownRef;
         return self.postValue(.{ ._type = any_type, .data = data_bytes });
     }
 
     fn evalLoad(self: *VM, l: Expr.Load) anyerror!myc.AnyValue {
-        if (!self.store.contains(l.ref) and !self.ro_store.exists(l.ref)) return error.UnknownRef;
-        return .{ ._type = l._type, .ref = l.ref };
+        var buf: [1]u8 = undefined;
+        if (self.loadData(l.cid, buf[0..]) == null) return error.UnknownRef;
+        return .{ ._type = l._type, .ref = .{ .cid = l.cid } };
     }
 
     fn evalPost(self: *VM, p: *Expr) !myc.AnyValue {
         const inner = try self._eval(p.*);
         var buf: [4096]u8 = undefined;
-        const data = self.loadData(inner.ref, buf[0..]) orelse return error.UnknownRef;
-        const alloc = self.arena.allocator();
-        const data_copy = try alloc.dupe(u8, data);
-        const new_ref = try self.postRaw(data_copy);
+        const data = self.loadData(inner.ref.cid, buf[0..]) orelse return error.UnknownRef;
+        const cid = try self.postData(data);
+        const ref: myc.Ref = .{ .cid = cid };
         return .{
             ._type = .{
                 .type2 = .{ .code = .Ref, .data = 0 },
-                .ref = new_ref,
+                .ref = ref,
             },
-            .ref = new_ref,
+            .ref = ref,
         };
     }
 
@@ -162,17 +156,8 @@ pub const VM = struct {
     }
 
     fn postValue(self: *VM, value: Value) !myc.AnyValue {
-        const alloc = self.arena.allocator();
-        const data_copy = try alloc.dupe(u8, value.data);
-        const ref = try self.postRaw(data_copy);
-        return .{ ._type = value._type, .ref = ref };
-    }
-
-    fn postRaw(self: *VM, data: []const u8) !myc.Ref {
-        const ref: myc.Ref = .{ .cid = self.next_ref_id };
-        self.next_ref_id += 1;
-        try self.store.put(self.arena.allocator(), ref, data);
-        return ref;
+        const cid = try self.postData(value.data);
+        return .{ ._type = value._type, .ref = .{ .cid = cid } };
     }
 };
 

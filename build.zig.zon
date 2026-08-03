@@ -36,6 +36,10 @@
             .url = "git+https://github.com/tiawl/cimgui.zig.git#7353df631f5756204945054ba08205a54a4647bf",
             .hash = "cimgui_zig-1.0.0-2XubklIBxgDZX6vTgO1TrqBsyrUKnom2GsrIcmDi_a4A",
         },
+        .ordered = .{
+            .url = "https://github.com/CogitatorTech/ordered/archive/v0.2.0.tar.gz",
+            .hash = "ordered-0.2.0-Gy41sAAkAgBO3TZAn9nYuspdeDcD_sHLoIGEZY4pCDDM",
+        },
     },
     .paths = .{
         "build.zig",

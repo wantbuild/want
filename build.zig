@@ -36,6 +36,8 @@ pub fn build(b: *std.Build) void {
         .platforms = &[_]cimgui.Platform{cimgui.Platform.GLFW},
         .renderers = &[_]cimgui.Renderer{cimgui.Renderer.OpenGL3},
     });
+    const ordered_dep = b.dependency("ordered", .{});
+    const ordered_module = ordered_dep.module("ordered");
 
     const translate_c = b.addTranslateC(.{
         .root_source_file = b.path("src/ui/c.h"),
@@ -65,6 +67,7 @@ c_module.linkSystemLibrary("GL", .{});
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
+    mod.addImport("ordered", ordered_module);
 
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
@@ -100,6 +103,7 @@ c_module.linkSystemLibrary("GL", .{});
             .imports = &.{
                 .{ .name = "want", .module = mod },
                 .{ .name = "c", .module = c_module },
+                .{ .name = "ordered", .module = ordered_module },
             },
         }),
     });

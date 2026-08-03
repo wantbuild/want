@@ -1,17 +1,20 @@
 const c = @import("c");
 const window = @import("window.zig");
-const livefs = @import("livefs.zig");
 const root = @import("comp/root.zig");
-const System = @import("../want/sys.zig").System;
+const System = @import("../sys/sys.zig").System;
+const TxnFS = @import("../sys/root.zig").TxnFS;
 const std = @import("std");
 
 pub const State = struct {
     system: *System,
+    txnfs: *TxnFS,
     alloc: std.mem.Allocator,
     io: std.Io,
-    wd: std.Io.Dir,
-    livefs: livefs.LiveFS,
     root_state: root.State,
+    state_lock: std.Io.Mutex,
+    update_thread: ?std.Thread,
+    stop_updates: std.atomic.Value(bool),
+    last_gen: ?u64,
 };
 
 pub const UI = struct {
@@ -23,34 +26,49 @@ pub const UI = struct {
         io: std.Io,
         wd: std.Io.Dir,
     ) !UI {
-        var fs = livefs.LiveFS.init(alloc, io, wd) catch |err| {
-            std.log.warn("failed to start livefs: {}", .{err});
-            return error.LiveFSFailed;
-        };
-
+        const txnfs = try system.add_dir(wd);
         const root_state = root.State.init(alloc, io, wd) catch |err| {
             std.log.warn("failed to init root: {}", .{err});
-            fs.deinit();
             return error.RootFailed;
         };
 
-        return .{ .state = .{
+        var last_gen: ?u64 = null;
+        var snap = try txnfs.view(io, null);
+        defer snap.deinit();
+        const fs = try snap.exportFS(alloc);
+
+        var state: State = .{
             .system = system,
+            .txnfs = txnfs,
             .alloc = alloc,
             .io = io,
-            .wd = wd,
-            .livefs = fs,
             .root_state = root_state,
-        } };
+            .state_lock = .init,
+            .update_thread = null,
+            .stop_updates = .init(false),
+            .last_gen = null,
+        };
+        state.root_state.apply(alloc, io, 0, .{ .update_fs = fs });
+        last_gen = snap.gen;
+        state.last_gen = last_gen;
+
+        return .{ .state = state };
     }
 
     pub fn deinit(self: *UI) void {
-        self.state.root_state.deinit();
-        self.state.livefs.deinit();
+        self.state.stop_updates.store(true, .release);
+        self.state.txnfs.cancelPendingViews();
+        if (self.state.update_thread) |t| t.join();
+
+        self.state.state_lock.lockUncancelable(self.state.io);
+        defer self.state.state_lock.unlock(self.state.io);
+        self.state.root_state.deinit(self.state.alloc);
     }
 
     pub fn run(self: *UI) void {
         defer self.deinit();
+
+        self.state.update_thread = std.Thread.spawn(.{}, updateLoop, .{self}) catch null;
 
         if (c.glfwInit() == c.GLFW_FALSE) return;
         defer c.glfwTerminate();
@@ -75,20 +93,8 @@ pub const UI = struct {
 
         c.glClearColor(0.1, 0.1, 0.1, 1.0);
 
-        var event_buf: [std.fs.max_path_bytes]u8 = undefined;
-        var rebuild_needed = false;
-
         while (c.glfwWindowShouldClose(win) == c.GLFW_FALSE) {
             c.glfwPollEvents();
-
-            while (self.state.livefs.poll(&event_buf)) |_| {
-                rebuild_needed = true;
-            }
-
-            if (rebuild_needed) {
-                self.state.root_state.apply(.files_changed);
-                rebuild_needed = false;
-            }
 
             c.cImGui_ImplOpenGL3_NewFrame();
             c.cImGui_ImplGlfw_NewFrame();
@@ -105,7 +111,9 @@ pub const UI = struct {
             c.ImGui_SetNextWindowFocus();
             if (c.ImGui_Begin("main", null, main_flags)) {
                 defer c.ImGui_End();
-                self.state.root_state.render();
+                self.state.state_lock.lockUncancelable(self.state.io);
+                self.state.root_state.render(self.state.alloc, self.state.io);
+                self.state.state_lock.unlock(self.state.io);
             }
 
             c.ImGui_Render();
@@ -122,5 +130,25 @@ pub const UI = struct {
 
         c.cImGui_ImplOpenGL3_Shutdown();
         c.cImGui_ImplGlfw_Shutdown();
+    }
+
+    fn updateLoop(self: *UI) void {
+        while (!self.state.stop_updates.load(.acquire)) {
+            const snap = self.state.txnfs.view(self.state.io, self.state.last_gen) catch |err| {
+                if (err == error.Canceled) break;
+                continue;
+            };
+            defer {
+                var s = snap;
+                s.deinit();
+            }
+
+            const fs = snap.exportFS(self.state.alloc) catch continue;
+
+            self.state.state_lock.lockUncancelable(self.state.io);
+            self.state.root_state.apply(self.state.alloc, self.state.io, 0, .{ .update_fs = fs });
+            self.state.last_gen = snap.gen;
+            self.state.state_lock.unlock(self.state.io);
+        }
     }
 };

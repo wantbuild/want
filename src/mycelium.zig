@@ -1,4 +1,5 @@
 const std = @import("std");
+const stores = @import("./stores.zig");
 
 pub const TypeCode = enum(u8) {
     Type2 = 0,
@@ -31,7 +32,10 @@ pub const Bit = u1;
 // BitType is the type of a Bit;
 pub const BitType = struct {};
 
-pub const CID = u256;
+pub const CID = stores.CID;
+pub const RO = stores.RO;
+pub const RW = stores.RW;
+pub const WO = stores.WO;
 
 // Ref is a reference to a Value in the store
 pub const Ref = packed struct {
@@ -48,9 +52,57 @@ pub const ArrayType = packed struct {
     n: u32,
 };
 
-// pub fn SumType(n: comptime_int) [n]AnyType {};
+pub fn Sum(xs: anytype) type {
+    const args = @typeInfo(@TypeOf(xs)).Struct.fields;
+    const bits: u16 = if (args.len <= 1) 0 else @intCast(@log2(args.len - 1) + 1);
+    const TagInt = type(.{ .Int = .{ .signedness = .unsigned, .bits = bits } });
+    var union_fields: [args.len]std.builtin.Type.UnionField = undefined;
+    for (args, 0..) |arg, i| {
+        union_fields[i] = .{
+            .name = std.fmt.comptimePrint("{}", .{i}),
+            .type = arg.type,
+            .alignment = 0,
+        };
+    }
+    const Data = type(.{ .Union = .{
+        .layout = .Packed,
+        .fields = &union_fields,
+        .decls = &.{},
+        .tag_type = null,
+    } });
+    return packed struct {
+        data: Data,
+        tag: TagInt,
+    };
+}
 
-// pub fn ProductType(n: comptime_int) [n]AnyType {};
+// SumType is the type of a sum value
+pub const SumType = []const AnyType;
+
+// Product is a compile time function that takes a variable number of values
+// of arbitrary types and returns a packed tuple struct, compatible with mycelium.
+pub fn Product(xs: anytype) type {
+    const args = @typeInfo(@TypeOf(xs)).Struct.fields;
+    var struct_fields: [args.len]std.builtin.Type.StructField = undefined;
+    for (args, 0..) |arg, i| {
+        struct_fields[i] = .{
+            .name = std.fmt.comptimePrint("{}", .{i}),
+            .type = arg.type,
+            .default_value_ptr = null,
+            .is_comptime = false,
+            .alignment = 0,
+        };
+    }
+    return type(.{ .Struct = .{
+        .layout = .Packed,
+        .fields = &struct_fields,
+        .decls = &.{},
+        .is_tuple = true,
+    } });
+}
+
+// ProductType is the type of a product value
+pub const ProductType = []const AnyType;
 
 pub const List = packed struct {
     // ref points to an Array in the store.
@@ -74,13 +126,18 @@ pub const ProcType = struct {
 };
 
 // Port is used for IO.
-pub const Port = packed struct(32) {
+pub const Port = packed struct {
     token: u256,
 };
 
-pub const PortType = struct {
+pub const PortType = packed struct {
     req: AnyType,
     resp: AnyType,
+};
+
+pub const DistinctType = packed struct {
+    base: AnyType, // base is the underlying type that dictates behavior
+    mark: AnyValue, // mark is a arbitrary distinction.
 };
 
 // AnyType is a Value capable of storing any type.
@@ -113,84 +170,15 @@ pub fn bytesize_of(comptime T: anytype, x: T) u32 {
     return size_of(T, x) * 8;
 }
 
-pub const RO = struct {
-    ptr: *anyopaque,
-    loadFn: *const fn (ptr: *anyopaque, ref: Ref, buf: []u8) anyerror!void,
-    existsFn: *const fn (ptr: *anyopaque, ref: Ref) bool,
-
-    pub fn load(self: RO, ref: Ref, out: anytype) bool {
-        const T = @TypeOf(out);
-        if (@typeInfo(T) != .Pointer) @compileError("load expects a pointer to a mycelium type, got " ++ @typeName(T));
-        if (@typeInfo(T).Pointer.is_const) @compileError("load expects a mutable pointer, got " ++ @typeName(T));
-        const Child = @typeInfo(T).Pointer.child;
-        if (!isMyceliumType(Child)) @compileError(@typeName(Child) ++ " is not a mycelium type");
-        self.loadFn(self.ptr, ref, std.mem.asBytes(out)) catch return false;
-        return true;
-    }
-
-    pub fn loadRaw(self: RO, ref: Ref, buf: []u8) bool {
-        self.loadFn(self.ptr, ref, buf) catch return false;
-        return true;
-    }
-
-    pub fn exists(self: RO, ref: Ref) bool {
-        return self.existsFn(self.ptr, ref);
-    }
-};
-
-pub const RW = struct {
-    ptr: *anyopaque,
-    postFn: *const fn (ptr: *anyopaque, ref: Ref, data: []const u8) anyerror!void,
-    loadFn: *const fn (ptr: *anyopaque, ref: Ref) ?[]const u8,
-    existsFn: *const fn (ptr: *anyopaque, ref: Ref) bool,
-
-    pub fn post(self: RW, ref: Ref, value: anytype) anyerror!void {
-        const T = @TypeOf(value);
-        if (!isMyceliumType(T)) @compileError(@typeName(T) ++ " is not a mycelium type");
-        return self.postFn(self.ptr, ref, std.mem.asBytes(&value));
-    }
-
-    pub fn postRaw(self: RW, ref: Ref, data: []const u8) anyerror!void {
-        return self.postFn(self.ptr, ref, data);
-    }
-
-    pub fn load(self: RW, ref: Ref, out: anytype) bool {
-        const T = @TypeOf(out);
-        if (@typeInfo(T) != .Pointer) @compileError("load expects a pointer to a mycelium type, got " ++ @typeName(T));
-        const Child = @typeInfo(T).Pointer.child;
-        if (!isMyceliumType(Child)) @compileError(@typeName(Child) ++ " is not a mycelium type");
-        if (self.loadFn(self.ptr, ref)) |data| {
-            if (data.len < @sizeOf(Child)) return false;
-            @memcpy(std.mem.asBytes(out), data[0..@sizeOf(Child)]);
-            return true;
-        }
-        return false;
-    }
-
-    pub fn loadRaw(self: RW, ref: Ref) ?[]const u8 {
-        return self.loadFn(self.ptr, ref);
-    }
-
-    pub fn exists(self: RW, ref: Ref) bool {
-        return self.existsFn(self.ptr, ref);
-    }
-};
-
-fn isMyceliumType(comptime T: type) bool {
-    return T == TypeCode or T == Type2 or T == Bit or T == BitType or
-        T == CID or T == Ref or T == RefType or T == ArrayType or
-        T == List or T == ListType or T == Proc or T == ProcType or
-        T == Port or T == PortType or T == AnyType or T == AnyTypeType or
-        T == AnyValue or T == AnyValueType;
+// post writes a mycelium Value to the store
+pub fn post(T: type, wo: stores.WO, x: T) !Ref {
+    const cid = try wo.post(std.mem.asBytes(&[_]T{x}));
+    return Ref{ .cid = cid };
 }
 
-pub fn sync(rw: RW, ro: RO, av: AnyValue) anyerror!void {
-    var buf: [@sizeOf(AnyValue)]u8 = undefined;
-    if (ro.loadRaw(av.ref, buf[0..])) {
-        try rw.postRaw(av.ref, buf[0..]);
-    }
-    var type_buf: [@sizeOf(AnyType)]u8 = undefined;
-    if (ro.loadRaw(av._type.ref, type_buf[0..])) {
-        try rw.postRaw(av._type.ref, type_buf[0..]);
-    }
+// load retrieves a mycelium Value from the store.
+pub fn load(T: type, ro: stores.RO, ref: Ref) !T {
+    var bytes: [@sizeOf(T)]u8 = undefined;
+    _ = try ro.get(ref.cid, &bytes);
+    return @bitCast(bytes);
 }

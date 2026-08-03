@@ -1,0 +1,165 @@
+const std = @import("std");
+
+// CID is a content identifier.
+pub const CID = u256;
+
+const MaxBlobSize = 1 << 22;
+
+pub fn hash(data: []const u8) CID {
+    const salt: [32]u8 = [_]u8{0} ** 32;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(data, &digest, .{ .key = salt });
+    return @bitCast(digest);
+}
+
+pub const HashFn = *const fn (data: []const u8) CID;
+pub const GetFn = *const fn (ptr: *anyopaque, cid: CID, buf: []u8) anyerror!u32;
+pub const ExistsFn = *const fn (ptr: *anyopaque, cids: []CID) anyerror!bool;
+pub const PostFn = *const fn (ptr: *anyopaque, buf: []const u8) anyerror!CID;
+
+pub const RO = struct {
+    ptr: *anyopaque,
+    getFn: GetFn,
+    hashFn: HashFn,
+    existsFn: ExistsFn,
+
+    pub fn get(self: RO, cid: CID, buf: []u8) !u32 {
+        return self.getFn(self.ptr, cid, buf);
+    }
+
+    pub fn hash(self: RO, data: []const u8) CID {
+        return self.hashFn(data);
+    }
+
+    pub fn exists(self: RO, cids: []CID) !bool {
+        return self.existsFn(self.ptr, cids);
+    }
+};
+
+pub const RW = struct {
+    ptr: *anyopaque,
+    getFn: GetFn,
+    postFn: PostFn,
+    hashFn: HashFn,
+    existsFn: ExistsFn,
+
+    pub fn post(self: RW, data: []const u8) !CID {
+        return self.postFn(self.ptr, data);
+    }
+
+    pub fn get(self: RW, cid: CID, buf: []u8) !u32 {
+        return self.getFn(self.ptr, cid, buf);
+    }
+
+    pub fn hash(self: RW, data: []const u8) CID {
+        return self.hashFn(data);
+    }
+
+    pub fn exists(self: RW, cids: []CID) !bool {
+        return self.existsFn(self.ptr, cids);
+    }
+
+    pub fn asRO(self: RW) RO {
+        return RO{
+            .ptr = self.ptr,
+            .getFn = self.getFn,
+            .hashFn = self.hashFn,
+            .existsFn = self.existsFn,
+        };
+    }
+
+    pub fn asWO(self: RW) WO {
+        return WO{
+            .ptr = self.ptr,
+            .postFn = self.postFn,
+            .hashFn = self.hashFn,
+            .existsFn = self.existsFn,
+        };
+    }
+};
+
+pub const WO = struct {
+    ptr: *anyopaque,
+    postFn: PostFn,
+    hashFn: HashFn,
+    existsFn: ExistsFn,
+
+    pub fn post(self: WO, data: []const u8) !CID {
+        return self.postFn(self.ptr, data);
+    }
+
+    pub fn hash(self: WO, data: []const u8) CID {
+        return self.hashFn(data);
+    }
+
+    pub fn exists(self: WO, cids: []CID) anyerror!bool {
+        return self.existsFn(self.ptr, cids);
+    }
+};
+
+// copy copies a single blob from ro to wo.
+pub fn copy(ro: RO, wo: WO, cid: CID) anyerror!void {
+    var buf: [MaxBlobSize]u8 = undefined;
+    if (!try wo.exists(&.{cid})) {
+        const n = try ro.get(cid, &buf);
+        _ = try wo.post(buf[0..n]);
+    }
+}
+
+pub const Mem = struct {
+    blobs: std.AutoHashMap(CID, []u8),
+    allocator: std.mem.Allocator,
+
+    pub fn init(allocator: std.mem.Allocator) Mem {
+        return .{
+            .blobs = std.AutoHashMap(CID, []u8).init(allocator),
+            .allocator = allocator,
+        };
+    }
+
+    pub fn deinit(self: *Mem) void {
+        var it = self.blobs.valueIterator();
+        while (it.next()) |blob| {
+            self.allocator.free(blob.*);
+        }
+        self.blobs.deinit();
+    }
+
+    pub fn rw(self: *Mem) RW {
+        return RW{
+            .ptr = self,
+            .getFn = get,
+            .postFn = post,
+            .hashFn = hash,
+            .existsFn = exists,
+        };
+    }
+
+    fn get(ptr: *anyopaque, cid: CID, buf: []u8) anyerror!u32 {
+        const self: *Mem = @ptrCast(@alignCast(ptr));
+        if (self.blobs.get(cid)) |blob| {
+            const n = @min(buf.len, blob.len);
+            @memcpy(buf[0..n], blob[0..n]);
+            return @intCast(n);
+        }
+        return error.NotFound;
+    }
+
+    fn post(ptr: *anyopaque, data: []const u8) anyerror!CID {
+        const self: *Mem = @ptrCast(@alignCast(ptr));
+        const cid = hash(data);
+        const gop = try self.blobs.getOrPut(cid);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = try self.allocator.dupe(u8, data);
+        }
+        return cid;
+    }
+
+    fn exists(ptr: *anyopaque, cids: []CID) anyerror!bool {
+        const self: *Mem = @ptrCast(@alignCast(ptr));
+        for (cids) |cid| {
+            if (!self.blobs.contains(cid)) return false;
+        }
+        return true;
+    }
+};
