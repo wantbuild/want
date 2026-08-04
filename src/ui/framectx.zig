@@ -34,7 +34,7 @@ pub const FrameCtx = struct {
 
     pub fn init() FrameCtx {
         const pos = c.ImGui_GetWindowPos();
-        const size = c.ImGui_GetWindowSize();
+        const win_size = c.ImGui_GetWindowSize();
         const mouse_state: Mouse = if (c.ImGui_IsMouseClicked(c.ImGuiMouseButton_Left))
             .pressed
         else if (c.ImGui_IsMouseDown(c.ImGuiMouseButton_Left))
@@ -42,7 +42,7 @@ pub const FrameCtx = struct {
         else
             .up;
         return .{
-            .region = .{ .x = pos.x, .y = pos.y, .w = size.x, .h = size.y },
+            .region = .{ .x = pos.x, .y = pos.y, .w = win_size.x, .h = win_size.y },
             .mouse = c.ImGui_GetMousePos(),
             .mouse_state = mouse_state,
             .time = c.ImGui_GetTime(),
@@ -58,6 +58,22 @@ pub const FrameCtx = struct {
                 .y = self.region.y + offset.y,
                 .w = self.region.w,
                 .h = self.region.h,
+            },
+            .mouse = self.mouse,
+            .mouse_state = self.mouse_state,
+            .time = self.time,
+            .draw_list = self.draw_list,
+            .style = self.style,
+        };
+    }
+
+    pub fn transformSized(self: FrameCtx, offset: c.ImVec2, dims: c.ImVec2) FrameCtx {
+        return .{
+            .region = .{
+                .x = self.region.x + offset.x,
+                .y = self.region.y + offset.y,
+                .w = dims.x,
+                .h = dims.y,
             },
             .mouse = self.mouse,
             .mouse_state = self.mouse_state,
@@ -87,6 +103,10 @@ pub const FrameCtx = struct {
         return .{ .x = self.mouse.x - self.region.x, .y = self.mouse.y - self.region.y };
     }
 
+    pub fn size(self: FrameCtx) Vec2 {
+        return .{ .x = self.region.w, .y = self.region.h };
+    }
+
     pub fn mouseIn(self: FrameCtx, r: Region) bool {
         if (self.mouse_state != .pressed) return false;
         const rm = self.relativeMouse();
@@ -96,6 +116,14 @@ pub const FrameCtx = struct {
     pub fn mouseOver(self: FrameCtx, r: Region) bool {
         const rm = self.relativeMouse();
         return r.contains(rm.x, rm.y);
+    }
+
+    pub fn isKeyPressed(_: FrameCtx, key: c.ImGuiKey, repeat: bool) bool {
+        return c.ImGui_IsKeyPressedEx(key, repeat);
+    }
+
+    pub fn isChordPressed(_: FrameCtx, chord: c.ImGuiKeyChord) bool {
+        return c.ImGui_IsKeyChordPressed(chord);
     }
 
     pub fn color(_: FrameCtx, idx: c.ImGuiCol) c.ImU32 {
@@ -132,6 +160,18 @@ pub const FrameCtx = struct {
             .{ .x = self.region.x + x, .y = self.region.y + y },
             .{ .x = self.region.x + x + w, .y = self.region.y + y + h },
             col,
+        );
+    }
+
+    pub fn rectFilledGradient(self: FrameCtx, x: f32, y: f32, w: f32, h: f32, col_tl: c.ImU32, col_tr: c.ImU32, col_br: c.ImU32, col_bl: c.ImU32) void {
+        c.ImDrawList_AddRectFilledMultiColor(
+            self.draw_list,
+            .{ .x = self.region.x + x, .y = self.region.y + y },
+            .{ .x = self.region.x + x + w, .y = self.region.y + y + h },
+            col_tl,
+            col_tr,
+            col_br,
+            col_bl,
         );
     }
 

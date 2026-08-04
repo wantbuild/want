@@ -7,8 +7,8 @@ test "post/load roundtrip" {
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
     const rw = mem.rw();
-    const wo = rw.asWO();
-    const ro = rw.asRO();
+    const wo = rw.wo();
+    const ro = rw.ro();
 
     const cases = .{
         .{ .value = @as(u8, 42), .type = u8 },

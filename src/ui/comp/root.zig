@@ -2,10 +2,48 @@ const std = @import("std");
 const c = @import("c");
 const filetree = @import("filetree.zig");
 const inspector = @import("inspector.zig");
+const job = @import("job.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
-const watermark = @import("watermark.zig");
 const wantfs = @import("../../wantfs.zig");
+
+const filetree_min_width: f32 = 500;
+
+pub const KeyMap = struct {
+    cursor_up_key: c.ImGuiKey,
+    cursor_down_key: c.ImGuiKey,
+    cursor_left_key: c.ImGuiKey,
+    cursor_right_key: c.ImGuiKey,
+    cursor_toggle_key: c.ImGuiKey,
+    show_inspector_key: c.ImGuiKey,
+    toggle_watchlist_chord: c.ImGuiKeyChord,
+    show_watchlist_chord: c.ImGuiKeyChord,
+    show_jobs_chord: c.ImGuiKeyChord,
+    focus_tree_key: c.ImGuiKey,
+
+    show_inspector_label: []const u8,
+    show_watchlist_label: []const u8,
+    show_jobs_label: []const u8,
+
+    pub fn init() KeyMap {
+        return .{
+            .cursor_up_key = c.ImGuiKey_UpArrow,
+            .cursor_down_key = c.ImGuiKey_DownArrow,
+            .cursor_left_key = c.ImGuiKey_LeftArrow,
+            .cursor_right_key = c.ImGuiKey_RightArrow,
+            .cursor_toggle_key = c.ImGuiKey_Space,
+            .show_inspector_key = c.ImGuiKey_I,
+            .toggle_watchlist_chord = c.ImGuiKey_W,
+            .show_watchlist_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_W,
+            .show_jobs_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_J,
+            .focus_tree_key = c.ImGuiKey_Escape,
+
+            .show_inspector_label = "i",
+            .show_watchlist_label = "CTRL+W",
+            .show_jobs_label = "CTRL+J",
+        };
+    }
+};
 
 pub const Action = union(enum) {
     cursor_up,
@@ -16,21 +54,25 @@ pub const Action = union(enum) {
     toggle_watchlist,
     show_inspector,
     show_watchlist,
+    show_jobs,
     focus_tree,
     selection_changed,
     update_fs: wantfs.FS,
 };
 
 pub const Focus = enum { left, right };
-pub const RightPane = enum { inspector, watchlist };
+pub const RightPane = enum { inspector, watchlist, jobs };
 
 pub const State = struct {
     file_tree: filetree.State,
     inspector_state: inspector.State,
+    job_forrest_state: job.JobForrest,
     watchlist_state: watchlist.State,
     focus: Focus,
     right_pane: ?RightPane,
     wd_path: [:0]const u8,
+    keymap: KeyMap,
+    watchlist_dirty: bool,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -39,10 +81,13 @@ pub const State = struct {
         return .{
             .file_tree = filetree.State.init(),
             .inspector_state = inspector.State.init(),
+            .job_forrest_state = job.JobForrest.init(),
             .watchlist_state = try watchlist.State.init(alloc),
             .focus = .left,
             .right_pane = null,
             .wd_path = wd_path,
+            .keymap = KeyMap.init(),
+            .watchlist_dirty = false,
         };
     }
 
@@ -53,80 +98,85 @@ pub const State = struct {
         alloc.free(self.wd_path);
     }
 
-    pub fn apply(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64, action: Action) void {
+    pub fn apply(self: *State, alloc: std.mem.Allocator, io: std.Io, action: Action) void {
         switch (action) {
-            .cursor_up => self.applyCursorUp(alloc, io, time),
-            .cursor_down => self.applyCursorDown(alloc, io, time),
-            .cursor_left => self.applyCursorLeft(alloc, io, time),
-            .cursor_right => self.applyCursorRight(alloc, io, time),
+            .cursor_up => self.applyCursorUp(alloc, io),
+            .cursor_down => self.applyCursorDown(alloc, io),
+            .cursor_left => self.applyCursorLeft(alloc, io),
+            .cursor_right => self.applyCursorRight(alloc, io),
             .cursor_toggle => self.applyCursorToggle(alloc),
             .toggle_watchlist => self.applyToggleWatchlist(alloc),
-            .show_inspector => self.applyShowInspector(alloc, io, time),
+            .show_inspector => self.applyShowInspector(alloc, io),
             .show_watchlist => self.applyShowWatchlist(),
+            .show_jobs => self.applyShowJobs(),
             .focus_tree => self.focus = .left,
-            .selection_changed => self.applySelectionChanged(alloc, io, time),
-            .update_fs => |fs| self.applyUpdateFS(alloc, io, time, fs),
+            .selection_changed => self.applySelectionChanged(alloc, io),
+            .update_fs => |fs| self.applyUpdateFS(alloc, io, fs),
         }
     }
 
-    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64, fs: wantfs.FS) void {
+    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, fs: wantfs.FS) void {
         defer freeFS(alloc, fs);
         self.file_tree.replaceFromFS(alloc, fs) catch return;
-        self.applySelectionChanged(alloc, io, time);
+        self.applySelectionChanged(alloc, io);
     }
 
-    fn applyCursorUp(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
+    fn applyCursorUp(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
                 _ = self.file_tree.cursorUp();
-                self.applySelectionChanged(alloc, io, time);
+                self.applySelectionChanged(alloc, io);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorUp(),
                 .watchlist => self.watchlist_state.cursorUp(),
+                .jobs => self.job_forrest_state.apply(.cursor_up),
             },
         }
     }
 
-    fn applyCursorDown(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
+    fn applyCursorDown(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
                 _ = self.file_tree.cursorDown();
-                self.applySelectionChanged(alloc, io, time);
+                self.applySelectionChanged(alloc, io);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorDown(),
                 .watchlist => self.watchlist_state.cursorDown(),
+                .jobs => self.job_forrest_state.apply(.cursor_down),
             },
         }
     }
 
-    fn applyCursorLeft(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
+    fn applyCursorLeft(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
                 if (self.file_tree.cursorLeft()) |_| {
                     self.file_tree.rebuildVisible(alloc) catch {};
-                    self.applySelectionChanged(alloc, io, time);
+                    self.applySelectionChanged(alloc, io);
                 }
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorLeft(),
                 .watchlist => self.watchlist_state.cursorLeft(),
+                .jobs => self.job_forrest_state.apply(.cursor_left),
             },
         }
     }
 
-    fn applyCursorRight(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
+    fn applyCursorRight(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
                 if (self.file_tree.cursorRight()) |_| {
                     self.file_tree.rebuildVisible(alloc) catch {};
-                    self.applySelectionChanged(alloc, io, time);
+                    self.applySelectionChanged(alloc, io);
                 }
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorRight(),
                 .watchlist => self.watchlist_state.cursorRight(),
+                .jobs => self.job_forrest_state.apply(.cursor_right),
             },
         }
     }
@@ -137,6 +187,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorToggle(),
                 .watchlist => self.watchlist_state.cursorToggle(),
+                .jobs => self.job_forrest_state.apply(.cursor_toggle),
             },
         }
     }
@@ -144,12 +195,70 @@ pub const State = struct {
     fn applyToggleWatchlist(self: *State, alloc: std.mem.Allocator) void {
         const rel = self.file_tree.currentSelectedPath() orelse return;
         self.watchlist_state.toggle(alloc, rel);
+        self.file_tree.toggleWatchlist(alloc);
+        self.watchlist_dirty = true;
     }
 
-    fn applyShowInspector(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
+    pub fn takeWatchlistDirty(self: *State) bool {
+        const was_dirty = self.watchlist_dirty;
+        self.watchlist_dirty = false;
+        return was_dirty;
+    }
+
+    pub const OwnedPipelineQuery = struct {
+        query: wantfs.PathSet,
+        paths: [][]u8,
+        children: []wantfs.PathSet,
+
+        pub fn deinit(self: *OwnedPipelineQuery, alloc: std.mem.Allocator) void {
+            for (self.paths) |p| alloc.free(p);
+            alloc.free(self.paths);
+            alloc.free(self.children);
+            self.* = undefined;
+        }
+    };
+
+    pub fn buildPipelineQuery(self: *const State, alloc: std.mem.Allocator) !OwnedPipelineQuery {
+        const n = self.watchlist_state.paths.items.len;
+
+        var owned_paths = try alloc.alloc([]u8, n);
+        errdefer alloc.free(owned_paths);
+        var i: usize = 0;
+        errdefer {
+            var j: usize = 0;
+            while (j < i) : (j += 1) alloc.free(owned_paths[j]);
+        }
+
+        for (self.watchlist_state.paths.items) |p| {
+            owned_paths[i] = try alloc.dupe(u8, p);
+            i += 1;
+        }
+
+        var children = try alloc.alloc(wantfs.PathSet, 0);
+        var query: wantfs.PathSet = .empty;
+        if (n == 1) {
+            query = .{ .unit = owned_paths[0] };
+        } else if (n > 1) {
+            alloc.free(children);
+            children = try alloc.alloc(wantfs.PathSet, n);
+            errdefer alloc.free(children);
+            for (owned_paths, 0..) |p, idx| {
+                children[idx] = .{ .unit = p };
+            }
+            query = .{ .OR = children };
+        }
+
+        return .{
+            .query = query,
+            .paths = owned_paths,
+            .children = children,
+        };
+    }
+
+    fn applyShowInspector(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         self.right_pane = .inspector;
         self.focus = .right;
-        self.applySelectionChanged(alloc, io, time);
+        self.applySelectionChanged(alloc, io);
     }
 
     fn applyShowWatchlist(self: *State) void {
@@ -157,31 +266,35 @@ pub const State = struct {
         self.focus = .right;
     }
 
-    fn applySelectionChanged(self: *State, alloc: std.mem.Allocator, io: std.Io, time: f64) void {
+    fn applyShowJobs(self: *State) void {
+        self.right_pane = .jobs;
+        self.focus = .right;
+    }
+
+    fn applySelectionChanged(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         const rel = self.file_tree.currentSelectedPath();
-        self.inspector_state.changePath(alloc, io, time, self.wd_path, rel);
+        const info = self.file_tree.currentSelectedInfo();
+        self.inspector_state.changePath(alloc, io, self.wd_path, rel, info);
     }
 
     pub fn render(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         const ctx = framectx.FrameCtx.init();
 
-        self.inspector_state.update(alloc, c.ImGui_GetTime());
-        self.file_tree.watchlist_check = watchlistCheckFn;
-        self.file_tree.watchlist_ctx = @ptrCast(&self.watchlist_state);
+        self.inspector_state.update(alloc);
 
         c.ImGui_TextUnformatted(self.wd_path.ptr);
         c.ImGui_Separator();
 
-        const now = c.ImGui_GetTime();
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_UpArrow, true)) self.apply(alloc, io, now, .cursor_up);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_DownArrow, true)) self.apply(alloc, io, now, .cursor_down);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_LeftArrow, false)) self.apply(alloc, io, now, .cursor_left);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_RightArrow, false)) self.apply(alloc, io, now, .cursor_right);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Space, false)) self.apply(alloc, io, now, .cursor_toggle);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_I, false)) self.apply(alloc, io, now, .show_inspector);
-        if (c.ImGui_IsKeyChordPressed(c.ImGuiKey_W)) self.apply(alloc, io, now, .toggle_watchlist);
-        if (c.ImGui_IsKeyChordPressed(c.ImGuiMod_Ctrl | c.ImGuiKey_W)) self.apply(alloc, io, now, .show_watchlist);
-        if (c.ImGui_IsKeyPressedEx(c.ImGuiKey_Escape, false)) self.apply(alloc, io, now, .focus_tree);
+        if (ctx.isKeyPressed(self.keymap.cursor_up_key, true)) self.apply(alloc, io, .cursor_up);
+        if (ctx.isKeyPressed(self.keymap.cursor_down_key, true)) self.apply(alloc, io, .cursor_down);
+        if (ctx.isKeyPressed(self.keymap.cursor_left_key, false)) self.apply(alloc, io, .cursor_left);
+        if (ctx.isKeyPressed(self.keymap.cursor_right_key, false)) self.apply(alloc, io, .cursor_right);
+        if (ctx.isKeyPressed(self.keymap.cursor_toggle_key, false)) self.apply(alloc, io, .cursor_toggle);
+        if (ctx.isKeyPressed(self.keymap.show_inspector_key, false)) self.apply(alloc, io, .show_inspector);
+        if (ctx.isChordPressed(self.keymap.toggle_watchlist_chord)) self.apply(alloc, io, .toggle_watchlist);
+        if (ctx.isChordPressed(self.keymap.show_watchlist_chord)) self.apply(alloc, io, .show_watchlist);
+        if (ctx.isChordPressed(self.keymap.show_jobs_chord)) self.apply(alloc, io, .show_jobs);
+        if (ctx.isKeyPressed(self.keymap.focus_tree_key, false)) self.apply(alloc, io, .focus_tree);
 
         self.draw(alloc, io, ctx);
     }
@@ -195,14 +308,16 @@ pub const State = struct {
             .{ .x = 0.08, .y = 0.08, .z = 0.12, .w = 1.0 };
 
         c.ImGui_PushStyleColorImVec4(c.ImGuiCol_Border, tree_border);
-        if (c.ImGui_BeginChild("tree", .{ .x = self.file_tree.content_width, .y = 0 }, c.ImGuiChildFlags_Borders, c.ImGuiWindowFlags_NoScrollbar)) {
+        const tree_width = @max(filetree_min_width, self.file_tree.content_width);
+        if (c.ImGui_BeginChild("tree", .{ .x = tree_width, .y = 0 }, c.ImGuiChildFlags_Borders, c.ImGuiWindowFlags_NoScrollbar)) {
             defer c.ImGui_EndChild();
             const pos = c.ImGui_GetWindowPos();
-            const tree_ctx = ctx.transform(pos);
+            const size = c.ImGui_GetWindowSize();
+            const tree_ctx = ctx.transformSized(pos, size);
 
             const line_h = c.ImGui_GetTextLineHeight();
             var i: usize = 0;
-            const prev_sel = self.file_tree.selected;
+            const prev_sel = self.file_tree.active;
             while (i < self.file_tree.visible.items.len) : (i += 1) {
                 const r = framectx.Region{ .x = 0, .y = @as(f32, @floatFromInt(i)) * line_h, .w = 1, .h = line_h };
                 if (tree_ctx.mouseIn(r)) {
@@ -213,11 +328,21 @@ pub const State = struct {
                     self.focus = .left;
                 }
             }
-            if (prev_sel != self.file_tree.selected) {
-                self.apply(alloc, io, c.ImGui_GetTime(), .selection_changed);
+            if (prev_sel != self.file_tree.active) {
+                self.apply(alloc, io, .selection_changed);
             }
 
             self.file_tree.content_width = self.file_tree.draw(tree_ctx);
+
+            if (self.focus != .left) {
+                const wm_region = framectx.Region{
+                    .x = 0,
+                    .y = size.y * 0.75,
+                    .w = size.x,
+                    .h = size.y * 0.25,
+                };
+                drawPaneWatermark(tree_ctx, wm_region, "Press ESC to focus tree", alpha);
+            }
         }
         c.ImGui_PopStyleColor();
 
@@ -233,27 +358,75 @@ pub const State = struct {
             defer c.ImGui_EndChild();
             const pos = c.ImGui_GetWindowPos();
             const size = c.ImGui_GetWindowSize();
-            const right_ctx = ctx.transform(pos);
+            const right_ctx = ctx.transformSized(pos, size);
 
             if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.draw(right_ctx),
                 .watchlist => self.watchlist_state.draw(right_ctx),
-            } else {
-                const half_h = size.y * 0.5;
-                const r = framectx.Region{ .x = 0, .y = 0, .w = size.x, .h = half_h };
-                const r2 = framectx.Region{ .x = 0, .y = half_h, .w = size.x, .h = half_h };
-                watermark.draw(right_ctx, r, "Press i to inspect", alpha);
-                watermark.draw(right_ctx, r2, "Press CTRL+W to watch", alpha);
+                .jobs => self.job_forrest_state.draw(right_ctx),
+            };
+
+            if (self.focus != .right) {
+                const wm_region = framectx.Region{
+                    .x = 0,
+                    .y = size.y * 0.75,
+                    .w = size.x,
+                    .h = size.y * 0.25,
+                };
+                var watermark_buf: [256]u8 = undefined;
+                const watermark = std.fmt.bufPrint(
+                    &watermark_buf,
+                    "Press {s} to inspect\nPress {s} to watch\nPress {s} for jobs",
+                    .{
+                        self.keymap.show_inspector_label,
+                        self.keymap.show_watchlist_label,
+                        self.keymap.show_jobs_label,
+                    },
+                ) catch "";
+                drawPaneWatermark(right_ctx, wm_region, watermark, alpha);
             }
         }
         c.ImGui_PopStyleColor();
     }
-
-    fn watchlistCheckFn(ctx: *anyopaque, path: []const u8) bool {
-        const ws: *watchlist.State = @ptrCast(@alignCast(ctx));
-        return ws.contains(path);
-    }
 };
+
+fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u8, alpha: f32) void {
+    ctx.setFontScale(2.0);
+    defer ctx.setFontScale(1.0);
+
+    const line_h = ctx.lineHeight();
+    const line_gap = line_h * 0.4;
+
+    var line_count: usize = 0;
+    var max_w: f32 = 0;
+    var pass1 = std.mem.splitScalar(u8, text, '\n');
+    while (pass1.next()) |line| {
+        var line_buf: [256]u8 = undefined;
+        const n = @min(line.len, line_buf.len - 1);
+        @memcpy(line_buf[0..n], line[0..n]);
+        line_buf[n] = 0;
+        const size = ctx.textSize(@ptrCast(&line_buf));
+        if (size.x > max_w) max_w = size.x;
+        line_count += 1;
+    }
+    if (line_count == 0) return;
+
+    const total_h = @as(f32, @floatFromInt(line_count)) * line_h +
+        @as(f32, @floatFromInt(line_count - 1)) * line_gap;
+    var y = r.y + (r.h - total_h) * 0.5;
+
+    var pass2 = std.mem.splitScalar(u8, text, '\n');
+    while (pass2.next()) |line| {
+        var line_buf: [256]u8 = undefined;
+        const n = @min(line.len, line_buf.len - 1);
+        @memcpy(line_buf[0..n], line[0..n]);
+        line_buf[n] = 0;
+        const size = ctx.textSize(@ptrCast(&line_buf));
+        const x = r.x + (r.w - size.x) * 0.5;
+        ctx.textAlpha(x, y, @ptrCast(&line_buf), alpha);
+        y += line_h + line_gap;
+    }
+}
 
 fn freeFS(alloc: std.mem.Allocator, fs: wantfs.FS) void {
     for (fs.entries) |entry| {

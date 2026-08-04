@@ -59,7 +59,7 @@ pub const RW = struct {
         return self.existsFn(self.ptr, cids);
     }
 
-    pub fn asRO(self: RW) RO {
+    pub fn ro(self: RW) RO {
         return RO{
             .ptr = self.ptr,
             .getFn = self.getFn,
@@ -68,7 +68,7 @@ pub const RW = struct {
         };
     }
 
-    pub fn asWO(self: RW) WO {
+    pub fn wo(self: RW) WO {
         return WO{
             .ptr = self.ptr,
             .postFn = self.postFn,

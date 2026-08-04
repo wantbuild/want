@@ -1,4 +1,5 @@
 const std = @import("std");
+const ordered = @import("ordered");
 const framectx = @import("../framectx.zig");
 const wantfs = @import("../../wantfs.zig");
 
@@ -6,11 +7,66 @@ const Children = std.ArrayListUnmanaged(*Node);
 const NodeList = std.ArrayListUnmanaged(*Node);
 
 pub const EntryKind = enum { file, dir };
+pub const SelectionInfo = struct {
+    mode: u32,
+    is_dir: bool,
+};
+
+fn pathCompare(a: wantfs.Path, b: wantfs.Path) std.math.Order {
+    return std.mem.order(u8, a, b);
+}
+
+const PathTree = ordered.RedBlackTreeSet(wantfs.Path, pathCompare);
+
+pub const PathSet = struct {
+    tree: ?PathTree = null,
+
+    pub fn deinit(self: *PathSet, allocator: std.mem.Allocator) void {
+        if (self.tree) |*t| {
+            var it = t.iterator() catch {
+                t.deinit();
+                self.tree = null;
+                return;
+            };
+            defer it.deinit();
+            while ((it.next() catch null)) |path| {
+                allocator.free(path);
+            }
+            t.deinit();
+            self.tree = null;
+        }
+    }
+
+    pub fn contains(self: *const PathSet, path: wantfs.Path) bool {
+        if (self.tree) |*t| {
+            return t.contains(path);
+        }
+        return false;
+    }
+
+    pub fn toggle(self: *PathSet, allocator: std.mem.Allocator, path: wantfs.Path) void {
+        if (self.tree) |*t| {
+            if (t.remove(path)) |removed| {
+                allocator.free(removed);
+                return;
+            }
+        }
+
+        const duped = allocator.dupe(u8, path) catch return;
+        errdefer allocator.free(duped);
+
+        if (self.tree == null) {
+            self.tree = PathTree.init(allocator);
+        }
+        self.tree.?.put(duped) catch {};
+    }
+};
 
 pub const Node = struct {
     name: []const u8,
     rel_path: []const u8,
     kind: EntryKind,
+    mode: u32,
     expanded: bool,
     children: Children,
     parent: ?*Node,
@@ -18,29 +74,26 @@ pub const Node = struct {
 
 pub const State = struct {
     root: ?*Node,
-    selected: ?*Node,
+    active: ?*Node,
     visible: NodeList,
     content_width: f32,
-    watchlist_check: ?*const fn (*anyopaque, []const u8) bool,
-    watchlist_ctx: ?*anyopaque,
-    selected_paths: std.StringHashMapUnmanaged(void),
+    watchlist: PathSet,
+    selected: PathSet,
 
     pub fn init() State {
         return .{
             .root = null,
-            .selected = null,
+            .active = null,
             .visible = .empty,
             .content_width = 0,
-            .watchlist_check = null,
-            .watchlist_ctx = null,
-            .selected_paths = .{},
+            .watchlist = .{},
+            .selected = .{},
         };
     }
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
-        var it = self.selected_paths.keyIterator();
-        while (it.next()) |key| allocator.free(key.*);
-        self.selected_paths.deinit(allocator);
+        self.watchlist.deinit(allocator);
+        self.selected.deinit(allocator);
         self.visible.deinit(allocator);
         if (self.root) |root| freeNode(allocator, root);
         self.* = undefined;
@@ -64,7 +117,7 @@ pub const State = struct {
             switch (entry.value) {
                 .info => |info| {
                     const kind: EntryKind = if ((info.mode & 0o040000) != 0) .dir else .file;
-                    try insertEntry(root, allocator, entry.key.path, kind, &expanded);
+                    try insertEntry(root, allocator, entry.key.path, kind, info.mode, &expanded);
                 },
                 .extent => {},
             }
@@ -72,7 +125,7 @@ pub const State = struct {
 
         for (fs.entries) |entry| {
             if (entry.key.end_at == 0) continue;
-            try insertEntry(root, allocator, entry.key.path, .file, &expanded);
+            try insertEntry(root, allocator, entry.key.path, .file, 0o100644, &expanded);
         }
 
         sortChildren(root);
@@ -81,9 +134,9 @@ pub const State = struct {
         self.root = root;
 
         if (prev_selected) |p| {
-            self.selected = findNodeByPath(root, p) orelse root;
+            self.active = findNodeByPath(root, p) orelse root;
         } else {
-            self.selected = root;
+            self.active = root;
         }
 
         try self.rebuildVisible(allocator);
@@ -106,7 +159,7 @@ pub const State = struct {
     }
 
     fn selectedIndex(self: *const State) ?usize {
-        const sel = self.selected orelse return null;
+        const sel = self.active orelse return null;
         for (self.visible.items, 0..) |node, i| {
             if (node == sel) return i;
         }
@@ -123,13 +176,13 @@ pub const State = struct {
     }
 
     pub fn cursorUp(self: *State) ?[]const u8 {
-        if (self.selected == null and self.visible.items.len > 0) {
-            self.selected = self.visible.items[0];
+        if (self.active == null and self.visible.items.len > 0) {
+            self.active = self.visible.items[0];
             return self.currentSelectedPath();
         }
         if (self.selectedIndex()) |idx| {
             if (idx > 0) {
-                self.selected = self.visible.items[idx - 1];
+                self.active = self.visible.items[idx - 1];
                 return self.currentSelectedPath();
             }
         }
@@ -137,13 +190,13 @@ pub const State = struct {
     }
 
     pub fn cursorDown(self: *State) ?[]const u8 {
-        if (self.selected == null and self.visible.items.len > 0) {
-            self.selected = self.visible.items[0];
+        if (self.active == null and self.visible.items.len > 0) {
+            self.active = self.visible.items[0];
             return self.currentSelectedPath();
         }
         if (self.selectedIndex()) |idx| {
             if (idx + 1 < self.visible.items.len) {
-                self.selected = self.visible.items[idx + 1];
+                self.active = self.visible.items[idx + 1];
                 return self.currentSelectedPath();
             }
         }
@@ -151,26 +204,26 @@ pub const State = struct {
     }
 
     pub fn cursorLeft(self: *State) ?[]const u8 {
-        const sel = self.selected orelse return null;
+        const sel = self.active orelse return null;
         if (sel.kind == .dir and sel.expanded) {
             sel.expanded = false;
             return self.currentSelectedPath();
         }
         if (sel.parent) |p| {
-            self.selected = p;
+            self.active = p;
             return self.currentSelectedPath();
         }
         return null;
     }
 
     pub fn cursorRight(self: *State) ?[]const u8 {
-        const sel = self.selected orelse return null;
+        const sel = self.active orelse return null;
         if (sel.kind == .dir and !sel.expanded) {
             sel.expanded = true;
             return self.currentSelectedPath();
         }
         if (sel.kind == .dir and sel.children.items.len > 0) {
-            self.selected = sel.children.items[0];
+            self.active = sel.children.items[0];
             return self.currentSelectedPath();
         }
         return null;
@@ -178,27 +231,31 @@ pub const State = struct {
 
     pub fn cursorToggle(self: *State, allocator: std.mem.Allocator) void {
         const rel = self.currentSelectedPath() orelse return;
-        const result = self.selected_paths.getOrPutContext(allocator, rel, .{}) catch return;
-        if (result.found_existing) {
-            allocator.free(result.key_ptr.*);
-            _ = self.selected_paths.removeContext(rel, .{});
-            return;
-        }
-        result.key_ptr.* = allocator.dupe(u8, rel) catch {
-            _ = self.selected_paths.removeContext(rel, .{});
-            return;
-        };
+        self.selected.toggle(allocator, rel);
+    }
+
+    pub fn toggleWatchlist(self: *State, allocator: std.mem.Allocator) void {
+        const rel = self.currentSelectedPath() orelse return;
+        self.watchlist.toggle(allocator, rel);
     }
 
     pub fn setSelectedIndex(self: *State, idx: usize) void {
         if (idx < self.visible.items.len) {
-            self.selected = self.visible.items[idx];
+            self.active = self.visible.items[idx];
         }
     }
 
     pub fn currentSelectedPath(self: *const State) ?[]const u8 {
-        const node = self.selected orelse return null;
+        const node = self.active orelse return null;
         return node.rel_path;
+    }
+
+    pub fn currentSelectedInfo(self: *const State) ?SelectionInfo {
+        const node = self.active orelse return null;
+        return .{
+            .mode = node.mode,
+            .is_dir = node.kind == .dir,
+        };
     }
 
     pub fn draw(self: *const State, ctx: framectx.FrameCtx) f32 {
@@ -211,15 +268,12 @@ pub const State = struct {
         var max_w: f32 = 0;
         var label_buf: [2048]u8 = undefined;
         for (self.visible.items, 0..) |node, i| {
-            const is_selected = if (self.selected) |s| s == node else false;
+            const is_selected = if (self.active) |s| s == node else false;
             const depth = nodeDepth(node);
             const y = @as(f32, @floatFromInt(i)) * line_h;
 
-            const checked = node.rel_path.len > 0 and self.selected_paths.contains(node.rel_path);
-            const in_wl = if (self.watchlist_check) |check|
-                check(self.watchlist_ctx.?, node.rel_path)
-            else
-                false;
+            const checked = node.rel_path.len > 0 and self.selected.contains(node.rel_path);
+            const in_wl = node.rel_path.len > 0 and self.watchlist.contains(node.rel_path);
 
             const label = buildLabel(node, depth, &label_buf);
 
@@ -274,7 +328,7 @@ pub const State = struct {
         const col_w = font_size * 0.4;
 
         if (is_selected) {
-            ctx.rectFilled(0, y, self.content_width, line_h, ctx.color(framectx.Col.Header));
+            ctx.rectFilled(0, y, self.content_width + 4, line_h, ctx.color(framectx.Col.Header));
         }
 
         if (checked) {
@@ -323,6 +377,7 @@ fn createRootNode(allocator: std.mem.Allocator) !*Node {
         .name = try allocator.dupe(u8, "."),
         .rel_path = try allocator.dupe(u8, ""),
         .kind = .dir,
+        .mode = 0o040000,
         .expanded = true,
         .children = .empty,
         .parent = null,
@@ -363,7 +418,7 @@ fn sortChildren(node: *Node) void {
     }
 }
 
-fn insertEntry(root: *Node, allocator: std.mem.Allocator, rel_path: []const u8, kind: EntryKind, expanded: *const std.StringHashMapUnmanaged(void)) !void {
+fn insertEntry(root: *Node, allocator: std.mem.Allocator, rel_path: []const u8, kind: EntryKind, mode: u32, expanded: *const std.StringHashMapUnmanaged(void)) !void {
     if (rel_path.len == 0) return;
 
     var parts = std.mem.splitScalar(u8, rel_path, '/');
@@ -390,6 +445,10 @@ fn insertEntry(root: *Node, allocator: std.mem.Allocator, rel_path: []const u8, 
 
         if (found) |child| {
             if (!is_last and child.kind != .dir) child.kind = .dir;
+            if (is_last) {
+                child.kind = kind;
+                child.mode = mode;
+            }
             current = child;
             continue;
         }
@@ -408,6 +467,7 @@ fn insertEntry(root: *Node, allocator: std.mem.Allocator, rel_path: []const u8, 
             .name = name,
             .rel_path = child_rel,
             .kind = node_kind,
+            .mode = if (is_last) mode else 0o040000,
             .expanded = expanded.contains(child_rel),
             .children = .empty,
             .parent = current,

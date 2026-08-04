@@ -1,58 +1,92 @@
 const std = @import("std");
 const framectx = @import("../framectx.zig");
+const filetree = @import("filetree.zig");
 const os = std.os;
 
 pub const State = struct {
     content: ?[]const u8,
     file_path: ?[:0]const u8,
     wd_path: []const u8,
-    pending_path: ?[:0]const u8,
-    pending_time: f64,
+    mode: ?u32,
+    is_dir: bool,
 
     pub fn init() State {
         return .{
             .content = null,
             .file_path = null,
             .wd_path = &.{},
-            .pending_path = null,
-            .pending_time = 0,
+            .mode = null,
+            .is_dir = false,
         };
     }
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
         if (self.content) |buf| allocator.free(buf);
         if (self.file_path) |p| allocator.free(p);
-        if (self.pending_path) |p| allocator.free(p);
     }
 
-    pub fn changePath(self: *State, allocator: std.mem.Allocator, io: std.Io, time: f64, wd_path: []const u8, rel_path: ?[]const u8) void {
+    pub fn changePath(self: *State, allocator: std.mem.Allocator, io: std.Io, wd_path: []const u8, rel_path: ?[]const u8, info: ?filetree.SelectionInfo) void {
         _ = io;
         self.wd_path = wd_path;
-        const p = rel_path orelse return;
-        if (self.pending_path) |prev| {
+        if (self.content) |buf| {
+            allocator.free(buf);
+            self.content = null;
+        }
+        self.mode = if (info) |i| i.mode else null;
+        self.is_dir = if (info) |i| i.is_dir else false;
+
+        const p = rel_path orelse {
+            if (self.file_path) |fp| {
+                allocator.free(fp);
+                self.file_path = null;
+            }
+            return;
+        };
+
+        if (self.file_path) |prev| {
             if (std.mem.eql(u8, prev, p)) return;
             allocator.free(prev);
+            self.file_path = null;
         }
-        self.pending_path = allocator.dupeZ(u8, p) catch return;
-        self.pending_time = time;
+
+        if (self.is_dir) {
+            self.file_path = allocator.dupeZ(u8, p) catch null;
+            return;
+        }
+
+        const rel = allocator.dupeZ(u8, p) catch return;
+        readFile(self, allocator, rel);
     }
 
-    pub fn update(self: *State, allocator: std.mem.Allocator, time: f64) void {
-        if (self.pending_path) |path| {
-            if (time - self.pending_time > 0.15 or self.content == null) {
-                self.pending_path = null;
-                readFile(self, allocator, path);
-            }
-        }
+    pub fn update(_: *State, _: std.mem.Allocator) void {
     }
 
     pub fn draw(self: *const State, ctx: framectx.FrameCtx) void {
+        var mode_buf: [64]u8 = undefined;
+        if (self.is_dir) {
+            if (self.mode) |mode| {
+                const txt = std.fmt.bufPrint(&mode_buf, "directory mode={o}", .{mode}) catch "directory";
+                ctx.text(0, 0, txt);
+            } else {
+                ctx.text(0, 0, "directory");
+            }
+            return;
+        }
         if (self.content) |buf| {
-            ctx.textEx(0, 0, buf);
-        } else if (self.pending_path != null) {
-            ctx.text(0, 0, "(loading)");
+            if (self.mode) |mode| {
+                const txt = std.fmt.bufPrint(&mode_buf, "file mode={o}", .{mode}) catch "file";
+                ctx.text(0, 0, txt);
+                ctx.textEx(0, ctx.lineHeight(), buf);
+            } else {
+                ctx.textEx(0, 0, buf);
+            }
         } else if (self.file_path != null) {
-            ctx.text(0, 0, "(binary or unreadable)");
+            if (self.mode) |mode| {
+                const txt = std.fmt.bufPrint(&mode_buf, "file mode={o} (binary or unreadable)", .{mode}) catch "(binary or unreadable)";
+                ctx.text(0, 0, txt);
+            } else {
+                ctx.text(0, 0, "(binary or unreadable)");
+            }
         } else {
             ctx.text(0, 0, "inspector");
         }

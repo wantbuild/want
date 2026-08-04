@@ -27,15 +27,12 @@ test "fs entries roundtrip through wire format" {
         },
     };
 
-    const fs = wantfs.FS{
-        .first = .{ .path = "", .end_at = 0 },
-        .entries = entries[0..],
-    };
+    const fs = wantfs.FS{ .entries = entries[0..] };
 
     const wire_entries = try allocator.alloc(wantfs.WireEntry, fs.entries.len);
     defer allocator.free(wire_entries);
 
-    var prev = fs.first;
+    var prev = wantfs.Key{ .path = "", .end_at = 0 };
     for (fs.entries, 0..) |entry, i| {
         wire_entries[i] = entry.to_wire(prev);
         prev = entry.key;

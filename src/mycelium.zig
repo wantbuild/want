@@ -182,3 +182,20 @@ pub fn load(T: type, ro: stores.RO, ref: Ref) !T {
     _ = try ro.get(ref.cid, &bytes);
     return @bitCast(bytes);
 }
+
+// marshalString takes a slice of bytes and converts it to
+// the canonical String type in Mycelium: List[Array[Bit, 8]]
+pub fn marshalString(wo: stores.WO, str: []const u8) !List {
+    const cid = try wo.post(str);
+    .{ .ref = .{ .cid = cid }, .len = str.len };
+}
+
+pub fn makeAnyType(T: type, s: stores.WO, x: T) AnyType {
+    _ = s;
+    _ = x;
+}
+
+pub fn makeAnyValue(T: type, s: stores.WO, x: T) AnyValue {
+    _ = s;
+    _ = x;
+}

@@ -2,6 +2,7 @@ const std = @import("std");
 const ordered = @import("ordered");
 const livefs = @import("livefs.zig");
 const mycelium = @import("../mycelium.zig");
+const stores = @import("../stores.zig");
 const wantfs = @import("../wantfs.zig");
 
 const compact_interval_ns = 200 * std.time.ns_per_ms;
@@ -346,6 +347,7 @@ pub const Snapshot = struct {
     txnfs: *TxnFS,
     gen: u64,
     generation: *Generation,
+    ro: stores.RO = undefined,
 
     pub fn deinit(self: *Snapshot) void {
         self.txnfs.releaseSnapshot(self.gen);
@@ -400,7 +402,6 @@ fn toWantFS(generation: *Generation, alloc: std.mem.Allocator) !wantfs.FS {
     }
 
     return .{
-        .first = .{ .path = "", .end_at = 0 },
         .entries = try entries.toOwnedSlice(alloc),
     };
 }
@@ -436,7 +437,6 @@ fn shouldIgnorePath(path: wantfs.Path) bool {
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (part.len == 0) continue;
-        if (std.mem.eql(u8, part, "WANT")) return true;
         if (std.mem.eql(u8, part, ".git")) return true;
         if (std.mem.eql(u8, part, "zig-out")) return true;
         if (std.mem.eql(u8, part, "zig-pkg")) return true;

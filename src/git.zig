@@ -1,61 +1,45 @@
 const std = @import("std");
-const os = std.os;
+const stores = @import("stores.zig");
 
-pub const Gitignore = struct {
-    patterns: [256][]const u8 = undefined,
-    patterns_len: usize = 0,
-    allocator: std.mem.Allocator,
+pub const WorkTree = struct {
+    alloc: std.mem.Allocator,
+    dir: std.io.Dir,
+    cached_ignore: ?CachedIgnore,
 
-    pub fn load(allocator: std.mem.Allocator, dir_path: []const u8) !Gitignore {
-        var list = Gitignore{
-            .allocator = allocator,
-        };
-        errdefer list.deinit();
+    const CachedIgnore = struct {
+        hash: stores.CID,
+        patterns: [][]const u8,
+    };
 
-        const gi_path = try std.fs.path.joinZ(allocator, &.{ dir_path, ".gitignore" });
-        defer allocator.free(gi_path);
-
-        const fd_raw = os.linux.open(gi_path.ptr, .{ .ACCMODE = .RDONLY }, 0);
-        if (@as(isize, @bitCast(fd_raw)) < 0) return list;
-        defer _ = os.linux.close(@intCast(fd_raw));
-
-        const content = try allocator.alloc(u8, 1 << 20);
-        defer allocator.free(content);
-        const n = os.linux.read(@intCast(fd_raw), content.ptr, content.len);
-        if (@as(isize, @bitCast(n)) < 0) return list;
-        const actual = content[0..n];
-
-        var lines = std.mem.splitScalar(u8, actual, '\n');
-        while (lines.next()) |line| {
-            const trimmed = std.mem.trim(u8, line, " \r");
-            if (trimmed.len == 0 or trimmed[0] == '#') continue;
-            const duped = try allocator.dupe(u8, trimmed);
-            list.patterns[list.patterns_len] = duped;
-            list.patterns_len += 1;
-        }
-
-        return list;
+    pub fn init(alloc: std.mem.Allocator, dir: std.io.Dir) WorkTree {
+        return .{ .alloc = alloc, .dir = dir };
     }
 
-    pub fn deinit(self: *Gitignore) void {
-        for (self.patterns[0..self.patterns_len]) |p| self.allocator.free(p);
+    pub fn is_ignored(self: *WorkTree, io: std.Io, x: []const u8) !bool {
+        if (!self.cached_ignore) {
+            const cign = try load_ignore(self, io);
+            self.cached_ignore = cign;
+        }
+        for (self.cached_ignore.patterns) |pat| {
+            matches(pat, x);
+        }
+        return;
     }
 
-    pub fn matches(self: *const Gitignore, path: []const u8) bool {
-        for (self.patterns[0..self.patterns_len]) |pattern| {
-            if (matchPattern(path, pattern)) return true;
-        }
-        return false;
+    pub fn set_ignore(self: WorkTree, filedata: []const u8) void {
+        // TODO: need to parse patterns.
+        self.cached_ignore = .{ .hash = stores.hash(filedata) };
+    }
+
+    // load_ignore loads the ignore patters from a .gitignore file
+    // if the file does not exist, then, an empty file is assumed.
+    fn load_ignore(self: *WorkTree, io: std.Io) !CachedIgnore {
+        const f = try io.dirOpenFile(self.dir, .{});
+        defer f.close();
     }
 };
 
-fn matchPattern(path: []const u8, pattern: []const u8) bool {
-    if (std.mem.endsWith(u8, pattern, "/")) {
-        return std.mem.startsWith(u8, path, pattern);
-    }
-    if (std.mem.startsWith(u8, pattern, "*.")) {
-        const ext = pattern[1..];
-        return std.mem.endsWith(u8, path, ext);
-    }
-    return std.mem.eql(u8, path, pattern);
+pub fn matches(pat: []const u8, x: []const u8) bool {
+    _ = pat;
+    _ = x;
 }

@@ -6,4 +6,5 @@ test {
     _ = @import("mycelium_test.zig");
     _ = @import("wantfs_test.zig");
     _ = @import("ui/ui.zig");
+    _ = @import("main.zig");
 }

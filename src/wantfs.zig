@@ -123,14 +123,20 @@ pub const WireEntry = struct {
     }
 
     // unmarshal parses the WireEntry from bytes.
-    pub fn unmarshal(buf: []const u8) !WireEntry {
+    pub fn unmarshal(self: *const WireEntry, buf: []const u8) !WireEntry {
         _ = buf;
+        _ = self;
         return error.NotImplemented;
     }
 
-    pub fn marshal(buf: []u8) !u32 {
+    pub fn marshal(self: *const WireEntry, buf: []u8) !u32 {
         _ = buf;
+        _ = self;
         return error.NotImplemented;
+    }
+
+    pub fn size(self: *const WireEntry) u32 {
+        _ = self;
     }
 };
 
@@ -140,13 +146,49 @@ pub const Segment = struct {
     entries: []const Entry,
 
     // read_file reads the contents of a file starting at offset.
-    pub fn read_file(self: Segment, p: Path, offset: u64, buf: []u8) !u32 {
+    pub fn read_file(self: Segment, ro: stores.RO, p: Path, offset: u64, buf: []u8) !u32 {
         _ = self;
         _ = p;
         _ = offset;
         _ = buf;
+        _ = ro;
         return error.NotImplemented;
     }
 };
 
-pub const FS = Segment;
+// FS is like a Segment except the first Key is always the root.
+pub const FS = struct {
+    entries: []const Entry,
+};
+
+// PathSet is an expression referring to a set of paths.
+pub const PathSet = union(enum) {
+    empty,
+    unit: Path,
+    prefix: Path,
+    suffix: Path,
+    NOT: *const PathSet,
+    AND: []const PathSet,
+    OR: []const PathSet,
+
+    pub fn matches(self: PathSet, x: Path) bool {
+        switch (self) {
+            .unit => |p| std.mem.eql(u8, p, x),
+            .prefix => |p| x.len >= p.len and std.mem.startsWith(u8, x, p),
+            .suffix => |p| x.len >= p.len and std.mem.endsWith(u8, x, p),
+            .NOT => |child| !child.matches(x),
+            .AND => |children| {
+                for (children) |child| {
+                    if (!child.matches(x)) return false;
+                }
+                return true;
+            },
+            .OR => |children| {
+                for (children) |child| {
+                    if (child.matches(x)) return true;
+                }
+                return false;
+            },
+        }
+    }
+};

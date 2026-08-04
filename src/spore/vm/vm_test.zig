@@ -32,7 +32,7 @@ fn testLiteral() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{42};
     const cid = try mem.rw().post(&data);
@@ -49,7 +49,7 @@ fn testEval() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{42};
     const cid = try mem.rw().post(&data);
@@ -66,7 +66,7 @@ fn testEvalEval() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{42};
     const cid = try mem.rw().post(&data);
@@ -84,7 +84,7 @@ fn testLoad() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{ 0xEF, 0xBE, 0xAD, 0xDE };
     const cid = try mem.rw().post(&data);
@@ -100,7 +100,7 @@ fn testPost() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{42};
     const cid = try mem.rw().post(&data);
@@ -118,13 +118,13 @@ fn testApply() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{42};
     const lit_cid = try mem.rw().post(&data);
 
     const proc_output_type: myc.AnyType = .{ .type2 = .{ .code = .Lazy, .data = 42 }, .ref = .{ .cid = 0 } };
-    const proc_ref = try myc.post(myc.AnyType, mem.rw().asWO(), proc_output_type);
+    const proc_ref = try myc.post(myc.AnyType, mem.rw().wo(), proc_output_type);
 
     var vm_state = vm.VM.init(allocator);
     defer vm_state.deinit();
@@ -139,13 +139,13 @@ fn testCraft() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{42};
     const lit_cid = try mem.rw().post(&data);
 
     const lazy_any_type: myc.AnyType = .{ .type2 = .{ .code = .Lazy, .data = 0 }, .ref = .{ .cid = 0 } };
-    const type_ref = try myc.post(myc.AnyType, mem.rw().asWO(), lazy_any_type);
+    const type_ref = try myc.post(myc.AnyType, mem.rw().wo(), lazy_any_type);
 
     var vm_state = vm.VM.init(allocator);
     defer vm_state.deinit();
@@ -165,7 +165,7 @@ fn testInteract() !void {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
-    const ro = mem.rw().asRO();
+    const ro = mem.rw().ro();
 
     const data = [_]u8{42};
     const cid = try mem.rw().post(&data);

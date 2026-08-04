@@ -63,19 +63,4 @@ pub fn build(bsys: *sys.System, io: std.Io, dir: std.Io.Dir) !void {
     try stdout_writer.writeAll("Imported FS:\n");
     try sys.printFS(stdout_writer, fs);
     try stdout_writer.flush();
-
-    const modfile = try bsys.importModfile(dir);
-    const task: sys.Task = .{ .BuildModule = .{
-        .fs = fs,
-        .modfile = modfile,
-    } };
-    const built_any = try bsys.spawn_root(task);
-    const built: *const @import("exec/wantvm.zig").Module = @ptrCast(&built_any);
-
-    try stdout_writer.writeAll("Built Module:\n");
-    try sys.printFS(stdout_writer, built.fs);
-    try stdout_writer.writeAll("ModuleFile:\n");
-    try stdout_writer.writeAll(built.modfile.source);
-    try stdout_writer.writeByte('\n');
-    try stdout_writer.flush();
 }

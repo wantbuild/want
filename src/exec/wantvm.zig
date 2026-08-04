@@ -1,5 +1,8 @@
 const std = @import("std");
 const wantfs = @import("../wantfs.zig");
+const sys = @import("../sys/sys.zig");
+const stores = @import("../stores.zig");
+const myc = @import("../mycelium.zig");
 
 pub const ModuleFile = struct {
     source: []const u8,
@@ -17,15 +20,13 @@ pub const BuildModuleTask = struct {
     modfile: ModuleFile,
 };
 
-pub const Task = union(enum) {
-    BuildModule: BuildModuleTask,
-};
+pub const Task = sys.Task;
 
 pub const Executor = struct {
-    pub fn exec(self: *Executor, ctx: anytype, dst: *anyopaque) !void {
+    pub fn exec(self: *Executor, ro: stores.RO, task: Task) !myc.AnyValue {
         _ = self;
-        _ = ctx;
-        _ = dst;
+        _ = task;
+        _ = ro;
         return error.NotImplemented;
     }
 };
