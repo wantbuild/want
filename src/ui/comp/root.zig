@@ -3,6 +3,7 @@ const c = @import("c");
 const filetree = @import("filetree.zig");
 const inspector = @import("inspector.zig");
 const job = @import("job.zig");
+const output = @import("output.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
 const wantfs = @import("../../wantfs.zig");
@@ -18,12 +19,12 @@ pub const KeyMap = struct {
     cursor_toggle_key: c.ImGuiKey,
     show_inspector_key: c.ImGuiKey,
     toggle_watchlist_chord: c.ImGuiKeyChord,
-    show_watchlist_chord: c.ImGuiKeyChord,
+    show_output_chord: c.ImGuiKeyChord,
     show_jobs_chord: c.ImGuiKeyChord,
     focus_tree_key: c.ImGuiKey,
 
     show_inspector_label: []const u8,
-    show_watchlist_label: []const u8,
+    show_output_label: []const u8,
     show_jobs_label: []const u8,
 
     pub fn init() KeyMap {
@@ -35,12 +36,12 @@ pub const KeyMap = struct {
             .cursor_toggle_key = c.ImGuiKey_Space,
             .show_inspector_key = c.ImGuiKey_I,
             .toggle_watchlist_chord = c.ImGuiKey_W,
-            .show_watchlist_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_W,
+            .show_output_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_O,
             .show_jobs_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_J,
             .focus_tree_key = c.ImGuiKey_Escape,
 
             .show_inspector_label = "i",
-            .show_watchlist_label = "CTRL+W",
+            .show_output_label = "CTRL+O",
             .show_jobs_label = "CTRL+J",
         };
     }
@@ -54,7 +55,7 @@ pub const UserInput = union(enum) {
     cursor_toggle,
     toggle_watchlist,
     show_inspector,
-    show_watchlist,
+    show_output,
     show_jobs,
     focus_tree,
     selection_changed,
@@ -62,13 +63,14 @@ pub const UserInput = union(enum) {
 };
 
 pub const Focus = enum { left, right };
-pub const RightPane = enum { inspector, watchlist, jobs };
+pub const RightPane = enum { inspector, output, jobs };
 
 pub const State = struct {
     file_tree: filetree.State,
     inspector_state: inspector.State,
     job_forrest_state: job.JobForrest,
     watchlist_state: watchlist.State,
+    output_state: output,
     focus: Focus,
     right_pane: ?RightPane,
     wd_path: [:0]const u8,
@@ -96,6 +98,7 @@ pub const State = struct {
             .inspector_state = inspector.State.init(),
             .job_forrest_state = job.JobForrest.init(),
             .watchlist_state = try watchlist.State.init(alloc),
+            .output_state = .{},
             .focus = .left,
             .right_pane = null,
             .wd_path = wd_path,
@@ -127,7 +130,7 @@ pub const State = struct {
             .cursor_toggle => self.applyCursorToggle(alloc),
             .toggle_watchlist => self.applyToggleWatchlist(alloc),
             .show_inspector => self.applyShowInspector(alloc, io),
-            .show_watchlist => self.applyShowWatchlist(),
+            .show_output => self.applyShowOutput(),
             .show_jobs => self.applyShowJobs(),
             .focus_tree => self.focus = .left,
             .selection_changed => self.applySelectionChanged(alloc, io),
@@ -149,7 +152,7 @@ pub const State = struct {
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorUp(),
-                .watchlist => self.watchlist_state.cursorUp(),
+                .output => {},
                 .jobs => self.job_forrest_state.apply(.cursor_up),
             },
         }
@@ -163,7 +166,7 @@ pub const State = struct {
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorDown(),
-                .watchlist => self.watchlist_state.cursorDown(),
+                .output => {},
                 .jobs => self.job_forrest_state.apply(.cursor_down),
             },
         }
@@ -179,7 +182,7 @@ pub const State = struct {
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorLeft(),
-                .watchlist => self.watchlist_state.cursorLeft(),
+                .output => {},
                 .jobs => self.job_forrest_state.apply(.cursor_left),
             },
         }
@@ -195,7 +198,7 @@ pub const State = struct {
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorRight(),
-                .watchlist => self.watchlist_state.cursorRight(),
+                .output => {},
                 .jobs => self.job_forrest_state.apply(.cursor_right),
             },
         }
@@ -206,7 +209,7 @@ pub const State = struct {
             .left => self.file_tree.cursorToggle(alloc),
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorToggle(),
-                .watchlist => self.watchlist_state.cursorToggle(),
+                .output => {},
                 .jobs => self.job_forrest_state.apply(.cursor_toggle),
             },
         }
@@ -240,32 +243,40 @@ pub const State = struct {
     };
 
     pub fn buildPipelineQuery(self: *const State, alloc: std.mem.Allocator) !OwnedPipelineQuery {
-        const n = self.watchlist_state.paths.items.len;
-
-        var owned_paths = try alloc.alloc([]u8, n);
-        errdefer alloc.free(owned_paths);
-        var i: usize = 0;
+        var owned_paths_list = std.ArrayList([]u8).empty;
         errdefer {
-            var j: usize = 0;
-            while (j < i) : (j += 1) alloc.free(owned_paths[j]);
+            for (owned_paths_list.items) |p| alloc.free(p);
+            owned_paths_list.deinit(alloc);
         }
+
+        var children_list = std.ArrayList(wantfs.PathSet).empty;
+        errdefer children_list.deinit(alloc);
 
         for (self.watchlist_state.paths.items) |p| {
-            owned_paths[i] = try alloc.dupe(u8, p);
-            i += 1;
+            const unit_path = try alloc.dupe(u8, p);
+            try owned_paths_list.append(alloc, unit_path);
+            try children_list.append(alloc, .{ .unit = unit_path });
+
+            if (self.file_tree.pathIsDir(p)) {
+                const prefix_path = try std.fmt.allocPrint(alloc, "{s}/", .{p});
+                try owned_paths_list.append(alloc, prefix_path);
+                try children_list.append(alloc, .{ .prefix = prefix_path });
+            }
         }
 
-        var children = try alloc.alloc(wantfs.PathSet, 0);
+        const owned_paths = try owned_paths_list.toOwnedSlice(alloc);
+        errdefer {
+            for (owned_paths) |p| alloc.free(p);
+            alloc.free(owned_paths);
+        }
+
+        const children = try children_list.toOwnedSlice(alloc);
+        errdefer alloc.free(children);
+
         var query: wantfs.PathSet = .empty;
-        if (n == 1) {
-            query = .{ .unit = owned_paths[0] };
-        } else if (n > 1) {
-            alloc.free(children);
-            children = try alloc.alloc(wantfs.PathSet, n);
-            errdefer alloc.free(children);
-            for (owned_paths, 0..) |p, idx| {
-                children[idx] = .{ .unit = p };
-            }
+        if (children.len == 1) {
+            query = children[0];
+        } else if (children.len > 1) {
             query = .{ .OR = children };
         }
 
@@ -288,8 +299,8 @@ pub const State = struct {
         self.applySelectionChanged(alloc, io);
     }
 
-    fn applyShowWatchlist(self: *State) void {
-        self.right_pane = .watchlist;
+    fn applyShowOutput(self: *State) void {
+        self.right_pane = .output;
         self.focus = .right;
     }
 
@@ -318,7 +329,7 @@ pub const State = struct {
         if (ctx.isKeyPressed(self.keymap.cursor_toggle_key, false)) self.apply(alloc, io, .cursor_toggle);
         if (ctx.isKeyPressed(self.keymap.show_inspector_key, false)) self.apply(alloc, io, .show_inspector);
         if (ctx.isChordPressed(self.keymap.toggle_watchlist_chord)) self.apply(alloc, io, .toggle_watchlist);
-        if (ctx.isChordPressed(self.keymap.show_watchlist_chord)) self.apply(alloc, io, .show_watchlist);
+        if (ctx.isChordPressed(self.keymap.show_output_chord)) self.apply(alloc, io, .show_output);
         if (ctx.isChordPressed(self.keymap.show_jobs_chord)) self.apply(alloc, io, .show_jobs);
         if (ctx.isKeyPressed(self.keymap.focus_tree_key, false)) self.apply(alloc, io, .focus_tree);
 
@@ -388,8 +399,8 @@ pub const State = struct {
 
             if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.draw(right_ctx),
-                .watchlist => self.watchlist_state.draw(right_ctx),
-                .jobs => self.job_forrest_state.draw(right_ctx),
+                .output => self.output_state.draw(alloc, io, &self.pipelines, right_ctx),
+                .jobs => self.job_forrest_state.draw(right_ctx, io),
             };
 
             if (self.focus != .right) {
@@ -402,10 +413,10 @@ pub const State = struct {
                 var watermark_buf: [256]u8 = undefined;
                 const watermark = std.fmt.bufPrint(
                     &watermark_buf,
-                    "Press {s} to inspect\nPress {s} to watch\nPress {s} for jobs",
+                    "Press {s} to inspect\nPress {s} for output\nPress {s} for jobs",
                     .{
                         self.keymap.show_inspector_label,
-                        self.keymap.show_watchlist_label,
+                        self.keymap.show_output_label,
                         self.keymap.show_jobs_label,
                     },
                 ) catch "";

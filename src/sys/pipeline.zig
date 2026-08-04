@@ -3,6 +3,7 @@ const wantfs = @import("../wantfs.zig");
 const stores = @import("../stores.zig");
 const myc = @import("../mycelium.zig");
 const System = @import("sys.zig").System;
+const RootJobID = @import("sys.zig").RootJobID;
 const WorkTree = @import("worktree.zig").WorkTree;
 
 // Pipeline continuously builds a worktree, by spawning new jobs on System.
@@ -12,6 +13,10 @@ pub const Pipeline = struct {
     wt: *WorkTree,
     query: wantfs.PathSet = .empty,
     query_lock: std.Io.Mutex = .init,
+    state_lock: std.Io.Mutex = .init,
+    last_spawned: ?RootJobID = null,
+    last_done: ?RootJobID = null,
+    last_successful: ?RootJobID = null,
     worker: ?std.Io.Future(void),
     stop: std.atomic.Value(bool),
 
@@ -27,6 +32,10 @@ pub const Pipeline = struct {
             .wt = wt,
             .query = .empty,
             .query_lock = .init,
+            .state_lock = .init,
+            .last_spawned = null,
+            .last_done = null,
+            .last_successful = null,
             .worker = null,
             .stop = .init(false),
         };
@@ -66,6 +75,24 @@ pub const Pipeline = struct {
         return try self.query.clone(alloc);
     }
 
+    pub fn latest_job(self: *Pipeline) ?RootJobID {
+        self.state_lock.lockUncancelable(self.system.io);
+        defer self.state_lock.unlock(self.system.io);
+        return self.last_successful;
+    }
+
+    pub fn latest_spawned_job(self: *Pipeline) ?RootJobID {
+        self.state_lock.lockUncancelable(self.system.io);
+        defer self.state_lock.unlock(self.system.io);
+        return self.last_spawned;
+    }
+
+    pub fn latest_done_job(self: *Pipeline) ?RootJobID {
+        self.state_lock.lockUncancelable(self.system.io);
+        defer self.state_lock.unlock(self.system.io);
+        return self.last_done;
+    }
+
     fn run(self: *Pipeline) void {
         var last_gen: ?u64 = null;
         var s = stores.Mem.init(self.system.alloc);
@@ -82,7 +109,19 @@ pub const Pipeline = struct {
             defer snap.deinit();
             last_gen = snap.gen;
 
-            _ = self.system.spawn(s.ro(), .{ .op_name = op, .input = undefined }) catch continue;
+            const spawned = self.system.spawn(s.ro(), .{ .op_name = op, .input = undefined }) catch continue;
+            self.state_lock.lockUncancelable(self.system.io);
+            self.last_spawned = spawned[0];
+            self.state_lock.unlock(self.system.io);
+
+            const await_result = spawned[1].await();
+
+            self.state_lock.lockUncancelable(self.system.io);
+            self.last_done = spawned[0];
+            if (await_result) |_| {
+                self.last_successful = spawned[0];
+            } else |_| {}
+            self.state_lock.unlock(self.system.io);
         }
     }
 

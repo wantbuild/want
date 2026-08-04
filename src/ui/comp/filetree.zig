@@ -100,7 +100,11 @@ pub const State = struct {
     }
 
     pub fn replaceFromFS(self: *State, allocator: std.mem.Allocator, fs: wantfs.MemFS) !void {
-        const prev_selected = self.currentSelectedPath();
+        const prev_selected = if (self.currentSelectedPath()) |p|
+            allocator.dupe(u8, p) catch null
+        else
+            null;
+        defer if (prev_selected) |p| allocator.free(p);
         var expanded = std.StringHashMapUnmanaged(void){};
         defer {
             var it = expanded.keyIterator();
@@ -256,6 +260,12 @@ pub const State = struct {
             .mode = node.mode,
             .is_dir = node.kind == .dir,
         };
+    }
+
+    pub fn pathIsDir(self: *const State, rel_path: []const u8) bool {
+        const root = self.root orelse return false;
+        const node = findNodeByPath(root, rel_path) orelse return false;
+        return node.kind == .dir;
     }
 
     pub fn draw(self: *const State, ctx: framectx.FrameCtx) f32 {

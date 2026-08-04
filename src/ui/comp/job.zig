@@ -23,7 +23,7 @@ pub const JobTree = struct {
         return title_h + (line_h * 3) + 22;
     }
 
-    pub fn draw(self: JobTree, ctx: framectx.FrameCtx, is_selected: bool) void {
+    pub fn draw(self: JobTree, ctx: framectx.FrameCtx, io: std.Io, is_selected: bool) void {
         const size = ctx.size();
         const card_x: f32 = 8;
         const card_y: f32 = 0;
@@ -62,13 +62,8 @@ pub const JobTree = struct {
             drawClippedGradientSegment(ctx, card_x0, card_x1, card_y, title_h, peak_x, stripe_x1, col_hi, col_zero);
         }
 
-        var title_buf: [96]u8 = undefined;
-        const title = std.fmt.bufPrint(
-            &title_buf,
-            "RootJobID {x:0>16}-{x:0>16}",
-            .{ self.info.id.created_at, self.info.id.random },
-        ) catch "RootJobID";
-        ctx.text(card_x + 10, card_y + 6, title);
+        const id_ctx = ctx.transform(.{ .x = card_x + 10, .y = card_y + 6 });
+        drawRootJobID(id_ctx, io, self.info.id);
 
         if (!self.expanded) return;
 
@@ -176,7 +171,7 @@ pub const JobForrest = struct {
         }
     }
 
-    pub fn draw(self: *const JobForrest, ctx: framectx.FrameCtx) void {
+    pub fn draw(self: *const JobForrest, ctx: framectx.FrameCtx, io: std.Io) void {
         const pad_y: f32 = 8;
         const spacing: f32 = 10;
         const size = ctx.size();
@@ -187,7 +182,7 @@ pub const JobForrest = struct {
             if (y + card_h > max_y) break;
             const tree_ctx = ctx.transform(.{ .x = 0, .y = y });
             const is_selected = if (self.cursor) |cur| rootJobIDEql(cur, tree.info.id) else false;
-            tree.draw(tree_ctx, is_selected);
+            tree.draw(tree_ctx, io, is_selected);
             y += card_h + spacing;
         }
     }
@@ -203,6 +198,59 @@ pub const JobForrest = struct {
 
 fn rootJobIDEql(a: sys.RootJobID, b: sys.RootJobID) bool {
     return a.created_at == b.created_at and a.random == b.random;
+}
+
+pub fn drawRootJobID(ctx: framectx.FrameCtx, io: std.Io, id: sys.RootJobID) void {
+    var buf: [192]u8 = undefined;
+    const txt = formatRootJobID(&buf, io, id);
+    ctx.textEx(0, 0, txt);
+}
+
+fn formatRootJobID(buf: []u8, io: std.Io, id: sys.RootJobID) []const u8 {
+    const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = @intCast(@divTrunc(id.created_at, 1000)) };
+    const epoch_day = epoch_seconds.getEpochDay();
+    const day_seconds = epoch_seconds.getDaySeconds();
+    const year_day = epoch_day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+
+    const year = year_day.year;
+    const month = month_day.month.numeric();
+    const day = month_day.day_index + 1;
+    const hour = day_seconds.getHoursIntoDay();
+    const minute = day_seconds.getMinutesIntoHour();
+    const second = day_seconds.getSecondsIntoMinute();
+    const millisecond = @as(u16, @intCast(@mod(id.created_at, 1000)));
+
+    const now_ms: i128 = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    const then_ms: i128 = @intCast(id.created_at);
+    const ago_seconds: u64 = if (now_ms > then_ms)
+        @intCast(@divTrunc(now_ms - then_ms, 1000))
+    else
+        0;
+
+    var ago_buf: [48]u8 = undefined;
+    const ago = formatTimeAgo(&ago_buf, ago_seconds);
+
+    return std.fmt.bufPrint(
+        buf,
+        "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} {x:0>16} ({s})",
+        .{ year, month, day, hour, minute, second, millisecond, id.random, ago },
+    ) catch "<invalid root job id>";
+}
+
+fn formatTimeAgo(buf: []u8, ago_seconds: u64) []const u8 {
+    if (ago_seconds < 60) {
+        return std.fmt.bufPrint(buf, "{d} seconds ago", .{ago_seconds}) catch "time ago";
+    }
+
+    const minutes = @divTrunc(ago_seconds, 60);
+    const seconds = @mod(ago_seconds, 60);
+
+    if (ago_seconds < 10 * 60) {
+        return std.fmt.bufPrint(buf, "{d} minutes {d} seconds ago", .{ minutes, seconds }) catch "time ago";
+    }
+
+    return std.fmt.bufPrint(buf, "{d} minutes ago", .{minutes}) catch "time ago";
 }
 
 fn stateLabel(state: JobStatus) []const u8 {
