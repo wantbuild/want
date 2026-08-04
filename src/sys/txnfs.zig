@@ -165,6 +165,12 @@ pub const TxnFS = struct {
         self.gen_cond.broadcast(self.io);
     }
 
+    pub fn clearPendingViewsCancel(self: *TxnFS) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.cancel_views = false;
+    }
+
     pub fn exportFS(self: *TxnFS, alloc: std.mem.Allocator) !wantfs.FS {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);

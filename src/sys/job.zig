@@ -76,24 +76,19 @@ pub const Job = struct {
 
     // info return info about the job
     pub fn info(self: *Job) JobInfo {
-        switch (self.future) {}
+        _ = self;
+        return .{};
     }
 
     fn run(self: *Job) !myc.AnyValue {
-        const ctx: JobCtx = .{
-            .job = self,
-            .io = self.system.io,
-            .allocator = self.system.alloc,
-        };
-
-        var result: myc.AnyValue = undefined;
-        try self.system.execs.exec(ctx, @ptrCast(&result));
-        return result;
+        std.log.info("job run: created_at={d} op={any} input={any}", .{ self.created_at, self.task.op_name, self.task.input });
+        sleepMs(3000);
+        return self.task.input;
     }
 
     // spawn creates a child Job, with this Job as the parent.
     pub fn spawn(self: *Job, task: Task) !JobID {
-        const child = Job.init(self.system, task);
+        const child = Job.init(self.system, self.input_store, task, self.created_at, self.limits);
         try self.children.append(self.system.alloc, child);
         return @as(JobID, @intCast(self.children.items.len - 1));
     }
@@ -109,6 +104,14 @@ pub const Job = struct {
         return try self.run();
     }
 };
+
+fn sleepMs(ms: u64) void {
+    const ns_total = ms * std.time.ns_per_ms;
+    const sec: isize = @intCast(ns_total / std.time.ns_per_s);
+    const nsec: isize = @intCast(ns_total % std.time.ns_per_s);
+    var ts = std.os.linux.timespec{ .sec = sec, .nsec = nsec };
+    _ = std.os.linux.nanosleep(&ts, null);
+}
 
 pub const JobCtx = struct {
     job: *Job,

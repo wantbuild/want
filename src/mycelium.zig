@@ -142,9 +142,9 @@ pub const DistinctType = packed struct {
 
 // AnyType is a Value capable of storing any type.
 pub const AnyType = packed struct {
-    type2: Type2,
     // Ref points to an intance of the type.
     ref: Ref,
+    type2: Type2,
 };
 
 // AnyTypeType is the type of AnyType
@@ -152,8 +152,8 @@ pub const AnyTypeType = packed struct {};
 
 // AnyValue returns the type of AnyValue.
 pub const AnyValue = packed struct {
-    _type: AnyType,
     ref: Ref,
+    _type: AnyType,
 };
 
 // AnyValueType is the type of AnyValue
@@ -186,8 +186,9 @@ pub fn load(T: type, ro: stores.RO, ref: Ref) !T {
 // marshalString takes a slice of bytes and converts it to
 // the canonical String type in Mycelium: List[Array[Bit, 8]]
 pub fn marshalString(wo: stores.WO, str: []const u8) !List {
+    if (str.len > std.math.maxInt(u32)) return error.StringTooLong;
     const cid = try wo.post(str);
-    .{ .ref = .{ .cid = cid }, .len = str.len };
+    return .{ .ref = .{ .cid = cid }, .len = @intCast(str.len) };
 }
 
 pub fn makeAnyType(T: type, s: stores.WO, x: T) AnyType {

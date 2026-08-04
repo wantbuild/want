@@ -135,6 +135,24 @@ pub const Mem = struct {
         };
     }
 
+    pub fn ro(self: *Mem) RO {
+        return RO{
+            .ptr = self,
+            .getFn = get,
+            .hashFn = hash,
+            .existsFn = exists,
+        };
+    }
+
+    pub fn wo(self: *Mem) WO {
+        return WO{
+            .ptr = self,
+            .postFn = post,
+            .hashFn = hash,
+            .existsFn = exists,
+        };
+    }
+
     fn get(ptr: *anyopaque, cid: CID, buf: []u8) anyerror!u32 {
         const self: *Mem = @ptrCast(@alignCast(ptr));
         if (self.blobs.get(cid)) |blob| {

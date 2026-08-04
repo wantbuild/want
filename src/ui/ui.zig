@@ -189,7 +189,10 @@ pub const UI = struct {
     fn updateLoop(self: *UI) void {
         while (!self.state.stop_updates.load(.acquire)) {
             const snap = self.state.txnfs.view(self.state.io, self.state.last_gen) catch |err| {
-                if (err == error.Canceled) break;
+                if (err == error.Canceled) {
+                    if (self.state.stop_updates.load(.acquire)) break;
+                    continue;
+                }
                 continue;
             };
             defer {

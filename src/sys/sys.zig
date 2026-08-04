@@ -3,8 +3,8 @@ const ordered = @import("ordered");
 const exec = @import("../exec/root.zig");
 const wantvm = @import("../exec/wantvm.zig");
 const stores = @import("../stores.zig");
-const mycelium = @import("../mycelium.zig");
 const wantfs = @import("../wantfs.zig");
+const myc = @import("../mycelium.zig");
 
 const Job = @import("job.zig").Job;
 const Task = @import("job.zig").Task;
@@ -38,6 +38,16 @@ pub const System = struct {
 
     pub fn deinit(self: *System) void {
         self.root_jobs.deinit();
+
+        var pit = self.pipelines.iterator();
+        while (pit.next()) |entry| {
+            self.alloc.free(entry.key_ptr.*);
+            const pl = entry.value_ptr.*;
+            pl.deinit();
+            self.alloc.destroy(pl);
+        }
+        self.pipelines.deinit(self.alloc);
+
         var it = self.watched_dirs.iterator();
         while (it.next()) |entry| {
             self.alloc.free(entry.key_ptr.*);
@@ -85,23 +95,52 @@ pub const System = struct {
     // set_pipeline starts running a pipeline for the worktree
     pub fn set_pipeline(self: *System, tfs: *TxnFS, query: wantfs.PathSet) !void {
         std.log.info("set_pipeline called: tfs={*}, query={any}", .{ tfs, query });
-        _ = self;
+        if (query == .empty) {
+            return self.stop_pipeline(tfs);
+        }
+
+        const dir_key = self.findWatchedDirKeyByTxnFS(tfs) orelse return error.UnknownTxnFS;
+
+        if (self.pipelines.fetchRemove(dir_key)) |existing| {
+            existing.value.deinit();
+            self.alloc.destroy(existing.value);
+            self.alloc.free(existing.key);
+            tfs.clearPendingViewsCancel();
+        }
+
+        const owned_query = try clonePathSet(self.alloc, query);
+        errdefer freePathSet(self.alloc, owned_query);
+
+        const pipeline = try self.alloc.create(Pipeline);
+        errdefer self.alloc.destroy(pipeline);
+        try pipeline.init(self, tfs, owned_query, self.alloc);
+        errdefer pipeline.deinit();
+
+        const pipeline_key = try self.alloc.dupe(u8, dir_key);
+        errdefer self.alloc.free(pipeline_key);
+        try self.pipelines.put(self.alloc, pipeline_key, pipeline);
     }
 
     // stop_pipeline stops the pipeline running for tfs if it exists.
     pub fn stop_pipeline(self: *System, tfs: *TxnFS) !void {
-        _ = self;
-        _ = tfs;
+        const key = self.findPipelineKeyByTxnFS(tfs) orelse return;
+        if (self.pipelines.fetchRemove(key)) |entry| {
+            entry.value.deinit();
+            self.alloc.destroy(entry.value);
+            self.alloc.free(entry.key);
+            tfs.clearPendingViewsCancel();
+        }
     }
 
     // spawn spawns a root job and immediately returns it.
-    pub fn spawn(self: *System, ro: stores.RO, task: Task) struct { RootJobID, *Job } {
+    pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { RootJobID, *Job } {
         const rji = RootJobID.init(self.io);
-        var root_job = try self.alloc.create(Job);
-        root_job = Job.init(self, ro, task, rji.created_at, .{ .max_mem_bytes = 1024 * 1024 });
+        const root_job = try self.alloc.create(Job);
+        root_job.* = Job.init(self, ro, task, rji.created_at, .{ .max_mem_bytes = 1024 * 1024 });
         errdefer root_job.deinit();
         try self.root_jobs.put(rji, root_job);
-        return rji;
+        try root_job.start();
+        return .{ rji, root_job };
     }
 
     // listRootJobs lists all of the root jobs
@@ -134,14 +173,30 @@ pub const System = struct {
     }
 
     pub fn getPipelineQuery(self: *System, dir: std.Io.Dir) !wantfs.PathSet {
-        const buf: wantfs.PathBuf = undefined;
-        const n = try dir.realPath(self.io, buf);
-        const pl = self.pipelines.get(buf[0..n]);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path_len = try std.Io.Dir.realPath(dir, self.io, &path_buf);
+        const pl = self.pipelines.get(path_buf[0..path_len]);
         if (pl != null) {
-            return pl.query;
+            return pl.?.query;
         } else {
-            return .{.empty};
+            return .empty;
         }
+    }
+
+    fn findWatchedDirKeyByTxnFS(self: *System, tfs: *TxnFS) ?[]const u8 {
+        var it = self.watched_dirs.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* == tfs) return entry.key_ptr.*;
+        }
+        return null;
+    }
+
+    fn findPipelineKeyByTxnFS(self: *System, tfs: *TxnFS) ?[]const u8 {
+        var it = self.pipelines.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.*.txnfs == tfs) return entry.key_ptr.*;
+        }
+        return null;
     }
 };
 
@@ -168,6 +223,8 @@ const Pipeline = struct {
             .thread = null,
             .stop = .init(false),
         };
+        errdefer self.mem.deinit();
+        errdefer freePathSet(system.alloc, self.query);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
@@ -176,25 +233,106 @@ const Pipeline = struct {
         self.txnfs.cancelPendingViews();
         if (self.thread) |t| t.join();
         self.mem.deinit();
+        freePathSet(self.system.alloc, self.query);
     }
 
     fn run(self: *Pipeline) void {
-        const rw = self.mem.rw();
         var last_gen: ?u64 = null;
+        var s = stores.Mem.init(self.system.alloc);
+        defer s.deinit();
+
+        const op = myc.marshalString(s.wo(), "want.build") catch return;
         while (!self.stop.load(.acquire)) {
-            const snap = self.txnfs.view(self.system.io, rw.asRO(), last_gen) catch continue;
+            var snap = self.txnfs.view(self.system.io, last_gen) catch |err| {
+                if (err == error.Canceled) {
+                    if (self.stop.load(.acquire)) return;
+                    sleepMs(5);
+                }
+                continue;
+            };
             defer snap.deinit();
             last_gen = snap.gen;
 
-            const op_name = mycelium.marshalString(rw.wo(), "rebuild") catch continue;
-            const task: Task = .{
-                .op_name = op_name,
-                .input = undefined,
-            };
-            _ = self.system.spawn(rw.asRO(), task);
+            _ = self.system.spawn(s.ro(), .{ .op_name = op, .input = undefined }) catch continue;
         }
     }
 };
+
+fn sleepMs(ms: u64) void {
+    const ns_total = ms * std.time.ns_per_ms;
+    const sec: isize = @intCast(ns_total / std.time.ns_per_s);
+    const nsec: isize = @intCast(ns_total % std.time.ns_per_s);
+    var ts = std.os.linux.timespec{ .sec = sec, .nsec = nsec };
+    _ = std.os.linux.nanosleep(&ts, null);
+}
+
+fn clonePathSet(alloc: std.mem.Allocator, query: wantfs.PathSet) !wantfs.PathSet {
+    return switch (query) {
+        .empty => .empty,
+        .unit => |p| .{ .unit = try alloc.dupe(u8, p) },
+        .prefix => |p| .{ .prefix = try alloc.dupe(u8, p) },
+        .suffix => |p| .{ .suffix = try alloc.dupe(u8, p) },
+        .NOT => |child| blk: {
+            const out = try alloc.create(wantfs.PathSet);
+            errdefer alloc.destroy(out);
+            out.* = try clonePathSet(alloc, child.*);
+            break :blk .{ .NOT = out };
+        },
+        .AND => |children| blk: {
+            var out = try alloc.alloc(wantfs.PathSet, children.len);
+            errdefer alloc.free(out);
+
+            var i: usize = 0;
+            errdefer {
+                var j: usize = 0;
+                while (j < i) : (j += 1) freePathSet(alloc, out[j]);
+                alloc.free(out);
+            }
+            for (children) |child| {
+                out[i] = try clonePathSet(alloc, child);
+                i += 1;
+            }
+            break :blk .{ .AND = out };
+        },
+        .OR => |children| blk: {
+            var out = try alloc.alloc(wantfs.PathSet, children.len);
+            errdefer alloc.free(out);
+
+            var i: usize = 0;
+            errdefer {
+                var j: usize = 0;
+                while (j < i) : (j += 1) freePathSet(alloc, out[j]);
+                alloc.free(out);
+            }
+            for (children) |child| {
+                out[i] = try clonePathSet(alloc, child);
+                i += 1;
+            }
+            break :blk .{ .OR = out };
+        },
+    };
+}
+
+fn freePathSet(alloc: std.mem.Allocator, query: wantfs.PathSet) void {
+    switch (query) {
+        .empty => {},
+        .unit => |p| alloc.free(p),
+        .prefix => |p| alloc.free(p),
+        .suffix => |p| alloc.free(p),
+        .NOT => |child| {
+            freePathSet(alloc, child.*);
+            alloc.destroy(child);
+        },
+        .AND => |children| {
+            for (children) |child| freePathSet(alloc, child);
+            alloc.free(children);
+        },
+        .OR => |children| {
+            for (children) |child| freePathSet(alloc, child);
+            alloc.free(children);
+        },
+    }
+}
 
 // RootJobs (no parent), have a distinct ID, which is the timestamp
 // and a random value.
@@ -203,9 +341,9 @@ pub const RootJobID = packed struct {
     random: u64,
     pub fn init(io: std.Io) RootJobID {
         const created_at = std.Io.Timestamp.now(io, .real);
-        const r: u64 = undefined;
-        io.random(std.mem.asBytes(r));
-        .{ .created_at = created_at.toMilliseconds(), .random = r };
+        var r: u64 = undefined;
+        io.random(std.mem.asBytes(&r));
+        return .{ .created_at = @intCast(created_at.toMilliseconds()), .random = r };
     }
 };
 
