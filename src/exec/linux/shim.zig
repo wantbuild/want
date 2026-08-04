@@ -1,0 +1,208 @@
+const std = @import("std");
+const linux = std.os.linux;
+
+const ContainerConfig = @import("config.zig").ContainerConfig;
+
+// this is the entrypoint for the container shim, that set's up
+// namespaces and then execs the user process.
+// fd 4 (after stderr) should be a memfd containing the ELF to exec.
+// args[1] should be valid JSON containiner the container config
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(alloc);
+    if (args.len < 2) return error.InvalidArguments;
+
+    const parsed = try std.json.parseFromSlice(ContainerConfig, alloc, args[1], .{});
+    const cfg = parsed.value;
+
+    try setupNamespaces(io);
+
+    var rand_suffix: u64 = undefined;
+    io.random(std.mem.asBytes(&rand_suffix));
+    var root_buf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/tmp/want-shim-{d}-{d}", .{ linux.getpid(), rand_suffix });
+    try mountRootfsForConfig(io, alloc, root, cfg);
+    try enterRoot(root);
+
+    try execFromFd(alloc, cfg);
+    unreachable;
+}
+
+pub fn setupNamespaces(io: std.Io) !void {
+    const outer_uid = linux.getuid();
+    const outer_gid = linux.getgid();
+    try unshareUserNamespace();
+    try writeUserMappings(io, outer_uid, outer_gid);
+    try switchToMappedRoot();
+    try unshareRemainingNamespaces();
+}
+
+pub fn mountRootfsForConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, cfg: ContainerConfig) !void {
+    try std.Io.Dir.cwd().createDirPath(io, root);
+    try mountTmpfsRoot(root);
+    try mountContainerConfig(io, alloc, root, cfg);
+}
+
+fn unshareUserNamespace() !void {
+    try checkSyscall(linux.unshare(linux.CLONE.NEWUSER));
+}
+
+fn unshareRemainingNamespaces() !void {
+    const flags = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWUTS | linux.CLONE.NEWIPC | linux.CLONE.NEWNET | linux.CLONE.NEWCGROUP;
+    try checkSyscall(linux.unshare(flags));
+}
+
+fn writeUserMappings(io: std.Io, uid: linux.uid_t, gid: linux.gid_t) !void {
+    var uid_map_buf: [64]u8 = undefined;
+    const uid_map = try std.fmt.bufPrint(&uid_map_buf, "0 {d} 1\n", .{uid});
+
+    var gid_map_buf: [64]u8 = undefined;
+    const gid_map = try std.fmt.bufPrint(&gid_map_buf, "0 {d} 1\n", .{gid});
+
+    try writeAbsoluteFile(io, "/proc/self/setgroups", "deny\n");
+    try writeAbsoluteFile(io, "/proc/self/uid_map", uid_map);
+    try writeAbsoluteFile(io, "/proc/self/gid_map", gid_map);
+}
+
+fn switchToMappedRoot() !void {
+    try checkSyscall(linux.setgid(0));
+    try checkSyscall(linux.setuid(0));
+}
+
+fn writeAbsoluteFile(io: std.Io, path: []const u8, contents: []const u8) !void {
+    var file = try std.Io.Dir.openFileAbsolute(io, path, .{ .mode = .write_only });
+    defer file.close(io);
+    try file.writeStreamingAll(io, contents);
+}
+
+fn mountTmpfsRoot(root: []const u8) !void {
+    try mountRaw("tmpfs", root, "tmpfs", 0, "size=10m");
+    try mountRaw(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, null);
+}
+
+fn mountContainerConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, cfg: ContainerConfig) !void {
+    for (cfg.mounts) |mount_cfg| {
+        try validateDestination(mount_cfg.dst);
+
+        const dst_in_root = try std.mem.concat(alloc, u8, &.{ root, mount_cfg.dst });
+        defer alloc.free(dst_in_root);
+
+        switch (mount_cfg.src) {
+            .host_rw => |src| {
+                try prepareMountTarget(io, src, dst_in_root);
+                try mountRaw(src, dst_in_root, null, linux.MS.BIND, null);
+            },
+            .host_ro => |src| {
+                try prepareMountTarget(io, src, dst_in_root);
+                try mountRaw(src, dst_in_root, null, linux.MS.BIND, null);
+                try mountRaw(null, dst_in_root, null, linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY, null);
+            },
+        }
+    }
+}
+
+fn validateDestination(dst: []const u8) !void {
+    if (dst.len == 0 or dst[0] != '/') return error.InvalidMountDestination;
+
+    var it = std.mem.splitScalar(u8, dst, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return error.InvalidMountDestination;
+    }
+}
+
+fn prepareMountTarget(io: std.Io, src: []const u8, dst: []const u8) !void {
+    const st = try std.Io.Dir.cwd().statFile(io, src, .{});
+    if (st.kind == .directory) {
+        try std.Io.Dir.cwd().createDirPath(io, dst);
+        return;
+    }
+
+    const parent = std.fs.path.dirname(dst) orelse return error.InvalidMountDestination;
+    try std.Io.Dir.cwd().createDirPath(io, parent);
+    var file = try std.Io.Dir.createFileAbsolute(io, dst, .{ .truncate = false, .read = true });
+    file.close(io);
+}
+
+fn enterRoot(root: []const u8) !void {
+    const root_z = try std.heap.page_allocator.dupeZ(u8, root);
+    defer std.heap.page_allocator.free(root_z);
+
+    try checkSyscall(linux.chroot(root_z.ptr));
+    try checkSyscall(linux.chdir("/"));
+}
+
+fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
+    var argv = std.ArrayList(?[*:0]const u8).empty;
+    defer argv.deinit(alloc);
+
+    if (cfg.args.len == 0) {
+        const arg0 = try alloc.dupeZ(u8, "init");
+        try argv.append(alloc, arg0.ptr);
+    } else {
+        for (cfg.args) |arg| {
+            const arg_z = try alloc.dupeZ(u8, arg);
+            try argv.append(alloc, arg_z.ptr);
+        }
+    }
+    try argv.append(alloc, null);
+
+    var envp = std.ArrayList(?[*:0]const u8).empty;
+    defer envp.deinit(alloc);
+    for (cfg.env) |env| {
+        const env_z = try alloc.dupeZ(u8, env);
+        try envp.append(alloc, env_z.ptr);
+    }
+    try envp.append(alloc, null);
+
+    const rc = linux.execveat(4, "", @ptrCast(argv.items.ptr), @ptrCast(envp.items.ptr), .{
+        .SYMLINK_NOFOLLOW = false,
+        .EMPTY_PATH = true,
+    });
+    try checkSyscall(rc);
+}
+
+fn mountRaw(source: ?[]const u8, target: []const u8, fstype: ?[]const u8, flags: u32, data: ?[]const u8) !void {
+    const source_z = if (source) |s| try std.heap.page_allocator.dupeZ(u8, s) else null;
+    defer if (source_z) |s| std.heap.page_allocator.free(s);
+
+    const target_z = try std.heap.page_allocator.dupeZ(u8, target);
+    defer std.heap.page_allocator.free(target_z);
+
+    const fstype_z = if (fstype) |t| try std.heap.page_allocator.dupeZ(u8, t) else null;
+    defer if (fstype_z) |t| std.heap.page_allocator.free(t);
+
+    const data_z = if (data) |d| try std.heap.page_allocator.dupeZ(u8, d) else null;
+    defer if (data_z) |d| std.heap.page_allocator.free(d);
+
+    const rc = linux.mount(
+        if (source_z) |s| s.ptr else null,
+        target_z.ptr,
+        if (fstype_z) |t| t.ptr else null,
+        flags,
+        if (data_z) |d| @intFromPtr(d.ptr) else 0,
+    );
+    try checkSyscall(rc);
+}
+
+fn checkSyscall(rc: usize) !void {
+    const err = std.posix.errno(rc);
+    if (err == .SUCCESS) return;
+    return errnoToError(err);
+}
+
+fn errnoToError(code: std.posix.E) anyerror {
+    return switch (code) {
+        .PERM => error.PermissionDenied,
+        .ACCES => error.AccessDenied,
+        .NOENT => error.FileNotFound,
+        .INVAL => error.InvalidArgument,
+        .EXIST => error.PathAlreadyExists,
+        .NOTDIR => error.NotDir,
+        .ISDIR => error.IsDir,
+        .NOSPC => error.NoSpaceLeft,
+        .BUSY => error.ResourceBusy,
+        .ROFS => error.ReadOnlyFileSystem,
+        else => error.Unexpected,
+    };
+}

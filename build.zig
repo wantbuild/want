@@ -49,7 +49,7 @@ pub fn build(b: *std.Build) void {
     addIncludePathsToTranslateC(translate_c, cimgui_lib);
     const c_module = translate_c.createModule();
     c_module.linkLibrary(cimgui_lib);
-c_module.linkSystemLibrary("GL", .{});
+    c_module.linkSystemLibrary("GL", .{});
 
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
@@ -69,24 +69,30 @@ c_module.linkSystemLibrary("GL", .{});
     });
     mod.addImport("ordered", ordered_module);
 
-    // Here we define an executable. An executable needs to have a root module
-    // which needs to expose a `main` function. While we could add a main function
-    // to the module defined above, it's sometimes preferable to split business
-    // logic and the CLI into two separate modules.
-    //
-    // If your goal is to create a Zig library for others to use, consider if
-    // it might benefit from also exposing a CLI tool. A parser library for a
-    // data serialization format could also bundle a CLI syntax checker, for example.
-    //
-    // If instead your goal is to create an executable, consider if users might
-    // be interested in also being able to embed the core functionality of your
-    // program in their own executable in order to avoid the overhead involved in
-    // subprocessing your CLI tool.
-    //
-    // If neither case applies to you, feel free to delete the declaration you
-    // don't need and to put everything under a single module.
+    const shim_exe = b.addExecutable(.{
+        .name = "want-shim",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/exec/linux/shim.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const payload_test_exe = b.addExecutable(.{
+        .name = "want-payload-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/exec/linux/payload_test_main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    const embedded_bins = b.addUpdateSourceFiles();
+    embedded_bins.addCopyFileToSource(shim_exe.getEmittedBin(), "src/embedded/want-shim");
+    embedded_bins.addCopyFileToSource(payload_test_exe.getEmittedBin(), "src/embedded/want-payload-test");
+
     const exe = b.addExecutable(.{
-.name = "want",
+        .name = "want",
         .root_module = b.createModule(.{
             // b.createModule defines a new module just like b.addModule but,
             // unlike b.addModule, it does not expose the module to consumers of
@@ -107,6 +113,7 @@ c_module.linkSystemLibrary("GL", .{});
             },
         }),
     });
+    exe.step.dependOn(&embedded_bins.step);
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
@@ -146,6 +153,7 @@ c_module.linkSystemLibrary("GL", .{});
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
+    mod_tests.step.dependOn(&embedded_bins.step);
 
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
@@ -156,6 +164,7 @@ c_module.linkSystemLibrary("GL", .{});
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
+    exe_tests.step.dependOn(&embedded_bins.step);
 
     // A run step that will run the second test executable.
     const run_exe_tests = b.addRunArtifact(exe_tests);
@@ -166,16 +175,4 @@ c_module.linkSystemLibrary("GL", .{});
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
-
-    // Just like flags, top level steps are also listed in the `--help` menu.
-    //
-    // The Zig build system is entirely implemented in userland, which means
-    // that it cannot hook into private compiler APIs. All compilation work
-    // orchestrated by the build system will result in other Zig compiler
-    // subcommands being invoked with the right flags defined. You can observe
-    // these invocations when one fails (or you pass a flag to increase
-    // verbosity) to validate assumptions and diagnose problems.
-    //
-    // Lastly, the Zig build system is relatively simple and self-contained,
-    // and reading its source code will allow you to master it.
 }
