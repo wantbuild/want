@@ -1,43 +1,77 @@
 const std = @import("std");
+const ordered = @import("ordered");
 const framectx = @import("../framectx.zig");
 const sys = @import("../../sys/root.zig");
+const myc = @import("../../mycelium.zig");
 
-const JobStatus = enum { queued, running, done, failed };
+const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
+const anyvalue_field_lines: usize = 4;
+const btree_branching_factor = 8;
 
-const JobInfo = struct {
-    id: sys.RootJobID,
-    state: JobStatus,
-    queue: []const u8,
-    task_count: u32,
-    elapsed_ms: u32,
+const IOKind = enum { input, output };
+
+const NodeKey = struct {
+    root_id: sys.RootJobID,
+    ptr: usize,
+};
+
+const IOKey = struct {
+    node: NodeKey,
+    kind: IOKind,
 };
 
 pub const JobTree = struct {
-    info: JobInfo,
-    expanded: bool,
+    root_id: sys.RootJobID,
+    root_job: *sys.Job,
 
-    fn height(self: JobTree, ctx: framectx.FrameCtx) f32 {
-        const line_h = ctx.lineHeight();
-        const title_h = line_h + 10;
-        if (!self.expanded) return title_h;
-        return title_h + (line_h * 3) + 22;
+    fn rowCount(self: JobTree, forrest: *const JobForrest) usize {
+        return rowCountNode(forrest, self.root_id, self.root_job, true);
     }
 
-    pub fn draw(self: JobTree, ctx: framectx.FrameCtx, io: std.Io, is_selected: bool) void {
+    fn height(self: JobTree, forrest: *const JobForrest, ctx: framectx.FrameCtx) f32 {
+        const line_h = ctx.lineHeight();
+        const header_h: f32 = line_h + 10;
+        const rows_h = @as(f32, @floatFromInt(self.rowCount(forrest))) * line_h;
+        var total = header_h + rows_h + 16;
+
+        const output_header_h = line_h + 6;
+        total += output_header_h;
+        const out_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .output };
+        const has_output = rootDoneValue(self.root_job.info()) != null;
+        total += @as(f32, @floatFromInt(ioLineCount(forrest, out_key, has_output, false) - 1)) * line_h;
+        return total;
+    }
+
+    pub fn draw(self: JobTree, forrest: *JobForrest, ctx: framectx.FrameCtx, io: std.Io, is_selected: bool) void {
         const size = ctx.size();
         const card_x: f32 = 8;
         const card_y: f32 = 0;
-        const card_w = @max(size.x - 16, 80);
-        const title_h: f32 = ctx.lineHeight() + 10;
-        const card_h = self.height(ctx);
+        const card_w = @max(size.x - 16, 120);
+        const line_h = ctx.lineHeight();
+        const header_h: f32 = line_h + 10;
+        const card_h = self.height(forrest, ctx);
 
         const card_bg: framectx.U32 = 0xFF343434;
-        const title_bg: framectx.U32 = 0xFF454545;
+        const header_bg: framectx.U32 = 0xFF454545;
         const selection_col: framectx.U32 = 0xFFFFFFFF;
         const selection_left_w: f32 = 6;
 
+        const root_info = self.root_job.info();
+        if (isRunning(root_info.state)) {
+            const stripe_w: f32 = card_w;
+            const travel = card_w + stripe_w;
+            const phase = @as(f32, @floatCast(@mod(ctx.time * 560.0, travel)));
+            const stripe_x0 = card_x - stripe_w + phase;
+            const stripe_x1 = stripe_x0 + stripe_w;
+            const peak_x = stripe_x0 + stripe_w * 0.86;
+            const col_zero: framectx.U32 = 0x00005A00;
+            const col_hi: framectx.U32 = 0xE8F4FFF4;
+            drawClippedGradientSegment(ctx, card_x, card_x + card_w, card_y, header_h, stripe_x0, peak_x, col_zero, col_hi);
+            drawClippedGradientSegment(ctx, card_x, card_x + card_w, card_y, header_h, peak_x, stripe_x1, col_hi, col_zero);
+        }
+
         ctx.rectFilled(card_x, card_y, card_w, card_h, card_bg);
-        ctx.rectFilled(card_x, card_y, card_w, title_h, title_bg);
+        ctx.rectFilled(card_x, card_y, card_w, header_h, header_bg);
         if (is_selected) {
             ctx.rectFilled(card_x, card_y, selection_left_w, card_h, selection_col);
             ctx.rectFilled(card_x + selection_left_w, card_y, card_w - selection_left_w, 1, selection_col);
@@ -45,44 +79,33 @@ pub const JobTree = struct {
             ctx.rectFilled(card_x + selection_left_w, card_y + card_h - 1, card_w - selection_left_w, 1, selection_col);
         }
 
-        if (self.info.state == .running) {
-            const stripe_w: f32 = card_w;
-            const travel = card_w + stripe_w;
-            const phase = @as(f32, @floatCast(@mod(ctx.time * 560.0, travel)));
-            const stripe_x0 = card_x - stripe_w + phase;
-            const stripe_x1 = stripe_x0 + stripe_w;
-            const card_x0 = card_x;
-            const card_x1 = card_x + card_w;
-            const peak_x = stripe_x0 + stripe_w * 0.86;
-
-            const col_zero: framectx.U32 = 0x00005A00;
-            const col_hi: framectx.U32 = 0xE8F4FFF4;
-
-            drawClippedGradientSegment(ctx, card_x0, card_x1, card_y, title_h, stripe_x0, peak_x, col_zero, col_hi);
-            drawClippedGradientSegment(ctx, card_x0, card_x1, card_y, title_h, peak_x, stripe_x1, col_hi, col_zero);
-        }
-
         const id_ctx = ctx.transform(.{ .x = card_x + 10, .y = card_y + 6 });
-        drawRootJobID(id_ctx, io, self.info.id);
+        drawRootJobID(id_ctx, io, self.root_id);
 
-        if (!self.expanded) return;
+        const body_ctx = ctx.transform(.{ .x = card_x + 10, .y = card_y + header_h + 4 });
+        var y: f32 = 0;
+        drawNodeRows(forrest, self.root_id, self.root_job, body_ctx, &y, 0);
 
-        var line1_buf: [96]u8 = undefined;
-        const line1 = std.fmt.bufPrint(&line1_buf, "state: {s}   queue: {s}", .{ stateLabel(self.info.state), self.info.queue }) catch "state";
-        ctx.text(card_x + 10, card_y + 40, line1);
-
-        var line2_buf: [96]u8 = undefined;
-        const line2 = std.fmt.bufPrint(&line2_buf, "tasks: {d}   elapsed: {d}ms", .{ self.info.task_count, self.info.elapsed_ms }) catch "tasks";
-        ctx.text(card_x + 10, card_y + 62, line2);
-
-        const line3: []const u8 = "worker: linux-amd64   retry: off";
-        ctx.text(card_x + 10, card_y + 84, line3);
+        const out_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .output };
+        var output_y = card_y + header_h + 8 + y;
+        drawJobIO(forrest, ctx, card_x + 12, &output_y, card_w - 24, "output", out_key, rootDoneValue(root_info), false);
     }
 };
 
+fn compareRootJobIDs(a: sys.RootJobID, b: sys.RootJobID) std.math.Order {
+    const created_order = std.math.order(a.created_at, b.created_at);
+    if (created_order != .eq) return created_order;
+    return std.math.order(a.random, b.random);
+}
+
+const RootTreeMap = ordered.BTreeMap(sys.RootJobID, JobTree, compareRootJobIDs, btree_branching_factor);
+
 pub const JobForrest = struct {
-    trees: [4]JobTree,
-    cursor: ?sys.RootJobID,
+    alloc: std.mem.Allocator,
+    roots: RootTreeMap,
+    cursor: ?sys.RootJobID = null,
+    expanded: std.AutoHashMapUnmanaged(NodeKey, void) = .{},
+    io_state: std.AutoHashMapUnmanaged(IOKey, bool) = .{},
 
     pub const Action = enum {
         cursor_up,
@@ -92,109 +115,249 @@ pub const JobForrest = struct {
         cursor_toggle,
     };
 
-    pub fn init() JobForrest {
-        return .{ .trees = .{
-            .{
-                .info = .{
-                    .id = .{ .created_at = 0x018F_A112_55EE_0901, .random = 0x30D7_BAFE_7721_1001 },
-                    .state = .running,
-                    .queue = "build",
-                    .task_count = 6,
-                    .elapsed_ms = 1842,
-                },
-                .expanded = true,
-            },
-            .{
-                .info = .{
-                    .id = .{ .created_at = 0x018F_A112_5601_AA10, .random = 0x4141_1100_7721_2002 },
-                    .state = .queued,
-                    .queue = "lint",
-                    .task_count = 3,
-                    .elapsed_ms = 0,
-                },
-                .expanded = false,
-            },
-            .{
-                .info = .{
-                    .id = .{ .created_at = 0x018F_A112_5609_CC20, .random = 0x51A7_2B00_7721_3003 },
-                    .state = .done,
-                    .queue = "test",
-                    .task_count = 12,
-                    .elapsed_ms = 7294,
-                },
-                .expanded = true,
-            },
-            .{
-                .info = .{
-                    .id = .{ .created_at = 0x018F_A112_5611_4E31, .random = 0x62BD_1900_7721_4004 },
-                    .state = .failed,
-                    .queue = "package",
-                    .task_count = 4,
-                    .elapsed_ms = 901,
-                },
-                .expanded = false,
-            },
-        }, .cursor = null };
+    pub fn init(alloc: std.mem.Allocator) JobForrest {
+        return .{
+            .alloc = alloc,
+            .roots = RootTreeMap.init(alloc),
+            .cursor = null,
+            .expanded = .{},
+            .io_state = .{},
+        };
     }
 
-    pub fn apply(self: *JobForrest, action: Action) void {
-        if (self.trees.len == 0) {
+    pub fn deinit(self: *JobForrest, alloc: std.mem.Allocator) void {
+        _ = alloc;
+        self.roots.deinit();
+        self.expanded.deinit(self.alloc);
+        self.io_state.deinit(self.alloc);
+        self.* = undefined;
+    }
+
+    pub fn refreshFromSystem(self: *JobForrest, alloc: std.mem.Allocator, system: *sys.System) void {
+        _ = alloc;
+        const ids = system.listRootJobs(self.alloc) catch return;
+        defer self.alloc.free(ids);
+
+        var next = RootTreeMap.init(self.alloc);
+        defer next.deinit();
+
+        for (ids) |id| {
+            const root_job = system.getRootJob(id) catch continue;
+            next.put(id, .{ .root_id = id, .root_job = root_job }) catch return;
+        }
+
+        self.roots.deinit();
+        self.roots = next;
+        next = RootTreeMap.init(self.alloc);
+
+        if (ids.len == 0) {
+            self.cursor = null;
+        } else if (self.cursor == null or self.roots.get(self.cursor.?) == null) {
+            self.cursor = ids[0];
+        }
+    }
+
+    pub fn apply(self: *JobForrest, alloc: std.mem.Allocator, action: Action) void {
+        _ = alloc;
+        const ids = self.orderedRootIDs() catch return;
+        defer self.alloc.free(ids);
+
+        if (ids.len == 0) {
             self.cursor = null;
             return;
         }
-        if (self.cursor == null) {
-            self.cursor = self.trees[0].info.id;
-            return;
-        }
+        if (self.cursor == null) self.cursor = ids[0];
 
-        const idx = self.cursorIndex() orelse {
-            self.cursor = self.trees[0].info.id;
-            return;
-        };
+        var idx: usize = 0;
+        while (idx < ids.len and !rootJobIDEql(ids[idx], self.cursor.?)) : (idx += 1) {}
+        if (idx >= ids.len) idx = 0;
 
         switch (action) {
             .cursor_up => {
-                if (idx > 0) self.cursor = self.trees[idx - 1].info.id;
+                if (idx > 0) self.cursor = ids[idx - 1];
             },
             .cursor_down => {
-                if (idx + 1 < self.trees.len) self.cursor = self.trees[idx + 1].info.id;
+                if (idx + 1 < ids.len) self.cursor = ids[idx + 1];
             },
             .cursor_left => {
-                self.trees[idx].expanded = false;
+                const tree_ptr = self.roots.get(ids[idx]) orelse return;
+                _ = self.expanded.remove(.{ .root_id = ids[idx], .ptr = @intFromPtr(tree_ptr.root_job) });
             },
             .cursor_right => {
-                self.trees[idx].expanded = true;
+                const tree_ptr = self.roots.get(ids[idx]) orelse return;
+                self.expanded.put(self.alloc, .{ .root_id = ids[idx], .ptr = @intFromPtr(tree_ptr.root_job) }, {}) catch return;
             },
             .cursor_toggle => {
-                self.trees[idx].expanded = !self.trees[idx].expanded;
+                const tree_ptr = self.roots.get(ids[idx]) orelse return;
+                const key: NodeKey = .{ .root_id = ids[idx], .ptr = @intFromPtr(tree_ptr.root_job) };
+                if (self.expanded.contains(key)) {
+                    _ = self.expanded.remove(key);
+                } else {
+                    self.expanded.put(self.alloc, key, {}) catch return;
+                }
             },
         }
     }
 
-    pub fn draw(self: *const JobForrest, ctx: framectx.FrameCtx, io: std.Io) void {
+    pub fn draw(self: *JobForrest, ctx: framectx.FrameCtx, io: std.Io) void {
         const pad_y: f32 = 8;
         const spacing: f32 = 10;
-        const size = ctx.size();
+        const max_y = ctx.size().y - pad_y;
         var y: f32 = pad_y;
-        const max_y = size.y - pad_y;
-        for (self.trees) |tree| {
-            const card_h = tree.height(ctx);
+
+        var it = self.roots.iterator() catch return;
+        while ((it.next() catch null)) |entry| {
+            const tree = entry.value;
+            const card_h = tree.height(self, ctx);
             if (y + card_h > max_y) break;
-            const tree_ctx = ctx.transform(.{ .x = 0, .y = y });
-            const is_selected = if (self.cursor) |cur| rootJobIDEql(cur, tree.info.id) else false;
-            tree.draw(tree_ctx, io, is_selected);
+
+            const card_ctx = ctx.transform(.{ .x = 0, .y = y });
+            const is_selected = if (self.cursor) |cur| rootJobIDEql(cur, entry.key) else false;
+            tree.draw(self, card_ctx, io, is_selected);
             y += card_h + spacing;
         }
     }
 
-    fn cursorIndex(self: *const JobForrest) ?usize {
-        const cur = self.cursor orelse return null;
-        for (self.trees, 0..) |tree, i| {
-            if (rootJobIDEql(cur, tree.info.id)) return i;
+    fn ioExpanded(self: *const JobForrest, key: IOKey, default_expanded: bool) bool {
+        return self.io_state.get(key) orelse default_expanded;
+    }
+
+    fn toggleIO(self: *JobForrest, key: IOKey, default_expanded: bool) void {
+        const next = !self.ioExpanded(key, default_expanded);
+        self.io_state.put(self.alloc, key, next) catch {};
+    }
+
+    fn orderedRootIDs(self: *const JobForrest) ![]sys.RootJobID {
+        var out = std.ArrayList(sys.RootJobID).empty;
+        defer out.deinit(self.alloc);
+
+        var it = try self.roots.iterator();
+        while (try it.next()) |entry| {
+            try out.append(self.alloc, entry.key);
         }
-        return null;
+        return out.toOwnedSlice(self.alloc);
     }
 };
+
+fn nodeExpanded(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, is_root: bool) bool {
+    const key: NodeKey = .{ .root_id = root_id, .ptr = @intFromPtr(job) };
+    if (forrest.expanded.contains(key)) return true;
+    return is_root;
+}
+
+fn rowCountNode(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, is_root: bool) usize {
+    const in_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .input };
+    var count: usize = 1 + ioLineCount(forrest, in_key, true, true);
+    if (!nodeExpanded(forrest, root_id, job, is_root)) return count;
+    for (job.children.items) |*child| {
+        count += rowCountNode(forrest, root_id, child, false);
+    }
+    return count;
+}
+
+fn drawNodeRows(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize) void {
+    const info = @constCast(job).info();
+    const line_h = ctx.lineHeight();
+    const font_size = ctx.fontSize();
+    const text_color = ctx.color(framectx.Col.Text);
+    const half_s = font_size * 0.2;
+    const indent = @as(f32, @floatFromInt(depth)) * font_size * 1.6;
+    const has_children = job.children.items.len > 0;
+    const expanded = nodeExpanded(forrest, root_id, job, depth == 0);
+
+    if (has_children) {
+        const ax = indent + 6;
+        const ay = y.* + line_h * 0.5;
+        if (expanded) {
+            ctx.triangleFilled(.{ .x = ax - half_s, .y = ay - half_s * 0.6 }, .{ .x = ax + half_s, .y = ay - half_s * 0.6 }, .{ .x = ax, .y = ay + half_s * 1.4 }, text_color);
+        } else {
+            ctx.triangleFilled(.{ .x = ax - half_s * 0.6, .y = ay - half_s }, .{ .x = ax + half_s * 1.4, .y = ay }, .{ .x = ax - half_s * 0.6, .y = ay + half_s }, text_color);
+        }
+    }
+
+    var op_buf: [256]u8 = undefined;
+    const op_line = std.fmt.bufPrint(&op_buf, "{s}  op={s}", .{ stateLabel(info.state), info.opName() }) catch "op";
+    ctx.textEx(indent + 18, y.*, op_line);
+    y.* += line_h;
+
+    const in_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .input };
+    drawJobIO(@constCast(forrest), ctx, indent + 28, y, 700, "input", in_key, info.task.input, true);
+
+    if (!expanded) return;
+    for (job.children.items) |*child| {
+        drawNodeRows(forrest, root_id, child, ctx, y, depth + 1);
+    }
+}
+
+pub const Output = struct {
+    value: myc.AnyValue,
+
+    pub fn draw(self: Output, ctx: framectx.FrameCtx, x: f32, y: f32) void {
+        drawAnyValue(ctx, x, y, "output", self.value, ctx.lineHeight());
+    }
+};
+
+fn drawAnyValue(ctx: framectx.FrameCtx, x: f32, y: f32, prefix: []const u8, value: myc.AnyValue, line_h: f32) void {
+    var ref_buf: [80]u8 = undefined;
+    const ref_txt = formatRef(&ref_buf, value.ref);
+
+    var type_ref_buf: [80]u8 = undefined;
+    const type_ref_txt = formatRef(&type_ref_buf, value._type.ref);
+
+    var line1_buf: [256]u8 = undefined;
+    const line1 = std.fmt.bufPrint(&line1_buf, "{s}.ref={s}", .{ prefix, ref_txt }) catch "ref";
+    ctx.textEx(x, y, line1);
+
+    var line2_buf: [256]u8 = undefined;
+    const line2 = std.fmt.bufPrint(&line2_buf, "{s}._type.ref={s}", .{ prefix, type_ref_txt }) catch "type.ref";
+    ctx.textEx(x, y + line_h, line2);
+
+    var line3_buf: [256]u8 = undefined;
+    const line3 = std.fmt.bufPrint(&line3_buf, "{s}._type.type2.code={s}", .{ prefix, @tagName(value._type.type2.code) }) catch "type.code";
+    ctx.textEx(x, y + line_h * 2, line3);
+
+    var line4_buf: [256]u8 = undefined;
+    const line4 = std.fmt.bufPrint(&line4_buf, "{s}._type.type2.data={d}", .{ prefix, value._type.type2.data }) catch "type.data";
+    ctx.textEx(x, y + line_h * 3, line4);
+}
+
+fn drawJobIO(forrest: *JobForrest, ctx: framectx.FrameCtx, x: f32, y: *f32, width: f32, label: []const u8, key: IOKey, maybe_value: ?myc.AnyValue, default_expanded: bool) void {
+    const line_h = ctx.lineHeight();
+    const header_h = line_h + 4;
+    const region = framectx.Region{ .x = x, .y = y.*, .w = width, .h = header_h };
+    if (ctx.mouseIn(region)) {
+        forrest.toggleIO(key, default_expanded);
+    }
+
+    const expanded = forrest.ioExpanded(key, default_expanded);
+    drawDisclosureArrow(ctx, x + 4, y.* + line_h * 0.45, expanded, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);
+    ctx.textEx(x + 16, y.*, label);
+    y.* += line_h;
+
+    if (!expanded) return;
+    if (maybe_value) |value| {
+        drawAnyValue(ctx, x + 20, y.*, label, value, line_h);
+        y.* += @as(f32, @floatFromInt(anyvalue_field_lines)) * line_h;
+    } else {
+        ctx.textEx(x + 20, y.*, "<none>");
+        y.* += line_h;
+    }
+}
+
+fn ioLineCount(forrest: *const JobForrest, key: IOKey, has_value: bool, default_expanded: bool) usize {
+    var n: usize = 1;
+    if (!forrest.ioExpanded(key, default_expanded)) return n;
+    if (has_value) {
+        n += anyvalue_field_lines;
+    } else {
+        n += 1;
+    }
+    return n;
+}
+
+fn formatRef(buf: []u8, ref: myc.Ref) []const u8 {
+    return std.fmt.bufPrint(buf, "@{x:0>64}", .{ref.cid}) catch "@<invalid-ref>";
+}
 
 fn rootJobIDEql(a: sys.RootJobID, b: sys.RootJobID) bool {
     return a.created_at == b.created_at and a.random == b.random;
@@ -253,12 +416,42 @@ fn formatTimeAgo(buf: []u8, ago_seconds: u64) []const u8 {
     return std.fmt.bufPrint(buf, "{d} minutes ago", .{minutes}) catch "time ago";
 }
 
-fn stateLabel(state: JobStatus) []const u8 {
+fn stateLabel(state: JobState) []const u8 {
     return switch (state) {
-        .queued => "queued",
         .running => "running",
         .done => "done",
-        .failed => "failed",
+    };
+}
+
+fn rootDoneValue(info: sys.JobInfo) ?myc.AnyValue {
+    return switch (info.state) {
+        .running => null,
+        .done => |d| if (d.result) |value| value else |_| null,
+    };
+}
+
+fn drawDisclosureArrow(ctx: framectx.FrameCtx, x: f32, y: f32, expanded: bool, color: framectx.U32, half_s: f32) void {
+    if (expanded) {
+        ctx.triangleFilled(
+            .{ .x = x - half_s, .y = y - half_s * 0.6 },
+            .{ .x = x + half_s, .y = y - half_s * 0.6 },
+            .{ .x = x, .y = y + half_s * 1.4 },
+            color,
+        );
+    } else {
+        ctx.triangleFilled(
+            .{ .x = x - half_s * 0.6, .y = y - half_s },
+            .{ .x = x + half_s * 1.4, .y = y },
+            .{ .x = x - half_s * 0.6, .y = y + half_s },
+            color,
+        );
+    }
+}
+
+fn isRunning(state: JobState) bool {
+    return switch (state) {
+        .running => true,
+        .done => false,
     };
 }
 

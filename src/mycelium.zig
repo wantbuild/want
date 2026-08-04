@@ -191,6 +191,13 @@ pub fn marshalString(wo: stores.WO, str: []const u8) !List {
     return .{ .ref = .{ .cid = cid }, .len = @intCast(str.len) };
 }
 
+pub fn unmarshalString(ro: stores.RO, list: List, buf: []u8) ![]const u8 {
+    if (list.len > buf.len) return error.BufferTooSmall;
+    const n = try ro.get(list.ref.cid, buf[0..list.len]);
+    if (n != list.len) return error.InvalidStringLength;
+    return buf[0..n];
+}
+
 pub fn makeAnyType(T: type, s: stores.WO, x: T) AnyType {
     _ = s;
     _ = x;

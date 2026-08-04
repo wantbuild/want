@@ -17,6 +17,8 @@ pub const JobLimits = struct {
 // JobInfo is a sumary of all the Job information
 pub const JobInfo = struct {
     task: Task,
+    op_name: [128]u8,
+    op_name_len: u8,
     state: union(enum) {
         running,
         done: Done,
@@ -29,6 +31,10 @@ pub const JobInfo = struct {
         result: anyerror!myc.AnyValue,
         done_at: std.Io.Timestamp,
     };
+
+    pub fn opName(self: *const JobInfo) []const u8 {
+        return self.op_name[0..self.op_name_len];
+    }
 };
 
 pub const JobID = u32;
@@ -43,6 +49,7 @@ pub const Job = struct {
 
     children: std.ArrayList(Job) = .empty,
     future: ?Future = null,
+    done: ?JobInfo.Done = null,
     limits: JobLimits,
 
     pub fn init(system: *System, ro: stores.RO, task: Task, created_at: u64, limit: JobLimits) Job {
@@ -54,6 +61,7 @@ pub const Job = struct {
             .task = task,
             .children = .empty,
             .future = null,
+            .done = null,
         };
     }
 
@@ -68,14 +76,17 @@ pub const Job = struct {
 
     pub fn start(self: *Job) !void {
         if (self.future != null) return error.AlreadyStarted;
+        self.done = null;
         self.future = std.Io.async(self.system.io, runAsync, .{self});
     }
 
     pub fn await(self: *Job) !myc.AnyValue {
         if (self.future) |*future| {
-            const result = try future.await(self.system.io);
+            const done_at = std.Io.Timestamp.now(self.system.io, .real);
+            const result = future.await(self.system.io);
             self.future = null;
-            return result;
+            self.done = .{ .result = result, .done_at = done_at };
+            return try result;
         }
 
         return error.NotStarted;
@@ -86,13 +97,41 @@ pub const Job = struct {
         if (self.future) |*future| {
             _ = future.cancel(self.system.io) catch {};
             self.future = null;
+            self.done = .{
+                .result = error.Canceled,
+                .done_at = std.Io.Timestamp.now(self.system.io, .real),
+            };
         }
     }
 
     // info return info about the job
     pub fn info(self: *Job) JobInfo {
-        _ = self;
-        return .{};
+        const created_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(self.created_at)) * std.time.ns_per_ms);
+        var op_name_storage: [128]u8 = undefined;
+        const op_name_slice = myc.unmarshalString(self.input_store, self.task.op_name, &op_name_storage) catch "<invalid-op>";
+        var op_name: [128]u8 = [_]u8{0} ** 128;
+        @memcpy(op_name[0..op_name_slice.len], op_name_slice);
+
+        if (self.future != null) {
+            return .{
+                .task = self.task,
+                .op_name = op_name,
+                .op_name_len = @intCast(op_name_slice.len),
+                .state = .running,
+                .created_at = created_at,
+            };
+        }
+
+        return .{
+            .task = self.task,
+            .op_name = op_name,
+            .op_name_len = @intCast(op_name_slice.len),
+            .state = .{ .done = self.done orelse .{
+                .result = error.NotStarted,
+                .done_at = created_at,
+            } },
+            .created_at = created_at,
+        };
     }
 
     fn run(self: *Job) !myc.AnyValue {

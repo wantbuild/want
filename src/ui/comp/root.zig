@@ -96,7 +96,7 @@ pub const State = struct {
         return .{
             .file_tree = filetree.State.init(),
             .inspector_state = inspector.State.init(),
-            .job_forrest_state = job.JobForrest.init(),
+            .job_forrest_state = job.JobForrest.init(alloc),
             .watchlist_state = try watchlist.State.init(alloc),
             .output_state = .{},
             .focus = .left,
@@ -117,6 +117,7 @@ pub const State = struct {
         self.pipelines.deinit(alloc);
         self.watchlist_state.deinit(alloc);
         self.inspector_state.deinit(alloc);
+        self.job_forrest_state.deinit(alloc);
         self.file_tree.deinit(alloc);
         alloc.free(self.wd_path);
     }
@@ -153,7 +154,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorUp(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(.cursor_up),
+                .jobs => self.job_forrest_state.apply(alloc, .cursor_up),
             },
         }
     }
@@ -167,7 +168,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorDown(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(.cursor_down),
+                .jobs => self.job_forrest_state.apply(alloc, .cursor_down),
             },
         }
     }
@@ -183,7 +184,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorLeft(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(.cursor_left),
+                .jobs => self.job_forrest_state.apply(alloc, .cursor_left),
             },
         }
     }
@@ -199,7 +200,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorRight(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(.cursor_right),
+                .jobs => self.job_forrest_state.apply(alloc, .cursor_right),
             },
         }
     }
@@ -210,7 +211,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorToggle(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(.cursor_toggle),
+                .jobs => self.job_forrest_state.apply(alloc, .cursor_toggle),
             },
         }
     }
@@ -318,6 +319,7 @@ pub const State = struct {
     pub fn render(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         const ctx = framectx.FrameCtx.init();
 
+        self.job_forrest_state.refreshFromSystem(alloc, self.system);
         self.inspector_state.update(alloc);
 
         drawHeaderWithFps(self.wd_path);

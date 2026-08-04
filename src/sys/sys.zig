@@ -105,16 +105,21 @@ pub const System = struct {
 
     // listRootJobs lists all of the root jobs
     pub fn listRootJobs(self: *System, alloc: std.mem.Allocator) ![]RootJobID {
-        var list = std.ArrayList(RootJobID).init(alloc);
-        defer list.deinit();
+        var list = std.ArrayList(RootJobID).empty;
+        defer list.deinit(alloc);
 
         var it = try self.root_jobs.iterator();
         defer it.deinit();
         while (try it.next()) |entry| {
-            try list.append(entry.key);
+            try list.append(alloc, entry.key);
         }
 
-        return list.toOwnedSlice();
+        return list.toOwnedSlice(alloc);
+    }
+
+    pub fn getRootJob(self: *System, id: RootJobID) !*Job {
+        const pjob = self.root_jobs.get(id) orelse return error.RootJobNotFound;
+        return pjob.*;
     }
 
     fn findWatchedDirKeyByTxnFS(self: *System, tfs: *WorkTree) ?[]const u8 {
