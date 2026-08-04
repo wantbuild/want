@@ -140,7 +140,7 @@ pub const WireEntry = struct {
     }
 };
 
-// An Segment is a contiguous region of the filesystem.
+// A Segment is a contiguous region of the filesystem.
 pub const Segment = struct {
     first: Key,
     entries: []const Entry,
@@ -157,9 +157,11 @@ pub const Segment = struct {
 };
 
 // FS is like a Segment except the first Key is always the root.
-pub const FS = struct {
+pub const MemFS = struct {
     entries: []const Entry,
 };
+
+pub const WireFS = struct { entries: []const WireEntry };
 
 // PathSet is an expression referring to a set of paths.
 pub const PathSet = union(enum) {
@@ -171,24 +173,104 @@ pub const PathSet = union(enum) {
     AND: []const PathSet,
     OR: []const PathSet,
 
-    pub fn matches(self: PathSet, x: Path) bool {
+    // contains returns true if the PathSet contains the Path
+    pub fn contains(self: PathSet, x: Path) bool {
         switch (self) {
+            .empty => false,
             .unit => |p| std.mem.eql(u8, p, x),
             .prefix => |p| x.len >= p.len and std.mem.startsWith(u8, x, p),
             .suffix => |p| x.len >= p.len and std.mem.endsWith(u8, x, p),
-            .NOT => |child| !child.matches(x),
+            .NOT => |child| !child.contains(x),
             .AND => |children| {
                 for (children) |child| {
-                    if (!child.matches(x)) return false;
+                    if (!child.contains(x)) return false;
                 }
                 return true;
             },
             .OR => |children| {
                 for (children) |child| {
-                    if (child.matches(x)) return true;
+                    if (child.contains(x)) return true;
                 }
                 return false;
             },
         }
+    }
+
+    // destroy recursively frees the PathSet memory from allocator.
+    // Depending on how the PathSet was allocated, you may never need to call this.
+    pub fn destroy(self: *PathSet, alloc: std.mem.Allocator) void {
+        switch (self.*) {
+            .empty => {},
+            .unit => |p| alloc.free(p),
+            .prefix => |p| alloc.free(p),
+            .suffix => |p| alloc.free(p),
+            .NOT => |child| {
+                @constCast(child).deinit(alloc);
+                alloc.destroy(child);
+            },
+            .AND => |children| {
+                for (children) |*child| @constCast(child).deinit(alloc);
+                alloc.free(children);
+            },
+            .OR => |children| {
+                for (children) |*child| @constCast(child).deinit(alloc);
+                alloc.free(children);
+            },
+        }
+    }
+
+    pub fn deinit(self: *PathSet, alloc: std.mem.Allocator) void {
+        self.destroy(alloc);
+    }
+
+    pub fn destory(self: *PathSet, alloc: std.mem.Allocator) void {
+        self.destroy(alloc);
+    }
+
+    pub fn clone(self: PathSet, alloc: std.mem.Allocator) !PathSet {
+        return switch (self) {
+            .empty => .empty,
+            .unit => |p| .{ .unit = try alloc.dupe(u8, p) },
+            .prefix => |p| .{ .prefix = try alloc.dupe(u8, p) },
+            .suffix => |p| .{ .suffix = try alloc.dupe(u8, p) },
+            .NOT => |child| blk: {
+                const out = try alloc.create(PathSet);
+                errdefer alloc.destroy(out);
+                out.* = try child.clone(alloc);
+                break :blk .{ .NOT = out };
+            },
+            .AND => |children| blk: {
+                var out = try alloc.alloc(PathSet, children.len);
+                errdefer alloc.free(out);
+
+                var i: usize = 0;
+                errdefer {
+                    var j: usize = 0;
+                    while (j < i) : (j += 1) out[j].destroy(alloc);
+                    alloc.free(out);
+                }
+                for (children) |child| {
+                    out[i] = try child.clone(alloc);
+                    i += 1;
+                }
+                break :blk .{ .AND = out };
+            },
+            .OR => |children| blk: {
+                var out = try alloc.alloc(PathSet, children.len);
+                errdefer alloc.free(out);
+
+                var i: usize = 0;
+                errdefer {
+                    var j: usize = 0;
+                    while (j < i) : (j += 1) out[j].destroy(alloc);
+                    alloc.free(out);
+                }
+                for (children) |child| {
+                    out[i] = try child.clone(alloc);
+                    i += 1;
+                }
+                break :blk .{ .OR = out };
+            },
+        };
     }
 };

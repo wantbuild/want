@@ -38,12 +38,12 @@ const Generation = struct {
     }
 };
 
-pub const TxnFS = struct {
+pub const WorkTree = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     dir: std.Io.Dir,
     fs: livefs.LiveFS,
-    worker: ?std.Thread,
+    worker: ?std.Io.Future(void),
     stop: std.atomic.Value(bool),
 
     lock: std.Io.Mutex,
@@ -56,7 +56,7 @@ pub const TxnFS = struct {
     last_compact_ns: i128,
     cancel_views: bool,
 
-    pub fn init(self: *TxnFS, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try std.Io.Dir.realPath(dir, io, &path_buf);
         const own_dir = try std.Io.Dir.openDirAbsolute(io, path_buf[0..path_len], .{ .iterate = true });
@@ -93,16 +93,16 @@ pub const TxnFS = struct {
         try self.generations.put(self.alloc, self.latest_gen, initial);
         try self.snapshot_counts.put(self.alloc, self.latest_gen, 0);
 
-        const t = std.Thread.spawn(.{}, workerMain, .{self}) catch |err| {
-            self.deinit();
-            return err;
-        };
-        self.worker = t;
+        self.worker = std.Io.async(self.io, workerMainAsync, .{self});
     }
 
-    pub fn deinit(self: *TxnFS) void {
+    pub fn deinit(self: *WorkTree) void {
         self.stop.store(true, .release);
-        if (self.worker) |t| t.join();
+        if (self.worker) |*worker| {
+            worker.cancel(self.io);
+            worker.await(self.io);
+            self.worker = null;
+        }
         self.fs.deinit();
 
         self.lock.lockUncancelable(self.io);
@@ -120,19 +120,19 @@ pub const TxnFS = struct {
         self.dir.close(self.io);
     }
 
-    pub fn compact(self: *TxnFS) !void {
+    pub fn compact(self: *WorkTree) !void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         try self.compactLocked();
     }
 
-    pub fn generation(self: *TxnFS) u64 {
+    pub fn generation(self: *WorkTree) u64 {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         return self.latest_gen;
     }
 
-    pub fn view(self: *TxnFS, io: std.Io, after_gen: ?u64) !Snapshot {
+    pub fn view(self: *WorkTree, io: std.Io, after_gen: ?u64) !Snapshot {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
@@ -158,20 +158,20 @@ pub const TxnFS = struct {
         };
     }
 
-    pub fn cancelPendingViews(self: *TxnFS) void {
+    pub fn cancelPendingViews(self: *WorkTree) void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         self.cancel_views = true;
         self.gen_cond.broadcast(self.io);
     }
 
-    pub fn clearPendingViewsCancel(self: *TxnFS) void {
+    pub fn clearPendingViewsCancel(self: *WorkTree) void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         self.cancel_views = false;
     }
 
-    pub fn exportFS(self: *TxnFS, alloc: std.mem.Allocator) !wantfs.FS {
+    pub fn exportFS(self: *WorkTree, alloc: std.mem.Allocator) !wantfs.MemFS {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
@@ -179,7 +179,7 @@ pub const TxnFS = struct {
         return toWantFS(latest, alloc);
     }
 
-    fn workerMain(self: *TxnFS) void {
+    fn workerMain(self: *WorkTree) void {
         var event_buf: [std.fs.max_path_bytes]u8 = undefined;
 
         while (!self.stop.load(.acquire)) {
@@ -206,7 +206,11 @@ pub const TxnFS = struct {
         self.compact() catch {};
     }
 
-    fn stageEvent(self: *TxnFS, path: []const u8) !void {
+    fn workerMainAsync(self: *WorkTree) void {
+        workerMain(self);
+    }
+
+    fn stageEvent(self: *WorkTree, path: []const u8) !void {
         if (path.len == 0 or shouldIgnorePath(path)) return;
 
         self.lock.lockUncancelable(self.io);
@@ -215,7 +219,7 @@ pub const TxnFS = struct {
         try self.putStagingLocked(path);
     }
 
-    fn putStagingLocked(self: *TxnFS, path: []const u8) !void {
+    fn putStagingLocked(self: *WorkTree, path: []const u8) !void {
         if (self.staging.contains(path)) return;
 
         const key = try self.alloc.dupe(u8, path);
@@ -223,7 +227,7 @@ pub const TxnFS = struct {
         try self.staging.put(self.alloc, key, {});
     }
 
-    fn compactLocked(self: *TxnFS) !void {
+    fn compactLocked(self: *WorkTree) !void {
         if (self.staging.count() == 0) return;
 
         var staged_paths = std.ArrayList([]const u8).empty;
@@ -260,7 +264,7 @@ pub const TxnFS = struct {
         self.collectGarbageLocked();
     }
 
-    fn collectGarbageLocked(self: *TxnFS) void {
+    fn collectGarbageLocked(self: *WorkTree) void {
         var to_drop = std.ArrayList(u64).empty;
         defer to_drop.deinit(self.alloc);
 
@@ -281,7 +285,7 @@ pub const TxnFS = struct {
         }
     }
 
-    fn releaseSnapshot(self: *TxnFS, gen: u64) void {
+    fn releaseSnapshot(self: *WorkTree, gen: u64) void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
@@ -291,7 +295,7 @@ pub const TxnFS = struct {
         self.collectGarbageLocked();
     }
 
-    fn scanPathIntoGeneration(self: *TxnFS, path: []const u8, gen_ptr: *Generation) !void {
+    fn scanPathIntoGeneration(self: *WorkTree, path: []const u8, gen_ptr: *Generation) !void {
         if (path.len == 0 or shouldIgnorePath(path)) return;
 
         const stat = self.dir.statFile(self.io, path, .{}) catch |err| switch (err) {
@@ -315,7 +319,7 @@ pub const TxnFS = struct {
         }
     }
 
-    fn scanDirIntoGeneration(self: *TxnFS, dir: std.Io.Dir, rel_prefix: []const u8, gen_ptr: *Generation) !void {
+    fn scanDirIntoGeneration(self: *WorkTree, dir: std.Io.Dir, rel_prefix: []const u8, gen_ptr: *Generation) !void {
         var iter = dir.iterate();
         while (try iter.next(self.io)) |entry| {
             const rel_path = try joinPath(self.alloc, rel_prefix, entry.name);
@@ -339,7 +343,7 @@ pub const TxnFS = struct {
         }
     }
 
-    fn clearStagingLocked(self: *TxnFS) void {
+    fn clearStagingLocked(self: *WorkTree) void {
         var it = self.staging.iterator();
         while (it.next()) |entry| {
             self.alloc.free(entry.key_ptr.*);
@@ -350,7 +354,7 @@ pub const TxnFS = struct {
 };
 
 pub const Snapshot = struct {
-    txnfs: *TxnFS,
+    txnfs: *WorkTree,
     gen: u64,
     generation: *Generation,
     ro: stores.RO = undefined,
@@ -387,12 +391,12 @@ pub const Snapshot = struct {
         return null;
     }
 
-    pub fn exportFS(self: Snapshot, alloc: std.mem.Allocator) !wantfs.FS {
+    pub fn exportFS(self: Snapshot, alloc: std.mem.Allocator) !wantfs.MemFS {
         return toWantFS(self.generation, alloc);
     }
 };
 
-fn toWantFS(generation: *Generation, alloc: std.mem.Allocator) !wantfs.FS {
+fn toWantFS(generation: *Generation, alloc: std.mem.Allocator) !wantfs.MemFS {
     var entries = std.ArrayList(wantfs.Entry).empty;
     defer entries.deinit(alloc);
 
@@ -494,7 +498,7 @@ test "txnfs snapshot lookup works" {
     try tmp.dir.createDirPath(std.testing.io, "sub");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sub/beta.txt", .data = "beta" });
 
-    var txnfs: TxnFS = undefined;
+    var txnfs: WorkTree = undefined;
     try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer txnfs.deinit();
 
@@ -513,7 +517,7 @@ test "background watcher stages and view compacts" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a" });
 
-    var txnfs: TxnFS = undefined;
+    var txnfs: WorkTree = undefined;
     try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer txnfs.deinit();
 
@@ -542,7 +546,7 @@ test "view waits for next generation when after_gen is set" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var txnfs: TxnFS = undefined;
+    var txnfs: WorkTree = undefined;
     try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer txnfs.deinit();
 
@@ -559,8 +563,8 @@ test "view waits for next generation when after_gen is set" {
         }
     };
 
-    const t = try std.Thread.spawn(.{}, writer.run, .{WriterCtx{ .dir = tmp.dir }});
-    defer t.join();
+    var writer_future = std.Io.async(std.testing.io, writer.run, .{WriterCtx{ .dir = tmp.dir }});
+    defer writer_future.await(std.testing.io);
 
     var snap = try txnfs.view(std.testing.io, start_gen);
     defer snap.deinit();
@@ -579,7 +583,7 @@ test "large files are split into multiple extents" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.bin", .data = oversized });
 
-    var txnfs: TxnFS = undefined;
+    var txnfs: WorkTree = undefined;
     try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer txnfs.deinit();
 

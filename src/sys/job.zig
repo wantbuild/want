@@ -14,7 +14,22 @@ pub const JobLimits = struct {
     max_mem_bytes: u32,
 };
 
-pub const JobInfo = struct {};
+// JobInfo is a sumary of all the Job information
+pub const JobInfo = struct {
+    task: Task,
+    state: union(enum) {
+        running,
+        done: Done,
+    },
+    created_at: std.Io.Timestamp,
+    // result is only set when the job is done.
+
+    // Done is information only available when the job is done.
+    pub const Done = struct {
+        result: anyerror!myc.AnyValue,
+        done_at: std.Io.Timestamp,
+    };
+};
 
 pub const JobID = u32;
 

@@ -8,3 +8,9 @@ pub const File = @import("compiler.zig").File;
 pub const Package = @import("compiler.zig").Package;
 pub const ImportSource = @import("compiler.zig").ImportSource;
 pub const preamble = @import("compiler.zig").preamble;
+
+test {
+    _ = @import("compiler_test.zig");
+    _ = @import("parser_test.zig");
+    _ = @import("print_test.zig");
+}

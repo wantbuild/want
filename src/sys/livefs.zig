@@ -6,7 +6,7 @@ const MAX_EVENTS = 64;
 pub const LiveFS = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    thread: ?std.Thread,
+    worker: ?std.Io.Future(void),
     ctx: *ThreadCtx,
 
     const ThreadCtx = struct {
@@ -67,15 +67,19 @@ pub const LiveFS = struct {
             try addWatch(ctx, abs_path_z, entry.path);
         }
 
-        const thread = try std.Thread.spawn(.{}, threadMain, .{ctx});
-        return .{ .allocator = allocator, .io = io, .thread = thread, .ctx = ctx };
+        const worker = std.Io.async(io, threadMainAsync, .{ctx});
+        return .{ .allocator = allocator, .io = io, .worker = worker, .ctx = ctx };
     }
 
     pub fn deinit(self: *LiveFS) void {
         if (self.ctx.stop_pipe[1] >= 0) {
             _ = os.linux.write(self.ctx.stop_pipe[1], &.{1}, 1);
         }
-        if (self.thread) |t| t.join();
+        if (self.worker) |*worker| {
+            worker.cancel(self.io);
+            worker.await(self.io);
+            self.worker = null;
+        }
 
         deinitCtx(self.ctx);
         self.allocator.destroy(self.ctx);
@@ -172,6 +176,10 @@ pub const LiveFS = struct {
                 }
             }
         }
+    }
+
+    fn threadMainAsync(ctx: *ThreadCtx) void {
+        threadMain(ctx);
     }
 
     fn deinitCtx(ctx: *ThreadCtx) void {

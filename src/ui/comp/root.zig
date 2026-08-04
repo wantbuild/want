@@ -6,6 +6,7 @@ const job = @import("job.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
 const wantfs = @import("../../wantfs.zig");
+const sys = @import("../../sys/root.zig");
 
 const filetree_min_width: f32 = 500;
 
@@ -45,7 +46,7 @@ pub const KeyMap = struct {
     }
 };
 
-pub const Action = union(enum) {
+pub const UserInput = union(enum) {
     cursor_up,
     cursor_down,
     cursor_left,
@@ -57,7 +58,7 @@ pub const Action = union(enum) {
     show_jobs,
     focus_tree,
     selection_changed,
-    update_fs: wantfs.FS,
+    update_fs: wantfs.MemFS,
 };
 
 pub const Focus = enum { left, right };
@@ -72,12 +73,24 @@ pub const State = struct {
     right_pane: ?RightPane,
     wd_path: [:0]const u8,
     keymap: KeyMap,
-    watchlist_dirty: bool,
+    system: *sys.System,
+    pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline),
 
-    pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !State {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, system: *sys.System, wt: *sys.WorkTree) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd_len = try std.Io.Dir.realPath(dir, io, &cwd_buf);
         const wd_path = try alloc.dupeZ(u8, cwd_buf[0..cwd_len]);
+        errdefer alloc.free(wd_path);
+
+        const pipeline = try alloc.create(sys.Pipeline);
+        errdefer alloc.destroy(pipeline);
+        try pipeline.init(system, wt, alloc);
+        errdefer pipeline.deinit();
+
+        var pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline) = .{};
+        try pipelines.put(alloc, wt, pipeline);
+        errdefer pipelines.deinit(alloc);
+
         return .{
             .file_tree = filetree.State.init(),
             .inspector_state = inspector.State.init(),
@@ -87,18 +100,25 @@ pub const State = struct {
             .right_pane = null,
             .wd_path = wd_path,
             .keymap = KeyMap.init(),
-            .watchlist_dirty = false,
+            .system = system,
+            .pipelines = pipelines,
         };
     }
 
     pub fn deinit(self: *State, alloc: std.mem.Allocator) void {
+        var pit = self.pipelines.valueIterator();
+        while (pit.next()) |pipeline| {
+            pipeline.*.deinit();
+            alloc.destroy(pipeline.*);
+        }
+        self.pipelines.deinit(alloc);
         self.watchlist_state.deinit(alloc);
         self.inspector_state.deinit(alloc);
         self.file_tree.deinit(alloc);
         alloc.free(self.wd_path);
     }
 
-    pub fn apply(self: *State, alloc: std.mem.Allocator, io: std.Io, action: Action) void {
+    pub fn apply(self: *State, alloc: std.mem.Allocator, io: std.Io, action: UserInput) void {
         switch (action) {
             .cursor_up => self.applyCursorUp(alloc, io),
             .cursor_down => self.applyCursorDown(alloc, io),
@@ -115,7 +135,7 @@ pub const State = struct {
         }
     }
 
-    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, fs: wantfs.FS) void {
+    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, fs: wantfs.MemFS) void {
         defer freeFS(alloc, fs);
         self.file_tree.replaceFromFS(alloc, fs) catch return;
         self.applySelectionChanged(alloc, io);
@@ -196,13 +216,14 @@ pub const State = struct {
         const rel = self.file_tree.currentSelectedPath() orelse return;
         self.watchlist_state.toggle(alloc, rel);
         self.file_tree.toggleWatchlist(alloc);
-        self.watchlist_dirty = true;
-    }
 
-    pub fn takeWatchlistDirty(self: *State) bool {
-        const was_dirty = self.watchlist_dirty;
-        self.watchlist_dirty = false;
-        return was_dirty;
+        var owned = self.buildPipelineQuery(alloc) catch return;
+        defer owned.deinit(alloc);
+
+        var it = self.pipelines.valueIterator();
+        while (it.next()) |pipeline| {
+            pipeline.*.setQuery(owned.query) catch {};
+        }
     }
 
     pub const OwnedPipelineQuery = struct {
@@ -255,6 +276,12 @@ pub const State = struct {
         };
     }
 
+    pub fn primaryWorkTree(self: *const State) ?*sys.WorkTree {
+        var it = self.pipelines.keyIterator();
+        if (it.next()) |wt| return wt.*;
+        return null;
+    }
+
     fn applyShowInspector(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         self.right_pane = .inspector;
         self.focus = .right;
@@ -282,8 +309,7 @@ pub const State = struct {
 
         self.inspector_state.update(alloc);
 
-        c.ImGui_TextUnformatted(self.wd_path.ptr);
-        c.ImGui_Separator();
+        drawHeaderWithFps(self.wd_path);
 
         if (ctx.isKeyPressed(self.keymap.cursor_up_key, true)) self.apply(alloc, io, .cursor_up);
         if (ctx.isKeyPressed(self.keymap.cursor_down_key, true)) self.apply(alloc, io, .cursor_down);
@@ -390,6 +416,29 @@ pub const State = struct {
     }
 };
 
+fn drawHeaderWithFps(wd_path: [:0]const u8) void {
+    const top_line_pos = c.ImGui_GetCursorScreenPos();
+    c.ImGui_TextUnformatted(wd_path.ptr);
+
+    const io_state = c.ImGui_GetIO();
+    var fps_buf: [32:0]u8 = undefined;
+    const fps_txt = std.fmt.bufPrintZ(&fps_buf, "{d:.0} FPS", .{io_state.*.Framerate}) catch "? FPS";
+    const fps_size = c.ImGui_CalcTextSize(@ptrCast(fps_txt.ptr));
+
+    const win_pos = c.ImGui_GetWindowPos();
+    const win_size = c.ImGui_GetWindowSize();
+    const style = c.ImGui_GetStyle();
+    const fps_x = win_pos.x + win_size.x - style.*.WindowPadding.x - fps_size.x;
+    c.ImGui_SetCursorScreenPos(.{ .x = fps_x, .y = top_line_pos.y });
+    c.ImGui_TextUnformatted(@ptrCast(fps_txt.ptr));
+
+    c.ImGui_SetCursorScreenPos(.{
+        .x = top_line_pos.x,
+        .y = top_line_pos.y + c.ImGui_GetTextLineHeightWithSpacing(),
+    });
+    c.ImGui_Separator();
+}
+
 fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u8, alpha: f32) void {
     ctx.setFontScale(2.0);
     defer ctx.setFontScale(1.0);
@@ -428,7 +477,7 @@ fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u
     }
 }
 
-fn freeFS(alloc: std.mem.Allocator, fs: wantfs.FS) void {
+fn freeFS(alloc: std.mem.Allocator, fs: wantfs.MemFS) void {
     for (fs.entries) |entry| {
         alloc.free(entry.key.path);
     }

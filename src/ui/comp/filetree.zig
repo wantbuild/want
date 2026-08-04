@@ -99,7 +99,7 @@ pub const State = struct {
         self.* = undefined;
     }
 
-    pub fn replaceFromFS(self: *State, allocator: std.mem.Allocator, fs: wantfs.FS) !void {
+    pub fn replaceFromFS(self: *State, allocator: std.mem.Allocator, fs: wantfs.MemFS) !void {
         const prev_selected = self.currentSelectedPath();
         var expanded = std.StringHashMapUnmanaged(void){};
         defer {

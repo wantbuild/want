@@ -11,12 +11,12 @@ pub const ModuleFile = struct {
 pub const File = ModuleFile;
 
 pub const Module = struct {
-    fs: wantfs.FS,
+    fs: wantfs.MemFS,
     modfile: ModuleFile,
 };
 
 pub const BuildModuleTask = struct {
-    fs: wantfs.FS,
+    fs: wantfs.MemFS,
     modfile: ModuleFile,
 };
 
@@ -31,7 +31,7 @@ pub const Executor = struct {
     }
 };
 
-pub fn printFS(writer: *std.Io.Writer, fs: wantfs.FS) !void {
+pub fn printFS(writer: *std.Io.Writer, fs: wantfs.MemFS) !void {
     for (fs.entries) |entry| {
         switch (entry.value) {
             .info => |info| {

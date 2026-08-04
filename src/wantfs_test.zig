@@ -27,7 +27,7 @@ test "fs entries roundtrip through wire format" {
         },
     };
 
-    const fs = wantfs.FS{ .entries = entries[0..] };
+    const fs = wantfs.MemFS{ .entries = entries[0..] };
 
     const wire_entries = try allocator.alloc(wantfs.WireEntry, fs.entries.len);
     defer allocator.free(wire_entries);
