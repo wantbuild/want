@@ -17,15 +17,17 @@ pub const KeyMap = struct {
     cursor_left_key: c.ImGuiKey,
     cursor_right_key: c.ImGuiKey,
     cursor_toggle_key: c.ImGuiKey,
-    show_inspector_key: c.ImGuiKey,
+    focus_right_key: c.ImGuiKey,
     toggle_watchlist_chord: c.ImGuiKeyChord,
+    show_inspector_chord: c.ImGuiKeyChord,
     show_output_chord: c.ImGuiKeyChord,
-    show_jobs_chord: c.ImGuiKeyChord,
-    focus_tree_key: c.ImGuiKey,
+    show_job_forrest_chord: c.ImGuiKeyChord,
+    focus_left_key: c.ImGuiKey,
 
+    focus_right_label: []const u8,
     show_inspector_label: []const u8,
     show_output_label: []const u8,
-    show_jobs_label: []const u8,
+    show_job_forrest_label: []const u8,
 
     pub fn init() KeyMap {
         return .{
@@ -34,15 +36,17 @@ pub const KeyMap = struct {
             .cursor_left_key = c.ImGuiKey_LeftArrow,
             .cursor_right_key = c.ImGuiKey_RightArrow,
             .cursor_toggle_key = c.ImGuiKey_Space,
-            .show_inspector_key = c.ImGuiKey_I,
+            .focus_right_key = c.ImGuiKey_I,
             .toggle_watchlist_chord = c.ImGuiKey_W,
+            .show_inspector_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_I,
             .show_output_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_O,
-            .show_jobs_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_J,
-            .focus_tree_key = c.ImGuiKey_Escape,
+            .show_job_forrest_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_J,
+            .focus_left_key = c.ImGuiKey_Escape,
 
-            .show_inspector_label = "i",
+            .focus_right_label = "I",
+            .show_inspector_label = "CTRL+I",
             .show_output_label = "CTRL+O",
-            .show_jobs_label = "CTRL+J",
+            .show_job_forrest_label = "CTRL+J",
         };
     }
 };
@@ -56,14 +60,15 @@ pub const UserInput = union(enum) {
     toggle_watchlist,
     show_inspector,
     show_output,
-    show_jobs,
-    focus_tree,
+    show_job_forrest,
+    focus_right,
+    focus_left,
     selection_changed,
     update_fs: wantfs.MemFS,
 };
 
 pub const Focus = enum { left, right };
-pub const RightPane = enum { inspector, output, jobs };
+pub const RightPane = enum { inspector, output, job_forrest };
 
 pub const State = struct {
     file_tree: filetree.State,
@@ -132,8 +137,9 @@ pub const State = struct {
             .toggle_watchlist => self.applyToggleWatchlist(alloc),
             .show_inspector => self.applyShowInspector(alloc, io),
             .show_output => self.applyShowOutput(),
-            .show_jobs => self.applyShowJobs(),
-            .focus_tree => self.focus = .left,
+            .show_job_forrest => self.applyShowJobForrest(),
+            .focus_right => self.applyFocusRight(),
+            .focus_left => self.focus = .left,
             .selection_changed => self.applySelectionChanged(alloc, io),
             .update_fs => |fs| self.applyUpdateFS(alloc, io, fs),
         }
@@ -154,7 +160,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorUp(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(alloc, .cursor_up),
+                .job_forrest => self.job_forrest_state.apply(alloc, .cursor_up),
             },
         }
     }
@@ -168,7 +174,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorDown(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(alloc, .cursor_down),
+                .job_forrest => self.job_forrest_state.apply(alloc, .cursor_down),
             },
         }
     }
@@ -184,7 +190,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorLeft(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(alloc, .cursor_left),
+                .job_forrest => self.job_forrest_state.apply(alloc, .cursor_left),
             },
         }
     }
@@ -200,7 +206,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorRight(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(alloc, .cursor_right),
+                .job_forrest => self.job_forrest_state.apply(alloc, .cursor_right),
             },
         }
     }
@@ -211,7 +217,7 @@ pub const State = struct {
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorToggle(),
                 .output => {},
-                .jobs => self.job_forrest_state.apply(alloc, .cursor_toggle),
+                .job_forrest => self.job_forrest_state.apply(alloc, .cursor_toggle),
             },
         }
     }
@@ -296,17 +302,21 @@ pub const State = struct {
 
     fn applyShowInspector(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         self.right_pane = .inspector;
-        self.focus = .right;
         self.applySelectionChanged(alloc, io);
     }
 
     fn applyShowOutput(self: *State) void {
         self.right_pane = .output;
-        self.focus = .right;
     }
 
-    fn applyShowJobs(self: *State) void {
-        self.right_pane = .jobs;
+    fn applyShowJobForrest(self: *State) void {
+        self.right_pane = .job_forrest;
+    }
+
+    fn applyFocusRight(self: *State) void {
+        if (self.right_pane == null) {
+            self.right_pane = .inspector;
+        }
         self.focus = .right;
     }
 
@@ -329,11 +339,13 @@ pub const State = struct {
         if (ctx.isKeyPressed(self.keymap.cursor_left_key, false)) self.apply(alloc, io, .cursor_left);
         if (ctx.isKeyPressed(self.keymap.cursor_right_key, false)) self.apply(alloc, io, .cursor_right);
         if (ctx.isKeyPressed(self.keymap.cursor_toggle_key, false)) self.apply(alloc, io, .cursor_toggle);
-        if (ctx.isKeyPressed(self.keymap.show_inspector_key, false)) self.apply(alloc, io, .show_inspector);
+        const show_inspector = ctx.isChordPressed(self.keymap.show_inspector_chord);
+        if (ctx.isKeyPressed(self.keymap.focus_right_key, false) and !show_inspector) self.apply(alloc, io, .focus_right);
         if (ctx.isChordPressed(self.keymap.toggle_watchlist_chord)) self.apply(alloc, io, .toggle_watchlist);
+        if (show_inspector) self.apply(alloc, io, .show_inspector);
         if (ctx.isChordPressed(self.keymap.show_output_chord)) self.apply(alloc, io, .show_output);
-        if (ctx.isChordPressed(self.keymap.show_jobs_chord)) self.apply(alloc, io, .show_jobs);
-        if (ctx.isKeyPressed(self.keymap.focus_tree_key, false)) self.apply(alloc, io, .focus_tree);
+        if (ctx.isChordPressed(self.keymap.show_job_forrest_chord)) self.apply(alloc, io, .show_job_forrest);
+        if (ctx.isKeyPressed(self.keymap.focus_left_key, false)) self.apply(alloc, io, .focus_left);
 
         self.draw(alloc, io, ctx);
     }
@@ -380,7 +392,7 @@ pub const State = struct {
                     .w = size.x,
                     .h = size.y * 0.25,
                 };
-                drawPaneWatermark(tree_ctx, wm_region, "Press ESC to focus tree", alpha);
+                drawPaneWatermark(tree_ctx, wm_region, "Press ESC to focus left pane", alpha);
             }
         }
         c.ImGui_PopStyleColor();
@@ -402,7 +414,7 @@ pub const State = struct {
             if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.draw(right_ctx),
                 .output => self.output_state.draw(alloc, io, &self.pipelines, right_ctx),
-                .jobs => self.job_forrest_state.draw(right_ctx, io),
+                .job_forrest => self.job_forrest_state.draw(right_ctx, io),
             };
 
             if (self.focus != .right) {
@@ -415,11 +427,12 @@ pub const State = struct {
                 var watermark_buf: [256]u8 = undefined;
                 const watermark = std.fmt.bufPrint(
                     &watermark_buf,
-                    "Press {s} to inspect\nPress {s} for output\nPress {s} for jobs",
+                    "Press {s} to focus right\nPress {s} to show inspector\nPress {s} to show output\nPress {s} to show jobs",
                     .{
+                        self.keymap.focus_right_label,
                         self.keymap.show_inspector_label,
                         self.keymap.show_output_label,
-                        self.keymap.show_jobs_label,
+                        self.keymap.show_job_forrest_label,
                     },
                 ) catch "";
                 drawPaneWatermark(right_ctx, wm_region, watermark, alpha);
