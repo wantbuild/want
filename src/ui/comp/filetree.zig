@@ -1,6 +1,7 @@
 const std = @import("std");
 const ordered = @import("ordered");
 const framectx = @import("../framectx.zig");
+const icons = @import("../icons.zig");
 const wantfs = @import("../../wantfs.zig");
 
 const Children = std.ArrayListUnmanaged(*Node);
@@ -271,9 +272,20 @@ pub const State = struct {
     pub fn draw(self: *const State, ctx: framectx.FrameCtx) f32 {
         const font_size = ctx.fontSize();
         const line_h = ctx.lineHeight();
-        const text_color = ctx.color(framectx.Col.Text);
-        const half_s = font_size * 0.2;
-        const col_w = font_size * 0.4;
+
+        const icon_gap = @max(6.0, font_size * 0.32);
+        const left_pad = @max(4.0, font_size * 0.2);
+        const depth_indent = @max(10.0, font_size * 0.8);
+
+        const sel_w = ctx.textSize(@ptrCast(icons.selection.ptr)).x;
+        const wl_w = ctx.textSize(@ptrCast("W")).x;
+        const arrow_w = @max(
+            ctx.textSize(@ptrCast(icons.expanded.ptr)).x,
+            ctx.textSize(@ptrCast(icons.collapsed.ptr)).x,
+        );
+
+        const wl_x = left_pad + sel_w + icon_gap;
+        const tree_x = wl_x + wl_w + icon_gap;
 
         var max_w: f32 = 0;
         var label_buf: [2048]u8 = undefined;
@@ -281,17 +293,36 @@ pub const State = struct {
             const is_selected = if (self.active) |s| s == node else false;
             const depth = nodeDepth(node);
             const y = @as(f32, @floatFromInt(i)) * line_h;
+            const indent_w = @as(f32, @floatFromInt(depth)) * depth_indent;
 
             const checked = node.rel_path.len > 0 and self.selected.contains(node.rel_path);
             const in_wl = node.rel_path.len > 0 and self.watchlist.contains(node.rel_path);
 
-            const label = buildLabel(node, depth, &label_buf);
+            const label = buildLabel(node, &label_buf);
 
             const label_size = ctx.textSize(@ptrCast(label.ptr));
-            const entry_w = 7 * col_w + label_size.x;
+            const label_x = tree_x + indent_w + arrow_w + icon_gap;
+            const entry_w = label_x + label_size.x;
             if (entry_w > max_w) max_w = entry_w;
 
-            self.drawEntry(ctx, label, node.kind, node.expanded, y, is_selected, checked, in_wl, font_size, half_s, line_h, text_color);
+            self.drawEntry(
+                ctx,
+                label,
+                node.kind,
+                node.expanded,
+                y,
+                is_selected,
+                checked,
+                in_wl,
+                depth,
+                line_h,
+                left_pad,
+                depth_indent,
+                icon_gap,
+                wl_x,
+                tree_x,
+                arrow_w,
+            );
         }
         return max_w;
     }
@@ -302,12 +333,8 @@ pub const State = struct {
         }
     }
 
-    fn buildLabel(node: *const Node, depth: usize, buf: []u8) []u8 {
+    fn buildLabel(node: *const Node, buf: []u8) []u8 {
         var pos: usize = 0;
-        for (0..depth * 2) |_| {
-            buf[pos] = ' ';
-            pos += 1;
-        }
         for (node.name) |ch| {
             buf[pos] = ch;
             pos += 1;
@@ -330,49 +357,36 @@ pub const State = struct {
         is_selected: bool,
         checked: bool,
         in_watchlist: bool,
-        font_size: f32,
-        half_s: f32,
+        depth: usize,
         line_h: f32,
-        text_color: framectx.U32,
+        left_pad: f32,
+        depth_indent: f32,
+        icon_gap: f32,
+        wl_x: f32,
+        tree_x: f32,
+        arrow_w: f32,
     ) void {
-        const col_w = font_size * 0.4;
+        const indent_w = @as(f32, @floatFromInt(depth)) * depth_indent;
+        const arrow_x = tree_x + indent_w;
+        const label_x = arrow_x + arrow_w + icon_gap;
 
         if (is_selected) {
             ctx.rectFilled(0, y, self.content_width + 4, line_h, ctx.color(framectx.Col.Header));
         }
 
         if (checked) {
-            const cx = col_w;
-            const cy = y + line_h * 0.5;
-            ctx.line(.{ .x = cx - half_s, .y = cy }, .{ .x = cx - half_s * 0.3, .y = cy + half_s * 1.3 }, text_color);
-            ctx.line(.{ .x = cx - half_s * 0.3, .y = cy + half_s * 1.3 }, .{ .x = cx + half_s * 1.5, .y = cy - half_s * 1.0 }, text_color);
+            ctx.text(left_pad, y, icons.selection);
         }
 
         if (in_watchlist) {
-            ctx.text(2 * col_w, y, "W");
+            ctx.text(wl_x, y, "W");
         }
 
         if (kind == .dir) {
-            const ax = col_w * 5;
-            const ay = y + line_h * 0.5;
-            if (expanded) {
-                ctx.triangleFilled(
-                    .{ .x = ax - half_s, .y = ay - half_s * 0.6 },
-                    .{ .x = ax + half_s, .y = ay - half_s * 0.6 },
-                    .{ .x = ax, .y = ay + half_s * 1.4 },
-                    text_color,
-                );
-            } else {
-                ctx.triangleFilled(
-                    .{ .x = ax - half_s * 0.6, .y = ay - half_s },
-                    .{ .x = ax + half_s * 1.4, .y = ay },
-                    .{ .x = ax - half_s * 0.6, .y = ay + half_s },
-                    text_color,
-                );
-            }
+            ctx.text(arrow_x, y, if (expanded) icons.expanded else icons.collapsed);
         }
 
-        ctx.text(7 * col_w, y, label);
+        ctx.text(label_x, y, label);
     }
 };
 

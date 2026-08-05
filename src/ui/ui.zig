@@ -1,7 +1,7 @@
-const c = @import("c");
 const std = @import("std");
-const window = @import("window.zig");
+const rl = @import("raylib");
 const root = @import("comp/root.zig");
+const framectx = @import("framectx.zig");
 const System = @import("../sys/sys.zig").System;
 const WorkTree = @import("../sys/root.zig").WorkTree;
 
@@ -67,66 +67,34 @@ pub const UI = struct {
 
         self.state.update_thread = std.Thread.spawn(.{}, updateLoop, .{self}) catch null;
 
-        if (c.glfwInit() == c.GLFW_FALSE) return;
-        defer c.glfwTerminate();
+        rl.setTraceLogLevel(.err);
+        rl.setConfigFlags(.{ .window_resizable = true });
 
-        const win = window.createWindow() orelse {
-            c.glfwTerminate();
-            return;
-        };
-        defer c.glfwDestroyWindow(win);
+        const monitor_h = rl.getMonitorHeight(0);
+        rl.initWindow(1200, monitor_h, "Want UI");
+        defer rl.closeWindow();
 
-        _ = c.ImGui_CreateContext(null);
-        defer c.ImGui_DestroyContext(null);
+        rl.setWindowPosition(0, 0);
+        rl.setWindowMinSize(640, 480);
+        rl.setExitKey(.null);
+        framectx.initFont();
+        defer framectx.deinitFont();
 
-        _ = c.cImGui_ImplGlfw_InitForOpenGL(win, true);
-        _ = c.cImGui_ImplOpenGL3_Init();
+        const monitor = rl.getCurrentMonitor();
+        const refresh_hz = rl.getMonitorRefreshRate(monitor);
+        const target_fps = std.math.clamp(if (refresh_hz > 0) refresh_hz else 60, 24, 1000);
+        rl.setTargetFPS(target_fps);
 
-        c.ImGui_StyleColorsDark(null);
-        const scale_factor: f32 = 1.5;
-        const style = c.ImGui_GetStyle();
-        style.*.FontScaleMain = scale_factor;
-        c.ImGuiStyle_ScaleAllSizes(style, scale_factor);
+        while (!rl.windowShouldClose()) {
+            rl.beginDrawing();
+            rl.clearBackground(rl.Color.init(26, 26, 26, 255));
 
-        c.glClearColor(0.1, 0.1, 0.1, 1.0);
+            self.state.state_lock.lockUncancelable(self.state.io);
+            self.state.root_state.render(self.state.alloc, self.state.io);
+            self.state.state_lock.unlock(self.state.io);
 
-        while (c.glfwWindowShouldClose(win) == c.GLFW_FALSE) {
-            c.glfwPollEvents();
-
-            c.cImGui_ImplOpenGL3_NewFrame();
-            c.cImGui_ImplGlfw_NewFrame();
-            c.ImGui_NewFrame();
-
-            const viewport = c.ImGui_GetMainViewport();
-            c.ImGui_SetNextWindowPos(viewport.*.Pos, c.ImGuiCond_Always);
-            c.ImGui_SetNextWindowSize(viewport.*.Size, c.ImGuiCond_Always);
-
-            const main_flags: c_int = c.ImGuiWindowFlags_NoTitleBar |
-                c.ImGuiWindowFlags_NoResize |
-                c.ImGuiWindowFlags_NoMove |
-                c.ImGuiWindowFlags_NoBringToFrontOnFocus;
-            c.ImGui_SetNextWindowFocus();
-            if (c.ImGui_Begin("main", null, main_flags)) {
-                defer c.ImGui_End();
-                self.state.state_lock.lockUncancelable(self.state.io);
-                self.state.root_state.render(self.state.alloc, self.state.io);
-                self.state.state_lock.unlock(self.state.io);
-            }
-
-            c.ImGui_Render();
-
-            var display_w: c_int = undefined;
-            var display_h: c_int = undefined;
-            c.glfwGetFramebufferSize(win, &display_w, &display_h);
-            c.glViewport(0, 0, display_w, display_h);
-            c.glClear(c.GL_COLOR_BUFFER_BIT);
-            c.cImGui_ImplOpenGL3_RenderDrawData(c.ImGui_GetDrawData());
-
-            c.glfwSwapBuffers(win);
+            rl.endDrawing();
         }
-
-        c.cImGui_ImplOpenGL3_Shutdown();
-        c.cImGui_ImplGlfw_Shutdown();
     }
 
     fn updateLoop(self: *UI) void {

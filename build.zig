@@ -1,17 +1,4 @@
 const std = @import("std");
-const cimgui = @import("cimgui_zig");
-
-fn addIncludePathsToTranslateC(translate_c: *std.Build.Step.TranslateC, lib: *std.Build.Step.Compile) void {
-    for (lib.root_module.include_dirs.items) |*included| {
-        switch (included.*) {
-            .path => translate_c.addIncludePath(included.path),
-            .config_header_step => translate_c.addConfigHeader(included.config_header_step),
-            .path_system => translate_c.addSystemIncludePath(included.path_system),
-            .other_step => addIncludePathsToTranslateC(translate_c, included.other_step),
-            else => unreachable,
-        }
-    }
-}
 
 // Although this function looks imperative, it does not perform the build
 // directly and instead it mutates the build graph (`b`) that will be then
@@ -30,26 +17,14 @@ pub fn build(b: *std.Build) void {
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
 
-    const cimgui_dep = b.dependency("cimgui_zig", .{
+    const raylib_dep = b.dependency("raylib_zig", .{
         .target = target,
         .optimize = optimize,
-        .platforms = &[_]cimgui.Platform{cimgui.Platform.GLFW},
-        .renderers = &[_]cimgui.Renderer{cimgui.Renderer.OpenGL3},
     });
+    const raylib_module = raylib_dep.module("raylib");
+    const raylib_artifact = raylib_dep.artifact("raylib");
     const ordered_dep = b.dependency("ordered", .{});
     const ordered_module = ordered_dep.module("ordered");
-
-    const translate_c = b.addTranslateC(.{
-        .root_source_file = b.path("src/ui/c.h"),
-        .target = target,
-        .optimize = optimize,
-    });
-
-    const cimgui_lib = cimgui_dep.artifact("cimgui");
-    addIncludePathsToTranslateC(translate_c, cimgui_lib);
-    const c_module = translate_c.createModule();
-    c_module.linkLibrary(cimgui_lib);
-    c_module.linkSystemLibrary("GL", .{});
 
     // It's also possible to define more custom flags to toggle optional features
     // of this build script using `b.option()`. All defined flags (including
@@ -68,13 +43,14 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     mod.addImport("ordered", ordered_module);
+    mod.addImport("raylib", raylib_module);
 
     const shim_exe = b.addExecutable(.{
         .name = "want-shim",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/exec/linux/shim.zig"),
             .target = target,
-            .optimize = optimize,
+            .optimize = .ReleaseSmall,
         }),
     });
 
@@ -108,11 +84,12 @@ pub fn build(b: *std.Build) void {
             // root module.
             .imports = &.{
                 .{ .name = "want", .module = mod },
-                .{ .name = "c", .module = c_module },
+                .{ .name = "raylib", .module = raylib_module },
                 .{ .name = "ordered", .module = ordered_module },
             },
         }),
     });
+    exe.root_module.linkLibrary(raylib_artifact);
     exe.step.dependOn(&embedded_bins.step);
 
     // This declares intent for the executable to be installed into the

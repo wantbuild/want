@@ -1,5 +1,5 @@
 const std = @import("std");
-const c = @import("c");
+const rl = @import("raylib");
 const filetree = @import("filetree.zig");
 const inspector = @import("inspector.zig");
 const job = @import("job.zig");
@@ -12,17 +12,19 @@ const sys = @import("../../sys/root.zig");
 const filetree_min_width: f32 = 500;
 
 pub const KeyMap = struct {
-    cursor_up_key: c.ImGuiKey,
-    cursor_down_key: c.ImGuiKey,
-    cursor_left_key: c.ImGuiKey,
-    cursor_right_key: c.ImGuiKey,
-    cursor_toggle_key: c.ImGuiKey,
-    focus_right_key: c.ImGuiKey,
-    toggle_watchlist_chord: c.ImGuiKeyChord,
-    show_inspector_chord: c.ImGuiKeyChord,
-    show_output_chord: c.ImGuiKeyChord,
-    show_job_forrest_chord: c.ImGuiKeyChord,
-    focus_left_key: c.ImGuiKey,
+    cursor_up_key: framectx.Key,
+    cursor_down_key: framectx.Key,
+    cursor_left_key: framectx.Key,
+    cursor_right_key: framectx.Key,
+    cursor_toggle_key: framectx.Key,
+    focus_right_key: framectx.Key,
+    toggle_watchlist_chord: framectx.KeyChord,
+    show_inspector_chord: framectx.KeyChord,
+    show_output_chord: framectx.KeyChord,
+    show_job_forrest_chord: framectx.KeyChord,
+    increase_font_chord: framectx.KeyChord,
+    decrease_font_chord: framectx.KeyChord,
+    focus_left_key: framectx.Key,
 
     focus_right_label: []const u8,
     show_inspector_label: []const u8,
@@ -31,17 +33,19 @@ pub const KeyMap = struct {
 
     pub fn init() KeyMap {
         return .{
-            .cursor_up_key = c.ImGuiKey_UpArrow,
-            .cursor_down_key = c.ImGuiKey_DownArrow,
-            .cursor_left_key = c.ImGuiKey_LeftArrow,
-            .cursor_right_key = c.ImGuiKey_RightArrow,
-            .cursor_toggle_key = c.ImGuiKey_Space,
-            .focus_right_key = c.ImGuiKey_I,
-            .toggle_watchlist_chord = c.ImGuiKey_W,
-            .show_inspector_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_I,
-            .show_output_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_O,
-            .show_job_forrest_chord = c.ImGuiMod_Ctrl | c.ImGuiKey_J,
-            .focus_left_key = c.ImGuiKey_Escape,
+            .cursor_up_key = .up,
+            .cursor_down_key = .down,
+            .cursor_left_key = .left,
+            .cursor_right_key = .right,
+            .cursor_toggle_key = .space,
+            .focus_right_key = .i,
+            .toggle_watchlist_chord = .{ .key = .w, .ctrl = false },
+            .show_inspector_chord = .{ .key = .i, .ctrl = true },
+            .show_output_chord = .{ .key = .o, .ctrl = true },
+            .show_job_forrest_chord = .{ .key = .j, .ctrl = true },
+            .increase_font_chord = .{ .key = .equal, .ctrl = true },
+            .decrease_font_chord = .{ .key = .minus, .ctrl = true },
+            .focus_left_key = .escape,
 
             .focus_right_label = "I",
             .show_inspector_label = "CTRL+I",
@@ -61,6 +65,8 @@ pub const UserInput = union(enum) {
     show_inspector,
     show_output,
     show_job_forrest,
+    increase_font,
+    decrease_font,
     focus_right,
     focus_left,
     selection_changed,
@@ -82,6 +88,7 @@ pub const State = struct {
     keymap: KeyMap,
     system: *sys.System,
     pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline),
+    font_size: f32,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, system: *sys.System, wt: *sys.WorkTree) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -110,6 +117,7 @@ pub const State = struct {
             .keymap = KeyMap.init(),
             .system = system,
             .pipelines = pipelines,
+            .font_size = framectx.getBaseFontSize(),
         };
     }
 
@@ -138,6 +146,8 @@ pub const State = struct {
             .show_inspector => self.applyShowInspector(alloc, io),
             .show_output => self.applyShowOutput(),
             .show_job_forrest => self.applyShowJobForrest(),
+            .increase_font => self.applyIncreaseFont(),
+            .decrease_font => self.applyDecreaseFont(),
             .focus_right => self.applyFocusRight(),
             .focus_left => self.focus = .left,
             .selection_changed => self.applySelectionChanged(alloc, io),
@@ -320,6 +330,16 @@ pub const State = struct {
         self.focus = .right;
     }
 
+    fn applyIncreaseFont(self: *State) void {
+        self.font_size = @min(72.0, self.font_size + 2.0);
+        framectx.setBaseFontSize(self.font_size);
+    }
+
+    fn applyDecreaseFont(self: *State) void {
+        self.font_size = @max(10.0, self.font_size - 2.0);
+        framectx.setBaseFontSize(self.font_size);
+    }
+
     fn applySelectionChanged(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         const rel = self.file_tree.currentSelectedPath();
         const info = self.file_tree.currentSelectedInfo();
@@ -332,8 +352,6 @@ pub const State = struct {
         self.job_forrest_state.refreshFromSystem(alloc, self.system);
         self.inspector_state.update(alloc);
 
-        drawHeaderWithFps(self.wd_path);
-
         if (ctx.isKeyPressed(self.keymap.cursor_up_key, true)) self.apply(alloc, io, .cursor_up);
         if (ctx.isKeyPressed(self.keymap.cursor_down_key, true)) self.apply(alloc, io, .cursor_down);
         if (ctx.isKeyPressed(self.keymap.cursor_left_key, false)) self.apply(alloc, io, .cursor_left);
@@ -345,6 +363,8 @@ pub const State = struct {
         if (show_inspector) self.apply(alloc, io, .show_inspector);
         if (ctx.isChordPressed(self.keymap.show_output_chord)) self.apply(alloc, io, .show_output);
         if (ctx.isChordPressed(self.keymap.show_job_forrest_chord)) self.apply(alloc, io, .show_job_forrest);
+        if (ctx.isChordPressed(self.keymap.increase_font_chord)) self.apply(alloc, io, .increase_font);
+        if (ctx.isChordPressed(self.keymap.decrease_font_chord)) self.apply(alloc, io, .decrease_font);
         if (ctx.isKeyPressed(self.keymap.focus_left_key, false)) self.apply(alloc, io, .focus_left);
 
         self.draw(alloc, io, ctx);
@@ -353,145 +373,260 @@ pub const State = struct {
     fn draw(self: *State, alloc: std.mem.Allocator, io: std.Io, ctx: framectx.FrameCtx) void {
         const alpha: f32 = @floatCast(0.50 + 0.30 * @sin(ctx.time * 1.25));
 
-        const tree_border: c.ImVec4 = if (self.focus == .left)
-            .{ .x = 0.25, .y = 0.30, .z = 0.50, .w = 1.0 }
-        else
-            .{ .x = 0.08, .y = 0.08, .z = 0.12, .w = 1.0 };
+        const header_h = drawHeaderWithFps(ctx, self.wd_path);
+        const size = ctx.size();
+        const screen_w: i32 = @intFromFloat(size.x);
+        const screen_h: i32 = @intFromFloat(size.y);
 
-        c.ImGui_PushStyleColorImVec4(c.ImGuiCol_Border, tree_border);
-        const tree_width = @max(filetree_min_width, self.file_tree.content_width);
-        if (c.ImGui_BeginChild("tree", .{ .x = tree_width, .y = 0 }, c.ImGuiChildFlags_Borders, c.ImGuiWindowFlags_NoScrollbar)) {
-            defer c.ImGui_EndChild();
-            const pos = c.ImGui_GetWindowPos();
-            const size = c.ImGui_GetWindowSize();
-            const tree_ctx = ctx.transformSized(pos, size);
+        const pane_inset_px: i32 = 6;
+        const body_y_px: i32 = @max(0, @as(i32, @intFromFloat(@ceil(header_h))));
 
-            const line_h = c.ImGui_GetTextLineHeight();
-            var i: usize = 0;
-            const prev_sel = self.file_tree.active;
-            while (i < self.file_tree.visible.items.len) : (i += 1) {
-                const r = framectx.Region{ .x = 0, .y = @as(f32, @floatFromInt(i)) * line_h, .w = 1, .h = line_h };
-                if (tree_ctx.mouseIn(r)) {
-                    self.file_tree.setSelectedIndex(i);
-                }
-                if (tree_ctx.mouseOver(r) and ctx.mouse_state == .pressed) {
-                    self.file_tree.setSelectedIndex(i);
-                    self.focus = .left;
-                }
-            }
-            if (prev_sel != self.file_tree.active) {
-                self.apply(alloc, io, .selection_changed);
-            }
+        const pane_x_px: i32 = pane_inset_px;
+        const pane_y_px: i32 = body_y_px + pane_inset_px;
+        const pane_w_px: i32 = @max(2, screen_w - pane_inset_px * 2);
+        const pane_h_px: i32 = @max(2, screen_h - pane_y_px - pane_inset_px);
 
-            self.file_tree.content_width = self.file_tree.draw(tree_ctx);
+        const body_y: f32 = @floatFromInt(pane_y_px);
+        const body_h: f32 = @floatFromInt(pane_h_px);
 
-            if (self.focus != .left) {
-                const wm_region = framectx.Region{
-                    .x = 0,
-                    .y = size.y * 0.75,
-                    .w = size.x,
-                    .h = size.y * 0.25,
-                };
-                drawPaneWatermark(tree_ctx, wm_region, "Press ESC to focus left pane", alpha);
-            }
-        }
-        c.ImGui_PopStyleColor();
+        const pane_w: f32 = @floatFromInt(pane_w_px);
+        const max_tree = @max(120.0, pane_w - 200.0);
+        const tree_width_raw = @min(@max(filetree_min_width, self.file_tree.content_width), max_tree);
+        const tree_width_px: i32 = @max(1, @min(@as(i32, @intFromFloat(tree_width_raw)), pane_w_px - 2));
 
-        c.ImGui_SameLine();
+        const tree_x_px: i32 = pane_x_px;
+        const right_x_px: i32 = tree_x_px + tree_width_px + 1;
+        const right_w_px: i32 = @max(1, pane_w_px - tree_width_px - 1);
 
-        const right_border: c.ImVec4 = if (self.focus == .right)
-            .{ .x = 0.25, .y = 0.30, .z = 0.50, .w = 1.0 }
-        else
-            .{ .x = 0.08, .y = 0.08, .z = 0.12, .w = 1.0 };
+        const tree_x: f32 = @floatFromInt(tree_x_px);
+        const tree_width: f32 = @floatFromInt(tree_width_px);
+        const right_x: f32 = @floatFromInt(right_x_px);
+        const right_w: f32 = @floatFromInt(right_w_px);
 
-        c.ImGui_PushStyleColorImVec4(c.ImGuiCol_Border, right_border);
-        if (c.ImGui_BeginChild("right", .{ .x = 0, .y = 0 }, c.ImGuiChildFlags_Borders, c.ImGuiWindowFlags_None)) {
-            defer c.ImGui_EndChild();
-            const pos = c.ImGui_GetWindowPos();
-            const size = c.ImGui_GetWindowSize();
-            const right_ctx = ctx.transformSized(pos, size);
+        const content_inset: f32 = 2;
+        const tree_ctx = ctx.transformSized(
+            .{ .x = tree_x + content_inset, .y = body_y + content_inset },
+            .{ .x = @max(1, tree_width - content_inset * 2), .y = @max(1, body_h - content_inset * 2) },
+        );
+        const right_ctx = ctx.transformSized(
+            .{ .x = right_x + content_inset, .y = body_y + content_inset },
+            .{ .x = @max(1, right_w - content_inset * 2), .y = @max(1, body_h - content_inset * 2) },
+        );
+        const tree_size = tree_ctx.size();
+        const right_size = right_ctx.size();
 
-            if (self.right_pane) |rp| switch (rp) {
-                .inspector => self.inspector_state.draw(right_ctx),
-                .output => self.output_state.draw(alloc, io, &self.pipelines, right_ctx),
-                .job_forrest => self.job_forrest_state.draw(right_ctx, io),
+        const prev_sel = self.file_tree.active;
+        const line_h = tree_ctx.lineHeight();
+        var i: usize = 0;
+        while (i < self.file_tree.visible.items.len) : (i += 1) {
+            const r = framectx.Region{
+                .x = 0,
+                .y = @as(f32, @floatFromInt(i)) * line_h,
+                .w = tree_size.x,
+                .h = line_h,
             };
-
-            if (self.focus != .right) {
-                const wm_region = framectx.Region{
-                    .x = 0,
-                    .y = size.y * 0.75,
-                    .w = size.x,
-                    .h = size.y * 0.25,
-                };
-                var watermark_buf: [256]u8 = undefined;
-                const watermark = std.fmt.bufPrint(
-                    &watermark_buf,
-                    "Press {s} to focus right\nPress {s} to show inspector\nPress {s} to show output\nPress {s} to show jobs",
-                    .{
-                        self.keymap.focus_right_label,
-                        self.keymap.show_inspector_label,
-                        self.keymap.show_output_label,
-                        self.keymap.show_job_forrest_label,
-                    },
-                ) catch "";
-                drawPaneWatermark(right_ctx, wm_region, watermark, alpha);
+            if (tree_ctx.mouseIn(r)) self.file_tree.setSelectedIndex(i);
+            if (tree_ctx.mouseOver(r) and ctx.mouse_state == .pressed) {
+                self.file_tree.setSelectedIndex(i);
+                self.focus = .left;
             }
         }
-        c.ImGui_PopStyleColor();
+        if (prev_sel != self.file_tree.active) {
+            self.apply(alloc, io, .selection_changed);
+        }
+
+        tree_ctx.beginClip(.{ .x = 0, .y = 0, .w = tree_size.x, .h = tree_size.y });
+        self.file_tree.content_width = self.file_tree.draw(tree_ctx);
+        if (self.focus != .left) {
+            const wm_region = framectx.Region{
+                .x = 0,
+                .y = tree_size.y * 0.75,
+                .w = tree_size.x,
+                .h = tree_size.y * 0.25,
+            };
+            drawPaneWatermark(tree_ctx, wm_region, "Press ESC to focus left pane", alpha);
+        }
+        tree_ctx.endClip();
+
+        right_ctx.beginClip(.{ .x = 0, .y = 0, .w = right_size.x, .h = right_size.y });
+        if (self.right_pane) |rp| switch (rp) {
+            .inspector => self.inspector_state.draw(right_ctx),
+            .output => self.output_state.draw(alloc, io, &self.pipelines, right_ctx),
+            .job_forrest => self.job_forrest_state.draw(right_ctx, io),
+        };
+
+        if (self.focus != .right) {
+            const wm_region = framectx.Region{
+                .x = 0,
+                .y = right_size.y * 0.75,
+                .w = right_size.x,
+                .h = right_size.y * 0.25,
+            };
+            var watermark_buf: [256]u8 = undefined;
+            const watermark = std.fmt.bufPrint(
+                &watermark_buf,
+                "Press {s} to focus right\nPress {s} to show inspector\nPress {s} to show output\nPress {s} to show jobs",
+                .{
+                    self.keymap.focus_right_label,
+                    self.keymap.show_inspector_label,
+                    self.keymap.show_output_label,
+                    self.keymap.show_job_forrest_label,
+                },
+            ) catch "";
+            drawPaneWatermark(right_ctx, wm_region, watermark, alpha);
+        }
+        right_ctx.endClip();
+
+        const tree_border = if (self.focus == .left) 0xFF7F6C3F else ctx.color(.Border);
+        const right_border = if (self.focus == .right) 0xFF7F6C3F else ctx.color(.Border);
+        drawBorder(ctx, .{ .x = tree_x, .y = body_y, .w = tree_width, .h = body_h }, tree_border, self.focus == .left);
+        drawBorder(ctx, .{ .x = right_x, .y = body_y, .w = right_w, .h = body_h }, right_border, self.focus == .right);
     }
 };
 
-fn drawHeaderWithFps(wd_path: [:0]const u8) void {
-    const top_line_pos = c.ImGui_GetCursorScreenPos();
-    c.ImGui_TextUnformatted(wd_path.ptr);
+fn drawHeaderWithFps(ctx: framectx.FrameCtx, wd_path: [:0]const u8) f32 {
+    const line_h = ctx.lineHeight();
+    const wd = wd_path;
+    ctx.textEx(0, 0, wd);
 
-    const io_state = c.ImGui_GetIO();
     var fps_buf: [32:0]u8 = undefined;
-    const fps_txt = std.fmt.bufPrintZ(&fps_buf, "{d:.0} FPS", .{io_state.*.Framerate}) catch "? FPS";
-    const fps_size = c.ImGui_CalcTextSize(@ptrCast(fps_txt.ptr));
+    const fps = std.fmt.bufPrintZ(&fps_buf, "{d} FPS", .{rl.getFPS()}) catch "? FPS";
+    const fps_size = ctx.textSize(@ptrCast(fps.ptr));
+    const fps_x = ctx.size().x - fps_size.x - 4;
+    ctx.textEx(fps_x, 0, fps);
 
-    const win_pos = c.ImGui_GetWindowPos();
-    const win_size = c.ImGui_GetWindowSize();
-    const style = c.ImGui_GetStyle();
-    const fps_x = win_pos.x + win_size.x - style.*.WindowPadding.x - fps_size.x;
-    c.ImGui_SetCursorScreenPos(.{ .x = fps_x, .y = top_line_pos.y });
-    c.ImGui_TextUnformatted(@ptrCast(fps_txt.ptr));
+    const sep_y = line_h + 4;
+    ctx.rectFilled(0, sep_y, ctx.size().x, 1, ctx.color(.Border));
+    return sep_y + 4;
+}
 
-    c.ImGui_SetCursorScreenPos(.{
-        .x = top_line_pos.x,
-        .y = top_line_pos.y + c.ImGui_GetTextLineHeightWithSpacing(),
-    });
-    c.ImGui_Separator();
+fn drawBorder(ctx: framectx.FrameCtx, r: framectx.Region, col: framectx.U32, animate: bool) void {
+    const x_px: i32 = @as(i32, @intFromFloat(@floor(r.x)));
+    const y_px: i32 = @as(i32, @intFromFloat(@floor(r.y)));
+    const w_px: i32 = @max(1, @as(i32, @intFromFloat(@floor(r.w))));
+    const h_px: i32 = @max(1, @as(i32, @intFromFloat(@floor(r.h))));
+
+    const x: f32 = @floatFromInt(x_px);
+    const y: f32 = @floatFromInt(y_px);
+    const w: f32 = @floatFromInt(w_px);
+    const h: f32 = @floatFromInt(h_px);
+
+    const thickness_px: i32 = 2;
+    const thickness: f32 = @floatFromInt(thickness_px);
+    const speed = std.math.pi * 2.0;
+    const pulse_col = if (animate) animatedBorderColor(col, ctx.time, speed) else col;
+
+    const horiz_segments: i32 = @max(16, @min(96, w_px));
+    const vert_segments: i32 = @max(16, @min(96, h_px));
+
+    var i: i32 = 0;
+    while (i < horiz_segments) : (i += 1) {
+        const x0_i = x_px + @divTrunc(i * w_px, horiz_segments);
+        const x1_i = x_px + @divTrunc((i + 1) * w_px, horiz_segments);
+        const seg_w_i = @max(1, x1_i - x0_i);
+
+        const sx = @as(f32, @floatFromInt(x0_i + @divTrunc(seg_w_i, 2)));
+
+        _ = sx;
+        const top_col = pulse_col;
+        const bottom_col = pulse_col;
+
+        ctx.rectFilled(@floatFromInt(x0_i), y, @floatFromInt(seg_w_i), thickness, top_col);
+        ctx.rectFilled(@floatFromInt(x0_i), y + h - thickness, @floatFromInt(seg_w_i), thickness, bottom_col);
+    }
+
+    i = 0;
+    while (i < vert_segments) : (i += 1) {
+        const y0_i = y_px + @divTrunc(i * h_px, vert_segments);
+        const y1_i = y_px + @divTrunc((i + 1) * h_px, vert_segments);
+        const seg_h_i = @max(1, y1_i - y0_i);
+
+        const sy = @as(f32, @floatFromInt(y0_i + @divTrunc(seg_h_i, 2)));
+
+        _ = sy;
+        const left_col = pulse_col;
+        const right_col = pulse_col;
+
+        ctx.rectFilled(x, @floatFromInt(y0_i), thickness, @floatFromInt(seg_h_i), left_col);
+        ctx.rectFilled(x + w - thickness, @floatFromInt(y0_i), thickness, @floatFromInt(seg_h_i), right_col);
+    }
+}
+
+fn animatedBorderColor(base: framectx.U32, t: f64, speed: f32) framectx.U32 {
+    const phase = @as(f32, @floatCast(t * speed));
+    const pulse = std.math.sin(phase);
+    const shade = 1.0 + pulse * 0.5;
+    return shadeColor(base, shade);
+}
+
+fn shadeColor(col: framectx.U32, brightness: f32) framectx.U32 {
+    const b = std.math.clamp(brightness, 0.2, 1.6);
+
+    const r0: f32 = @floatFromInt(col & 0xFF);
+    const g0: f32 = @floatFromInt((col >> 8) & 0xFF);
+    const b0: f32 = @floatFromInt((col >> 16) & 0xFF);
+    const a: u32 = (col >> 24) & 0xFF;
+
+    const r: u32 = @intFromFloat(std.math.clamp(r0 * b, 0, 255));
+    const g: u32 = @intFromFloat(std.math.clamp(g0 * b, 0, 255));
+    const bl: u32 = @intFromFloat(std.math.clamp(b0 * b, 0, 255));
+
+    return (a << 24) | (bl << 16) | (g << 8) | r;
 }
 
 fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u8, alpha: f32) void {
-    ctx.setFontScale(2.0);
+    const preferred_scales = [_]f32{ 2.0, 1.5, 1.0 };
+    var chosen_scale: f32 = preferred_scales[preferred_scales.len - 1];
+
+    const avail_w = @max(r.w - 12, 1);
+    for (preferred_scales) |candidate| {
+        ctx.setFontScale(candidate);
+        var max_w: f32 = 0;
+        var probe = std.mem.splitScalar(u8, text, '\n');
+        while (probe.next()) |line| {
+            var line_buf: [256]u8 = undefined;
+            const n = @min(line.len, line_buf.len - 1);
+            @memcpy(line_buf[0..n], line[0..n]);
+            line_buf[n] = 0;
+            const size = ctx.textSize(@ptrCast(&line_buf));
+            if (size.x > max_w) max_w = size.x;
+        }
+        if (max_w <= avail_w) {
+            chosen_scale = candidate;
+            break;
+        }
+    }
+
+    ctx.setFontScale(chosen_scale);
     defer ctx.setFontScale(1.0);
 
-    const line_h = ctx.lineHeight();
-    const line_gap = line_h * 0.4;
+    const nominal_line_h = ctx.lineHeight();
+    const line_gap = nominal_line_h * 0.25;
 
     var line_count: usize = 0;
-    var max_w: f32 = 0;
+    var line_heights: [16]f32 = undefined;
+    var total_h: f32 = 0;
     var pass1 = std.mem.splitScalar(u8, text, '\n');
     while (pass1.next()) |line| {
+        if (line_count >= line_heights.len) break;
         var line_buf: [256]u8 = undefined;
         const n = @min(line.len, line_buf.len - 1);
         @memcpy(line_buf[0..n], line[0..n]);
         line_buf[n] = 0;
         const size = ctx.textSize(@ptrCast(&line_buf));
-        if (size.x > max_w) max_w = size.x;
+        const h = @max(size.y, nominal_line_h * 0.75);
+        line_heights[line_count] = h;
+        total_h += h;
         line_count += 1;
     }
     if (line_count == 0) return;
-
-    const total_h = @as(f32, @floatFromInt(line_count)) * line_h +
-        @as(f32, @floatFromInt(line_count - 1)) * line_gap;
+    total_h += @as(f32, @floatFromInt(line_count - 1)) * line_gap;
     var y = r.y + (r.h - total_h) * 0.5;
 
     var pass2 = std.mem.splitScalar(u8, text, '\n');
+    var line_idx: usize = 0;
     while (pass2.next()) |line| {
+        if (line_idx >= line_count) break;
         var line_buf: [256]u8 = undefined;
         const n = @min(line.len, line_buf.len - 1);
         @memcpy(line_buf[0..n], line[0..n]);
@@ -499,7 +634,8 @@ fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u
         const size = ctx.textSize(@ptrCast(&line_buf));
         const x = r.x + (r.w - size.x) * 0.5;
         ctx.textAlpha(x, y, @ptrCast(&line_buf), alpha);
-        y += line_h + line_gap;
+        y += line_heights[line_idx] + line_gap;
+        line_idx += 1;
     }
 }
 

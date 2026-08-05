@@ -14,6 +14,13 @@ pub fn draw(
     ctx: framectx.FrameCtx,
 ) void {
     var y: f32 = 8;
+    const line_h = ctx.lineHeight();
+    const pad: f32 = 10;
+    const section_gap: f32 = 8;
+    const row_gap: f32 = 4;
+    const label_x: f32 = 10;
+    const value_x: f32 = 180;
+
     var it = pipelines.iterator();
     while (it.next()) |entry| {
         const wt = entry.key_ptr.*;
@@ -37,10 +44,17 @@ pub fn draw(
         const last_done = pipeline.latest_done_job();
         const last_successful = pipeline.latest_job();
 
-        const line_h = ctx.lineHeight();
         const query_line_count = lineCount(query_text);
-        const header_h: f32 = 80;
-        const body_h = @as(f32, @floatFromInt(query_line_count)) * line_h + 28;
+
+        const title_y = y + pad;
+        const row1_y = title_y + line_h + section_gap;
+        const row2_y = row1_y + line_h + row_gap;
+        const row3_y = row2_y + line_h + row_gap;
+        const query_label_y = row3_y + line_h + section_gap;
+        const header_h = (query_label_y - y) + line_h + 6;
+
+        const query_start_y = y + header_h + 6;
+        const body_h = @as(f32, @floatFromInt(query_line_count)) * line_h + 12;
         const card_h = header_h + body_h;
 
         const card_x: f32 = 8;
@@ -51,38 +65,40 @@ pub fn draw(
         ctx.rectFilled(card_x, y, card_w, card_h, card_bg);
         ctx.rectFilled(card_x, y, card_w, header_h, header_bg);
 
-        ctx.textEx(card_x + 10, y + 8, wt_path);
-        ctx.text(card_x + 10, y + 26, "Last spawned:");
+        ctx.textEx(card_x + label_x, title_y, wt_path);
+
+        ctx.text(card_x + label_x, row1_y, "Last spawned:");
         if (last_spawned) |id| {
-            const spawned_ctx = ctx.transform(.{ .x = card_x + 180, .y = y + 26 });
+            const spawned_ctx = ctx.transform(.{ .x = card_x + value_x, .y = row1_y });
             job.drawRootJobID(spawned_ctx, io, id);
         } else {
-            ctx.text(card_x + 180, y + 26, "<none>");
+            ctx.text(card_x + value_x, row1_y, "<none>");
         }
 
-        ctx.text(card_x + 10, y + 44, "Last done:");
+        ctx.text(card_x + label_x, row2_y, "Last done:");
         if (last_done) |id| {
-            const done_ctx = ctx.transform(.{ .x = card_x + 180, .y = y + 44 });
+            const done_ctx = ctx.transform(.{ .x = card_x + value_x, .y = row2_y });
             job.drawRootJobID(done_ctx, io, id);
         } else {
-            ctx.text(card_x + 180, y + 44, "<none>");
+            ctx.text(card_x + value_x, row2_y, "<none>");
         }
 
-        ctx.text(card_x + 10, y + 62, "Last success:");
+        ctx.text(card_x + label_x, row3_y, "Last success:");
         if (last_successful) |id| {
-            const success_ctx = ctx.transform(.{ .x = card_x + 180, .y = y + 62 });
+            const success_ctx = ctx.transform(.{ .x = card_x + value_x, .y = row3_y });
             job.drawRootJobID(success_ctx, io, id);
         } else {
-            ctx.text(card_x + 180, y + 62, "<none>");
+            ctx.text(card_x + value_x, row3_y, "<none>");
         }
-        ctx.text(card_x + 10, y + header_h + 6, "Query:");
+
+        ctx.text(card_x + label_x, query_label_y, "Query:");
 
         var line_it = std.mem.splitScalar(u8, query_text, '\n');
         var row: usize = 0;
         while (line_it.next()) |line| {
             ctx.textEx(
-                card_x + 10,
-                y + header_h + 6 + line_h + @as(f32, @floatFromInt(row)) * line_h,
+                card_x + label_x,
+                query_start_y + @as(f32, @floatFromInt(row)) * line_h,
                 line,
             );
             row += 1;

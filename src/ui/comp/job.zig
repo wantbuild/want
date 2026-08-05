@@ -1,6 +1,7 @@
 const std = @import("std");
 const ordered = @import("ordered");
 const framectx = @import("../framectx.zig");
+const icons = @import("../icons.zig");
 const sys = @import("../../sys/root.zig");
 const myc = @import("../../mycelium.zig");
 
@@ -8,7 +9,7 @@ const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 const anyvalue_field_lines: usize = 4;
 const btree_branching_factor = 8;
 
-const IOKind = enum { input, output };
+const IOKind = enum { input, output, children };
 
 const NodeKey = struct {
     root_id: sys.RootJobID,
@@ -24,21 +25,22 @@ pub const JobTree = struct {
     root_id: sys.RootJobID,
     root_job: *sys.Job,
 
-    fn rowCount(self: JobTree, forrest: *const JobForrest) usize {
-        return rowCountNode(forrest, self.root_id, self.root_job, true);
-    }
-
     fn height(self: JobTree, forrest: *const JobForrest, ctx: framectx.FrameCtx) f32 {
         const line_h = ctx.lineHeight();
         const header_h: f32 = line_h + 10;
-        const rows_h = @as(f32, @floatFromInt(self.rowCount(forrest))) * line_h;
-        var total = header_h + rows_h + 16;
+        var total = header_h + nodeHeight(forrest, self.root_id, self.root_job, ctx, true, false) + 16;
 
-        const output_header_h = line_h + 6;
+        const output_header_h = line_h;
         total += output_header_h;
         const out_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .output };
         const has_output = rootDoneValue(self.root_job.info()) != null;
         total += @as(f32, @floatFromInt(ioLineCount(forrest, out_key, has_output, false) - 1)) * line_h;
+
+        const children_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .children };
+        total += line_h;
+        if (forrest.ioExpanded(children_key, true)) {
+            total += childrenViewportHeight(ctx);
+        }
         return total;
     }
 
@@ -84,11 +86,15 @@ pub const JobTree = struct {
 
         const body_ctx = ctx.transform(.{ .x = card_x + 10, .y = card_y + header_h + 4 });
         var y: f32 = 0;
-        drawNodeRows(forrest, self.root_id, self.root_job, body_ctx, &y, 0);
+        drawNodeRows(forrest, self.root_id, self.root_job, body_ctx, &y, 0, null, false);
 
         const out_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .output };
+        const layout = nodeLayout(body_ctx);
+        const output_x = card_x + 10 + layout.disclosure_w + layout.icon_gap + layout.io_extra_indent;
         var output_y = card_y + header_h + 8 + y;
-        drawJobIO(forrest, ctx, card_x + 12, &output_y, card_w - 24, "output", out_key, rootDoneValue(root_info), false);
+        drawJobIO(forrest, ctx, output_x, &output_y, card_w - 24, "output", out_key, rootDoneValue(root_info), false);
+
+        drawJobChildren(forrest, self.root_id, self.root_job, ctx, &output_y, output_x, card_w - 24, 0, true);
     }
 };
 
@@ -106,6 +112,7 @@ pub const JobForrest = struct {
     cursor: ?sys.RootJobID = null,
     expanded: std.AutoHashMapUnmanaged(NodeKey, void) = .{},
     io_state: std.AutoHashMapUnmanaged(IOKey, bool) = .{},
+    children_scroll: std.AutoHashMapUnmanaged(NodeKey, f32) = .{},
 
     pub const Action = enum {
         cursor_up,
@@ -122,6 +129,7 @@ pub const JobForrest = struct {
             .cursor = null,
             .expanded = .{},
             .io_state = .{},
+            .children_scroll = .{},
         };
     }
 
@@ -130,6 +138,7 @@ pub const JobForrest = struct {
         self.roots.deinit();
         self.expanded.deinit(self.alloc);
         self.io_state.deinit(self.alloc);
+        self.children_scroll.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -227,6 +236,14 @@ pub const JobForrest = struct {
         self.io_state.put(self.alloc, key, next) catch {};
     }
 
+    fn childrenScroll(self: *const JobForrest, key: NodeKey) f32 {
+        return self.children_scroll.get(key) orelse 0;
+    }
+
+    fn setChildrenScroll(self: *JobForrest, key: NodeKey, y: f32) void {
+        self.children_scroll.put(self.alloc, key, @max(0, y)) catch {};
+    }
+
     fn orderedRootIDs(self: *const JobForrest) ![]sys.RootJobID {
         var out = std.ArrayList(sys.RootJobID).empty;
         defer out.deinit(self.alloc);
@@ -245,47 +262,54 @@ fn nodeExpanded(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const 
     return is_root;
 }
 
-fn rowCountNode(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, is_root: bool) usize {
+fn nodeHeight(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, is_root: bool, show_children_section: bool) f32 {
+    _ = is_root;
+    const line_h = ctx.lineHeight();
     const in_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .input };
-    var count: usize = 1 + ioLineCount(forrest, in_key, true, true);
-    if (!nodeExpanded(forrest, root_id, job, is_root)) return count;
-    for (job.children.items) |*child| {
-        count += rowCountNode(forrest, root_id, child, false);
+
+    var total = line_h;
+    total += @as(f32, @floatFromInt(ioLineCount(forrest, in_key, true, true))) * line_h;
+    if (show_children_section) {
+        const children_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .children };
+        total += line_h;
+        if (forrest.ioExpanded(children_key, true)) {
+            total += childrenViewportHeight(ctx);
+        }
     }
-    return count;
+    return total;
 }
 
-fn drawNodeRows(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize) void {
+fn drawNodeRows(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize, job_id: ?sys.JobID, show_children_section: bool) void {
+    const size = ctx.size();
+    if (size.x <= 0 or size.y <= 0 or y.* >= size.y) return;
+
     const info = @constCast(job).info();
     const line_h = ctx.lineHeight();
-    const font_size = ctx.fontSize();
-    const text_color = ctx.color(framectx.Col.Text);
-    const half_s = font_size * 0.2;
-    const indent = @as(f32, @floatFromInt(depth)) * font_size * 1.6;
+    const layout = nodeLayout(ctx);
+    const indent = @as(f32, @floatFromInt(depth)) * layout.indent_step;
+    const op_x = indent + layout.disclosure_w + layout.icon_gap;
     const has_children = job.children.items.len > 0;
     const expanded = nodeExpanded(forrest, root_id, job, depth == 0);
 
     if (has_children) {
-        const ax = indent + 6;
-        const ay = y.* + line_h * 0.5;
-        if (expanded) {
-            ctx.triangleFilled(.{ .x = ax - half_s, .y = ay - half_s * 0.6 }, .{ .x = ax + half_s, .y = ay - half_s * 0.6 }, .{ .x = ax, .y = ay + half_s * 1.4 }, text_color);
-        } else {
-            ctx.triangleFilled(.{ .x = ax - half_s * 0.6, .y = ay - half_s }, .{ .x = ax + half_s * 1.4, .y = ay }, .{ .x = ax - half_s * 0.6, .y = ay + half_s }, text_color);
-        }
+        drawDisclosureArrow(ctx, indent, y.*, expanded, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);
     }
 
-    var op_buf: [256]u8 = undefined;
-    const op_line = std.fmt.bufPrint(&op_buf, "{s}  op={s}", .{ stateLabel(info.state), info.opName() }) catch "op";
-    ctx.textEx(indent + 18, y.*, op_line);
+    var op_buf: [320]u8 = undefined;
+    const op_line = if (job_id) |jid|
+        (std.fmt.bufPrint(&op_buf, "job={d} {s}  op={s}", .{ jid, stateLabel(info.state), info.opName() }) catch "op")
+    else
+        (std.fmt.bufPrint(&op_buf, "{s}  op={s}", .{ stateLabel(info.state), info.opName() }) catch "op");
+    ctx.textEx(op_x, y.*, op_line);
     y.* += line_h;
 
     const in_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .input };
-    drawJobIO(@constCast(forrest), ctx, indent + 28, y, 700, "input", in_key, info.task.input, true);
+    const io_x = op_x + layout.io_extra_indent;
+    const io_w = @max(40, ctx.size().x - io_x - 8);
+    drawJobIO(forrest, ctx, io_x, y, io_w, "input", in_key, info.task.input, true);
 
-    if (!expanded) return;
-    for (job.children.items) |*child| {
-        drawNodeRows(forrest, root_id, child, ctx, y, depth + 1);
+    if (show_children_section) {
+        drawJobChildren(forrest, root_id, job, ctx, y, io_x, io_w, depth, expanded);
     }
 }
 
@@ -323,25 +347,87 @@ fn drawAnyValue(ctx: framectx.FrameCtx, x: f32, y: f32, prefix: []const u8, valu
 
 fn drawJobIO(forrest: *JobForrest, ctx: framectx.FrameCtx, x: f32, y: *f32, width: f32, label: []const u8, key: IOKey, maybe_value: ?myc.AnyValue, default_expanded: bool) void {
     const line_h = ctx.lineHeight();
-    const header_h = line_h + 4;
+    const header_h = line_h;
     const region = framectx.Region{ .x = x, .y = y.*, .w = width, .h = header_h };
     if (ctx.mouseIn(region)) {
         forrest.toggleIO(key, default_expanded);
     }
 
     const expanded = forrest.ioExpanded(key, default_expanded);
-    drawDisclosureArrow(ctx, x + 4, y.* + line_h * 0.45, expanded, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);
-    ctx.textEx(x + 16, y.*, label);
+    const disclosure_w = disclosureWidth(ctx);
+    const icon_gap = @max(ctx.fontSize() * 0.4, 8.0);
+    const label_x = x + disclosure_w + icon_gap;
+    drawDisclosureArrow(ctx, x, y.*, expanded, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);
+    ctx.textEx(label_x, y.*, label);
     y.* += line_h;
 
     if (!expanded) return;
+    const value_x = label_x;
     if (maybe_value) |value| {
-        drawAnyValue(ctx, x + 20, y.*, label, value, line_h);
-        y.* += @as(f32, @floatFromInt(anyvalue_field_lines)) * line_h;
+        const value_h = @as(f32, @floatFromInt(anyvalue_field_lines)) * line_h;
+        const backdrop_pad: f32 = 4;
+        const value_w = @max(1, x + width - value_x - backdrop_pad);
+        ctx.rectFilled(value_x - backdrop_pad, y.* - 1, value_w + backdrop_pad * 2, value_h + 2, ctx.color(framectx.Col.ChildBg));
+        drawAnyValue(ctx, value_x, y.*, label, value, line_h);
+        y.* += value_h;
     } else {
-        ctx.textEx(x + 20, y.*, "<none>");
+        ctx.textEx(value_x, y.*, "<none>");
         y.* += line_h;
     }
+}
+
+fn drawJobChildren(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, x: f32, width: f32, depth: usize, expanded: bool) void {
+    const line_h = ctx.lineHeight();
+    const key_node: NodeKey = .{ .root_id = root_id, .ptr = @intFromPtr(job) };
+    const key: IOKey = .{ .node = key_node, .kind = .children };
+    const disclosure_w = disclosureWidth(ctx);
+    const icon_gap = @max(ctx.fontSize() * 0.4, 8.0);
+    const label_x = x + disclosure_w + icon_gap;
+
+    const region = framectx.Region{ .x = x, .y = y.*, .w = width, .h = line_h };
+    if (ctx.mouseIn(region)) {
+        forrest.toggleIO(key, true);
+    }
+
+    const section_open = forrest.ioExpanded(key, true);
+    drawDisclosureArrow(ctx, x, y.*, section_open, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);
+    ctx.textEx(label_x, y.*, "children");
+    y.* += line_h;
+
+    if (!section_open) return;
+
+    const viewport_h = childrenViewportHeight(ctx);
+    const viewport = framectx.Region{ .x = label_x, .y = y.*, .w = @max(1, x + width - label_x), .h = viewport_h };
+    const backdrop_pad: f32 = 4;
+    ctx.rectFilled(viewport.x - backdrop_pad, viewport.y - 1, viewport.w + backdrop_pad * 2, viewport.h + 2, ctx.color(framectx.Col.ChildBg));
+
+    const wheel = ctx.mouseWheelY();
+    if (wheel != 0 and ctx.mouseOver(viewport)) {
+        const scroll = forrest.childrenScroll(key_node);
+        const step = line_h * 2;
+        forrest.setChildrenScroll(key_node, scroll - wheel * step);
+    }
+
+    ctx.beginClip(viewport);
+    var inner_y: f32 = -forrest.childrenScroll(key_node);
+    if (expanded) {
+        for (job.children.items, 0..) |*child, child_idx| {
+            if (inner_y > viewport.h) break;
+            if (inner_y + line_h < 0) {
+                const skip_h = nodeHeight(forrest, root_id, child, ctx, false, true);
+                inner_y += skip_h;
+                continue;
+            }
+            drawNodeRows(forrest, root_id, child, ctx.transform(.{ .x = label_x, .y = y.* }), &inner_y, depth + 1, @intCast(child_idx), true);
+        }
+    }
+    ctx.endClip();
+
+    y.* += viewport_h;
+}
+
+fn childrenViewportHeight(ctx: framectx.FrameCtx) f32 {
+    return @max(ctx.lineHeight() * 8.0, ctx.fontSize() * 10.0);
 }
 
 fn ioLineCount(forrest: *const JobForrest, key: IOKey, has_value: bool, default_expanded: bool) usize {
@@ -431,21 +517,32 @@ fn rootDoneValue(info: sys.JobInfo) ?myc.AnyValue {
 }
 
 fn drawDisclosureArrow(ctx: framectx.FrameCtx, x: f32, y: f32, expanded: bool, color: framectx.U32, half_s: f32) void {
-    if (expanded) {
-        ctx.triangleFilled(
-            .{ .x = x - half_s, .y = y - half_s * 0.6 },
-            .{ .x = x + half_s, .y = y - half_s * 0.6 },
-            .{ .x = x, .y = y + half_s * 1.4 },
-            color,
-        );
-    } else {
-        ctx.triangleFilled(
-            .{ .x = x - half_s * 0.6, .y = y - half_s },
-            .{ .x = x + half_s * 1.4, .y = y },
-            .{ .x = x - half_s * 0.6, .y = y + half_s },
-            color,
-        );
-    }
+    _ = color;
+    _ = half_s;
+    ctx.textEx(x, y, if (expanded) icons.expanded else icons.collapsed);
+}
+
+fn disclosureWidth(ctx: framectx.FrameCtx) f32 {
+    const down_w = ctx.textSize(@ptrCast(icons.expanded.ptr)).x;
+    const right_w = ctx.textSize(@ptrCast(icons.collapsed.ptr)).x;
+    return @max(@max(down_w, right_w), ctx.fontSize() * 0.9);
+}
+
+const NodeLayout = struct {
+    indent_step: f32,
+    disclosure_w: f32,
+    icon_gap: f32,
+    io_extra_indent: f32,
+};
+
+fn nodeLayout(ctx: framectx.FrameCtx) NodeLayout {
+    const font_size = ctx.fontSize();
+    return .{
+        .indent_step = @max(font_size * 1.2, 18.0),
+        .disclosure_w = disclosureWidth(ctx),
+        .icon_gap = @max(font_size * 0.4, 8.0),
+        .io_extra_indent = @max(font_size * 0.7, 10.0),
+    };
 }
 
 fn isRunning(state: JobState) bool {
