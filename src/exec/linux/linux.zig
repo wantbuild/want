@@ -1,6 +1,6 @@
 const std = @import("std");
 const sys = @import("../../sys/root.zig");
-const stores = @import("../../stores.zig");
+const stores = @import("stores");
 
 pub const MountConfig = @import("config.zig").MountConfig;
 pub const NetworkConfig = @import("config.zig").NetworkConfig;

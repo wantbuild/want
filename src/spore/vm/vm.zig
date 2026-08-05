@@ -1,6 +1,6 @@
 const std = @import("std");
-const myc = @import("../../mycelium.zig");
-const stores = @import("../../stores.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
 
 pub const Expr = union(enum) {
     pub const Apply = struct {

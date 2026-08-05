@@ -1,6 +1,6 @@
 const std = @import("std");
-const myc = @import("mycelium.zig");
-const stores = @import("stores.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
 
 // MAX_PATH_LEN
 pub const MAX_PATH_LEN = 4096;

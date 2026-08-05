@@ -1,7 +1,7 @@
 const std = @import("std");
 const vm = @import("vm.zig");
-const myc = @import("../../mycelium.zig");
-const stores = @import("../../stores.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
 
 test "vm eval table" {
     const Case = struct {

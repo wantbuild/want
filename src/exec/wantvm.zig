@@ -1,8 +1,8 @@
 const std = @import("std");
 const wantfs = @import("../wantfs.zig");
 const sys = @import("../sys/sys.zig");
-const stores = @import("../stores.zig");
-const myc = @import("../mycelium.zig");
+const stores = @import("stores");
+const myc = @import("mycelium");
 
 pub const ModuleFile = struct {
     source: []const u8,

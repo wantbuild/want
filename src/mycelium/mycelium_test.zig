@@ -1,6 +1,6 @@
 const std = @import("std");
-const mycelium = @import("mycelium.zig");
-const stores = @import("stores.zig");
+const mycelium = @import("mycelium");
+const stores = @import("stores");
 
 test "post/load roundtrip" {
     const allocator = std.testing.allocator;

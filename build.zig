@@ -31,19 +31,28 @@ pub fn build(b: *std.Build) void {
     // target and optimize options) will be listed when running `zig build --help`
     // in this directory.
 
-    // This creates a module, which represents a collection of source files alongside
-    // some compilation options, such as optimization mode and linked system libraries.
-    // Zig modules are the preferred way of making Zig code available to consumers.
-    // addModule defines a module that we intend to make available for importing
-    // to our consumers. We must give it a name because a Zig package can expose
-    // multiple modules and consumers will need to be able to specify which
-    // module they want to access.
+    const stores_mod = b.addModule("stores", .{
+        .root_source_file = b.path("src/stores.zig"),
+    });
+    const mycelium_mod = b.addModule("mycelium", .{
+        .root_source_file = b.path("src/mycelium/mycelium.zig"),
+        .target = target,
+    });
+    mycelium_mod.addImport("stores", stores_mod);
+    const spore_mod = b.addModule("spore", .{
+        .root_source_file = b.path("src/spore/root.zig"),
+        .target = target,
+    });
+
     const mod = b.addModule("want", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
     mod.addImport("ordered", ordered_module);
     mod.addImport("raylib", raylib_module);
+    mod.addImport("stores", stores_mod);
+    mod.addImport("mycelium", mycelium_mod);
+    mod.addImport("spore", spore_mod);
 
     const shim_exe = b.addExecutable(.{
         .name = "want-shim",
@@ -86,6 +95,8 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "want", .module = mod },
                 .{ .name = "raylib", .module = raylib_module },
                 .{ .name = "ordered", .module = ordered_module },
+                .{ .name = "stores", .module = stores_mod },
+                .{ .name = "mycelium", .module = mycelium_mod },
             },
         }),
     });
@@ -132,6 +143,10 @@ pub fn build(b: *std.Build) void {
     });
     mod_tests.step.dependOn(&embedded_bins.step);
 
+    const mycelium_tests = b.addTest(.{
+        .root_module = mycelium_mod,
+    });
+
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
 
@@ -152,4 +167,5 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
+    test_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
 }

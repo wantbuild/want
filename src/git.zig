@@ -1,5 +1,5 @@
 const std = @import("std");
-const stores = @import("stores.zig");
+const stores = @import("stores");
 
 pub const WorkTree = struct {
     alloc: std.mem.Allocator,

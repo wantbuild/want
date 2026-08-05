@@ -3,7 +3,7 @@ const ordered = @import("ordered");
 const framectx = @import("../framectx.zig");
 const icons = @import("../icons.zig");
 const sys = @import("../../sys/root.zig");
-const myc = @import("../../mycelium.zig");
+const myc = @import("mycelium");
 
 const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 const anyvalue_field_lines: usize = 4;

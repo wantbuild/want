@@ -1,7 +1,7 @@
 const std = @import("std");
 const System = @import("sys.zig").System;
-const myc = @import("../mycelium.zig");
-const stores = @import("../stores.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
 
 // Task is a well-defined unit of work.
 pub const Task = struct {
