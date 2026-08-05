@@ -8,8 +8,10 @@ const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
 const wantfs = @import("../../wantfs.zig");
 const sys = @import("../../sys/root.zig");
+const linux_cfg = @import("../../exec/linux/config.zig");
 
 const filetree_min_width: f32 = 500;
+const selection_base_color: framectx.U32 = 0xFF7F6C3F;
 
 pub const KeyMap = struct {
     cursor_up_key: framectx.Key,
@@ -17,6 +19,10 @@ pub const KeyMap = struct {
     cursor_left_key: framectx.Key,
     cursor_right_key: framectx.Key,
     cursor_toggle_key: framectx.Key,
+    pick_select_key: framectx.Key,
+    job_toggle_input_key: framectx.Key,
+    job_toggle_output_key: framectx.Key,
+    job_toggle_children_key: framectx.Key,
     focus_right_key: framectx.Key,
     toggle_watchlist_chord: framectx.KeyChord,
     show_inspector_chord: framectx.KeyChord,
@@ -25,6 +31,7 @@ pub const KeyMap = struct {
     increase_font_chord: framectx.KeyChord,
     decrease_font_chord: framectx.KeyChord,
     focus_left_key: framectx.Key,
+    launch_terminal_key: framectx.Key,
 
     focus_right_label: []const u8,
     show_inspector_label: []const u8,
@@ -38,6 +45,10 @@ pub const KeyMap = struct {
             .cursor_left_key = .left,
             .cursor_right_key = .right,
             .cursor_toggle_key = .space,
+            .pick_select_key = .f,
+            .job_toggle_input_key = .i,
+            .job_toggle_output_key = .o,
+            .job_toggle_children_key = .c,
             .focus_right_key = .i,
             .toggle_watchlist_chord = .{ .key = .w, .ctrl = false },
             .show_inspector_chord = .{ .key = .i, .ctrl = true },
@@ -46,6 +57,7 @@ pub const KeyMap = struct {
             .increase_font_chord = .{ .key = .equal, .ctrl = true },
             .decrease_font_chord = .{ .key = .minus, .ctrl = true },
             .focus_left_key = .escape,
+            .launch_terminal_key = .t,
 
             .focus_right_label = "I",
             .show_inspector_label = "CTRL+I",
@@ -82,10 +94,12 @@ pub const State = struct {
     job_forrest_state: job.JobForrest,
     watchlist_state: watchlist.State,
     output_state: output,
+    style: framectx.Style,
     focus: Focus,
     right_pane: ?RightPane,
     wd_path: [:0]const u8,
     keymap: KeyMap,
+    selection_color: framectx.U32,
     system: *sys.System,
     pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline),
     font_size: f32,
@@ -108,13 +122,15 @@ pub const State = struct {
         return .{
             .file_tree = filetree.State.init(),
             .inspector_state = inspector.State.init(),
-            .job_forrest_state = job.JobForrest.init(alloc),
+            .job_forrest_state = job.JobForrest.init(alloc, selection_base_color),
             .watchlist_state = try watchlist.State.init(alloc),
             .output_state = .{},
+            .style = framectx.Style.init(),
             .focus = .left,
-            .right_pane = null,
+            .right_pane = .job_forrest,
             .wd_path = wd_path,
             .keymap = KeyMap.init(),
+            .selection_color = selection_base_color,
             .system = system,
             .pipelines = pipelines,
             .font_size = framectx.getBaseFontSize(),
@@ -153,6 +169,16 @@ pub const State = struct {
             .selection_changed => self.applySelectionChanged(alloc, io),
             .update_fs => |fs| self.applyUpdateFS(alloc, io, fs),
         }
+    }
+
+    fn pathExists(io: std.Io, path: []const u8) bool {
+        _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+        return true;
+    }
+
+    fn getenvOrDefault(name: [:0]const u8, default: []const u8) []const u8 {
+        const value = std.c.getenv(name) orelse return default;
+        return std.mem.span(value);
     }
 
     fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, fs: wantfs.MemFS) void {
@@ -347,7 +373,7 @@ pub const State = struct {
     }
 
     pub fn render(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
-        const ctx = framectx.FrameCtx.init();
+        const ctx = framectx.FrameCtx.init().withStyle(&self.style);
 
         self.job_forrest_state.refreshFromSystem(alloc, self.system);
         self.inspector_state.update(alloc);
@@ -357,8 +383,24 @@ pub const State = struct {
         if (ctx.isKeyPressed(self.keymap.cursor_left_key, false)) self.apply(alloc, io, .cursor_left);
         if (ctx.isKeyPressed(self.keymap.cursor_right_key, false)) self.apply(alloc, io, .cursor_right);
         if (ctx.isKeyPressed(self.keymap.cursor_toggle_key, false)) self.apply(alloc, io, .cursor_toggle);
+        if (ctx.isKeyPressed(self.keymap.pick_select_key, false)) self.apply(alloc, io, .cursor_toggle);
+
+        const jobs_focused = self.focus == .right and self.right_pane == .job_forrest;
+        if (jobs_focused) {
+            const shifted = ctx.isShiftDown();
+            if (ctx.isKeyPressed(self.keymap.job_toggle_input_key, false)) {
+                if (shifted) self.job_forrest_state.toggleSectionAll(.input) else self.job_forrest_state.toggleSectionSelected(.input);
+            }
+            if (ctx.isKeyPressed(self.keymap.job_toggle_output_key, false)) {
+                if (shifted) self.job_forrest_state.toggleSectionAll(.output) else self.job_forrest_state.toggleSectionSelected(.output);
+            }
+            if (ctx.isKeyPressed(self.keymap.job_toggle_children_key, false)) {
+                if (shifted) self.job_forrest_state.toggleSectionAll(.children) else self.job_forrest_state.toggleSectionSelected(.children);
+            }
+        }
+
         const show_inspector = ctx.isChordPressed(self.keymap.show_inspector_chord);
-        if (ctx.isKeyPressed(self.keymap.focus_right_key, false) and !show_inspector) self.apply(alloc, io, .focus_right);
+        if (ctx.isKeyPressed(self.keymap.focus_right_key, false) and !show_inspector and !jobs_focused) self.apply(alloc, io, .focus_right);
         if (ctx.isChordPressed(self.keymap.toggle_watchlist_chord)) self.apply(alloc, io, .toggle_watchlist);
         if (show_inspector) self.apply(alloc, io, .show_inspector);
         if (ctx.isChordPressed(self.keymap.show_output_chord)) self.apply(alloc, io, .show_output);
@@ -417,6 +459,7 @@ pub const State = struct {
 
         const prev_sel = self.file_tree.active;
         const line_h = tree_ctx.lineHeight();
+        const rm = tree_ctx.relativeMouse();
         var i: usize = 0;
         while (i < self.file_tree.visible.items.len) : (i += 1) {
             const r = framectx.Region{
@@ -429,6 +472,10 @@ pub const State = struct {
             if (tree_ctx.mouseOver(r) and ctx.mouse_state == .pressed) {
                 self.file_tree.setSelectedIndex(i);
                 self.focus = .left;
+                if (self.file_tree.clickRow(tree_ctx, i, rm.x)) {
+                    self.file_tree.rebuildVisible(alloc) catch {};
+                    break;
+                }
             }
         }
         if (prev_sel != self.file_tree.active) {
@@ -452,7 +499,7 @@ pub const State = struct {
         if (self.right_pane) |rp| switch (rp) {
             .inspector => self.inspector_state.draw(right_ctx),
             .output => self.output_state.draw(alloc, io, &self.pipelines, right_ctx),
-            .job_forrest => self.job_forrest_state.draw(right_ctx, io),
+            .job_forrest => self.job_forrest_state.draw(right_ctx, io, self.focus == .right),
         };
 
         if (self.focus != .right) {
@@ -477,8 +524,8 @@ pub const State = struct {
         }
         right_ctx.endClip();
 
-        const tree_border = if (self.focus == .left) 0xFF7F6C3F else ctx.color(.Border);
-        const right_border = if (self.focus == .right) 0xFF7F6C3F else ctx.color(.Border);
+        const tree_border = if (self.focus == .left) self.selection_color else ctx.color(.Border);
+        const right_border = if (self.focus == .right) self.selection_color else ctx.color(.Border);
         drawBorder(ctx, .{ .x = tree_x, .y = body_y, .w = tree_width, .h = body_h }, tree_border, self.focus == .left);
         drawBorder(ctx, .{ .x = right_x, .y = body_y, .w = right_w, .h = body_h }, right_border, self.focus == .right);
     }
@@ -514,7 +561,7 @@ fn drawBorder(ctx: framectx.FrameCtx, r: framectx.Region, col: framectx.U32, ani
     const thickness_px: i32 = 2;
     const thickness: f32 = @floatFromInt(thickness_px);
     const speed = std.math.pi * 2.0;
-    const pulse_col = if (animate) animatedBorderColor(col, ctx.time, speed) else col;
+    const pulse_col = if (animate) framectx.selectionFlicker(col, ctx.time, speed, 0.5) else col;
 
     const horiz_segments: i32 = @max(16, @min(96, w_px));
     const vert_segments: i32 = @max(16, @min(96, h_px));
@@ -550,28 +597,6 @@ fn drawBorder(ctx: framectx.FrameCtx, r: framectx.Region, col: framectx.U32, ani
         ctx.rectFilled(x, @floatFromInt(y0_i), thickness, @floatFromInt(seg_h_i), left_col);
         ctx.rectFilled(x + w - thickness, @floatFromInt(y0_i), thickness, @floatFromInt(seg_h_i), right_col);
     }
-}
-
-fn animatedBorderColor(base: framectx.U32, t: f64, speed: f32) framectx.U32 {
-    const phase = @as(f32, @floatCast(t * speed));
-    const pulse = std.math.sin(phase);
-    const shade = 1.0 + pulse * 0.5;
-    return shadeColor(base, shade);
-}
-
-fn shadeColor(col: framectx.U32, brightness: f32) framectx.U32 {
-    const b = std.math.clamp(brightness, 0.2, 1.6);
-
-    const r0: f32 = @floatFromInt(col & 0xFF);
-    const g0: f32 = @floatFromInt((col >> 8) & 0xFF);
-    const b0: f32 = @floatFromInt((col >> 16) & 0xFF);
-    const a: u32 = (col >> 24) & 0xFF;
-
-    const r: u32 = @intFromFloat(std.math.clamp(r0 * b, 0, 255));
-    const g: u32 = @intFromFloat(std.math.clamp(g0 * b, 0, 255));
-    const bl: u32 = @intFromFloat(std.math.clamp(b0 * b, 0, 255));
-
-    return (a << 24) | (bl << 16) | (g << 8) | r;
 }
 
 fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u8, alpha: f32) void {

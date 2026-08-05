@@ -1,6 +1,7 @@
 const std = @import("std");
 const ordered = @import("ordered");
 const framectx = @import("../framectx.zig");
+const viewport = @import("../viewport.zig");
 const icons = @import("../icons.zig");
 const sys = @import("../../sys/root.zig");
 const myc = @import("mycelium");
@@ -9,7 +10,7 @@ const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 const anyvalue_field_lines: usize = 4;
 const btree_branching_factor = 8;
 
-const IOKind = enum { input, output, children };
+pub const IOKind = enum { input, output, children };
 
 const NodeKey = struct {
     root_id: sys.RootJobID,
@@ -20,6 +21,11 @@ const IOKey = struct {
     node: NodeKey,
     kind: IOKind,
 };
+
+fn sectionDefaultExpanded(kind: IOKind) bool {
+    _ = kind;
+    return false;
+}
 
 pub const JobTree = struct {
     root_id: sys.RootJobID,
@@ -55,7 +61,7 @@ pub const JobTree = struct {
 
         const card_bg: framectx.U32 = 0xFF343434;
         const header_bg: framectx.U32 = 0xFF454545;
-        const selection_col: framectx.U32 = 0xFFFFFFFF;
+        const selection_col: framectx.U32 = framectx.selectionFlicker(forrest.selection_color, ctx.time, std.math.pi * 2.0, 0.5);
         const selection_left_w: f32 = 6;
 
         const root_info = self.root_job.info();
@@ -84,17 +90,49 @@ pub const JobTree = struct {
         const id_ctx = ctx.transform(.{ .x = card_x + 10, .y = card_y + 6 });
         drawRootJobID(id_ctx, io, self.root_id);
 
-        const body_ctx = ctx.transform(.{ .x = card_x + 10, .y = card_y + header_h + 4 });
+        const content_x: f32 = card_x + 10;
+        const content_w: f32 = @max(1, card_w - 20);
+        const body_h: f32 = @max(1, card_h - header_h - 12);
+
+        const body_ctx = ctx.transformSized(
+            .{ .x = content_x, .y = card_y + header_h + 4 },
+            .{ .x = content_w, .y = body_h },
+        );
         var y: f32 = 0;
         drawNodeRows(forrest, self.root_id, self.root_job, body_ctx, &y, 0, null, false);
 
         const out_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .output };
         const layout = nodeLayout(body_ctx);
-        const output_x = card_x + 10 + layout.disclosure_w + layout.icon_gap + layout.io_extra_indent;
-        var output_y = card_y + header_h + 8 + y;
-        drawJobIO(forrest, ctx, output_x, &output_y, card_w - 24, "output", out_key, rootDoneValue(root_info), false);
+        const io_x = layout.disclosure_w + layout.icon_gap + layout.io_extra_indent;
 
-        drawJobChildren(forrest, self.root_id, self.root_job, ctx, &output_y, output_x, card_w - 24, 0, true);
+        const tail_ctx = ctx.transformSized(
+            .{ .x = content_x, .y = card_y + header_h + 8 + y },
+            .{ .x = content_w, .y = @max(1, card_h - (header_h + 8 + y)) },
+        );
+        var tail_y: f32 = 0;
+        drawJobIO(
+            forrest,
+            tail_ctx,
+            io_x,
+            &tail_y,
+            @max(1, tail_ctx.size().x - io_x - 8),
+            "output",
+            out_key,
+            rootDoneValue(root_info),
+            false,
+        );
+
+        drawJobChildren(
+            forrest,
+            self.root_id,
+            self.root_job,
+            tail_ctx,
+            &tail_y,
+            io_x,
+            @max(1, tail_ctx.size().x - io_x - 8),
+            0,
+            true,
+        );
     }
 };
 
@@ -108,11 +146,13 @@ const RootTreeMap = ordered.BTreeMap(sys.RootJobID, JobTree, compareRootJobIDs, 
 
 pub const JobForrest = struct {
     alloc: std.mem.Allocator,
+    selection_color: framectx.U32,
     roots: RootTreeMap,
     cursor: ?sys.RootJobID = null,
     expanded: std.AutoHashMapUnmanaged(NodeKey, void) = .{},
     io_state: std.AutoHashMapUnmanaged(IOKey, bool) = .{},
-    children_scroll: std.AutoHashMapUnmanaged(NodeKey, f32) = .{},
+    viewport_state: viewport.State = .{},
+    children_viewports: std.AutoHashMapUnmanaged(NodeKey, viewport.State) = .{},
 
     pub const Action = enum {
         cursor_up,
@@ -122,14 +162,16 @@ pub const JobForrest = struct {
         cursor_toggle,
     };
 
-    pub fn init(alloc: std.mem.Allocator) JobForrest {
+    pub fn init(alloc: std.mem.Allocator, selection_color: framectx.U32) JobForrest {
         return .{
             .alloc = alloc,
+            .selection_color = selection_color,
             .roots = RootTreeMap.init(alloc),
             .cursor = null,
             .expanded = .{},
             .io_state = .{},
-            .children_scroll = .{},
+            .viewport_state = .{},
+            .children_viewports = .{},
         };
     }
 
@@ -138,7 +180,7 @@ pub const JobForrest = struct {
         self.roots.deinit();
         self.expanded.deinit(self.alloc);
         self.io_state.deinit(self.alloc);
-        self.children_scroll.deinit(self.alloc);
+        self.children_viewports.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -208,22 +250,79 @@ pub const JobForrest = struct {
         }
     }
 
-    pub fn draw(self: *JobForrest, ctx: framectx.FrameCtx, io: std.Io) void {
+    pub fn draw(self: *JobForrest, ctx: framectx.FrameCtx, io: std.Io, focused: bool) void {
         const pad_y: f32 = 8;
         const spacing: f32 = 10;
-        const max_y = ctx.size().y - pad_y;
-        var y: f32 = pad_y;
+
+        var content_h: f32 = 0;
+        var it_h = self.roots.iterator() catch return;
+        while ((it_h.next() catch null)) |entry| {
+            content_h += entry.value.height(self, ctx) + spacing;
+        }
+        if (content_h > 0) content_h -= spacing;
+
+        const vp_region = framectx.Region{
+            .x = 0,
+            .y = 0,
+            .w = @max(1, ctx.size().x),
+            .h = @max(1, ctx.size().y),
+        };
+        var session = self.viewport_state.begin(ctx, vp_region, content_h);
+        _ = session.consumeWheel(ctx.lineHeight() * 3);
+        session.tick();
+
+        session.beginClip();
+        defer session.endClip();
+        const list_ctx = session.contentCtx();
+
+        const min_y: f32 = 0;
+        const max_y = vp_region.h;
+        var y: f32 = pad_y - session.offsetY();
 
         var it = self.roots.iterator() catch return;
         while ((it.next() catch null)) |entry| {
             const tree = entry.value;
             const card_h = tree.height(self, ctx);
-            if (y + card_h > max_y) break;
 
-            const card_ctx = ctx.transform(.{ .x = 0, .y = y });
+            if (y + card_h < min_y) {
+                y += card_h + spacing;
+                continue;
+            }
+            if (y > max_y) break;
+
+            const card_ctx = list_ctx.transform(.{ .x = 0, .y = y });
             const is_selected = if (self.cursor) |cur| rootJobIDEql(cur, entry.key) else false;
-            tree.draw(self, card_ctx, io, is_selected);
+            tree.draw(self, card_ctx, io, is_selected and focused);
             y += card_h + spacing;
+        }
+    }
+
+    pub fn toggleSectionSelected(self: *JobForrest, kind: IOKind) void {
+        const root_id = self.cursor orelse return;
+        const tree = self.roots.get(root_id) orelse return;
+        const key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(tree.root_job) }, .kind = kind };
+        self.toggleIO(key, sectionDefaultExpanded(kind));
+    }
+
+    pub fn toggleSectionAll(self: *JobForrest, kind: IOKind) void {
+        var entries = std.ArrayList(struct { key: IOKey, expanded: bool }).empty;
+        defer entries.deinit(self.alloc);
+
+        var all_expanded = true;
+        var it = self.roots.iterator() catch return;
+        while ((it.next() catch null)) |entry| {
+            const key: IOKey = .{
+                .node = .{ .root_id = entry.key, .ptr = @intFromPtr(entry.value.root_job) },
+                .kind = kind,
+            };
+            const expanded = self.ioExpanded(key, sectionDefaultExpanded(kind));
+            if (!expanded) all_expanded = false;
+            entries.append(self.alloc, .{ .key = key, .expanded = expanded }) catch return;
+        }
+
+        const target = !all_expanded;
+        for (entries.items) |item| {
+            self.io_state.put(self.alloc, item.key, target) catch {};
         }
     }
 
@@ -236,12 +335,10 @@ pub const JobForrest = struct {
         self.io_state.put(self.alloc, key, next) catch {};
     }
 
-    fn childrenScroll(self: *const JobForrest, key: NodeKey) f32 {
-        return self.children_scroll.get(key) orelse 0;
-    }
-
-    fn setChildrenScroll(self: *JobForrest, key: NodeKey, y: f32) void {
-        self.children_scroll.put(self.alloc, key, @max(0, y)) catch {};
+    fn childrenViewportState(self: *JobForrest, key: NodeKey) *viewport.State {
+        if (self.children_viewports.getPtr(key)) |v| return v;
+        self.children_viewports.put(self.alloc, key, .{}) catch {};
+        return self.children_viewports.getPtr(key).?;
     }
 
     fn orderedRootIDs(self: *const JobForrest) ![]sys.RootJobID {
@@ -268,11 +365,11 @@ fn nodeHeight(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sy
     const in_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .input };
 
     var total = line_h;
-    total += @as(f32, @floatFromInt(ioLineCount(forrest, in_key, true, true))) * line_h;
+    total += @as(f32, @floatFromInt(ioLineCount(forrest, in_key, true, sectionDefaultExpanded(.input)))) * line_h;
     if (show_children_section) {
         const children_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .children };
         total += line_h;
-        if (forrest.ioExpanded(children_key, true)) {
+        if (forrest.ioExpanded(children_key, sectionDefaultExpanded(.children))) {
             total += childrenViewportHeight(ctx);
         }
     }
@@ -306,7 +403,7 @@ fn drawNodeRows(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys.Jo
     const in_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .input };
     const io_x = op_x + layout.io_extra_indent;
     const io_w = @max(40, ctx.size().x - io_x - 8);
-    drawJobIO(forrest, ctx, io_x, y, io_w, "input", in_key, info.task.input, true);
+    drawJobIO(forrest, ctx, io_x, y, io_w, "input", in_key, info.task.input, sectionDefaultExpanded(.input));
 
     if (show_children_section) {
         drawJobChildren(forrest, root_id, job, ctx, y, io_x, io_w, depth, expanded);
@@ -386,10 +483,10 @@ fn drawJobChildren(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys
 
     const region = framectx.Region{ .x = x, .y = y.*, .w = width, .h = line_h };
     if (ctx.mouseIn(region)) {
-        forrest.toggleIO(key, true);
+        forrest.toggleIO(key, sectionDefaultExpanded(.children));
     }
 
-    const section_open = forrest.ioExpanded(key, true);
+    const section_open = forrest.ioExpanded(key, sectionDefaultExpanded(.children));
     drawDisclosureArrow(ctx, x, y.*, section_open, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);
     ctx.textEx(label_x, y.*, "children");
     y.* += line_h;
@@ -397,31 +494,48 @@ fn drawJobChildren(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys
     if (!section_open) return;
 
     const viewport_h = childrenViewportHeight(ctx);
-    const viewport = framectx.Region{ .x = label_x, .y = y.*, .w = @max(1, x + width - label_x), .h = viewport_h };
+    const viewport_region = framectx.Region{ .x = label_x, .y = y.*, .w = @max(1, x + width - label_x), .h = viewport_h };
     const backdrop_pad: f32 = 4;
-    ctx.rectFilled(viewport.x - backdrop_pad, viewport.y - 1, viewport.w + backdrop_pad * 2, viewport.h + 2, ctx.color(framectx.Col.ChildBg));
+    ctx.rectFilled(viewport_region.x - backdrop_pad, viewport_region.y - 1, viewport_region.w + backdrop_pad * 2, viewport_region.h + 2, ctx.color(framectx.Col.ChildBg));
 
-    const wheel = ctx.mouseWheelY();
-    if (wheel != 0 and ctx.mouseOver(viewport)) {
-        const scroll = forrest.childrenScroll(key_node);
-        const step = line_h * 2;
-        forrest.setChildrenScroll(key_node, scroll - wheel * step);
-    }
-
-    ctx.beginClip(viewport);
-    var inner_y: f32 = -forrest.childrenScroll(key_node);
+    var content_h: f32 = 0;
     if (expanded) {
-        for (job.children.items, 0..) |*child, child_idx| {
-            if (inner_y > viewport.h) break;
-            if (inner_y + line_h < 0) {
-                const skip_h = nodeHeight(forrest, root_id, child, ctx, false, true);
-                inner_y += skip_h;
-                continue;
-            }
-            drawNodeRows(forrest, root_id, child, ctx.transform(.{ .x = label_x, .y = y.* }), &inner_y, depth + 1, @intCast(child_idx), true);
+        for (job.children.items) |*child| {
+            content_h += nodeHeight(forrest, root_id, child, ctx, false, true);
         }
     }
-    ctx.endClip();
+
+    var vps = forrest.childrenViewportState(key_node).begin(ctx, viewport_region, content_h);
+    _ = vps.consumeWheel(line_h * 2);
+    vps.tick();
+
+    vps.beginClip();
+    var inner_y: f32 = viewport_region.y - vps.offsetY();
+    if (expanded) {
+        for (job.children.items, 0..) |*child, child_idx| {
+            if (inner_y > viewport_region.y + viewport_region.h) break;
+
+            const child_h = nodeHeight(forrest, root_id, child, ctx, false, true);
+            if (inner_y + child_h < viewport_region.y) {
+                inner_y += child_h;
+                continue;
+            }
+
+            var child_local_y = inner_y - viewport_region.y;
+            drawNodeRows(
+                forrest,
+                root_id,
+                child,
+                ctx.transform(.{ .x = label_x, .y = viewport_region.y }),
+                &child_local_y,
+                depth + 1,
+                @intCast(child_idx),
+                true,
+            );
+            inner_y = viewport_region.y + child_local_y;
+        }
+    }
+    vps.endClip();
 
     y.* += viewport_h;
 }

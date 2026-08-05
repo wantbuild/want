@@ -250,6 +250,35 @@ pub const State = struct {
         }
     }
 
+    pub fn clickRow(self: *State, ctx: framectx.FrameCtx, idx: usize, mouse_x: f32) bool {
+        if (idx >= self.visible.items.len) return false;
+        const node = self.visible.items[idx];
+        if (node.kind != .dir) return false;
+
+        const font_size = ctx.fontSize();
+        const icon_gap = @max(6.0, font_size * 0.32);
+        const left_pad = @max(4.0, font_size * 0.2);
+        const depth_indent = @max(10.0, font_size * 0.8);
+        const sel_w = ctx.textSize(@ptrCast(icons.selection.ptr)).x;
+        const wl_w = ctx.textSize(@ptrCast("W")).x;
+        const arrow_w = @max(
+            ctx.textSize(@ptrCast(icons.expanded.ptr)).x,
+            ctx.textSize(@ptrCast(icons.collapsed.ptr)).x,
+        );
+
+        const wl_x = left_pad + sel_w + icon_gap;
+        const tree_x = wl_x + wl_w + icon_gap;
+        const indent_w = @as(f32, @floatFromInt(nodeDepth(node))) * depth_indent;
+        const arrow_x = tree_x + indent_w;
+        const arrow_hit_w = arrow_w + icon_gap * 0.5;
+
+        if (mouse_x >= arrow_x and mouse_x < arrow_x + arrow_hit_w) {
+            node.expanded = !node.expanded;
+            return true;
+        }
+        return false;
+    }
+
     pub fn currentSelectedPath(self: *const State) ?[]const u8 {
         const node = self.active orelse return null;
         return node.rel_path;
@@ -348,7 +377,7 @@ pub const State = struct {
     }
 
     fn drawEntry(
-        self: *const State,
+        _: *const State,
         ctx: framectx.FrameCtx,
         label: []const u8,
         kind: EntryKind,
@@ -371,7 +400,7 @@ pub const State = struct {
         const label_x = arrow_x + arrow_w + icon_gap;
 
         if (is_selected) {
-            ctx.rectFilled(0, y, self.content_width + 4, line_h, ctx.color(framectx.Col.Header));
+            ctx.rectFilled(0, y, ctx.size().x, line_h, ctx.color(framectx.Col.Header));
         }
 
         if (checked) {

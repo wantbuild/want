@@ -31,10 +31,13 @@ pub const Key = enum {
     left,
     right,
     space,
+    f,
+    c,
     i,
     w,
     o,
     j,
+    t,
     escape,
     equal,
     minus,
@@ -44,6 +47,24 @@ pub const KeyChord = struct {
     key: Key,
     ctrl: bool,
 };
+
+pub const Style = struct {
+    text: U32,
+    header: U32,
+    border: U32,
+    child_bg: U32,
+
+    pub fn init() Style {
+        return .{
+            .text = packColor(rl.Color.init(225, 233, 228, 255)),
+            .header = packColor(rl.Color.init(70, 92, 110, 168)),
+            .border = packColor(rl.Color.init(34, 45, 49, 255)),
+            .child_bg = packColor(rl.Color.init(43, 56, 60, 255)),
+        };
+    }
+};
+
+var default_style: Style = Style.init();
 
 var base_font_size: f32 = 30.0;
 var window_font_scale: f32 = 1.0;
@@ -137,6 +158,7 @@ pub const FrameCtx = struct {
     mouse: Vec2,
     mouse_state: Mouse,
     time: f64,
+    style: *const Style,
 
     pub fn init() FrameCtx {
         const mouse_state: Mouse = if (rl.isMouseButtonPressed(.left))
@@ -159,7 +181,14 @@ pub const FrameCtx = struct {
             .mouse = .{ .x = mouse.x, .y = mouse.y },
             .mouse_state = mouse_state,
             .time = rl.getTime(),
+            .style = &default_style,
         };
+    }
+
+    pub fn withStyle(self: FrameCtx, style: *const Style) FrameCtx {
+        var next = self;
+        next.style = style;
+        return next;
     }
 
     pub fn transform(self: FrameCtx, offset: Vec2) FrameCtx {
@@ -173,6 +202,7 @@ pub const FrameCtx = struct {
             .mouse = self.mouse,
             .mouse_state = self.mouse_state,
             .time = self.time,
+            .style = self.style,
         };
     }
 
@@ -187,6 +217,7 @@ pub const FrameCtx = struct {
             .mouse = self.mouse,
             .mouse_state = self.mouse_state,
             .time = self.time,
+            .style = self.style,
         };
     }
 
@@ -255,14 +286,17 @@ pub const FrameCtx = struct {
         return rl.isKeyPressed(toRlKey(chord.key));
     }
 
-    pub fn color(_: FrameCtx, idx: Col) U32 {
-        const c = switch (idx) {
-            .Text => rl.Color.init(230, 230, 230, 255),
-            .Header => rl.Color.init(56, 72, 110, 160),
-            .Border => rl.Color.init(32, 32, 40, 255),
-            .ChildBg => rl.Color.init(43, 43, 43, 255),
+    pub fn isShiftDown(_: FrameCtx) bool {
+        return rl.isKeyDown(.left_shift) or rl.isKeyDown(.right_shift);
+    }
+
+    pub fn color(self: FrameCtx, idx: Col) U32 {
+        return switch (idx) {
+            .Text => self.style.text,
+            .Header => self.style.header,
+            .Border => self.style.border,
+            .ChildBg => self.style.child_bg,
         };
-        return packColor(c);
     }
 
     pub fn text(self: FrameCtx, x: f32, y: f32, txt: []const u8) void {
@@ -346,18 +380,77 @@ pub const FrameCtx = struct {
     }
 
     pub fn beginClip(self: FrameCtx, r: Region) void {
-        rl.beginScissorMode(
-            @intFromFloat(self.region.x + r.x),
-            @intFromFloat(self.region.y + r.y),
-            @intFromFloat(@max(0, r.w)),
-            @intFromFloat(@max(0, r.h)),
-        );
+        var next: ClipRect = .{
+            .x = @as(i32, @intFromFloat(@floor(self.region.x + r.x))),
+            .y = @as(i32, @intFromFloat(@floor(self.region.y + r.y))),
+            .w = @max(0, @as(i32, @intFromFloat(@floor(r.w)))),
+            .h = @max(0, @as(i32, @intFromFloat(@floor(r.h)))),
+        };
+
+        if (clip_depth > 0) {
+            next = intersectClipRects(next, clip_stack[clip_depth - 1]);
+        }
+
+        if (clip_depth < clip_stack.len) {
+            clip_stack[clip_depth] = next;
+            clip_depth += 1;
+        } else {
+            clip_stack[clip_stack.len - 1] = next;
+        }
+
+        applyClipStack();
     }
 
     pub fn endClip(_: FrameCtx) void {
-        rl.endScissorMode();
+        if (clip_depth > 0) {
+            clip_depth -= 1;
+        }
+        applyClipStack();
     }
 };
+
+const ClipRect = struct {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+};
+
+var clip_stack: [64]ClipRect = undefined;
+var clip_depth: usize = 0;
+var clip_active = false;
+
+fn applyClipStack() void {
+    if (clip_active) {
+        rl.endScissorMode();
+        clip_active = false;
+    }
+
+    if (clip_depth == 0) return;
+
+    const top = clip_stack[clip_depth - 1];
+    rl.beginScissorMode(top.x, top.y, top.w, top.h);
+    clip_active = true;
+}
+
+fn intersectClipRects(a: ClipRect, b: ClipRect) ClipRect {
+    const ax1 = a.x + a.w;
+    const ay1 = a.y + a.h;
+    const bx1 = b.x + b.w;
+    const by1 = b.y + b.h;
+
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @min(ax1, bx1);
+    const y1 = @min(ay1, by1);
+
+    return .{
+        .x = x0,
+        .y = y0,
+        .w = @max(0, x1 - x0),
+        .h = @max(0, y1 - y0),
+    };
+}
 
 fn toRlKey(key: Key) rl.KeyboardKey {
     return switch (key) {
@@ -366,10 +459,13 @@ fn toRlKey(key: Key) rl.KeyboardKey {
         .left => .left,
         .right => .right,
         .space => .space,
+        .f => .f,
+        .c => .c,
         .i => .i,
         .w => .w,
         .o => .o,
         .j => .j,
+        .t => .t,
         .escape => .escape,
         .equal => .equal,
         .minus => .minus,
@@ -387,6 +483,28 @@ fn unpackColor(col: U32) rl.Color {
         @intCast((col >> 16) & 0xFF),
         @intCast((col >> 24) & 0xFF),
     );
+}
+
+pub fn selectionFlicker(base: U32, t: f64, speed: f32, amplitude: f32) U32 {
+    const phase = @as(f32, @floatCast(t * speed));
+    const pulse = std.math.sin(phase);
+    const shade = 1.0 + pulse * amplitude;
+    return shadeColor(base, shade);
+}
+
+fn shadeColor(col: U32, brightness: f32) U32 {
+    const b = std.math.clamp(brightness, 0.2, 1.8);
+
+    const r0: f32 = @floatFromInt(col & 0xFF);
+    const g0: f32 = @floatFromInt((col >> 8) & 0xFF);
+    const bl0: f32 = @floatFromInt((col >> 16) & 0xFF);
+    const a: u32 = (col >> 24) & 0xFF;
+
+    const r: u32 = @intFromFloat(std.math.clamp(r0 * b, 0, 255));
+    const g: u32 = @intFromFloat(std.math.clamp(g0 * b, 0, 255));
+    const bl: u32 = @intFromFloat(std.math.clamp(bl0 * b, 0, 255));
+
+    return (a << 24) | (bl << 16) | (g << 8) | r;
 }
 
 fn unloadFontSet() void {
