@@ -15,7 +15,7 @@ pub const Parser = struct {
         _ = self;
     }
 
-    pub fn compileStr(self: *Self, source: []const u8) !ast.AST {
+    pub fn parseStr(self: *Self, source: []const u8) !ast.AST {
         var index: usize = 0;
         return self.parseSExpr(source, &index);
     }
@@ -28,12 +28,21 @@ pub const Parser = struct {
 
         while (index.* < source.len) {
             self.skipHorizontalWhitespace(source, index);
-            if (self.parseNewline(source, index)) |newline| {
-                try nodes.append(self.allocator, newline);
+            const pos = index.*;
+            if (self.parseNewline(source, index)) {
+                try nodes.append(self.allocator, .{
+                    .beg = @as(u32, @intCast(pos)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .Newline,
+                });
                 continue;
             }
-            if (self.parseComment(source, index)) |comment| {
-                try nodes.append(self.allocator, comment);
+            if (self.parseComment(source, index)) |comment_text| {
+                try nodes.append(self.allocator, .{
+                    .beg = @as(u32, @intCast(pos)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .{ .Comment = comment_text },
+                });
                 continue;
             }
             self.skipWhitespace(source, index);
@@ -49,7 +58,7 @@ pub const Parser = struct {
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .SExpr = owned },
+            .parsed = .{ .SExpr = owned },
         };
     }
 
@@ -57,10 +66,16 @@ pub const Parser = struct {
         self.skipWhitespace(source, index);
         if (index.* >= source.len) return error.UnexpectedEnd;
 
+        const start = index.*;
         const ch = source[index.*];
         if (ch == '{') {
-            if (isMapLiteral(source, index.*)) {
-                return self.parseMap(source, index);
+            if (isTableLiteral(source, index.*)) {
+                const table = try self.parseTable(source, index);
+                return .{
+                    .beg = @as(u32, @intCast(start)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .{ .Table = table },
+                };
             }
             return self.parseProduct(source, index);
         }
@@ -68,11 +83,44 @@ pub const Parser = struct {
         if (ch == '(') return self.parseParenSExpr(source, index);
 
         if (ch == '[') return self.parseArray(source, index);
-        if (ch == '"') return self.parseString(source, index);
-        if (ch == '@') return self.parseRef(source, index);
-        if (ch == '!') return self.parsePrim(source, index);
-        if (self.isNumberStart(source, index.*)) return self.parseNumber(source, index);
-        return self.parseSymbol(source, index);
+        if (ch == '"') {
+            const string = try self.parseString(source, index);
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .String = string },
+            };
+        }
+        if (ch == '@') {
+            const ref = try self.parseRef(source, index);
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .Ref = ref },
+            };
+        }
+        if (ch == '!') {
+            const prim = try self.parsePrim(source, index);
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .Prim = prim },
+            };
+        }
+        if (self.isNumberStart(source, index.*)) {
+            const number = try self.parseNumber(source, index);
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .Number = number },
+            };
+        }
+        const symbol = try self.parseSymbol(source, index);
+        return .{
+            .beg = @as(u32, @intCast(start)),
+            .end = @as(u32, @intCast(index.*)),
+            .parsed = .{ .Symbol = symbol },
+        };
     }
 
     fn parseParenSExpr(self: *Self, source: []const u8, index: *usize) !ast.AST {
@@ -89,18 +137,27 @@ pub const Parser = struct {
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .tag = .{ .SExpr = empty },
+                .parsed = .{ .SExpr = empty },
             };
         }
 
         while (true) {
             self.skipHorizontalWhitespace(source, index);
-            if (self.parseNewline(source, index)) |newline| {
-                try nodes.append(self.allocator, newline);
+            const pos = index.*;
+            if (self.parseNewline(source, index)) {
+                try nodes.append(self.allocator, .{
+                    .beg = @as(u32, @intCast(pos)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .Newline,
+                });
                 continue;
             }
-            if (self.parseComment(source, index)) |comment| {
-                try nodes.append(self.allocator, comment);
+            if (self.parseComment(source, index)) |comment_text| {
+                try nodes.append(self.allocator, .{
+                    .beg = @as(u32, @intCast(pos)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .{ .Comment = comment_text },
+                });
                 continue;
             }
             self.skipWhitespace(source, index);
@@ -123,7 +180,7 @@ pub const Parser = struct {
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .SExpr = owned },
+            .parsed = .{ .SExpr = owned },
         };
     }
 
@@ -141,7 +198,7 @@ pub const Parser = struct {
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .tag = .{ .Product = empty },
+                .parsed = .{ .Product = empty },
             };
         }
 
@@ -163,7 +220,7 @@ pub const Parser = struct {
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Product = owned },
+            .parsed = .{ .Product = owned },
         };
     }
 
@@ -181,7 +238,7 @@ pub const Parser = struct {
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .tag = .{ .Array = empty },
+                .parsed = .{ .Array = empty },
             };
         }
 
@@ -203,12 +260,11 @@ pub const Parser = struct {
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Array = owned },
+            .parsed = .{ .Array = owned },
         };
     }
 
-    fn parseMap(self: *Self, source: []const u8, index: *usize) anyerror!ast.AST {
-        const start = index.*;
+    fn parseTable(self: *Self, source: []const u8, index: *usize) anyerror![]ast.AST.Pair {
         try self.expectChar(source, index, '{');
 
         var entries = std.ArrayList(ast.AST.Pair).empty;
@@ -217,12 +273,7 @@ pub const Parser = struct {
 
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, '}')) {
-            const empty = try self.allocator.alloc(ast.AST.Pair, 0);
-            return .{
-                .beg = @as(u32, @intCast(start)),
-                .end = @as(u32, @intCast(index.*)),
-                .tag = .{ .Table = empty },
-            };
+            return try self.allocator.alloc(ast.AST.Pair, 0);
         }
 
         while (true) {
@@ -248,28 +299,16 @@ pub const Parser = struct {
         }
 
         const owned = try entries.toOwnedSlice(self.allocator);
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Table = owned },
-        };
+        return owned;
     }
 
-    fn parseSymbol(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseSymbol(self: *Self, source: []const u8, index: *usize) ![]const u8 {
         _ = self;
-        const start = index.*;
-        const symbol = try consumeSymbol(source, index);
-
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Symbol = symbol },
-        };
+        return try consumeSymbol(source, index);
     }
 
-    fn parsePrim(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parsePrim(self: *Self, source: []const u8, index: *usize) !ast.AST.Prim {
         _ = self;
-        const start = index.*;
         if (index.* >= source.len or source[index.*] != '!') return error.ExpectedPrim;
         index.* += 1;
 
@@ -297,7 +336,7 @@ pub const Parser = struct {
         else if (std.mem.eql(u8, prim_symbol, "let") and !has_bang_suffix)
             ast.AST.Prim.let
         else if (std.mem.eql(u8, prim_symbol, "const") and !has_bang_suffix)
-            ast.AST.Prim.@"const"
+            ast.AST.Prim._const
         else if (std.mem.eql(u8, prim_symbol, "interact") and !has_bang_suffix)
             ast.AST.Prim.interact
         else if (std.mem.eql(u8, prim_symbol, "post") and !has_bang_suffix)
@@ -317,28 +356,19 @@ pub const Parser = struct {
         else
             return error.UnknownPrim;
 
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Prim = prim },
-        };
+        return prim;
     }
 
-    fn parseString(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseString(self: *Self, source: []const u8, index: *usize) ![]const u8 {
         _ = self;
         const start = index.*;
         try expectQuotedString(source, index);
 
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .String = source[start + 1 .. index.* - 1] },
-        };
+        return source[start + 1 .. index.* - 1];
     }
 
-    fn parseRef(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseRef(self: *Self, source: []const u8, index: *usize) !ast.AST.Ref {
         _ = self;
-        const start = index.*;
         if (index.* >= source.len or source[index.*] != '@') return error.ExpectedRef;
         index.* += 1;
 
@@ -361,25 +391,14 @@ pub const Parser = struct {
             cid[out_i] = (hi << 4) | lo;
         }
 
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Ref = .{ .cid = cid } },
-        };
+        return .{ .cid = cid };
     }
 
-    fn parseNumber(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseNumber(self: *Self, source: []const u8, index: *usize) ![]const u8 {
         _ = self;
         const start = index.*;
         try consumeNumber(source, index);
-        const number_slice = source[start..index.*];
-        const number_value = try std.fmt.parseFloat(f64, number_slice);
-
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Number = number_value },
-        };
+        return source[start..index.*];
     }
 
     fn skipWhitespace(self: *Self, source: []const u8, index: *usize) void {
@@ -402,24 +421,19 @@ pub const Parser = struct {
         }
     }
 
-    fn parseNewline(self: *Self, source: []const u8, index: *usize) ?ast.AST {
+    fn parseNewline(self: *Self, source: []const u8, index: *usize) bool {
         _ = self;
-        if (index.* + 1 >= source.len) return null;
-        if (source[index.*] != '\n' or source[index.* + 1] != '\n') return null;
+        if (index.* + 1 >= source.len) return false;
+        if (source[index.*] != '\n' or source[index.* + 1] != '\n') return false;
 
-        const start = index.*;
         while (index.* < source.len and source[index.*] == '\n') {
             index.* += 1;
         }
 
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .Newline,
-        };
+        return true;
     }
 
-    fn parseComment(self: *Self, source: []const u8, index: *usize) ?ast.AST {
+    fn parseComment(self: *Self, source: []const u8, index: *usize) ?[]const u8 {
         _ = self;
         if (index.* + 1 >= source.len) return null;
         if (source[index.*] != '/' or source[index.* + 1] != '/') return null;
@@ -433,11 +447,7 @@ pub const Parser = struct {
             index.* += 1;
         }
 
-        return .{
-            .beg = @as(u32, @intCast(start)),
-            .end = @as(u32, @intCast(index.*)),
-            .tag = .{ .Comment = source[start..index.*] },
-        };
+        return source[start..index.*];
     }
 
     fn consumeIf(self: *Self, source: []const u8, index: *usize, ch: u8) bool {
@@ -480,7 +490,7 @@ fn deinitPairSlice(allocator: std.mem.Allocator, pairs: []ast.AST.Pair) void {
     }
 }
 
-fn isMapLiteral(source: []const u8, brace_index: usize) bool {
+fn isTableLiteral(source: []const u8, brace_index: usize) bool {
     var i = brace_index + 1;
     var depth: usize = 0;
     var in_string = false;

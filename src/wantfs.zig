@@ -161,8 +161,6 @@ pub const MemFS = struct {
     entries: []const Entry,
 };
 
-pub const WireFS = struct { entries: []const WireEntry };
-
 // PathSet is an expression referring to a set of paths.
 pub const PathSet = union(enum) {
     empty,
@@ -273,4 +271,15 @@ pub const PathSet = union(enum) {
             },
         };
     }
+};
+
+pub const WireIndex = struct {
+    ref: myc.Ref,
+    // 0 means ref contains entries.
+    depth: u8,
+    // first is the key of the first entry.
+    first: WireKey,
+
+    item_count: u32,
+    byte_count: u32,
 };

@@ -22,7 +22,7 @@ test "parse/print roundtrip table" {
     };
 
     for (cases) |source| {
-        var ast = try parser.compileStr(source);
+        var ast = try parser.parseStr(source);
         defer ast.deinit(allocator);
 
         var out1: std.Io.Writer.Allocating = .init(allocator);
@@ -30,7 +30,7 @@ test "parse/print roundtrip table" {
         try spore.printAst(&out1.writer, ast);
         try std.testing.expectEqualStrings(source, out1.written());
 
-        var ast2 = try parser.compileStr(out1.written());
+        var ast2 = try parser.parseStr(out1.written());
         defer ast2.deinit(allocator);
 
         var out2: std.Io.Writer.Allocating = .init(allocator);

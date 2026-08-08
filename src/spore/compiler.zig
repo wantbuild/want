@@ -112,12 +112,12 @@ pub const Compiler = struct {
         defer ctx.deinit(self.allocator);
 
         for (package) |file| {
-            const ast = try self.parser.compileStr(file.contents);
+            const ast = try self.parser.parseStr(file.contents);
             try ctx._asts.append(self.allocator, ast);
-            const nodes = ctx._asts.items[ctx._asts.items.len - 1].tag.SExpr;
+            const nodes = ctx._asts.items[ctx._asts.items.len - 1].parsed.SExpr;
 
             for (nodes) |node| {
-                switch (node.tag) {
+                switch (node.parsed) {
                     .Newline, .Comment => continue,
                     .SExpr => |children| {
                         if (isImport(children)) continue;
@@ -144,7 +144,7 @@ pub const Compiler = struct {
     }
 
     fn addDef(self: *Self, outAlloc: std.mem.Allocator, output: *Output, nodes: []const ast_mod.AST) !void {
-        const name = switch (nodes[1].tag) {
+        const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
             else => return error.ExpectedSymbol,
         };
@@ -161,7 +161,7 @@ pub const Compiler = struct {
 
     fn addDefn(self: *Self, ctx: *CompileCtx, outAlloc: std.mem.Allocator, output: *Output, nodes: []const ast_mod.AST) !void {
         const name_node = nodes[1];
-        const name = switch (name_node.tag) {
+        const name = switch (name_node.parsed) {
             .Symbol => |s| s,
             else => return error.ExpectedSymbol,
         };
@@ -172,7 +172,7 @@ pub const Compiler = struct {
 
         const args = nodes[2..];
         const proc_args = try self.allocator.alloc(ast_mod.AST, 1 + args.len);
-        proc_args[0] = .{ .beg = 0, .end = 0, .tag = .{ .Prim = ._proc } };
+        proc_args[0] = .{ .beg = 0, .end = 0, .parsed = .{ .Prim = ._proc } };
         for (args, 0..) |arg, i| {
             proc_args[1 + i] = arg;
         }
@@ -180,14 +180,14 @@ pub const Compiler = struct {
         const proc_sexpr: ast_mod.AST = .{
             .beg = 0,
             .end = 0,
-            .tag = .{ .SExpr = proc_args },
+            .parsed = .{ .SExpr = proc_args },
         };
 
         try ctx._asts.append(self.allocator, proc_sexpr);
 
         const def_nodes = try self.allocator.alloc(ast_mod.AST, 3);
         try ctx._slices.append(self.allocator, def_nodes);
-        def_nodes[0] = .{ .beg = 0, .end = 0, .tag = .{ .Prim = .@"const" } };
+        def_nodes[0] = .{ .beg = 0, .end = 0, .parsed = .{ .Prim = ._const } };
         def_nodes[1] = name_node;
         def_nodes[2] = proc_sexpr;
 
@@ -203,15 +203,15 @@ pub const Compiler = struct {
 
 fn isDef(nodes: []const ast_mod.AST) bool {
     const first = nodes[0];
-    if (first.tag == .Prim and first.tag.Prim == .@"const") return true;
-    if (first.tag == .Symbol and std.mem.eql(u8, first.tag.Symbol, "def")) return true;
+    if (first.parsed == .Prim and first.parsed.Prim == ._const) return true;
+    if (first.parsed == .Symbol and std.mem.eql(u8, first.parsed.Symbol, "def")) return true;
     return false;
 }
 
 fn isDefn(nodes: []const ast_mod.AST) bool {
-    return nodes.len >= 1 and nodes[0].tag == .Symbol and std.mem.eql(u8, nodes[0].tag.Symbol, "defn");
+    return nodes.len >= 1 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "defn");
 }
 
 fn isImport(nodes: []const ast_mod.AST) bool {
-    return nodes.len >= 1 and nodes[0].tag == .Symbol and std.mem.eql(u8, nodes[0].tag.Symbol, "import");
+    return nodes.len >= 1 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "import");
 }

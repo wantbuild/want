@@ -1,22 +1,27 @@
 const std = @import("std");
 
 pub const AST = struct {
+    pub const Node = enum {
+        SExpr,
+        Newline,
+        Comment,
+        Product,
+        Array,
+        Table,
+        Ref,
+        Prim,
+        Symbol,
+        String,
+        Number,
+    };
+
     beg: u32,
     end: u32,
-    tag: Node,
-
-    pub const SExpr = []const AST;
-    pub const Product = []const AST;
-    pub const Array = []const AST;
-    pub const Symbol = []const u8;
-    pub const String = []const u8;
-    pub const Number = f64;
-
-    pub const Node = union(enum) {
+    parsed: union(Node) {
         SExpr: SExpr,
         Newline,
         Comment: Comment,
-        Product: Product,
+        Product: Tuple,
         Array: Array,
         Table: Table,
         Ref: Ref,
@@ -24,7 +29,15 @@ pub const AST = struct {
         Symbol: Symbol,
         String: String,
         Number: Number,
-    };
+    },
+
+    pub const SExpr = []const AST;
+    pub const Comment = []const u8;
+    pub const Tuple = []const AST;
+    pub const Array = []const AST;
+    pub const Symbol = []const u8;
+    pub const String = []const u8;
+    pub const Number = []const u8;
 
     pub const Ref = struct {
         cid: [32]u8,
@@ -35,29 +48,27 @@ pub const AST = struct {
         right: AST,
     };
 
-    pub const Comment = []const u8;
-
     pub const Table = []Pair;
 
-    pub const Prim = enum {
+    pub const Prim = union(enum) {
         eval,
         apply,
         let,
-        @"const",
+        _const,
         interact,
         post,
         load,
         _proc,
 
         Array,
+        Sum,
         Product,
         List,
-        Sum,
         Distinct,
     };
 
     pub fn deinit(self: *AST, allocator: std.mem.Allocator) void {
-        switch (self.tag) {
+        switch (self.parsed) {
             .SExpr => |nodes| {
                 for (nodes) |*node| {
                     @constCast(node).deinit(allocator);

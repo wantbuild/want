@@ -6,7 +6,7 @@ test "parser table" {
     var parser = spore.Parser.init(allocator);
     defer parser.deinit();
 
-    const ASTTag = std.meta.Tag(spore.AST.Node);
+    const ASTTag = spore.AST.Node;
     const Case = struct {
         source: []const u8,
         expected: union(enum) {
@@ -43,14 +43,14 @@ test "parser table" {
     };
 
     for (cases) |case| {
-        const parsed = parser.compileStr(case.source);
+        const parsed = parser.parseStr(case.source);
         switch (case.expected) {
             .err => |expected_err| try std.testing.expectError(expected_err, parsed),
             .root_count => |expected_count| {
                 var ast = try parsed;
                 defer ast.deinit(allocator);
 
-                switch (ast.tag) {
+                switch (ast.parsed) {
                     .SExpr => |nodes| try std.testing.expectEqual(expected_count, nodes.len),
                     else => return error.ExpectedSExpr,
                 }
@@ -59,24 +59,24 @@ test "parser table" {
                 var ast = try parsed;
                 defer ast.deinit(allocator);
 
-                const nodes = switch (ast.tag) {
+                const nodes = switch (ast.parsed) {
                     .SExpr => |n| n,
                     else => return error.ExpectedSExpr,
                 };
                 try std.testing.expectEqual(@as(usize, 1), nodes.len);
-                try std.testing.expectEqual(expected_tag, std.meta.activeTag(nodes[0].tag));
+                try std.testing.expectEqual(expected_tag, std.meta.activeTag(nodes[0].parsed));
             },
             .string => |expected_string| {
                 var ast = try parsed;
                 defer ast.deinit(allocator);
 
-                const nodes = switch (ast.tag) {
+                const nodes = switch (ast.parsed) {
                     .SExpr => |n| n,
                     else => return error.ExpectedSExpr,
                 };
 
                 try std.testing.expectEqual(@as(usize, 1), nodes.len);
-                switch (nodes[0].tag) {
+                switch (nodes[0].parsed) {
                     .String => |actual_string| try std.testing.expectEqualStrings(expected_string, actual_string),
                     else => return error.ExpectedString,
                 }

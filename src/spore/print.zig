@@ -6,7 +6,7 @@ pub fn printAst(writer: *std.Io.Writer, ast: ast_mod.AST) !void {
 }
 
 fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerror!void {
-    switch (node.tag) {
+    switch (node.parsed) {
         .SExpr => |nodes| {
             if (!top_level) try writer.writeByte('(');
             try printNodeList(writer, nodes, " ");
@@ -44,7 +44,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             .eval => try writer.writeAll("!eval"),
             .apply => try writer.writeAll("!apply"),
             .let => try writer.writeAll("!let"),
-            .@"const" => try writer.writeAll("!const"),
+            ._const => try writer.writeAll("!const"),
             .interact => try writer.writeAll("!interact"),
             .post => try writer.writeAll("!post"),
             .load => try writer.writeAll("!load"),
@@ -70,7 +70,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             }
             try writer.writeByte('"');
         },
-        .Number => |number| try writer.print("{d}", .{number}),
+        .Number => |number| try writer.writeAll(number),
     }
 }
 
