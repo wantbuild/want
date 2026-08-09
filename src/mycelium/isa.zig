@@ -1,15 +1,15 @@
-pub const I0 = packed struct(32) {
+pub const I0 = packed struct(u32) {
     op: enum(24) {},
 };
 
-pub const I1 = packed struct(32) {
+pub const I1 = packed struct(u32) {
     op: enum(u8) {
         identity = 0,
     },
     args: [1]u24,
 };
 
-pub const I2 = packed struct(32) {
+pub const I2 = packed struct(u32) {
     op: enum(16) {
         concat,
         slot,
@@ -19,7 +19,7 @@ pub const I2 = packed struct(32) {
     args: [2]u8,
 };
 
-pub const I3 = packed struct(32) {
+pub const I3 = packed struct(u32) {
     op: enum(u8) {
         proc,
     },
@@ -27,7 +27,7 @@ pub const I3 = packed struct(32) {
 };
 
 /// I is an instruction
-pub const I = union(enum(2)) {
+pub const I = union(enum(u2)) {
     i0: I0,
     i1: I1,
     i2: I2,

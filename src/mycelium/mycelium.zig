@@ -20,6 +20,7 @@ pub const TypeCode = enum(u8) {
     Fractal = 10,
     Port = 11,
     Distinct = 12,
+    AnyProg = 13,
     AnyType = 14,
     AnyValue = 15,
 
@@ -103,8 +104,9 @@ pub const TypeOf = union(enum) {
     Port: PortType,
     Distinct: DistinctType,
     Fractal: FractalType,
-    AnyValue: AnyValueType,
+    AnyProg: AnyProg,
     AnyType: AnyTypeType,
+    AnyValue: AnyValueType,
 };
 
 pub fn typeOf(x: anytype) TypeOf {
@@ -169,6 +171,12 @@ pub fn Product(xs: anytype) type {
 pub const ProductType = []const AnyType;
 
 pub const I = @import("isa.zig").I;
+
+// AnyProg is capable of holding AnyProg
+pub const AnyProg = struct {
+    data: AnyValue,
+    nodes: []const I,
+};
 
 // Prog returns a zig type that represents a Prog.
 pub fn Prog(comptime has_data: bool, n: comptime_int) type {

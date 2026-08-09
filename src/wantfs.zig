@@ -297,6 +297,7 @@ pub const WireIndex = struct {
 pub const MIndex = myc.assertType(packed struct {
     ref: myc.Ref,
     depth: u8,
+    _: u24 = 0,
     first: MKey,
     item_count: u32,
     byte_count: u32,
