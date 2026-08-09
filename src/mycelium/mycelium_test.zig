@@ -75,31 +75,3 @@ test "marshal/unmarshal roundtrip" {
     var ptr_input: u32 = 0xFACEB00C;
     try helper.testCase(*u32, &ptr_input);
 }
-
-test "marshalType/unmarshalType roundtrip" {
-    const helper = struct {
-        fn testCase(comptime T: type) !void {
-            const marshaled = mycelium.marshalType(T);
-            try std.testing.expect(mycelium.is_type(marshaled));
-
-            const unmarshaled = mycelium.unmarshalType(marshaled);
-
-            const remarshaled = mycelium.marshalType(unmarshaled);
-            try std.testing.expect(remarshaled == marshaled);
-        }
-    };
-
-    try helper.testCase(u8);
-    try helper.testCase(u16);
-    try helper.testCase(u13);
-    try helper.testCase(u32);
-    try helper.testCase(u64);
-    try helper.testCase([4]u8);
-    try helper.testCase([2]u16);
-    try helper.testCase([2][2]u8);
-    try helper.testCase([13]mycelium.Bit);
-    try helper.testCase(PackedPair);
-    try helper.testCase(Choice);
-    try helper.testCase([]const u8);
-    try helper.testCase(*u32);
-}

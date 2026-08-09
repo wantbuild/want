@@ -19,7 +19,7 @@ pub const Key = struct {
     end_at: u64, // zero for infos, > 0 for extents
 };
 
-pub const Value = union(enum) {
+pub const Value = union(enum(u16)) {
     info: Info,
     extent: Extent,
 };
@@ -102,11 +102,21 @@ fn commonPrefixLen(a: []const u8, b: []const u8) usize {
 
 // WireKey is the delta-encoded representation used on the wire.
 pub const WireKey = struct {
-    // backup is the number of bytes to remove.
-    backup: u16,
     // append is the new bytes to append to the path.
     append: []const u8,
+    // backup is the number of bytes to remove.
+    backup: u16,
+    _: u16 = 0,
     // end_at_delta is added to the previous end_at.
+    end_at_delta: u32,
+};
+
+/// MKey is the mycelium type for a key.
+pub const MKey = packed struct {
+    /// append points to a string in the store.
+    append: myc.List,
+    backup: u16,
+    _: u16,
     end_at_delta: u32,
 };
 
@@ -114,34 +124,19 @@ pub const WireKey = struct {
 pub const WireEntry = struct {
     key: WireKey,
     value: Value,
+};
 
-    // read parses a u32 from buf, checks that that many bytes exist
-    // slices those bytes, and calls unmarshal.
-    pub fn read(buf: []const u8) !struct { WireEntry, u32 } {
-        _ = buf;
-        return error.NotImplemented;
-    }
-
-    // unmarshal parses the WireEntry from bytes.
-    pub fn unmarshal(buf: []const u8) !WireEntry {
-        return myc.unmarshalBytes(buf);
-    }
-
-    pub fn marshal(self: *const WireEntry, buf: []u8) !u32 {
-        _ = buf;
-        _ = self;
-        return error.NotImplemented;
-    }
-
-    pub fn size(self: *const WireEntry) u32 {
-        _ = self;
-    }
+pub const MEntry = struct {
+    key: MKey,
+    value: Value,
 };
 
 // A Segment is a contiguous region of the filesystem.
 pub const Segment = struct {
     first: Key,
-    entries: []const Entry,
+    entries: []const WireEntry,
+
+    MEntry: MEntry,
 
     // read_file reads the contents of a file starting at offset.
     pub fn read_file(self: Segment, ro: stores.RO, p: Path, offset: u64, buf: []u8) !u32 {
@@ -154,9 +149,26 @@ pub const Segment = struct {
     }
 };
 
+const myceliumIndex = !myc.marshalType([]WireIndex){};
+
 // FS is like a Segment except the first Key is always the root.
 pub const MemFS = struct {
     entries: []const Entry,
+
+    pub fn marshal(self: MemFS, s: stores.WO) !myc.marshalType(Root) {
+        var root_idx: ?WireIndex = null;
+        const buf: [stores.MAX_BLOB_SIZE / myc.size_of(Root)]u8 = .{};
+        const alloc = std.heap.FixedBufferAllocator.init(buf);
+        var list = std.ArrayList(myc.marshalType(WireEntry)).init(alloc);
+        for (self.entries) |ent| {
+            const went = ent.to_wire();
+            try list.append(went.marshal());
+        }
+        if (root_idx == null) {
+            root_idx = .{WireEntry};
+        }
+        return myc.marshal(myc.marshalType(WireIndex), s, root_idx);
+    }
 };
 
 // PathSet is an expression referring to a set of paths.
@@ -280,4 +292,22 @@ pub const WireIndex = struct {
 
     item_count: u32,
     byte_count: u32,
+};
+
+pub const MIndex = myc.assertType(packed struct {
+    ref: myc.Ref,
+    depth: u8,
+    first: MKey,
+    item_count: u32,
+    byte_count: u32,
+});
+
+// Root is the root of the filesystem.
+pub const Root = packed struct {
+    idx: MIndex,
+    first: myc.List,
+
+    pub fn marshal(self: Root, s: stores.WO) myc.marshalType(Root) {
+        return myc.marshal(Root, s, self);
+    }
 };

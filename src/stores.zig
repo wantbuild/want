@@ -3,7 +3,7 @@ const std = @import("std");
 // CID is a content identifier.
 pub const CID = u256;
 
-const MaxBlobSize = 1 << 22;
+pub const MAX_BLOB_SIZE = 1 << 22;
 
 pub fn hash(data: []const u8) CID {
     const salt: [32]u8 = [_]u8{0} ** 32;
@@ -99,7 +99,7 @@ pub const WO = struct {
 
 // copy copies a single blob from ro to wo.
 pub fn copy(ro: RO, wo: WO, cid: CID) anyerror!void {
-    var buf: [MaxBlobSize]u8 = undefined;
+    var buf: [MAX_BLOB_SIZE]u8 = undefined;
     if (!try wo.exists(&.{cid})) {
         const n = try ro.get(cid, &buf);
         _ = try wo.post(buf[0..n]);
