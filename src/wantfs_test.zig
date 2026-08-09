@@ -1,5 +1,7 @@
 const std = @import("std");
 const wantfs = @import("wantfs.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
 
 test "fs entries roundtrip through wire format" {
     const allocator = std.testing.allocator;
@@ -56,4 +58,60 @@ test "fs entries roundtrip through wire format" {
         var decoded_copy = decoded_entries[i];
         try std.testing.expect(decoded_copy.is_valid());
     }
+}
+
+fn marshalUnmarshal(comptime T: type, alloc: std.mem.Allocator, value: T) !T {
+    var s = stores.Mem.init(alloc);
+    defer s.deinit();
+
+    const m = try myc.marshal(T, s.wo(), value);
+    return myc.unmarshal(T, alloc, s.ro(), m);
+}
+
+test "wire types marshal and unmarshal" {
+    const alloc = std.testing.allocator;
+
+    const key_in = wantfs.WireKey{
+        .backup = 4,
+        .append = "alpha/beta",
+        .end_at_delta = 12,
+    };
+    const key_out = try marshalUnmarshal(wantfs.WireKey, alloc, key_in);
+    try std.testing.expectEqual(key_in.backup, key_out.backup);
+    try std.testing.expectEqualStrings(key_in.append, key_out.append);
+    try std.testing.expectEqual(key_in.end_at_delta, key_out.end_at_delta);
+
+    const entry_in = wantfs.WireEntry{
+        .key = .{
+            .backup = 1,
+            .append = "gamma",
+            .end_at_delta = 7,
+        },
+        .value = .{ .extent = .{ .ref = .{ .cid = 0x1234 }, .len = 7 } },
+    };
+    const entry_out = try marshalUnmarshal(wantfs.WireEntry, alloc, entry_in);
+    try std.testing.expectEqual(entry_in.key.backup, entry_out.key.backup);
+    try std.testing.expectEqualStrings(entry_in.key.append, entry_out.key.append);
+    try std.testing.expectEqual(entry_in.key.end_at_delta, entry_out.key.end_at_delta);
+    try std.testing.expectEqualDeep(entry_in.value, entry_out.value);
+
+    const index_in = wantfs.WireIndex{
+        .ref = .{ .cid = 0xDEAD },
+        .depth = 2,
+        .first = .{
+            .backup = 0,
+            .append = "root/path",
+            .end_at_delta = 99,
+        },
+        .item_count = 16,
+        .byte_count = 512,
+    };
+    const index_out = try marshalUnmarshal(wantfs.WireIndex, alloc, index_in);
+    try std.testing.expectEqual(index_in.ref.cid, index_out.ref.cid);
+    try std.testing.expectEqual(index_in.depth, index_out.depth);
+    try std.testing.expectEqual(index_in.first.backup, index_out.first.backup);
+    try std.testing.expectEqualStrings(index_in.first.append, index_out.first.append);
+    try std.testing.expectEqual(index_in.first.end_at_delta, index_out.first.end_at_delta);
+    try std.testing.expectEqual(index_in.item_count, index_out.item_count);
+    try std.testing.expectEqual(index_in.byte_count, index_out.byte_count);
 }

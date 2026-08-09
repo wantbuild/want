@@ -101,7 +101,7 @@ fn commonPrefixLen(a: []const u8, b: []const u8) usize {
 }
 
 // WireKey is the delta-encoded representation used on the wire.
-const WireKey = struct {
+pub const WireKey = struct {
     // backup is the number of bytes to remove.
     backup: u16,
     // append is the new bytes to append to the path.
@@ -123,10 +123,8 @@ pub const WireEntry = struct {
     }
 
     // unmarshal parses the WireEntry from bytes.
-    pub fn unmarshal(self: *const WireEntry, buf: []const u8) !WireEntry {
-        _ = buf;
-        _ = self;
-        return error.NotImplemented;
+    pub fn unmarshal(buf: []const u8) !WireEntry {
+        return myc.unmarshalBytes(buf);
     }
 
     pub fn marshal(self: *const WireEntry, buf: []u8) !u32 {

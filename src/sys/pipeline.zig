@@ -75,30 +75,30 @@ pub const Pipeline = struct {
         return try self.query.clone(alloc);
     }
 
-    pub fn latest_job(self: *Pipeline) ?RootJobID {
+    pub fn latestJob(self: *Pipeline) ?RootJobID {
         self.state_lock.lockUncancelable(self.system.io);
         defer self.state_lock.unlock(self.system.io);
         return self.last_successful;
     }
 
-    pub fn latest_spawned_job(self: *Pipeline) ?RootJobID {
+    pub fn latestSpawnedJob(self: *Pipeline) ?RootJobID {
         self.state_lock.lockUncancelable(self.system.io);
         defer self.state_lock.unlock(self.system.io);
         return self.last_spawned;
     }
 
-    pub fn latest_done_job(self: *Pipeline) ?RootJobID {
+    pub fn latestDoneJob(self: *Pipeline) ?RootJobID {
         self.state_lock.lockUncancelable(self.system.io);
         defer self.state_lock.unlock(self.system.io);
         return self.last_done;
     }
 
-    fn run(self: *Pipeline) void {
+    fn run(self: *Pipeline) !void {
         var last_gen: ?u64 = null;
         var s = stores.Mem.init(self.system.alloc);
         defer s.deinit();
 
-        const op = myc.marshalString(s.wo(), "want.build") catch return;
+        const op = try myc.marshal([]const u8, s.wo(), "want.build");
         while (!self.stop.load(.acquire)) {
             var snap = self.wt.view(self.system.io, last_gen) catch |err| {
                 if (err == error.Canceled) {
@@ -126,6 +126,8 @@ pub const Pipeline = struct {
     }
 
     fn runAsync(self: *Pipeline) void {
-        self.run();
+        self.run() catch |err| {
+            std.log.err("pipeline run failed: {any}", .{err});
+        };
     }
 };

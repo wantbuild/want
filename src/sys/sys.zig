@@ -20,6 +20,7 @@ pub const System = struct {
     alloc: std.mem.Allocator = undefined,
     io: std.Io = undefined,
     root_jobs: RootJobMap,
+    op_names: std.AutoHashMapUnmanaged(myc.List, []const u8) = .{},
 
     // watched_dirs are directories that are being continuously imported.
     watched_dirs: std.StringHashMapUnmanaged(*WorkTree) = .{},
@@ -31,6 +32,7 @@ pub const System = struct {
             .alloc = allocator,
             .io = io,
             .root_jobs = RootJobMap.init(allocator),
+            .op_names = .{},
             .watched_dirs = .{},
             .pipelines = .{},
         };
@@ -38,6 +40,12 @@ pub const System = struct {
 
     pub fn deinit(self: *System) void {
         self.root_jobs.deinit();
+
+        var oit = self.op_names.iterator();
+        while (oit.next()) |entry| {
+            self.alloc.free(entry.value_ptr.*);
+        }
+        self.op_names.deinit(self.alloc);
 
         var pit = self.pipelines.iterator();
         while (pit.next()) |entry| {
@@ -56,6 +64,17 @@ pub const System = struct {
             self.alloc.destroy(tfs);
         }
         self.watched_dirs.deinit(self.alloc);
+    }
+
+    pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {
+        if (self.op_names.contains(task.op_name)) return;
+
+        const op_name = try self.alloc.alloc(u8, task.op_name.len);
+        errdefer self.alloc.free(op_name);
+
+        const n = try ro.get(task.op_name.ref.cid, op_name);
+        if (n != task.op_name.len) return error.InvalidStringLength;
+        try self.op_names.put(self.alloc, task.op_name, op_name);
     }
 
     // import is the first step in the build, it loads the directory into the system
@@ -94,6 +113,7 @@ pub const System = struct {
 
     // spawn spawns a root job and immediately returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { RootJobID, *Job } {
+        try self.intern_opname(ro, task);
         const rji = RootJobID.init(self.io);
         const root_job = try self.alloc.create(Job);
         root_job.* = Job.init(self, ro, task, rji.created_at, .{ .max_mem_bytes = 1024 * 1024 });

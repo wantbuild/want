@@ -39,7 +39,8 @@ pub const JobTree = struct {
         const output_header_h = line_h;
         total += output_header_h;
         const out_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .output };
-        const has_output = rootDoneValue(self.root_job.info()) != null;
+        const root_info = self.root_job.info() catch null;
+        const has_output = if (root_info) |info| rootDoneValue(info) != null else false;
         total += @as(f32, @floatFromInt(ioLineCount(forrest, out_key, has_output, false) - 1)) * line_h;
 
         const children_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .children };
@@ -64,18 +65,20 @@ pub const JobTree = struct {
         const selection_col: framectx.U32 = framectx.selectionFlicker(forrest.selection_color, ctx.time, std.math.pi * 2.0, 0.5);
         const selection_left_w: f32 = 6;
 
-        const root_info = self.root_job.info();
-        if (isRunning(root_info.state)) {
-            const stripe_w: f32 = card_w;
-            const travel = card_w + stripe_w;
-            const phase = @as(f32, @floatCast(@mod(ctx.time * 560.0, travel)));
-            const stripe_x0 = card_x - stripe_w + phase;
-            const stripe_x1 = stripe_x0 + stripe_w;
-            const peak_x = stripe_x0 + stripe_w * 0.86;
-            const col_zero: framectx.U32 = 0x00005A00;
-            const col_hi: framectx.U32 = 0xE8F4FFF4;
-            drawClippedGradientSegment(ctx, card_x, card_x + card_w, card_y, header_h, stripe_x0, peak_x, col_zero, col_hi);
-            drawClippedGradientSegment(ctx, card_x, card_x + card_w, card_y, header_h, peak_x, stripe_x1, col_hi, col_zero);
+        const root_info = self.root_job.info() catch null;
+        if (root_info) |info| {
+            if (isRunning(info.state)) {
+                const stripe_w: f32 = card_w;
+                const travel = card_w + stripe_w;
+                const phase = @as(f32, @floatCast(@mod(ctx.time * 560.0, travel)));
+                const stripe_x0 = card_x - stripe_w + phase;
+                const stripe_x1 = stripe_x0 + stripe_w;
+                const peak_x = stripe_x0 + stripe_w * 0.86;
+                const col_zero: framectx.U32 = 0x00005A00;
+                const col_hi: framectx.U32 = 0xE8F4FFF4;
+                drawClippedGradientSegment(ctx, card_x, card_x + card_w, card_y, header_h, stripe_x0, peak_x, col_zero, col_hi);
+                drawClippedGradientSegment(ctx, card_x, card_x + card_w, card_y, header_h, peak_x, stripe_x1, col_hi, col_zero);
+            }
         }
 
         ctx.rectFilled(card_x, card_y, card_w, card_h, card_bg);
@@ -118,7 +121,7 @@ pub const JobTree = struct {
             @max(1, tail_ctx.size().x - io_x - 8),
             "output",
             out_key,
-            rootDoneValue(root_info),
+            if (root_info) |info| rootDoneValue(info) else null,
             false,
         );
 
@@ -380,13 +383,18 @@ fn drawNodeRows(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys.Jo
     const size = ctx.size();
     if (size.x <= 0 or size.y <= 0 or y.* >= size.y) return;
 
-    const info = @constCast(job).info();
     const line_h = ctx.lineHeight();
     const layout = nodeLayout(ctx);
     const indent = @as(f32, @floatFromInt(depth)) * layout.indent_step;
     const op_x = indent + layout.disclosure_w + layout.icon_gap;
     const has_children = job.children.items.len > 0;
     const expanded = nodeExpanded(forrest, root_id, job, depth == 0);
+
+    const info = @constCast(job).info() catch {
+        ctx.textEx(op_x, y.*, "error  op=<unavailable>");
+        y.* += line_h;
+        return;
+    };
 
     if (has_children) {
         drawDisclosureArrow(ctx, indent, y.*, expanded, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);

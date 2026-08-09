@@ -40,9 +40,9 @@ pub fn draw(
             break :blk path_buf[0..n];
         };
 
-        const last_spawned = pipeline.latest_spawned_job();
-        const last_done = pipeline.latest_done_job();
-        const last_successful = pipeline.latest_job();
+        const last_spawned = pipeline.latestSpawnedJob();
+        const last_done = pipeline.latestDoneJob();
+        const last_successful = pipeline.latestJob();
 
         const query_line_count = lineCount(query_text);
 

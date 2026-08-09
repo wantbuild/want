@@ -105,18 +105,19 @@ pub const Job = struct {
     }
 
     // info return info about the job
-    pub fn info(self: *Job) JobInfo {
+    pub fn info(self: *Job) !JobInfo {
         const created_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(self.created_at)) * std.time.ns_per_ms);
-        var op_name_storage: [128]u8 = undefined;
-        const op_name_slice = myc.unmarshalString(self.input_store, self.task.op_name, &op_name_storage) catch "<invalid-op>";
+        const op_name_storage = self.system.op_names.get(self.task.op_name) orelse return error.OpNameNotInterned;
+        if (op_name_storage.len > 128) return error.OpNameTooLong;
+        const op_name_len = op_name_storage.len;
         var op_name: [128]u8 = [_]u8{0} ** 128;
-        @memcpy(op_name[0..op_name_slice.len], op_name_slice);
+        @memcpy(op_name[0..op_name_len], op_name_storage[0..op_name_len]);
 
         if (self.future != null) {
             return .{
                 .task = self.task,
                 .op_name = op_name,
-                .op_name_len = @intCast(op_name_slice.len),
+                .op_name_len = @intCast(op_name_len),
                 .state = .running,
                 .created_at = created_at,
             };
@@ -125,7 +126,7 @@ pub const Job = struct {
         return .{
             .task = self.task,
             .op_name = op_name,
-            .op_name_len = @intCast(op_name_slice.len),
+            .op_name_len = @intCast(op_name_len),
             .state = .{ .done = self.done orelse .{
                 .result = error.NotStarted,
                 .done_at = created_at,
@@ -142,6 +143,7 @@ pub const Job = struct {
 
     // spawn creates a child Job, with this Job as the parent.
     pub fn spawn(self: *Job, task: Task) !JobID {
+        try self.system.intern_opname(self.input_store, task);
         const child = Job.init(self.system, self.input_store, task, self.created_at, self.limits);
         try self.children.append(self.system.alloc, child);
         return @as(JobID, @intCast(self.children.items.len - 1));
