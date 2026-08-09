@@ -11,6 +11,7 @@ pub fn build(b: *std.Build) void {
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
 
+    // BEGIN outside dependencies
     const raylib_dep = b.dependency("raylib_zig", .{
         .target = target,
         .optimize = optimize,
@@ -19,11 +20,7 @@ pub fn build(b: *std.Build) void {
     const raylib_artifact = raylib_dep.artifact("raylib");
     const ordered_dep = b.dependency("ordered", .{});
     const ordered_module = ordered_dep.module("ordered");
-
-    // It's also possible to define more custom flags to toggle optional features
-    // of this build script using `b.option()`. All defined flags (including
-    // target and optimize options) will be listed when running `zig build --help`
-    // in this directory.
+    // END outside dependencies
 
     const stores_mod = b.addModule("stores", .{
         .root_source_file = b.path("src/stores.zig"),
@@ -31,22 +28,42 @@ pub fn build(b: *std.Build) void {
     const mycelium_mod = b.addModule("mycelium", .{
         .root_source_file = b.path("src/mycelium/mycelium.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+        },
     });
-    mycelium_mod.addImport("stores", stores_mod);
+    const mvm_mod = b.addModule("mvm", .{
+        .root_source_file = b.path("src/mvm/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+        },
+    });
     const spore_mod = b.addModule("spore", .{
         .root_source_file = b.path("src/spore/root.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "mvm", .module = mvm_mod },
+        },
     });
 
     const mod = b.addModule("want", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
+        .link_libc = false,
+        .link_libcpp = false,
+        .imports = &.{
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "raylib", .module = raylib_module },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "mvm", .module = mvm_mod },
+            .{ .name = "spore", .module = spore_mod },
+        },
     });
-    mod.addImport("ordered", ordered_module);
-    mod.addImport("raylib", raylib_module);
-    mod.addImport("stores", stores_mod);
-    mod.addImport("mycelium", mycelium_mod);
-    mod.addImport("spore", spore_mod);
 
     const shim_exe = b.addExecutable(.{
         .name = "want-shim",
@@ -54,6 +71,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/exec/linux/shim.zig"),
             .target = target,
             .optimize = .ReleaseSmall,
+            .link_libc = false,
+            .link_libcpp = false,
+            .pic = true,
         }),
     });
 
@@ -91,6 +111,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "ordered", .module = ordered_module },
                 .{ .name = "stores", .module = stores_mod },
                 .{ .name = "mycelium", .module = mycelium_mod },
+                .{ .name = "mvm", .module = mvm_mod },
             },
         }),
     });

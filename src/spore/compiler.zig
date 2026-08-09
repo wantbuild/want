@@ -1,7 +1,7 @@
 const std = @import("std");
 const ast_mod = @import("ast.zig");
 const Parser = @import("parser.zig").Parser;
-const vm = @import("vm/root.zig");
+const vm = @import("mvm");
 
 pub const preamble = @embedFile("preamble.sp");
 

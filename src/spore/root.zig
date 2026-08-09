@@ -1,7 +1,7 @@
 pub const AST = @import("ast.zig").AST;
 pub const Parser = @import("parser.zig").Parser;
-pub const VM = @import("vm/vm.zig").VM;
-pub const Expr = @import("vm/vm.zig").Expr;
+pub const VM = @import("mvm").VM;
+pub const Expr = @import("mvm").Expr;
 pub const printAst = @import("print.zig").printAst;
 pub const Compiler = @import("compiler.zig").Compiler;
 pub const File = @import("compiler.zig").File;
