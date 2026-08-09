@@ -1,151 +1,48 @@
 const std = @import("std");
 const stores = @import("stores");
+const types = @import("types.zig");
 
 pub const CID = stores.CID;
 pub const RO = stores.RO;
 pub const RW = stores.RW;
 pub const WO = stores.WO;
 
-pub const TypeCode = enum(u8) {
-    Opaque = 0,
-    Bit = 1,
-    Array = 2,
-    I = 3,
-    Ref = 4,
-    Sum = 5,
-    Product = 6,
-    List = 7,
-    Lazy = 8,
-    Proc = 9,
-    Fractal = 10,
-    Port = 11,
-    Distinct = 12,
-    AnyProg = 13,
-    AnyType = 14,
-    AnyValue = 15,
+pub const Type2 = types.Type2;
+pub const TypeCode = types.TypeCode;
+pub const Type = types.Type;
+pub const Bit = types.Bit;
+pub const Ref = types.Ref;
+pub const List = types.List;
+pub const Lazy = types.Lazy;
+pub const Proc = types.Proc;
+pub const AnyProg = types.AnyProg;
+pub const AnyType = types.AnyType;
+pub const AnyValue = types.AnyValue;
 
-    Type2 = 255,
-};
-
-// Type2 is the type of a type in Mycelium.
-pub const Type2 = packed struct(u32) {
-    code: TypeCode,
-    data: u24,
-
-    pub fn Opaque() Type2 {
-        .{ .code = TypeCode.Opaque };
-    }
-
-    pub fn _Type2() Type2 {
-        .{ .code = TypeCode.Type2 };
-    }
-
-    pub fn Bit() Type2 {
-        .{ .code = TypeCode.Bit };
-    }
-
-    pub fn Array() Type2 {
-        .{ .code = TypeCode.Array };
-    }
-
-    pub fn List() Type2 {
-        .{ .code = TypeCode.List };
-    }
-
-    pub fn Ref() Type2 {
-        .{ .code = TypeCode.Ref };
-    }
-
-    pub fn Sum(len: u24) Type2 {
-        .{ .code = TypeCode.Sum, .data = len };
-    }
-
-    pub fn Product(len: u24) Type2 {
-        .{ .code = TypeCode.Product, .data = len };
-    }
-
-    pub fn I() Type2 {
-        .{ .code = TypeCode.I };
-    }
-
-    pub fn Lazy() Type2 {
-        .{ .code = TypeCode.Lazy };
-    }
-
-    pub fn Proc() Type2 {
-        .{ .code = TypeCode.Proc };
-    }
-
-    pub fn Fractal(max_depth: u24) Type2 {
-        .{ .code = TypeCode.Fractal, .data = max_depth };
-    }
-
-    pub fn DistinctType() Type2 {
-        .{ .code = TypeCode.Distinct };
-    }
-
-    pub fn Port(can_sample: bool, can_tell: bool, can_ask: bool) Type2 {
-        const data = u3{ .can_sample = can_sample, .can_tell = can_tell, .can_ask = can_ask };
-        .{ .code = TypeCode.Port, .data = data };
+// Value is a marker namespace for APIs that require mycelium values.
+pub const Value = struct {
+    pub fn assert(comptime T: type) void {
+        _ = assertType(T);
     }
 };
 
-// TypeOf is the return type of typeOf
-pub const TypeOf = union(enum) {
-    Type2: Type2,
-    Bit: BitType,
-    Array: ArrayType,
-    List: ListType,
-    Ref: RefType,
-    Sum: SumType,
-    Product: ProductType,
-    Lazy: LazyType,
-    Proc: ProcType,
-    Port: PortType,
-    Distinct: DistinctType,
-    Fractal: FractalType,
-    AnyProg: AnyProg,
-    AnyType: AnyTypeType,
-    AnyValue: AnyValueType,
-};
+pub fn typeOf(x: anytype) Type {
+    const T = @TypeOf(x);
+    if (!is_value(T)) {
+        @compileError(std.fmt.comptimePrint("typeOf: {s} is not a mycelium value", .{@typeName(T)}));
+    }
 
-pub fn typeOf(x: anytype) TypeOf {
-    switch (@TypeOf(x)) {}
+    const opaque_any: AnyType = .{ .ref = .{ .cid = 0 }, .type2 = Type2.Opaque() };
+    if (T == Bit) return .{ .Bit = .{} };
+    if (T == Ref) return .{ .Ref = .{ .elem = opaque_any } };
+    if (T == List) return .{ .List = .{ .elem = opaque_any } };
+    if (T == Lazy) return .{ .Lazy = .{ .out = opaque_any } };
+    if (T == Proc) return .{ .Proc = .{ .in = opaque_any, .out = opaque_any } };
+    if (T == AnyType) return .{ .AnyType = .{} };
+    if (T == AnyValue) return .{ .AnyValue = .{} };
+
+    return .{ .Type2 = comptime type2Of(typeOfMarshal(T)) };
 }
-
-// Bit is either 0 or 1.
-pub const Bit = u1;
-
-/// BitType is the type of a Bit;
-pub const BitType = struct {};
-
-pub const ArrayType = packed struct {
-    elem: AnyType,
-    n: u32,
-};
-
-// Ref is a reference to a Value in the store
-pub const Ref = packed struct {
-    cid: CID,
-};
-
-// RefType is the type of a Ref
-pub const RefType = packed struct {
-    elem: AnyType,
-};
-
-pub const List = packed struct {
-    // ref points to an Array in the store.
-    ref: Ref,
-    len: u32,
-};
-
-pub const ListType = packed struct {
-    elem: AnyType,
-};
-
-// SumType is the type of a sum value
-pub const SumType = []const AnyType;
 
 // Product is a compile time function that takes a variable number of values
 // of arbitrary types and returns a packed tuple struct, compatible with mycelium.
@@ -164,94 +61,12 @@ pub fn Product(xs: anytype) type {
             .default_value_ptr = null,
         };
     }
-    return @Struct(.auto, null, &field_names, &field_types, &field_attrs);
+    return @Struct(.@"packed", null, &field_names, &field_types, &field_attrs);
 }
-
-// ProductType is the type of a product value
-pub const ProductType = []const AnyType;
-
-pub const I = @import("isa.zig").I;
-
-// AnyProg is capable of holding AnyProg
-pub const AnyProg = struct {
-    data: AnyValue,
-    nodes: []const I,
-};
-
-// Prog returns a zig type that represents a Prog.
-pub fn Prog(comptime has_data: bool, n: comptime_int) type {
-    if (has_data) {
-        packed struct {
-            data: AnyValue,
-            nodes: [n]I,
-        };
-    } else {
-        packed struct {
-            nodes: [n]I,
-        };
-    }
-}
-
-pub const Lazy = packed struct {
-    prog: Prog,
-};
-
-pub const LazyType = packed struct {
-    out: AnyType,
-};
-
-// Proc is a procedure that can be called on input to produce output.
-pub const Proc = packed struct {
-    prog: Prog,
-};
-
-pub const ProcType = packed struct {
-    in: AnyType,
-    out: AnyType,
-};
-
-pub const FractalType = packed struct {
-    in: AnyType,
-    out: AnyType,
-};
-
-// Port is used for IO.
-pub const Port = packed struct {
-    token: u256,
-};
-
-pub const PortType = packed struct {
-    req: AnyType,
-    resp: AnyType,
-};
-
-pub const DistinctType = packed struct {
-    base: AnyType, // base is the underlying type that dictates behavior
-    mark: AnyValue, // mark is a arbitrary distinction.
-};
-
-// AnyType is a Value capable of storing any type.
-pub const AnyType = packed struct {
-    // Ref points to an intance of the type.
-    ref: Ref,
-    type2: Type2,
-};
-
-// AnyTypeType is the type of AnyType
-pub const AnyTypeType = packed struct {};
-
-// AnyValue returns the type of AnyValue.
-pub const AnyValue = packed struct {
-    ref: Ref,
-    _type: AnyType,
-};
-
-// AnyValueType is the type of AnyValue
-pub const AnyValueType = packed struct {};
 
 /// sizeOf returns the size of an instance of the Type in bits.
 /// the type must be a mycelium type.
-pub fn sizeOf(x: TypeOf) u32 {
+pub fn sizeOf(x: Type) u32 {
     switch (x) {
         x.Bit => 1,
     }
@@ -274,14 +89,82 @@ pub fn load(T: type, ro: stores.RO, ref: Ref) !T {
     return out;
 }
 
-pub fn makeAnyType(T: type, s: stores.WO, x: T) AnyType {
-    _ = s;
-    _ = x;
+pub fn makeAnyType(s: stores.WO, x: Type) !AnyType {
+    const ty_ref = switch (x) {
+        .Opaque => |v| try post(@TypeOf(v), s, v),
+        .Bit => |v| try post(@TypeOf(v), s, v),
+        .Array => |v| try post(@TypeOf(v), s, v),
+        .List => |v| try post(@TypeOf(v), s, v),
+        .Ref => |v| try post(@TypeOf(v), s, v),
+        .Sum => |v| try post(@TypeOf(v), s, v),
+        .Product => |v| try post(@TypeOf(v), s, v),
+        .Lazy => |v| try post(@TypeOf(v), s, v),
+        .Proc => |v| try post(@TypeOf(v), s, v),
+        .Port => |v| try post(@TypeOf(v), s, v),
+        .Distinct => |v| try post(@TypeOf(v), s, v),
+        .Fractal => |v| try post(@TypeOf(v), s, v),
+        .AnyProg => |v| try post(@TypeOf(v), s, v),
+        .AnyType => |v| try post(@TypeOf(v), s, v),
+        .AnyValue => |v| try post(@TypeOf(v), s, v),
+        .Type2 => |v| try post(@TypeOf(v), s, v),
+    };
+
+    const ty_t2 = switch (x) {
+        .Opaque => Type2.Opaque(),
+        .Bit => Type2.Bit(),
+        .Array => Type2.Array(),
+        .List => Type2.List(),
+        .Ref => Type2.Ref(),
+        .Sum => |v| Type2.Sum(@intCast(v.len)),
+        .Product => |v| Type2.Product(@intCast(v.len)),
+        .Lazy => Type2.Lazy(),
+        .Proc => Type2.Proc(),
+        .Port => |v| Type2.Port(v.req.type2.code != .Opaque, v.resp.type2.code != .Opaque, true),
+        .Distinct => Type2.DistinctType(),
+        .Fractal => Type2.Fractal(0),
+        .AnyProg => Type2.AnyProg(),
+        .AnyType => Type2.AnyType(),
+        .AnyValue => Type2.AnyValue(),
+        .Type2 => |v| v,
+    };
+
+    return .{
+        .ref = ty_ref,
+        .type2 = ty_t2,
+    };
 }
 
-pub fn makeAnyValue(T: type, s: stores.WO, x: T) AnyValue {
-    _ = s;
-    _ = x;
+pub fn makeAnyValue(comptime T: ?type, s: stores.WO, x: anytype) !AnyValue {
+    const U = if (T) |U| blk: {
+        if (@TypeOf(x) != U) return error.InvalidValueType;
+        break :blk U;
+    } else blk: {
+        const inferred = @TypeOf(x);
+        Value.assert(inferred);
+        break :blk inferred;
+    };
+
+    const mx = try marshal(U, s, x);
+    const value_ref = try post(typeOfMarshal(U), s, mx);
+    const ty: Type = if (T == null)
+        typeOf(x)
+    else
+        .{ .Type2 = comptime type2Of(typeOfMarshal(U)) };
+    return .{ .ref = value_ref, ._type = try makeAnyType(s, ty) };
+}
+
+fn type2Of(comptime T: type) Type2 {
+    return switch (@typeInfo(T)) {
+        .int => Type2.Bit(),
+        .array => |arr_info| Type2.Product(@intCast(arr_info.len)),
+        .@"struct" => |struct_info| Type2.Product(@intCast(struct_info.fields.len)),
+        .@"union" => |union_info| Type2.Sum(@intCast(union_info.fields.len)),
+        .pointer => |ptr_info| blk: {
+            if (ptr_info.size == .slice and ptr_info.child == u8) break :blk Type2.List();
+            break :blk Type2.Ref();
+        },
+        else => @compileError("type2Of: unsupported Zig type"),
+    };
 }
 
 // is_type returns true if a value of type x could

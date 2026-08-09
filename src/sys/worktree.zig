@@ -20,21 +20,94 @@ fn keyCompare(a: wantfs.Key, b: wantfs.Key) std.math.Order {
 
 const EntryMap = ordered.BTreeMap(wantfs.Key, wantfs.Value, keyCompare, btree_branching_factor);
 
-const Generation = struct {
+const Buffer = struct {
     arena: std.heap.ArenaAllocator,
     map: EntryMap,
 
-    fn create(alloc: std.mem.Allocator) !*Generation {
-        const generation = try alloc.create(Generation);
-        generation.arena = std.heap.ArenaAllocator.init(alloc);
-        generation.map = EntryMap.init(generation.arena.allocator());
-        return generation;
+    fn create(alloc: std.mem.Allocator) !*Buffer {
+        const buf = try alloc.create(Buffer);
+        buf.arena = std.heap.ArenaAllocator.init(alloc);
+        buf.map = EntryMap.init(buf.arena.allocator());
+        return buf;
     }
 
-    fn destroy(self: *Generation, alloc: std.mem.Allocator) void {
+    fn destroy(self: *Buffer, alloc: std.mem.Allocator) void {
         self.map.deinit();
         self.arena.deinit();
         alloc.destroy(self);
+    }
+
+    fn put(self: *Buffer, path: []const u8, end_at: usize, value: wantfs.Value) !void {
+        const owned_path = try self.arena.allocator().dupe(u8, path);
+        try self.map.put(.{ .path = owned_path, .end_at = @intCast(end_at) }, value);
+    }
+};
+
+pub const Snapshot = struct {
+    arena: std.heap.ArenaAllocator,
+    fs: wantfs.MemFS,
+    root: wantfs.Root,
+    store: stores.Mem,
+    handle_refs: usize,
+
+    fn create(alloc: std.mem.Allocator) !*Snapshot {
+        const snapshot = try alloc.create(Snapshot);
+        errdefer alloc.destroy(snapshot);
+
+        snapshot.arena = std.heap.ArenaAllocator.init(alloc);
+        snapshot.fs = .{ .entries = &.{} };
+        snapshot.root = undefined;
+        snapshot.store = stores.Mem.init(alloc);
+        snapshot.handle_refs = 0;
+        return snapshot;
+    }
+
+    fn createFromBuffer(alloc: std.mem.Allocator, src: *const Buffer, blobs: stores.RO) !*Snapshot {
+        const snapshot = try Snapshot.create(alloc);
+        errdefer snapshot.destroy(alloc);
+
+        const salloc = snapshot.arena.allocator();
+        var entries = std.ArrayList(wantfs.Entry).empty;
+        defer entries.deinit(salloc);
+
+        var it = try src.map.iterator();
+        defer it.deinit();
+        while (try it.next()) |entry| {
+            try entries.append(salloc, .{
+                .key = .{
+                    .path = try salloc.dupe(u8, entry.key.path),
+                    .end_at = entry.key.end_at,
+                },
+                .value = entry.value,
+            });
+        }
+
+        snapshot.fs = .{ .entries = try entries.toOwnedSlice(salloc) };
+
+        for (snapshot.fs.entries) |entry| {
+            switch (entry.value) {
+                .extent => |extent| try copyBlob(blobs, snapshot.store.wo(), extent.ref.cid),
+                .info => {},
+            }
+        }
+
+        snapshot.root = try rootFromEntries(alloc, snapshot.fs.entries, snapshot.store.wo());
+        return snapshot;
+    }
+
+    fn destroy(self: *Snapshot, alloc: std.mem.Allocator) void {
+        self.store.deinit();
+        self.arena.deinit();
+        alloc.destroy(self);
+    }
+
+    fn retain(self: *Snapshot) void {
+        self.handle_refs += 1;
+    }
+
+    fn release(self: *Snapshot) void {
+        std.debug.assert(self.handle_refs > 0);
+        self.handle_refs -= 1;
     }
 };
 
@@ -50,11 +123,12 @@ pub const WorkTree = struct {
     gen_cond: std.Io.Condition,
 
     staging: std.StringHashMapUnmanaged(void),
-    generations: std.AutoHashMapUnmanaged(u64, *Generation),
-    snapshot_counts: std.AutoHashMapUnmanaged(u64, usize),
+    buffer: *Buffer,
+    snapshots: std.AutoHashMapUnmanaged(u64, *Snapshot),
     latest_gen: u64,
     last_compact_ns: i128,
     cancel_views: bool,
+    blob_store: stores.Mem,
 
     pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -76,22 +150,25 @@ pub const WorkTree = struct {
             .lock = .init,
             .gen_cond = .init,
             .staging = .{},
-            .generations = .{},
-            .snapshot_counts = .{},
+            .buffer = undefined,
+            .snapshots = .{},
             .latest_gen = 0,
             .last_compact_ns = monoNowNs(),
             .cancel_views = false,
+            .blob_store = stores.Mem.init(alloc),
         };
-        const initial = try Generation.create(self.alloc);
-        self.scanDirIntoGeneration(self.dir, "", initial) catch |err| {
-            initial.destroy(self.alloc);
+        self.buffer = try Buffer.create(self.alloc);
+
+        self.scanDirIntoBuffer(self.dir, "", self.buffer) catch |err| {
             self.deinit();
             return err;
         };
 
+        const initial = try Snapshot.createFromBuffer(self.alloc, self.buffer, self.blob_store.ro());
+        errdefer initial.destroy(self.alloc);
+
         self.latest_gen = 1;
-        try self.generations.put(self.alloc, self.latest_gen, initial);
-        try self.snapshot_counts.put(self.alloc, self.latest_gen, 0);
+        try self.snapshots.put(self.alloc, self.latest_gen, initial);
 
         self.worker = std.Io.async(self.io, workerMainAsync, .{self});
     }
@@ -110,12 +187,13 @@ pub const WorkTree = struct {
 
         self.clearStagingLocked();
 
-        var gen_it = self.generations.valueIterator();
+        var gen_it = self.snapshots.valueIterator();
         while (gen_it.next()) |gen_ptr| {
             gen_ptr.*.destroy(self.alloc);
         }
-        self.generations.deinit(self.alloc);
-        self.snapshot_counts.deinit(self.alloc);
+        self.snapshots.deinit(self.alloc);
+        self.buffer.destroy(self.alloc);
+        self.blob_store.deinit();
 
         self.dir.close(self.io);
     }
@@ -132,7 +210,7 @@ pub const WorkTree = struct {
         return self.latest_gen;
     }
 
-    pub fn view(self: *WorkTree, io: std.Io, after_gen: ?u64) !Snapshot {
+    pub fn view(self: *WorkTree, io: std.Io, after_gen: ?u64) !Handle {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
@@ -145,16 +223,14 @@ pub const WorkTree = struct {
             }
         }
 
-        if (self.snapshot_counts.getPtr(self.latest_gen)) |count| {
-            count.* += 1;
-        } else {
-            try self.snapshot_counts.put(self.alloc, self.latest_gen, 1);
-        }
+        const snapshot = self.snapshots.get(self.latest_gen).?;
+        snapshot.retain();
 
         return .{
-            .txnfs = self,
+            .wt = self,
             .gen = self.latest_gen,
-            .generation = self.generations.get(self.latest_gen).?,
+            .snapshot = snapshot,
+            .ro = snapshot.store.ro(),
         };
     }
 
@@ -175,8 +251,8 @@ pub const WorkTree = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
-        const latest = self.generations.get(self.latest_gen) orelse return error.NoGeneration;
-        return toWantFS(latest, alloc);
+        const latest = self.snapshots.get(self.latest_gen) orelse return error.NoGeneration;
+        return cloneFS(latest.fs, alloc);
     }
 
     fn workerMain(self: *WorkTree) void {
@@ -194,13 +270,20 @@ pub const WorkTree = struct {
             self.lock.lockUncancelable(self.io);
             if (self.staging.count() >= staging_threshold) {
                 should_compact = true;
+            } else if (saw_event and self.staging.count() > 0) {
+                should_compact = true;
             } else if (self.staging.count() > 0 and now - self.last_compact_ns >= compact_interval_ns) {
                 should_compact = true;
             }
             self.lock.unlock(self.io);
 
-            if (should_compact) self.compact() catch {};
-            if (!saw_event and !should_compact) sleepMs(10);
+            if (should_compact) {
+                self.compact() catch {};
+            } else if (!saw_event and now - self.last_compact_ns >= compact_interval_ns) {
+                self.rescanAndSnapshot() catch {};
+            } else if (!saw_event) {
+                sleepMs(10);
+            }
         }
 
         self.compact() catch {};
@@ -238,64 +321,46 @@ pub const WorkTree = struct {
             try staged_paths.append(self.alloc, path.*);
         }
 
-        const base = self.generations.get(self.latest_gen).?;
-        const next = try Generation.create(self.alloc);
-        errdefer next.destroy(self.alloc);
-
-        var it = try base.map.iterator();
-        defer it.deinit();
-        while (try it.next()) |entry| {
-            if (pathAffectedByAny(entry.key.path, staged_paths.items)) continue;
-            try putInGeneration(next, entry.key.path, entry.key.end_at, entry.value);
-        }
-
         for (staged_paths.items) |path| {
-            try self.scanPathIntoGeneration(path, next);
+            try removePathEntries(self.alloc, self.buffer, path);
+            try self.scanPathIntoBuffer(path, self.buffer);
         }
-
-        const new_gen = self.latest_gen + 1;
-        try self.generations.put(self.alloc, new_gen, next);
-        try self.snapshot_counts.put(self.alloc, new_gen, 0);
-        self.latest_gen = new_gen;
 
         self.clearStagingLocked();
-        self.last_compact_ns = monoNowNs();
-        self.gen_cond.broadcast(self.io);
-        self.collectGarbageLocked();
+        try self.publishSnapshotLocked();
     }
 
     fn collectGarbageLocked(self: *WorkTree) void {
         var to_drop = std.ArrayList(u64).empty;
         defer to_drop.deinit(self.alloc);
 
-        var it = self.snapshot_counts.iterator();
+        var it = self.snapshots.iterator();
         while (it.next()) |entry| {
             const gen = entry.key_ptr.*;
             if (gen == self.latest_gen) continue;
-            if (entry.value_ptr.* == 0) {
+            if (entry.value_ptr.*.handle_refs == 0) {
                 to_drop.append(self.alloc, gen) catch {};
             }
         }
 
         for (to_drop.items) |gen| {
-            if (self.generations.fetchRemove(gen)) |kv| {
+            if (self.snapshots.fetchRemove(gen)) |kv| {
                 kv.value.destroy(self.alloc);
             }
-            _ = self.snapshot_counts.remove(gen);
         }
     }
 
-    fn releaseSnapshot(self: *WorkTree, gen: u64) void {
+    fn releaseSnapshotHandle(self: *WorkTree, gen: u64) void {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
-        if (self.snapshot_counts.getPtr(gen)) |count| {
-            if (count.* > 0) count.* -= 1;
+        if (self.snapshots.get(gen)) |snapshot| {
+            if (snapshot.handle_refs > 0) snapshot.release();
         }
         self.collectGarbageLocked();
     }
 
-    fn scanPathIntoGeneration(self: *WorkTree, path: []const u8, gen_ptr: *Generation) !void {
+    fn scanPathIntoBuffer(self: *WorkTree, path: []const u8, buffer: *Buffer) !void {
         if (path.len == 0 or shouldIgnorePath(path)) return;
 
         const stat = self.dir.statFile(self.io, path, .{}) catch |err| switch (err) {
@@ -305,21 +370,21 @@ pub const WorkTree = struct {
 
         switch (stat.kind) {
             .directory => {
-                try putInGeneration(gen_ptr, path, 0, .{ .info = .{ .mode = dir_mode } });
+                try buffer.put(path, 0, .{ .info = .{ .mode = dir_mode } });
                 var sub = try self.dir.openDir(self.io, path, .{ .iterate = true });
                 defer sub.close(self.io);
-                try self.scanDirIntoGeneration(sub, path, gen_ptr);
+                try self.scanDirIntoBuffer(sub, path, buffer);
             },
             .file => {
                 const data = try self.dir.readFileAlloc(self.io, path, self.alloc, .unlimited);
                 defer self.alloc.free(data);
-                try putFileEntries(gen_ptr, path, data);
+                try putFileEntries(buffer, self.blob_store.wo(), path, data);
             },
             else => {},
         }
     }
 
-    fn scanDirIntoGeneration(self: *WorkTree, dir: std.Io.Dir, rel_prefix: []const u8, gen_ptr: *Generation) !void {
+    fn scanDirIntoBuffer(self: *WorkTree, dir: std.Io.Dir, rel_prefix: []const u8, buffer: *Buffer) !void {
         var iter = dir.iterate();
         while (try iter.next(self.io)) |entry| {
             const rel_path = try joinPath(self.alloc, rel_prefix, entry.name);
@@ -328,15 +393,15 @@ pub const WorkTree = struct {
 
             switch (entry.kind) {
                 .directory => {
-                    try putInGeneration(gen_ptr, rel_path, 0, .{ .info = .{ .mode = dir_mode } });
+                    try buffer.put(rel_path, 0, .{ .info = .{ .mode = dir_mode } });
                     var sub = try dir.openDir(self.io, entry.name, .{ .iterate = true });
                     defer sub.close(self.io);
-                    try self.scanDirIntoGeneration(sub, rel_path, gen_ptr);
+                    try self.scanDirIntoBuffer(sub, rel_path, buffer);
                 },
                 .file => {
                     const data = try dir.readFileAlloc(self.io, entry.name, self.alloc, .unlimited);
                     defer self.alloc.free(data);
-                    try putFileEntries(gen_ptr, rel_path, data);
+                    try putFileEntries(buffer, self.blob_store.wo(), rel_path, data);
                 },
                 else => {},
             }
@@ -351,32 +416,64 @@ pub const WorkTree = struct {
         self.staging.deinit(self.alloc);
         self.staging = .{};
     }
+
+    fn rescanAndSnapshot(self: *WorkTree) !void {
+        const fresh = try Buffer.create(self.alloc);
+        errdefer fresh.destroy(self.alloc);
+        try self.scanDirIntoBuffer(self.dir, "", fresh);
+
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+
+        if (buffersEqual(self.buffer, fresh)) {
+            fresh.destroy(self.alloc);
+            self.last_compact_ns = monoNowNs();
+            return;
+        }
+
+        self.buffer.destroy(self.alloc);
+        self.buffer = fresh;
+
+        try self.publishSnapshotLocked();
+    }
+
+    fn publishSnapshotLocked(self: *WorkTree) !void {
+        const next = try Snapshot.createFromBuffer(self.alloc, self.buffer, self.blob_store.ro());
+        errdefer next.destroy(self.alloc);
+
+        const new_gen = self.latest_gen + 1;
+        try self.snapshots.put(self.alloc, new_gen, next);
+        self.latest_gen = new_gen;
+        self.last_compact_ns = monoNowNs();
+        self.gen_cond.broadcast(self.io);
+        self.collectGarbageLocked();
+    }
 };
 
-pub const Snapshot = struct {
-    txnfs: *WorkTree,
+pub const Handle = struct {
+    wt: *WorkTree,
     gen: u64,
-    generation: *Generation,
+    snapshot: *Snapshot,
     ro: stores.RO = undefined,
 
-    pub fn deinit(self: *Snapshot) void {
-        self.txnfs.releaseSnapshot(self.gen);
+    pub fn deinit(self: *Handle) void {
+        self.wt.releaseSnapshotHandle(self.gen);
         self.* = undefined;
     }
 
-    pub fn lookup(self: Snapshot, path: []const u8) !?wantfs.Info {
+    pub fn lookup(self: Handle, path: []const u8) !?wantfs.Info {
         if (path.len == 0) return .{ .mode = dir_mode };
 
-        if (self.generation.map.get(.{ .path = path, .end_at = 0 })) |value| {
-            switch (value.*) {
+        for (self.snapshot.fs.entries) |entry| {
+            if (entry.key.end_at != 0) continue;
+            if (!std.mem.eql(u8, entry.key.path, path)) continue;
+            switch (entry.value) {
                 .info => |info| return info,
                 .extent => return .{ .mode = file_mode },
             }
         }
 
-        var it = try self.generation.map.iterator();
-        defer it.deinit();
-        while (try it.next()) |entry| {
+        for (self.snapshot.fs.entries) |entry| {
             if (std.mem.eql(u8, entry.key.path, path)) {
                 return switch (entry.value) {
                     .info => |info| info,
@@ -391,18 +488,24 @@ pub const Snapshot = struct {
         return null;
     }
 
-    pub fn exportFS(self: Snapshot, alloc: std.mem.Allocator) !wantfs.MemFS {
-        return toWantFS(self.generation, alloc);
+    pub fn exportFS(self: Handle, alloc: std.mem.Allocator) !wantfs.MemFS {
+        return cloneFS(self.snapshot.fs, alloc);
+    }
+
+    pub fn root(self: Handle) wantfs.Root {
+        return self.snapshot.root;
+    }
+
+    pub fn wo(self: Handle) stores.WO {
+        return self.snapshot.store.wo();
     }
 };
 
-fn toWantFS(generation: *Generation, alloc: std.mem.Allocator) !wantfs.MemFS {
+fn cloneFS(fs: wantfs.MemFS, alloc: std.mem.Allocator) !wantfs.MemFS {
     var entries = std.ArrayList(wantfs.Entry).empty;
     defer entries.deinit(alloc);
 
-    var it = try generation.map.iterator();
-    defer it.deinit();
-    while (try it.next()) |entry| {
+    for (fs.entries) |entry| {
         const path_copy = try alloc.dupe(u8, entry.key.path);
         errdefer alloc.free(path_copy);
         try entries.append(alloc, .{
@@ -416,31 +519,63 @@ fn toWantFS(generation: *Generation, alloc: std.mem.Allocator) !wantfs.MemFS {
     };
 }
 
-fn putFileEntries(generation: *Generation, path: []const u8, data: []const u8) !void {
-    try putInGeneration(generation, path, 0, .{ .info = .{ .mode = file_mode } });
+fn rootFromEntries(alloc: std.mem.Allocator, entries: []const wantfs.Entry, wo: stores.WO) !wantfs.Root {
+    const serialized = try serializeEntries(alloc, entries);
+    defer alloc.free(serialized);
+
+    const idx_ref: mycelium.Ref = .{ .cid = try wo.post(serialized) };
+    const first_path = if (entries.len > 0) entries[0].key.path else "";
+    const first = try mycelium.marshal([]const u8, wo, first_path);
+
+    const first_mkey = if (entries.len > 0) blk: {
+        const k = entries[0].key;
+        break :blk wantfs.MKey{
+            .append = try mycelium.marshal([]const u8, wo, k.path),
+            .backup = 0,
+            ._ = 0,
+            .end_at_delta = @intCast(k.end_at),
+        };
+    } else wantfs.MKey{
+        .append = try mycelium.marshal([]const u8, wo, ""),
+        .backup = 0,
+        ._ = 0,
+        .end_at_delta = 0,
+    };
+
+    var byte_count: u32 = 0;
+    for (entries) |entry| byte_count +%= @intCast(entry.key.path.len);
+
+    return .{
+        .idx = .{
+            .ref = idx_ref,
+            .depth = 0,
+            ._ = 0,
+            .first = first_mkey,
+            .item_count = @intCast(entries.len),
+            .byte_count = byte_count,
+        },
+        .first = first,
+    };
+}
+
+fn putFileEntries(buffer: *Buffer, blob_wo: stores.WO, path: []const u8, data: []const u8) !void {
+    try buffer.put(path, 0, .{ .info = .{ .mode = file_mode } });
 
     var offset: usize = 0;
     while (offset < data.len) {
         const chunk_len = @min(max_blob_size, data.len - offset);
         const chunk = data[offset .. offset + chunk_len];
 
-        var h: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(chunk, &h, .{});
-        const cid: mycelium.CID = @bitCast(h);
+        const cid = try blob_wo.post(chunk);
 
         const end_at = offset + chunk_len;
-        try putInGeneration(generation, path, end_at, .{ .extent = .{
+        try buffer.put(path, end_at, .{ .extent = .{
             .ref = .{ .cid = cid },
             .len = @intCast(chunk_len),
         } });
 
         offset = end_at;
     }
-}
-
-fn putInGeneration(generation: *Generation, path: []const u8, end_at: usize, value: wantfs.Value) !void {
-    const owned_path = try generation.arena.allocator().dupe(u8, path);
-    try generation.map.put(.{ .path = owned_path, .end_at = @intCast(end_at) }, value);
 }
 
 fn shouldIgnorePath(path: wantfs.Path) bool {
@@ -468,11 +603,74 @@ fn isDirectOrDescendant(candidate: []const u8, parent: []const u8) bool {
     return candidate[parent.len] == '/';
 }
 
-fn pathAffectedByAny(candidate: []const u8, staged_paths: []const []const u8) bool {
-    for (staged_paths) |changed| {
-        if (isDirectOrDescendant(candidate, changed)) return true;
+fn removePathEntries(alloc: std.mem.Allocator, buffer: *Buffer, path: []const u8) !void {
+    var to_remove = std.ArrayList(wantfs.Key).empty;
+    defer to_remove.deinit(alloc);
+
+    var it = try buffer.map.iterator();
+    defer it.deinit();
+    while (try it.next()) |entry| {
+        if (!isDirectOrDescendant(entry.key.path, path)) continue;
+        try to_remove.append(alloc, .{ .path = entry.key.path, .end_at = entry.key.end_at });
     }
-    return false;
+
+    for (to_remove.items) |key| {
+        _ = buffer.map.remove(key);
+    }
+}
+
+fn buffersEqual(a: *const Buffer, b: *const Buffer) bool {
+    var ita = a.map.iterator() catch return false;
+    defer ita.deinit();
+    var itb = b.map.iterator() catch return false;
+    defer itb.deinit();
+
+    while (true) {
+        const ea = ita.next() catch return false;
+        const eb = itb.next() catch return false;
+        if (ea == null and eb == null) return true;
+        if (ea == null or eb == null) return false;
+
+        const aent = ea.?;
+        const bent = eb.?;
+        if (aent.key.end_at != bent.key.end_at) return false;
+        if (!std.mem.eql(u8, aent.key.path, bent.key.path)) return false;
+        if (!std.meta.eql(aent.value, bent.value)) return false;
+    }
+}
+
+fn serializeEntries(alloc: std.mem.Allocator, entries: []const wantfs.Entry) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+
+    for (entries) |entry| {
+        if (entry.key.path.len > std.math.maxInt(u16)) return error.PathTooLong;
+        const path_len: u16 = @intCast(entry.key.path.len);
+        try out.appendSlice(alloc, std.mem.asBytes(&path_len));
+        try out.appendSlice(alloc, entry.key.path);
+        try out.appendSlice(alloc, std.mem.asBytes(&entry.key.end_at));
+
+        switch (entry.value) {
+            .info => |info| {
+                try out.append(alloc, 0);
+                try out.appendSlice(alloc, std.mem.asBytes(&info.mode));
+            },
+            .extent => |extent| {
+                try out.append(alloc, 1);
+                try out.appendSlice(alloc, std.mem.asBytes(&extent.ref.cid));
+                try out.appendSlice(alloc, std.mem.asBytes(&extent.len));
+            },
+        }
+    }
+
+    return out.toOwnedSlice(alloc);
+}
+
+fn copyBlob(ro: stores.RO, wo: stores.WO, cid: stores.CID) !void {
+    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+    const n = try ro.get(cid, &buf);
+    const posted = try wo.post(buf[0..n]);
+    if (posted != cid) return error.CIDMismatch;
 }
 
 fn monoNowNs() i128 {

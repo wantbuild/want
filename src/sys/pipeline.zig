@@ -1,6 +1,5 @@
 const std = @import("std");
 const wantfs = @import("../wantfs.zig");
-const stores = @import("stores");
 const myc = @import("mycelium");
 const System = @import("sys.zig").System;
 const RootJobID = @import("sys.zig").RootJobID;
@@ -95,10 +94,6 @@ pub const Pipeline = struct {
 
     fn run(self: *Pipeline) !void {
         var last_gen: ?u64 = null;
-        var s = stores.Mem.init(self.system.alloc);
-        defer s.deinit();
-
-        const op = try myc.marshal([]const u8, s.wo(), "want.build");
         while (!self.stop.load(.acquire)) {
             var snap = self.wt.view(self.system.io, last_gen) catch |err| {
                 if (err == error.Canceled) {
@@ -109,7 +104,11 @@ pub const Pipeline = struct {
             defer snap.deinit();
             last_gen = snap.gen;
 
-            const spawned = self.system.spawn(s.ro(), .{ .op_name = op, .input = undefined }) catch continue;
+            const op = myc.marshal([]const u8, snap.wo(), "want.build") catch continue;
+            const root = snap.root();
+            const input = myc.makeAnyValue(wantfs.Root, snap.wo(), root) catch continue;
+
+            const spawned = self.system.spawn(snap.ro, .{ .op_name = op, .input = input }) catch continue;
             self.state_lock.lockUncancelable(self.system.io);
             self.last_spawned = spawned[0];
             self.state_lock.unlock(self.system.io);
