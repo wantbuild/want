@@ -3,6 +3,7 @@ const framectx = @import("../framectx.zig");
 const filetree = @import("filetree.zig");
 const viewport = @import("../viewport.zig");
 const sys = @import("../../sys/root.zig");
+const icons = @import("../icons.zig");
 
 pub const TreeEntry = struct {
     name: []const u8,
@@ -141,8 +142,25 @@ pub const State = struct {
         
         var current_y = -vp.offsetY();
         
+        const font_size = ctx.fontSize();
+        const icon_gap = @max(6.0, font_size * 0.32);
+        const left_pad = @max(4.0, font_size * 0.2);
+
+        const worktree_x = left_pad;
+        
         for (self.entries, 0..) |*entry, i| {
-            content_ctx.text(10, current_y, entry.name);
+            const is_active_wt = (self.active_idx == i);
+            const is_root_selected = is_active_wt and (entry.tree.active == entry.tree.root);
+            
+            if (is_root_selected) {
+                content_ctx.rectFilled(0, current_y, ctx.size().x, line_h, ctx.color(framectx.Col.Header));
+            }
+
+            const root_expanded = if (entry.tree.root) |r| r.expanded else false;
+            content_ctx.text(worktree_x, current_y, entry.name);
+            
+            const name_w = ctx.textSize(entry.name).x;
+            content_ctx.text(worktree_x + name_w + icon_gap, current_y, if (root_expanded) icons.expanded else icons.collapsed);
             
             current_y += line_h;
             

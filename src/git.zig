@@ -13,35 +13,35 @@ pub const Repo = struct {
 
     pub fn getFirstRemoteUrl(self: Repo, alloc: std.mem.Allocator, io: std.Io) !?[]const u8 {
         _ = self;
-        
+
         const argv_remote = &[_][]const u8{ "git", "remote" };
         const res_remote = try std.process.run(alloc, io, .{ .argv = argv_remote });
         defer {
             alloc.free(res_remote.stdout);
             alloc.free(res_remote.stderr);
         }
-        
+
         if (res_remote.term != .exited or res_remote.term.exited != 0) {
             return null;
         }
-        
+
         var lines = std.mem.splitScalar(u8, std.mem.trim(u8, res_remote.stdout, " \n\r\t"), '\n');
         const first_remote = lines.next() orelse return null;
         const remote_name = std.mem.trim(u8, first_remote, " \n\r\t");
-        
+
         if (remote_name.len == 0) return null;
-        
+
         const argv_url = &[_][]const u8{ "git", "remote", "get-url", remote_name };
         const res_url = try std.process.run(alloc, io, .{ .argv = argv_url });
         defer {
             alloc.free(res_url.stdout);
             alloc.free(res_url.stderr);
         }
-        
+
         if (res_url.term != .exited or res_url.term.exited != 0) {
             return null;
         }
-        
+
         const url_trim = std.mem.trim(u8, res_url.stdout, " \n\r\t");
         return try alloc.dupe(u8, url_trim);
     }
@@ -51,7 +51,7 @@ pub const Repo = struct {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd_len = try std.Io.Dir.realPath(self.dir, io, &cwd_buf);
         const cwd_str = cwd_buf[0..cwd_len];
-        
+
         const res = try std.process.run(alloc, io, .{ .argv = argv, .cwd = .{ .path = cwd_str } });
         defer {
             alloc.free(res.stdout);
@@ -116,7 +116,7 @@ pub const WorkTree = struct {
         self.cached_ignore = .{ .hash = stores.hash(filedata) };
     }
 
-    // load_ignore loads the ignore patters from a .gitignore file
+    // load_ignore loads the ignore patterns from a .gitignore file
     // if the file does not exist, then, an empty file is assumed.
     fn load_ignore(self: *WorkTree, io: std.Io) !CachedIgnore {
         const f = try io.dirOpenFile(self.dir, .{});

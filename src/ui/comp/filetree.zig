@@ -150,7 +150,11 @@ pub const State = struct {
     pub fn rebuildVisible(self: *State, allocator: std.mem.Allocator) !void {
         self.visible.clearRetainingCapacity();
         if (self.root) |root| {
-            try self.buildVisibleRecurse(allocator, root);
+            if (root.expanded) {
+                for (root.children.items) |child| {
+                    try self.buildVisibleRecurse(allocator, child);
+                }
+            }
         }
     }
 
@@ -177,17 +181,26 @@ pub const State = struct {
         while (current) |p| : (current = p.parent) {
             depth += 1;
         }
+        if (depth > 0) {
+            return depth - 1;
+        }
         return depth;
     }
 
     pub fn cursorUp(self: *State) ?[]const u8 {
-        if (self.active == null and self.visible.items.len > 0) {
-            self.active = self.visible.items[0];
+        if (self.active == null) {
+            self.active = self.root;
             return self.currentSelectedPath();
+        }
+        if (self.active == self.root) {
+            return null;
         }
         if (self.selectedIndex()) |idx| {
             if (idx > 0) {
                 self.active = self.visible.items[idx - 1];
+                return self.currentSelectedPath();
+            } else {
+                self.active = self.root;
                 return self.currentSelectedPath();
             }
         }
@@ -195,9 +208,18 @@ pub const State = struct {
     }
 
     pub fn cursorDown(self: *State) ?[]const u8 {
-        if (self.active == null and self.visible.items.len > 0) {
-            self.active = self.visible.items[0];
+        if (self.active == null) {
+            self.active = self.root;
             return self.currentSelectedPath();
+        }
+        if (self.active == self.root) {
+            if (self.root) |root| {
+                if (root.expanded and self.visible.items.len > 0) {
+                    self.active = self.visible.items[0];
+                    return self.currentSelectedPath();
+                }
+            }
+            return null;
         }
         if (self.selectedIndex()) |idx| {
             if (idx + 1 < self.visible.items.len) {
