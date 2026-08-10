@@ -1,2 +1,8 @@
 pub const VM = @import("vm.zig").VM;
-pub const Expr = @import("vm.zig").Expr;
+pub const Prog = @import("vm.zig").Prog;
+pub const checkProg = @import("checks.zig").checkProg;
+pub const analyze = @import("checks.zig").analyze;
+
+test {
+    _ = @import("vm_test.zig");
+}

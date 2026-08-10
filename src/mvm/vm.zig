@@ -9,7 +9,7 @@ pub const Prog = struct {
     nodes: []const myc.I,
 
     pub fn len(self: Prog) u32 {
-        return self.nodes.len;
+        return @intCast(self.nodes.len);
     }
 
     pub fn sizeBytes(self: Prog) u32 {
@@ -19,34 +19,7 @@ pub const Prog = struct {
     }
 };
 
-pub const Expr = union(enum) {
-    pub const Apply = struct {
-        proc: myc.Proc,
-        in: *const Expr,
-    };
-    pub const Craft = struct {
-        ty: *const Expr,
-        data: *const Expr,
-    };
-    pub const Load = struct {
-        _type: myc.AnyType,
-        cid: stores.CID,
-    };
-    pub const Interact = struct {
-        port: *Expr,
-        req: *Expr,
-    };
-
-    literal: myc.AnyValue,
-    eval: *const Expr,
-    apply: Apply,
-    craft: Craft,
-    load: Load,
-    post: *Expr,
-    interact: Interact,
-};
-
-const Value = struct {
+pub const Value = struct {
     _type: myc.AnyType,
     data: []const u8,
 };
@@ -57,12 +30,12 @@ pub const VM = struct {
     mem: stores.Mem,
     ro: stores.RO,
 
-    pub fn init(gpa: std.mem.Allocator) VM {
+    pub fn init(gpa: std.mem.Allocator, s: stores.RO) VM {
         return .{
             .allocator = gpa,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .mem = stores.Mem.init(gpa),
-            .ro = undefined,
+            .ro = s,
         };
     }
 
@@ -71,11 +44,26 @@ pub const VM = struct {
         self.arena.deinit();
     }
 
-    pub fn eval(self: *VM, ro: stores.RO, expr: Expr) anyerror!myc.AnyValue {
+    pub fn eval(self: *VM, ro: stores.RO, lazy: myc.Lazy) anyerror!myc.AnyValue {
         self.reset();
         self.ro = ro;
-        const copied = try self.deepCopyExpr(expr);
-        return self._eval(copied.*);
+        return self._eval(lazy);
+    }
+
+    fn _eval(self: *VM, lazy: myc.Lazy) anyerror!myc.AnyValue {
+        const prog = try self.loadProg(lazy.prog);
+        return self.runProg(prog, null);
+    }
+
+    pub fn apply(self: *VM, ro: stores.RO, proc: myc.Proc, args: myc.AnyValue) anyerror!myc.AnyValue {
+        self.reset();
+        self.ro = ro;
+        return self._apply(proc, args);
+    }
+
+    fn _apply(self: *VM, proc: myc.Proc, args: myc.AnyValue) anyerror!myc.AnyValue {
+        const prog = try self.loadProg(proc.prog);
+        return self.runProg(prog, args);
     }
 
     fn reset(self: *VM) void {
@@ -100,82 +88,120 @@ pub const VM = struct {
         return self.mem.rw().post(data);
     }
 
-    fn deepCopyExpr(self: *VM, expr: Expr) anyerror!*Expr {
+    fn loadProg(self: *VM, any_prog: myc.AnyProg) anyerror!Prog {
         const alloc = self.arena.allocator();
-        const copy = try alloc.create(Expr);
-        copy.* = switch (expr) {
-            .literal => |v| .{ .literal = v },
-            .eval => |e| .{ .eval = try self.deepCopyExpr(e.*) },
-            .apply => |a| .{ .apply = .{ .proc = a.proc, .in = try self.deepCopyExpr(a.in.*) } },
-            .craft => |c| .{ .craft = .{ .ty = try self.deepCopyExpr(c.ty.*), .data = try self.deepCopyExpr(c.data.*) } },
-            .load => |l| .{ .load = l },
-            .post => |p| .{ .post = try self.deepCopyExpr(p.*) },
-            .interact => |i| .{ .interact = .{ .port = try self.deepCopyExpr(i.port.*), .req = try self.deepCopyExpr(i.req.*) } },
-        };
-        return copy;
-    }
-
-    fn _eval(self: *VM, expr: Expr) anyerror!myc.AnyValue {
-        return switch (expr) {
-            .literal => |v| v,
-            .eval => |e| self._eval(e.*),
-            .apply => |a| self.evalApply(a),
-            .craft => |c| self.evalCraft(c),
-            .load => |l| self.evalLoad(l),
-            .post => |p| self.evalPost(p),
-            .interact => |i| self.evalInteract(i),
+        const sizeAv = @sizeOf(myc.AnyValue);
+        const nodes_bytes_len = any_prog.len * @sizeOf(myc.I);
+        const total_bytes = sizeAv + nodes_bytes_len;
+        
+        const buf = try alloc.alloc(u8, total_bytes);
+        
+        const data = self.loadData(any_prog.ref.cid, buf) orelse return error.UnknownRef;
+        if (data.len != total_bytes) return error.InvalidNodesLength;
+        
+        var any_val: myc.AnyValue = undefined;
+        @memcpy(std.mem.asBytes(&any_val), data[0..sizeAv]);
+        
+        const nodes = std.mem.bytesAsSlice(myc.I, @alignCast(data[sizeAv..]));
+        
+        return Prog{
+            .data = any_val,
+            .nodes = nodes,
         };
     }
 
-    fn evalApply(self: *VM, a: Expr.Apply) anyerror!myc.AnyValue {
-        const in_value = try self._eval(a.in.*);
-        var buf: [@sizeOf(myc.AnyType)]u8 = undefined;
-        const proc_data = self.loadData(a.proc.ref.cid, buf[0..]) orelse return error.UnknownRef;
-        const output_type = bytesAsAnyType(proc_data);
-        return .{ ._type = output_type, .ref = in_value.ref };
+    fn runProg(self: *VM, prog: Prog, args: ?myc.AnyValue) anyerror!myc.AnyValue {
+        if (prog.nodes.len == 0) {
+            return prog.data;
+        }
+
+        const results = try self.arena.allocator().alloc(Value, prog.nodes.len);
+
+        for (prog.nodes, 0..) |node, i| {
+            results[i] = try self.evalNode(prog, args, results, i, node);
+        }
+
+        const final_val = results[prog.nodes.len - 1];
+        const cid = try self.postData(final_val.data);
+        return myc.AnyValue{ ._type = final_val._type, .ref = .{ .cid = cid } };
     }
 
-    fn evalCraft(self: *VM, c: Expr.Craft) anyerror!myc.AnyValue {
-        const ty_value = try self._eval(c.ty.*);
-        const data_value = try self._eval(c.data.*);
-        var ty_buf: [@sizeOf(myc.AnyType)]u8 = undefined;
-        const ty_data = self.loadData(ty_value.ref.cid, ty_buf[0..]) orelse return error.UnknownRef;
-        const any_type = bytesAsAnyType(ty_data);
-        var data_buf: [4096]u8 = undefined;
-        const data_bytes = self.loadData(data_value.ref.cid, data_buf[0..]) orelse return error.UnknownRef;
-        return self.postValue(.{ ._type = any_type, .data = data_bytes });
-    }
-
-    fn evalLoad(self: *VM, l: Expr.Load) anyerror!myc.AnyValue {
-        var buf: [1]u8 = undefined;
-        if (self.loadData(l.cid, buf[0..]) == null) return error.UnknownRef;
-        return .{ ._type = l._type, .ref = .{ .cid = l.cid } };
-    }
-
-    fn evalPost(self: *VM, p: *Expr) !myc.AnyValue {
-        const inner = try self._eval(p.*);
-        var buf: [4096]u8 = undefined;
-        const data = self.loadData(inner.ref.cid, buf[0..]) orelse return error.UnknownRef;
-        const cid = try self.postData(data);
-        const ref: myc.Ref = .{ .cid = cid };
-        return .{
-            ._type = .{
-                .type2 = .{ .code = .Ref, .data = 0 },
-                .ref = ref,
+    fn evalNode(self: *VM, prog: Prog, args: ?myc.AnyValue, results: []Value, i: usize, node: myc.I) anyerror!Value {
+        return switch (node) {
+            .i0 => |inst| switch (inst.op) {
+                .ROOT => error.NotImplemented, // TODO: return ROOT type
+                .SELF => error.NotImplemented, // TODO: return SELF
+                .INPUT => {
+                    const arg_val = args orelse return error.InvalidInputForLazy;
+                    return self.loadAnyValue(arg_val);
+                },
+                .DATA => {
+                    return self.loadAnyValue(prog.data);
+                },
             },
-            .ref = ref,
+            .i1 => |inst| switch (inst.op) {
+                .IDENTITY => try self.resolveNode(results, i, inst.args[0]),
+                .UNCRAFT => error.NotImplemented,
+                .UNITE => error.NotImplemented,
+            },
+            .i2 => |inst| switch (inst.op) {
+                .CRAFT => error.NotImplemented,
+                .CONCAT => error.NotImplemented,
+                .SLOT => error.NotImplemented,
+                .FIELD => error.NotImplemented,
+                .apply => {
+                    const proc_val = try self.resolveNode(results, i, inst.args[0]);
+                    const input_val = try self.resolveNode(results, i, inst.args[1]);
+                    if (proc_val._type.type2.code != .Proc) return error.TypeMismatch;
+                    if (proc_val.data.len != @sizeOf(myc.Proc)) return error.InvalidDataLength;
+                    var proc: myc.Proc = undefined;
+                    @memcpy(std.mem.asBytes(&proc), proc_val.data);
+                    
+                    const input_cid = try self.postData(input_val.data);
+                    const input_any_val = myc.AnyValue{ ._type = input_val._type, .ref = .{ .cid = input_cid } };
+                    
+                    const res_any = try self._apply(proc, input_any_val);
+                    return try self.loadAnyValue(res_any);
+                },
+                .eval => {
+                    const lazy_val = try self.resolveNode(results, i, inst.args[0]);
+                    if (lazy_val._type.type2.code != .Lazy) return error.TypeMismatch;
+                    if (lazy_val.data.len != @sizeOf(myc.Lazy)) return error.InvalidDataLength;
+                    var lazy: myc.Lazy = undefined;
+                    @memcpy(std.mem.asBytes(&lazy), lazy_val.data);
+                    
+                    const res_any = try self._eval(lazy);
+                    return try self.loadAnyValue(res_any);
+                },
+                .ask => error.NotImplemented,
+                .do => error.NotImplemented,
+                .listAppend => error.NotImplemented,
+                .cond => error.NotImplemented,
+                .condNot => error.NotImplemented,
+            },
+            .i3 => |inst| switch (inst.op) {
+                .PROC => error.NotImplemented,
+                .SECTION => error.NotImplemented,
+                .LIST_SECTION => error.NotImplemented,
+                .SET_SLOT => error.NotImplemented,
+                .SET_FIELD => error.NotImplemented,
+            },
         };
     }
 
-    fn evalInteract(self: *VM, i: Expr.Interact) !myc.AnyValue {
-        _ = try self._eval(i.port.*);
-        return self._eval(i.req.*);
+    fn loadAnyValue(self: *VM, any_val: myc.AnyValue) !Value {
+        const buf = try self.arena.allocator().alloc(u8, 4096);
+        const data = self.loadData(any_val.ref.cid, buf) orelse return error.UnknownRef;
+        return Value{ ._type = any_val._type, .data = data };
     }
 
-    fn postValue(self: *VM, value: Value) !myc.AnyValue {
-        const cid = try self.postData(value.data);
-        return .{ ._type = value._type, .ref = .{ .cid = cid } };
+    fn resolveNode(self: *VM, results: []Value, i: usize, arg: usize) !Value {
+        _ = self;
+        if (arg >= i) return error.InvalidNodeReference;
+        const target = i - 1 - arg;
+        return results[target];
     }
+
 };
 
 fn bytesAsAnyType(bytes: []const u8) myc.AnyType {

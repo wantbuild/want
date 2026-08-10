@@ -7,7 +7,7 @@ pub const TypeCode = enum(u8) {
     Opaque = 0,
     Bit = 1,
     Array = 2,
-    I = 3,
+    Prog = 3,
     Ref = 4,
     Sum = 5,
     Product = 6,
@@ -24,9 +24,10 @@ pub const TypeCode = enum(u8) {
     Type2 = 255,
 };
 
-pub const AnyProg = struct {
-    data: AnyValue,
-    nodes: []const I,
+pub const AnyProg = packed struct {
+    ref: Ref,
+    // len is the number of nodes
+    len: u32,
 };
 
 // Type2 is the type of a type in Mycelium.
@@ -66,8 +67,8 @@ pub const Type2 = packed struct(u32) {
         return .{ .code = TypeCode.Product, .data = len };
     }
 
-    pub fn I() Type2 {
-        return .{ .code = TypeCode.I, .data = 0 };
+    pub fn Prog() Type2 {
+        return .{ .code = TypeCode.Prog, .data = 0 };
     }
 
     pub fn Lazy() Type2 {

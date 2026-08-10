@@ -1,6 +1,7 @@
 const std = @import("std");
 const stores = @import("stores");
 const types = @import("types.zig");
+const isa = @import("isa.zig");
 
 pub const CID = stores.CID;
 pub const RO = stores.RO;
@@ -18,6 +19,8 @@ pub const Proc = types.Proc;
 pub const AnyProg = types.AnyProg;
 pub const AnyType = types.AnyType;
 pub const AnyValue = types.AnyValue;
+pub const Program = types.Prog;
+pub const ProgBuilder = isa.ProgBuilder;
 
 // Value is a marker namespace for APIs that require mycelium values.
 pub const Value = struct {
@@ -151,6 +154,21 @@ pub fn makeAnyValue(comptime T: ?type, s: stores.WO, x: anytype) !AnyValue {
     else
         .{ .Type2 = comptime type2Of(typeOfMarshal(U)) };
     return .{ .ref = value_ref, ._type = try makeAnyType(s, ty) };
+}
+
+pub fn makeAnyProg(wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
+    var buf = std.ArrayList(u8).init(std.heap.page_allocator);
+    defer buf.deinit();
+
+    try buf.appendSlice(std.mem.asBytes(&data));
+    try buf.appendSlice(std.mem.sliceAsBytes(nodes));
+
+    const ref_cid = try wo.post(buf.items);
+
+    return AnyProg{
+        .ref = .{ .cid = ref_cid },
+        .len = @intCast(nodes.len),
+    };
 }
 
 pub fn unwrapAnyValue(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, val: AnyValue) !T {

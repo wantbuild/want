@@ -2,6 +2,7 @@ const std = @import("std");
 const ast_mod = @import("ast.zig");
 const Parser = @import("parser.zig").Parser;
 const vm = @import("mvm");
+const myc = @import("mycelium");
 
 pub const preamble = @embedFile("preamble.sp");
 
@@ -54,15 +55,15 @@ pub const Output = struct {
         std.hash_map.default_max_load_percentage,
     ),
 
-    exprs_index: std.HashMapUnmanaged(
+    values_index: std.HashMapUnmanaged(
         Symbol,
-        *vm.Expr,
+        myc.AnyValue,
         std.hash_map.StringContext,
         std.hash_map.default_max_load_percentage,
     ),
 
     pub fn deinit(self: *Output, allocator: std.mem.Allocator) void {
-        self.exprs_index.deinit(allocator);
+        self.values_index.deinit(allocator);
         self.ast_index.deinit(allocator);
     }
 };
@@ -106,7 +107,7 @@ pub const Compiler = struct {
     // Compile parses the package files and produces an Output containing
     // the symbol-to-AST index. outAlloc is where all Output data is stored.
     pub fn compile(self: *Self, outAlloc: std.mem.Allocator, package: Package) !Output {
-        var output: Output = .{ .ast_index = .{}, .exprs_index = .{} };
+        var output: Output = .{ .ast_index = .{}, .values_index = .{} };
         errdefer output.deinit(outAlloc);
         var ctx: CompileCtx = .{};
         defer ctx.deinit(self.allocator);
@@ -155,8 +156,8 @@ pub const Compiler = struct {
         }
         try output.ast_index.put(outAlloc, name, value);
 
-        const expr = try self.toExpr(value);
-        try output.exprs_index.put(outAlloc, name, expr);
+        const any_val = try self.toAnyValue(value);
+        try output.values_index.put(outAlloc, name, any_val);
     }
 
     fn addDefn(self: *Self, ctx: *CompileCtx, outAlloc: std.mem.Allocator, output: *Output, nodes: []const ast_mod.AST) !void {
@@ -194,7 +195,7 @@ pub const Compiler = struct {
         try self.addDef(outAlloc, output, def_nodes);
     }
 
-    fn toExpr(self: *Self, node: ast_mod.AST) !*vm.Expr {
+    fn toAnyValue(self: *Self, node: ast_mod.AST) !myc.AnyValue {
         _ = self;
         _ = node;
         return error.UnsupportedExpr;

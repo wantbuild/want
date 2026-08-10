@@ -1,6 +1,12 @@
 const std = @import("std");
 const stores = @import("stores");
 
+/// A Git repository
+pub const Repo = struct {
+    /// dir is the directory containing .git
+    dir: std.io.Dir,
+};
+
 pub const WorkTree = struct {
     alloc: std.mem.Allocator,
     dir: std.io.Dir,
