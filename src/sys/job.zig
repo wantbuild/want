@@ -173,4 +173,54 @@ pub const JobCtx = struct {
     job: *Job,
     io: std.Io,
     allocator: std.mem.Allocator,
+    store: stores.RW,
+
+    pub fn spawn(self: *JobCtx, task: Task) !JobID {
+        return try self.job.spawn(task);
+    }
+
+    pub fn inspect(self: *JobCtx, id: JobID) !JobInfo {
+        const child = try self.job.getChild(id);
+        return try child.info();
+    }
+
+    pub fn cancel(self: *JobCtx, id: JobID) !void {
+        const child = try self.job.getChild(id);
+        child.cancel();
+    }
+
+    pub fn yield_jobs(self: *JobCtx, watching: []const JobID, changed: []u1) !void {
+        if (watching.len != changed.len) return error.InvalidArgs;
+        
+        while (true) {
+            var any_changed = false;
+            for (watching, 0..) |id, i| {
+                const child = self.job.getChild(id) catch continue;
+                const info_state = try child.info();
+                switch (info_state.state) {
+                    .done => {
+                        changed[i] = 1;
+                        any_changed = true;
+                    },
+                    .running => {
+                        changed[i] = 0;
+                    },
+                }
+            }
+            if (any_changed) break;
+            
+            // Wait for a short while before polling again if nothing has changed.
+            // Ideally we'd yield the thread or use an evented system, but a simple 
+            // sleep is okay for the abstraction as long as we wait for the job system.
+            sleepMs(10);
+        }
+    }
+
+    pub fn post(self: *JobCtx, data: []const u8) !stores.CID {
+        return try self.store.post(data);
+    }
+
+    pub fn get(self: *JobCtx, cid: stores.CID, buf: []u8) !u32 {
+        return try self.store.get(cid, buf);
+    }
 };

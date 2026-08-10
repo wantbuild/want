@@ -1,0 +1,94 @@
+const std = @import("std");
+const sys = @import("../../sys/root.zig");
+const stores = @import("stores");
+const myc = @import("mycelium");
+const zwasm = @import("zwasm");
+const syscall = @import("syscall.zig");
+
+pub const Task = struct {
+    wasm_binary: []const u8,
+
+    pub fn toAnyValue(self: Task, s: stores.WO) !myc.AnyValue {
+        return myc.makeAnyValue(Task, s, self);
+    }
+
+    pub fn fromAnyValue(alloc: std.mem.Allocator, ro: stores.RO, val: myc.AnyValue) !Task {
+        return myc.unwrapAnyValue(Task, alloc, ro, val);
+    }
+};
+
+pub const Executor = struct {
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, sys_task: sys.Task) !myc.AnyValue {
+        _ = self;
+
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        const task = try Task.fromAnyValue(alloc, jc.store.ro, sys_task.input);
+
+        var eng = try zwasm.Engine.init(alloc, .{});
+        defer eng.deinit();
+
+        var mod = try eng.compile(task.wasm_binary);
+        defer mod.deinit();
+
+        var lk = zwasm.Linker.init(&eng);
+        defer lk.deinit();
+        try lk.defineWasi(.{});
+        try syscall.defineSyscalls(&lk, jc);
+
+        var inst = try lk.instantiate(&mod, .{});
+        defer inst.deinit();
+
+        const start = inst.typedFunc(fn () void, "_start");
+        start.call(.{}) catch |err| {
+            std.debug.print("start.call failed: {any}\n", .{err});
+        };
+
+        return error.NotImplemented; // Replace with proper return when defined
+    }
+};
+
+test "basic wasm execution" {
+    const alloc = std.testing.allocator;
+    const wasm_bytes = @embedFile("../../embedded/want-wasm-payload-test.wasm");
+
+    var system = sys.System.init(alloc, std.testing.io);
+    defer system.deinit();
+
+    var mem_store = stores.Mem.init(alloc);
+    defer mem_store.deinit();
+
+    const empty_task = sys.Task{ .op_name = .{ .ref = .{ .cid = 0 }, .len = 0 }, .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque() } } };
+    var root_job = sys.Job.init(&system, mem_store.ro(), empty_task, 0, .{ .max_mem_bytes = 1024 });
+    defer root_job.deinit();
+
+    var jc = sys.JobCtx{
+        .job = &root_job,
+        .io = std.testing.io,
+        .allocator = alloc,
+        .store = mem_store.rw(),
+    };
+
+    var eng = try zwasm.Engine.init(alloc, .{});
+    defer eng.deinit();
+
+    var mod = try eng.compile(wasm_bytes);
+    defer mod.deinit();
+
+    var lk = zwasm.Linker.init(&eng);
+    defer lk.deinit();
+    try lk.defineWasi(.{});
+    try syscall.defineSyscalls(&lk, &jc);
+
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+
+    // For WASI, there's usually a start function like _start
+    const start = inst.typedFunc(fn () void, "_start");
+    start.call(.{}) catch |err| {
+        std.debug.print("start.call failed: {any}\n", .{err});
+        return err;
+    };
+}

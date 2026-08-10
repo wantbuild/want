@@ -153,6 +153,15 @@ pub fn makeAnyValue(comptime T: ?type, s: stores.WO, x: anytype) !AnyValue {
     return .{ .ref = value_ref, ._type = try makeAnyType(s, ty) };
 }
 
+pub fn unwrapAnyValue(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, val: AnyValue) !T {
+    const expected_type2 = comptime type2Of(typeOfMarshal(T));
+    if (val._type.type2.code != expected_type2.code or val._type.type2.data != expected_type2.data) {
+        return error.TypeMismatch;
+    }
+    const mx = try load(typeOfMarshal(T), ro, val.ref);
+    return try unmarshal(T, allocator, ro, mx);
+}
+
 fn type2Of(comptime T: type) Type2 {
     return switch (@typeInfo(T)) {
         .int => Type2.Bit(),

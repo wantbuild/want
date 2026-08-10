@@ -3,7 +3,8 @@ const ExecImpl = struct {
 };
 
 const exec_modules = [_]ExecImpl{
-    .{ .module = @import("wantvm.zig") },
+    .{ .module = @import("linux/linux.zig") },
+    .{ .module = @import("wasm/wasm.zig") },
 };
 
 pub const Executors = buildExecutorsType(exec_modules[0..]);
@@ -21,4 +22,8 @@ fn buildExecutorsType(comptime modules: []const ExecImpl) type {
         };
     }
     return out;
+}
+
+test {
+    _ = @import("wasm/wasm.zig");
 }

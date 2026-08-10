@@ -2,6 +2,23 @@ const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
 
+// Prog is the format of a mycelium program.
+// It is what the reference in myc.AnyProg points to.
+pub const Prog = struct {
+    data: myc.AnyValue,
+    nodes: []const myc.I,
+
+    pub fn len(self: Prog) u32 {
+        return self.nodes.len;
+    }
+
+    pub fn sizeBytes(self: Prog) u32 {
+        const sizeAv = (32 + 32 + 4);
+        const sizeNodes = 4 * self.len();
+        return sizeAv + sizeNodes;
+    }
+};
+
 pub const Expr = union(enum) {
     pub const Apply = struct {
         proc: myc.Proc,

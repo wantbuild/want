@@ -1,7 +1,6 @@
 const std = @import("std");
 const ordered = @import("ordered");
 const exec = @import("../exec/root.zig");
-const wantvm = @import("../exec/wantvm.zig");
 const stores = @import("stores");
 const wantfs = @import("../wantfs.zig");
 const myc = @import("mycelium");

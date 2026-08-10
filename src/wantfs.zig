@@ -169,6 +169,19 @@ pub const MemFS = struct {
         }
         return myc.marshal(myc.marshalType(WireIndex), s, root_idx);
     }
+
+    pub fn print(self: MemFS, writer: *std.Io.Writer) !void {
+        for (self.entries) |entry| {
+            switch (entry.value) {
+                .info => |info| {
+                    try writer.print("{s} end_at={d} info mode={o}\n", .{ entry.key.path, entry.key.end_at, info.mode });
+                },
+                .extent => |extent| {
+                    try writer.print("{s} end_at={d} extent ref=@{d} len={d}\n", .{ entry.key.path, entry.key.end_at, extent.ref.cid, extent.len });
+                },
+            }
+        }
+    }
 };
 
 // PathSet is an expression referring to a set of paths.

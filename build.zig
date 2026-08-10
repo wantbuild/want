@@ -20,6 +20,11 @@ pub fn build(b: *std.Build) void {
     const raylib_artifact = raylib_dep.artifact("raylib");
     const ordered_dep = b.dependency("ordered", .{});
     const ordered_module = ordered_dep.module("ordered");
+    const zwasm_dep = b.dependency("zwasm", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zwasm_module = zwasm_dep.module("zwasm");
     // END outside dependencies
 
     const stores_mod = b.addModule("stores", .{
@@ -62,6 +67,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "spore", .module = spore_mod },
+            .{ .name = "zwasm", .module = zwasm_module },
         },
     });
 
@@ -86,9 +92,22 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const wasm_payload_test_exe = b.addExecutable(.{
+        .name = "want-wasm-payload-test",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/exec/wasm/payload_test_main.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .wasi,
+            }),
+            .optimize = optimize,
+        }),
+    });
+
     const embedded_bins = b.addUpdateSourceFiles();
     embedded_bins.addCopyFileToSource(shim_exe.getEmittedBin(), "src/embedded/want-shim");
     embedded_bins.addCopyFileToSource(payload_test_exe.getEmittedBin(), "src/embedded/want-payload-test");
+    embedded_bins.addCopyFileToSource(wasm_payload_test_exe.getEmittedBin(), "src/embedded/want-wasm-payload-test.wasm");
 
     const exe = b.addExecutable(.{
         .name = "want",
@@ -112,6 +131,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "stores", .module = stores_mod },
                 .{ .name = "mycelium", .module = mycelium_mod },
                 .{ .name = "mvm", .module = mvm_mod },
+                .{ .name = "zwasm", .module = zwasm_module },
             },
         }),
     });

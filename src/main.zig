@@ -61,6 +61,6 @@ pub fn build(bsys: *sys.System, io: std.Io, dir: std.Io.Dir) !void {
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
     const stdout_writer = &stdout_file_writer.interface;
     try stdout_writer.writeAll("Imported FS:\n");
-    try sys.printFS(stdout_writer, fs);
+    try fs.print(stdout_writer);
     try stdout_writer.flush();
 }

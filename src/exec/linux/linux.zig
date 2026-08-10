@@ -12,10 +12,10 @@ pub const Executor = struct {
         .{};
     }
 
-    pub fn execute(io: std.Io, dir: std.Io.Dir, task: sys.Task) myc.AnyValue {
-        _ = io;
+    pub fn execute(self: *Executor, jc: *sys.JobCtx, task: sys.Task) myc.AnyValue {
+        _ = self;
         _ = task;
-        _ = dir;
+        _ = jc;
     }
 
     pub fn executeContainer(io: std.Io, dir: std.Io.Dir, task: Task) !void {
