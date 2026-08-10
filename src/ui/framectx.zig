@@ -38,6 +38,8 @@ pub const Key = enum {
     o,
     j,
     t,
+    d,
+    period,
     escape,
     equal,
     minus,
@@ -234,15 +236,18 @@ pub const FrameCtx = struct {
         return self.fontSize() + 2;
     }
 
-    pub fn textSize(self: FrameCtx, txt: [*c]const u8) Vec2 {
-        const s = @as([*:0]const u8, @ptrCast(txt));
-        const n = cStringLen(s);
+    pub fn textSize(self: FrameCtx, txt: []const u8) Vec2 {
+        var buf: [MAX_LABEL:0]u8 = undefined;
+        const n = @min(txt.len, MAX_LABEL - 1);
+        @memcpy(buf[0..n], txt[0..n]);
+        buf[n] = 0;
+
         if (activeFont(self.fontSize())) |af| {
-            const m = rl.measureTextEx(af.font, s[0..n :0], af.size, 0);
+            const m = rl.measureTextEx(af.font, buf[0..n :0], af.size, 0);
             return .{ .x = m.x, .y = m.y };
         }
 
-        const w = rl.measureText(s[0..n :0], @intFromFloat(self.fontSize()));
+        const w = rl.measureText(buf[0..n :0], @intFromFloat(self.fontSize()));
         return .{ .x = @floatFromInt(w), .y = self.lineHeight() };
     }
 
@@ -321,15 +326,18 @@ pub const FrameCtx = struct {
         rl.drawText(s[0..n :0], @intFromFloat(self.region.x + x), @intFromFloat(self.region.y + y), @intFromFloat(self.fontSize()), unpackColor(self.color(.Text)));
     }
 
-    pub fn textAlpha(self: FrameCtx, x: f32, y: f32, txt: [*c]const u8, alpha: f32) void {
-        const s = @as([*:0]const u8, @ptrCast(txt));
-        const n = cStringLen(s);
+    pub fn textAlpha(self: FrameCtx, x: f32, y: f32, txt: []const u8, alpha: f32) void {
+        var buf: [MAX_LABEL:0]u8 = undefined;
+        const n = @min(txt.len, MAX_LABEL - 1);
+        @memcpy(buf[0..n], txt[0..n]);
+        buf[n] = 0;
+
         const a = @as(u8, @intFromFloat(@max(0, @min(255, alpha * 255.0))));
         if (activeFont(self.fontSize())) |af| {
-            rl.drawTextEx(af.font, s[0..n :0], .{ .x = self.region.x + x, .y = self.region.y + y }, af.size, 0, rl.Color.init(128, 128, 128, a));
+            rl.drawTextEx(af.font, buf[0..n :0], .{ .x = self.region.x + x, .y = self.region.y + y }, af.size, 0, rl.Color.init(128, 128, 128, a));
             return;
         }
-        rl.drawText(s[0..n :0], @intFromFloat(self.region.x + x), @intFromFloat(self.region.y + y), @intFromFloat(self.fontSize()), rl.Color.init(128, 128, 128, a));
+        rl.drawText(buf[0..n :0], @intFromFloat(self.region.x + x), @intFromFloat(self.region.y + y), @intFromFloat(self.fontSize()), rl.Color.init(128, 128, 128, a));
     }
 
     pub fn textEx(self: FrameCtx, x: f32, y: f32, txt: []const u8) void {
@@ -466,6 +474,8 @@ fn toRlKey(key: Key) rl.KeyboardKey {
         .o => .o,
         .j => .j,
         .t => .t,
+        .d => .d,
+        .period => .period,
         .escape => .escape,
         .equal => .equal,
         .minus => .minus,

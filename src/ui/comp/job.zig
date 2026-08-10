@@ -645,8 +645,8 @@ fn drawDisclosureArrow(ctx: framectx.FrameCtx, x: f32, y: f32, expanded: bool, c
 }
 
 fn disclosureWidth(ctx: framectx.FrameCtx) f32 {
-    const down_w = ctx.textSize(@ptrCast(icons.expanded.ptr)).x;
-    const right_w = ctx.textSize(@ptrCast(icons.collapsed.ptr)).x;
+    const down_w = ctx.textSize(icons.expanded).x;
+    const right_w = ctx.textSize(icons.collapsed).x;
     return @max(@max(down_w, right_w), ctx.fontSize() * 0.9);
 }
 

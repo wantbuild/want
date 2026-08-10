@@ -259,11 +259,11 @@ pub const State = struct {
         const icon_gap = @max(6.0, font_size * 0.32);
         const left_pad = @max(4.0, font_size * 0.2);
         const depth_indent = @max(10.0, font_size * 0.8);
-        const sel_w = ctx.textSize(@ptrCast(icons.selection.ptr)).x;
-        const wl_w = ctx.textSize(@ptrCast("W")).x;
+        const sel_w = ctx.textSize(icons.selection).x;
+        const wl_w = ctx.textSize("W").x;
         const arrow_w = @max(
-            ctx.textSize(@ptrCast(icons.expanded.ptr)).x,
-            ctx.textSize(@ptrCast(icons.collapsed.ptr)).x,
+            ctx.textSize(icons.expanded).x,
+            ctx.textSize(icons.collapsed).x,
         );
 
         const wl_x = left_pad + sel_w + icon_gap;
@@ -306,11 +306,11 @@ pub const State = struct {
         const left_pad = @max(4.0, font_size * 0.2);
         const depth_indent = @max(10.0, font_size * 0.8);
 
-        const sel_w = ctx.textSize(@ptrCast(icons.selection.ptr)).x;
-        const wl_w = ctx.textSize(@ptrCast("W")).x;
+        const sel_w = ctx.textSize(icons.selection).x;
+        const wl_w = ctx.textSize("W").x;
         const arrow_w = @max(
-            ctx.textSize(@ptrCast(icons.expanded.ptr)).x,
-            ctx.textSize(@ptrCast(icons.collapsed.ptr)).x,
+            ctx.textSize(icons.expanded).x,
+            ctx.textSize(icons.collapsed).x,
         );
 
         const wl_x = left_pad + sel_w + icon_gap;
@@ -329,7 +329,7 @@ pub const State = struct {
 
             const label = buildLabel(node, &label_buf);
 
-            const label_size = ctx.textSize(@ptrCast(label.ptr));
+            const label_size = ctx.textSize(label);
             const label_x = tree_x + indent_w + arrow_w + icon_gap;
             const entry_w = label_x + label_size.x;
             if (entry_w > max_w) max_w = entry_w;

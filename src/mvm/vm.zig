@@ -93,17 +93,17 @@ pub const VM = struct {
         const sizeAv = @sizeOf(myc.AnyValue);
         const nodes_bytes_len = any_prog.len * @sizeOf(myc.I);
         const total_bytes = sizeAv + nodes_bytes_len;
-        
+
         const buf = try alloc.alloc(u8, total_bytes);
-        
+
         const data = self.loadData(any_prog.ref.cid, buf) orelse return error.UnknownRef;
         if (data.len != total_bytes) return error.InvalidNodesLength;
-        
+
         var any_val: myc.AnyValue = undefined;
         @memcpy(std.mem.asBytes(&any_val), data[0..sizeAv]);
-        
+
         const nodes = std.mem.bytesAsSlice(myc.I, @alignCast(data[sizeAv..]));
-        
+
         return Prog{
             .data = any_val,
             .nodes = nodes,
@@ -156,10 +156,10 @@ pub const VM = struct {
                     if (proc_val.data.len != @sizeOf(myc.Proc)) return error.InvalidDataLength;
                     var proc: myc.Proc = undefined;
                     @memcpy(std.mem.asBytes(&proc), proc_val.data);
-                    
+
                     const input_cid = try self.postData(input_val.data);
                     const input_any_val = myc.AnyValue{ ._type = input_val._type, .ref = .{ .cid = input_cid } };
-                    
+
                     const res_any = try self._apply(proc, input_any_val);
                     return try self.loadAnyValue(res_any);
                 },
@@ -169,7 +169,7 @@ pub const VM = struct {
                     if (lazy_val.data.len != @sizeOf(myc.Lazy)) return error.InvalidDataLength;
                     var lazy: myc.Lazy = undefined;
                     @memcpy(std.mem.asBytes(&lazy), lazy_val.data);
-                    
+
                     const res_any = try self._eval(lazy);
                     return try self.loadAnyValue(res_any);
                 },
@@ -201,7 +201,6 @@ pub const VM = struct {
         const target = i - 1 - arg;
         return results[target];
     }
-
 };
 
 fn bytesAsAnyType(bytes: []const u8) myc.AnyType {

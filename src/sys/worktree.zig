@@ -461,6 +461,18 @@ pub const Handle = struct {
         self.* = undefined;
     }
 
+    pub fn clone(self: *const Handle, alloc: std.mem.Allocator) !*Handle {
+        self.snapshot.retain();
+        const ptr = try alloc.create(Handle);
+        ptr.* = .{
+            .wt = self.wt,
+            .gen = self.gen,
+            .snapshot = self.snapshot,
+            .ro = self.ro,
+        };
+        return ptr;
+    }
+
     pub fn lookup(self: Handle, path: []const u8) !?wantfs.Info {
         if (path.len == 0) return .{ .mode = dir_mode };
 

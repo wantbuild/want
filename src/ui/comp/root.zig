@@ -4,6 +4,7 @@ const filetree = @import("filetree.zig");
 const inspector = @import("inspector.zig");
 const job = @import("job.zig");
 const output = @import("output.zig");
+const palette = @import("palette.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
 const wantfs = @import("../../wantfs.zig");
@@ -18,7 +19,7 @@ pub const KeyMap = struct {
     cursor_down_key: framectx.Key,
     cursor_left_key: framectx.Key,
     cursor_right_key: framectx.Key,
-    cursor_toggle_key: framectx.Key,
+    open_palette_key: framectx.Key,
     pick_select_key: framectx.Key,
     job_toggle_input_key: framectx.Key,
     job_toggle_output_key: framectx.Key,
@@ -34,6 +35,7 @@ pub const KeyMap = struct {
     launch_terminal_key: framectx.Key,
 
     focus_right_label: []const u8,
+    open_palette_label: []const u8,
     show_inspector_label: []const u8,
     show_output_label: []const u8,
     show_job_forrest_label: []const u8,
@@ -44,7 +46,7 @@ pub const KeyMap = struct {
             .cursor_down_key = .down,
             .cursor_left_key = .left,
             .cursor_right_key = .right,
-            .cursor_toggle_key = .space,
+            .open_palette_key = .space,
             .pick_select_key = .f,
             .job_toggle_input_key = .i,
             .job_toggle_output_key = .o,
@@ -60,6 +62,7 @@ pub const KeyMap = struct {
             .launch_terminal_key = .t,
 
             .focus_right_label = "I",
+            .open_palette_label = "SPACE",
             .show_inspector_label = "CTRL+I",
             .show_output_label = "CTRL+O",
             .show_job_forrest_label = "CTRL+J",
@@ -87,6 +90,15 @@ pub const UserInput = union(enum) {
 
 pub const Focus = enum { left, right };
 pub const RightPane = enum { inspector, output, job_forrest };
+pub const PaletteType = enum { none, default };
+
+pub const Action = union(enum) {
+    launch_tool: struct {
+        // Both the path and handle are owned by the action
+        path: []const u8,
+        snapshot: *sys.Handle,
+    },
+};
 
 pub const State = struct {
     file_tree: filetree.State,
@@ -103,6 +115,8 @@ pub const State = struct {
     system: *sys.System,
     pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline),
     font_size: f32,
+    active_palette: PaletteType,
+    palette_state: palette.State,
 
     pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, system: *sys.System, wt: *sys.WorkTree) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -134,6 +148,8 @@ pub const State = struct {
             .system = system,
             .pipelines = pipelines,
             .font_size = framectx.getBaseFontSize(),
+            .active_palette = .none,
+            .palette_state = palette.State.init("ESC or SPACE", &.{}),
         };
     }
 
@@ -147,8 +163,69 @@ pub const State = struct {
         self.watchlist_state.deinit(alloc);
         self.inspector_state.deinit(alloc);
         self.job_forrest_state.deinit(alloc);
+        self.clearPalette(alloc);
         self.file_tree.deinit(alloc);
+        self.palette_state.deinit();
         alloc.free(self.wd_path);
+    }
+
+    pub fn clearPalette(self: *State, alloc: std.mem.Allocator) void {
+        for (self.palette_state.entries) |entry| {
+            switch (entry.action) {
+                .launch_tool => |t| {
+                    alloc.free(t.path);
+                    t.snapshot.deinit();
+                    alloc.destroy(t.snapshot);
+                },
+            }
+        }
+        alloc.free(self.palette_state.entries);
+        self.palette_state.entries = &.{};
+    }
+
+    pub fn populatePalette(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
+        var entries = std.ArrayList(palette.Entry).empty;
+        defer entries.deinit(alloc);
+
+        const rel_path = self.file_tree.currentSelectedPath() orelse "";
+        const path_copy = alloc.dupe(u8, rel_path) catch return;
+
+        var handle_ptr: ?*sys.Handle = null;
+        if (self.primaryWorkTree()) |wt| {
+            if (wt.view(io, null)) |handle| {
+                handle_ptr = handle.clone(alloc) catch null;
+                var mut_h = handle;
+                mut_h.deinit();
+            } else |_| {}
+        }
+        
+        if (handle_ptr) |ptr| {
+            entries.append(alloc, .{
+                .key = .t,
+                .description = "launch a tool",
+                .action = .{ .launch_tool = .{ .path = path_copy, .snapshot = ptr } },
+            }) catch {
+                alloc.free(path_copy);
+                ptr.deinit();
+                alloc.destroy(ptr);
+                return;
+            };
+        } else {
+            alloc.free(path_copy);
+        }
+
+        self.palette_state.entries = entries.toOwnedSlice(alloc) catch &.{};
+    }
+
+    pub fn performAction(self: *State, action: Action, alloc: std.mem.Allocator) void {
+        _ = self;
+        _ = alloc;
+        switch (action) {
+            .launch_tool => |t| {
+                std.log.info("Action performed: launch_tool path={s} handle={*}", .{t.path, t.snapshot});
+                // We do NOT free the Action here because clearPalette handles freeing all entries' actions.
+            },
+        }
     }
 
     pub fn apply(self: *State, alloc: std.mem.Allocator, io: std.Io, action: UserInput) void {
@@ -378,36 +455,70 @@ pub const State = struct {
         self.job_forrest_state.refreshFromSystem(alloc, self.system);
         self.inspector_state.update(alloc);
 
-        if (ctx.isKeyPressed(self.keymap.cursor_up_key, true)) self.apply(alloc, io, .cursor_up);
-        if (ctx.isKeyPressed(self.keymap.cursor_down_key, true)) self.apply(alloc, io, .cursor_down);
-        if (ctx.isKeyPressed(self.keymap.cursor_left_key, false)) self.apply(alloc, io, .cursor_left);
-        if (ctx.isKeyPressed(self.keymap.cursor_right_key, false)) self.apply(alloc, io, .cursor_right);
-        if (ctx.isKeyPressed(self.keymap.cursor_toggle_key, false)) self.apply(alloc, io, .cursor_toggle);
-        if (ctx.isKeyPressed(self.keymap.pick_select_key, false)) self.apply(alloc, io, .cursor_toggle);
+        var block_input = false;
+        if (ctx.isKeyPressed(.escape, false)) {
+            if (self.active_palette != .none) {
+                self.active_palette = .none;
+                block_input = true;
+            } else {
+                self.apply(alloc, io, .focus_left);
+                block_input = true;
+            }
+        }
+        if (ctx.isKeyPressed(self.keymap.open_palette_key, false)) {
+            if (self.active_palette == .default) {
+                self.active_palette = .none;
+                self.clearPalette(alloc);
+            } else {
+                self.active_palette = .default;
+                self.populatePalette(alloc, io);
+            }
+            block_input = true;
+        }
 
-        const jobs_focused = self.focus == .right and self.right_pane == .job_forrest;
-        if (jobs_focused) {
-            const shifted = ctx.isShiftDown();
-            if (ctx.isKeyPressed(self.keymap.job_toggle_input_key, false)) {
-                if (shifted) self.job_forrest_state.toggleSectionAll(.input) else self.job_forrest_state.toggleSectionSelected(.input);
-            }
-            if (ctx.isKeyPressed(self.keymap.job_toggle_output_key, false)) {
-                if (shifted) self.job_forrest_state.toggleSectionAll(.output) else self.job_forrest_state.toggleSectionSelected(.output);
-            }
-            if (ctx.isKeyPressed(self.keymap.job_toggle_children_key, false)) {
-                if (shifted) self.job_forrest_state.toggleSectionAll(.children) else self.job_forrest_state.toggleSectionSelected(.children);
+        if (self.active_palette == .default and !block_input) {
+            for (self.palette_state.entries) |entry| {
+                if (ctx.isKeyPressed(entry.key, false)) {
+                    self.performAction(entry.action, alloc);
+                    self.active_palette = .none;
+                    self.clearPalette(alloc);
+                    block_input = true;
+                    break;
+                }
             }
         }
 
-        const show_inspector = ctx.isChordPressed(self.keymap.show_inspector_chord);
-        if (ctx.isKeyPressed(self.keymap.focus_right_key, false) and !show_inspector and !jobs_focused) self.apply(alloc, io, .focus_right);
-        if (ctx.isChordPressed(self.keymap.toggle_watchlist_chord)) self.apply(alloc, io, .toggle_watchlist);
-        if (show_inspector) self.apply(alloc, io, .show_inspector);
-        if (ctx.isChordPressed(self.keymap.show_output_chord)) self.apply(alloc, io, .show_output);
-        if (ctx.isChordPressed(self.keymap.show_job_forrest_chord)) self.apply(alloc, io, .show_job_forrest);
-        if (ctx.isChordPressed(self.keymap.increase_font_chord)) self.apply(alloc, io, .increase_font);
-        if (ctx.isChordPressed(self.keymap.decrease_font_chord)) self.apply(alloc, io, .decrease_font);
-        if (ctx.isKeyPressed(self.keymap.focus_left_key, false)) self.apply(alloc, io, .focus_left);
+        if (!block_input and self.active_palette == .none) {
+            if (ctx.isKeyPressed(self.keymap.cursor_up_key, true)) self.apply(alloc, io, .cursor_up);
+            if (ctx.isKeyPressed(self.keymap.cursor_down_key, true)) self.apply(alloc, io, .cursor_down);
+            if (ctx.isKeyPressed(self.keymap.cursor_left_key, false)) self.apply(alloc, io, .cursor_left);
+            if (ctx.isKeyPressed(self.keymap.cursor_right_key, false)) self.apply(alloc, io, .cursor_right);
+            if (ctx.isKeyPressed(self.keymap.pick_select_key, false)) self.apply(alloc, io, .cursor_toggle);
+
+            const jobs_focused = self.focus == .right and self.right_pane == .job_forrest;
+            if (jobs_focused) {
+                const shifted = ctx.isShiftDown();
+                if (ctx.isKeyPressed(self.keymap.job_toggle_input_key, false)) {
+                    if (shifted) self.job_forrest_state.toggleSectionAll(.input) else self.job_forrest_state.toggleSectionSelected(.input);
+                }
+                if (ctx.isKeyPressed(self.keymap.job_toggle_output_key, false)) {
+                    if (shifted) self.job_forrest_state.toggleSectionAll(.output) else self.job_forrest_state.toggleSectionSelected(.output);
+                }
+                if (ctx.isKeyPressed(self.keymap.job_toggle_children_key, false)) {
+                    if (shifted) self.job_forrest_state.toggleSectionAll(.children) else self.job_forrest_state.toggleSectionSelected(.children);
+                }
+            }
+
+            const show_inspector = ctx.isChordPressed(self.keymap.show_inspector_chord);
+            if (ctx.isKeyPressed(self.keymap.focus_right_key, false) and !show_inspector and !jobs_focused) self.apply(alloc, io, .focus_right);
+            if (ctx.isChordPressed(self.keymap.toggle_watchlist_chord)) self.apply(alloc, io, .toggle_watchlist);
+            if (show_inspector) self.apply(alloc, io, .show_inspector);
+            if (ctx.isChordPressed(self.keymap.show_output_chord)) self.apply(alloc, io, .show_output);
+            if (ctx.isChordPressed(self.keymap.show_job_forrest_chord)) self.apply(alloc, io, .show_job_forrest);
+            if (ctx.isChordPressed(self.keymap.increase_font_chord)) self.apply(alloc, io, .increase_font);
+            if (ctx.isChordPressed(self.keymap.decrease_font_chord)) self.apply(alloc, io, .decrease_font);
+            // focus_left is handled above via escape check
+        }
 
         self.draw(alloc, io, ctx);
     }
@@ -512,12 +623,10 @@ pub const State = struct {
             var watermark_buf: [256]u8 = undefined;
             const watermark = std.fmt.bufPrint(
                 &watermark_buf,
-                "Press {s} to focus right\nPress {s} to show inspector\nPress {s} to show output\nPress {s} to show jobs",
+                "Press {s: <5} to open command palette\nPress {s: <5} to focus content",
                 .{
+                    self.keymap.open_palette_label,
                     self.keymap.focus_right_label,
-                    self.keymap.show_inspector_label,
-                    self.keymap.show_output_label,
-                    self.keymap.show_job_forrest_label,
                 },
             ) catch "";
             drawPaneWatermark(right_ctx, wm_region, watermark, alpha);
@@ -528,6 +637,10 @@ pub const State = struct {
         const right_border = if (self.focus == .right) self.selection_color else ctx.color(.Border);
         drawBorder(ctx, .{ .x = tree_x, .y = body_y, .w = tree_width, .h = body_h }, tree_border, self.focus == .left);
         drawBorder(ctx, .{ .x = right_x, .y = body_y, .w = right_w, .h = body_h }, right_border, self.focus == .right);
+
+        if (self.active_palette == .default) {
+            self.palette_state.draw(ctx);
+        }
     }
 };
 
@@ -537,8 +650,8 @@ fn drawHeaderWithFps(ctx: framectx.FrameCtx, wd_path: [:0]const u8) f32 {
     ctx.textEx(0, 0, wd);
 
     var fps_buf: [32:0]u8 = undefined;
-    const fps = std.fmt.bufPrintZ(&fps_buf, "{d} FPS", .{rl.getFPS()}) catch "? FPS";
-    const fps_size = ctx.textSize(@ptrCast(fps.ptr));
+    const fps = std.fmt.bufPrint(&fps_buf, "{d} FPS", .{rl.getFPS()}) catch "? FPS";
+    const fps_size = ctx.textSize(fps);
     const fps_x = ctx.size().x - fps_size.x - 4;
     ctx.textEx(fps_x, 0, fps);
 
@@ -609,11 +722,7 @@ fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u
         var max_w: f32 = 0;
         var probe = std.mem.splitScalar(u8, text, '\n');
         while (probe.next()) |line| {
-            var line_buf: [256]u8 = undefined;
-            const n = @min(line.len, line_buf.len - 1);
-            @memcpy(line_buf[0..n], line[0..n]);
-            line_buf[n] = 0;
-            const size = ctx.textSize(@ptrCast(&line_buf));
+            const size = ctx.textSize(line);
             if (size.x > max_w) max_w = size.x;
         }
         if (max_w <= avail_w) {
@@ -631,15 +740,13 @@ fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u
     var line_count: usize = 0;
     var line_heights: [16]f32 = undefined;
     var total_h: f32 = 0;
+    var block_max_w: f32 = 0;
     var pass1 = std.mem.splitScalar(u8, text, '\n');
     while (pass1.next()) |line| {
         if (line_count >= line_heights.len) break;
-        var line_buf: [256]u8 = undefined;
-        const n = @min(line.len, line_buf.len - 1);
-        @memcpy(line_buf[0..n], line[0..n]);
-        line_buf[n] = 0;
-        const size = ctx.textSize(@ptrCast(&line_buf));
+        const size = ctx.textSize(line);
         const h = @max(size.y, nominal_line_h * 0.75);
+        if (size.x > block_max_w) block_max_w = size.x;
         line_heights[line_count] = h;
         total_h += h;
         line_count += 1;
@@ -647,18 +754,13 @@ fn drawPaneWatermark(ctx: framectx.FrameCtx, r: framectx.Region, text: []const u
     if (line_count == 0) return;
     total_h += @as(f32, @floatFromInt(line_count - 1)) * line_gap;
     var y = r.y + (r.h - total_h) * 0.5;
+    const block_x = r.x + (r.w - block_max_w) * 0.5;
 
     var pass2 = std.mem.splitScalar(u8, text, '\n');
     var line_idx: usize = 0;
     while (pass2.next()) |line| {
         if (line_idx >= line_count) break;
-        var line_buf: [256]u8 = undefined;
-        const n = @min(line.len, line_buf.len - 1);
-        @memcpy(line_buf[0..n], line[0..n]);
-        line_buf[n] = 0;
-        const size = ctx.textSize(@ptrCast(&line_buf));
-        const x = r.x + (r.w - size.x) * 0.5;
-        ctx.textAlpha(x, y, @ptrCast(&line_buf), alpha);
+        ctx.textAlpha(block_x, y, line, alpha);
         y += line_heights[line_idx] + line_gap;
         line_idx += 1;
     }
