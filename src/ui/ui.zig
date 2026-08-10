@@ -2,19 +2,25 @@ const std = @import("std");
 const rl = @import("raylib");
 const root = @import("comp/root.zig");
 const framectx = @import("framectx.zig");
+const git = @import("../git.zig");
 const System = @import("../sys/sys.zig").System;
 const WorkTree = @import("../sys/root.zig").WorkTree;
 
 pub const State = struct {
     system: *System,
-    worktree: *WorkTree,
+    repo: git.Repo,
+    worktrees: []const *WorkTree,
     alloc: std.mem.Allocator,
     io: std.Io,
     root_state: root.State,
     state_lock: std.Io.Mutex,
-    update_thread: ?std.Thread,
+    update_threads: []std.Thread,
     stop_updates: std.atomic.Value(bool),
-    last_gen: ?u64,
+};
+
+const UpdateCtx = struct {
+    ui: *UI,
+    wt: *WorkTree,
 };
 
 pub const UI = struct {
@@ -24,48 +30,80 @@ pub const UI = struct {
         system: *System,
         alloc: std.mem.Allocator,
         io: std.Io,
-        wd: std.Io.Dir,
+        repo: git.Repo,
     ) !UI {
-        const worktree = try system.addDir(wd);
-        const root_state = root.State.init(alloc, io, wd, system, worktree) catch |err| {
+        const git_wts = try repo.listWorktrees(alloc, io);
+        defer {
+            for (git_wts) |gwt| {
+                if (gwt.cached_ignore) |ci| alloc.free(ci.patterns);
+            }
+            alloc.free(git_wts);
+        }
+
+        var wts = try alloc.alloc(*WorkTree, git_wts.len);
+        errdefer alloc.free(wts);
+        
+        for (git_wts, 0..) |gwt, i| {
+            wts[i] = try system.addDir(gwt.dir);
+        }
+
+        const root_state = root.State.init(alloc, io, repo, system, wts) catch |err| {
             std.log.warn("failed to init root: {}", .{err});
             return error.RootFailed;
         };
 
-        var snap = try worktree.view(io, null);
-        defer snap.deinit();
-        const fs = try snap.exportFS(alloc);
-
         var state: State = .{
             .system = system,
-            .worktree = worktree,
+            .repo = repo,
+            .worktrees = wts,
             .alloc = alloc,
             .io = io,
             .root_state = root_state,
             .state_lock = .init,
-            .update_thread = null,
+            .update_threads = &.{},
             .stop_updates = .init(false),
-            .last_gen = snap.gen,
         };
-        state.root_state.apply(alloc, io, .{ .update_fs = fs });
+        
+        for (wts) |wt| {
+            if (wt.view(io, null)) |snap| {
+                if (snap.exportFS(alloc)) |fs| {
+                    state.root_state.apply(alloc, io, .{ .update_fs = .{ .wt = wt, .fs = fs } });
+                } else |_| {}
+                var mut_snap = snap;
+                mut_snap.deinit();
+            } else |_| {}
+        }
 
         return .{ .state = state };
     }
 
     pub fn deinit(self: *UI) void {
         self.state.stop_updates.store(true, .release);
-        self.state.worktree.cancelPendingViews();
-        if (self.state.update_thread) |t| t.join();
+        for (self.state.worktrees) |wt| {
+            wt.cancelPendingViews();
+        }
+        for (self.state.update_threads) |t| {
+            t.join();
+        }
+        self.state.alloc.free(self.state.update_threads);
 
         self.state.state_lock.lockUncancelable(self.state.io);
         defer self.state.state_lock.unlock(self.state.io);
         self.state.root_state.deinit(self.state.alloc);
+        self.state.alloc.free(self.state.worktrees);
     }
 
     pub fn run(self: *UI) void {
         defer self.deinit();
 
-        self.state.update_thread = std.Thread.spawn(.{}, updateLoop, .{self}) catch null;
+        var threads = self.state.alloc.alloc(std.Thread, self.state.worktrees.len) catch return;
+        self.state.update_threads = threads;
+
+        for (self.state.worktrees, 0..) |wt, i| {
+            const ctx = self.state.alloc.create(UpdateCtx) catch continue;
+            ctx.* = .{ .ui = self, .wt = wt };
+            threads[i] = std.Thread.spawn(.{}, updateLoop, .{ctx}) catch continue;
+        }
 
         rl.setTraceLogLevel(.err);
         rl.setConfigFlags(.{ .window_resizable = true });
@@ -97,9 +135,14 @@ pub const UI = struct {
         }
     }
 
-    fn updateLoop(self: *UI) void {
+    fn updateLoop(ctx: *UpdateCtx) void {
+        const self = ctx.ui;
+        const wt = ctx.wt;
+        self.state.alloc.destroy(ctx);
+
+        var last_gen: ?u64 = null;
         while (!self.state.stop_updates.load(.acquire)) {
-            const snap = self.state.worktree.view(self.state.io, self.state.last_gen) catch |err| {
+            const snap = wt.view(self.state.io, last_gen) catch |err| {
                 if (err == error.Canceled) {
                     if (self.state.stop_updates.load(.acquire)) break;
                     continue;
@@ -114,8 +157,8 @@ pub const UI = struct {
             const fs = snap.exportFS(self.state.alloc) catch continue;
 
             self.state.state_lock.lockUncancelable(self.state.io);
-            self.state.root_state.apply(self.state.alloc, self.state.io, .{ .update_fs = fs });
-            self.state.last_gen = snap.gen;
+            self.state.root_state.apply(self.state.alloc, self.state.io, .{ .update_fs = .{ .wt = wt, .fs = fs } });
+            last_gen = snap.gen;
             self.state.state_lock.unlock(self.state.io);
         }
     }

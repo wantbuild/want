@@ -1,12 +1,13 @@
 const std = @import("std");
 const rl = @import("raylib");
-const filetree = @import("filetree.zig");
+const fileview = @import("fileview.zig");
 const inspector = @import("inspector.zig");
 const job = @import("job.zig");
 const output = @import("output.zig");
 const palette = @import("palette.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
+const git = @import("../../git.zig");
 const wantfs = @import("../../wantfs.zig");
 const sys = @import("../../sys/root.zig");
 const linux_cfg = @import("../../exec/linux/config.zig");
@@ -85,7 +86,10 @@ pub const UserInput = union(enum) {
     focus_right,
     focus_left,
     selection_changed,
-    update_fs: wantfs.MemFS,
+    update_fs: struct {
+        wt: *sys.WorkTree,
+        fs: wantfs.MemFS,
+    },
 };
 
 pub const Focus = enum { left, right };
@@ -101,7 +105,7 @@ pub const Action = union(enum) {
 };
 
 pub const State = struct {
-    file_tree: filetree.State,
+    file_view: fileview.State,
     inspector_state: inspector.State,
     job_forrest_state: job.JobForrest,
     watchlist_state: watchlist.State,
@@ -117,24 +121,33 @@ pub const State = struct {
     font_size: f32,
     active_palette: PaletteType,
     palette_state: palette.State,
+    repo_remote_url: ?[:0]const u8,
 
-    pub fn init(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, system: *sys.System, wt: *sys.WorkTree) !State {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, repo: git.Repo, system: *sys.System, worktrees: []const *sys.WorkTree) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd_len = try std.Io.Dir.realPath(dir, io, &cwd_buf);
+        const cwd_len = try std.Io.Dir.realPath(repo.dir, io, &cwd_buf);
         const wd_path = try alloc.dupeZ(u8, cwd_buf[0..cwd_len]);
         errdefer alloc.free(wd_path);
 
-        const pipeline = try alloc.create(sys.Pipeline);
-        errdefer alloc.destroy(pipeline);
-        try pipeline.init(system, wt, alloc);
-        errdefer pipeline.deinit();
+        const remote_url = repo.getFirstRemoteUrl(alloc, io) catch null;
+        var remote_url_z: ?[:0]const u8 = null;
+        if (remote_url) |url| {
+            remote_url_z = alloc.dupeZ(u8, url) catch null;
+            alloc.free(url);
+        }
 
         var pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline) = .{};
-        try pipelines.put(alloc, wt, pipeline);
         errdefer pipelines.deinit(alloc);
 
+        for (worktrees) |wt| {
+            const pipeline = try alloc.create(sys.Pipeline);
+            errdefer alloc.destroy(pipeline);
+            try pipeline.init(system, wt, alloc);
+            try pipelines.put(alloc, wt, pipeline);
+        }
+
         return .{
-            .file_tree = filetree.State.init(),
+            .file_view = try fileview.State.init(alloc, io, worktrees),
             .inspector_state = inspector.State.init(),
             .job_forrest_state = job.JobForrest.init(alloc, selection_base_color),
             .watchlist_state = try watchlist.State.init(alloc),
@@ -150,6 +163,7 @@ pub const State = struct {
             .font_size = framectx.getBaseFontSize(),
             .active_palette = .none,
             .palette_state = palette.State.init("ESC or SPACE", &.{}),
+            .repo_remote_url = remote_url_z,
         };
     }
 
@@ -164,9 +178,10 @@ pub const State = struct {
         self.inspector_state.deinit(alloc);
         self.job_forrest_state.deinit(alloc);
         self.clearPalette(alloc);
-        self.file_tree.deinit(alloc);
+        self.file_view.deinit(alloc);
         self.palette_state.deinit();
         alloc.free(self.wd_path);
+        if (self.repo_remote_url) |url| alloc.free(url);
     }
 
     pub fn clearPalette(self: *State, alloc: std.mem.Allocator) void {
@@ -187,7 +202,7 @@ pub const State = struct {
         var entries = std.ArrayList(palette.Entry).empty;
         defer entries.deinit(alloc);
 
-        const rel_path = self.file_tree.currentSelectedPath() orelse "";
+        const rel_path = self.file_view.currentSelectedPath() orelse "";
         const path_copy = alloc.dupe(u8, rel_path) catch return;
 
         var handle_ptr: ?*sys.Handle = null;
@@ -244,7 +259,7 @@ pub const State = struct {
             .focus_right => self.applyFocusRight(),
             .focus_left => self.focus = .left,
             .selection_changed => self.applySelectionChanged(alloc, io),
-            .update_fs => |fs| self.applyUpdateFS(alloc, io, fs),
+            .update_fs => |data| self.applyUpdateFS(alloc, io, data.wt, data.fs),
         }
     }
 
@@ -258,16 +273,16 @@ pub const State = struct {
         return std.mem.span(value);
     }
 
-    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, fs: wantfs.MemFS) void {
+    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, wt: *sys.WorkTree, fs: wantfs.MemFS) void {
         defer freeFS(alloc, fs);
-        self.file_tree.replaceFromFS(alloc, fs) catch return;
+        self.file_view.replaceFromFS(alloc, wt, fs) catch return;
         self.applySelectionChanged(alloc, io);
     }
 
     fn applyCursorUp(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
-                _ = self.file_tree.cursorUp();
+                self.file_view.cursorUp();
                 self.applySelectionChanged(alloc, io);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
@@ -281,7 +296,7 @@ pub const State = struct {
     fn applyCursorDown(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
-                _ = self.file_tree.cursorDown();
+                self.file_view.cursorDown();
                 self.applySelectionChanged(alloc, io);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
@@ -295,10 +310,8 @@ pub const State = struct {
     fn applyCursorLeft(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
-                if (self.file_tree.cursorLeft()) |_| {
-                    self.file_tree.rebuildVisible(alloc) catch {};
-                    self.applySelectionChanged(alloc, io);
-                }
+                self.file_view.cursorLeft(alloc);
+                self.applySelectionChanged(alloc, io);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorLeft(),
@@ -311,10 +324,8 @@ pub const State = struct {
     fn applyCursorRight(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
         switch (self.focus) {
             .left => {
-                if (self.file_tree.cursorRight()) |_| {
-                    self.file_tree.rebuildVisible(alloc) catch {};
-                    self.applySelectionChanged(alloc, io);
-                }
+                self.file_view.cursorRight(alloc);
+                self.applySelectionChanged(alloc, io);
             },
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorRight(),
@@ -326,7 +337,7 @@ pub const State = struct {
 
     fn applyCursorToggle(self: *State, alloc: std.mem.Allocator) void {
         switch (self.focus) {
-            .left => self.file_tree.cursorToggle(alloc),
+            .left => self.file_view.cursorToggle(alloc),
             .right => if (self.right_pane) |rp| switch (rp) {
                 .inspector => self.inspector_state.cursorToggle(),
                 .output => {},
@@ -336,9 +347,9 @@ pub const State = struct {
     }
 
     fn applyToggleWatchlist(self: *State, alloc: std.mem.Allocator) void {
-        const rel = self.file_tree.currentSelectedPath() orelse return;
+        const rel = self.file_view.currentSelectedPath() orelse return;
         self.watchlist_state.toggle(alloc, rel);
-        self.file_tree.toggleWatchlist(alloc);
+        self.file_view.toggleWatchlist(alloc);
 
         var owned = self.buildPipelineQuery(alloc) catch return;
         defer owned.deinit(alloc);
@@ -377,7 +388,7 @@ pub const State = struct {
             try owned_paths_list.append(alloc, unit_path);
             try children_list.append(alloc, .{ .unit = unit_path });
 
-            if (self.file_tree.pathIsDir(p)) {
+            if (self.file_view.pathIsDir(p)) {
                 const prefix_path = try std.fmt.allocPrint(alloc, "{s}/", .{p});
                 try owned_paths_list.append(alloc, prefix_path);
                 try children_list.append(alloc, .{ .prefix = prefix_path });
@@ -444,8 +455,8 @@ pub const State = struct {
     }
 
     fn applySelectionChanged(self: *State, alloc: std.mem.Allocator, io: std.Io) void {
-        const rel = self.file_tree.currentSelectedPath();
-        const info = self.file_tree.currentSelectedInfo();
+        const rel = self.file_view.currentSelectedPath();
+        const info = self.file_view.currentSelectedInfo();
         self.inspector_state.changePath(alloc, io, self.wd_path, rel, info);
     }
 
@@ -526,7 +537,7 @@ pub const State = struct {
     fn draw(self: *State, alloc: std.mem.Allocator, io: std.Io, ctx: framectx.FrameCtx) void {
         const alpha: f32 = @floatCast(0.50 + 0.30 * @sin(ctx.time * 1.25));
 
-        const header_h = drawHeaderWithFps(ctx, self.wd_path);
+        const header_h = drawHeaderWithFps(ctx, self.wd_path, self.repo_remote_url);
         const size = ctx.size();
         const screen_w: i32 = @intFromFloat(size.x);
         const screen_h: i32 = @intFromFloat(size.y);
@@ -544,7 +555,7 @@ pub const State = struct {
 
         const pane_w: f32 = @floatFromInt(pane_w_px);
         const max_tree = @max(120.0, pane_w - 200.0);
-        const tree_width_raw = @min(@max(filetree_min_width, self.file_tree.content_width), max_tree);
+        const tree_width_raw = @min(@max(filetree_min_width, self.file_view.content_width), max_tree);
         const tree_width_px: i32 = @max(1, @min(@as(i32, @intFromFloat(tree_width_raw)), pane_w_px - 2));
 
         const tree_x_px: i32 = pane_x_px;
@@ -568,33 +579,13 @@ pub const State = struct {
         const tree_size = tree_ctx.size();
         const right_size = right_ctx.size();
 
-        const prev_sel = self.file_tree.active;
-        const line_h = tree_ctx.lineHeight();
-        const rm = tree_ctx.relativeMouse();
-        var i: usize = 0;
-        while (i < self.file_tree.visible.items.len) : (i += 1) {
-            const r = framectx.Region{
-                .x = 0,
-                .y = @as(f32, @floatFromInt(i)) * line_h,
-                .w = tree_size.x,
-                .h = line_h,
-            };
-            if (tree_ctx.mouseIn(r)) self.file_tree.setSelectedIndex(i);
-            if (tree_ctx.mouseOver(r) and ctx.mouse_state == .pressed) {
-                self.file_tree.setSelectedIndex(i);
-                self.focus = .left;
-                if (self.file_tree.clickRow(tree_ctx, i, rm.x)) {
-                    self.file_tree.rebuildVisible(alloc) catch {};
-                    break;
-                }
-            }
-        }
-        if (prev_sel != self.file_tree.active) {
-            self.apply(alloc, io, .selection_changed);
-        }
-
+        const prev_sel = self.file_view.currentSelectedPath();
+        
+        // Let the file_view handle its own mouse events if needed, but for now we'll 
+        // delegate drawing. We need to clip the whole left pane.
+        
         tree_ctx.beginClip(.{ .x = 0, .y = 0, .w = tree_size.x, .h = tree_size.y });
-        self.file_tree.content_width = self.file_tree.draw(tree_ctx);
+        _ = self.file_view.draw(tree_ctx);
         if (self.focus != .left) {
             const wm_region = framectx.Region{
                 .x = 0,
@@ -605,6 +596,16 @@ pub const State = struct {
             drawPaneWatermark(tree_ctx, wm_region, "Press ESC to focus left pane", alpha);
         }
         tree_ctx.endClip();
+
+        const current_sel = self.file_view.currentSelectedPath();
+        const sel_changed = if (prev_sel) |p|
+            if (current_sel) |c| !std.mem.eql(u8, p, c) else true
+        else
+            current_sel != null;
+            
+        if (sel_changed) {
+            self.apply(alloc, io, .selection_changed);
+        }
 
         right_ctx.beginClip(.{ .x = 0, .y = 0, .w = right_size.x, .h = right_size.y });
         if (self.right_pane) |rp| switch (rp) {
@@ -644,10 +645,16 @@ pub const State = struct {
     }
 };
 
-fn drawHeaderWithFps(ctx: framectx.FrameCtx, wd_path: [:0]const u8) f32 {
+fn drawHeaderWithFps(ctx: framectx.FrameCtx, wd_path: [:0]const u8, remote_url: ?[:0]const u8) f32 {
     const line_h = ctx.lineHeight();
-    const wd = wd_path;
-    ctx.textEx(0, 0, wd);
+    
+    var header_buf: [1024]u8 = undefined;
+    const header_text = if (remote_url) |url|
+        std.fmt.bufPrint(&header_buf, "{s} - {s}", .{wd_path, url}) catch wd_path
+    else
+        wd_path;
+
+    ctx.textEx(0, 0, header_text);
 
     var fps_buf: [32:0]u8 = undefined;
     const fps = std.fmt.bufPrint(&fps_buf, "{d} FPS", .{rl.getFPS()}) catch "? FPS";

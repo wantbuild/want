@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("sys/root.zig");
+const git = @import("git.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena: std.mem.Allocator = init.arena.allocator();
@@ -32,7 +33,19 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "ui")) {
-        var ui = try @import("ui/ui.zig").UI.init(&system, arena, io, dir);
+        const repo = git.Repo.init(dir, io) catch |err| {
+            if (err == error.NotAGitRepository) {
+                var stdout_buffer: [4096]u8 = undefined;
+                var stdout_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stdout_buffer);
+                const stdout_writer = &stdout_file_writer.interface;
+                stdout_writer.writeAll("Error: current directory is not a git repository.\n") catch {};
+                stdout_writer.flush() catch {};
+                return;
+            }
+            return err;
+        };
+
+        var ui = try @import("ui/ui.zig").UI.init(&system, arena, io, repo);
         ui.run();
         return;
     }
