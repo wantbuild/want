@@ -2,7 +2,7 @@ const std = @import("std");
 const wantfs = @import("../wantfs.zig");
 const myc = @import("mycelium");
 const System = @import("sys.zig").System;
-const RootJobID = @import("sys.zig").RootJobID;
+const FQJobID = @import("sys.zig").FQJobID;
 const WorkTree = @import("worktree.zig").WorkTree;
 
 // Pipeline continuously builds a worktree, by spawning new jobs on System.
@@ -13,9 +13,9 @@ pub const Pipeline = struct {
     query: wantfs.PathSet = .empty,
     query_lock: std.Io.Mutex = .init,
     state_lock: std.Io.Mutex = .init,
-    last_spawned: ?RootJobID = null,
-    last_done: ?RootJobID = null,
-    last_successful: ?RootJobID = null,
+    last_spawned: ?FQJobID = null,
+    last_done: ?FQJobID = null,
+    last_successful: ?FQJobID = null,
     worker: ?std.Io.Future(void),
     stop: std.atomic.Value(bool),
 
@@ -74,19 +74,19 @@ pub const Pipeline = struct {
         return try self.query.clone(alloc);
     }
 
-    pub fn latestJob(self: *Pipeline) ?RootJobID {
+    pub fn latestJob(self: *Pipeline) ?FQJobID {
         self.state_lock.lockUncancelable(self.system.io);
         defer self.state_lock.unlock(self.system.io);
         return self.last_successful;
     }
 
-    pub fn latestSpawnedJob(self: *Pipeline) ?RootJobID {
+    pub fn latestSpawnedJob(self: *Pipeline) ?FQJobID {
         self.state_lock.lockUncancelable(self.system.io);
         defer self.state_lock.unlock(self.system.io);
         return self.last_spawned;
     }
 
-    pub fn latestDoneJob(self: *Pipeline) ?RootJobID {
+    pub fn latestDoneJob(self: *Pipeline) ?FQJobID {
         self.state_lock.lockUncancelable(self.system.io);
         defer self.state_lock.unlock(self.system.io);
         return self.last_done;
@@ -104,9 +104,9 @@ pub const Pipeline = struct {
             defer snap.deinit();
             last_gen = snap.gen;
 
-            const op = myc.marshal([]const u8, snap.wo(), "want.build") catch continue;
+            const op = myc.marshal([]const u8, self.system.io, snap.wo(), "want.build") catch continue;
             const root = snap.root();
-            const input = myc.makeAnyValue(wantfs.Root, snap.wo(), root) catch continue;
+            const input = myc.makeAnyValue(wantfs.Root, self.system.io, snap.wo(), root) catch continue;
 
             const spawned = self.system.spawn(snap.ro, .{ .op_name = op, .input = input }) catch continue;
             self.state_lock.lockUncancelable(self.system.io);

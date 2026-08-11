@@ -8,12 +8,12 @@ const syscall = @import("syscall.zig");
 pub const Task = struct {
     wasm_binary: []const u8,
 
-    pub fn toAnyValue(self: Task, s: stores.WO) !myc.AnyValue {
-        return myc.makeAnyValue(Task, s, self);
+    pub fn toAnyValue(self: Task, io: std.Io, s: stores.WO) !myc.AnyValue {
+        return myc.makeAnyValue(Task, io, s, self);
     }
 
-    pub fn fromAnyValue(alloc: std.mem.Allocator, ro: stores.RO, val: myc.AnyValue) !Task {
-        return myc.unwrapAnyValue(Task, alloc, ro, val);
+    pub fn fromAnyValue(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, val: myc.AnyValue) !Task {
+        return myc.unwrapAnyValue(Task, alloc, io, ro, val);
     }
 };
 
@@ -25,7 +25,7 @@ pub const Executor = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const task = try Task.fromAnyValue(alloc, jc.store.ro, sys_task.input);
+        const task = try Task.fromAnyValue(alloc, jc.io, jc.store.ro, sys_task.input);
 
         var eng = try zwasm.Engine.init(alloc, .{});
         defer eng.deinit();
@@ -54,14 +54,17 @@ test "basic wasm execution" {
     const alloc = std.testing.allocator;
     const wasm_bytes = @embedFile("../../embedded/want-wasm-payload-test.wasm");
 
-    var system = sys.System.init(alloc, std.testing.io);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(alloc, std.testing.io, tmp.dir);
     defer system.deinit();
 
     var mem_store = stores.Mem.init(alloc);
     defer mem_store.deinit();
 
     const empty_task = sys.Task{ .op_name = .{ .ref = .{ .cid = 0 }, .len = 0 }, .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque() } } };
-    var root_job = sys.Job.init(&system, mem_store.ro(), empty_task, 0, .{ .max_mem_bytes = 1024 });
+    var root_job = try sys.Job.init(&system, tmp.dir, mem_store.ro(), empty_task, 0, .{ .max_mem_bytes = 1024 });
     defer root_job.deinit();
 
     var jc = sys.JobCtx{

@@ -7,37 +7,49 @@ const myc = @import("mycelium");
 
 const Job = @import("job.zig").Job;
 const Task = @import("job.zig").Task;
-const Pipeline = @import("pipeline.zig").Pipeline;
+const JobLimits = @import("job.zig").JobLimits;
 const WorkTree = @import("worktree.zig").WorkTree;
+const FSStore = @import("fsstore.zig").FSStore;
 const MemFS = wantfs.MemFS;
 
 const btree_branching_factor = 8;
 
 // System manages all the jobs running in the build system.
 pub const System = struct {
-    execs: exec.Executors = .{},
     alloc: std.mem.Allocator = undefined,
     io: std.Io = undefined,
+    runtime_dir: std.Io.Dir,
+    execs: exec.Executors = .{},
+    lock: std.Io.RwLock = .init,
+    fsstore: FSStore,
+
     root_jobs: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.List, []const u8) = .{},
-
     // watched_dirs are directories that are being continuously imported.
     watched_dirs: std.StringHashMapUnmanaged(*WorkTree) = .{},
-    pipelines: std.StringHashMapUnmanaged(*Pipeline) = .{},
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io) System {
-        return .{
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, runtime_dir: std.Io.Dir) !System {
+        try runtime_dir.createDirPath(io, "blob");
+        const blob_dir = try runtime_dir.openDir(io, "blob", .{});
+
+        var self = System{
             .execs = .{},
             .alloc = allocator,
             .io = io,
+            .runtime_dir = runtime_dir,
+            .fsstore = FSStore.init(blob_dir),
             .root_jobs = RootJobMap.init(allocator),
             .op_names = .{},
             .watched_dirs = .{},
-            .pipelines = .{},
         };
+        try self.runtime_dir.createDirPath(self.io, "root_job");
+        return self;
     }
 
     pub fn deinit(self: *System) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+
         self.root_jobs.deinit();
 
         var oit = self.op_names.iterator();
@@ -45,15 +57,6 @@ pub const System = struct {
             self.alloc.free(entry.value_ptr.*);
         }
         self.op_names.deinit(self.alloc);
-
-        var pit = self.pipelines.iterator();
-        while (pit.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
-            const pl = entry.value_ptr.*;
-            pl.deinit();
-            self.alloc.destroy(pl);
-        }
-        self.pipelines.deinit(self.alloc);
 
         var it = self.watched_dirs.iterator();
         while (it.next()) |entry| {
@@ -71,7 +74,7 @@ pub const System = struct {
         const op_name = try self.alloc.alloc(u8, task.op_name.len);
         errdefer self.alloc.free(op_name);
 
-        const n = try ro.get(task.op_name.ref.cid, op_name);
+        const n = try ro.get(self.io, task.op_name.ref.cid, op_name);
         if (n != task.op_name.len) return error.InvalidStringLength;
         try self.op_names.put(self.alloc, task.op_name, op_name);
     }
@@ -89,6 +92,9 @@ pub const System = struct {
     // add_dir adds a directory to the system.
     // It returns a TxnFS, which can be used watched for changes.
     pub fn addDir(self: *System, dir: std.Io.Dir) !*WorkTree {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try std.Io.Dir.realPath(dir, self.io, &path_buf);
         const path = path_buf[0..path_len];
@@ -111,20 +117,65 @@ pub const System = struct {
     }
 
     // spawn spawns a root job and immediately returns it.
-    pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { RootJobID, *Job } {
+    pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
+        try myc.sync(Task, self.io, ro, self.fsstore.rw().wo(), task);
+        return _spawn(self, null, self.fsstore.rw().ro(), task);
+    }
+
+    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+
         try self.intern_opname(ro, task);
-        const rji = RootJobID.init(self.io);
+        const fqid = FQJobID.init(self.io);
+
+        const hex_name = fqid.toString();
+
+        var job_path_buf: [4 + 32 + 1]u8 = undefined;
+        const job_path = try std.fmt.bufPrint(&job_path_buf, "job/{s}", .{hex_name[0..]});
+        try self.runtime_dir.createDirPath(self.io, job_path);
+        const job_dir = try self.runtime_dir.openDir(self.io, job_path, .{ .iterate = true });
+        errdefer job_dir.close(self.io);
+
+        if (parent) |p| {
+            var parent_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const parent_path_len = try std.Io.Dir.realPath(p.dir, self.io, &parent_path_buf);
+            const parent_path = parent_path_buf[0..parent_path_len];
+
+            var parent_link_buf: [4 + 32 + 7 + 1]u8 = undefined;
+            const parent_link = try std.fmt.bufPrint(&parent_link_buf, "job/{s}/parent", .{hex_name[0..]});
+            try self.runtime_dir.symLink(self.io, parent_path, parent_link, .{ .is_directory = true });
+
+            var children_buf: [4096]u8 = undefined;
+            const existing = p.dir.readFile(self.io, "children", &children_buf) catch &.{};
+            const offset = existing.len;
+            const id_bytes = std.mem.asBytes(&fqid);
+            @memcpy(children_buf[offset .. offset + id_bytes.len], id_bytes);
+            try p.dir.writeFile(self.io, .{ .sub_path = "children", .data = children_buf[0 .. offset + id_bytes.len] });
+        } else {
+            var link_path_buf: [9 + 32 + 1]u8 = undefined;
+            const link_path = try std.fmt.bufPrint(&link_path_buf, "root_job/{s}", .{hex_name[0..]});
+            var target_buf: [7 + 32 + 1]u8 = undefined;
+            const target = try std.fmt.bufPrint(&target_buf, "../job/{s}", .{hex_name[0..]});
+            try self.runtime_dir.symLink(self.io, target, link_path, .{ .is_directory = true });
+        }
+
         const root_job = try self.alloc.create(Job);
-        root_job.* = Job.init(self, ro, task, rji.created_at, .{ .max_mem_bytes = 1024 * 1024 });
+        root_job.* = try Job.init(self, job_dir, ro, task, fqid.created_at, .{ .max_mem_bytes = 1024 * 1024 });
         errdefer root_job.deinit();
-        try self.root_jobs.put(rji, root_job);
-        try root_job.start();
-        return .{ rji, root_job };
+        if (parent == null) {
+            try self.root_jobs.put(fqid, root_job);
+            try root_job.start();
+        }
+        return .{ fqid, root_job };
     }
 
     // listRootJobs lists all of the root jobs
-    pub fn listRootJobs(self: *System, alloc: std.mem.Allocator) ![]RootJobID {
-        var list = std.ArrayList(RootJobID).empty;
+    pub fn listRootJobs(self: *System, alloc: std.mem.Allocator) ![]FQJobID {
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+
+        var list = std.ArrayList(FQJobID).empty;
         defer list.deinit(alloc);
 
         var it = try self.root_jobs.iterator();
@@ -136,25 +187,53 @@ pub const System = struct {
         return list.toOwnedSlice(alloc);
     }
 
-    pub fn getRootJob(self: *System, id: RootJobID) !*Job {
+    pub fn getRootJob(self: *System, id: FQJobID) !*Job {
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+
         const pjob = self.root_jobs.get(id) orelse return error.RootJobNotFound;
         return pjob.*;
     }
 
-    fn findWatchedDirKeyByTxnFS(self: *System, tfs: *WorkTree) ?[]const u8 {
-        var it = self.watched_dirs.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.* == tfs) return entry.key_ptr.*;
-        }
-        return null;
-    }
+    pub fn loadJobs(self: *System) !void {
+        const root_job_dir = self.runtime_dir.openDir(self.io, "root_job", .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) return;
+            return err;
+        };
+        defer root_job_dir.close(self.io);
 
-    fn findPipelineKeyByTxnFS(self: *System, tfs: *WorkTree) ?[]const u8 {
-        var it = self.pipelines.iterator();
-        while (it.next()) |entry| {
-            if (entry.value_ptr.*.wt == tfs) return entry.key_ptr.*;
+        var it = root_job_dir.iterate();
+        while (try it.next(self.io)) |entry| {
+            if (entry.kind != .sym_link and entry.kind != .directory) continue;
+
+            const fqid = parseFQJobID(entry.name) catch {
+                std.log.err("failed to parse root_job entry name: {s}", .{entry.name});
+                continue;
+            };
+
+            const sub_dir = root_job_dir.openDir(self.io, entry.name, .{ .iterate = true }) catch |err| {
+                std.log.err("failed to open root_job entry {s}: {any}", .{ entry.name, err });
+                continue;
+            };
+            errdefer sub_dir.close(self.io);
+
+            const root_job = self.alloc.create(Job) catch |err| {
+                sub_dir.close(self.io);
+                return err;
+            };
+            root_job.* = Job.initDone(self, sub_dir, .{ .max_mem_bytes = 1024 * 1024 }) catch |err| {
+                sub_dir.close(self.io);
+                self.alloc.destroy(root_job);
+                std.log.err("failed to init done job {s}: {any}", .{ entry.name, err });
+                continue;
+            };
+
+            self.root_jobs.put(fqid, root_job) catch |err| {
+                sub_dir.close(self.io);
+                self.alloc.destroy(root_job);
+                return err;
+            };
         }
-        return null;
     }
 };
 
@@ -166,23 +245,36 @@ fn sleepMs(ms: u64) void {
     _ = std.os.linux.nanosleep(&ts, null);
 }
 
+fn parseFQJobID(name: []const u8) !FQJobID {
+    if (name.len != 32) return error.InvalidJobDirName;
+    const created_at = try std.fmt.parseInt(u64, name[0..16], 16);
+    const random = try std.fmt.parseInt(u64, name[16..32], 16);
+    return .{ .created_at = created_at, .random = random };
+}
+
 // RootJobs (no parent), have a distinct ID, which is the timestamp
 // and a random value.
-pub const RootJobID = packed struct {
+pub const FQJobID = packed struct {
     created_at: u64,
     random: u64,
-    pub fn init(io: std.Io) RootJobID {
+    pub fn init(io: std.Io) FQJobID {
         const created_at = std.Io.Timestamp.now(io, .real);
         var r: u64 = undefined;
         io.random(std.mem.asBytes(&r));
         return .{ .created_at = @intCast(created_at.toMilliseconds()), .random = r };
     }
+
+    pub fn toString(self: FQJobID) [32]u8 {
+        var buf: [32]u8 = undefined;
+        _ = std.fmt.bufPrint(&buf, "{x:0>16}{x:0>16}", .{ self.created_at, self.random }) catch unreachable;
+        return buf;
+    }
 };
 
-fn compareRootJobIDs(a: RootJobID, b: RootJobID) std.math.Order {
+fn compareFQJobIDs(a: FQJobID, b: FQJobID) std.math.Order {
     const created_order = std.math.order(a.created_at, b.created_at);
     if (created_order != .eq) return created_order;
     return std.math.order(a.random, b.random);
 }
 
-const RootJobMap = ordered.BTreeMap(RootJobID, *Job, compareRootJobIDs, btree_branching_factor);
+const RootJobMap = ordered.BTreeMap(FQJobID, *Job, compareFQJobIDs, btree_branching_factor);

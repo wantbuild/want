@@ -70,7 +70,7 @@ pub fn draw(
         ctx.text(card_x + label_x, row1_y, "Last spawned:");
         if (last_spawned) |id| {
             const spawned_ctx = ctx.transform(.{ .x = card_x + value_x, .y = row1_y });
-            job.drawRootJobID(spawned_ctx, io, id);
+            job.drawFQJobID(spawned_ctx, io, id);
         } else {
             ctx.text(card_x + value_x, row1_y, "<none>");
         }
@@ -78,7 +78,7 @@ pub fn draw(
         ctx.text(card_x + label_x, row2_y, "Last done:");
         if (last_done) |id| {
             const done_ctx = ctx.transform(.{ .x = card_x + value_x, .y = row2_y });
-            job.drawRootJobID(done_ctx, io, id);
+            job.drawFQJobID(done_ctx, io, id);
         } else {
             ctx.text(card_x + value_x, row2_y, "<none>");
         }
@@ -86,7 +86,7 @@ pub fn draw(
         ctx.text(card_x + label_x, row3_y, "Last success:");
         if (last_successful) |id| {
             const success_ctx = ctx.transform(.{ .x = card_x + value_x, .y = row3_y });
-            job.drawRootJobID(success_ctx, io, id);
+            job.drawFQJobID(success_ctx, io, id);
         } else {
             ctx.text(card_x + value_x, row3_y, "<none>");
         }

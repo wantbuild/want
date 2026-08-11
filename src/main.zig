@@ -25,7 +25,12 @@ pub fn main(init: std.process.Init) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
 
-    var system = sys.System.init(arena, io);
+    try std.Io.Dir.cwd().createDirPath(io, "/tmp/want");
+    var runtime_dir = try std.Io.Dir.openDirAbsolute(io, "/tmp/want", .{ .iterate = true });
+    defer runtime_dir.close(io);
+
+    var system = try sys.System.init(arena, io, runtime_dir);
+    try system.loadJobs();
 
     if (std.mem.eql(u8, command, "build")) {
         try build(&system, io, dir);

@@ -13,7 +13,7 @@ const btree_branching_factor = 8;
 pub const IOKind = enum { input, output, children };
 
 const NodeKey = struct {
-    root_id: sys.RootJobID,
+    root_id: sys.FQJobID,
     ptr: usize,
 };
 
@@ -28,7 +28,7 @@ fn sectionDefaultExpanded(kind: IOKind) bool {
 }
 
 pub const JobTree = struct {
-    root_id: sys.RootJobID,
+    root_id: sys.FQJobID,
     root_job: *sys.Job,
 
     fn height(self: JobTree, forrest: *const JobForrest, ctx: framectx.FrameCtx) f32 {
@@ -91,7 +91,7 @@ pub const JobTree = struct {
         }
 
         const id_ctx = ctx.transform(.{ .x = card_x + 10, .y = card_y + 6 });
-        drawRootJobID(id_ctx, io, self.root_id);
+        drawFQJobID(id_ctx, io, self.root_id);
 
         const content_x: f32 = card_x + 10;
         const content_w: f32 = @max(1, card_w - 20);
@@ -139,19 +139,19 @@ pub const JobTree = struct {
     }
 };
 
-fn compareRootJobIDs(a: sys.RootJobID, b: sys.RootJobID) std.math.Order {
+fn compareFQJobIDs(a: sys.FQJobID, b: sys.FQJobID) std.math.Order {
     const created_order = std.math.order(a.created_at, b.created_at);
     if (created_order != .eq) return created_order;
     return std.math.order(a.random, b.random);
 }
 
-const RootTreeMap = ordered.BTreeMap(sys.RootJobID, JobTree, compareRootJobIDs, btree_branching_factor);
+const RootTreeMap = ordered.BTreeMap(sys.FQJobID, JobTree, compareFQJobIDs, btree_branching_factor);
 
 pub const JobForrest = struct {
     alloc: std.mem.Allocator,
     selection_color: framectx.U32,
     roots: RootTreeMap,
-    cursor: ?sys.RootJobID = null,
+    cursor: ?sys.FQJobID = null,
     expanded: std.AutoHashMapUnmanaged(NodeKey, void) = .{},
     io_state: std.AutoHashMapUnmanaged(IOKey, bool) = .{},
     viewport_state: viewport.State = .{},
@@ -344,8 +344,8 @@ pub const JobForrest = struct {
         return self.children_viewports.getPtr(key).?;
     }
 
-    fn orderedRootIDs(self: *const JobForrest) ![]sys.RootJobID {
-        var out = std.ArrayList(sys.RootJobID).empty;
+    fn orderedRootIDs(self: *const JobForrest) ![]sys.FQJobID {
+        var out = std.ArrayList(sys.FQJobID).empty;
         defer out.deinit(self.alloc);
 
         var it = try self.roots.iterator();
@@ -356,13 +356,13 @@ pub const JobForrest = struct {
     }
 };
 
-fn nodeExpanded(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, is_root: bool) bool {
+fn nodeExpanded(forrest: *const JobForrest, root_id: sys.FQJobID, job: *const sys.Job, is_root: bool) bool {
     const key: NodeKey = .{ .root_id = root_id, .ptr = @intFromPtr(job) };
     if (forrest.expanded.contains(key)) return true;
     return is_root;
 }
 
-fn nodeHeight(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, is_root: bool, show_children_section: bool) f32 {
+fn nodeHeight(forrest: *const JobForrest, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, is_root: bool, show_children_section: bool) f32 {
     _ = is_root;
     const line_h = ctx.lineHeight();
     const in_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .input };
@@ -379,7 +379,7 @@ fn nodeHeight(forrest: *const JobForrest, root_id: sys.RootJobID, job: *const sy
     return total;
 }
 
-fn drawNodeRows(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize, job_id: ?sys.JobID, show_children_section: bool) void {
+fn drawNodeRows(forrest: *JobForrest, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize, job_id: ?sys.JobID, show_children_section: bool) void {
     const size = ctx.size();
     if (size.x <= 0 or size.y <= 0 or y.* >= size.y) return;
 
@@ -481,7 +481,7 @@ fn drawJobIO(forrest: *JobForrest, ctx: framectx.FrameCtx, x: f32, y: *f32, widt
     }
 }
 
-fn drawJobChildren(forrest: *JobForrest, root_id: sys.RootJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, x: f32, width: f32, depth: usize, expanded: bool) void {
+fn drawJobChildren(forrest: *JobForrest, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, x: f32, width: f32, depth: usize, expanded: bool) void {
     const line_h = ctx.lineHeight();
     const key_node: NodeKey = .{ .root_id = root_id, .ptr = @intFromPtr(job) };
     const key: IOKey = .{ .node = key_node, .kind = .children };
@@ -567,17 +567,17 @@ fn formatRef(buf: []u8, ref: myc.Ref) []const u8 {
     return std.fmt.bufPrint(buf, "@{x:0>64}", .{ref.cid}) catch "@<invalid-ref>";
 }
 
-fn rootJobIDEql(a: sys.RootJobID, b: sys.RootJobID) bool {
+fn rootJobIDEql(a: sys.FQJobID, b: sys.FQJobID) bool {
     return a.created_at == b.created_at and a.random == b.random;
 }
 
-pub fn drawRootJobID(ctx: framectx.FrameCtx, io: std.Io, id: sys.RootJobID) void {
+pub fn drawFQJobID(ctx: framectx.FrameCtx, io: std.Io, id: sys.FQJobID) void {
     var buf: [192]u8 = undefined;
-    const txt = formatRootJobID(&buf, io, id);
+    const txt = formatFQJobID(&buf, io, id);
     ctx.textEx(0, 0, txt);
 }
 
-fn formatRootJobID(buf: []u8, io: std.Io, id: sys.RootJobID) []const u8 {
+fn formatFQJobID(buf: []u8, io: std.Io, id: sys.FQJobID) []const u8 {
     const epoch_seconds = std.time.epoch.EpochSeconds{ .secs = @intCast(@divTrunc(id.created_at, 1000)) };
     const epoch_day = epoch_seconds.getEpochDay();
     const day_seconds = epoch_seconds.getDaySeconds();

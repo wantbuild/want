@@ -1,5 +1,6 @@
 const std = @import("std");
 const System = @import("sys.zig").System;
+const FQJobID = @import("sys.zig").FQJobID;
 const myc = @import("mycelium");
 const stores = @import("stores");
 
@@ -45,6 +46,7 @@ pub const Job = struct {
     system: *System,
     task: Task,
     input_store: stores.RO,
+    dir: std.Io.Dir,
     created_at: u64,
 
     children: std.ArrayList(Job) = .empty,
@@ -52,9 +54,14 @@ pub const Job = struct {
     done: ?JobInfo.Done = null,
     limits: JobLimits,
 
-    pub fn init(system: *System, ro: stores.RO, task: Task, created_at: u64, limit: JobLimits) Job {
+    log_writers: ?std.StringHashMapUnmanaged(*LogWriter) = null,
+    log_dir_created: bool = false,
+
+    pub fn init(system: *System, dir: std.Io.Dir, ro: stores.RO, task: Task, created_at: u64, limit: JobLimits) !Job {
+        try dir.writeFile(system.io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) });
         return .{
             .created_at = created_at,
+            .dir = dir,
             .input_store = ro,
             .limits = limit,
             .system = system,
@@ -65,9 +72,74 @@ pub const Job = struct {
         };
     }
 
+    pub fn initDone(system: *System, dir: std.Io.Dir, limit: JobLimits) !Job {
+        const stat = try dir.stat(system.io);
+        const created_at: u64 = @intCast(stat.ctime.toMilliseconds());
+
+        var task_buf: [@sizeOf(Task)]u8 = undefined;
+        const task_data = try dir.readFile(system.io, "task", &task_buf);
+        if (task_data.len != @sizeOf(Task)) return error.InvalidTaskData;
+
+        var task: Task = undefined;
+        @memcpy(std.mem.asBytes(&task), task_data);
+
+        var children = std.ArrayList(Job).empty;
+
+        var children_buf: [4096]u8 = undefined;
+        if (dir.readFile(system.io, "children", &children_buf)) |children_data| {
+            const num_children = children_data.len / @sizeOf(FQJobID);
+            if (num_children > 0) {
+                try children.ensureTotalCapacity(system.alloc, num_children);
+                var offset: usize = 0;
+                for (0..num_children) |_| {
+                    var child_fqid: FQJobID = undefined;
+                    @memcpy(std.mem.asBytes(&child_fqid), children_data[offset .. offset + @sizeOf(FQJobID)]);
+                    offset += @sizeOf(FQJobID);
+                    const hex_name = child_fqid.toString();
+                    var child_path_buf: [4 + 32 + 1]u8 = undefined;
+                    const child_path = try std.fmt.bufPrint(&child_path_buf, "job/{s}", .{hex_name[0..]});
+                    const child_dir = system.runtime_dir.openDir(system.io, child_path, .{ .iterate = true }) catch {
+                        std.log.err("failed to load child job {s}", .{hex_name[0..]});
+                        continue;
+                    };
+                    const child_job = Job.initDone(system, child_dir, limit) catch |err| {
+                        child_dir.close(system.io);
+                        std.log.err("failed to init done child job {s}: {any}", .{ hex_name[0..], err });
+                        continue;
+                    };
+                    children.appendAssumeCapacity(child_job);
+                }
+            }
+        } else |_| {}
+
+        return .{
+            .created_at = created_at,
+            .dir = dir,
+            .input_store = undefined,
+            .limits = limit,
+            .system = system,
+            .task = task,
+            .children = children,
+            .future = null,
+            .done = .{ .result = error.AlreadyDone, .done_at = stat.mtime },
+        };
+    }
+
     // do not call this method, the System will call it on the root.
     pub fn deinit(self: *Job) void {
         self.cancel();
+        if (self.log_writers) |*log_writers| {
+            var it = log_writers.iterator();
+            while (it.next()) |entry| {
+                const lw = entry.value_ptr.*;
+                lw.file_writer.flush() catch {};
+                lw.file_writer.file.close(self.system.io);
+                self.system.alloc.free(lw.name);
+                self.system.alloc.free(lw.file_writer.interface.buffer);
+                self.system.alloc.destroy(lw);
+            }
+            log_writers.deinit(self.system.alloc);
+        }
         for (self.children.items) |*child| {
             child.deinit();
         }
@@ -106,6 +178,9 @@ pub const Job = struct {
 
     // info return info about the job
     pub fn info(self: *Job) !JobInfo {
+        self.system.lock.lockSharedUncancelable(self.system.io);
+        defer self.system.lock.unlockShared(self.system.io);
+
         const created_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(self.created_at)) * std.time.ns_per_ms);
         const op_name_storage = self.system.op_names.get(self.task.op_name) orelse return error.OpNameNotInterned;
         if (op_name_storage.len > 128) return error.OpNameTooLong;
@@ -141,11 +216,16 @@ pub const Job = struct {
         return self.task.input;
     }
 
+    fn runAsync(self: *Job) anyerror!myc.AnyValue {
+        return try self.run();
+    }
+
     // spawn creates a child Job, with this Job as the parent.
     pub fn spawn(self: *Job, task: Task) !JobID {
-        try self.system.intern_opname(self.input_store, task);
-        const child = Job.init(self.system, self.input_store, task, self.created_at, self.limits);
-        try self.children.append(self.system.alloc, child);
+        const spawned = try self.system._spawn(self, self.input_store, task);
+        const child_ptr = spawned[1];
+        defer self.system.alloc.destroy(child_ptr);
+        try self.children.append(self.system.alloc, child_ptr.*);
         return @as(JobID, @intCast(self.children.items.len - 1));
     }
 
@@ -156,8 +236,44 @@ pub const Job = struct {
         return &self.children.items[index];
     }
 
-    fn runAsync(self: *Job) anyerror!myc.AnyValue {
-        return try self.run();
+    // openLog opens a log stream.
+    pub fn openLog(self: *Job, name: []const u8) *LogWriter {
+        const alloc = self.system.alloc;
+        const io = self.system.io;
+
+        if (self.log_writers == null) {
+            self.log_writers = .{};
+        }
+
+        if (self.log_writers.?.get(name)) |lw| {
+            return lw;
+        }
+
+        if (!self.log_dir_created) {
+            self.dir.createDirPath(io, "log") catch {};
+            self.log_dir_created = true;
+        }
+
+        const name_dupe = alloc.dupe(u8, name) catch @panic("OOM");
+        errdefer alloc.free(name_dupe);
+
+        const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
+        defer alloc.free(log_path);
+
+        const file = self.dir.createFile(io, log_path, .{}) catch @panic("failed to create log file");
+        errdefer file.close(io);
+
+        const buf = alloc.alloc(u8, 4096) catch @panic("OOM");
+        errdefer alloc.free(buf);
+
+        const lw = alloc.create(LogWriter) catch @panic("OOM");
+        lw.* = .{
+            .name = name_dupe,
+            .file_writer = std.Io.File.Writer.init(file, io, buf),
+        };
+
+        self.log_writers.?.put(alloc, name_dupe, lw) catch @panic("OOM");
+        return lw;
     }
 };
 
@@ -217,10 +333,26 @@ pub const JobCtx = struct {
     }
 
     pub fn post(self: *JobCtx, data: []const u8) !stores.CID {
-        return try self.store.post(data);
+        return try self.store.post(self.io, data);
     }
 
     pub fn get(self: *JobCtx, cid: stores.CID, buf: []u8) !u32 {
-        return try self.store.get(cid, buf);
+        return try self.store.get(self.io, cid, buf);
+    }
+
+    // openLog opens a log writer.
+    pub fn openLog(self: JobCtx, io: std.Io, name: []const u8) !*std.Io.Writer {
+        _ = io;
+        const lw = self.job.openLog(name);
+        return lw.writer();
+    }
+};
+
+pub const LogWriter = struct {
+    name: []const u8,
+    file_writer: std.Io.File.Writer,
+
+    pub fn writer(self: *LogWriter) *std.Io.Writer {
+        return &self.file_writer.interface;
     }
 };

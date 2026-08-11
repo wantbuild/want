@@ -69,13 +69,18 @@ pub fn build(b: *std.Build) void {
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "zwasm", .module = zwasm_module },
         },
+        .error_tracing = true,
     });
+
+    // linuxTarget is used for builds which should always be for linux.
+    // e.g. container shims, and container test payloads
+    const linuxTarget = b.resolveTargetQuery(.{ .os_tag = .linux });
 
     const shim_exe = b.addExecutable(.{
         .name = "want-shim",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/exec/linux/shim.zig"),
-            .target = target,
+            .target = linuxTarget,
             .optimize = .ReleaseSmall,
             .link_libc = false,
             .link_libcpp = false,
@@ -88,7 +93,7 @@ pub fn build(b: *std.Build) void {
         .name = "want-payload-test",
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/exec/linux/payload_test_main.zig"),
-            .target = target,
+            .target = linuxTarget,
             .optimize = optimize,
         }),
     });

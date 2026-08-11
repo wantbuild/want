@@ -29,7 +29,7 @@ fn createTestProg(mem: *stores.Mem, alloc: std.mem.Allocator) !myc.AnyProg {
     defer builder.deinit();
 
     const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque(), .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
-    return builder.flush(mem.rw().wo(), data);
+    return builder.flush(std.testing.io, mem.rw().wo(), data);
 }
 
 fn testEvalLazy() !void {
@@ -38,7 +38,7 @@ fn testEvalLazy() !void {
     defer mem.deinit();
     const ro = mem.rw().ro();
 
-    var vm_state = vm.VM.init(allocator, ro);
+    var vm_state = vm.VM.init(allocator, std.testing.io, ro);
     defer vm_state.deinit();
 
     const prog = try createTestProg(&mem, allocator);
@@ -56,7 +56,7 @@ fn testApplyProc() !void {
     defer mem.deinit();
     const ro = mem.rw().ro();
 
-    var vm_state = vm.VM.init(allocator, ro);
+    var vm_state = vm.VM.init(allocator, std.testing.io, ro);
     defer vm_state.deinit();
 
     const prog = try createTestProg(&mem, allocator);
@@ -75,7 +75,7 @@ fn testEvalIdentity() !void {
     defer mem.deinit();
     const ro = mem.rw().ro();
 
-    var vm_state = vm.VM.init(allocator, ro);
+    var vm_state = vm.VM.init(allocator, std.testing.io, ro);
     defer vm_state.deinit();
 
     var builder = myc.ProgBuilder.init(allocator);
@@ -85,7 +85,7 @@ fn testEvalIdentity() !void {
     _ = try builder.identity(@intCast(input_idx));
 
     const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque(), .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
-    const prog = try builder.flush(mem.rw().wo(), data);
+    const prog = try builder.flush(std.testing.io, mem.rw().wo(), data);
     
     const proc: myc.Proc = .{ .prog = prog };
     const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque(), .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };

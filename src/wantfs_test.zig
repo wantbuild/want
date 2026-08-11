@@ -64,8 +64,8 @@ fn marshalUnmarshal(comptime T: type, alloc: std.mem.Allocator, value: T) !T {
     var s = stores.Mem.init(alloc);
     defer s.deinit();
 
-    const m = try myc.marshal(T, s.wo(), value);
-    return myc.unmarshal(T, alloc, s.ro(), m);
+    const m = try myc.marshal(T, std.testing.io, s.wo(), value);
+    return myc.unmarshal(T, alloc, std.testing.io, s.ro(), m);
 }
 
 test "wire types marshal and unmarshal" {

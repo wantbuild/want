@@ -156,7 +156,7 @@ pub const ProgBuilder = struct {
         return @intCast(self.buf.items.len - 1);
     }
 
-    pub fn flush(self: *ProgBuilder, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
-        return myc.makeAnyProg(s, prog_data, self.buf.items);
+    pub fn flush(self: *ProgBuilder, io: std.Io, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
+        return myc.makeAnyProg(io, s, prog_data, self.buf.items);
     }
 };

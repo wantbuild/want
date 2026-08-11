@@ -30,8 +30,8 @@ test "post/load roundtrip" {
     };
 
     inline for (cases) |case| {
-        const ref = try mycelium.post(case.type, wo, case.value);
-        const loaded = try mycelium.load(case.type, ro, ref);
+        const ref = try mycelium.post(case.type, std.testing.io, wo, case.value);
+        const loaded = try mycelium.load(case.type, std.testing.io, ro, ref);
         try std.testing.expectEqual(case.value, loaded);
     }
 }
@@ -49,9 +49,9 @@ test "marshal/unmarshal roundtrip" {
             const wo = rw.wo();
             const ro = rw.ro();
 
-            const marshaled = try mycelium.marshal(T, wo, value);
+            const marshaled = try mycelium.marshal(T, std.testing.io, wo, value);
             try std.testing.expect(mycelium.is_value(marshaled));
-            const unmarshaled = try mycelium.unmarshal(T, allocator, ro, marshaled);
+            const unmarshaled = try mycelium.unmarshal(T, allocator, std.testing.io, ro, marshaled);
             try std.testing.expectEqualDeep(value, unmarshaled);
         }
     };

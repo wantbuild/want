@@ -62,7 +62,7 @@ pub const Snapshot = struct {
         return snapshot;
     }
 
-    fn createFromBuffer(alloc: std.mem.Allocator, src: *const Buffer, blobs: stores.RO) !*Snapshot {
+    fn createFromBuffer(alloc: std.mem.Allocator, io: std.Io, src: *const Buffer, blobs: stores.RO) !*Snapshot {
         const snapshot = try Snapshot.create(alloc);
         errdefer snapshot.destroy(alloc);
 
@@ -86,12 +86,12 @@ pub const Snapshot = struct {
 
         for (snapshot.fs.entries) |entry| {
             switch (entry.value) {
-                .extent => |extent| try copyBlob(blobs, snapshot.store.wo(), extent.ref.cid),
+                .extent => |extent| try copyBlob(io, blobs, snapshot.store.wo(), extent.ref.cid),
                 .info => {},
             }
         }
 
-        snapshot.root = try rootFromEntries(alloc, snapshot.fs.entries, snapshot.store.wo());
+        snapshot.root = try rootFromEntries(alloc, io, snapshot.fs.entries, snapshot.store.wo());
         return snapshot;
     }
 
@@ -164,7 +164,7 @@ pub const WorkTree = struct {
             return err;
         };
 
-        const initial = try Snapshot.createFromBuffer(self.alloc, self.buffer, self.blob_store.ro());
+        const initial = try Snapshot.createFromBuffer(self.alloc, self.io, self.buffer, self.blob_store.ro());
         errdefer initial.destroy(self.alloc);
 
         self.latest_gen = 1;
@@ -378,7 +378,7 @@ pub const WorkTree = struct {
             .file => {
                 const data = try self.dir.readFileAlloc(self.io, path, self.alloc, .unlimited);
                 defer self.alloc.free(data);
-                try putFileEntries(buffer, self.blob_store.wo(), path, data);
+                try putFileEntries(buffer, self.io, self.blob_store.wo(), path, data);
             },
             else => {},
         }
@@ -401,7 +401,7 @@ pub const WorkTree = struct {
                 .file => {
                     const data = try dir.readFileAlloc(self.io, entry.name, self.alloc, .unlimited);
                     defer self.alloc.free(data);
-                    try putFileEntries(buffer, self.blob_store.wo(), rel_path, data);
+                    try putFileEntries(buffer, self.io, self.blob_store.wo(), rel_path, data);
                 },
                 else => {},
             }
@@ -438,7 +438,7 @@ pub const WorkTree = struct {
     }
 
     fn publishSnapshotLocked(self: *WorkTree) !void {
-        const next = try Snapshot.createFromBuffer(self.alloc, self.buffer, self.blob_store.ro());
+        const next = try Snapshot.createFromBuffer(self.alloc, self.io, self.buffer, self.blob_store.ro());
         errdefer next.destroy(self.alloc);
 
         const new_gen = self.latest_gen + 1;
@@ -531,24 +531,24 @@ fn cloneFS(fs: wantfs.MemFS, alloc: std.mem.Allocator) !wantfs.MemFS {
     };
 }
 
-fn rootFromEntries(alloc: std.mem.Allocator, entries: []const wantfs.Entry, wo: stores.WO) !wantfs.Root {
+fn rootFromEntries(alloc: std.mem.Allocator, io: std.Io, entries: []const wantfs.Entry, wo: stores.WO) !wantfs.Root {
     const serialized = try serializeEntries(alloc, entries);
     defer alloc.free(serialized);
 
-    const idx_ref: mycelium.Ref = .{ .cid = try wo.post(serialized) };
+    const idx_ref: mycelium.Ref = .{ .cid = try wo.post(io, serialized) };
     const first_path = if (entries.len > 0) entries[0].key.path else "";
-    const first = try mycelium.marshal([]const u8, wo, first_path);
+    const first = try mycelium.marshal([]const u8, io, wo, first_path);
 
     const first_mkey = if (entries.len > 0) blk: {
         const k = entries[0].key;
         break :blk wantfs.MKey{
-            .append = try mycelium.marshal([]const u8, wo, k.path),
+            .append = try mycelium.marshal([]const u8, io, wo, k.path),
             .backup = 0,
             ._ = 0,
             .end_at_delta = @intCast(k.end_at),
         };
     } else wantfs.MKey{
-        .append = try mycelium.marshal([]const u8, wo, ""),
+        .append = try mycelium.marshal([]const u8, io, wo, ""),
         .backup = 0,
         ._ = 0,
         .end_at_delta = 0,
@@ -570,7 +570,7 @@ fn rootFromEntries(alloc: std.mem.Allocator, entries: []const wantfs.Entry, wo: 
     };
 }
 
-fn putFileEntries(buffer: *Buffer, blob_wo: stores.WO, path: []const u8, data: []const u8) !void {
+fn putFileEntries(buffer: *Buffer, io: std.Io, blob_wo: stores.WO, path: []const u8, data: []const u8) !void {
     try buffer.put(path, 0, .{ .info = .{ .mode = file_mode } });
 
     var offset: usize = 0;
@@ -578,7 +578,7 @@ fn putFileEntries(buffer: *Buffer, blob_wo: stores.WO, path: []const u8, data: [
         const chunk_len = @min(max_blob_size, data.len - offset);
         const chunk = data[offset .. offset + chunk_len];
 
-        const cid = try blob_wo.post(chunk);
+        const cid = try blob_wo.post(io, chunk);
 
         const end_at = offset + chunk_len;
         try buffer.put(path, end_at, .{ .extent = .{
@@ -678,10 +678,10 @@ fn serializeEntries(alloc: std.mem.Allocator, entries: []const wantfs.Entry) ![]
     return out.toOwnedSlice(alloc);
 }
 
-fn copyBlob(ro: stores.RO, wo: stores.WO, cid: stores.CID) !void {
+fn copyBlob(io: std.Io, ro: stores.RO, wo: stores.WO, cid: stores.CID) !void {
     var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-    const n = try ro.get(cid, &buf);
-    const posted = try wo.post(buf[0..n]);
+    const n = try ro.get(io, cid, &buf);
+    const posted = try wo.post(io, buf[0..n]);
     if (posted != cid) return error.CIDMismatch;
 }
 

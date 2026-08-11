@@ -26,13 +26,15 @@ pub const Value = struct {
 
 pub const VM = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     arena: std.heap.ArenaAllocator,
     mem: stores.Mem,
     ro: stores.RO,
 
-    pub fn init(gpa: std.mem.Allocator, s: stores.RO) VM {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, s: stores.RO) VM {
         return .{
             .allocator = gpa,
+            .io = io,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .mem = stores.Mem.init(gpa),
             .ro = s,
@@ -74,18 +76,18 @@ pub const VM = struct {
     }
 
     fn loadData(self: *VM, cid: stores.CID, buf: []u8) ?[]const u8 {
-        if (self.mem.rw().get(cid, buf)) |n| {
+        if (self.mem.rw().get(self.io, cid, buf)) |n| {
             return buf[0..n];
         } else |_| {}
-        if (self.ro.get(cid, buf)) |n| {
-            _ = self.mem.rw().post(buf[0..n]) catch {};
+        if (self.ro.get(self.io, cid, buf)) |n| {
+            _ = self.mem.rw().post(self.io, buf[0..n]) catch {};
             return buf[0..n];
         } else |_| {}
         return null;
     }
 
     fn postData(self: *VM, data: []const u8) !stores.CID {
-        return self.mem.rw().post(data);
+        return self.mem.rw().post(self.io, data);
     }
 
     fn loadProg(self: *VM, any_prog: myc.AnyProg) anyerror!Prog {

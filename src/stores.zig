@@ -13,9 +13,9 @@ pub fn hash(data: []const u8) CID {
 }
 
 pub const HashFn = *const fn (data: []const u8) CID;
-pub const GetFn = *const fn (ptr: *anyopaque, cid: CID, buf: []u8) anyerror!u32;
-pub const ExistsFn = *const fn (ptr: *anyopaque, cids: []CID) anyerror!bool;
-pub const PostFn = *const fn (ptr: *anyopaque, buf: []const u8) anyerror!CID;
+pub const GetFn = *const fn (ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32;
+pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool;
+pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, buf: []const u8) anyerror!CID;
 
 pub const RO = struct {
     ptr: *anyopaque,
@@ -23,16 +23,16 @@ pub const RO = struct {
     hashFn: HashFn,
     existsFn: ExistsFn,
 
-    pub fn get(self: RO, cid: CID, buf: []u8) !u32 {
-        return self.getFn(self.ptr, cid, buf);
+    pub fn get(self: RO, io: std.Io, cid: CID, buf: []u8) !u32 {
+        return self.getFn(self.ptr, io, cid, buf);
     }
 
     pub fn hash(self: RO, data: []const u8) CID {
         return self.hashFn(data);
     }
 
-    pub fn exists(self: RO, cids: []CID) !bool {
-        return self.existsFn(self.ptr, cids);
+    pub fn exists(self: RO, io: std.Io, cids: []CID) !bool {
+        return self.existsFn(self.ptr, io, cids);
     }
 };
 
@@ -43,20 +43,20 @@ pub const RW = struct {
     hashFn: HashFn,
     existsFn: ExistsFn,
 
-    pub fn post(self: RW, data: []const u8) !CID {
-        return self.postFn(self.ptr, data);
+    pub fn post(self: RW, io: std.Io, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, data);
     }
 
-    pub fn get(self: RW, cid: CID, buf: []u8) !u32 {
-        return self.getFn(self.ptr, cid, buf);
+    pub fn get(self: RW, io: std.Io, cid: CID, buf: []u8) !u32 {
+        return self.getFn(self.ptr, io, cid, buf);
     }
 
     pub fn hash(self: RW, data: []const u8) CID {
         return self.hashFn(data);
     }
 
-    pub fn exists(self: RW, cids: []CID) !bool {
-        return self.existsFn(self.ptr, cids);
+    pub fn exists(self: RW, io: std.Io, cids: []CID) !bool {
+        return self.existsFn(self.ptr, io, cids);
     }
 
     pub fn ro(self: RW) RO {
@@ -84,25 +84,26 @@ pub const WO = struct {
     hashFn: HashFn,
     existsFn: ExistsFn,
 
-    pub fn post(self: WO, data: []const u8) !CID {
-        return self.postFn(self.ptr, data);
+    pub fn post(self: WO, io: std.Io, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, data);
     }
 
     pub fn hash(self: WO, data: []const u8) CID {
         return self.hashFn(data);
     }
 
-    pub fn exists(self: WO, cids: []CID) anyerror!bool {
-        return self.existsFn(self.ptr, cids);
+    pub fn exists(self: WO, io: std.Io, cids: []CID) anyerror!bool {
+        return self.existsFn(self.ptr, io, cids);
     }
 };
 
 // copy copies a single blob from ro to wo.
-pub fn copy(ro: RO, wo: WO, cid: CID) anyerror!void {
-    var buf: [MAX_BLOB_SIZE]u8 = undefined;
-    if (!try wo.exists(&.{cid})) {
-        const n = try ro.get(cid, &buf);
-        _ = try wo.post(buf[0..n]);
+pub fn copy(io: std.Io, ro: RO, wo: WO, cid: CID) anyerror!void {
+    var cids = [_]CID{cid};
+    if (!try wo.exists(io, &cids)) {
+        var buf: [MAX_BLOB_SIZE]u8 = undefined;
+        const n = try ro.get(io, cid, &buf);
+        _ = try wo.post(io, buf[0..n]);
     }
 }
 
@@ -153,7 +154,8 @@ pub const Mem = struct {
         };
     }
 
-    fn get(ptr: *anyopaque, cid: CID, buf: []u8) anyerror!u32 {
+    fn get(ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32 {
+        _ = io;
         const self: *Mem = @ptrCast(@alignCast(ptr));
         if (self.blobs.get(cid)) |blob| {
             const n = @min(buf.len, blob.len);
@@ -163,7 +165,8 @@ pub const Mem = struct {
         return error.NotFound;
     }
 
-    fn post(ptr: *anyopaque, data: []const u8) anyerror!CID {
+    fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!CID {
+        _ = io;
         const self: *Mem = @ptrCast(@alignCast(ptr));
         const cid = hash(data);
         const gop = try self.blobs.getOrPut(cid);
@@ -173,7 +176,8 @@ pub const Mem = struct {
         return cid;
     }
 
-    fn exists(ptr: *anyopaque, cids: []CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool {
+        _ = io;
         const self: *Mem = @ptrCast(@alignCast(ptr));
         for (cids) |cid| {
             if (!self.blobs.contains(cid)) return false;

@@ -8,7 +8,7 @@ pub const JobInfo = @import("job.zig").JobInfo;
 pub const JobCtx = @import("job.zig").JobCtx;
 pub const Pipeline = @import("pipeline.zig").Pipeline;
 pub const JobID = @import("job.zig").JobID;
-pub const RootJobID = @import("sys.zig").RootJobID;
+pub const FQJobID = @import("sys.zig").FQJobID;
 
 test {
     _ = @import("test.zig");

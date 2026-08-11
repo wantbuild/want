@@ -77,39 +77,39 @@ pub fn sizeOf(x: Type) u32 {
 }
 
 // post writes a mycelium Value to the store
-pub fn post(T: type, wo: stores.WO, x: T) !Ref {
-    const cid = try wo.post(std.mem.asBytes(&[_]T{x}));
+pub fn post(T: type, io: std.Io, wo: stores.WO, x: T) !Ref {
+    const cid = try wo.post(io, std.mem.asBytes(&[_]T{x}));
     return Ref{ .cid = cid };
 }
 
 // load retrieves a mycelium Value from the store.
-pub fn load(T: type, ro: stores.RO, ref: Ref) !T {
+pub fn load(T: type, io: std.Io, ro: stores.RO, ref: Ref) !T {
     var bytes: [@sizeOf(T)]u8 = undefined;
-    const n = try ro.get(ref.cid, &bytes);
+    const n = try ro.get(io, ref.cid, &bytes);
     if (n != @sizeOf(T)) return error.InvalidLoadSize;
     var out: T = undefined;
     @memcpy(std.mem.asBytes(&out), &bytes);
     return out;
 }
 
-pub fn makeAnyType(s: stores.WO, x: Type) !AnyType {
+pub fn makeAnyType(io: std.Io, s: stores.WO, x: Type) !AnyType {
     const ty_ref = switch (x) {
-        .Opaque => |v| try post(@TypeOf(v), s, v),
-        .Bit => |v| try post(@TypeOf(v), s, v),
-        .Array => |v| try post(@TypeOf(v), s, v),
-        .List => |v| try post(@TypeOf(v), s, v),
-        .Ref => |v| try post(@TypeOf(v), s, v),
-        .Sum => |v| try post(@TypeOf(v), s, v),
-        .Product => |v| try post(@TypeOf(v), s, v),
-        .Lazy => |v| try post(@TypeOf(v), s, v),
-        .Proc => |v| try post(@TypeOf(v), s, v),
-        .Port => |v| try post(@TypeOf(v), s, v),
-        .Distinct => |v| try post(@TypeOf(v), s, v),
-        .Fractal => |v| try post(@TypeOf(v), s, v),
-        .AnyProg => |v| try post(@TypeOf(v), s, v),
-        .AnyType => |v| try post(@TypeOf(v), s, v),
-        .AnyValue => |v| try post(@TypeOf(v), s, v),
-        .Type2 => |v| try post(@TypeOf(v), s, v),
+        .Opaque => |v| try post(@TypeOf(v), io, s, v),
+        .Bit => |v| try post(@TypeOf(v), io, s, v),
+        .Array => |v| try post(@TypeOf(v), io, s, v),
+        .List => |v| try post(@TypeOf(v), io, s, v),
+        .Ref => |v| try post(@TypeOf(v), io, s, v),
+        .Sum => |v| try post(@TypeOf(v), io, s, v),
+        .Product => |v| try post(@TypeOf(v), io, s, v),
+        .Lazy => |v| try post(@TypeOf(v), io, s, v),
+        .Proc => |v| try post(@TypeOf(v), io, s, v),
+        .Port => |v| try post(@TypeOf(v), io, s, v),
+        .Distinct => |v| try post(@TypeOf(v), io, s, v),
+        .Fractal => |v| try post(@TypeOf(v), io, s, v),
+        .AnyProg => |v| try post(@TypeOf(v), io, s, v),
+        .AnyType => |v| try post(@TypeOf(v), io, s, v),
+        .AnyValue => |v| try post(@TypeOf(v), io, s, v),
+        .Type2 => |v| try post(@TypeOf(v), io, s, v),
     };
 
     const ty_t2 = switch (x) {
@@ -137,7 +137,7 @@ pub fn makeAnyType(s: stores.WO, x: Type) !AnyType {
     };
 }
 
-pub fn makeAnyValue(comptime T: ?type, s: stores.WO, x: anytype) !AnyValue {
+pub fn makeAnyValue(comptime T: ?type, io: std.Io, s: stores.WO, x: anytype) !AnyValue {
     const U = if (T) |U| blk: {
         if (@TypeOf(x) != U) return error.InvalidValueType;
         break :blk U;
@@ -147,23 +147,23 @@ pub fn makeAnyValue(comptime T: ?type, s: stores.WO, x: anytype) !AnyValue {
         break :blk inferred;
     };
 
-    const mx = try marshal(U, s, x);
-    const value_ref = try post(typeOfMarshal(U), s, mx);
+    const mx = try marshal(U, io, s, x);
+    const value_ref = try post(typeOfMarshal(U), io, s, mx);
     const ty: Type = if (T == null)
         typeOf(x)
     else
         .{ .Type2 = comptime type2Of(typeOfMarshal(U)) };
-    return .{ .ref = value_ref, ._type = try makeAnyType(s, ty) };
+    return .{ .ref = value_ref, ._type = try makeAnyType(io, s, ty) };
 }
 
-pub fn makeAnyProg(wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
+pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
     var buf = std.ArrayList(u8).init(std.heap.page_allocator);
     defer buf.deinit();
 
     try buf.appendSlice(std.mem.asBytes(&data));
     try buf.appendSlice(std.mem.sliceAsBytes(nodes));
 
-    const ref_cid = try wo.post(buf.items);
+    const ref_cid = try wo.post(io, buf.items);
 
     return AnyProg{
         .ref = .{ .cid = ref_cid },
@@ -171,13 +171,13 @@ pub fn makeAnyProg(wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg
     };
 }
 
-pub fn unwrapAnyValue(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, val: AnyValue) !T {
+pub fn unwrapAnyValue(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, val: AnyValue) !T {
     const expected_type2 = comptime type2Of(typeOfMarshal(T));
     if (val._type.type2.code != expected_type2.code or val._type.type2.data != expected_type2.data) {
         return error.TypeMismatch;
     }
-    const mx = try load(typeOfMarshal(T), ro, val.ref);
-    return try unmarshal(T, allocator, ro, mx);
+    const mx = try load(typeOfMarshal(T), io, ro, val.ref);
+    return try unmarshal(T, allocator, io, ro, mx);
 }
 
 fn type2Of(comptime T: type) Type2 {
@@ -306,7 +306,7 @@ fn Sum(xs: anytype) type {
 // marshal returns a mycelium Value corresponding to the Zig value x.
 // This is a mapping, where the same rules as marshalType are applied.
 // post is used to write data to s.
-pub fn marshal(comptime T: type, s: stores.WO, x: T) !typeOfMarshal(T) {
+pub fn marshal(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshal(T) {
     return switch (@typeInfo(T)) {
         .int => |int_info| blk: {
             if (int_info.signedness != .unsigned) @compileError("marshal: only unsigned integers are supported");
@@ -320,7 +320,7 @@ pub fn marshal(comptime T: type, s: stores.WO, x: T) !typeOfMarshal(T) {
         .array => |arr_info| blk: {
             var out: typeOfMarshal(T) = undefined;
             for (0..arr_info.len) |i| {
-                out[i] = try marshal(arr_info.child, s, x[i]);
+                out[i] = try marshal(arr_info.child, io, s, x[i]);
             }
             break :blk out;
         },
@@ -328,7 +328,7 @@ pub fn marshal(comptime T: type, s: stores.WO, x: T) !typeOfMarshal(T) {
             if (typeOfMarshal(T) == T) break :blk x;
             var out: typeOfMarshal(T) = undefined;
             inline for (struct_info.fields) |field| {
-                @field(out, field.name) = try marshal(field.type, s, @field(x, field.name));
+                @field(out, field.name) = try marshal(field.type, io, s, @field(x, field.name));
             }
             break :blk out;
         },
@@ -340,7 +340,7 @@ pub fn marshal(comptime T: type, s: stores.WO, x: T) !typeOfMarshal(T) {
             const active = std.meta.activeTag(x);
             inline for (union_info.fields, 0..) |field, i| {
                 if (active == @field(Tag, field.name)) {
-                    const marshaled_value = try marshal(field.type, s, @field(x, field.name));
+                    const marshaled_value = try marshal(field.type, io, s, @field(x, field.name));
                     break :blk @unionInit(Marshaled, marshaled_fields[i].name, marshaled_value);
                 }
             }
@@ -349,17 +349,17 @@ pub fn marshal(comptime T: type, s: stores.WO, x: T) !typeOfMarshal(T) {
         .pointer => |ptr_info| blk: {
             if (ptr_info.size == .slice) {
                 if (ptr_info.child != u8) @compileError("marshal: only []u8 / []const u8 slices are supported");
-                break :blk try marshalString(s, x);
+                break :blk try marshalString(io, s, x);
             }
             if (ptr_info.size != .one) @compileError("marshal: only single-item pointers are supported");
-            const child_marshaled = try marshal(ptr_info.child, s, x.*);
-            break :blk try post(typeOfMarshal(ptr_info.child), s, child_marshaled);
+            const child_marshaled = try marshal(ptr_info.child, io, s, x.*);
+            break :blk try post(typeOfMarshal(ptr_info.child), io, s, child_marshaled);
         },
         else => @compileError("marshal: unsupported Zig type"),
     };
 }
 
-pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, x: typeOfMarshal(T)) !T {
+pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: typeOfMarshal(T)) !T {
     return switch (@typeInfo(T)) {
         .int => blk: {
             const int_info = @typeInfo(T).int;
@@ -373,7 +373,7 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, 
         .array => |arr_info| blk: {
             var out: T = undefined;
             for (0..arr_info.len) |i| {
-                out[i] = try unmarshal(arr_info.child, allocator, ro, x[i]);
+                out[i] = try unmarshal(arr_info.child, allocator, io, ro, x[i]);
             }
             break :blk out;
         },
@@ -381,7 +381,7 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, 
             if (typeOfMarshal(T) == T) break :blk x;
             var out: T = undefined;
             inline for (struct_info.fields) |field| {
-                @field(out, field.name) = try unmarshal(field.type, allocator, ro, @field(x, field.name));
+                @field(out, field.name) = try unmarshal(field.type, allocator, io, ro, @field(x, field.name));
             }
             break :blk out;
         },
@@ -394,7 +394,7 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, 
 
             inline for (union_info.fields, 0..) |field, i| {
                 if (active == @field(XTag, x_fields[i].name)) {
-                    const value = try unmarshal(field.type, allocator, ro, @field(x, x_fields[i].name));
+                    const value = try unmarshal(field.type, allocator, io, ro, @field(x, x_fields[i].name));
                     return @unionInit(T, field.name, value);
                 }
             }
@@ -405,13 +405,13 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, 
                 if (ptr_info.child != u8) @compileError("unmarshal: only []u8 / []const u8 slices are supported");
                 const out = try allocator.alloc(u8, x.len);
                 errdefer allocator.free(out);
-                _ = try readString(ro, x, out);
+                _ = try readString(io, ro, x, out);
                 break :blk out;
             }
 
             if (ptr_info.size != .one) @compileError("unmarshal: only single-item pointers are supported");
-            const marshaled_child = try load(typeOfMarshal(ptr_info.child), ro, x);
-            const child_value = try unmarshal(ptr_info.child, allocator, ro, marshaled_child);
+            const marshaled_child = try load(typeOfMarshal(ptr_info.child), io, ro, x);
+            const child_value = try unmarshal(ptr_info.child, allocator, io, ro, marshaled_child);
 
             const ptr = try allocator.create(ptr_info.child);
             ptr.* = child_value;
@@ -423,15 +423,15 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, ro: stores.RO, 
 
 // marshalString takes a slice of bytes and converts it to
 // the canonical String type in Mycelium: List[Array[Bit, 8]]
-fn marshalString(wo: stores.WO, str: []const u8) !List {
+fn marshalString(io: std.Io, wo: stores.WO, str: []const u8) !List {
     if (str.len > std.math.maxInt(u32)) return error.StringTooLong;
-    const cid = try wo.post(str);
+    const cid = try wo.post(io, str);
     return .{ .ref = .{ .cid = cid }, .len = @intCast(str.len) };
 }
 
-pub fn readString(ro: stores.RO, list: List, buf: []u8) !u32 {
+pub fn readString(io: std.Io, ro: stores.RO, list: List, buf: []u8) !u32 {
     if (list.len > buf.len) return error.BufferTooSmall;
-    const n = try ro.get(list.ref.cid, buf[0..list.len]);
+    const n = try ro.get(io, list.ref.cid, buf[0..list.len]);
     if (n != list.len) return error.InvalidStringLength;
     return n;
 }
@@ -443,4 +443,67 @@ pub fn assertType(x: type) type {
         @compileError(msg);
     }
     return x;
+}
+
+pub fn sync(comptime T: type, io: std.Io, ro: stores.RO, wo: stores.WO, value: T) !void {
+    if (T == Ref) {
+        var cids = [_]CID{value.cid};
+        if (!try wo.exists(io, &cids)) {
+            try stores.copy(io, ro, wo, value.cid);
+        }
+        return;
+    }
+    if (T == List) {
+        var cids = [_]CID{value.ref.cid};
+        if (!try wo.exists(io, &cids)) {
+            try stores.copy(io, ro, wo, value.ref.cid);
+        }
+        return;
+    }
+    if (T == AnyValue) {
+        try sync(AnyType, io, ro, wo, value._type);
+        var cids = [_]CID{value.ref.cid};
+        if (!try wo.exists(io, &cids)) {
+            try stores.copy(io, ro, wo, value.ref.cid);
+        }
+        return;
+    }
+    if (T == AnyType) {
+        var cids = [_]CID{value.ref.cid};
+        if (!try wo.exists(io, &cids)) {
+            try stores.copy(io, ro, wo, value.ref.cid);
+        }
+        return;
+    }
+    if (T == AnyProg) {
+        var cids = [_]CID{value.ref.cid};
+        if (!try wo.exists(io, &cids)) {
+            try stores.copy(io, ro, wo, value.ref.cid);
+        }
+        return;
+    }
+    if (T == Lazy) {
+        try sync(AnyProg, io, ro, wo, value.prog);
+        return;
+    }
+    if (T == Proc) {
+        try sync(AnyProg, io, ro, wo, value.prog);
+        return;
+    }
+
+    switch (@typeInfo(T)) {
+        .pointer => @compileError("sync: regular zig pointers are not allowed, use myc.Ref"),
+        .@"struct" => |s| {
+            inline for (s.fields) |field| {
+                try sync(field.type, io, ro, wo, @field(value, field.name));
+            }
+        },
+        .array => {
+            for (value) |elem| {
+                try sync(@TypeOf(elem), io, ro, wo, elem);
+            }
+        },
+        .int, .bool, .@"enum", .@"union", .void, .null => {},
+        else => @compileError("sync: unsupported type " ++ @typeName(T)),
+    }
 }

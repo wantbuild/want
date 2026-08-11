@@ -155,7 +155,7 @@ const myceliumIndex = !myc.marshalType([]WireIndex){};
 pub const MemFS = struct {
     entries: []const Entry,
 
-    pub fn marshal(self: MemFS, s: stores.WO) !myc.marshalType(Root) {
+    pub fn marshal(self: MemFS, io: std.Io, s: stores.WO) !myc.marshalType(Root) {
         var root_idx: ?WireIndex = null;
         const buf: [stores.MAX_BLOB_SIZE / myc.size_of(Root)]u8 = .{};
         const alloc = std.heap.FixedBufferAllocator.init(buf);
@@ -167,7 +167,7 @@ pub const MemFS = struct {
         if (root_idx == null) {
             root_idx = .{WireEntry};
         }
-        return myc.marshal(myc.marshalType(WireIndex), s, root_idx);
+        return myc.marshal(myc.marshalType(WireIndex), io, s, root_idx);
     }
 
     pub fn print(self: MemFS, writer: *std.Io.Writer) !void {
@@ -321,7 +321,7 @@ pub const Root = packed struct {
     idx: MIndex,
     first: myc.List,
 
-    pub fn marshal(self: Root, s: stores.WO) myc.marshalType(Root) {
-        return myc.marshal(Root, s, self);
+    pub fn marshal(self: Root, io: std.Io, s: stores.WO) myc.marshalType(Root) {
+        return myc.marshal(Root, io, s, self);
     }
 };

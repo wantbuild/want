@@ -31,7 +31,8 @@ const Task = union(enum) {
 };
 
 // unmarshalTask
-pub fn unmarshalTask(s: stores.RO, x: sys.Task) !Task {
+pub fn unmarshalTask(io: std.Io, s: stores.RO, x: sys.Task) !Task {
+    _ = io;
     _ = x;
     _ = s;
 }
