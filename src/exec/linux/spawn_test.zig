@@ -12,7 +12,7 @@ test "spawn runs payload in shim container" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
@@ -30,10 +30,14 @@ test "spawn runs payload in shim container" {
         .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
     };
     const networks = [_]linux_cfg.NetworkConfig{};
+    var tmpRoot = std.testing.tmpDir(.{ .iterate = true });
+    defer tmpRoot.cleanup();
+
     const cfg = spawn_mod.SpawnConfig{
         .binary = payload_binary,
         .args = argv[0..],
         .env = &.{},
+        .root = tmpRoot.dir,
         .mounts = mounts[0..],
         .network = networks[0..],
         .stdin = .inherit,
@@ -60,7 +64,7 @@ test "spawn combinations" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    var tmp = std.testing.tmpDir(.{});
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
@@ -104,11 +108,15 @@ test "spawn combinations" {
     };
 
     for (scenarios) |scenario| {
+        var rootfs = std.testing.tmpDir(.{ .iterate = true });
+        defer rootfs.cleanup();
+
         var argv = [_][]const u8{ "payload", scenario.arg };
         const cfg = spawn_mod.SpawnConfig{
             .binary = payload_binary,
             .args = argv[0..],
             .env = &.{},
+            .root = rootfs.dir,
             .mounts = scenario.mounts,
             .network = &.{},
             .stdin = .inherit,
@@ -125,6 +133,46 @@ test "spawn combinations" {
             },
             else => return error.Unexpected,
         }
+    }
+}
+
+test "spawn rejects non-empty working directory" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "nonempty.txt", .data = "nope" });
+
+    const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
+    defer alloc.free(tmp_abs);
+
+    var argv = [_][]const u8{ "payload", "/dev/null" };
+    const cfg = spawn_mod.SpawnConfig{
+        .binary = payload_binary,
+        .args = argv[0..],
+        .env = &.{},
+        .root = tmp.dir,
+        .mounts = &.{},
+        .network = &.{},
+        .stdin = .closed,
+        .stdout = .closed,
+        .stderr = .closed,
+    };
+
+    var child = try spawn_mod.spawn(io, alloc, cfg);
+    const term = child.wait(io) catch |err| {
+        switch (err) {
+            error.Unexpected => return,
+            else => return err,
+        }
+    };
+    switch (term) {
+        .exited => |code| try std.testing.expect(code != 0),
+        .signal => {},
+        else => return error.Unexpected,
     }
 }
 

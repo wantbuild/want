@@ -16,6 +16,9 @@ pub const SpawnConfig = struct {
     binary: []const u8,
     args: []const []const u8,
     env: []const []const u8,
+    /// root is where the containers rootfs will go.
+    /// it must be empty, when the shim reads it.
+    root: std.Io.Dir,
     mounts: []const config.MountConfig,
     network: []const config.NetworkConfig,
     stdin: FDConfig,
@@ -60,6 +63,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     const argv = [_][]const u8{ shim_path, json_buf.written() };
     return std.process.spawn(io, .{
         .argv = argv[0..],
+        .cwd = .{ .dir = cfg.root },
         .stdin = switch (cfg.stdin) {
             .inherit => .inherit,
             .closed => .close,

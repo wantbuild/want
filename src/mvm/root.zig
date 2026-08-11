@@ -4,5 +4,7 @@ pub const checkProg = @import("checks.zig").checkProg;
 pub const analyze = @import("checks.zig").analyze;
 
 test {
+    const std = @import("std");
+    std.testing.refAllDecls(@This());
     _ = @import("vm_test.zig");
 }

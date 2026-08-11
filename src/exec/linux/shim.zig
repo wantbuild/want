@@ -11,12 +11,28 @@ const MountConfig = config.MountConfig;
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const io = init.io;
+
+    checkWorkingDirEmpty(io) catch |e| {
+        std.debug.print("ERROR: working directory is not empty: {}\n", .{e});
+        return e;
+    };
+
     const args = try init.minimal.args.toSlice(alloc);
     if (args.len < 2) return error.InvalidArguments;
 
     const parsed = try std.json.parseFromSlice(ContainerConfig, alloc, args[1], .{});
     const cfg = parsed.value;
     try enterContainer(io, alloc, cfg);
+}
+
+fn checkWorkingDirEmpty(io: std.Io) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    var iter = dir.iterate();
+    if (try iter.next(io)) |ent| {
+        std.debug.print("found: {s}\n", .{ent.name});
+        return error.WorkingDirectoryNotEmpty;
+    }
 }
 
 pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
@@ -40,11 +56,7 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
 
     try closeExtraFds(io, cfg);
 
-    var rand_suffix: u64 = undefined;
-    io.random(std.mem.asBytes(&rand_suffix));
-    var root_buf: [128]u8 = undefined;
-    const root = try std.fmt.bufPrint(&root_buf, "/tmp/want-shim-{d}-{d}", .{ linux.getpid(), rand_suffix });
-
+    const root = ".";
     try mountRootfsForConfig(io, alloc, root, cfg.mounts);
 
     try enterRoot(root);

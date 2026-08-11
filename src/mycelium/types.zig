@@ -113,6 +113,7 @@ pub const Type = union(enum) {
     Opaque,
     Bit: BitType,
     Array: ArrayType,
+    Prog: ProgType,
     List: ListType,
     Ref: RefType,
     Sum: SumType,
@@ -137,6 +138,10 @@ pub const BitType = packed struct {};
 pub const ArrayType = packed struct {
     elem: AnyType,
     n: u32,
+};
+
+pub const ProgType = packed struct {
+    len: u32,
 };
 
 // Ref is a reference to a Value in the store

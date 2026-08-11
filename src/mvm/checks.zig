@@ -21,7 +21,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .DATA => ctx.data orelse return error.MissingDataContext,
             },
             .i1 => |inst| switch (inst.op) {
-                .IDENTITY => try resolveType(infos, i, inst.args[0]),
+                .IDENTITY => try resolveType(infos, i, inst.arg0),
                 .UNCRAFT => Type.Opaque, // TODO
                 .UNITE => Type.Opaque, // TODO
             },
@@ -31,8 +31,8 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .SLOT => Type.Opaque, // TODO
                 .FIELD => Type.Opaque, // TODO
                 .APPLY => blk: {
-                    const proc_type = try resolveType(infos, i, inst.args[0]);
-                    const input_type = try resolveType(infos, i, inst.args[1]);
+                    const proc_type = try resolveType(infos, i, inst.arg0);
+                    const input_type = try resolveType(infos, i, inst.arg1);
                     _ = input_type; // we might want to check it against proc_type.in
                     if (proc_type == .Proc) {
                         break :blk proc_type.Proc.out.*;
@@ -40,7 +40,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     return error.TypeMismatch;
                 },
                 .EVAL => blk: {
-                    const lazy_type = try resolveType(infos, i, inst.args[0]);
+                    const lazy_type = try resolveType(infos, i, inst.arg0);
                     if (lazy_type == .Lazy) {
                         break :blk lazy_type.Lazy.out.*;
                     }

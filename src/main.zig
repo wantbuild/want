@@ -138,10 +138,13 @@ fn execCommand(alloc: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
     env_args[0] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
     env_args[1] = "TERM=xterm-256color";
 
+    const rootfs = try std.Io.Dir.cwd().createDirPathOpen(io, "/tmp/want-exec", .{});
+
     const cfg = SpawnConfig{
         .binary = binary,
         .args = exec_args,
         .env = env[0..],
+        .root = rootfs,
         .mounts = mounts[0..],
         .network = &.{},
         .stdin = .inherit,

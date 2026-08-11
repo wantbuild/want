@@ -19,7 +19,7 @@ pub const Proc = types.Proc;
 pub const AnyProg = types.AnyProg;
 pub const AnyType = types.AnyType;
 pub const AnyValue = types.AnyValue;
-pub const Program = types.Prog;
+pub const Program = types.ProgType;
 pub const ProgBuilder = isa.ProgBuilder;
 
 // Value is a marker namespace for APIs that require mycelium values.
@@ -71,9 +71,9 @@ pub fn Product(xs: anytype) type {
 /// the type must be a mycelium type.
 pub fn sizeOf(x: Type) u32 {
     switch (x) {
-        x.Bit => 1,
+        .Bit => return 1,
+        else => unreachable,
     }
-    return 0;
 }
 
 // post writes a mycelium Value to the store
@@ -97,6 +97,7 @@ pub fn makeAnyType(io: std.Io, s: stores.WO, x: Type) !AnyType {
         .Opaque => |v| try post(@TypeOf(v), io, s, v),
         .Bit => |v| try post(@TypeOf(v), io, s, v),
         .Array => |v| try post(@TypeOf(v), io, s, v),
+        .Prog => |v| try post(@TypeOf(v), io, s, v),
         .List => |v| try post(@TypeOf(v), io, s, v),
         .Ref => |v| try post(@TypeOf(v), io, s, v),
         .Sum => |v| try post(@TypeOf(v), io, s, v),
@@ -116,6 +117,7 @@ pub fn makeAnyType(io: std.Io, s: stores.WO, x: Type) !AnyType {
         .Opaque => Type2.Opaque(),
         .Bit => Type2.Bit(),
         .Array => Type2.Array(),
+        .Prog => Type2.Prog(),
         .List => Type2.List(),
         .Ref => Type2.Ref(),
         .Sum => |v| Type2.Sum(@intCast(v.len)),
@@ -157,11 +159,11 @@ pub fn makeAnyValue(comptime T: ?type, io: std.Io, s: stores.WO, x: anytype) !An
 }
 
 pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
-    var buf = std.ArrayList(u8).init(std.heap.page_allocator);
-    defer buf.deinit();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(std.heap.page_allocator);
 
-    try buf.appendSlice(std.mem.asBytes(&data));
-    try buf.appendSlice(std.mem.sliceAsBytes(nodes));
+    try buf.appendSlice(std.heap.page_allocator, std.mem.asBytes(&data));
+    try buf.appendSlice(std.heap.page_allocator, std.mem.sliceAsBytes(nodes));
 
     const ref_cid = try wo.post(io, buf.items);
 
@@ -506,4 +508,9 @@ pub fn sync(comptime T: type, io: std.Io, ro: stores.RO, wo: stores.WO, value: T
         .int, .bool, .@"enum", .@"union", .void, .null => {},
         else => @compileError("sync: unsupported type " ++ @typeName(T)),
     }
+}
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("mycelium_test.zig");
 }

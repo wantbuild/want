@@ -142,7 +142,7 @@ pub const VM = struct {
                 },
             },
             .i1 => |inst| switch (inst.op) {
-                .IDENTITY => try self.resolveNode(results, i, inst.args[0]),
+                .IDENTITY => try self.resolveNode(results, i, inst.arg0),
                 .UNCRAFT => error.NotImplemented,
                 .UNITE => error.NotImplemented,
             },
@@ -152,8 +152,8 @@ pub const VM = struct {
                 .SLOT => error.NotImplemented,
                 .FIELD => error.NotImplemented,
                 .apply => {
-                    const proc_val = try self.resolveNode(results, i, inst.args[0]);
-                    const input_val = try self.resolveNode(results, i, inst.args[1]);
+                    const proc_val = try self.resolveNode(results, i, inst.arg0);
+                    const input_val = try self.resolveNode(results, i, inst.arg1);
                     if (proc_val._type.type2.code != .Proc) return error.TypeMismatch;
                     if (proc_val.data.len != @sizeOf(myc.Proc)) return error.InvalidDataLength;
                     var proc: myc.Proc = undefined;
@@ -166,7 +166,7 @@ pub const VM = struct {
                     return try self.loadAnyValue(res_any);
                 },
                 .eval => {
-                    const lazy_val = try self.resolveNode(results, i, inst.args[0]);
+                    const lazy_val = try self.resolveNode(results, i, inst.arg0);
                     if (lazy_val._type.type2.code != .Lazy) return error.TypeMismatch;
                     if (lazy_val.data.len != @sizeOf(myc.Lazy)) return error.InvalidDataLength;
                     var lazy: myc.Lazy = undefined;

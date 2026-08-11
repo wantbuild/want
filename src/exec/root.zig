@@ -26,4 +26,6 @@ fn buildExecutorsType(comptime modules: []const ExecImpl) type {
 
 test {
     _ = @import("wasm/wasm.zig");
+    _ = @import("linux/linux.zig");
+    _ = @import("mvm/mvm.zig");
 }

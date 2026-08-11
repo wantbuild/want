@@ -5,8 +5,8 @@ const myc = @import("mycelium");
 
 pub const MountConfig = @import("config.zig").MountConfig;
 pub const NetworkConfig = @import("config.zig").NetworkConfig;
-pub const SpawnConfig = @import("config.zig").SpawnConfig;
 pub const ContainerConfig = @import("config.zig").ContainerConfig;
+pub const SpawnConfig = @import("spawn.zig").SpawnConfig;
 
 pub const Executor = struct {
     pub fn init() Executor {
@@ -35,4 +35,10 @@ pub fn unmarshalTask(io: std.Io, s: stores.RO, x: sys.Task) !Task {
     _ = io;
     _ = x;
     _ = s;
+    unreachable;
+}
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("spawn_test.zig");
 }

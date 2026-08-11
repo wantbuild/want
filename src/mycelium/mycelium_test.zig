@@ -1,5 +1,5 @@
 const std = @import("std");
-const mycelium = @import("mycelium");
+const mycelium = @import("mycelium.zig");
 const stores = @import("stores");
 
 const PackedPair = packed struct {

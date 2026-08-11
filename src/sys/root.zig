@@ -11,5 +11,7 @@ pub const JobID = @import("job.zig").JobID;
 pub const FQJobID = @import("sys.zig").FQJobID;
 
 test {
+    const std = @import("std");
+    std.testing.refAllDecls(@This());
     _ = @import("test.zig");
 }
