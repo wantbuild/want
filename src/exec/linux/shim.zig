@@ -1,7 +1,9 @@
 const std = @import("std");
 const linux = std.os.linux;
+const config = @import("config.zig");
 
-const ContainerConfig = @import("config.zig").ContainerConfig;
+const ContainerConfig = config.ContainerConfig;
+const MountConfig = config.MountConfig;
 
 // this is the entrypoint for the container shim, that set's up
 // namespaces and then execs the user process.
@@ -14,7 +16,10 @@ pub fn main(init: std.process.Init) !void {
 
     const parsed = try std.json.parseFromSlice(ContainerConfig, alloc, args[1], .{});
     const cfg = parsed.value;
+    try enterContainer(io, alloc, cfg);
+}
 
+pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     try setupNamespaces(io);
 
     const pid = linux.fork();
@@ -39,13 +44,27 @@ pub fn main(init: std.process.Init) !void {
     io.random(std.mem.asBytes(&rand_suffix));
     var root_buf: [128]u8 = undefined;
     const root = try std.fmt.bufPrint(&root_buf, "/tmp/want-shim-{d}-{d}", .{ linux.getpid(), rand_suffix });
-    
-    try mountRootfsForConfig(io, alloc, root, cfg);
-    
+
+    try mountRootfsForConfig(io, alloc, root, cfg.mounts);
+
     try enterRoot(root);
+    // now mount everything that needs to be after the container.
+    try applyMountsAfterEnter(io, alloc, cfg.mounts);
+    try setHostname("");
 
     try execFromFd(alloc, cfg);
     unreachable;
+}
+
+pub fn setHostname(hostname: []const u8) !void {
+    const rc = linux.syscall2(
+        .sethostname,
+        @intFromPtr(hostname.ptr),
+        hostname.len,
+    );
+
+    if (linux.errno(rc) != .SUCCESS)
+        return error.SetHostnameFailed;
 }
 
 pub fn setupNamespaces(io: std.Io) !void {
@@ -57,10 +76,10 @@ pub fn setupNamespaces(io: std.Io) !void {
     try unshareRemainingNamespaces();
 }
 
-pub fn mountRootfsForConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, cfg: ContainerConfig) !void {
+pub fn mountRootfsForConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, mounts: []const MountConfig) !void {
     try std.Io.Dir.cwd().createDirPath(io, root);
     try mountTmpfsRoot(root);
-    try mountContainerConfig(io, alloc, root, cfg);
+    try applyMountConfigsBeforeEnter(io, alloc, root, mounts);
 }
 
 fn unshareUserNamespace() !void {
@@ -100,8 +119,8 @@ fn mountTmpfsRoot(root: []const u8) !void {
     try mountRaw(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, null);
 }
 
-fn mountContainerConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, cfg: ContainerConfig) !void {
-    for (cfg.mounts) |mount_cfg| {
+fn applyMountConfigsBeforeEnter(io: std.Io, alloc: std.mem.Allocator, root: []const u8, mounts: []const MountConfig) !void {
+    for (mounts) |mount_cfg| {
         try validateDestination(mount_cfg.dst);
 
         const dst_in_root = try std.mem.concat(alloc, u8, &.{ root, mount_cfg.dst });
@@ -115,18 +134,54 @@ fn mountContainerConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, 
             .host_ro => |src| {
                 try prepareMountTarget(io, src, dst_in_root);
                 try mountRaw(src, dst_in_root, null, linux.MS.BIND, null);
-                try mountRaw(null, dst_in_root, null, linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC, null);
+                try mountRaw(null, dst_in_root, null, linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY, null);
             },
             .tmpfs => |tmpfs_cfg| {
                 try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
                 var size_buf: [64]u8 = undefined;
-                const size_str = try std.fmt.bufPrint(&size_buf, "size={d}", .{tmpfs_cfg.max_size});
+                const size_str = try std.fmt.bufPrint(&size_buf, "size={d},mode=755", .{tmpfs_cfg.max_size});
                 try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, size_str);
             },
+            else => {},
+        }
+    }
+}
+
+fn applyMountsAfterEnter(io: std.Io, _: std.mem.Allocator, mounts: []const MountConfig) !void {
+    for (mounts) |mount_cfg| {
+        try validateDestination(mount_cfg.dst);
+        const dst = mount_cfg.dst;
+        switch (mount_cfg.src) {
             .procfs => {
-                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
-                try mountRaw("proc", dst_in_root, "proc", 0, null);
+                try std.Io.Dir.cwd().createDirPath(io, mount_cfg.dst);
+                try mountRaw("proc", mount_cfg.dst, "proc", 0, null);
             },
+            .sysfs => {
+                try std.Io.Dir.cwd().createDirPath(io, mount_cfg.dst);
+                try mountRaw("", mount_cfg.dst, "sysfs", 0, null);
+            },
+            .cgroup2fs => {
+                try std.Io.Dir.cwd().createDirPath(io, mount_cfg.dst);
+                try mountRaw("", mount_cfg.dst, "cgroup2", 0, null);
+            },
+            .devpts => {
+                try std.Io.Dir.cwd().createDirPath(io, dst);
+                try mountRaw("", dst, "devpts", 0, "newinstance,ptmxmode=0666");
+            },
+            .devtmpfs => {
+                try std.Io.Dir.cwd().createDirPath(io, dst);
+                try mountRaw("", dst, "devtmpfs", 0, "mode=755");
+            },
+            .symlink => |target| {
+                const parent = std.fs.path.dirname(dst) orelse return error.InvalidMountDestination;
+                try std.Io.Dir.cwd().createDirPath(io, parent);
+                const target_z = try std.heap.page_allocator.dupeZ(u8, target);
+                defer std.heap.page_allocator.free(target_z);
+                const dst_z = try std.heap.page_allocator.dupeZ(u8, dst);
+                defer std.heap.page_allocator.free(dst_z);
+                try checkSyscall(linux.symlink(target_z.ptr, dst_z.ptr));
+            },
+            else => {},
         }
     }
 }

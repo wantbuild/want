@@ -80,6 +80,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = false,
             .link_libcpp = false,
             .pic = true,
+            .error_tracing = true,
         }),
     });
 

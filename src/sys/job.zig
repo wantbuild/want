@@ -4,7 +4,7 @@ const myc = @import("mycelium");
 const stores = @import("stores");
 
 // Task is a well-defined unit of work.
-pub const Task = struct {
+pub const Task = packed struct {
     op_name: myc.List,
     input: myc.AnyValue,
 };
@@ -191,7 +191,7 @@ pub const JobCtx = struct {
 
     pub fn yield_jobs(self: *JobCtx, watching: []const JobID, changed: []u1) !void {
         if (watching.len != changed.len) return error.InvalidArgs;
-        
+
         while (true) {
             var any_changed = false;
             for (watching, 0..) |id, i| {
@@ -208,9 +208,9 @@ pub const JobCtx = struct {
                 }
             }
             if (any_changed) break;
-            
+
             // Wait for a short while before polling again if nothing has changed.
-            // Ideally we'd yield the thread or use an evented system, but a simple 
+            // Ideally we'd yield the thread or use an evented system, but a simple
             // sleep is okay for the abstraction as long as we wait for the job system.
             sleepMs(10);
         }

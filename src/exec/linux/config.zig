@@ -5,6 +5,11 @@ pub const MountConfig = struct {
         host_ro: []const u8,
         tmpfs: TmpFSConfig,
         procfs,
+        sysfs,
+        cgroup2fs,
+        devpts,
+        devtmpfs,
+        symlink: []const u8,
     },
 };
 
@@ -31,8 +36,8 @@ pub const ContainerConfig = struct {
     /// args are the arguments passed to the program.
     /// they are exact, if you want the first arg to be path of the program, then you
     /// must provide thaat here.
-    args: [][]const u8,
-    env: [][]const u8,
+    args: []const []const u8,
+    env: []const []const u8,
     mounts: []const MountConfig,
     network: []const NetworkConfig,
     /// fds are the file descriptors that are passed to the container.

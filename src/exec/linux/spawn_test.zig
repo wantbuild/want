@@ -36,6 +36,9 @@ test "spawn runs payload in shim container" {
         .env = &.{},
         .mounts = mounts[0..],
         .network = networks[0..],
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
     };
 
     var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -91,8 +94,8 @@ test "spawn combinations" {
             .name = "dev tmpfs with ro null and zero",
             .mounts = &.{
                 .{ .dst = "/dev", .src = .{ .tmpfs = .{ .max_size = 1024 * 1024 } } },
-                .{ .dst = "/dev/null", .src = .{ .host_ro = "/dev/null" } },
-                .{ .dst = "/dev/zero", .src = .{ .host_ro = "/dev/zero" } },
+                .{ .dst = "/dev/null", .src = .{ .host_rw = "/dev/null" } },
+                .{ .dst = "/dev/zero", .src = .{ .host_rw = "/dev/zero" } },
                 .{ .dst = "/my-tmp", .src = .{ .tmpfs = .{ .max_size = 1024 * 1024 } } },
                 .{ .dst = "/rw", .src = .{ .host_rw = tmp_abs } },
             },
@@ -108,6 +111,9 @@ test "spawn combinations" {
             .env = &.{},
             .mounts = scenario.mounts,
             .network = &.{},
+            .stdin = .inherit,
+            .stdout = .inherit,
+            .stderr = .inherit,
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);

@@ -6,12 +6,21 @@ const ContainerConfig = config.ContainerConfig;
 
 const shim_binary = @embedFile("../../embedded/want-shim");
 
+pub const FDConfig = enum {
+    /// inherit the corresponding file descriptor from this process.
+    inherit,
+    closed,
+};
+
 pub const SpawnConfig = struct {
     binary: []const u8,
-    args: [][]const u8,
-    env: [][]const u8,
+    args: []const []const u8,
+    env: []const []const u8,
     mounts: []const config.MountConfig,
     network: []const config.NetworkConfig,
+    stdin: FDConfig,
+    stdout: FDConfig,
+    stderr: FDConfig,
 };
 
 pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.process.Child {
@@ -51,9 +60,18 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     const argv = [_][]const u8{ shim_path, json_buf.written() };
     return std.process.spawn(io, .{
         .argv = argv[0..],
-        .stdin = .inherit,
-        .stdout = .inherit,
-        .stderr = .inherit,
+        .stdin = switch (cfg.stdin) {
+            .inherit => .inherit,
+            .closed => .close,
+        },
+        .stdout = switch (cfg.stdout) {
+            .inherit => .inherit,
+            .closed => .close,
+        },
+        .stderr = switch (cfg.stderr) {
+            .inherit => .inherit,
+            .closed => .close,
+        },
     });
 }
 

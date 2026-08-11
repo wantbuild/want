@@ -70,7 +70,7 @@ fn runScenario() !void {
         .fds = &.{},
     };
 
-    try shim.mountRootfsForConfig(io, alloc, rootfs, cfg);
+    try shim.mountRootfsForConfig(io, alloc, rootfs, cfg.mounts);
     defer umountDetached(rootfs);
 
     const rw_file = try std.mem.concat(alloc, u8, &.{ rootfs, "/rw/rw.txt" });
