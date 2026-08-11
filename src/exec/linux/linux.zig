@@ -5,6 +5,7 @@ const myc = @import("mycelium");
 
 pub const MountConfig = @import("config.zig").MountConfig;
 pub const NetworkConfig = @import("config.zig").NetworkConfig;
+pub const SpawnConfig = @import("config.zig").SpawnConfig;
 pub const ContainerConfig = @import("config.zig").ContainerConfig;
 
 pub const Executor = struct {

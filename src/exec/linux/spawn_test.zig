@@ -30,17 +30,15 @@ test "spawn runs payload in shim container" {
         .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
     };
     const networks = [_]linux_cfg.NetworkConfig{};
-    const cfg = linux_cfg.ContainerConfig{
+    const cfg = spawn_mod.SpawnConfig{
+        .binary = payload_binary,
         .args = argv[0..],
         .env = &.{},
         .mounts = mounts[0..],
         .network = networks[0..],
     };
 
-    var child = spawn_mod.spawn(io, alloc, cfg, payload_binary) catch |err| switch (err) {
-        error.PermissionDenied, error.AccessDenied => return error.SkipZigTest,
-        else => return err,
-    };
+    var child = try spawn_mod.spawn(io, alloc, cfg);
 
     const term = try child.wait(io);
     switch (term) {
@@ -51,6 +49,82 @@ test "spawn runs payload in shim container" {
     var out_buf: [64]u8 = undefined;
     const written = try std.Io.Dir.cwd().readFile(io, out_file, &out_buf);
     try std.testing.expectEqualStrings("spawn-ok\n", written);
+}
+
+test "spawn combinations" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
+    defer alloc.free(tmp_abs);
+
+    const Scenario = struct {
+        name: []const u8,
+        mounts: []const linux_cfg.MountConfig,
+        arg: []const u8,
+    };
+
+    const scenarios = [_]Scenario{
+        .{
+            .name = "tmpfs",
+            .mounts = &.{
+                .{ .dst = "/my-tmp", .src = .{ .tmpfs = .{ .max_size = 1024 * 1024 } } },
+                .{ .dst = "/rw", .src = .{ .host_rw = tmp_abs } },
+            },
+            .arg = "/my-tmp/spawn.txt",
+        },
+        .{
+            .name = "procfs",
+            .mounts = &.{
+                .{ .dst = "/proc", .src = .procfs },
+                .{ .dst = "/my-tmp", .src = .{ .tmpfs = .{ .max_size = 1024 * 1024 } } },
+                .{ .dst = "/rw", .src = .{ .host_rw = tmp_abs } },
+            },
+            .arg = "/my-tmp/spawn.txt",
+        },
+        .{
+            .name = "dev tmpfs with ro null and zero",
+            .mounts = &.{
+                .{ .dst = "/dev", .src = .{ .tmpfs = .{ .max_size = 1024 * 1024 } } },
+                .{ .dst = "/dev/null", .src = .{ .host_ro = "/dev/null" } },
+                .{ .dst = "/dev/zero", .src = .{ .host_ro = "/dev/zero" } },
+                .{ .dst = "/my-tmp", .src = .{ .tmpfs = .{ .max_size = 1024 * 1024 } } },
+                .{ .dst = "/rw", .src = .{ .host_rw = tmp_abs } },
+            },
+            .arg = "/my-tmp/spawn.txt",
+        },
+    };
+
+    for (scenarios) |scenario| {
+        var argv = [_][]const u8{ "payload", scenario.arg };
+        const cfg = spawn_mod.SpawnConfig{
+            .binary = payload_binary,
+            .args = argv[0..],
+            .env = &.{},
+            .mounts = scenario.mounts,
+            .network = &.{},
+        };
+
+        var child = try spawn_mod.spawn(io, alloc, cfg);
+
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| {
+                try std.testing.expectEqual(@as(u8, 0), code);
+            },
+            else => return error.Unexpected,
+        }
+    }
+}
+
+fn createFileAt(io: std.Io, path: []const u8) !void {
+    var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .read = true });
+    file.close(io);
 }
 
 fn tmpDirAbsolute(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {

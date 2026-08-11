@@ -1,17 +1,42 @@
 const std = @import("std");
 const linux = std.os.linux;
+const config = @import("config.zig");
 
-const ContainerConfig = @import("config.zig").ContainerConfig;
+const ContainerConfig = config.ContainerConfig;
 
 const shim_binary = @embedFile("../../embedded/want-shim");
-const payload_exec_fd: i32 = 4;
 
-pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig, binary: []const u8) !std.process.Child {
-    const payload_fd = try createExecutableMemfd("want-payload", binary);
+pub const SpawnConfig = struct {
+    binary: []const u8,
+    args: [][]const u8,
+    env: [][]const u8,
+    mounts: []const config.MountConfig,
+    network: []const config.NetworkConfig,
+};
+
+pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.process.Child {
+    const payload_fd = try createExecutableMemfd("want-payload", cfg.binary);
     errdefer closeFd(payload_fd);
 
-    const restore_fd4 = try replaceFd4(payload_fd);
-    defer restore_fd4.restore();
+    const target_fd: i32 = 4;
+    const restore_fd = try replaceFd(payload_fd, target_fd);
+    defer restore_fd.restore();
+
+    const container_cfg = ContainerConfig{
+        .main = @intCast(target_fd),
+        .args = cfg.args,
+        .env = cfg.env,
+        .mounts = cfg.mounts,
+        .network = cfg.network,
+        .fds = &.{},
+    };
+
+    for (container_cfg.fds) |fd_cfg| {
+        const flags = linux.fcntl(@intCast(fd_cfg.fd), linux.F.GETFD, 0);
+        if (std.posix.errno(flags) == .SUCCESS) {
+            _ = linux.fcntl(@intCast(fd_cfg.fd), linux.F.SETFD, flags & ~@as(usize, linux.FD_CLOEXEC));
+        }
+    }
 
     const shim_fd = try createExecutableMemfd("want-shim", shim_binary);
     defer closeFd(shim_fd);
@@ -21,7 +46,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig, binary:
 
     var json_buf: std.Io.Writer.Allocating = .init(alloc);
     defer json_buf.deinit();
-    try std.json.Stringify.value(cfg, .{}, &json_buf.writer);
+    try std.json.Stringify.value(container_cfg, .{}, &json_buf.writer);
 
     const argv = [_][]const u8{ shim_path, json_buf.written() };
     return std.process.spawn(io, .{
@@ -35,24 +60,25 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig, binary:
 const FdRestore = struct {
     had_old: bool,
     backup_fd: i32,
+    target_fd: i32,
 
     fn restore(self: FdRestore) void {
         if (self.had_old) {
-            _ = linux.dup3(self.backup_fd, payload_exec_fd, 0);
+            _ = linux.dup3(self.backup_fd, self.target_fd, 0);
             closeFd(self.backup_fd);
             return;
         }
-        closeFd(payload_exec_fd);
+        closeFd(self.target_fd);
     }
 };
 
-fn replaceFd4(payload_fd: i32) !FdRestore {
-    if (payload_fd == payload_exec_fd) {
-        return .{ .had_old = false, .backup_fd = -1 };
+fn replaceFd(payload_fd: i32, target_fd: i32) !FdRestore {
+    if (payload_fd == target_fd) {
+        return .{ .had_old = false, .backup_fd = -1, .target_fd = target_fd };
     }
 
     const backup_fd: i32 = backup: {
-        const rc = linux.dup(payload_exec_fd);
+        const rc = linux.dup(target_fd);
         switch (std.posix.errno(rc)) {
             .SUCCESS => break :backup @intCast(rc),
             .BADF => break :backup -1,
@@ -60,12 +86,13 @@ fn replaceFd4(payload_fd: i32) !FdRestore {
         }
     };
 
-    try checkSyscall(linux.dup3(payload_fd, payload_exec_fd, 0));
+    try checkSyscall(linux.dup3(payload_fd, target_fd, 0));
     closeFd(payload_fd);
 
     return .{
         .had_old = backup_fd != -1,
         .backup_fd = backup_fd,
+        .target_fd = target_fd,
     };
 }
 

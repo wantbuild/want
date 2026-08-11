@@ -54,10 +54,7 @@ fn runScenario() !void {
     const rootfs = try std.mem.concat(alloc, u8, &.{ tmp_abs, "/rootfs" });
     defer alloc.free(rootfs);
 
-    shim.setupNamespaces(io) catch |err| switch (err) {
-        error.PermissionDenied, error.AccessDenied => return error.SkipZigTest,
-        else => return err,
-    };
+    try shim.setupNamespaces(io);
 
     const mounts = [_]linux_cfg.MountConfig{
         .{ .dst = "/rw", .src = .{ .host_rw = rw_src } },
@@ -65,10 +62,12 @@ fn runScenario() !void {
     };
     const networks = [_]linux_cfg.NetworkConfig{};
     const cfg = linux_cfg.ContainerConfig{
+        .main = 4,
         .args = &.{},
         .env = &.{},
         .mounts = mounts[0..],
         .network = networks[0..],
+        .fds = &.{},
     };
 
     try shim.mountRootfsForConfig(io, alloc, rootfs, cfg);

@@ -5,7 +5,6 @@ const ContainerConfig = @import("config.zig").ContainerConfig;
 
 // this is the entrypoint for the container shim, that set's up
 // namespaces and then execs the user process.
-// fd 4 (after stderr) should be a memfd containing the ELF to exec.
 // args[1] should be valid JSON containiner the container config
 pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
@@ -18,11 +17,31 @@ pub fn main(init: std.process.Init) !void {
 
     try setupNamespaces(io);
 
+    const pid = linux.fork();
+    switch (std.posix.errno(pid)) {
+        .SUCCESS => {
+            const child_pid: linux.pid_t = @intCast(pid);
+            if (child_pid > 0) {
+                var status: u32 = 0;
+                _ = linux.waitpid(child_pid, &status, 0);
+                if (std.posix.W.IFEXITED(status)) {
+                    linux.exit_group(std.posix.W.EXITSTATUS(status));
+                }
+                linux.exit_group(1);
+            }
+        },
+        else => return error.ForkFailed,
+    }
+
+    try closeExtraFds(io, cfg);
+
     var rand_suffix: u64 = undefined;
     io.random(std.mem.asBytes(&rand_suffix));
     var root_buf: [128]u8 = undefined;
     const root = try std.fmt.bufPrint(&root_buf, "/tmp/want-shim-{d}-{d}", .{ linux.getpid(), rand_suffix });
+    
     try mountRootfsForConfig(io, alloc, root, cfg);
+    
     try enterRoot(root);
 
     try execFromFd(alloc, cfg);
@@ -96,7 +115,17 @@ fn mountContainerConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, 
             .host_ro => |src| {
                 try prepareMountTarget(io, src, dst_in_root);
                 try mountRaw(src, dst_in_root, null, linux.MS.BIND, null);
-                try mountRaw(null, dst_in_root, null, linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY, null);
+                try mountRaw(null, dst_in_root, null, linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC, null);
+            },
+            .tmpfs => |tmpfs_cfg| {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                var size_buf: [64]u8 = undefined;
+                const size_str = try std.fmt.bufPrint(&size_buf, "size={d}", .{tmpfs_cfg.max_size});
+                try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, size_str);
+            },
+            .procfs => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                try mountRaw("proc", dst_in_root, "proc", 0, null);
             },
         }
     }
@@ -132,6 +161,26 @@ fn enterRoot(root: []const u8) !void {
     try checkSyscall(linux.chdir("/"));
 }
 
+fn closeExtraFds(io: std.Io, cfg: ContainerConfig) !void {
+    var dir = try std.Io.Dir.openDirAbsolute(io, "/proc/self/fd", .{ .iterate = true });
+    var iter = dir.iterate();
+    while (try iter.next(io)) |entry| {
+        const fd_num = std.fmt.parseInt(i32, entry.name, 10) catch continue;
+        if (fd_num == 0 or fd_num == 1 or fd_num == 2 or fd_num == cfg.main or fd_num == dir.handle) continue;
+        var keep = false;
+        for (cfg.fds) |fd_cfg| {
+            if (fd_num == fd_cfg.fd) {
+                keep = true;
+                break;
+            }
+        }
+        if (!keep) {
+            _ = linux.close(fd_num);
+        }
+    }
+    dir.close(io);
+}
+
 fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     var argv = std.ArrayList(?[*:0]const u8).empty;
     defer argv.deinit(alloc);
@@ -155,7 +204,7 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     }
     try envp.append(alloc, null);
 
-    const rc = linux.execveat(4, "", @ptrCast(argv.items.ptr), @ptrCast(envp.items.ptr), .{
+    const rc = linux.execveat(@intCast(cfg.main), "", @ptrCast(argv.items.ptr), @ptrCast(envp.items.ptr), .{
         .SYMLINK_NOFOLLOW = false,
         .EMPTY_PATH = true,
     });
