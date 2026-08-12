@@ -27,6 +27,9 @@ pub const System = struct {
     op_names: std.AutoHashMapUnmanaged(myc.List, []const u8) = .{},
     // watched_dirs are directories that are being continuously imported.
     watched_dirs: std.StringHashMapUnmanaged(*WorkTree) = .{},
+    ports: PortHM,
+
+    const PortHM = std.AutoHashMap(myc.Port, Port);
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, runtime_dir: std.Io.Dir) !System {
         try runtime_dir.createDirPath(io, "blob");
@@ -39,6 +42,7 @@ pub const System = struct {
             .runtime_dir = runtime_dir,
             .fsstore = FSStore.init(blob_dir),
             .root_jobs = RootJobMap.init(allocator),
+            .ports = PortHM.init(allocator),
             .op_names = .{},
             .watched_dirs = .{},
         };
@@ -242,6 +246,28 @@ pub const System = struct {
             };
         }
     }
+
+    /// add_port adds a port to the system.
+    /// Ports give access to additional resources on the host.
+    pub fn add_port(self: *System, port: Port) !myc.Port {
+        var ret: myc.Port = .{};
+        try self.io.randomSecure(self.io, ret[0..]);
+        try self.ports.put(ret, port);
+        ret;
+    }
+
+    pub fn get_port(self: System, port: Port) ?myc.Port {
+        return self.ports.get(port);
+    }
+
+    pub fn drop_port(self: *System, x: myc.Port) void {
+        self.ports.remove(x);
+    }
+};
+
+pub const Port = union(enum) {
+    // path is a path on the Host machine
+    path: []const u8,
 };
 
 fn sleepMs(ms: u64) void {

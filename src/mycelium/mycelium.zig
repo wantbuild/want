@@ -16,6 +16,7 @@ pub const Ref = types.Ref;
 pub const List = types.List;
 pub const Lazy = types.Lazy;
 pub const Proc = types.Proc;
+pub const Port = types.Port;
 pub const AnyProg = types.AnyProg;
 pub const AnyType = types.AnyType;
 pub const AnyValue = types.AnyValue;

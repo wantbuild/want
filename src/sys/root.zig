@@ -9,6 +9,7 @@ pub const JobCtx = @import("job.zig").JobCtx;
 pub const Pipeline = @import("pipeline.zig").Pipeline;
 pub const JobID = @import("job.zig").JobID;
 pub const FQJobID = @import("sys.zig").FQJobID;
+pub const Post = @import("sys.zig").Port;
 
 test {
     const std = @import("std");
