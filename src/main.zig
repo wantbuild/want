@@ -138,7 +138,7 @@ fn execCommand(alloc: std.mem.Allocator, io: std.Io, args: []const [:0]const u8)
     env_args[0] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
     env_args[1] = "TERM=xterm-256color";
 
-    const rootfs = try std.Io.Dir.cwd().createDirPathOpen(io, "/tmp/want-exec", .{});
+    const rootfs = try tmpDir(io, "want-exec");
 
     const cfg = SpawnConfig{
         .binary = binary,
@@ -198,4 +198,29 @@ pub fn build(bsys: *sys.System, io: std.Io, dir: std.Io.Dir) !void {
     try stdout_writer.writeAll("Imported FS:\n");
     try fs.print(stdout_writer);
     try stdout_writer.flush();
+}
+
+// tmpDir creates a new directory at /tmp/{pat}-{8 * base64 random characters}
+fn tmpDir(io: std.Io, pat: []const u8) !std.Io.Dir {
+    const prefix = "/tmp/";
+
+    var random_bytes: [6]u8 = undefined;
+    std.Io.random(io, &random_bytes);
+
+    var path_buf: [256]u8 = undefined;
+    const total_len = prefix.len + pat.len + "-".len + 8;
+    if (total_len > path_buf.len) return error.PathTooLong;
+
+    @memcpy(path_buf[0..prefix.len], prefix);
+    @memcpy(path_buf[prefix.len..][0..pat.len], pat);
+    path_buf[prefix.len + pat.len] = '-';
+    _ = std.base64.url_safe_no_pad.Encoder.encode(
+        path_buf[prefix.len + pat.len + 1 ..][0..8],
+        &random_bytes,
+    );
+
+    const path = path_buf[0..total_len];
+    return std.Io.Dir.cwd().createDirPathOpen(io, path, .{
+        .open_options = .{ .iterate = true },
+    });
 }
