@@ -45,7 +45,7 @@ pub const JobTree = struct {
 
         const children_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .children };
         total += line_h;
-        if (forrest.ioExpanded(children_key, true)) {
+        if (forrest.ioExpanded(children_key, sectionDefaultExpanded(.children))) {
             total += childrenViewportHeight(ctx);
         }
         return total;
@@ -141,8 +141,8 @@ pub const JobTree = struct {
 
 fn compareFQJobIDs(a: sys.FQJobID, b: sys.FQJobID) std.math.Order {
     const created_order = std.math.order(a.created_at, b.created_at);
-    if (created_order != .eq) return created_order;
-    return std.math.order(a.random, b.random);
+    if (created_order != .eq) return created_order.invert();
+    return std.math.order(a.random, b.random).invert();
 }
 
 const RootTreeMap = ordered.BTreeMap(sys.FQJobID, JobTree, compareFQJobIDs, btree_branching_factor);
@@ -156,6 +156,7 @@ pub const JobForrest = struct {
     io_state: std.AutoHashMapUnmanaged(IOKey, bool) = .{},
     viewport_state: viewport.State = .{},
     children_viewports: std.AutoHashMapUnmanaged(NodeKey, viewport.State) = .{},
+    prev_max_created_at: ?u64 = null,
 
     pub const Action = enum {
         cursor_up,
@@ -207,7 +208,12 @@ pub const JobForrest = struct {
         if (ids.len == 0) {
             self.cursor = null;
         } else if (self.cursor == null or self.roots.get(self.cursor.?) == null) {
-            self.cursor = ids[0];
+            var it = self.roots.iterator() catch return;
+            if ((it.next() catch null)) |first| {
+                self.cursor = first.key;
+            } else {
+                self.cursor = null;
+            }
         }
     }
 
@@ -258,11 +264,26 @@ pub const JobForrest = struct {
         const spacing: f32 = 10;
 
         var content_h: f32 = 0;
+        var selected_content_y: ?f32 = null;
+        var selected_card_h: f32 = 0;
+        var current_max_created_at: u64 = 0;
+        var new_top_delta: f32 = 0;
+        const prev_max = self.prev_max_created_at;
         var it_h = self.roots.iterator() catch return;
         while ((it_h.next() catch null)) |entry| {
-            content_h += entry.value.height(self, ctx) + spacing;
+            const h = entry.value.height(self, ctx);
+            if (prev_max == null or entry.key.created_at > prev_max.?) {
+                new_top_delta += h + spacing;
+            }
+            if (entry.key.created_at > current_max_created_at) current_max_created_at = entry.key.created_at;
+            if (self.cursor) |cur| if (rootJobIDEql(cur, entry.key)) {
+                selected_content_y = content_h;
+                selected_card_h = h;
+            };
+            content_h += h + spacing;
         }
         if (content_h > 0) content_h -= spacing;
+        if (self.roots.len > 0) self.prev_max_created_at = current_max_created_at;
 
         const vp_region = framectx.Region{
             .x = 0,
@@ -273,6 +294,42 @@ pub const JobForrest = struct {
         var session = self.viewport_state.begin(ctx, vp_region, content_h);
         _ = session.consumeWheel(ctx.lineHeight() * 3);
         session.tick();
+
+        if (new_top_delta > 0 and self.viewport_state.offset_y > 0) {
+            self.viewport_state.offset_y = std.math.clamp(
+                self.viewport_state.offset_y + new_top_delta,
+                0,
+                session.max_scroll,
+            );
+        }
+
+        if (selected_content_y) |scy| {
+            if (selected_card_h <= vp_region.h) {
+                const margin: f32 = 6;
+                const current_screen_top = pad_y - self.viewport_state.offset_y + scy;
+                const current_screen_bot = current_screen_top + selected_card_h;
+                var desired_screen_top = current_screen_top;
+                const top_off = current_screen_top < 0;
+                const bot_off = current_screen_bot > vp_region.h;
+                if (top_off and bot_off) {
+                    const top_fix = margin - current_screen_top;
+                    const bot_fix = (vp_region.h - margin - selected_card_h) - current_screen_top;
+                    desired_screen_top = if (@abs(top_fix) <= @abs(bot_fix)) margin else vp_region.h - margin - selected_card_h;
+                } else if (top_off) {
+                    desired_screen_top = margin;
+                } else if (bot_off) {
+                    desired_screen_top = vp_region.h - margin - selected_card_h;
+                }
+                if (desired_screen_top != current_screen_top) {
+                    var new_off = pad_y + scy - desired_screen_top;
+                    new_off = std.math.clamp(new_off, 0, session.max_scroll);
+                    if (new_off != self.viewport_state.offset_y) {
+                        self.viewport_state.offset_y = new_off;
+                        self.viewport_state.velocity_y = 0;
+                    }
+                }
+            }
+        }
 
         session.beginClip();
         defer session.endClip();
