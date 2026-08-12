@@ -212,8 +212,13 @@ pub const Job = struct {
 
     fn run(self: *Job) !myc.AnyValue {
         std.log.info("job run: created_at={d} op={any} input={any}", .{ self.created_at, self.task.op_name, self.task.input });
-        sleepMs(3000);
-        return self.task.input;
+        var jc = JobCtx{
+            .job = self,
+            .io = self.system.io,
+            .allocator = self.system.alloc,
+            .store = self.system.fsstore.rw(),
+        };
+        return self.system.execs.exec(&jc, self.task);
     }
 
     fn runAsync(self: *Job) anyerror!myc.AnyValue {

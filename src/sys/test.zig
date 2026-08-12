@@ -2,6 +2,10 @@ const std = @import("std");
 const System = @import("sys.zig").System;
 const Pipeline = @import("pipeline.zig").Pipeline;
 
+test {
+    _ = @import("sys_test.zig");
+}
+
 test "system and pipeline init/deinit workflow" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

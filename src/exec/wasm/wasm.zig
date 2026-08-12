@@ -18,19 +18,29 @@ pub const Task = struct {
 };
 
 pub const Executor = struct {
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, sys_task: sys.Task) !myc.AnyValue {
+    pub const op_names = [_][]const u8{
+        "wasm.run",
+    };
+
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.List)) !void {
+        for (op_names) |name| {
+            try out.append(try myc.marshal([]const u8, io, s, name));
+        }
+    }
+
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
         _ = self;
 
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const task = try Task.fromAnyValue(alloc, jc.io, jc.store.ro, sys_task.input);
+        const t = try Task.fromAnyValue(alloc, jc.io, jc.store.ro(), task.input);
 
         var eng = try zwasm.Engine.init(alloc, .{});
         defer eng.deinit();
 
-        var mod = try eng.compile(task.wasm_binary);
+        var mod = try eng.compile(t.wasm_binary);
         defer mod.deinit();
 
         var lk = zwasm.Linker.init(&eng);

@@ -31,10 +31,6 @@ pub const Value = struct {
 
 pub fn typeOf(x: anytype) Type {
     const T = @TypeOf(x);
-    if (!is_value(T)) {
-        @compileError(std.fmt.comptimePrint("typeOf: {s} is not a mycelium value", .{@typeName(T)}));
-    }
-
     const opaque_any: AnyType = .{ .ref = .{ .cid = 0 }, .type2 = Type2.Opaque() };
     if (T == Bit) return .{ .Bit = .{} };
     if (T == Ref) return .{ .Ref = .{ .elem = opaque_any } };
@@ -43,6 +39,15 @@ pub fn typeOf(x: anytype) Type {
     if (T == Proc) return .{ .Proc = .{ .in = opaque_any, .out = opaque_any } };
     if (T == AnyType) return .{ .AnyType = .{} };
     if (T == AnyValue) return .{ .AnyValue = .{} };
+
+    switch (@typeInfo(T)) {
+        .pointer => |ptr_info| {
+            if (ptr_info.size == .slice and ptr_info.child == u8) {
+                return .{ .List = .{ .elem = opaque_any } };
+            }
+        },
+        else => {},
+    }
 
     return .{ .Type2 = comptime type2Of(typeOfMarshal(T)) };
 }

@@ -1,8 +1,15 @@
+const std = @import("std");
 const sys = @import("../../sys/root.zig");
 const myc = @import("mycelium");
+const stores = @import("stores");
 
 // NS is a Namespace.
 pub const NS = myc.List;
+
+const identity_cid = blk: {
+    @setEvalBranchQuota(2_000_000);
+    break :blk stores.hash("mvm.identity");
+};
 
 pub const NSEntry = struct {
     key: []const u8,
@@ -29,8 +36,22 @@ pub const Task = struct {
 };
 
 pub const Executor = struct {
-    pub fn exec(jc: sys.JobCtx, task: sys.Task) !myc.AnyValue {
+    pub const op_names = [_][]const u8{
+        "mvm.run",
+        "mvm.identity",
+    };
+
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.List)) !void {
+        for (op_names) |name| {
+            try out.append(try myc.marshal([]const u8, io, s, name));
+        }
+    }
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
+        _ = self;
         _ = jc;
-        _ = task;
+        if (task.op_name.ref.cid == identity_cid) {
+            return task.input;
+        }
+        return error.NotImplemented;
     }
 };

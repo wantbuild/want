@@ -19,7 +19,7 @@ pub const System = struct {
     alloc: std.mem.Allocator = undefined,
     io: std.Io = undefined,
     runtime_dir: std.Io.Dir,
-    execs: exec.Executors = .{},
+    execs: exec.Executor = exec.Executor.init(),
     lock: std.Io.RwLock = .init,
     fsstore: FSStore,
 
@@ -50,6 +50,13 @@ pub const System = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
+        var jit = self.root_jobs.iterator() catch return;
+        defer jit.deinit();
+        while (jit.next() catch null) |entry| {
+            const job = entry.value;
+            job.deinit();
+            self.alloc.destroy(job);
+        }
         self.root_jobs.deinit();
 
         var oit = self.op_names.iterator();

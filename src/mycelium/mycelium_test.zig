@@ -75,3 +75,10 @@ test "marshal/unmarshal roundtrip" {
     var ptr_input: u32 = 0xFACEB00C;
     try helper.testCase(*u32, &ptr_input);
 }
+
+test "is_type and typeOf for strings" {
+    try std.testing.expect(mycelium.is_type([]const u8));
+    try std.testing.expect(mycelium.is_type(mycelium.List));
+    const ty = comptime mycelium.typeOf(@as([]const u8, "x"));
+    _ = ty;
+}

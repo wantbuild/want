@@ -137,16 +137,6 @@ pub const Segment = struct {
     entries: []const WireEntry,
 
     MEntry: MEntry,
-
-    // read_file reads the contents of a file starting at offset.
-    pub fn read_file(self: Segment, ro: stores.RO, p: Path, offset: u64, buf: []u8) !u32 {
-        _ = self;
-        _ = p;
-        _ = offset;
-        _ = buf;
-        _ = ro;
-        return error.NotImplemented;
-    }
 };
 
 const myceliumIndex = !myc.marshalType([]WireIndex){};

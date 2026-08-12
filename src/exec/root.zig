@@ -1,28 +1,68 @@
-const ExecImpl = struct {
-    module: type,
+const std = @import("std");
+const sys = @import("../sys/root.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
+
+const Linux = @import("linux/linux.zig");
+const Wasm = @import("wasm/wasm.zig");
+const Mvm = @import("mvm/mvm.zig");
+
+const ExecutorKind = enum { linux, wasm, mvm };
+
+const sub_executors = .{
+    .{ .kind = .linux, .Exec = Linux.Executor },
+    .{ .kind = .wasm, .Exec = Wasm.Executor },
+    .{ .kind = .mvm, .Exec = Mvm.Executor },
 };
 
-const exec_modules = [_]ExecImpl{
-    .{ .module = @import("linux/linux.zig") },
-    .{ .module = @import("wasm/wasm.zig") },
+const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
+
+const op_route_count = blk: {
+    var n: usize = 0;
+    for (sub_executors) |e| {
+        n += e.Exec.op_names.len;
+    }
+    break :blk n;
 };
 
-pub const Executors = buildExecutorsType(exec_modules[0..]);
-
-fn buildExecutorsType(comptime modules: []const ExecImpl) type {
-    if (modules.len == 0) {
-        @compileError("src/exec requires at least one module exposing Executor");
+fn buildOpRoutes() [op_route_count]OpRoute {
+    @setEvalBranchQuota(2_000_000);
+    var routes: [op_route_count]OpRoute = undefined;
+    var i: usize = 0;
+    for (sub_executors) |e| {
+        for (e.Exec.op_names) |name| {
+            routes[i] = .{ .cid = stores.hash(name), .kind = e.kind };
+            i += 1;
+        }
     }
-
-    comptime var out: type = modules[0].module.Executor;
-    inline for (modules[1..]) |mod| {
-        out = struct {
-            left: out = .{},
-            right: mod.module.Executor = .{},
-        };
-    }
-    return out;
+    return routes;
 }
+
+const op_routes = buildOpRoutes();
+
+pub const Executor = struct {
+    linux: Linux.Executor = .{},
+    wasm: Wasm.Executor = .{},
+    mvm: Mvm.Executor = .{},
+
+    pub fn init() Executor {
+        return .{};
+    }
+
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
+        const cid = task.op_name.ref.cid;
+        for (op_routes) |r| {
+            if (r.cid == cid) {
+                return switch (r.kind) {
+                    .linux => self.linux.exec(jc, task),
+                    .wasm => self.wasm.exec(jc, task),
+                    .mvm => self.mvm.exec(jc, task),
+                };
+            }
+        }
+        return error.UnknownOp;
+    }
+};
 
 test {
     _ = @import("wasm/wasm.zig");
