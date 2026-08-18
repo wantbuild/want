@@ -346,6 +346,47 @@ pub fn importFile(io: std.Io, dst: stores.WO, f: std.Io.File) !Root {
         offset += n;
     }
 
+    return try rootFromEntries(io, dst, &entries, total_size);
+}
+
+// importStream imports a single regular file into the store and returns
+// a Root referencing it, reading from `reader`. The first entry is an Info
+// entry with an empty path. The stream is read in chunks of at most
+// MAX_BLOB_SIZE bytes, each posted as an extent, until end of stream. This
+// avoids materializing the whole file in memory or writing it out to disk
+// before it is imported.
+pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Root {
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(std.heap.page_allocator);
+
+    // Info entry for the file path.
+    try entries.append(std.heap.page_allocator, .{
+        .key = .{ .path = "", .end_at = 0 },
+        .value = .{ .info = .{ .mode = 0o100644 } },
+    });
+
+    // Read the stream and post as one or more extents.
+    var byte_count: u64 = 0;
+    var end_at: u64 = 0;
+    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+    while (true) {
+        const n = try reader.readSliceShort(&buf);
+        if (n == 0) break;
+        const cid = try dst.post(io, buf[0..n]);
+        end_at += n;
+        byte_count += n;
+        try entries.append(std.heap.page_allocator, .{
+            .key = .{ .path = "", .end_at = end_at },
+            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
+        });
+    }
+
+    return try rootFromEntries(io, dst, &entries, byte_count);
+}
+
+// rootFromEntries encodes `entries` into wire format and returns a Root which
+// references them in the store.
+fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList(Entry), byte_count: u64) !Root {
     // Convert entries to wire format.
     var wire_entries = std.ArrayList(WireEntry).empty;
     defer wire_entries.deinit(std.heap.page_allocator);
@@ -370,7 +411,7 @@ pub fn importFile(io: std.Io, dst: stores.WO, f: std.Io.File) !Root {
             .entries = entries_list,
             .first = first_mkey,
             .item_count = @intCast(entries.items.len),
-            .byte_count = @intCast(total_size),
+            .byte_count = @intCast(byte_count),
         },
     };
 }
