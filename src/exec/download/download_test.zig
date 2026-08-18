@@ -6,8 +6,8 @@ const zmyc = @import("zigcelium");
 const wantfs = @import("../../wantfs.zig");
 const download = @import("download.zig");
 
-test "download executor advertises download.url op" {
-    try std.testing.expectEqualStrings("download.url", download.Executor.op_names[0]);
+test "download executor advertises download.file op" {
+    try std.testing.expectEqualStrings("download.file", download.Executor.op_names[0]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -17,10 +17,32 @@ test "download executor advertises download.url op" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try download.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 1), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 2), ops.items.len);
 }
 
-test "system spawns download.url root job" {
+test "tree task round-trips" {
+    const alloc = std.testing.allocator;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var urls = [_][]const u8{ "https://example.com/foo.tar" };
+    const tree_task = download.TreeTask{
+        .urls = urls[0..],
+        .hash = @as(stores.CID, 0),
+        .algo = "blake3",
+        .format = .tar,
+    };
+
+    const av = try zmyc.makeAnyValue(download.TreeTask, std.testing.io, store.wo(), tree_task);
+    const got = try zmyc.unwrapAnyValue(download.TreeTask, std.testing.io, aalloc, store.ro(), av);
+    try std.testing.expectEqual(download.ArchiveFormat.tar, got.format);
+}
+
+test "system spawns download.file root job" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -35,15 +57,14 @@ test "system spawns download.url root job" {
     // issued a zero hash so it can never match even if the connect somehow
     // succeeded.
     var urls = [_][]const u8{ "http://127.0.0.1:9/" };
-    const url_task = download.URLTask{
+    const file_task = download.FileTask{
         .urls = urls[0..],
         .hash = @as(stores.CID, 0),
         .algo = "blake3",
-        .expand = .none,
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.url");
-    const input = try zmyc.makeAnyValue(download.URLTask, std.testing.io, wo, url_task);
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
+    const input = try zmyc.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
 
     const task = sys.Task{
         .op_name = op_list,
@@ -63,7 +84,7 @@ test "system spawns download.url root job" {
     }
 }
 
-test "download.url fetches go.mod from the pinned blobcache commit" {
+test "download.file fetches go.mod from the pinned blobcache commit" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -81,15 +102,14 @@ test "download.url fetches go.mod from the pinned blobcache commit" {
     const expected_cid = cidFromHex("400d7219cd0f05cd5cac2a0d853c21bdfe850b3688f4d8f592800858d23278a0");
 
     var urls = [_][]const u8{ url };
-    const url_task = download.URLTask{
+    const file_task = download.FileTask{
         .urls = urls[0..],
         .hash = expected_cid,
         .algo = "blake3",
-        .expand = .none,
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.url");
-    const input = try zmyc.makeAnyValue(download.URLTask, std.testing.io, wo, url_task);
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
+    const input = try zmyc.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
 
     const task = sys.Task{
         .op_name = op_list,
@@ -128,4 +148,66 @@ fn cidFromHex(comptime hex: []const u8) stores.CID {
         out[i] = (hi << 4) | lo;
     }
     return @bitCast(out);
+}
+
+test "download.tree expands tar.gz and zip archives through the system" {
+    const blobs = [_]struct {
+        url: []const u8,
+        format: download.ArchiveFormat,
+        cid: stores.CID,
+    }{
+        .{
+            .url = "https://github.com/blobcache/blobcache/archive/refs/tags/v0.8.0.zip",
+            .format = .zip,
+            .cid = cidFromHex("74bd14ec8f445e17f04f4eaca467e71eeac24ac3d6a12807b046262f73738f0e"),
+        },
+        .{
+            .url = "https://github.com/blobcache/blobcache/archive/refs/tags/v0.8.0.tar.gz",
+            .format = .tar,
+            .cid = cidFromHex("c51acaaf4a87f9c64acec333cfbf227f8dba18f931ba9b8088b26e5915f155d7"),
+        },
+    };
+
+    for (blobs) |blob| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+
+        var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+        defer system.deinit();
+
+        const rw = system.fsstore.rw();
+        const wo = rw.wo();
+
+        var urls = [_][]const u8{ blob.url };
+        const tree_task = download.TreeTask{
+            .urls = urls[0..],
+            .hash = blob.cid,
+            .algo = "blake3",
+            .format = blob.format,
+        };
+
+        const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.tree");
+        const input = try zmyc.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
+
+        const task = sys.Task{
+            .op_name = op_list,
+            .input = input,
+        };
+
+        const result = try system.spawn(rw.ro(), task);
+        const job = result[1];
+
+        const got = job.await() catch |err| {
+            std.debug.print("download.tree job failed: {s}\n", .{@errorName(err)});
+            return err;
+        };
+
+        const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+
+        // The archive must have been expanded into a multi-file tree, not a
+        // single flat blob.
+        const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
+        defer std.testing.allocator.free(entries);
+        try std.testing.expect(entries.len > 5);
+    }
 }
