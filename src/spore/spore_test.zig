@@ -1,0 +1,88 @@
+const std = @import("std");
+const stores = @import("stores");
+const wantfs = @import("wantfs");
+const spore = @import("root.zig");
+
+test "builder builds a simple multi-file module" {
+    // The Builder owns the loaded source FileSlices, so an arena is used to
+    // release them all at once.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // Build a wantfs.Root containing the sources.
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("a.sp", 0o100644, "(def Symbol1 \"hello from a.sp\")\n");
+    try w.putFile("b.sp", 0o100644, "(def Symbol2 \"hello from b.sp\")\n");
+    const root = try w.flush();
+
+    // Set up the Builder backed by that Root.
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    defer builder.deinit();
+
+    const module = try builder.build(std.testing.io, store.ro(), store.wo(), "");
+
+    // Two files, each with an info entry and one extent => 4 entries total.
+    try std.testing.expectEqual(@as(u32, 4), module.src.idx.item_count);
+
+    // Each file defined one symbol.
+    try std.testing.expectEqual(@as(usize, 2), module.ns.len);
+}
+
+test "JSONSource resolves stdlib packages" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const bits = try spore.StdLib.source().import(std.testing.io, allocator, "bits");
+    try std.testing.expectEqual(@as(usize, 1), bits.len);
+    try std.testing.expectEqualStrings("bits.sp", bits[0].name);
+    try std.testing.expectEqualStrings(
+        "(def B8 (Array Bit 8))\n(def B16 (Array Bit 16))\n(def B32 (Array Bit 32))\n(def B64 (Array Bit 64))\n",
+        bits[0].contents,
+    );
+}
+
+test "JSONSource selects a package directory's immediate children" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var src = spore.JSONSource.init("{\"pkg/a.sp\":\"A\",\"pkg/sub/b.sp\":\"B\",\"top.sp\":\"T\"}");
+    const files = try src.source().import(std.testing.io, allocator, "pkg");
+    try std.testing.expectEqual(@as(usize, 1), files.len);
+    try std.testing.expectEqualStrings("a.sp", files[0].name);
+}
+
+test "builder resolves imports and references alias definitions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // main.sp imports the stdlib "bits" package and aliases one of its symbols.
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("main.sp", 0o100644, "(import \"bits\")\n(def B8 bits.B8)\n(def Alias bits.B16)\n");
+    const root = try w.flush();
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source(), spore.StdLib.source() });
+    defer builder.deinit();
+
+    // The main module defines B8 and Alias, referencing symbols from the
+    // imported bits package; those aliases are bumped into this Module's NS.
+    const module = try builder.build(std.testing.io, store.ro(), store.wo(), "main.sp");
+    try std.testing.expectEqual(@as(usize, 2), module.ns.len);
+
+    // The imported bits package was compiled and cached too.
+    const bits_mod = builder.modules.get("bits").?;
+    try std.testing.expectEqual(@as(usize, 4), bits_mod.ns.len);
+}

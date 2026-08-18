@@ -5,12 +5,25 @@ pub const Expr = @import("mvm").Expr;
 pub const printAst = @import("print.zig").printAst;
 pub const Compiler = @import("compiler.zig").Compiler;
 pub const File = @import("compiler.zig").File;
-pub const Package = @import("compiler.zig").Package;
-pub const ImportSource = @import("compiler.zig").ImportSource;
+pub const FileSlice = @import("compiler.zig").FileSlice;
+pub const Module = @import("compiler.zig").Module;
+pub const NS = @import("compiler.zig").NS;
+pub const NSEntry = @import("compiler.zig").NSEntry;
+pub const Source = @import("build.zig").Source;
+pub const WantFSSource = @import("build.zig").WantFSSource;
+pub const JSONSource = @import("build.zig").JSONSource;
+pub const Builder = @import("build.zig").Builder;
+pub const ModuleImporter = @import("compiler.zig").ModuleImporter;
 pub const preamble = @import("compiler.zig").preamble;
+
+// StdLib is the standard library source, embedded at compile time as a
+// JSONSource whose keys are package paths relative to the stdlib root. Pass it
+// to Builder.init to make the standard library importable.
+pub const StdLib = JSONSource.init(@import("spore_stdlib").json);
 
 test {
     _ = @import("compiler_test.zig");
     _ = @import("parser_test.zig");
     _ = @import("print_test.zig");
+    _ = @import("spore_test.zig");
 }

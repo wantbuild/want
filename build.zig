@@ -1,5 +1,50 @@
 const std = @import("std");
 
+const StdLibEntry = struct {
+    path: []const u8,
+    data: []const u8,
+};
+
+fn ltStdLib(_: void, a: StdLibEntry, b: StdLibEntry) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+// generateStdLib walks src/spore/stdlib and returns a JSON object mapping each
+// package-relative path (e.g. "bits/bits.sp") to its file contents.
+fn generateStdLib(b: *std.Build) ![]const u8 {
+    const io = b.graph.io;
+    var dir = try b.build_root.handle.openDir(io, "src/spore/stdlib", .{ .iterate = true });
+    defer dir.close(io);
+
+    var list: std.ArrayList(StdLibEntry) = .empty;
+    defer list.deinit(b.allocator);
+
+    var walker = try dir.walk(b.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
+        const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
+        const path = try b.allocator.dupe(u8, entry.path);
+        try list.append(b.allocator, .{ .path = path, .data = data });
+    }
+
+    std.mem.sort(StdLibEntry, list.items, {}, ltStdLib);
+
+    var out = std.Io.Writer.Allocating.init(b.allocator);
+    defer out.deinit();
+    var w = &out.writer;
+    try w.writeAll("{");
+    for (list.items, 0..) |entry, i| {
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.value(entry.path, .{}, w);
+        try w.writeByte(':');
+        try std.json.Stringify.value(entry.data, .{}, w);
+    }
+    try w.writeAll("}");
+    return out.toOwnedSlice();
+}
+
 pub fn build(b: *std.Build) void {
     // Standard target options allow the person running `zig build` to choose
     // what target to build for. Here we do not override the defaults, which
@@ -54,13 +99,41 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mycelium", .module = mycelium_mod },
         },
     });
+    const wantfs_mod = b.addModule("wantfs", .{
+        .root_source_file = b.path("src/wantfs.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+        },
+    });
+    // Generate a Zig source containing the standard library as a JSON object of
+    // package path -> contents, embedded into the spore module at compile time.
+    const stdlib_json = generateStdLib(b) catch |err| {
+        std.debug.print("failed to generate the spore standard library: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    const stdlib_wf = b.addWriteFiles();
+    const stdlib_mod = stdlib_wf.add("spore_stdlib.zig", std.fmt.allocPrint(
+        b.allocator,
+        "pub const json = \\\\{s}\n;\n",
+        .{stdlib_json},
+    ) catch @panic("OOM"));
+    const spore_stdlib_mod = b.addModule("spore_stdlib", .{
+        .root_source_file = stdlib_mod,
+        .target = target,
+    });
     const spore_mod = b.addModule("spore", .{
         .root_source_file = b.path("src/spore/root.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "mvm", .module = mvm_mod },
+            .{ .name = "spore_stdlib", .module = spore_stdlib_mod },
         },
     });
 
