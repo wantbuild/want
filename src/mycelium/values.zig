@@ -137,6 +137,9 @@ pub fn Sum(comptime _fields: []const type) type {
             inline for (_fields, 0..) |f, i| {
                 if (idx == i) if (f != T) @compileError(std.fmt.comptimePrint("set: {} WANT:{} HAVE:{}", .{ i, f, T }));
             }
+            if (comptime @bitSizeOf(T) == 0) {
+                return .{ .tag = idx, .data = 0 };
+            }
             const srcInt = @Int(.unsigned, @bitSizeOf(T));
             const xbits = @as(srcInt, @bitCast(x));
             const data: dataType = @as(dataType, xbits);
@@ -151,6 +154,7 @@ pub fn Sum(comptime _fields: []const type) type {
         pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
             inline for (_fields, 0..) |T, i| {
                 if (self.tag == i) {
+                    if (comptime @bitSizeOf(T) == 0) continue;
                     const Raw = @Int(.unsigned, @bitSizeOf(T));
                     const val: T = @bitCast(@as(Raw, @truncate(self.data)));
                     try sync_value(T, io, src, dst, val);
@@ -293,6 +297,13 @@ pub fn Port(comptime _samp: type, comptime _tell: type, comptime _req: type, com
         const req = _req;
         const resp = _resp;
 
+        pub const mtype: dyn.Type = .{ .port = types.Port{
+            .sample = AnyType.comptimeInit(_samp),
+            .tell = AnyType.comptimeInit(_tell),
+            .req = AnyType.comptimeInit(_req),
+            .resp = AnyType.comptimeInit(_resp),
+        } };
+
         pub fn sync(_: @This(), _: std.Io, _: stores.RO, _: stores.WO) anyerror!void {}
 
         pub fn isValue() isValuePrivate {
@@ -306,7 +317,7 @@ pub const AnyProg = packed struct {
     len: u31,
     has_data: bool,
 
-    pub const mtype: dyn.Type = .{ .type2 = types.AnyProg };
+    pub const mtype: dyn.Type = .{ .any_prog = types.AnyProg{} };
 
     pub fn sync(self: AnyProg, io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
         if (self.ref.cid != 0) try stores.copy(io, src, dst, self.ref.cid);
@@ -340,7 +351,7 @@ pub const AnyType = packed struct {
         return anyTypeOf(T, undefined, stores.Null.wo()) catch unreachable;
     }
 
-    pub const mtype: dyn.Type = .{ .type2 = types.AnyType };
+    pub const mtype: dyn.Type = .{ .any_type = types.AnyType{} };
 
     pub fn sync(self: AnyType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         if (self.ref.cid == 0) return;
@@ -365,7 +376,7 @@ pub const AnyValue = packed struct {
     ref: Ref(Opaque),
     _type: AnyType,
 
-    pub const mtype: dyn.Type = .{ .type2 = types.AnyValue };
+    pub const mtype: dyn.Type = .{ .any_value = types.AnyValue{} };
 
     pub fn init(comptime T: type, io: std.Io, s: stores.WO, x: T) !AnyValue {
         const at = try anyTypeOf(T, io, s);
@@ -617,6 +628,7 @@ fn childTypesOf(comptime T: type) []const type {
             return switch (T.mtype) {
                 .array, .ref, .list => &.{@field(T, "elem")},
                 .sum, .product => @field(T, "fields"),
+                .port => &.{ @field(T, "samp"), @field(T, "tell"), @field(T, "req"), @field(T, "resp") },
                 else => &.{},
             };
         }
@@ -657,6 +669,7 @@ fn anyTypeOf(comptime T: type, io: std.Io, s: stores.WO) !AnyType {
         .prog => |p| try AnyType.init(types.Prog, io, s, p),
         .ref => |r| try AnyType.init(types.Ref, io, s, r),
         .list => |l| try AnyType.init(types.List, io, s, l),
+        .port => |p| try AnyType.init(types.Port, io, s, p),
         .sum => |su| blk: {
             const n: u32 = @intCast(su.len);
             const ref = try types.post(types.Sum(n), io, s, types.Sum(n){ .fields = packAnyTypes(n, su) });

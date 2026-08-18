@@ -4,6 +4,7 @@ pub const MountConfig = struct {
         host_rw: []const u8,
         host_ro: []const u8,
         tmpfs: TmpFSConfig,
+        empty_dir,
         procfs,
         sysfs,
         cgroup2fs,

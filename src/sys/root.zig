@@ -11,8 +11,56 @@ pub const JobID = @import("job.zig").JobID;
 pub const FQJobID = @import("sys.zig").FQJobID;
 pub const Post = @import("sys.zig").Port;
 
+const std = @import("std");
+const myc = @import("mycelium");
+const stores = @import("stores");
+const zigcelium = @import("zigcelium");
+
+// UnmarshalTaskResult builds a tagged union with one variant per pair.
+// Each pair is .{ tag_name, op_name, T }: `tag_name` names the union
+// field (must be a valid Zig identifier), `op_name` is the string
+// compared against `task.op_name` at runtime, and `T` is the type
+// passed to `myc.unwrapAnyValue`.
+pub fn UnmarshalTaskResult(comptime pairs: anytype) type {
+    const N = pairs.len;
+    var field_names: [N][]const u8 = undefined;
+    var field_types: [N]type = undefined;
+    inline for (pairs, 0..) |p, i| {
+        field_names[i] = p[0];
+        field_types[i] = p[2];
+    }
+    const IntTag = std.math.IntFittingRange(0, if (N == 0) 0 else N - 1);
+    const Tag = @Enum(IntTag, .exhaustive, &field_names, &std.simd.iota(IntTag, N));
+    return @Union(.auto, Tag, &field_names, &field_types, &@splat(.{}));
+}
+
+// unmarshalTask materializes task.op_name via myc.readString, compares it
+// against each pair's op_name, and on the first match unwraps task.input
+// via myc.unwrapAnyValue into the pair's type T, returning it tagged in a
+// UnmarshalTaskResult(pairs) union. If no pair matches, returns
+// error.UnknownOp.
+pub fn unmarshalTask(
+    comptime pairs: anytype,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    s: stores.RO,
+    task: Task,
+) !UnmarshalTaskResult(pairs) {
+    const Result = UnmarshalTaskResult(pairs);
+    var op_name_buf: [128]u8 = undefined;
+    const op_name_len = try myc.readString(io, s, task.op_name, &op_name_buf);
+    const op_name = op_name_buf[0..op_name_len];
+    inline for (pairs) |p| {
+        if (std.mem.eql(u8, op_name, p[1])) {
+            const T = p[2];
+            const v = try zigcelium.unwrapAnyValue(T, io, allocator, s, task.input);
+            return @unionInit(Result, p[0], v);
+        }
+    }
+    return error.UnknownOp;
+}
+
 test {
-    const std = @import("std");
     std.testing.refAllDecls(@This());
     _ = @import("test.zig");
 }

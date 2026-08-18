@@ -305,3 +305,105 @@ pub const MIndex = zmyc.assertType(packed struct {
 pub const Root = packed struct {
     idx: MIndex,
 };
+
+pub fn importPath(io: std.Io, dst: stores.WO, p: Path) !Root {
+    var f = try std.Io.Dir.openFileAbsolute(io, p, .{});
+    defer f.close(io);
+    return try importFile(io, dst, f);
+}
+
+// importFile imports a single regular file into the store and returns
+// a Root referencing it. The first entry is an Info entry with an empty
+// path. The file contents are split into extents of at most
+// MAX_BLOB_SIZE bytes each.
+pub fn importFile(io: std.Io, dst: stores.WO, f: std.Io.File) !Root {
+    const stat = try f.stat(io);
+    const total_size = stat.size;
+
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(std.heap.page_allocator);
+
+    // Info entry for the file path.
+    try entries.append(std.heap.page_allocator, .{
+        .key = .{ .path = "", .end_at = 0 },
+        .value = .{ .info = .{ .mode = stat.permissions.toMode() } },
+    });
+
+    // Read the file contents and post as one or more extents.
+    var offset: u64 = 0;
+    var end_at: u64 = 0;
+    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+    while (offset < total_size) {
+        const chunk_size = @min(@as(usize, stores.MAX_BLOB_SIZE), @as(usize, @intCast(total_size - offset)));
+        const n = try std.Io.File.readPositionalAll(f, io, buf[0..chunk_size], offset);
+        if (n != chunk_size) return error.UnexpectedEof;
+        const cid = try dst.post(io, buf[0..n]);
+        end_at += n;
+        try entries.append(std.heap.page_allocator, .{
+            .key = .{ .path = "", .end_at = end_at },
+            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
+        });
+        offset += n;
+    }
+
+    // Convert entries to wire format.
+    var wire_entries = std.ArrayList(WireEntry).empty;
+    defer wire_entries.deinit(std.heap.page_allocator);
+
+    var prev = Key{ .path = "", .end_at = 0 };
+    for (entries.items) |entry| {
+        try wire_entries.append(std.heap.page_allocator, entry.to_wire(prev));
+        prev = entry.key;
+    }
+
+    const entries_list = try zmyc.marshal([]const WireEntry, io, dst, wire_entries.items);
+
+    const first_mkey = MKey{
+        .append = try zmyc.marshal([]const u8, io, dst, ""),
+        .backup = 0,
+        ._ = 0,
+        .end_at_delta = 0,
+    };
+
+    return Root{
+        .idx = .{
+            .entries = entries_list,
+            .first = first_mkey,
+            .item_count = @intCast(entries.items.len),
+            .byte_count = @intCast(total_size),
+        },
+    };
+}
+
+// readFile reads all file data from a Root and returns it as an owned
+// slice. The Root must have been created by importFile (flat, depth 0).
+pub fn readFile(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: Root) ![]u8 {
+    // Unmarshal the entries list from the store.
+    const entries = try zmyc.unmarshal([]MEntry, allocator, io, ro, root.idx.entries);
+    defer allocator.free(entries);
+
+    // Calculate total extent data size.
+    var total: usize = 0;
+    for (entries) |mentr| {
+        switch (mentr.value) {
+            .extent => |ext| total += ext.len,
+            .info => {},
+        }
+    }
+
+    // Read extent data.
+    const out = try allocator.alloc(u8, total);
+    errdefer allocator.free(out);
+    var off: usize = 0;
+    for (entries) |mentr| {
+        switch (mentr.value) {
+            .extent => |ext| {
+                const got = try ro.get(io, ext.ref.cid, out[off .. off + ext.len]);
+                if (got != ext.len) return error.InvalidLoadSize;
+                off += ext.len;
+            },
+            .info => {},
+        }
+    }
+    return out;
+}

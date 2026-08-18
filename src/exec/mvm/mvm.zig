@@ -17,23 +17,11 @@ pub const NSEntry = struct {
     value: myc.AnyValue,
 };
 
-pub const EntrySpec = struct {
-    key: []const u8,
-    value: union(enum) {
-        /// buildSys adds the build system as a port.
-        buildSys,
-        /// input adds the Task payload as an AnyValue.
-        input,
-    },
-};
-
-pub const EnvSpec = []const EntrySpec;
-
 pub const Task = struct {
     /// main is a mycelium.Proc[NS, AnyValue]
     main: myc.Proc(myc.String, myc.AnyValue),
     /// env is used to specify the env that is passed to the mvm.
-    env: EnvSpec,
+    env: NS,
 };
 
 pub const Executor = struct {

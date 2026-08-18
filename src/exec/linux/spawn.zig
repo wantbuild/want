@@ -6,10 +6,11 @@ const ContainerConfig = config.ContainerConfig;
 
 const shim_binary = @embedFile("../../embedded/want-shim");
 
-pub const FDConfig = enum {
+pub const FDConfig = union(enum) {
     /// inherit the corresponding file descriptor from this process.
     inherit,
     closed,
+    file: std.Io.File,
 };
 
 pub const SpawnConfig = struct {
@@ -67,14 +68,17 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         .stdin = switch (cfg.stdin) {
             .inherit => .inherit,
             .closed => .close,
+            .file => |f| .{ .file = f },
         },
         .stdout = switch (cfg.stdout) {
             .inherit => .inherit,
             .closed => .close,
+            .file => |f| .{ .file = f },
         },
         .stderr = switch (cfg.stderr) {
             .inherit => .inherit,
             .closed => .close,
+            .file => |f| .{ .file = f },
         },
     });
 }

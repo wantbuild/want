@@ -171,6 +171,9 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro:
             const tag_i = x.tag;
             inline for (union_info.fields, 0..) |field, i| {
                 if (tag_i == i) {
+                    if (comptime @bitSizeOf(fields[i]) == 0) {
+                        return @unionInit(T, field.name, {});
+                    }
                     const Raw = @Int(.unsigned, @bitSizeOf(fields[i]));
                     const payload: fields[i] = @bitCast(@as(Raw, @truncate(x.data)));
                     const value = try unmarshal(field.type, allocator, io, ro, payload);

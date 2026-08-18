@@ -27,10 +27,11 @@ pub const System = struct {
     root_jobs: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
     // watched_dirs are directories that are being continuously imported.
-    watched_dirs: std.StringHashMapUnmanaged(*WorkTree) = .{},
+    watched_dirs: WorkTreeHM = .{},
     ports: PortHM,
 
-    const MycPort = myc.Port(void, void, myc.AnyValue, myc.AnyValue);
+    const WorkTreeHM = std.StringHashMapUnmanaged(*WorkTree);
+    pub const MycPort = myc.Port(void, void, myc.AnyValue, myc.AnyValue);
     const PortHM = std.AutoHashMap(MycPort, Port);
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, runtime_dir: std.Io.Dir) !System {
@@ -79,6 +80,7 @@ pub const System = struct {
             self.alloc.destroy(tfs);
         }
         self.watched_dirs.deinit(self.alloc);
+        self.fsstore.dir.close(self.io);
     }
 
     pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {
@@ -251,25 +253,56 @@ pub const System = struct {
 
     /// add_port adds a port to the system.
     /// Ports give access to additional resources on the host.
-    pub fn add_port(self: *System, port: Port) !myc.Port {
-        var ret: myc.Port = .{};
-        try self.io.randomSecure(self.io, ret[0..]);
-        try self.ports.put(ret, port);
-        ret;
+    pub fn add_port(self: *System, port: Port) !MycPort {
+        if (port == .sys) {
+            return .{ .token = 0 };
+        }
+        var ret: MycPort = .{ .token = 0 };
+        try self.io.randomSecure(std.mem.asBytes(&ret));
+        const port2: Port = switch (port) {
+            .host_ro => |p| .{ .host_ro = try self.intern_bytes(p) },
+            .host_rw => |p| .{ .host_rw = try self.intern_bytes(p) },
+            else => port,
+        };
+        try self.ports.put(ret, port2);
+        return ret;
     }
 
-    pub fn get_port(self: System, port: Port) ?myc.Port {
+    fn intern_bytes(self: *System, x: []const u8) ![]const u8 {
+        const internal = try self.alloc.alloc(u8, x.len);
+        std.mem.copyForwards(u8, internal, x);
+        return internal;
+    }
+
+    pub fn get_port(self: System, port: MycPort) ?Port {
+        if (port.token == 0) {
+            return .sys;
+        }
         return self.ports.get(port);
     }
 
-    pub fn drop_port(self: *System, x: myc.Port) void {
+    pub fn drop_port(self: *System, x: MycPort) void {
+        const port = self.get_port(x);
+        if (port != null) {
+            // TODO: free allocated path.
+        }
         self.ports.remove(x);
     }
 };
 
+/// Port represents access to an external resource.
+/// The System can intern ports representing resources
+/// and return myc.Port's as tokens.
+/// myc.Ports can be included arbitrarily in task data.
 pub const Port = union(enum) {
-    // path is a path on the Host machine
-    path: []const u8,
+    sys,
+    stdin,
+    /// wtro is a read-only WorkTree
+    wt_ro: *WorkTree,
+    // wtrw is a read-write WorkTree
+    wt_rw: *WorkTree,
+    host_ro: []const u8,
+    host_rw: []const u8,
 };
 
 fn sleepMs(ms: u64) void {

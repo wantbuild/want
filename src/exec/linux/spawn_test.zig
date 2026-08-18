@@ -40,9 +40,9 @@ test "spawn runs payload in shim container" {
         .root = tmpRoot.dir,
         .mounts = mounts[0..],
         .network = networks[0..],
-        .stdin = .inherit,
-        .stdout = .inherit,
-        .stderr = .inherit,
+        .stdin = .closed,
+        .stdout = .closed,
+        .stderr = .closed,
     };
 
     var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -119,9 +119,9 @@ test "spawn combinations" {
             .root = rootfs.dir,
             .mounts = scenario.mounts,
             .network = &.{},
-            .stdin = .inherit,
-            .stdout = .inherit,
-            .stderr = .inherit,
+            .stdin = .closed,
+            .stdout = .closed,
+            .stderr = .closed,
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);

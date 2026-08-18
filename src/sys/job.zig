@@ -144,6 +144,7 @@ pub const Job = struct {
             child.deinit();
         }
         self.children.deinit(self.system.alloc);
+        self.dir.close(self.system.io);
     }
 
     pub fn start(self: *Job) !void {

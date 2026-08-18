@@ -154,6 +154,9 @@ fn applyMountConfigsBeforeEnter(io: std.Io, alloc: std.mem.Allocator, root: []co
                 const size_str = try std.fmt.bufPrint(&size_buf, "size={d},mode=755", .{tmpfs_cfg.max_size});
                 try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, size_str);
             },
+            .empty_dir => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+            },
             else => {},
         }
     }
