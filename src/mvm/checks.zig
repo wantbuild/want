@@ -15,7 +15,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
     for (prog.nodes, 0..) |node, i| {
         const node_type: Type = switch (node) {
             .i0 => |inst| switch (inst.op) {
-                .ROOT => Type{ .Type2 = myc.Type2._Type2() }, // ROOT evaluates to Type2
+                .ROOT => Type{ .Type2 = myc.Type2._Type2 }, // ROOT evaluates to Type2
                 .SELF => ctx.self orelse return error.MissingSelfContext,
                 .INPUT => ctx.input orelse return error.MissingInputContext,
                 .DATA => ctx.data orelse return error.MissingDataContext,
@@ -51,8 +51,8 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .LIST_SLOT => Type.Opaque, // TODO
                 .LIST_APPEND => Type.Opaque, // TODO
                 .LIST_CONCAT => Type.Opaque, // TODO
-                .cond => Type.Opaque, // TODO
-                .condNot => Type.Opaque, // TODO
+                .COND => Type.Opaque, // TODO
+                .COND_NOT => Type.Opaque, // TODO
             },
             .i3 => Type.Opaque, // TODO
         };

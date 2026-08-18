@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("../../sys/root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const zigcelium = @import("zigcelium");
 const zwasm = @import("zwasm");
 const syscall = @import("syscall.zig");
 
@@ -9,11 +10,11 @@ pub const Task = struct {
     wasm_binary: []const u8,
 
     pub fn toAnyValue(self: Task, io: std.Io, s: stores.WO) !myc.AnyValue {
-        return myc.makeAnyValue(Task, io, s, self);
+        return zigcelium.makeAnyValue(Task, io, s, self);
     }
 
     pub fn fromAnyValue(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, val: myc.AnyValue) !Task {
-        return myc.unwrapAnyValue(Task, alloc, io, ro, val);
+        return zigcelium.unwrapAnyValue(Task, io, alloc, ro, val);
     }
 };
 
@@ -22,9 +23,9 @@ pub const Executor = struct {
         "wasm.run",
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.List)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
         for (op_names) |name| {
-            try out.append(try myc.marshal([]const u8, io, s, name));
+            try out.append(try zigcelium.marshal([]const u8, io, s, name));
         }
     }
 
@@ -73,7 +74,7 @@ test "basic wasm execution" {
     var mem_store = stores.Mem.init(alloc);
     defer mem_store.deinit();
 
-    const empty_task = sys.Task{ .op_name = .{ .ref = .{ .cid = 0 }, .len = 0 }, .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque() } } };
+    const empty_task = sys.Task{ .op_name = .{ .ref = .{ .cid = 0 }, .len = 0 }, .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque } } };
     var root_job = try sys.Job.init(&system, tmp.dir, mem_store.ro(), empty_task, 0, .{ .max_mem_bytes = 1024 });
     defer root_job.deinit();
 

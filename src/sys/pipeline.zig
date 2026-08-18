@@ -1,6 +1,7 @@
 const std = @import("std");
 const wantfs = @import("../wantfs.zig");
 const myc = @import("mycelium");
+const zigcelium = @import("zigcelium");
 const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
 const WorkTree = @import("worktree.zig").WorkTree;
@@ -104,9 +105,9 @@ pub const Pipeline = struct {
             defer snap.deinit();
             last_gen = snap.gen;
 
-            const op = myc.marshal([]const u8, self.system.io, snap.wo(), "want.build") catch continue;
+            const op = zigcelium.marshal([]const u8, self.system.io, snap.wo(), "want.build") catch continue;
             const root = snap.root();
-            const input = myc.makeAnyValue(wantfs.Root, self.system.io, snap.wo(), root) catch continue;
+            const input = zigcelium.makeAnyValue(wantfs.Root, self.system.io, snap.wo(), root) catch continue;
 
             const spawned = self.system.spawn(snap.ro, .{ .op_name = op, .input = input }) catch continue;
             self.state_lock.lockUncancelable(self.system.io);

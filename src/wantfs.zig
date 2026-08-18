@@ -1,6 +1,7 @@
 const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
+const zmyc = @import("zigcelium");
 
 // MAX_PATH_LEN
 pub const MAX_PATH_LEN = 4096;
@@ -13,6 +14,11 @@ pub const Path = []const u8;
 // PathBuf is a constant sized buffer capable of holding
 // the longest possible Path.
 pub const PathBuf = [MAX_PATH_LEN]u8;
+
+// END_AT_RESET is the sentinel end_at_delta value. A real end_at delta can
+// never exceed an extent's max size, so this value marks "end_at resets to
+// zero" (a new path begins).
+pub const END_AT_RESET: u32 = std.math.maxInt(u32);
 
 pub const Key = struct {
     path: []const u8,
@@ -29,7 +35,7 @@ pub const Info = struct {
 };
 
 pub const Extent = struct {
-    ref: myc.Ref,
+    ref: myc.Ref(anyopaque),
     len: u32,
 };
 
@@ -48,15 +54,22 @@ pub const Entry = struct {
     pub fn to_wire(self: Entry, prev: Key) WireEntry {
         std.debug.assert(self.key.path.len <= MAX_PATH_LEN);
         std.debug.assert(prev.path.len <= MAX_PATH_LEN);
-        std.debug.assert(self.key.end_at >= prev.end_at);
 
         const common_len = commonPrefixLen(prev.path, self.key.path);
+
+        // end_at is cumulative within a single path. When a new path begins,
+        // end_at drops back to zero; encode that as a sentinel delta which
+        // from_wire decodes as a reset to zero.
+        const end_at_delta: u32 = if (self.key.end_at < prev.end_at)
+            END_AT_RESET
+        else
+            @intCast(self.key.end_at - prev.end_at);
 
         return .{
             .key = .{
                 .backup = @intCast(prev.path.len - common_len),
                 .append = self.key.path[common_len..],
-                .end_at_delta = @intCast(self.key.end_at - prev.end_at),
+                .end_at_delta = end_at_delta,
             },
             .value = self.value,
         };
@@ -76,7 +89,10 @@ pub const Entry = struct {
         if (keep_len > 0) @memcpy(path[0..keep_len], prev_path[0..keep_len]);
         if (went.key.append.len > 0) @memcpy(path[keep_len..], went.key.append);
 
-        const end_at = std.math.add(u64, prev_end_at, went.key.end_at_delta) catch return error.InvalidWireEndAtDelta;
+        const end_at: u64 = if (went.key.end_at_delta == END_AT_RESET)
+            0
+        else
+            std.math.add(u64, prev_end_at, went.key.end_at_delta) catch return error.InvalidWireEndAtDelta;
 
         var out = Entry{
             .key = .{
@@ -114,7 +130,7 @@ pub const WireKey = struct {
 /// MKey is the mycelium type for a key.
 pub const MKey = packed struct {
     /// append points to a string in the store.
-    append: myc.List,
+    append: myc.String,
     backup: u16,
     _: u16,
     end_at_delta: u32,
@@ -126,10 +142,10 @@ pub const WireEntry = struct {
     value: Value,
 };
 
-pub const MEntry = struct {
+pub const MEntry = zmyc.assertType(struct {
     key: MKey,
     value: Value,
-};
+});
 
 // A Segment is a contiguous region of the filesystem.
 pub const Segment = struct {
@@ -139,26 +155,9 @@ pub const Segment = struct {
     MEntry: MEntry,
 };
 
-const myceliumIndex = !myc.marshalType([]WireIndex){};
-
 // FS is like a Segment except the first Key is always the root.
 pub const MemFS = struct {
     entries: []const Entry,
-
-    pub fn marshal(self: MemFS, io: std.Io, s: stores.WO) !myc.marshalType(Root) {
-        var root_idx: ?WireIndex = null;
-        const buf: [stores.MAX_BLOB_SIZE / myc.size_of(Root)]u8 = .{};
-        const alloc = std.heap.FixedBufferAllocator.init(buf);
-        var list = std.ArrayList(myc.marshalType(WireEntry)).init(alloc);
-        for (self.entries) |ent| {
-            const went = ent.to_wire();
-            try list.append(went.marshal());
-        }
-        if (root_idx == null) {
-            root_idx = .{WireEntry};
-        }
-        return myc.marshal(myc.marshalType(WireIndex), io, s, root_idx);
-    }
 
     pub fn print(self: MemFS, writer: *std.Io.Writer) !void {
         for (self.entries) |entry| {
@@ -287,9 +286,7 @@ pub const PathSet = union(enum) {
 };
 
 pub const WireIndex = struct {
-    ref: myc.Ref,
-    // 0 means ref contains entries.
-    depth: u8,
+    entries: []const WireEntry,
     // first is the key of the first entry.
     first: WireKey,
 
@@ -297,10 +294,8 @@ pub const WireIndex = struct {
     byte_count: u32,
 };
 
-pub const MIndex = myc.assertType(packed struct {
-    ref: myc.Ref,
-    depth: u8,
-    _: u24 = 0,
+pub const MIndex = zmyc.assertType(packed struct {
+    entries: myc.List(zmyc.typeOfMarshal(MEntry)),
     first: MKey,
     item_count: u32,
     byte_count: u32,
@@ -309,9 +304,4 @@ pub const MIndex = myc.assertType(packed struct {
 // Root is the root of the filesystem.
 pub const Root = packed struct {
     idx: MIndex,
-    first: myc.List,
-
-    pub fn marshal(self: Root, io: std.Io, s: stores.WO) myc.marshalType(Root) {
-        return myc.marshal(Root, io, s, self);
-    }
 };

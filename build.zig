@@ -29,12 +29,21 @@ pub fn build(b: *std.Build) void {
 
     const stores_mod = b.addModule("stores", .{
         .root_source_file = b.path("src/stores.zig"),
+        .target = target,
     });
     const mycelium_mod = b.addModule("mycelium", .{
         .root_source_file = b.path("src/mycelium/mycelium.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
+        },
+    });
+    const zigcelium_mod = b.addModule("zigcelium", .{
+        .root_source_file = b.path("src/zigcelium/zigcelium.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
         },
     });
     const mvm_mod = b.addModule("mvm", .{
@@ -65,6 +74,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "raylib", .module = raylib_module },
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod},
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "zwasm", .module = zwasm_module },
@@ -136,6 +146,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "ordered", .module = ordered_module },
                 .{ .name = "stores", .module = stores_mod },
                 .{ .name = "mycelium", .module = mycelium_mod },
+                .{ .name = "zigcelium", .module = zigcelium_mod},
                 .{ .name = "mvm", .module = mvm_mod },
                 .{ .name = "zwasm", .module = zwasm_module },
             },
@@ -176,38 +187,81 @@ pub fn build(b: *std.Build) void {
         run_cmd.addArgs(args);
     }
 
-    // Creates an executable that will run `test` blocks from the provided module.
-    // Here `mod` needs to define a target, which is why earlier we made sure to
-    // set the releative field.
+    // One test artifact per root module. A test executable only covers a single
+    // module, so each module gets its own. Building/running one of these only
+    // pulls in that module's dependency closure, so `zig build <module>` can be
+    // used to test a module in isolation even if the rest of the project is
+    // broken. Note: `want` (the library `mod`) and the `exe` (src/main.zig) both
+    // embed the shim/payload binaries at comptime, so they depend on
+    // `embedded_bins.step` first.
+    const stores_tests = b.addTest(.{
+        .root_module = stores_mod,
+    });
+    const mycelium_tests = b.addTest(.{
+        .root_module = mycelium_mod,
+    });
+    const mvm_tests = b.addTest(.{
+        .root_module = mvm_mod,
+    });
+    const spore_tests = b.addTest(.{
+        .root_module = spore_mod,
+    });
+    const zigcelium_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/zigcelium/zigcelium_test.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "stores", .module = stores_mod },
+                .{ .name = "mycelium", .module = mycelium_mod},
+                .{ .name = "zigcelium", .module = zigcelium_mod },
+            },
+        }),
+    });
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });
     mod_tests.step.dependOn(&embedded_bins.step);
-
-    const mycelium_tests = b.addTest(.{
-        .root_module = mycelium_mod,
-    });
-
-    // A run step that will run the test executable.
-    const run_mod_tests = b.addRunArtifact(mod_tests);
-
-    // Creates an executable that will run `test` blocks from the executable's
-    // root module. Note that test executables only test one module at a time,
-    // hence why we have to create two separate ones.
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
     exe_tests.step.dependOn(&embedded_bins.step);
 
-    // A run step that will run the second test executable.
-    const run_exe_tests = b.addRunArtifact(exe_tests);
+    // One top-level step per module: `zig build <name>` builds and runs that
+    // module's tests in isolation, independent of breakage anywhere else.
+    // Modules are listed leaf-first so a step only builds what it names; the
+    // aggregate `test` step below depends on every one of these, so `zig build
+    // test` still runs the whole suite.
+    const stores_step = b.step("stores", "Build and test the stores module");
+    stores_step.dependOn(&b.addRunArtifact(stores_tests).step);
 
-    // A top level step for running all tests. dependOn can be called multiple
-    // times and since the two run steps do not depend on one another, this will
-    // make the two of them run in parallel.
-    const test_step = b.step("test", "Run tests");
+    const mycelium_step = b.step("mycelium", "Build and test the mycelium module");
+    mycelium_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
+
+    const mvm_step = b.step("mvm", "Build and test the mvm module");
+    mvm_step.dependOn(&b.addRunArtifact(mvm_tests).step);
+
+    const spore_step = b.step("spore", "Build and test the spore module");
+    spore_step.dependOn(&b.addRunArtifact(spore_tests).step);
+
+    const zigcelium_step = b.step("zigcelium", "Build and test the zigcelium module");
+    zigcelium_step.dependOn(&b.addRunArtifact(zigcelium_tests).step);
+
+    // `want` covers both the library module (`mod`, src/root.zig) and the
+    // application's root module (src/main.zig), since a test executable only
+    // covers one module at a time.
+    const want_step = b.step("want", "Build and test the want module and executable");
+    want_step.dependOn(&b.addRunArtifact(mod_tests).step);
+    want_step.dependOn(&b.addRunArtifact(exe_tests).step);
+
+    // Aggregate `test` step: runs every module's tests (and installs the
+    // `want` executable). Each per-module step is independent, so they can run
+    // in parallel just like before.
+    const test_step = b.step("test", "Run all tests");
     test_step.dependOn(b.getInstallStep());
-    test_step.dependOn(&run_mod_tests.step);
-    test_step.dependOn(&run_exe_tests.step);
-    test_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
+    test_step.dependOn(stores_step);
+    test_step.dependOn(mycelium_step);
+    test_step.dependOn(mvm_step);
+    test_step.dependOn(spore_step);
+    test_step.dependOn(zigcelium_step);
+    test_step.dependOn(want_step);
 }

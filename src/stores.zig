@@ -6,6 +6,7 @@ pub const CID = u256;
 pub const MAX_BLOB_SIZE = 1 << 22;
 
 pub fn hash(data: []const u8) CID {
+    @setEvalBranchQuota(1_000_000);
     const salt: [32]u8 = [_]u8{0} ** 32;
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(data, &digest, .{ .key = salt });
@@ -185,3 +186,53 @@ pub const Mem = struct {
         return true;
     }
 };
+
+// Null is a stateless, comptime-usable write-only store. `post` only computes
+// the content hash (discarding the data) and `exists` always reports the blob
+// as present, so it can be used at comptime to derive CIDs without storage.
+pub const Null = struct {
+    pub fn wo() WO {
+        return .{
+            .ptr = undefined,
+            .postFn = post,
+            .hashFn = hash,
+            .existsFn = exists,
+        };
+    }
+
+    fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!CID {
+        _ = ptr;
+        _ = io;
+        return hash(data);
+    }
+
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool {
+        _ = ptr;
+        _ = io;
+        _ = cids;
+        return true;
+    }
+};
+
+test "Null wo is comptime-usable: post computes hash, exists is always true" {
+    const wo = Null.wo();
+
+    const expected = comptime hash("hello");
+    const got = try wo.post(std.testing.io, "hello");
+    try std.testing.expectEqual(expected, got);
+
+    const cid = try wo.post(std.testing.io, "world");
+    var cids = [_]CID{ cid, 0, std.math.maxInt(CID) };
+    try std.testing.expect(try wo.exists(std.testing.io, &cids));
+
+    try std.testing.expectEqual(expected, wo.hash("hello"));
+
+    const ct = comptime blk: {
+        const n = Null.wo();
+        const c = try n.post(std.testing.io, "hello");
+        var cs = [_]CID{ c, 0 };
+        break :blk .{ c, try n.exists(std.testing.io, &cs) };
+    };
+    try std.testing.expectEqual(expected, ct[0]);
+    try std.testing.expect(ct[1]);
+}

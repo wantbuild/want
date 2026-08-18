@@ -6,7 +6,7 @@ const stores = @import("stores");
 
 // Task is a well-defined unit of work.
 pub const Task = packed struct {
-    op_name: myc.List,
+    op_name: myc.String,
     input: myc.AnyValue,
 };
 

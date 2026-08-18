@@ -2,9 +2,10 @@ const std = @import("std");
 const sys = @import("../../sys/root.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
+const zigcelium = @import("zigcelium");
 
 // NS is a Namespace.
-pub const NS = myc.List;
+pub const NS = myc.String;
 
 const identity_cid = blk: {
     @setEvalBranchQuota(2_000_000);
@@ -30,7 +31,7 @@ pub const EnvSpec = []const EntrySpec;
 
 pub const Task = struct {
     /// main is a mycelium.Proc[NS, AnyValue]
-    main: myc.Proc,
+    main: myc.Proc(myc.String, myc.AnyValue),
     /// env is used to specify the env that is passed to the mvm.
     env: EnvSpec,
 };
@@ -41,9 +42,9 @@ pub const Executor = struct {
         "mvm.identity",
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.List)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
         for (op_names) |name| {
-            try out.append(try myc.marshal([]const u8, io, s, name));
+            try out.append(try zigcelium.marshal([]const u8, io, s, name));
         }
     }
     pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {

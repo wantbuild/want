@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("../../sys/root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const zigcelium = @import("zigcelium");
 
 const MountConfig = @import("config.zig").MountConfig;
 const NetworkConfig = @import("config.zig").NetworkConfig;
@@ -18,9 +19,9 @@ pub const Executor = struct {
     };
 
     /// ops writes all the supported operations to out
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.List)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
         for (op_names) |name| {
-            try out.append(try myc.marshal([]const u8, io, s, name));
+            try out.append(try zigcelium.marshal([]const u8, io, s, name));
         }
     }
 

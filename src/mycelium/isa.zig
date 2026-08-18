@@ -37,6 +37,7 @@ pub const I2 = packed struct(u30) {
         FIELD,
         /// apply (proc, input) => output
         APPLY,
+        /// eval (l: Lazy[T]) => T
         EVAL,
 
         // request response interaction on a port.
@@ -46,13 +47,17 @@ pub const I2 = packed struct(u30) {
         /// completed.
         DO,
 
-        LIST_SLOT,
-        LIST_APPEND,
-        LIST_CONCAT,
         /// cond(gate, x) => x | gate
-        cond,
+        COND,
         /// condtNot(gate, x) evaluates to x | !gate
-        condNot,
+        COND_NOT,
+
+        /// (l: List(T), slot: u32) => T
+        LIST_SLOT,
+        /// (l: List(T), x: T) => T
+        LIST_APPEND,
+        /// (ls: Array[List[T], _]) => List[T]
+        LIST_CONCAT,
     },
     arg0: u8,
     arg1: u8,
@@ -97,7 +102,7 @@ pub const ProgBuilder = struct {
     }
 
     pub fn deinit(self: *ProgBuilder) void {
-        self.buf.deinit();
+        self.buf.deinit(self.alloc);
     }
 
     pub const Node = u32;
@@ -126,36 +131,36 @@ pub const ProgBuilder = struct {
     pub fn craft(self: *ProgBuilder, ty: u32, val: u32) !Node {
         const r_ty = try self.rel8(ty);
         const r_val = try self.rel8(val);
-        try self.buf.append(I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
+        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
         return @intCast(self.buf.items.len - 1);
     }
 
     pub fn input(self: *ProgBuilder) !Node {
-        try self.buf.append(I{ .i0 = I0{ .op = .INPUT } });
+        try self.buf.append(self.alloc, I{ .i0 = I0{ .op = .INPUT } });
         return @intCast(self.buf.items.len - 1);
     }
 
     pub fn data(self: *ProgBuilder) !Node {
-        try self.buf.append(I{ .i0 = I0{ .op = .DATA } });
+        try self.buf.append(self.alloc, I{ .i0 = I0{ .op = .DATA } });
         return @intCast(self.buf.items.len - 1);
     }
 
     pub fn identity(self: *ProgBuilder, x: Node) !Node {
         const r_x = try self.rel24(x);
-        try self.buf.append(I{ .i1 = I1{ .op = .IDENTITY, .arg0 = r_x } });
+        try self.buf.append(self.alloc, I{ .i1 = I1{ .op = .IDENTITY, .arg0 = r_x } });
         return @intCast(self.buf.items.len - 1);
     }
 
     pub fn apply(self: *ProgBuilder, proc: Node, input_arg: Node) !u32 {
         const r_proc = try self.rel8(proc);
         const r_input = try self.rel8(input_arg);
-        try self.buf.append(I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
+        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
         return @intCast(self.buf.items.len - 1);
     }
 
     pub fn eval(self: *ProgBuilder, lazy: Node) !Node {
         const r_lazy = try self.rel8(lazy);
-        try self.buf.append(I{ .i2 = I2{ .op = .EVAL, .arg0 = r_lazy, .arg1 = 0 } });
+        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .EVAL, .arg0 = r_lazy, .arg1 = 0 } });
         return @intCast(self.buf.items.len - 1);
     }
 

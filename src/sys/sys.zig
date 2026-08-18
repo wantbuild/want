@@ -4,6 +4,7 @@ const exec = @import("../exec/root.zig");
 const stores = @import("stores");
 const wantfs = @import("../wantfs.zig");
 const myc = @import("mycelium");
+const zigcelium = @import("zigcelium");
 
 const Job = @import("job.zig").Job;
 const Task = @import("job.zig").Task;
@@ -24,12 +25,13 @@ pub const System = struct {
     fsstore: FSStore,
 
     root_jobs: RootJobMap,
-    op_names: std.AutoHashMapUnmanaged(myc.List, []const u8) = .{},
+    op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
     // watched_dirs are directories that are being continuously imported.
     watched_dirs: std.StringHashMapUnmanaged(*WorkTree) = .{},
     ports: PortHM,
 
-    const PortHM = std.AutoHashMap(myc.Port, Port);
+    const MycPort = myc.Port(void, void, myc.AnyValue, myc.AnyValue);
+    const PortHM = std.AutoHashMap(MycPort, Port);
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, runtime_dir: std.Io.Dir) !System {
         try runtime_dir.createDirPath(io, "blob");
@@ -129,7 +131,7 @@ pub const System = struct {
 
     // spawn spawns a root job and immediately returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
-        try myc.sync(Task, self.io, ro, self.fsstore.rw().wo(), task);
+        try zigcelium.sync(Task, self.io, ro, self.fsstore.rw().wo(), task);
         return _spawn(self, null, self.fsstore.rw().ro(), task);
     }
 

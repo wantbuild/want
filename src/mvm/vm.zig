@@ -46,24 +46,24 @@ pub const VM = struct {
         self.arena.deinit();
     }
 
-    pub fn eval(self: *VM, ro: stores.RO, lazy: myc.Lazy) anyerror!myc.AnyValue {
+    pub fn eval(self: *VM, ro: stores.RO, lazy: myc.Lazy(anyopaque)) anyerror!myc.AnyValue {
         self.reset();
         self.ro = ro;
         return self._eval(lazy);
     }
 
-    fn _eval(self: *VM, lazy: myc.Lazy) anyerror!myc.AnyValue {
+    fn _eval(self: *VM, lazy: myc.Lazy(anyopaque)) anyerror!myc.AnyValue {
         const prog = try self.loadProg(lazy.prog);
         return self.runProg(prog, null);
     }
 
-    pub fn apply(self: *VM, ro: stores.RO, proc: myc.Proc, args: myc.AnyValue) anyerror!myc.AnyValue {
+    pub fn apply(self: *VM, ro: stores.RO, proc: myc.Proc(anyopaque, anyopaque), args: myc.AnyValue) anyerror!myc.AnyValue {
         self.reset();
         self.ro = ro;
         return self._apply(proc, args);
     }
 
-    fn _apply(self: *VM, proc: myc.Proc, args: myc.AnyValue) anyerror!myc.AnyValue {
+    fn _apply(self: *VM, proc: myc.Proc(anyopaque, anyopaque), args: myc.AnyValue) anyerror!myc.AnyValue {
         const prog = try self.loadProg(proc.prog);
         return self.runProg(prog, args);
     }
@@ -104,7 +104,8 @@ pub const VM = struct {
         var any_val: myc.AnyValue = undefined;
         @memcpy(std.mem.asBytes(&any_val), data[0..sizeAv]);
 
-        const nodes = std.mem.bytesAsSlice(myc.I, @alignCast(data[sizeAv..]));
+        const nodes_bytes: []align(@alignOf(myc.I)) const u8 = @alignCast(data[sizeAv..]);
+        const nodes = std.mem.bytesAsSlice(myc.I, nodes_bytes);
 
         return Prog{
             .data = any_val,
@@ -151,12 +152,12 @@ pub const VM = struct {
                 .CONCAT => error.NotImplemented,
                 .SLOT => error.NotImplemented,
                 .FIELD => error.NotImplemented,
-                .apply => {
+                .APPLY => {
                     const proc_val = try self.resolveNode(results, i, inst.arg0);
                     const input_val = try self.resolveNode(results, i, inst.arg1);
-                    if (proc_val._type.type2.code != .Proc) return error.TypeMismatch;
-                    if (proc_val.data.len != @sizeOf(myc.Proc)) return error.InvalidDataLength;
-                    var proc: myc.Proc = undefined;
+                    if (proc_val._type.type2.code != .PROC) return error.TypeMismatch;
+                    if (proc_val.data.len != @sizeOf(myc.Proc(anyopaque, anyopaque))) return error.InvalidDataLength;
+                    var proc: myc.Proc(anyopaque, anyopaque) = undefined;
                     @memcpy(std.mem.asBytes(&proc), proc_val.data);
 
                     const input_cid = try self.postData(input_val.data);
@@ -165,21 +166,23 @@ pub const VM = struct {
                     const res_any = try self._apply(proc, input_any_val);
                     return try self.loadAnyValue(res_any);
                 },
-                .eval => {
+                .EVAL => {
                     const lazy_val = try self.resolveNode(results, i, inst.arg0);
-                    if (lazy_val._type.type2.code != .Lazy) return error.TypeMismatch;
-                    if (lazy_val.data.len != @sizeOf(myc.Lazy)) return error.InvalidDataLength;
-                    var lazy: myc.Lazy = undefined;
+                    if (lazy_val._type.type2.code != .LAZY) return error.TypeMismatch;
+                    if (lazy_val.data.len != @sizeOf(myc.Lazy(anyopaque))) return error.InvalidDataLength;
+                    var lazy: myc.Lazy(anyopaque) = undefined;
                     @memcpy(std.mem.asBytes(&lazy), lazy_val.data);
 
                     const res_any = try self._eval(lazy);
                     return try self.loadAnyValue(res_any);
                 },
-                .ask => error.NotImplemented,
-                .do => error.NotImplemented,
-                .listAppend => error.NotImplemented,
-                .cond => error.NotImplemented,
-                .condNot => error.NotImplemented,
+                .ASK => error.NotImplemented,
+                .DO => error.NotImplemented,
+                .COND => error.NotImplemented,
+                .COND_NOT => error.NotImplemented,
+                .LIST_SLOT => error.NotImplemented,
+                .LIST_APPEND => error.NotImplemented,
+                .LIST_CONCAT => error.NotImplemented,
             },
             .i3 => |inst| switch (inst.op) {
                 .PROC => error.NotImplemented,

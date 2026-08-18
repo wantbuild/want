@@ -3,6 +3,7 @@ const System = @import("sys.zig").System;
 const Task = @import("job.zig").Task;
 const stores = @import("stores");
 const myc = @import("mycelium");
+const zmyc = @import("zigcelium");
 
 test "system spawns mvm.identity task and awaits result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -16,9 +17,9 @@ test "system spawns mvm.identity task and awaits result" {
     const wo = mem.wo();
 
     const op_name = "mvm.identity";
-    const op_list = try myc.marshal([]const u8, std.testing.io, wo, op_name);
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, op_name);
 
-    const input = try myc.makeAnyValue(null, std.testing.io, wo, @as([]const u8, "hello"));
+    const input = try zmyc.makeAnyValue([]const u8, std.testing.io, wo, @as([]const u8, "hello"));
 
     const task = Task{
         .op_name = op_list,

@@ -19,7 +19,7 @@ fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_pt
     const op_name_bytes = mem.sliceAt(op_name_ptr, op_name_len) catch return 1;
     
     const op_name_cid = jc.post(op_name_bytes) catch return 1;
-    const op_name_list = myc.List{ .ref = .{ .cid = op_name_cid }, .len = op_name_len };
+    const op_name_list = myc.String{ .ref = .{ .cid = op_name_cid }, .len = op_name_len };
 
     const any_value_bytes = mem.sliceAt(input_ptr, @sizeOf(myc.AnyValue)) catch return 1;
     var input_any_value: myc.AnyValue = undefined;

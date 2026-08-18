@@ -1,6 +1,7 @@
 const std = @import("std");
 const wantfs = @import("wantfs.zig");
 const myc = @import("mycelium");
+const zigcelium = @import("zigcelium");
 const stores = @import("stores");
 
 test "fs entries roundtrip through wire format" {
@@ -64,12 +65,14 @@ fn marshalUnmarshal(comptime T: type, alloc: std.mem.Allocator, value: T) !T {
     var s = stores.Mem.init(alloc);
     defer s.deinit();
 
-    const m = try myc.marshal(T, std.testing.io, s.wo(), value);
-    return myc.unmarshal(T, alloc, std.testing.io, s.ro(), m);
+    const m = try zigcelium.marshal(T, std.testing.io, s.wo(), value);
+    return zigcelium.unmarshal(T, alloc, std.testing.io, s.ro(), m);
 }
 
 test "wire types marshal and unmarshal" {
-    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     const key_in = wantfs.WireKey{
         .backup = 4,
@@ -96,8 +99,16 @@ test "wire types marshal and unmarshal" {
     try std.testing.expectEqualDeep(entry_in.value, entry_out.value);
 
     const index_in = wantfs.WireIndex{
-        .ref = .{ .cid = 0xDEAD },
-        .depth = 2,
+        .entries = &.{
+            .{
+                .key = .{ .backup = 0, .append = "root/path", .end_at_delta = 99 },
+                .value = .{ .info = .{ .mode = 0o100644 } },
+            },
+            .{
+                .key = .{ .backup = 4, .append = "child", .end_at_delta = 0 },
+                .value = .{ .info = .{ .mode = 0o040755 } },
+            },
+        },
         .first = .{
             .backup = 0,
             .append = "root/path",
@@ -107,8 +118,7 @@ test "wire types marshal and unmarshal" {
         .byte_count = 512,
     };
     const index_out = try marshalUnmarshal(wantfs.WireIndex, alloc, index_in);
-    try std.testing.expectEqual(index_in.ref.cid, index_out.ref.cid);
-    try std.testing.expectEqual(index_in.depth, index_out.depth);
+    try std.testing.expectEqualDeep(index_in.entries, index_out.entries);
     try std.testing.expectEqual(index_in.first.backup, index_out.first.backup);
     try std.testing.expectEqualStrings(index_in.first.append, index_out.first.append);
     try std.testing.expectEqual(index_in.first.end_at_delta, index_out.first.end_at_delta);

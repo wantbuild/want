@@ -4,6 +4,7 @@ const livefs = @import("livefs.zig");
 const mycelium = @import("mycelium");
 const stores = @import("stores");
 const wantfs = @import("../wantfs.zig");
+const zigcelium = @import("zigcelium");
 
 const compact_interval_ns = 200 * std.time.ns_per_ms;
 const staging_threshold = 256;
@@ -532,23 +533,27 @@ fn cloneFS(fs: wantfs.MemFS, alloc: std.mem.Allocator) !wantfs.MemFS {
 }
 
 fn rootFromEntries(alloc: std.mem.Allocator, io: std.Io, entries: []const wantfs.Entry, wo: stores.WO) !wantfs.Root {
-    const serialized = try serializeEntries(alloc, entries);
-    defer alloc.free(serialized);
+    var wire_entries = std.ArrayList(wantfs.WireEntry).empty;
+    defer wire_entries.deinit(alloc);
 
-    const idx_ref: mycelium.Ref = .{ .cid = try wo.post(io, serialized) };
-    const first_path = if (entries.len > 0) entries[0].key.path else "";
-    const first = try mycelium.marshal([]const u8, io, wo, first_path);
+    var prev = wantfs.Key{ .path = "", .end_at = 0 };
+    for (entries) |entry| {
+        try wire_entries.append(alloc, entry.to_wire(prev));
+        prev = entry.key;
+    }
+
+    const entries_list = try zigcelium.marshal([]const wantfs.WireEntry, io, wo, wire_entries.items);
 
     const first_mkey = if (entries.len > 0) blk: {
         const k = entries[0].key;
         break :blk wantfs.MKey{
-            .append = try mycelium.marshal([]const u8, io, wo, k.path),
+            .append = try zigcelium.marshal([]const u8, io, wo, k.path),
             .backup = 0,
             ._ = 0,
             .end_at_delta = @intCast(k.end_at),
         };
     } else wantfs.MKey{
-        .append = try mycelium.marshal([]const u8, io, wo, ""),
+        .append = try zigcelium.marshal([]const u8, io, wo, ""),
         .backup = 0,
         ._ = 0,
         .end_at_delta = 0,
@@ -559,14 +564,11 @@ fn rootFromEntries(alloc: std.mem.Allocator, io: std.Io, entries: []const wantfs
 
     return .{
         .idx = .{
-            .ref = idx_ref,
-            .depth = 0,
-            ._ = 0,
+            .entries = entries_list,
             .first = first_mkey,
             .item_count = @intCast(entries.len),
             .byte_count = byte_count,
         },
-        .first = first,
     };
 }
 

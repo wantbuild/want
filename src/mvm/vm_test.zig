@@ -28,7 +28,7 @@ fn createTestProg(mem: *stores.Mem, alloc: std.mem.Allocator) !myc.AnyProg {
     var builder = myc.ProgBuilder.init(alloc);
     defer builder.deinit();
 
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque(), .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
     return builder.flush(std.testing.io, mem.rw().wo(), data);
 }
 
@@ -42,8 +42,8 @@ fn testEvalLazy() !void {
     defer vm_state.deinit();
 
     const prog = try createTestProg(&mem, allocator);
-    const lazy: myc.Lazy = .{ .prog = prog };
-    
+    const lazy: myc.Lazy(anyopaque) = .{ .prog = prog };
+
     _ = vm_state.eval(ro, lazy) catch |err| {
         if (err == error.NotImplemented) return;
         return err;
@@ -60,9 +60,9 @@ fn testApplyProc() !void {
     defer vm_state.deinit();
 
     const prog = try createTestProg(&mem, allocator);
-    const proc: myc.Proc = .{ .prog = prog };
-    const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque(), .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
-    
+    const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+    const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+
     _ = vm_state.apply(ro, proc, args) catch |err| {
         if (err == error.NotImplemented) return;
         return err;
@@ -84,15 +84,15 @@ fn testEvalIdentity() !void {
     const input_idx = try builder.input();
     _ = try builder.identity(@intCast(input_idx));
 
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque(), .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
     const prog = try builder.flush(std.testing.io, mem.rw().wo(), data);
-    
-    const proc: myc.Proc = .{ .prog = prog };
-    const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque(), .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
-    
+
+    const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+    const args_cid = try mem.rw().wo().post(std.testing.io, "identity-data");
+    const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = args_cid } };
+
     const result = try vm_state.apply(ro, proc, args);
     // The result should be `args` because identity(0) returns the previous node's value.
     try std.testing.expectEqual(args._type.type2.code, result._type.type2.code);
     try std.testing.expectEqual(args.ref.cid, result.ref.cid);
 }
-
