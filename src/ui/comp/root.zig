@@ -8,7 +8,7 @@ const palette = @import("palette.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
 const git = @import("../../git.zig");
-const wantfs = @import("../../wantfs.zig");
+const wantfs = @import("wantfs");
 const sys = @import("../../sys/root.zig");
 const linux_cfg = @import("../../exec/linux/config.zig");
 

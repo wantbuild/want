@@ -3,7 +3,7 @@ const sys = @import("../../sys/root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
-const wantfs = @import("../../wantfs.zig");
+const wantfs = @import("wantfs");
 const download = @import("download.zig");
 
 test "download executor advertises download.file op" {

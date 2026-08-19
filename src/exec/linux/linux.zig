@@ -2,7 +2,7 @@ const std = @import("std");
 const sys = @import("../../sys/root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
-const wantfs = @import("../../wantfs.zig");
+const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 
 const MountConfig = @import("config.zig").MountConfig;

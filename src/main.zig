@@ -118,7 +118,7 @@ pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTre
         "XDG_SESSION_TYPE=wayland",
         "TERM=xterm-256color",
     };
-    const wantfs = @import("wantfs.zig");
+    const wantfs = @import("wantfs");
     const initBin = try wantfs.importPath(io, s.wo(), program_path);
     const exec_linux = @import("exec/linux/linux.zig");
     var mounts = [_]exec_linux.CSpawnTask.Mount{

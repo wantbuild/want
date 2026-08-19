@@ -1,5 +1,5 @@
 const std = @import("std");
-const wantfs = @import("../wantfs.zig");
+const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const System = @import("sys.zig").System;

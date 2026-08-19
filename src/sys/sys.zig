@@ -2,7 +2,7 @@ const std = @import("std");
 const ordered = @import("ordered");
 const exec = @import("../exec/root.zig");
 const stores = @import("stores");
-const wantfs = @import("../wantfs.zig");
+const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 

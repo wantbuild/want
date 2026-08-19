@@ -2,7 +2,7 @@ const std = @import("std");
 const ordered = @import("ordered");
 const framectx = @import("../framectx.zig");
 const icons = @import("../icons.zig");
-const wantfs = @import("../../wantfs.zig");
+const wantfs = @import("wantfs");
 
 const Children = std.ArrayListUnmanaged(*Node);
 const NodeList = std.ArrayListUnmanaged(*Node);

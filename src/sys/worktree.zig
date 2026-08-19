@@ -3,7 +3,7 @@ const ordered = @import("ordered");
 const livefs = @import("livefs.zig");
 const mycelium = @import("mycelium");
 const stores = @import("stores");
-const wantfs = @import("../wantfs.zig");
+const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 
 const compact_interval_ns = 200 * std.time.ns_per_ms;

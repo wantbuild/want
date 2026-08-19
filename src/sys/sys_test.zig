@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const System = @import("sys.zig").System;
 const Task = @import("job.zig").Task;
 const stores = @import("stores");
-const wantfs = @import("../wantfs.zig");
+const wantfs = @import("wantfs");
 const linux = @import("../exec/linux/linux.zig");
 const zmyc = @import("zigcelium");
 

@@ -35,7 +35,7 @@
         },
         .zwasm = .{
             .url = "https://github.com/clojurewasm/zwasm/archive/refs/heads/main.tar.gz",
-            .hash = "zwasm-2.4.1-FT1Fv6l5jQA9XvlMlBmTGysMc9l4MWaUQjVtH2iD8Gdm",
+            .hash = "zwasm-2.5.0-FT1Fv0nrkgA0z4C06fJOFz6ITHUmGtQZE82XOdo-cUnT",
         },
     },
     .paths = .{

@@ -1,7 +1,7 @@
 const std = @import("std");
 const framectx = @import("../framectx.zig");
 const job = @import("job.zig");
-const wantfs = @import("../../wantfs.zig");
+const wantfs = @import("wantfs");
 const sys = @import("../../sys/root.zig");
 
 const Output = @This();
