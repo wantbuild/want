@@ -4,6 +4,7 @@ const myc = @import("mycelium");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
+const oci = @import("oci.zig");
 
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;
@@ -42,10 +43,27 @@ pub const TreeTask = struct {
     format: ArchiveFormat,
 };
 
+/// OciImageTask pulls a container image from a Docker/OCI registry and
+/// writes it into a wantfs filesystem, returning the resulting root tree.
+///
+/// `url` is the base repository URL for the image, e.g.
+/// "https://registry.example.com/v2/library/alpine". `hash` is the digest of
+/// the image manifest (the image id) and `algo` is the hash algorithm used to
+/// verify the manifest and every blob against its content-address digest.
+pub const OciImageTask = struct {
+    /// url is the registry repository base URL. schema must be http or https.
+    url: []const u8,
+    /// algo is the hash algorithm, sha256 and blake3 are supported.
+    algo: []const u8,
+    /// hash is the digest of the image manifest (the image id).
+    hash: stores.CID,
+};
+
 pub const Executor = struct {
     pub const op_names = [_][]const u8{
         "download.file",
         "download.tree",
+        "download.oci_image",
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -64,6 +82,7 @@ pub const Executor = struct {
             .{
                 .{ "file", "download.file", FileTask },
                 .{ "tree", "download.tree", TreeTask },
+                .{ "oci_image", "download.oci_image", OciImageTask },
             },
             alloc,
             jc.io,
@@ -73,6 +92,7 @@ pub const Executor = struct {
         return switch (taskUnion) {
             .file => |t| try execFile(jc, t),
             .tree => |t| try execTree(jc, t),
+            .oci_image => |t| try execOciImage(jc, t),
         };
     }
 
@@ -100,7 +120,7 @@ pub const Executor = struct {
             const archive = downloadBytes(jc, &client, uri) catch continue;
             defer jc.allocator.free(archive);
 
-            if (!try algoMatches(archive, task.hash, task.algo)) continue;
+            if (!try oci.algoMatches(archive, task.hash, task.algo)) continue;
 
             const root = switch (task.format) {
                 .tar => try extractTar(jc, archive),
@@ -109,6 +129,66 @@ pub const Executor = struct {
             return try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root);
         }
         return error.NoUrlMatchesHash;
+    }
+
+    /// execOciImage pulls a container image from `task.url` whose manifest hashes
+    /// to `task.hash`, and writes the image into a wantfs filesystem:
+    ///
+    ///   index.json    - the root manifest/index bytes served for the image id
+    ///   manifest.json - the resolved image manifest for the chosen platform
+    ///   config.json   - the image config blob
+    ///   blob/NNNNNN-<hex> - the image layer blobs, ordered, content-addressed
+    ///
+    /// The manifest and every blob are verified against their content-address
+    /// digest under `task.algo` before being committed. The resulting Root is
+    /// returned marshalled as an AnyValue.
+    pub fn execOciImage(jc: *sys.JobCtx, task: OciImageTask) !myc.AnyValue {
+        var reg = try oci.Registry.init(jc.allocator, jc.io, task.url, task.algo);
+        defer reg.deinit();
+
+        const index_body = try reg.manifest(task.hash);
+        defer jc.allocator.free(index_body);
+        if (index_body.len == 0) return error.DownloadFailed;
+
+        const resolved = try reg.resolveManifest(index_body);
+
+        var w = wantfs.Writer.init(jc.allocator, jc.io, jc.store.wo());
+        defer w.deinit();
+
+        // The wantfs Writer requires paths in strictly increasing byte order,
+        // so files are added sorted by name: layers, then config, index and
+        // manifest. Layers keep their application order via a zero-padded
+        // index prefix (which also sorts lexicographically) and embed their
+        // content-address digest for provenance.
+        var layer_name_buf: [64 + 16]u8 = undefined;
+        for (resolved.layers, 0..) |digest, i| {
+            defer jc.allocator.free(digest);
+            const layer = try reg.blob(digest);
+            defer jc.allocator.free(layer);
+
+            const cid = try oci.digestToCid(task.algo, digest);
+            var hex_buf: [64]u8 = undefined;
+            const hex = oci.cidToHex(cid, &hex_buf);
+            const layer_name = try std.fmt.bufPrint(&layer_name_buf, "blob/{d:0>6}-{s}", .{ i, hex });
+            try w.putFile(layer_name, 0o100644, layer);
+        }
+        jc.allocator.free(resolved.layers);
+
+        // config.json is the image configuration blob.
+        const config = try reg.blob(resolved.config);
+        defer jc.allocator.free(config);
+        jc.allocator.free(resolved.config);
+        try w.putFile("config.json", 0o100644, config);
+
+        // index.json is the root manifest/index bytes served for the image id.
+        try w.putFile("index.json", 0o100644, index_body);
+
+        // manifest.json is the resolved single-image manifest.
+        try w.putFile("manifest.json", 0o100644, resolved.manifest);
+        defer jc.allocator.free(resolved.manifest);
+
+        const root = try w.flush();
+        return try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root);
     }
 };
 
@@ -124,21 +204,6 @@ fn downloadBytes(jc: *sys.JobCtx, client: *std.http.Client, uri: std.Uri) ![]u8 
     });
     if (res.status != .ok) return error.DownloadFailed;
     return sink.toOwnedSlice();
-}
-
-// algoMatches reports whether `data` hashes to `expected` under `algo`.
-fn algoMatches(data: []const u8, expected: stores.CID, algo: []const u8) !bool {
-    if (std.mem.eql(u8, algo, "blake3")) {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.Blake3.hash(data, &digest, .{ .key = blake3_salt });
-        return @as(stores.CID, @bitCast(digest)) == expected;
-    }
-    if (std.mem.eql(u8, algo, "sha256")) {
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
-        return @as(stores.CID, @bitCast(digest)) == expected;
-    }
-    return error.UnsupportedAlgorithm;
 }
 
 // extractTar expands a (optionally gzip-compressed) tar archive into a wantfs

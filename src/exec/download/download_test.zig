@@ -5,9 +5,12 @@ const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const download = @import("download.zig");
+const oci_mock = @import("oci_mock.zig");
 
-test "download executor advertises download.file op" {
+test "download executor advertises its ops" {
     try std.testing.expectEqualStrings("download.file", download.Executor.op_names[0]);
+    try std.testing.expectEqualStrings("download.tree", download.Executor.op_names[1]);
+    try std.testing.expectEqualStrings("download.oci_image", download.Executor.op_names[2]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -17,7 +20,70 @@ test "download executor advertises download.file op" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try download.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 2), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 3), ops.items.len);
+}
+
+test "oci image task round-trips" {
+    const alloc = std.testing.allocator;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    const image_task = download.OciImageTask{
+        .url = "https://registry-1.docker.io/v2/library/alpine",
+        .hash = @as(stores.CID, 42),
+        .algo = "sha256",
+    };
+
+    const av = try zmyc.makeAnyValue(download.OciImageTask, std.testing.io, store.wo(), image_task);
+    const got = try zmyc.unwrapAnyValue(download.OciImageTask, std.testing.io, aalloc, store.ro(), av);
+    try std.testing.expectEqualStrings(image_task.url, got.url);
+    try std.testing.expectEqualStrings("sha256", got.algo);
+    try std.testing.expectEqual(@as(stores.CID, 42), got.hash);
+}
+
+test "system spawns download.oci_image root job" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // Point at the RFC 863 discard port on loopback: nothing listens there so
+    // the connect fails without needing outbound network access. The task is
+    // given a zero image id so it could never match even if the connect had
+    // succeeded.
+    const image_task = download.OciImageTask{
+        .url = "http://127.0.0.1:9/v2/library/empty",
+        .hash = @as(stores.CID, 0),
+        .algo = "sha256",
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.oci_image");
+    const input = try zmyc.makeAnyValue(download.OciImageTask, std.testing.io, wo, image_task);
+
+    const task = sys.Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const result = try system.spawn(rw.ro(), task);
+    const job = result[1];
+
+    const got = job.await();
+    // The task must have been routed to the download executor (not the
+    // UnknownOp fallthrough) and must fail because the URL is unreachable.
+    if (got) |_| {
+        return error.DownloadUnexpectedlySucceeded;
+    } else |err| {
+        try std.testing.expect(err != error.UnknownOp);
+    }
 }
 
 test "tree task round-trips" {
@@ -211,3 +277,60 @@ test "download.tree expands tar.gz and zip archives through the system" {
         try std.testing.expect(entries.len > 5);
     }
 }
+
+test "download.oci_image pulls a container image from a mock registry" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // Serve a tiny in-memory image from a local OCI registry so the pull is
+    // hermetic and deterministic: manifest, config blob, and one layer blob
+    // are all served by digest and content-verified end to end.
+    var reg = try oci_mock.MockRegistry.init(std.testing.allocator, std.testing.io, "127.0.0.1");
+    defer reg.deinit();
+    try reg.start();
+
+    const image_task = download.OciImageTask{
+        .url = reg.base,
+        .hash = runtimeCidFromHex(reg.manifest_digest),
+        .algo = "sha256",
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.oci_image");
+    const input = try zmyc.makeAnyValue(download.OciImageTask, std.testing.io, wo, image_task);
+
+    const task = sys.Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const result = try system.spawn(rw.ro(), task);
+    const job = result[1];
+
+    const got = try job.await();
+    const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+
+    // The image must have been pulled into a tree with at least the root
+    // index, the resolved manifest, the config blob and one layer blob.
+    const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
+    defer std.testing.allocator.free(entries);
+    try std.testing.expect(entries.len >= 4);
+}
+
+// runtimeCidFromHex parses a 64-character hex digest into a CID at runtime
+// (cidFromHex is comptime-only). Byte order matches cidFromHex.
+fn runtimeCidFromHex(hex: []const u8) stores.CID {
+    var out: [32]u8 = undefined;
+    for (0..32) |i| {
+        const hi = std.fmt.charToDigit(hex[i * 2], 16) catch unreachable;
+        const lo = std.fmt.charToDigit(hex[i * 2 + 1], 16) catch unreachable;
+        out[i] = (hi << 4) | lo;
+    }
+    return @bitCast(out);
+}
+
