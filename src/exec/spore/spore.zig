@@ -6,16 +6,18 @@ const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
 
-/// Task is the input for the spore.eval op: a filesystem root and the path
+/// Task is the input for the OP_COMPILE op: a filesystem root and the path
 /// within that root to compile and print.
 pub const Task = struct {
     root: wantfs.Root,
     path: []const u8,
 };
 
+pub const OP_COMPILE = "spore.compile";
+
 pub const Executor = struct {
     pub const op_names = [_][]const u8{
-        "spore.eval",
+        OP_COMPILE,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -31,7 +33,7 @@ pub const Executor = struct {
         const alloc = arena.allocator();
 
         const taskUnion = try sys.unmarshalTask(
-            .{.{ "eval", "spore.eval", Task }},
+            .{.{ "eval", OP_COMPILE, Task }},
             alloc,
             jc.io,
             jc.store.ro(),
@@ -43,16 +45,14 @@ pub const Executor = struct {
     }
 };
 
-/// spawn marshals a spore.eval task into `wo` and schedules it as a root job.
+/// spawn marshals a spore.compile task into `wo` and schedules it as a root job.
 pub fn spawn(
     io: std.Io,
     bsys: *sys.System,
     ro: stores.RO,
-    wo: stores.WO,
-    x: Task,
-) !struct { sys.FQJobID, *sys.Job } {
+    wo: stores.WO, x: Task) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, "spore.eval"),
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_COMPILE),
         .input = try zigcelium.makeAnyValue(Task, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -96,7 +96,7 @@ fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !myc.AnyValue {
     return try zigcelium.makeAnyValue(void, io, wo, {});
 }
 
-test "spore.eval Task marshals and unmarshals" {
+test "spore.compile Task marshals and unmarshals" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -117,7 +117,7 @@ test "spore.eval Task marshals and unmarshals" {
     try std.testing.expectEqual(root.idx.item_count, got.root.idx.item_count);
 }
 
-test "spore.eval Task syncs across stores" {
+test "spore.compile Task syncs across stores" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
