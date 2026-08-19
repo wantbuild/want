@@ -14,19 +14,19 @@ const ModuleImporter = compiler.ModuleImporter;
 
 // Source resolves a package path to the source files that make it up. It is
 // a vtable-erased callback; holding types keep whatever state they need. A
-// `prefix` is logically prepended to any path before the callback is invoked.
+// `prefix` namespaces the paths this source owns.
 pub const Source = struct {
     prefix: []const u8 = "",
     data: *anyopaque,
     func: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice,
 
-    // import joins `prefix` with `path` and dispatches to `func`.
+    // import returns NotFound unless `path` starts with `prefix`; when it
+    // does, it strips the prefix and dispatches the remainder to `func`.
     pub fn import(self: Source, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !FileSlice {
-        const full = if (self.prefix.len == 0)
-            path
-        else
-            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.prefix, path });
-        return self.func(self.data, io, alloc, full);
+        if (!std.mem.startsWith(u8, path, self.prefix)) {
+            return error.NotFound;
+        }
+        return self.func(self.data, io, alloc, path[self.prefix.len..]);
     }
 };
 
@@ -164,12 +164,14 @@ pub const Builder = struct {
     allocator: std.mem.Allocator,
     srcs: []const Source,
     modules: std.StringHashMap(Module),
+    building: std.StringHashMap(void),
 
     pub fn init(allocator: std.mem.Allocator, srcs: []const Source) Self {
         return .{
             .allocator = allocator,
             .srcs = srcs,
             .modules = std.StringHashMap(Module).init(allocator),
+            .building = std.StringHashMap(void).init(allocator),
         };
     }
 
@@ -177,6 +179,10 @@ pub const Builder = struct {
         var it = self.modules.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.modules.deinit();
+
+        var bit = self.building.keyIterator();
+        while (bit.next()) |key| self.allocator.free(key.*);
+        self.building.deinit();
     }
 
     // build compiles the package at `path` and returns its Module. Source files
@@ -204,13 +210,24 @@ pub const Builder = struct {
     }
 
     // buildPath builds (or returns the cached) Module for `path`, recursively
-    // building any imported packages first.
+    // building any imported packages first. Paths currently being built are
+    // tracked in `building` so import cycles fail instead of recursing forever.
     fn buildPath(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8) !Module {
         if (self.modules.get(path)) |mod| {
             return mod;
         }
+        if (self.building.contains(path)) {
+            return error.ImportCycle;
+        }
 
         const file_slice = try self.loadFileSlice(io, path);
+
+        // Mark this path as in-progress before recursing into imports.
+        const key = try self.allocator.dupe(u8, path);
+        self.building.put(key, {}) catch |err| {
+            self.allocator.free(key);
+            return err;
+        };
 
         var comp = Compiler.init(self.allocator, preamble, self.moduleImporter());
         defer comp.deinit();
@@ -224,9 +241,13 @@ pub const Builder = struct {
         }
 
         const mod = try comp.compile(io, wo, ro, file_slice);
-        const key = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(key);
-        try self.modules.put(key, mod);
+
+        // Transfer the owned key from the in-progress set to the module cache.
+        _ = self.building.remove(path);
+        self.modules.put(key, mod) catch |err| {
+            self.allocator.free(key);
+            return err;
+        };
         return mod;
     }
 };
@@ -307,13 +328,19 @@ fn lessThanFile(_: void, a: File, b: File) bool {
 }
 
 // isDir reports whether `path` resolves to a directory within the tree.
-// A path that names a file exactly is a file; a path with descendants is a
-// directory. An absent path is an error, except "" which is the root dir.
+// A path that names a directory exactly is a directory; a path with
+// descendants is a directory. An absent path is an error, except "" which is
+// the root dir.
 fn isDir(entries: []const wantfs.Entry, path: []const u8) !bool {
     for (entries) |entry| {
         if (entry.key.end_at != 0) continue;
         const p = entry.key.path;
-        if (std.mem.eql(u8, p, path)) return false;
+        if (std.mem.eql(u8, p, path)) {
+            return switch (entry.value) {
+                .info => |info| (info.mode & 0o170000) == 0o040000,
+                .extent => false,
+            };
+        }
         if (p.len > path.len and std.mem.startsWith(u8, p, path) and p[path.len] == '/') {
             return true;
         }

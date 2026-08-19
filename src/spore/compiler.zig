@@ -294,15 +294,20 @@ pub const Compiler = struct {
     }
 
     // dumpModule unmarshals `mod`'s namespace and aliases every symbol into
-    // `scope` as `{pkgpath}.{symbol}` -> value.
+    // `scope` as `{pkgname}.{symbol}` -> value, where `pkgname` is the last
+    // path element of the package path.
     fn dumpModule(self: *Self, io: std.Io, ro: stores.RO, scope: *FileScope, pkgpath: []const u8, mod: Module) !void {
         if (mod.ns.len == 0) return;
+        const pkgname = if (std.mem.lastIndexOfScalar(u8, pkgpath, '/')) |i|
+            pkgpath[i + 1 ..]
+        else
+            pkgpath;
         const entries = try zmyc.unmarshal([]NSEntry, self.allocator, io, ro, mod.ns);
         defer self.allocator.free(entries);
         for (entries) |e| {
             const orig = try zmyc.unmarshal([]u8, self.allocator, io, ro, e.key);
             defer self.allocator.free(orig);
-            const full = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ pkgpath, orig });
+            const full = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ pkgname, orig });
             defer self.allocator.free(full);
             try scope.put(full, e.value);
         }

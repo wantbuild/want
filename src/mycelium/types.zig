@@ -161,13 +161,14 @@ pub const List = packed struct {
             defer elem_ty.deinit();
             const elem_bits = try elem_ty.sizeOf(io, alloc, src);
             if (elem_bits != 0) {
-                const total_bits = @as(usize, list.len) * elem_bits;
-                const buf = try alloc.alloc(u8, (total_bits + 7) / 8);
+                // Elements are packed back-to-back at byte granularity, so use
+                // the byte size (not the bit size) to locate each element.
+                const elem_bytes = (elem_bits + 7) / 8;
+                const buf = try alloc.alloc(u8, @as(usize, list.len) * elem_bytes);
                 defer alloc.free(buf);
                 _ = try src.get(io, list.ref.cid, buf);
                 for (0..list.len) |i| {
-                    const elem = try sliceBits(alloc, buf, @as(usize, i) * elem_bits, elem_bits);
-                    defer alloc.free(elem);
+                    const elem = buf[@as(usize, i) * elem_bytes ..][0..elem_bytes];
                     try elem_ty.x.syncValue(io, alloc, src, dst, elem);
                 }
             }

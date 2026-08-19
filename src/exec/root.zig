@@ -7,14 +7,16 @@ const Linux = @import("linux/linux.zig");
 const Wasm = @import("wasm/wasm.zig");
 const Mvm = @import("mvm/mvm.zig");
 const Download = @import("download/download.zig");
+const Spore = @import("spore/spore.zig");
 
-const ExecutorKind = enum { linux, wasm, mvm, download };
+const ExecutorKind = enum { linux, wasm, mvm, download, spore };
 
 const sub_executors = .{
     .{ .kind = .linux, .Exec = Linux.Executor },
     .{ .kind = .wasm, .Exec = Wasm.Executor },
     .{ .kind = .mvm, .Exec = Mvm.Executor },
     .{ .kind = .download, .Exec = Download.Executor },
+    .{ .kind = .spore, .Exec = Spore.Executor },
 };
 
 const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
@@ -47,6 +49,7 @@ pub const Executor = struct {
     wasm: Wasm.Executor = .{},
     mvm: Mvm.Executor = .{},
     download: Download.Executor = .{},
+    spore: Spore.Executor = .{},
 
     pub fn init() Executor {
         return .{};
@@ -61,6 +64,7 @@ pub const Executor = struct {
                     .wasm => self.wasm.exec(jc, task),
                     .mvm => self.mvm.exec(jc, task),
                     .download => self.download.exec(jc, task),
+                    .spore => self.spore.exec(jc, task),
                 };
             }
         }
@@ -74,4 +78,5 @@ test {
     _ = @import("mvm/mvm.zig");
     _ = @import("download/download.zig");
     _ = @import("download/download_test.zig");
+    _ = @import("spore/spore.zig");
 }

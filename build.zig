@@ -223,6 +223,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "zigcelium", .module = zigcelium_mod},
                 .{ .name = "mvm", .module = mvm_mod },
                 .{ .name = "wantfs", .module = wantfs_mod },
+                .{ .name = "spore", .module = spore_mod },
                 .{ .name = "zwasm", .module = zwasm_module },
             },
         }),

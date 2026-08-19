@@ -86,3 +86,24 @@ test "builder resolves imports and references alias definitions" {
     const bits_mod = builder.modules.get("bits").?;
     try std.testing.expectEqual(@as(usize, 4), bits_mod.ns.len);
 }
+
+test "builder rejects import cycles" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("a.sp", 0o100644, "(import \"b.sp\")\n(def A 1)\n");
+    try w.putFile("b.sp", 0o100644, "(import \"a.sp\")\n(def B 2)\n");
+    const root = try w.flush();
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    defer builder.deinit();
+
+    try std.testing.expectError(error.ImportCycle, builder.build(std.testing.io, store.ro(), store.wo(), "a.sp"));
+}
