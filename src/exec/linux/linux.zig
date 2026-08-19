@@ -27,7 +27,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
         _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -45,7 +45,7 @@ pub const Executor = struct {
         };
     }
 
-    fn cspawn(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: CSpawnTask) !myc.AnyValue {
+    fn cspawn(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: CSpawnTask) !sys.Result {
         const io = jc.io;
         const ro = jc.store.ro();
 
@@ -118,7 +118,7 @@ pub const Executor = struct {
             .signal => 255,
             else => return error.UnexpectedExit,
         };
-        return try zigcelium.makeAnyValue(u8, io, jc.store.wo(), exit_code);
+        return .{ .ok = try zigcelium.makeAnyValue(u8, io, jc.store.wo(), exit_code) };
     }
 };
 

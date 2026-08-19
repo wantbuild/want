@@ -26,7 +26,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
         _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -58,7 +58,7 @@ pub fn spawn(
     return try bsys.spawn(ro, task);
 }
 
-fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !myc.AnyValue {
+fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
     const wo = jc.store.wo();
@@ -93,7 +93,7 @@ fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !myc.AnyValue {
     }
     try stdout_file_writer.flush();
 
-    return try zigcelium.makeAnyValue(void, io, wo, {});
+    return .{ .ok = try zigcelium.makeAnyValue(void, io, wo, {}) };
 }
 
 test "spore.compile Task marshals and unmarshals" {

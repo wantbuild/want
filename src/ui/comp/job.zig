@@ -691,7 +691,10 @@ fn stateLabel(state: JobState) []const u8 {
 fn rootDoneValue(info: sys.JobInfo) ?myc.AnyValue {
     return switch (info.state) {
         .running => null,
-        .done => |d| if (d.result) |value| value else |_| null,
+        .done => |d| if (d.result) |res| switch (res) {
+            .ok => |v| v,
+            .err => |v| v,
+        } else |_| null,
     };
 }
 

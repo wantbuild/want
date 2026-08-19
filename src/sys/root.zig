@@ -6,6 +6,7 @@ pub const Job = @import("job.zig").Job;
 pub const Task = @import("job.zig").Task;
 pub const JobInfo = @import("job.zig").JobInfo;
 pub const JobCtx = @import("job.zig").JobCtx;
+pub const Result = @import("job.zig").Result;
 pub const Pipeline = @import("pipeline.zig").Pipeline;
 pub const JobID = @import("job.zig").JobID;
 pub const FQJobID = @import("sys.zig").FQJobID;
@@ -46,7 +47,7 @@ pub fn unmarshalTask(
     s: stores.RO,
     task: Task,
 ) !UnmarshalTaskResult(pairs) {
-    const Result = UnmarshalTaskResult(pairs);
+    const UResult = UnmarshalTaskResult(pairs);
     var op_name_buf: [128]u8 = undefined;
     const op_name_len = try myc.readString(io, s, task.op_name, &op_name_buf);
     const op_name = op_name_buf[0..op_name_len];
@@ -54,7 +55,7 @@ pub fn unmarshalTask(
         if (std.mem.eql(u8, op_name, p[1])) {
             const T = p[2];
             const v = try zigcelium.unwrapAnyValue(T, io, allocator, s, task.input);
-            return @unionInit(Result, p[0], v);
+            return @unionInit(UResult, p[0], v);
         }
     }
     return error.UnknownOp;

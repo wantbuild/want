@@ -29,7 +29,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
         _ = self;
 
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);

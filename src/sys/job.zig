@@ -10,6 +10,15 @@ pub const Task = packed struct {
     input: myc.AnyValue,
 };
 
+// Result is the outcome of a finished Job: either the value the op produced
+// (ok) or a marshalled application error (err). Zig errors returned from Job
+// methods are system errors (cancelled, timeout, I/O, async, &c), distinct from
+// application errors which are carried in Result.err.
+pub const Result = union(enum) {
+    ok: myc.AnyValue,
+    err: myc.AnyValue,
+};
+
 pub const JobLimits = struct {
     // max_mem_bytes is the maximum number of bytes the Job can use.
     max_mem_bytes: u32,
@@ -29,7 +38,7 @@ pub const JobInfo = struct {
 
     // Done is information only available when the job is done.
     pub const Done = struct {
-        result: anyerror!myc.AnyValue,
+        result: anyerror!Result,
         done_at: std.Io.Timestamp,
     };
 
@@ -40,7 +49,7 @@ pub const JobInfo = struct {
 
 pub const JobID = u32;
 
-const Future = std.Io.Future(anyerror!myc.AnyValue);
+const Future = std.Io.Future(anyerror!Result);
 
 pub const Job = struct {
     system: *System,
@@ -153,7 +162,7 @@ pub const Job = struct {
         self.future = std.Io.async(self.system.io, runAsync, .{self});
     }
 
-    pub fn await(self: *Job) !myc.AnyValue {
+    pub fn await(self: *Job) !Result {
         if (self.future) |*future| {
             const done_at = std.Io.Timestamp.now(self.system.io, .real);
             const result = future.await(self.system.io);
@@ -211,7 +220,7 @@ pub const Job = struct {
         };
     }
 
-    fn run(self: *Job) !myc.AnyValue {
+    fn run(self: *Job) !Result {
         std.log.info("job run: created_at={d} op={any} input={any}", .{ self.created_at, self.task.op_name, self.task.input });
         var jc = JobCtx{
             .job = self,
@@ -222,7 +231,7 @@ pub const Job = struct {
         return self.system.execs.exec(&jc, self.task);
     }
 
-    fn runAsync(self: *Job) anyerror!myc.AnyValue {
+    fn runAsync(self: *Job) anyerror!Result {
         return try self.run();
     }
 

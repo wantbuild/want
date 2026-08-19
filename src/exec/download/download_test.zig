@@ -185,9 +185,13 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
-    const got = job.await() catch |err| {
+    const res = job.await() catch |err| {
         std.debug.print("download job failed: {s}\n", .{@errorName(err)});
         return err;
+    };
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
     };
 
     const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
@@ -263,9 +267,13 @@ test "download.tree expands tar.gz and zip archives through the system" {
         const result = try system.spawn(rw.ro(), task);
         const job = result[1];
 
-        const got = job.await() catch |err| {
+        const res = job.await() catch |err| {
             std.debug.print("download.tree job failed: {s}\n", .{@errorName(err)});
             return err;
+        };
+        const got = switch (res) {
+            .ok => |v| v,
+            .err => return error.Unexpected,
         };
 
         const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
@@ -312,7 +320,11 @@ test "download.oci_image pulls a container image from a mock registry" {
     const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
-    const got = try job.await();
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
     const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
 
     // The image must have been pulled into a tree with at least the root

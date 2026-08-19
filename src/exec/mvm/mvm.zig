@@ -47,10 +47,10 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
         _ = self;
         if (task.op_name.ref.cid == identity_cid) {
-            return task.input;
+            return .{ .ok = task.input };
         }
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -71,7 +71,7 @@ pub const Executor = struct {
 
 /// apply runs the mycelium VM on `t.main` with the namespace `t.ns` as its
 /// input, syncing the result back into the job store.
-fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !myc.AnyValue {
+fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
     const wo = jc.store.wo();
@@ -82,7 +82,7 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !myc.AnyValue 
     defer vm_state.deinit();
     const result = try vm_state.apply(ro, t.main, args);
     try result.sync(io, alloc, vm_state.store(), wo);
-    return result;
+    return .{ .ok = result };
 }
 
 /// spawn marshals an mvm.apply task into `wo` and schedules it as a root job.

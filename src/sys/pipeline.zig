@@ -118,8 +118,11 @@ pub const Pipeline = struct {
 
             self.state_lock.lockUncancelable(self.system.io);
             self.last_done = spawned[0];
-            if (await_result) |_| {
-                self.last_successful = spawned[0];
+            if (await_result) |res| {
+                switch (res) {
+                    .ok => self.last_successful = spawned[0],
+                    .err => {},
+                }
             } else |_| {}
             self.state_lock.unlock(self.system.io);
         }

@@ -31,7 +31,11 @@ test "system spawns mvm.identity task and awaits result" {
     const result = try system.spawn(mem.ro(), task);
     const job = result[1];
 
-    const got = try job.await();
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
 
     try std.testing.expectEqual(input.ref.cid, got.ref.cid);
     try std.testing.expectEqual(input._type.ref.cid, got._type.ref.cid);
@@ -91,9 +95,13 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     // Spawn and await.
     const result = try system.spawn(rw.ro(), task);
     const job = result[1];
-    const got = job.await() catch |err| {
+    const res = job.await() catch |err| {
         std.debug.print("cspawn job failed: {s}\n", .{@errorName(err)});
         return err;
+    };
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
     };
 
     // The result should be a u8 exit code. With the /dev mount, the

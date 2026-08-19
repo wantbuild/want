@@ -72,7 +72,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !myc.AnyValue {
+    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
         _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -100,14 +100,14 @@ pub const Executor = struct {
     /// task.hash. The matching content is streamed into wantfs and its root is
     /// returned marshalled as an AnyValue. If no URL matches, an error is
     /// returned.
-    pub fn execFile(jc: *sys.JobCtx, task: FileTask) !myc.AnyValue {
+    pub fn execFile(jc: *sys.JobCtx, task: FileTask) !sys.Result {
         const root = try downloadMatching(jc, task.urls, task.hash, task.algo);
-        return try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root);
+        return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
 
     /// execTree downloads an archive matching task.hash and expands it into a
     /// wantfs filesystem, returning its root marshalled as an AnyValue.
-    pub fn execTree(jc: *sys.JobCtx, task: TreeTask) !myc.AnyValue {
+    pub fn execTree(jc: *sys.JobCtx, task: TreeTask) !sys.Result {
         var client = std.http.Client{
             .allocator = jc.allocator,
             .io = jc.io,
@@ -126,7 +126,7 @@ pub const Executor = struct {
                 .tar => try extractTar(jc, archive),
                 .zip => try extractZip(jc, archive),
             };
-            return try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root);
+            return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
         }
         return error.NoUrlMatchesHash;
     }
@@ -142,7 +142,7 @@ pub const Executor = struct {
     /// The manifest and every blob are verified against their content-address
     /// digest under `task.algo` before being committed. The resulting Root is
     /// returned marshalled as an AnyValue.
-    pub fn execOciImage(jc: *sys.JobCtx, task: OciImageTask) !myc.AnyValue {
+    pub fn execOciImage(jc: *sys.JobCtx, task: OciImageTask) !sys.Result {
         var reg = try oci.Registry.init(jc.allocator, jc.io, task.url, task.algo);
         defer reg.deinit();
 
@@ -188,7 +188,7 @@ pub const Executor = struct {
         defer jc.allocator.free(resolved.manifest);
 
         const root = try w.flush();
-        return try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root);
+        return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
 };
 
