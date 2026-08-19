@@ -6,11 +6,19 @@ const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
 
-/// Task is the input for the OP_COMPILE op: a filesystem root and the path
-/// within that root to compile and print.
+/// Task is the input for the OP_COMPILE op: the sources to build from and the
+/// path within them to compile and print. Each Source namespaces its files
+/// under a `prefix`; the standard library is added implicitly by the Builder,
+/// so it need not be listed here.
 pub const Task = struct {
-    root: wantfs.Root,
+    srcs: []const Source,
     path: []const u8,
+};
+
+/// Source is a filesystem root plus the prefix its files live under.
+pub const Source = struct {
+    prefix: []const u8,
+    root: wantfs.Root,
 };
 
 pub const OP_COMPILE = "spore.compile";
@@ -63,21 +71,29 @@ fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const ro = jc.store.ro();
     const wo = jc.store.wo();
 
-    // The worktree root lives under the "_/" namespace so user files can't
-    // collide with the standard library's top-level packages. The source's
-    // prefix strips "_/" before the unprefixed root is queried.
-    var wf = spore.WantFSSource.init(ro, t.root);
-    var src = wf.source();
-    src.prefix = "_/";
+    // Each Task source becomes a WantFSSource carrying the prefix it was told
+    // to live under. The standard library is appended as the final source, so
+    // the caller only names the sources it actually owns.
+    const srcs: []spore.Source = try alloc.alloc(spore.Source, t.srcs.len + 1);
+    var entrypoint: ?spore.Source = null;
+    for (t.srcs, 0..) |s, i| {
+        const wf = try alloc.create(spore.WantFSSource);
+        wf.* = spore.WantFSSource.init(ro, s.root);
+        var src = wf.source();
+        src.prefix = s.prefix;
+        if (std.mem.startsWith(u8, t.path, src.prefix)) {
+            entrypoint = src;
+        }
+        srcs[i] = src;
+    }
+    srcs[t.srcs.len] = spore.StdLib.source();
 
-    const target = try std.fmt.allocPrint(alloc, "_/{s}", .{t.path});
-
-    var builder = spore.Builder.init(alloc, &.{ src, spore.StdLib.source() });
+    var builder = spore.Builder.init(alloc, srcs);
     defer builder.deinit();
 
-    _ = try builder.build(io, ro, wo, target);
+    _ = try builder.build(io, ro, wo, t.path);
 
-    const files = try src.import(io, alloc, target);
+    const files = try entrypoint.?.import(io, alloc, t.path);
 
     var parser = spore.Parser.init(alloc);
     defer parser.deinit();
@@ -109,12 +125,12 @@ test "spore.compile Task marshals and unmarshals" {
     try w.putFile("a.sp", 0o100644, "(def x 1)\n");
     const root = try w.flush();
 
-    const task = Task{ .root = root, .path = "a.sp" };
+    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "a.sp" };
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, store.wo(), task);
     const got = try zigcelium.unwrapAnyValue(Task, std.testing.io, alloc, store.ro(), av);
 
     try std.testing.expectEqualStrings("a.sp", got.path);
-    try std.testing.expectEqual(root.idx.item_count, got.root.idx.item_count);
+    try std.testing.expectEqual(@as(usize, 1), got.srcs.len);
 }
 
 test "spore.compile Task syncs across stores" {
@@ -132,7 +148,7 @@ test "spore.compile Task syncs across stores" {
     try w.putFile("a.sp", 0o100644, "(def x 1)\n");
     const root = try w.flush();
 
-    const task = Task{ .root = root, .path = "a.sp" };
+    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "a.sp" };
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
 
@@ -159,7 +175,7 @@ test "spore.eval Task syncs a directory tree across stores" {
     try w.putFile("mod/b.sp", 0o100644, "(def b 2)\n");
     const root = try w.flush();
 
-    const task = Task{ .root = root, .path = "mod" };
+    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "mod" };
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
 

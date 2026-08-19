@@ -74,11 +74,12 @@ test "builder resolves imports and references alias definitions" {
     const root = try w.flush();
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source(), spore.StdLib.source() });
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
     defer builder.deinit();
 
     // The main module defines B8 and Alias, referencing symbols from the
-    // imported bits package; those aliases are bumped into this Module's NS.
+    // imported bits package (added implicitly as the Builder's last source);
+    // those aliases are bumped into this Module's NS.
     const module = try builder.build(std.testing.io, store.ro(), store.wo(), "main.sp");
     try std.testing.expectEqual(@as(usize, 2), module.ns.len);
 

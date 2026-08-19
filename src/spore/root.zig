@@ -17,8 +17,9 @@ pub const ModuleImporter = @import("compiler.zig").ModuleImporter;
 pub const preamble = @import("compiler.zig").preamble;
 
 // StdLib is the standard library source, embedded at compile time as a
-// JSONSource whose keys are package paths relative to the stdlib root. Pass it
-// to Builder.init to make the standard library importable.
+// JSONSource whose keys are package paths relative to the stdlib root. The
+// Builder appends it as the last source automatically, so callers do not need
+// to pass it to Builder.init.
 pub const StdLib = JSONSource.init(@import("spore_stdlib").json);
 
 test {

@@ -1,6 +1,7 @@
 const std = @import("std");
 const sys = @import("sys/root.zig");
 const git = @import("git.zig");
+const spore_cmd = @import("cmd/spore.zig");
 
 pub fn main(init: std.process.Init) !void {
     const arena: std.mem.Allocator = init.arena.allocator();
@@ -62,9 +63,9 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, command, "eval")) {
+    if (std.mem.eql(u8, command, "sp")) {
         if (args.len < 3) return error.MissingArgument;
-        try evalCommand(io, &system, args[2..]);
+        try spore_cmd.main(io, &system, args[2..]);
         return;
     }
 
@@ -85,21 +86,6 @@ fn execCommand(io: std.Io, alloc: std.mem.Allocator, bsys: *sys.System, args: []
     _ = try job.await();
 }
 
-fn evalCommand(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
-    if (args.len < 1) return error.MissingArgument;
-    const path: []const u8 = args[0];
-    var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
-    defer dir.close(io);
-    const wt = try bsys.addDir(dir);
-    var snap = try wt.view(io, null);
-    defer snap.deinit();
-    const spore_exec = @import("exec/spore/spore.zig");
-    const task = spore_exec.Task{ .root = snap.root(), .path = path };
-    const spawned = try spore_exec.spawn(io, bsys, snap.ro, snap.wo(), task);
-    const job = spawned[1];
-    _ = try job.await();
-}
-
 fn printHelp(io: std.Io, program_name: []const u8) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
@@ -110,7 +96,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  build   Import and build the current workspace\n");
     try stdout_writer.writeAll("  ui      Start the interactive UI\n");
     try stdout_writer.writeAll("  exec    Execute a binary within a container\n");
-    try stdout_writer.writeAll("  eval    Compile and print a spore module\n");
+    try stdout_writer.writeAll("  sp      Compile and print a spore module (sp build)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.flush();
 }

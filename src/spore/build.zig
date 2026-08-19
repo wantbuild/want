@@ -4,6 +4,12 @@ const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const compiler = @import("compiler.zig");
 
+// StdLib is the standard library source, embedded at compile time as a
+// JSONSource whose keys are package paths relative to the stdlib root. The
+// Builder appends it as the last source, so imports of standard library
+// packages resolve without callers naming it explicitly.
+const StdLib = JSONSource.init(@import("spore_stdlib").json);
+
 const File = compiler.File;
 const FileSlice = compiler.FileSlice;
 
@@ -153,16 +159,18 @@ fn jsonImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []
     return j.load(io, alloc, path);
 }
 
-// Builder builds a Module from a wantfs.Root, recursively compiling every
+// Builder builds a Module from a set of sources, recursively compiling every
 // imported package. `srcs` are external importers referencing state owned by
-// the caller; they are consulted after the build-time wantfs importer. Compiled
-// modules are cached in `modules`, keyed by package path, and imports resolve
-// against that map via a single ModuleImporter callback.
+// the caller; the standard library is appended as the last source
+// automatically. Compiled modules are cached in `modules`, keyed by package
+// path, and imports resolve against that map via a single ModuleImporter
+// callback.
 pub const Builder = struct {
     const Self = @This();
 
     allocator: std.mem.Allocator,
     srcs: []const Source,
+    stdlib: Source,
     modules: std.StringHashMap(Module),
     building: std.StringHashMap(void),
 
@@ -170,6 +178,7 @@ pub const Builder = struct {
         return .{
             .allocator = allocator,
             .srcs = srcs,
+            .stdlib = StdLib.source(),
             .modules = std.StringHashMap(Module).init(allocator),
             .building = std.StringHashMap(void).init(allocator),
         };
@@ -199,13 +208,16 @@ pub const Builder = struct {
     }
 
     // loadFileSlice resolves `path` to its source files by trying each of the
-    // Builder's sources in order.
+    // Builder's sources in order, then the standard library last.
     fn loadFileSlice(self: *Self, io: std.Io, path: []const u8) !FileSlice {
         for (self.srcs) |src| {
             if (src.import(io, self.allocator, path)) |fs| {
                 return fs;
             } else |_| {}
         }
+        if (self.stdlib.import(io, self.allocator, path)) |fs| {
+            return fs;
+        } else |_| {}
         return error.NotFound;
     }
 
