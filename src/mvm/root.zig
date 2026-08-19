@@ -7,4 +7,5 @@ test {
     const std = @import("std");
     std.testing.refAllDecls(@This());
     _ = @import("vm_test.zig");
+    _ = @import("checks_test.zig");
 }

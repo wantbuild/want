@@ -278,6 +278,11 @@ pub fn Proc(comptime _in: type, comptime _out: type) type {
         pub const in = _in;
         pub const out = _out;
 
+        pub const mtype: dyn.Type = .{ .proc = types.Proc{
+            .in = AnyType.comptimeInit(_in),
+            .out = AnyType.comptimeInit(_out),
+        } };
+
         pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
             try self.prog.sync(io, src, dst);
         }
@@ -629,6 +634,7 @@ fn childTypesOf(comptime T: type) []const type {
                 .array, .ref, .list => &.{@field(T, "elem")},
                 .sum, .product => @field(T, "fields"),
                 .port => &.{ @field(T, "samp"), @field(T, "tell"), @field(T, "req"), @field(T, "resp") },
+                .proc => &.{ @field(T, "in"), @field(T, "out") },
                 else => &.{},
             };
         }
@@ -670,6 +676,7 @@ fn anyTypeOf(comptime T: type, io: std.Io, s: stores.WO) !AnyType {
         .ref => |r| try AnyType.init(types.Ref, io, s, r),
         .list => |l| try AnyType.init(types.List, io, s, l),
         .port => |p| try AnyType.init(types.Port, io, s, p),
+        .proc => |p| try AnyType.init(types.Proc, io, s, p),
         .sum => |su| blk: {
             const n: u32 = @intCast(su.len);
             const ref = try types.post(types.Sum(n), io, s, types.Sum(n){ .fields = packAnyTypes(n, su) });

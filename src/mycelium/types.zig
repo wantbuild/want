@@ -270,7 +270,7 @@ pub const Proc = packed struct {
     in: values.AnyType,
     out: values.AnyType,
 
-    pub const mtype: dyn.Type = .{ .type2 = Type2.Proc };
+    pub const mtype: dyn.Type = .{ .type2 = Type2{ .code = TypeCode.PROC } };
 
     pub fn sizeOf() u32 {
         return @bitSizeOf(values.Proc);

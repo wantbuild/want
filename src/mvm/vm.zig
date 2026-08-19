@@ -2,6 +2,17 @@ const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
 
+
+const SELF_LAZY: myc.Type2 = .{ .code = myc.TypeCode.LAZY };
+const SELF_PROC: myc.Type2 = .{ .code = myc.TypeCode.PROC };
+
+/// AT_BYTES is the packed byte length of a mycelium AnyType (288 bits).
+/// @sizeOf(myc.AnyType) includes alignment padding, so it cannot be used.
+const AT_BYTES = @bitSizeOf(myc.AnyType) / 8;
+
+/// LIST_BYTES is the packed byte length of a mycelium List value (288 bits).
+const LIST_BYTES = @bitSizeOf(myc.List(anyopaque)) / 8;
+
 // Prog is the format of a mycelium program.
 // It is what the reference in myc.AnyProg points to.
 pub const Prog = struct {
@@ -22,6 +33,14 @@ pub const Prog = struct {
 pub const Value = struct {
     _type: myc.AnyType,
     data: []const u8,
+    /// defined is a per-element bitmap of which cells of the value are
+    /// defined. A "cell" is a top-level element: a leaf value has one cell,
+    /// an Array has `len` cells, and a Product one per field. An empty slice
+    /// means every cell is defined (unconditioned). Conditions are attached
+    /// by COND/COND_NOT and consumed by UNITE; they are not serialized.
+    ///
+    /// bit `k` of `defined` (k >= 0) is set iff cell k is defined.
+    defined: []const u8 = &.{},
 };
 
 pub const VM = struct {
@@ -30,6 +49,9 @@ pub const VM = struct {
     arena: std.heap.ArenaAllocator,
     mem: stores.Mem,
     ro: stores.RO,
+    /// cur_self is the value `SELF` evaluates to: the currently-running
+    /// Proc (in an apply context) or Lazy (in an eval context).
+    cur_self: ?Value,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, s: stores.RO) VM {
         return .{
@@ -38,6 +60,7 @@ pub const VM = struct {
             .arena = std.heap.ArenaAllocator.init(gpa),
             .mem = stores.Mem.init(gpa),
             .ro = s,
+            .cur_self = null,
         };
     }
 
@@ -54,7 +77,8 @@ pub const VM = struct {
 
     fn _eval(self: *VM, lazy: myc.Lazy(anyopaque)) anyerror!myc.AnyValue {
         const prog = try self.loadProg(lazy.prog);
-        return self.runProg(prog, null);
+        const lazy_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&lazy));
+        return self.runProg(prog, null, lazy_bytes, SELF_LAZY);
     }
 
     pub fn apply(self: *VM, ro: stores.RO, proc: myc.Proc(anyopaque, anyopaque), args: myc.AnyValue) anyerror!myc.AnyValue {
@@ -63,9 +87,16 @@ pub const VM = struct {
         return self._apply(proc, args);
     }
 
+    /// store exposes the VM's internal writable store as read-only, so results
+    /// (posted into it) can be synced into an external store.
+    pub fn store(self: *VM) stores.RO {
+        return self.mem.ro();
+    }
+
     fn _apply(self: *VM, proc: myc.Proc(anyopaque, anyopaque), args: myc.AnyValue) anyerror!myc.AnyValue {
         const prog = try self.loadProg(proc.prog);
-        return self.runProg(prog, args);
+        const proc_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&proc));
+        return self.runProg(prog, args, proc_bytes, SELF_PROC);
     }
 
     fn reset(self: *VM) void {
@@ -73,14 +104,14 @@ pub const VM = struct {
         self.arena = std.heap.ArenaAllocator.init(self.allocator);
         self.mem.deinit();
         self.mem = stores.Mem.init(self.allocator);
+        self.cur_self = null;
     }
 
     fn loadData(self: *VM, cid: stores.CID, buf: []u8) ?[]const u8 {
-        if (self.mem.rw().get(self.io, cid, buf)) |n| {
+        if (self.mem.ro().get(self.io, cid, buf)) |n| {
             return buf[0..n];
         } else |_| {}
         if (self.ro.get(self.io, cid, buf)) |n| {
-            _ = self.mem.rw().post(self.io, buf[0..n]) catch {};
             return buf[0..n];
         } else |_| {}
         return null;
@@ -113,7 +144,14 @@ pub const VM = struct {
         };
     }
 
-    fn runProg(self: *VM, prog: Prog, args: ?myc.AnyValue) anyerror!myc.AnyValue {
+    fn runProg(self: *VM, prog: Prog, args: ?myc.AnyValue, self_bytes: []const u8, self_kind: myc.Type2) anyerror!myc.AnyValue {
+        const saved = self.cur_self;
+        self.cur_self = Value{
+            ._type = .{ .ref = .{ .cid = 0 }, .type2 = self_kind },
+            .data = self_bytes,
+        };
+        defer self.cur_self = saved;
+
         if (prog.nodes.len == 0) {
             return prog.data;
         }
@@ -132,8 +170,8 @@ pub const VM = struct {
     fn evalNode(self: *VM, prog: Prog, args: ?myc.AnyValue, results: []Value, i: usize, node: myc.I) anyerror!Value {
         return switch (node) {
             .i0 => |inst| switch (inst.op) {
-                .ROOT => error.NotImplemented, // TODO: return ROOT type
-                .SELF => error.NotImplemented, // TODO: return SELF
+                .ROOT => self.immRoot(),
+                .SELF => if (self.cur_self) |s| s else error.NoSelfContext,
                 .INPUT => {
                     const arg_val = args orelse return error.InvalidInputForLazy;
                     return self.loadAnyValue(arg_val);
@@ -144,54 +182,610 @@ pub const VM = struct {
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try self.resolveNode(results, i, inst.arg0),
-                .UNCRAFT => error.NotImplemented,
-                .UNITE => error.NotImplemented,
+                .UNCRAFT => try self.opUncraft(results, i, inst),
+                .UNITE => try self.opUnite(results, i, inst),
+                .POST => try self.opPost(results, i, inst),
+                .LOAD => try self.opLoad(results, i, inst),
             },
             .i2 => |inst| switch (inst.op) {
-                .CRAFT => error.NotImplemented,
-                .CONCAT => error.NotImplemented,
-                .SLOT => error.NotImplemented,
-                .FIELD => error.NotImplemented,
-                .APPLY => {
+                .CRAFT => try self.opCraft(results, i, inst),
+                .CONCAT => try self.opConcat(results, i, inst),
+                .SLOT => try self.opSlot(results, i, inst),
+                .FIELD => try self.opField(results, i, inst),
+                .APPLY => blk: {
                     const proc_val = try self.resolveNode(results, i, inst.arg0);
                     const input_val = try self.resolveNode(results, i, inst.arg1);
                     if (proc_val._type.type2.code != .PROC) return error.TypeMismatch;
-                    if (proc_val.data.len != @sizeOf(myc.Proc(anyopaque, anyopaque))) return error.InvalidDataLength;
-                    var proc: myc.Proc(anyopaque, anyopaque) = undefined;
-                    @memcpy(std.mem.asBytes(&proc), proc_val.data);
+                    const proc = decodeProc(proc_val);
 
                     const input_cid = try self.postData(input_val.data);
                     const input_any_val = myc.AnyValue{ ._type = input_val._type, .ref = .{ .cid = input_cid } };
 
                     const res_any = try self._apply(proc, input_any_val);
-                    return try self.loadAnyValue(res_any);
+                    break :blk try self.loadAnyValue(res_any);
                 },
-                .EVAL => {
+                .EVAL => blk: {
                     const lazy_val = try self.resolveNode(results, i, inst.arg0);
                     if (lazy_val._type.type2.code != .LAZY) return error.TypeMismatch;
-                    if (lazy_val.data.len != @sizeOf(myc.Lazy(anyopaque))) return error.InvalidDataLength;
-                    var lazy: myc.Lazy(anyopaque) = undefined;
-                    @memcpy(std.mem.asBytes(&lazy), lazy_val.data);
+                    const lazy = decodeLazy(lazy_val);
 
                     const res_any = try self._eval(lazy);
-                    return try self.loadAnyValue(res_any);
+                    break :blk try self.loadAnyValue(res_any);
                 },
-                .ASK => error.NotImplemented,
-                .DO => error.NotImplemented,
-                .COND => error.NotImplemented,
-                .COND_NOT => error.NotImplemented,
-                .LIST_SLOT => error.NotImplemented,
-                .LIST_APPEND => error.NotImplemented,
-                .LIST_CONCAT => error.NotImplemented,
+                .ASK => error.NotImplemented, // TODO: port effects
+                .DO => error.NotImplemented, // TODO: port effects
+                .COND => try self.opCond(results, i, inst, false),
+                .COND_NOT => try self.opCond(results, i, inst, true),
+                .LIST_SLOT => try self.opListSlot(results, i, inst),
+                .LIST_APPEND => try self.opListAppend(results, i, inst),
+                .LIST_CONCAT => try self.opListConcat(results, i, inst),
+                .EQ => try self.opEq(results, i, inst),
+                .MUX => try self.opMux(results, i, inst),
             },
             .i3 => |inst| switch (inst.op) {
-                .PROC => error.NotImplemented,
-                .SECTION => error.NotImplemented,
-                .LIST_SECTION => error.NotImplemented,
-                .SET_SLOT => error.NotImplemented,
-                .SET_FIELD => error.NotImplemented,
+                .PROC => try self.opProc(results, i, inst),
+                .SECTION => try self.opSection(results, i, inst),
+                .LIST_SECTION => try self.opListSection(results, i, inst),
+                .SET_SLOT => try self.opSetSlot(results, i, inst),
+                .SET_FIELD => try self.opSetField(results, i, inst),
             },
         };
+    }
+
+    // ------------------------------------------------------------------
+    // I0 helpers
+
+    fn immRoot(self: *VM) !Value {
+        const t2 = myc.Type2._Type2;
+        const ref = try self.mem.rw().post(self.io, std.mem.asBytes(&t2));
+        const ty: myc.AnyType = .{ .ref = .{ .cid = ref }, .type2 = myc.Type2._Type2 };
+        const data = try self.arena.allocator().dupe(u8, std.mem.asBytes(&t2));
+        return Value{ ._type = ty, .data = data };
+    }
+
+    // ------------------------------------------------------------------
+    // I1 helpers
+
+    /// UNCRAFT deconstructs a crafted value into its canonical form. For a
+    /// Distinct type it returns the underlying base value (mark stripped).
+    fn opUncraft(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const v = try self.resolveNode(results, i, inst.arg0);
+        if (v._type.type2.code != .DISTINCT) return v;
+        var ht = try self.heapType(v._type);
+        defer ht.deinit();
+        return Value{ ._type = ht.x.distinct.base, .data = v.data };
+    }
+
+    /// UNITE folds an Array[T, _] or Product into its single *defined* cell T,
+    /// with conditions removed. Panics unless exactly one cell is defined.
+    fn opUnite(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const arr = try self.resolveNode(results, i, inst.arg0);
+        const n = try self.cellCount(arr);
+        var defined_count: usize = 0;
+        var cell: usize = 0;
+        for (0..n) |k| {
+            if (try self.cellDefined(arr, k)) {
+                defined_count += 1;
+                cell = k;
+            }
+        }
+        if (defined_count == 0) @panic("UNITE: no value defined");
+        if (defined_count > 1) @panic("UNITE: more than one value defined");
+        return self.elementAt(arr, cell);
+    }
+
+    // ------------------------------------------------------------------
+    // I2 helpers
+
+    fn opCraft(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const t = try self.resolveNode(results, i, inst.arg0);
+        const v = try self.resolveNode(results, i, inst.arg1);
+        const ty = try self.craftType(t);
+        const want = try self.bitSizeType(ty);
+        const have = try self.bitSize(v);
+        if (want != have) return error.BitLengthMismatch;
+        return Value{ ._type = ty, .data = v.data, .defined = v.defined };
+    }
+
+    fn opConcat(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const a = try self.resolveNode(results, i, inst.arg0);
+        const b = try self.resolveNode(results, i, inst.arg1);
+        const ty = try self.productType(&[_]Value{ a, b });
+        const data = try self.packFields(&[_]Value{ a, b });
+        const defined = try self.mergeDefined(&[_]Value{ a, b });
+        return Value{ ._type = ty, .data = data, .defined = defined };
+    }
+
+    fn opSlot(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const arr = try self.resolveNode(results, i, inst.arg0);
+        const idxv = try self.resolveNode(results, i, inst.arg1);
+        const idx = readU32(idxv.data);
+        var ht = try self.heapType(arr._type);
+        defer ht.deinit();
+        const a = ht.x.array;
+        if (idx >= a.len) return error.IndexOutOfRange;
+        const e = try self.bitSizeType(a.elem);
+        const data = try self.sliceBits(arr.data, idx * e, e);
+        const defined = try self.cellDefinedSingle(arr, idx);
+        return Value{ ._type = a.elem, .data = data, .defined = defined };
+    }
+
+    fn opField(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const prod = try self.resolveNode(results, i, inst.arg0);
+        const idxv = try self.resolveNode(results, i, inst.arg1);
+        const idx = readU32(idxv.data);
+        var ht = try self.heapType(prod._type);
+        defer ht.deinit();
+        const fields = ht.x.product;
+        if (idx >= fields.len) return error.FieldOutOfRange;
+        const sizes = try self.aa().alloc(usize, fields.len);
+        for (fields, 0..) |f, k| sizes[k] = try self.bitSizeType(f);
+        const off: usize = blk: {
+            var o: usize = 0;
+            for (0..idx) |k| o += sizes[k];
+            break :blk o;
+        };
+        const data = try self.sliceBits(prod.data, off, sizes[idx]);
+        const defined = try self.cellDefinedSingle(prod, idx);
+        return Value{ ._type = fields[idx], .data = data, .defined = defined };
+    }
+
+    /// COND(gate, x) evaluates to x, but only *defined* when gate is true.
+    /// COND_NOT(gate, x) is defined only when gate is false. The value is
+    /// conditionally defined, not zero-filled.
+    fn opCond(self: *VM, results: []Value, i: usize, inst: anytype, not: bool) !Value {
+        const gate = try self.resolveNode(results, i, inst.arg0);
+        const x = try self.resolveNode(results, i, inst.arg1);
+        const g = readU32(gate.data) & 1;
+        const on = if (not) g == 0 else g == 1;
+        const defined = try self.allDefined(x, on);
+        return Value{ ._type = x._type, .data = x.data, .defined = defined };
+    }
+
+    fn opListSlot(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const l = try self.resolveNode(results, i, inst.arg0);
+        const slotv = try self.resolveNode(results, i, inst.arg1);
+        const slot = readU32(slotv.data);
+        const list = decodeList(l.data);
+        if (slot >= list.len) return error.IndexOutOfRange;
+        var ht = try self.heapType(l._type);
+        defer ht.deinit();
+        const elem_ty = ht.x.list.elem;
+        const e = try self.bitSizeType(elem_ty);
+        const blob = try self.readBlob(list.ref);
+        const data = try self.sliceBits(blob, slot * e, e);
+        return Value{ ._type = elem_ty, .data = data };
+    }
+
+    fn opListAppend(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const l = try self.resolveNode(results, i, inst.arg0);
+        const x = try self.resolveNode(results, i, inst.arg1);
+        const list = decodeList(l.data);
+        var ht = try self.heapType(l._type);
+        defer ht.deinit();
+        const elem_ty = ht.x.list.elem;
+        const e = try self.bitSizeType(elem_ty);
+        if (try self.bitSize(x) != e) return error.TypeMismatch;
+
+        const old = try self.readBlob(list.ref);
+        const total_bits = (list.len + 1) * e;
+        const buf = try self.aa().alloc(u8, (total_bits + 7) / 8);
+        @memset(buf, 0);
+        writeBits(buf, 0, list.len * e, old, 0);
+        writeBits(buf, list.len * e, e, x.data, 0);
+        const new_ref = try self.mem.rw().post(self.io, buf);
+        const data = try self.makeListData(new_ref, list.len + 1);
+        return Value{ ._type = l._type, .data = data };
+    }
+
+    fn opListConcat(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const ls = try self.resolveNode(results, i, inst.arg0);
+        var lht = try self.heapType(ls._type);
+        defer lht.deinit();
+        const arr = lht.x.array;
+        const n = arr.len;
+
+        var lty = try self.heapType(arr.elem);
+        defer lty.deinit();
+        const elem_ty = lty.x.list.elem;
+        const e = try self.bitSizeType(elem_ty);
+
+        const list_bytes = LIST_BYTES;
+        var buf: std.ArrayList(u8) = .empty;
+        var total_len: u32 = 0;
+        for (0..n) |k| {
+            const lv = ls.data[k * list_bytes ..][0..list_bytes];
+            const l = decodeList(lv);
+            const blob = try self.readBlob(l.ref);
+            const blob_bytes = (l.len * e + 7) / 8;
+            try buf.appendSlice(self.aa(), blob[0..blob_bytes]);
+            total_len += l.len;
+        }
+        const new_ref = try self.mem.rw().post(self.io, buf.items);
+        const data = try self.makeListData(new_ref, total_len);
+        return Value{ ._type = arr.elem, .data = data };
+    }
+
+    /// EQ(a: T, b: T) evaluates to a Bit that is 1 if a and b are equal
+    /// (content equality), else 0.
+    fn opEq(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const a = try self.resolveNode(results, i, inst.arg0);
+        const b = try self.resolveNode(results, i, inst.arg1);
+        const equal = a.data.len == b.data.len and std.mem.eql(u8, a.data, b.data);
+        const buf = try self.aa().alloc(u8, 1);
+        buf[0] = if (equal) 1 else 0;
+        return Value{ ._type = try self.bitType(), .data = buf };
+    }
+
+    /// MUX(table: Array[T, 2^n], sel: Array[Bit, n]) evaluates to table[sel].
+    /// The table has already been evaluated; this is a plain lookup and does
+    /// not perform any conditional execution.
+    fn opMux(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const table = try self.resolveNode(results, i, inst.arg0);
+        const sel = try self.resolveNode(results, i, inst.arg1);
+        const idx = readU32(sel.data);
+        var ht = try self.heapType(table._type);
+        defer ht.deinit();
+        const a = ht.x.array;
+        if (idx >= a.len) return error.IndexOutOfRange;
+        const e = try self.bitSizeType(a.elem);
+        const data = try self.sliceBits(table.data, idx * e, e);
+        return Value{ ._type = a.elem, .data = data };
+    }
+
+    /// POST(x: T) posts x's bytes to the store and evaluates to a Ref[T].
+    fn opPost(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const x = try self.resolveNode(results, i, inst.arg0);
+        const cid = try self.mem.rw().post(self.io, x.data);
+        const ty = try self.refType(x._type);
+        const data = try self.aa().alloc(u8, 32);
+        @memcpy(data[0..32], std.mem.asBytes(&cid));
+        return Value{ ._type = ty, .data = data };
+    }
+
+    /// LOAD(ref: Ref[T]) evaluates to the value referenced by ref.
+    fn opLoad(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const ref = try self.resolveNode(results, i, inst.arg0);
+        if (ref._type.type2.code != .REF) return error.TypeMismatch;
+        var ht = try self.heapType(ref._type);
+        defer ht.deinit();
+        const elem_ty = ht.x.ref.elem;
+        const cid = readCID(ref.data[0..32]);
+        const blob = try self.readBlob(cid);
+        return Value{ ._type = elem_ty, .data = blob };
+    }
+
+    // ------------------------------------------------------------------
+    // I3 helpers
+
+    fn opProc(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const inv = try self.resolveNode(results, i, inst.arg0);
+        const outv = try self.resolveNode(results, i, inst.arg1);
+        const pv = try self.resolveNode(results, i, inst.arg2);
+        const in_ty = try self.craftType(inv);
+        const out_ty = try self.craftType(outv);
+
+        const buf = try self.aa().alloc(u8, AT_BYTES * 2);
+        @memcpy(buf[0..AT_BYTES], anyTypeBytes(in_ty));
+        @memcpy(buf[AT_BYTES..], anyTypeBytes(out_ty));
+        const ref = try self.mem.rw().post(self.io, buf);
+        const proc_ty: myc.AnyType = .{ .ref = .{ .cid = ref }, .type2 = SELF_PROC };
+        return Value{ ._type = proc_ty, .data = pv.data };
+    }
+
+    fn opSection(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const arr = try self.resolveNode(results, i, inst.arg0);
+        const start = readU32((try self.resolveNode(results, i, inst.arg1)).data);
+        const n = readU32((try self.resolveNode(results, i, inst.arg2)).data);
+        var ht = try self.heapType(arr._type);
+        defer ht.deinit();
+        const a = ht.x.array;
+        if (start + n > a.len) return error.OutOfRange;
+        const e = try self.bitSizeType(a.elem);
+        const data = try self.sliceBits(arr.data, start * e, n * e);
+        const ty = try self.arrayType(a.elem, n);
+        return Value{ ._type = ty, .data = data };
+    }
+
+    fn opListSection(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const l = try self.resolveNode(results, i, inst.arg0);
+        const start = readU32((try self.resolveNode(results, i, inst.arg1)).data);
+        const n = readU32((try self.resolveNode(results, i, inst.arg2)).data);
+        const list = decodeList(l.data);
+        if (start + n > list.len) return error.OutOfRange;
+        var ht = try self.heapType(l._type);
+        defer ht.deinit();
+        const elem_ty = ht.x.list.elem;
+        const e = try self.bitSizeType(elem_ty);
+        const blob = try self.readBlob(list.ref);
+        const buf = try self.aa().alloc(u8, (n * e + 7) / 8);
+        @memset(buf, 0);
+        writeBits(buf, 0, n * e, blob, start * e);
+        const new_ref = try self.mem.rw().post(self.io, buf);
+        const data = try self.makeListData(new_ref, n);
+        return Value{ ._type = l._type, .data = data };
+    }
+
+    fn opSetSlot(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const arr = try self.resolveNode(results, i, inst.arg0);
+        const idx = readU32((try self.resolveNode(results, i, inst.arg1)).data);
+        const x = try self.resolveNode(results, i, inst.arg2);
+        var ht = try self.heapType(arr._type);
+        defer ht.deinit();
+        const a = ht.x.array;
+        if (idx >= a.len) return error.IndexOutOfRange;
+        const e = try self.bitSizeType(a.elem);
+        if (try self.bitSize(x) != e) return error.TypeMismatch;
+        const total = try self.bitSize(arr);
+        const buf = try self.aa().alloc(u8, (total + 7) / 8);
+        @memset(buf, 0);
+        writeBits(buf, 0, total, arr.data, 0);
+        writeBits(buf, idx * e, e, x.data, 0);
+        return Value{ ._type = arr._type, .data = buf };
+    }
+
+    fn opSetField(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const prod = try self.resolveNode(results, i, inst.arg0);
+        const idx = readU32((try self.resolveNode(results, i, inst.arg1)).data);
+        const x = try self.resolveNode(results, i, inst.arg2);
+        var ht = try self.heapType(prod._type);
+        defer ht.deinit();
+        const fields = ht.x.product;
+        if (idx >= fields.len) return error.FieldOutOfRange;
+        const sizes = try self.aa().alloc(usize, fields.len);
+        var total: usize = 0;
+        for (fields, 0..) |f, k| {
+            sizes[k] = try self.bitSizeType(f);
+            total += sizes[k];
+        }
+        if (try self.bitSize(x) != sizes[idx]) return error.TypeMismatch;
+        var off: usize = 0;
+        for (0..idx) |k| off += sizes[k];
+        const buf = try self.aa().alloc(u8, (total + 7) / 8);
+        @memset(buf, 0);
+        writeBits(buf, 0, total, prod.data, 0);
+        writeBits(buf, off, sizes[idx], x.data, 0);
+        return Value{ ._type = prod._type, .data = buf };
+    }
+
+    // ------------------------------------------------------------------
+    // Conditional-definition helpers
+    //
+    // A value's `defined` bitmap tracks which of its cells are defined. The
+    // canonical map of a value is all-ones when `defined` is empty. Cells are:
+    //   - leaf types        -> 1 cell
+    //   - Array             -> len cells
+    //   - Product           -> one cell per field
+
+    /// cellCount returns the number of top-level cells in `v`. An Array is a
+    /// container (one cell per element) unless it is a bare n-bit scalar,
+    /// i.e. Array(Bit, n) — which is how all integers/bytes are encoded.
+    fn cellCount(self: *VM, v: Value) !usize {
+        var ht = try self.heapType(v._type);
+        defer ht.deinit();
+        return switch (ht.x) {
+            .array => |a| if (isBitLeaf(a.elem)) 1 else a.len,
+            .product => |p| p.len,
+            else => 1,
+        };
+    }
+
+    /// defMap returns the canonical per-cell defined bitmap for `v` (an
+    /// all-ones bitmap of `cellCount` bits when `v.defined` is empty).
+    /// Cell `k` is bit `k` of the bitmap (little-endian, tight-packed).
+    fn defMap(self: *VM, v: Value) ![]const u8 {
+        if (v.defined.len != 0) return v.defined;
+        const n = try self.cellCount(v);
+        const buf = try self.aa().alloc(u8, (n + 7) / 8);
+        @memset(buf, 0);
+        for (0..n) |k| buf[k / 8] |= @as(u8, 1) << @intCast(k % 8);
+        return buf;
+    }
+
+    /// cellDefined reports whether cell `k` of `v` is defined.
+    fn cellDefined(self: *VM, v: Value, k: usize) !bool {
+        const m = try self.defMap(v);
+        return (m[k / 8] >> @intCast(k % 8)) & 1 == 1;
+    }
+
+    /// cellDefinedSingle builds a single-cell defined bitmap from the status
+    /// of cell `k` of `v`, for a value produced by selecting that cell.
+    fn cellDefinedSingle(self: *VM, v: Value, k: usize) ![]const u8 {
+        const on = try self.cellDefined(v, k);
+        const buf = try self.aa().alloc(u8, 1);
+        buf[0] = if (on) 1 else 0;
+        return buf;
+    }
+
+    /// allDefined conditions every cell of `v` on `on`, for COND/COND_NOT.
+    fn allDefined(self: *VM, v: Value, on: bool) ![]const u8 {
+        const n = try self.cellCount(v);
+        const buf = try self.aa().alloc(u8, (n + 7) / 8);
+        @memset(buf, if (on) 0xFF else 0x00);
+        return buf;
+    }
+
+    /// mergeDefined repacks the per-cell defined bitmaps of `vs` into a single
+    /// tight bit map (one bit per cell, in order), so a composite carries each
+    /// operand's per-cell conditions.
+    fn mergeDefined(self: *VM, vs: []const Value) ![]const u8 {
+        var total_cells: usize = 0;
+        for (vs) |v| total_cells += try self.cellCount(v);
+        const out = try self.aa().alloc(u8, (total_cells + 7) / 8);
+        @memset(out, 0);
+
+        var bit_off: usize = 0;
+        for (vs) |v| {
+            const m = try self.defMap(v);
+            const ncells = try self.cellCount(v);
+            for (0..ncells) |c| {
+                if ((m[c / 8] >> @intCast(c % 8)) & 1 == 1) {
+                    const d = bit_off + c;
+                    out[d / 8] |= @as(u8, 1) << @intCast(d % 8);
+                }
+            }
+            bit_off += ncells;
+        }
+        return out;
+    }
+
+    /// elementAt returns cell `k` of an Array or Product value as a leaf with
+    /// its conditions removed.
+    fn elementAt(self: *VM, v: Value, k: usize) !Value {
+        var ht = try self.heapType(v._type);
+        defer ht.deinit();
+        return switch (ht.x) {
+            .array => |a| blk: {
+                const e = try self.bitSizeType(a.elem);
+                const data = try self.sliceBits(v.data, k * e, e);
+                break :blk Value{ ._type = a.elem, .data = data };
+            },
+            .product => |p| blk: {
+                if (k >= p.len) return error.FieldOutOfRange;
+                const sizes = try self.aa().alloc(usize, p.len);
+                for (p, 0..) |f, j| sizes[j] = try self.bitSizeType(f);
+                var off: usize = 0;
+                for (0..k) |j| off += sizes[j];
+                const data = try self.sliceBits(v.data, off, sizes[k]);
+                break :blk Value{ ._type = p[k], .data = data };
+            },
+            else => error.TypeMismatch,
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Type/value construction helpers
+
+    /// craftType interprets a node value that evaluates to a type (either an
+    /// AnyType or a Type2) into a concrete AnyType descriptor.
+    fn craftType(self: *VM, t: Value) !myc.AnyType {
+        _ = self;
+        return switch (t._type.type2.code) {
+            .ANY_TYPE => blk: {
+                if (t.data.len < AT_BYTES) return error.InvalidDataLength;
+                break :blk myc.AnyType{
+                    .ref = .{ .cid = readCID(t.data[0..32]) },
+                    .type2 = readType2(t.data[32..36]),
+                };
+            },
+            .TYPE2 => blk: {
+                if (t.data.len < @sizeOf(myc.Type2)) return error.InvalidDataLength;
+                var t2: myc.Type2 = undefined;
+                @memcpy(std.mem.asBytes(&t2), t.data[0..@sizeOf(myc.Type2)]);
+                break :blk myc.AnyType{ .ref = .{ .cid = 0 }, .type2 = t2 };
+            },
+            else => error.NotAType,
+        };
+    }
+
+    /// productType builds a Product-of-n descriptor from a list of values.
+    fn productType(self: *VM, fields: []const Value) !myc.AnyType {
+        const blen = fields.len * AT_BYTES;
+        const buf = try self.aa().alloc(u8, blen);
+        for (fields, 0..) |f, k| {
+            @memcpy(buf[k * AT_BYTES..][0..AT_BYTES], anyTypeBytes(f._type));
+        }
+        const ref = try self.mem.rw().post(self.io, buf);
+        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Product(@intCast(fields.len)) };
+    }
+
+    /// arrayType builds an Array descriptor of n elements of type `elem`.
+    fn arrayType(self: *VM, elem: myc.AnyType, n: u32) !myc.AnyType {
+        const buf = try self.aa().alloc(u8, AT_BYTES + 4);
+        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
+        @memcpy(buf[AT_BYTES..], std.mem.asBytes(&n));
+        const ref = try self.mem.rw().post(self.io, buf);
+        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Array };
+    }
+
+    /// refType builds a Ref-of-elem descriptor.
+    fn refType(self: *VM, elem: myc.AnyType) !myc.AnyType {
+        const buf = try self.aa().alloc(u8, AT_BYTES);
+        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
+        const ref = try self.mem.rw().post(self.io, buf);
+        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Ref };
+    }
+
+    /// bitType builds the type of a Bit value (an empty descriptor).
+    fn bitType(self: *VM) !myc.AnyType {
+        const ref = try self.mem.rw().post(self.io, &.{});
+        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Bit };
+    }
+
+    /// packFields packs the semantic bits of `fields` back-to-back, matching
+    /// a Product's bit layout.
+    fn packFields(self: *VM, fields: []const Value) ![]u8 {
+        const sizes = try self.aa().alloc(usize, fields.len);
+        var total: usize = 0;
+        for (fields, 0..) |f, k| {
+            sizes[k] = try self.bitSize(f);
+            total += sizes[k];
+        }
+        const out = try self.aa().alloc(u8, (total + 7) / 8);
+        @memset(out, 0);
+        var off: usize = 0;
+        for (fields, 0..) |f, k| {
+            writeBits(out, off, sizes[k], f.data, 0);
+            off += sizes[k];
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------------
+    // Low-level store/value access
+
+    /// reader returns an RO that reads the external store first and falls
+    /// back to the VM's own writable store (where VM-built descriptors and
+    /// values are posted). Content-addressing makes this safe.
+    fn reader(self: *VM) stores.RO {
+        return .{
+            .ptr = self,
+            .getFn = roGet,
+            .hashFn = self.ro.hashFn,
+            .existsFn = roExists,
+        };
+    }
+
+    fn heapType(self: *VM, at: myc.AnyType) !myc.dyn.HeapType {
+        return myc.dyn.HeapType.init(self.io, self.arena.allocator(), self.reader(), at);
+    }
+
+    fn bitSizeType(self: *VM, at: myc.AnyType) !usize {
+        var ht = try self.heapType(at);
+        defer ht.deinit();
+        return ht.sizeOf(self.io, self.arena.allocator(), self.reader());
+    }
+
+    fn bitSize(self: *VM, v: Value) !usize {
+        return self.bitSizeType(v._type);
+    }
+
+    fn aa(self: *VM) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
+    fn readBlob(self: *VM, cid: stores.CID) ![]u8 {
+        const r = self.reader();
+        var stack: [stores.MAX_BLOB_SIZE]u8 = undefined;
+        const n = try r.get(self.io, cid, &stack);
+        const buf = try self.aa().alloc(u8, n);
+        @memcpy(buf, stack[0..n]);
+        return buf;
+    }
+
+    fn sliceBits(self: *VM, src: []const u8, bit_off: usize, count: usize) ![]u8 {
+        const out = try self.aa().alloc(u8, (count + 7) / 8);
+        @memset(out, 0);
+        writeBits(out, 0, count, src, bit_off);
+        return out;
+    }
+
+    fn makeListData(self: *VM, ref: stores.CID, len: u32) ![]u8 {
+        const buf = try self.aa().alloc(u8, LIST_BYTES);
+        @memset(buf, 0);
+        @memcpy(buf[0..32], std.mem.asBytes(&ref));
+        @memcpy(buf[32..36], std.mem.asBytes(&len));
+        return buf;
     }
 
     fn loadAnyValue(self: *VM, any_val: myc.AnyValue) !Value {
@@ -208,10 +802,96 @@ pub const VM = struct {
     }
 };
 
-fn bytesAsAnyType(bytes: []const u8) myc.AnyType {
-    var result: myc.AnyType = undefined;
-    @memcpy(std.mem.asBytes(&result), bytes[0..@sizeOf(myc.AnyType)]);
-    return result;
+// ----------------------------------------------------------------------
+// Erased-value decoding helpers
+
+const DecodedList = struct { ref: stores.CID, len: u32 };
+
+fn decodeList(data: []const u8) DecodedList {
+    return .{ .ref = readCID(data[0..32]), .len = readU32(data[32..36]) };
+}
+
+fn decodeProc(v: Value) myc.Proc(anyopaque, anyopaque) {
+    var p: myc.Proc(anyopaque, anyopaque) = undefined;
+    @memcpy(std.mem.asBytes(&p), v.data[0..@sizeOf(myc.Proc(anyopaque, anyopaque))]);
+    return p;
+}
+
+fn decodeLazy(v: Value) myc.Lazy(anyopaque) {
+    var l: myc.Lazy(anyopaque) = undefined;
+    @memcpy(std.mem.asBytes(&l), v.data[0..@sizeOf(myc.Lazy(anyopaque))]);
+    return l;
+}
+
+// ----------------------------------------------------------------------
+// Bit helpers
+
+/// isBitLeaf reports whether an element type is a bare Bit, i.e. whether an
+/// Array(elem, n) is an n-bit scalar rather than a multi-cell container.
+fn isBitLeaf(at: myc.AnyType) bool {
+    return at.type2.code == .BIT;
+}
+
+fn anyTypeBytes(at: myc.AnyType) []const u8 {
+    const s = std.mem.asBytes(&at);
+    return s[0..AT_BYTES];
+}
+
+fn readType2(data: []const u8) myc.Type2 {
+    var t2: myc.Type2 = undefined;
+    @memcpy(std.mem.asBytes(&t2), data[0..@sizeOf(myc.Type2)]);
+    return t2;
+}
+
+fn readU32(data: []const u8) u32 {
+    var v: u32 = 0;
+    const n = @min(4, data.len);
+    for (0..n) |k| v |= @as(u32, data[k]) << @intCast(8 * k);
+    return v;
+}
+
+fn readCID(data: []const u8) stores.CID {
+    var c: stores.CID = 0;
+    const n = @min(32, data.len);
+    for (0..n) |k| c |= @as(stores.CID, data[k]) << @intCast(8 * k);
+    return c;
+}
+
+fn byteBit(data: []const u8, bit_idx: usize) u8 {
+    return (data[bit_idx / 8] >> @intCast(bit_idx % 8)) & 1;
+}
+
+/// writeBits copies `count` bits starting at bit `src_off` of `src` into
+/// `out` starting at bit `bit_off`, clearing each destination bit first.
+fn writeBits(out: []u8, bit_off: usize, count: usize, src: []const u8, src_off: usize) void {
+    for (0..count) |i| {
+        const d = bit_off + i;
+        const mask: u8 = @as(u8, 1) << @intCast(d % 8);
+        out[d / 8] &= ~mask;
+        if (byteBit(src, src_off + i) == 1) {
+            out[d / 8] |= mask;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Overlay RO callbacks
+
+fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
+    const self: *VM = @ptrCast(@alignCast(ptr));
+    if (self.ro.get(io, cid, buf)) |n| return n else |_| {}
+    return self.mem.ro().get(io, cid, buf);
+}
+
+fn roHash(ptr: *anyopaque, data: []const u8) stores.CID {
+    const self: *VM = @ptrCast(@alignCast(ptr));
+    return self.ro.hash(data);
+}
+
+fn roExists(ptr: *anyopaque, io: std.Io, cids: []stores.CID) anyerror!bool {
+    const self: *VM = @ptrCast(@alignCast(ptr));
+    if (try self.ro.exists(io, cids)) return true;
+    return self.mem.ro().exists(io, cids);
 }
 
 test {

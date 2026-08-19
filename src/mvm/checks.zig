@@ -22,14 +22,43 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try resolveType(infos, i, inst.arg0),
-                .UNCRAFT => Type.Opaque, // TODO
-                .UNITE => Type.Opaque, // TODO
+                .UNCRAFT => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Distinct) break :blk t.Distinct.base.*;
+                    break :blk t;
+                },
+                .UNITE => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Array) break :blk t.Array.elem.*;
+                    break :blk Type.Opaque;
+                },
+                .POST => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    const p = try allocator.create(Type);
+                    p.* = t;
+                    break :blk Type{ .Ref = .{ .elem = p } };
+                },
+                .LOAD => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Ref) break :blk t.Ref.elem.*;
+                    break :blk Type.Opaque;
+                },
             },
             .i2 => |inst| switch (inst.op) {
-                .CRAFT => Type.Opaque, // TODO
-                .CONCAT => Type.Opaque, // TODO
-                .SLOT => Type.Opaque, // TODO
-                .FIELD => Type.Opaque, // TODO
+                .CRAFT => Type.Opaque, // result type is the type value of arg0, not statically known
+                .CONCAT => Type.Opaque, // product of [arg0, arg1]; fields are dynamic
+                .SLOT => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Array) break :blk t.Array.elem.*;
+                    break :blk Type.Opaque;
+                },
+                .FIELD => blk: {
+                    // The field index is dynamic so the element type is not
+                    // statically known; still require a Product operand.
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Product) break :blk Type.Opaque;
+                    return error.TypeMismatch;
+                },
                 .APPLY => blk: {
                     const proc_type = try resolveType(infos, i, inst.arg0);
                     const input_type = try resolveType(infos, i, inst.arg1);
@@ -46,15 +75,46 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     }
                     return error.TypeMismatch;
                 },
-                .ASK => Type.Opaque, // TODO
-                .DO => Type.Opaque, // TODO
-                .LIST_SLOT => Type.Opaque, // TODO
-                .LIST_APPEND => Type.Opaque, // TODO
-                .LIST_CONCAT => Type.Opaque, // TODO
-                .COND => Type.Opaque, // TODO
-                .COND_NOT => Type.Opaque, // TODO
+                .ASK => Type.Opaque, // TODO: port effects
+                .DO => try resolveType(infos, i, inst.arg1), // do(effect, b) evaluates to b
+                .LIST_SLOT => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .List) break :blk t.List.elem.*;
+                    break :blk Type.Opaque;
+                },
+                .LIST_APPEND => try resolveType(infos, i, inst.arg0), // List[T] -> List[T]
+                .LIST_CONCAT => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Array and t.Array.elem.* == .List) break :blk t.Array.elem.*;
+                    break :blk Type.Opaque;
+                },
+                .COND => try resolveType(infos, i, inst.arg1), // cond(gate, x) -> x
+                .COND_NOT => try resolveType(infos, i, inst.arg1), // condNot(gate, x) -> x
+                .EQ => Type.Bit, // eq(a, b) -> Bit
+                .MUX => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Array) break :blk t.Array.elem.*;
+                    break :blk Type.Opaque;
+                },
             },
-            .i3 => Type.Opaque, // TODO
+            .i3 => |inst| switch (inst.op) {
+                .PROC => blk: {
+                    // in/out are dynamic (values of arg0/arg1), so only the
+                    // Proc kind itself is statically known.
+                    _ = try resolveType(infos, i, inst.arg0);
+                    _ = try resolveType(infos, i, inst.arg1);
+                    _ = try resolveType(infos, i, inst.arg2);
+                    break :blk Type.Opaque;
+                },
+                .SECTION => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    // Length is dynamic; preserve kind, unknowable length.
+                    break :blk if (t == .Array) t.Array.elem.* else Type.Opaque;
+                },
+                .LIST_SECTION => try resolveType(infos, i, inst.arg0), // List[T] -> List[T]
+                .SET_SLOT => try resolveType(infos, i, inst.arg0), // Array -> Array
+                .SET_FIELD => try resolveType(infos, i, inst.arg0), // Product -> Product
+            },
         };
 
         infos[i] = NodeInfo{
@@ -78,7 +138,8 @@ fn resolveType(infos: []NodeInfo, current_i: usize, arg: usize) !Type {
 pub fn checkProg(allocator: std.mem.Allocator, prog: Prog, ctx: Context) !void {
     const infos = try analyze(allocator, prog, ctx);
     defer allocator.free(infos);
-    // TODO: Add overall checks based on the analyzed NodeInfos
+    // The per-node input_types/gates invariants are not yet enforced;
+    // `analyze` already performs dependency and operand-kind validation.
 }
 
 pub const Type = union(enum) {
