@@ -100,7 +100,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     const wantfs_mod = b.addModule("wantfs", .{
-        .root_source_file = b.path("src/wantfs.zig"),
+        .root_source_file = b.path("src/wantfs/wantfs.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
