@@ -209,6 +209,7 @@ pub const JobForrest = struct {
             self.cursor = null;
         } else if (self.cursor == null or self.roots.get(self.cursor.?) == null) {
             var it = self.roots.iterator() catch return;
+            defer it.deinit();
             if ((it.next() catch null)) |first| {
                 self.cursor = first.key;
             } else {
@@ -270,6 +271,7 @@ pub const JobForrest = struct {
         var new_top_delta: f32 = 0;
         const prev_max = self.prev_max_created_at;
         var it_h = self.roots.iterator() catch return;
+        defer it_h.deinit();
         while ((it_h.next() catch null)) |entry| {
             const h = entry.value.height(self, ctx);
             if (prev_max == null or entry.key.created_at > prev_max.?) {
@@ -340,6 +342,7 @@ pub const JobForrest = struct {
         var y: f32 = pad_y - session.offsetY();
 
         var it = self.roots.iterator() catch return;
+        defer it.deinit();
         while ((it.next() catch null)) |entry| {
             const tree = entry.value;
             const card_h = tree.height(self, ctx);
@@ -370,6 +373,7 @@ pub const JobForrest = struct {
 
         var all_expanded = true;
         var it = self.roots.iterator() catch return;
+        defer it.deinit();
         while ((it.next() catch null)) |entry| {
             const key: IOKey = .{
                 .node = .{ .root_id = entry.key, .ptr = @intFromPtr(entry.value.root_job) },
@@ -406,6 +410,7 @@ pub const JobForrest = struct {
         defer out.deinit(self.alloc);
 
         var it = try self.roots.iterator();
+        defer it.deinit();
         while (try it.next()) |entry| {
             try out.append(self.alloc, entry.key);
         }

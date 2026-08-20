@@ -4,7 +4,7 @@ const git = @import("git.zig");
 const spore_cmd = @import("cmd/spore.zig");
 
 pub fn main(init: std.process.Init) !void {
-    const arena: std.mem.Allocator = init.arena.allocator();
+    const arena: std.mem.Allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(arena);
 
