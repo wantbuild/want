@@ -13,7 +13,7 @@ fn ltStdLib(_: void, a: StdLibEntry, b: StdLibEntry) bool {
 // package-relative path (e.g. "bits/bits.sp") to its file contents.
 fn generateStdLib(b: *std.Build) ![]const u8 {
     const io = b.graph.io;
-    var dir = try b.build_root.handle.openDir(io, "src/spore/stdlib", .{ .iterate = true });
+    var dir = try b.root.openDir(io, "src/spore/stdlib", .{ .iterate = true });
     defer dir.close(io);
 
     var list: std.ArrayList(StdLibEntry) = .empty;
@@ -259,9 +259,7 @@ pub fn build(b: *std.Build) void {
 
     // This allows the user to pass arguments to the application in the build
     // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     // One test artifact per root module. A test executable only covers a single
     // module, so each module gets its own. Building/running one of these only

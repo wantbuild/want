@@ -43,10 +43,11 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
         .SUCCESS => {
             const child_pid: linux.pid_t = @intCast(pid);
             if (child_pid > 0) {
-                var status: u32 = 0;
+                var status: i32 = 0;
                 _ = linux.waitpid(child_pid, &status, 0);
-                if (std.posix.W.IFEXITED(status)) {
-                    linux.exit_group(std.posix.W.EXITSTATUS(status));
+                const status_u32: u32 = @bitCast(status);
+                if (std.posix.W.IFEXITED(status_u32)) {
+                    linux.exit_group(std.posix.W.EXITSTATUS(status_u32));
                 }
                 linux.exit_group(1);
             }
@@ -190,9 +191,9 @@ fn applyMountsAfterEnter(io: std.Io, _: std.mem.Allocator, mounts: []const Mount
             .symlink => |target| {
                 const parent = std.fs.path.dirname(dst) orelse return error.InvalidMountDestination;
                 try std.Io.Dir.cwd().createDirPath(io, parent);
-                const target_z = try std.heap.page_allocator.dupeZ(u8, target);
+                const target_z = try std.heap.page_allocator.dupeSentinel(u8, target, 0);
                 defer std.heap.page_allocator.free(target_z);
-                const dst_z = try std.heap.page_allocator.dupeZ(u8, dst);
+                const dst_z = try std.heap.page_allocator.dupeSentinel(u8, dst, 0);
                 defer std.heap.page_allocator.free(dst_z);
                 try checkSyscall(linux.symlink(target_z.ptr, dst_z.ptr));
             },
@@ -224,7 +225,7 @@ fn prepareMountTarget(io: std.Io, src: []const u8, dst: []const u8) !void {
 }
 
 fn enterRoot(root: []const u8) !void {
-    const root_z = try std.heap.page_allocator.dupeZ(u8, root);
+    const root_z = try std.heap.page_allocator.dupeSentinel(u8, root, 0);
     defer std.heap.page_allocator.free(root_z);
 
     try checkSyscall(linux.chroot(root_z.ptr));
@@ -256,11 +257,11 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     defer argv.deinit(alloc);
 
     if (cfg.args.len == 0) {
-        const arg0 = try alloc.dupeZ(u8, "init");
+        const arg0 = try alloc.dupeSentinel(u8, "init", 0);
         try argv.append(alloc, arg0.ptr);
     } else {
         for (cfg.args) |arg| {
-            const arg_z = try alloc.dupeZ(u8, arg);
+            const arg_z = try alloc.dupeSentinel(u8, arg, 0);
             try argv.append(alloc, arg_z.ptr);
         }
     }
@@ -269,7 +270,7 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     var envp = std.ArrayList(?[*:0]const u8).empty;
     defer envp.deinit(alloc);
     for (cfg.env) |env| {
-        const env_z = try alloc.dupeZ(u8, env);
+        const env_z = try alloc.dupeSentinel(u8, env, 0);
         try envp.append(alloc, env_z.ptr);
     }
     try envp.append(alloc, null);
@@ -282,16 +283,16 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
 }
 
 fn mountRaw(source: ?[]const u8, target: []const u8, fstype: ?[]const u8, flags: u32, data: ?[]const u8) !void {
-    const source_z = if (source) |s| try std.heap.page_allocator.dupeZ(u8, s) else null;
+    const source_z = if (source) |s| try std.heap.page_allocator.dupeSentinel(u8, s, 0) else null;
     defer if (source_z) |s| std.heap.page_allocator.free(s);
 
-    const target_z = try std.heap.page_allocator.dupeZ(u8, target);
+    const target_z = try std.heap.page_allocator.dupeSentinel(u8, target, 0);
     defer std.heap.page_allocator.free(target_z);
 
-    const fstype_z = if (fstype) |t| try std.heap.page_allocator.dupeZ(u8, t) else null;
+    const fstype_z = if (fstype) |t| try std.heap.page_allocator.dupeSentinel(u8, t, 0) else null;
     defer if (fstype_z) |t| std.heap.page_allocator.free(t);
 
-    const data_z = if (data) |d| try std.heap.page_allocator.dupeZ(u8, d) else null;
+    const data_z = if (data) |d| try std.heap.page_allocator.dupeSentinel(u8, d, 0) else null;
     defer if (data_z) |d| std.heap.page_allocator.free(d);
 
     const rc = linux.mount(

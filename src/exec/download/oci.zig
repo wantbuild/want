@@ -11,7 +11,7 @@ const stores = @import("stores");
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;
 
-const blake3_salt = [_]u8{0} ** 32;
+const blake3_salt: [32]u8 = @splat(0);
 
 // manifest_accept lists the manifest media types a registry may serve for a
 // reference: a single-arch image manifest or a multi-arch index/manifest list.

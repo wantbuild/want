@@ -27,15 +27,15 @@ pub fn can_marshal(x: type) bool {
         .int => |int_info| int_info.signedness == .unsigned,
         .array => |arr_info| can_marshal(arr_info.child),
         .@"struct" => |struct_info| blk: {
-            inline for (struct_info.fields) |field| {
-                if (!can_marshal(field.type)) break :blk false;
+            inline for (struct_info.field_names, struct_info.field_types) |_, field_type| {
+                if (!can_marshal(field_type)) break :blk false;
             }
             break :blk true;
         },
         .@"union" => |union_info| blk: {
             if (union_info.tag_type == null) break :blk false;
-            inline for (union_info.fields) |field| {
-                if (!can_marshal(field.type)) break :blk false;
+            inline for (union_info.field_names, union_info.field_types) |_, field_type| {
+                if (!can_marshal(field_type)) break :blk false;
             }
             break :blk true;
         },
@@ -67,9 +67,9 @@ pub fn typeOfMarshal(x: type) type {
         .array => |arr_info| [arr_info.len]typeOfMarshal(arr_info.child),
         .@"struct" => |struct_info| blk: {
             const field_types = comptime blk2: {
-                var ft: [struct_info.fields.len]type = undefined;
-                for (struct_info.fields, 0..) |field, i| {
-                    ft[i] = typeOfMarshal(field.type);
+                var ft: [struct_info.field_types.len]type = undefined;
+                for (struct_info.field_types, 0..) |field_type, i| {
+                    ft[i] = typeOfMarshal(field_type);
                 }
                 break :blk2 ft;
             };
@@ -78,9 +78,9 @@ pub fn typeOfMarshal(x: type) type {
         .@"union" => |union_info| blk: {
             if (union_info.tag_type == null) @compileError("typeOfMarshal: only tagged unions are supported");
             const field_types = comptime blk2: {
-                var ft: [union_info.fields.len]type = undefined;
-                for (union_info.fields, 0..) |field, i| {
-                    ft[i] = typeOfMarshal(field.type);
+                var ft: [union_info.field_types.len]type = undefined;
+                for (union_info.field_types, 0..) |field_type, i| {
+                    ft[i] = typeOfMarshal(field_type);
                 }
                 break :blk2 ft;
             };
@@ -112,9 +112,9 @@ pub fn marshal(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshal(
         },
         .@"struct" => |struct_info| blk: {
             var out: typeOfMarshal(T) = std.mem.zeroes(typeOfMarshal(T));
-            inline for (struct_info.fields, 0..) |field, i| {
+            inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, field_type, i| {
                 const fname = comptime std.fmt.comptimePrint("{d}", .{i});
-                @field(out.data, fname) = try marshal(field.type, io, s, @field(x, field.name));
+                @field(out.data, fname) = try marshal(field_type, io, s, @field(x, field_name));
             }
             break :blk out;
         },
@@ -123,9 +123,9 @@ pub fn marshal(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshal(
             const Marshaled = typeOfMarshal(T);
             const Tag = union_info.tag_type.?;
             const active = std.meta.activeTag(x);
-            inline for (union_info.fields, 0..) |field, i| {
-                if (active == @field(Tag, field.name)) {
-                    const marshaled_value = try marshal(field.type, io, s, @field(x, field.name));
+            inline for (union_info.field_names, union_info.field_types, 0..) |field_name, field_type, i| {
+                if (active == @field(Tag, field_name)) {
+                    const marshaled_value = try marshal(field_type, io, s, @field(x, field_name));
                     break :blk Marshaled.init(Marshaled.fields[i], @intCast(i), marshaled_value);
                 }
             }
@@ -158,9 +158,9 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro:
         },
         .@"struct" => |struct_info| blk: {
             var out: T = undefined;
-            inline for (struct_info.fields, 0..) |field, i| {
+            inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, field_type, i| {
                 const fname = comptime std.fmt.comptimePrint("{d}", .{i});
-                @field(out, field.name) = try unmarshal(field.type, allocator, io, ro, @field(x.data, fname));
+                @field(out, field_name) = try unmarshal(field_type, allocator, io, ro, @field(x.data, fname));
             }
             break :blk out;
         },
@@ -169,15 +169,15 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro:
             const Marshaled = typeOfMarshal(T);
             const fields = Marshaled.fields;
             const tag_i = x.tag;
-            inline for (union_info.fields, 0..) |field, i| {
+            inline for (union_info.field_names, union_info.field_types, 0..) |field_name, field_type, i| {
                 if (tag_i == i) {
                     if (comptime @bitSizeOf(fields[i]) == 0) {
-                        return @unionInit(T, field.name, {});
+                        return @unionInit(T, field_name, {});
                     }
                     const Raw = @Int(.unsigned, @bitSizeOf(fields[i]));
                     const payload: fields[i] = @bitCast(@as(Raw, @truncate(x.data)));
-                    const value = try unmarshal(field.type, allocator, io, ro, payload);
-                    return @unionInit(T, field.name, value);
+                    const value = try unmarshal(field_type, allocator, io, ro, payload);
+                    return @unionInit(T, field_name, value);
                 }
             }
             return error.InvalidSumTag;

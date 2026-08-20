@@ -123,7 +123,7 @@ fn replaceFd(payload_fd: i32, target_fd: i32) !FdRestore {
 }
 
 fn createExecutableMemfd(name: []const u8, content: []const u8) !i32 {
-    const name_z = try std.heap.page_allocator.dupeZ(u8, name);
+    const name_z = try std.heap.page_allocator.dupeSentinel(u8, name, 0);
     defer std.heap.page_allocator.free(name_z);
 
     const fd: i32 = fd: {

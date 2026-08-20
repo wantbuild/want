@@ -7,7 +7,7 @@ pub const MAX_BLOB_SIZE = 1 << 22;
 
 pub fn hash(data: []const u8) CID {
     @setEvalBranchQuota(1_000_000);
-    const salt: [32]u8 = [_]u8{0} ** 32;
+    const salt: [32]u8 = @splat(0);
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(data, &digest, .{ .key = salt });
     return @bitCast(digest);

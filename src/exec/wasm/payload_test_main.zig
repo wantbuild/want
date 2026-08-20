@@ -11,12 +11,12 @@ export fn _start() void {
     const cid = h.post(data) catch unreachable;
 
     // Exercise get
-    var buf: [32]u8 = [_]u8{0} ** 32;
+    var buf: [32]u8 = @splat(0);
     _ = h.get(cid, &buf) catch unreachable;
 
     // Exercise spawn
     const op_name = "test_op";
-    var dummy_input: [32]u8 = [_]u8{0} ** 32;
+    var dummy_input: [32]u8 = @splat(0);
     const job_id = h.spawn(op_name, &dummy_input) catch unreachable;
 
     // Exercise inspect

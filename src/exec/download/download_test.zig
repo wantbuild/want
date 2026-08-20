@@ -200,7 +200,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
 
     // Re-hash the downloaded bytes and confirm they match the pinned file.
     var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(content, &digest, .{ .key = [_]u8{0} ** 32 });
+    std.crypto.hash.Blake3.hash(content, &digest, .{ .key = @as([32]u8, @splat(0)) });
     try std.testing.expectEqual(expected_cid, @as(stores.CID, @bitCast(digest)));
 }
 

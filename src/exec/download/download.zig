@@ -9,7 +9,7 @@ const oci = @import("oci.zig");
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;
 
-const blake3_salt = [_]u8{0} ** 32;
+const blake3_salt: [32]u8 = @splat(0);
 
 pub const FileTask = struct {
     /// each URL must have one of the following schemas

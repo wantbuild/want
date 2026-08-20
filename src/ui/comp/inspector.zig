@@ -62,11 +62,11 @@ pub const State = struct {
 
         if (self.is_dir) {
             readStat(self, allocator, p);
-            self.file_path = allocator.dupeZ(u8, p) catch null;
+            self.file_path = allocator.dupeSentinel(u8, p, 0) catch null;
             return;
         }
 
-        const rel = allocator.dupeZ(u8, p) catch return;
+        const rel = allocator.dupeSentinel(u8, p, 0) catch return;
         readFile(self, allocator, rel);
     }
 

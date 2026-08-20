@@ -96,7 +96,7 @@ pub const LiveFS = struct {
     }
 
     fn addWatch(ctx: *ThreadCtx, abs_dir_path: []const u8, rel_dir_path: []const u8) !void {
-        const abs_path_z = try ctx.allocator.dupeZ(u8, abs_dir_path);
+        const abs_path_z = try ctx.allocator.dupeSentinel(u8, abs_dir_path, 0);
         defer ctx.allocator.free(abs_path_z);
 
         const mask = os.linux.IN.CLOSE_WRITE |
@@ -149,7 +149,7 @@ pub const LiveFS = struct {
                         "";
 
                     if (name.len > 0) {
-                        var item: [std.fs.max_path_bytes]u8 = [_]u8{0} ** std.fs.max_path_bytes;
+                        var item: [std.fs.max_path_bytes]u8 = @splat(0);
                         var cursor: usize = 0;
                         if (dir_rel.len > 0) {
                             if (dir_rel.len + 1 >= item.len) {

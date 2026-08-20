@@ -195,7 +195,7 @@ pub const Job = struct {
         const op_name_storage = self.system.op_names.get(self.task.op_name) orelse return error.OpNameNotInterned;
         if (op_name_storage.len > 128) return error.OpNameTooLong;
         const op_name_len = op_name_storage.len;
-        var op_name: [128]u8 = [_]u8{0} ** 128;
+        var op_name: [128]u8 = @splat(0);
         @memcpy(op_name[0..op_name_len], op_name_storage[0..op_name_len]);
 
         if (self.future != null) {

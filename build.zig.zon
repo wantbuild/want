@@ -18,30 +18,41 @@
     .fingerprint = 0x32af1522734d8b3a, // Changing this has security and trust implications.
     // Tracks the earliest Zig version that the package considers to be a
     // supported use case.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0-dev.1818+7051f8e73",
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
     // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
     // Once all dependencies are fetched, `zig build` no longer requires
     // internet connectivity.
+    //
+    // `raylib_zig` points at the Zig 0.17 port branch on the miker2049 fork
+    // (upstream raylib-zig PR #347 not yet merged); it pulls in the 0.17-ported
+    // `raylib` (miker2049/raylib#zig-17) and `zemscripten`
+    // (Yinameah/zemscripten#0.17) transitively. `ordered` and `zwasm` are
+    // vendored under `vendor/` as path deps: the only 0.17-ported ordered fork
+    // (husam-ebish) exposes a different (v0.1.1) API than the v0.2.0 this
+    // project uses, so ordered v0.2.0 is vendored with its build.zig patched
+    // for the new Build API (b.root, dropped unserializable EnsureDirStep,
+    // @splat for the removed `**` operator); no zwasm upstream (main repo or
+    // any fork) has a 0.17 branch, so its build.zig is patched for the new
+    // Build API and stripped to exposing the `zwasm` module only.
     .dependencies = .{
         .ordered = .{
-            .url = "https://github.com/CogitatorTech/ordered/archive/v0.2.0.tar.gz",
-            .hash = "ordered-0.2.0-Gy41sAAkAgBO3TZAn9nYuspdeDcD_sHLoIGEZY4pCDDM",
+            .path = "vendor/ordered",
         },
         .raylib_zig = .{
-            .url = "git+https://github.com/raylib-zig/raylib-zig?ref=devel#8758f4cd3a5ae0df6941c4715257223d34c5ad3e",
-            .hash = "raylib_zig-6.0.0-KE8RECZ8BQDm-txuospkpZHbJ6DNpacUF7D88RWQ_qAe",
+            .url = "git+https://github.com/miker2049/raylib-zig#b12e8b61e28781aebf9b6e15da20395f363aba8b",
+            .hash = "raylib_zig-6.0.0-KE8REOpkBQCc4dmLxXThcDMonoqldXEa_ALUDjdaEfFg",
         },
         .zwasm = .{
-            .url = "https://github.com/clojurewasm/zwasm/archive/refs/heads/main.tar.gz",
-            .hash = "zwasm-2.5.0-FT1Fv0nrkgA0z4C06fJOFz6ITHUmGtQZE82XOdo-cUnT",
+            .path = "vendor/zwasm",
         },
     },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor",
         // For example...
         //"LICENSE",
         //"README.md",

@@ -126,13 +126,13 @@ pub const State = struct {
     pub fn init(alloc: std.mem.Allocator, io: std.Io, repo: git.Repo, system: *sys.System, worktrees: []const *sys.WorkTree) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd_len = try std.Io.Dir.realPath(repo.dir, io, &cwd_buf);
-        const wd_path = try alloc.dupeZ(u8, cwd_buf[0..cwd_len]);
+        const wd_path = try alloc.dupeSentinel(u8, cwd_buf[0..cwd_len], 0);
         errdefer alloc.free(wd_path);
 
         const remote_url = repo.getFirstRemoteUrl(alloc, io) catch null;
         var remote_url_z: ?[:0]const u8 = null;
         if (remote_url) |url| {
-            remote_url_z = alloc.dupeZ(u8, url) catch null;
+            remote_url_z = alloc.dupeSentinel(u8, url, 0) catch null;
             alloc.free(url);
         }
 

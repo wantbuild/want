@@ -186,7 +186,7 @@ pub fn Product(comptime _fields: []const type) type {
         }
         break :blk ftypes;
     };
-    const field_attrs: [_fields.len]std.builtin.Type.StructField.Attributes = @splat(.{});
+    const field_attrs: [_fields.len]std.lang.Type.Struct.FieldAttributes = @splat(.{});
     const Inner = @Struct(.@"packed", @Int(.unsigned, bitlen), &field_names, &field_types, &field_attrs);
     return packed struct {
         data: Inner,

@@ -120,7 +120,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
         infos[i] = NodeInfo{
             ._comptime = false,
             ._type = node_type,
-            .input_types = [_]?Type{null} ** 3,
+            .input_types = @splat(null),
             .gates = &[_]u32{},
             .gatesNot = &[_]u32{},
         };
