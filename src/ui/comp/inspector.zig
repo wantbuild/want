@@ -198,8 +198,16 @@ fn readFile(self: *State, allocator: std.mem.Allocator, rel_path: [:0]const u8) 
         return;
     }
 
-    if (self.content) |buf| allocator.free(buf);
-    self.content = actual;
+    const buf = allocator.alloc(u8, n) catch {
+        allocator.free(content);
+        self.file_path = rel_path;
+        return;
+    };
+    std.mem.copyForwards(u8, buf, actual);
+    allocator.free(content);
+
+    if (self.content) |old_buf| allocator.free(old_buf);
+    self.content = buf;
     self.file_path = rel_path;
 }
 
