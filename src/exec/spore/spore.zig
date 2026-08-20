@@ -5,9 +5,10 @@ const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
+const mvm = @import("../mvm/mvm.zig");
 
-/// Task is the input for the OP_COMPILE op: the sources to build from and the
-/// path within them to compile and print. Each Source namespaces its files
+/// Task is the input for both the OP_COMPILE and OP_RUN ops: the sources to
+/// build from and the path within them. Each Source namespaces its files
 /// under a `prefix`; the standard library is added implicitly by the Builder,
 /// so it need not be listed here.
 pub const Task = struct {
@@ -22,10 +23,12 @@ pub const Source = struct {
 };
 
 pub const OP_COMPILE = "spore.compile";
+pub const OP_RUN = "spore.run";
 
 pub const Executor = struct {
     pub const op_names = [_][]const u8{
         OP_COMPILE,
+        OP_RUN,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -41,14 +44,18 @@ pub const Executor = struct {
         const alloc = arena.allocator();
 
         const taskUnion = try sys.unmarshalTask(
-            .{.{ "eval", OP_COMPILE, Task }},
+            .{
+                .{ "compile", OP_COMPILE, Task },
+                .{ "run", OP_RUN, Task },
+            },
             alloc,
             jc.io,
             jc.store.ro(),
             task,
         );
         return switch (taskUnion) {
-            .eval => |t| run(jc, alloc, t),
+            .compile => |t| compileOp(jc, alloc, t),
+            .run => |t| runOp(jc, alloc, t),
         };
     }
 };
@@ -66,50 +73,106 @@ pub fn spawn(
     return try bsys.spawn(ro, task);
 }
 
-fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
+/// spawnRun marshals a spore.run task into `wo` and schedules it as a root job.
+pub fn spawnRun(
+    io: std.Io,
+    bsys: *sys.System,
+    ro: stores.RO,
+    wo: stores.WO,
+    x: Task,
+) !struct { sys.FQJobID, *sys.Job } {
+    const task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, io, wo, x),
+    };
+    return try bsys.spawn(ro, task);
+}
+
+const Built = struct {
+    mod: spore.Module,
+    entrypoint: spore.Source,
+};
+
+// build compiles the module at `t.path` from `t.srcs`, returning the built
+// Module and the Source that owns the entrypoint.
+fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8) !Built {
     const io = jc.io;
     const ro = jc.store.ro();
-    const wo = jc.store.wo();
 
-    // Each Task source becomes a WantFSSource carrying the prefix it was told
-    // to live under. The standard library is appended as the final source, so
-    // the caller only names the sources it actually owns.
-    const srcs: []spore.Source = try alloc.alloc(spore.Source, t.srcs.len + 1);
+    // Each source becomes a WantFSSource carrying the prefix it was told to
+    // live under. The standard library is appended as the final source, so the
+    // caller only names the sources it actually owns.
+    const srcs: []spore.Source = try alloc.alloc(spore.Source, srcs_input.len + 1);
     var entrypoint: ?spore.Source = null;
-    for (t.srcs, 0..) |s, i| {
+    for (srcs_input, 0..) |s, i| {
         const wf = try alloc.create(spore.WantFSSource);
         wf.* = spore.WantFSSource.init(ro, s.root);
         var src = wf.source();
         src.prefix = s.prefix;
-        if (std.mem.startsWith(u8, t.path, src.prefix)) {
+        if (std.mem.startsWith(u8, path, src.prefix)) {
             entrypoint = src;
         }
         srcs[i] = src;
     }
-    srcs[t.srcs.len] = spore.StdLib.source();
+    srcs[srcs_input.len] = spore.StdLib.source();
 
     var builder = spore.Builder.init(alloc, srcs);
     defer builder.deinit();
+    const mod = try builder.build(io, ro, jc.store.wo(), path);
+    return .{ .mod = mod, .entrypoint = entrypoint.? };
+}
 
-    _ = try builder.build(io, ro, wo, t.path);
+// compileOp builds the module at `t.path` and returns it. It does not write
+// to the shared process stdout: ops run as (possibly nested) jobs, and
+// writing to stdout from a job would corrupt a test runner's --listen
+// protocol. The `want sp build` command prints the module's AST directly via
+// the spore Builder instead.
+fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
+    const io = jc.io;
+    const wo = jc.store.wo();
 
-    const files = try entrypoint.?.import(io, alloc, t.path);
+    const b = try build(jc, alloc, t.srcs, t.path);
+    return .{ .ok = try zigcelium.makeAnyValue(spore.Module, io, wo, b.mod) };
+}
 
-    var parser = spore.Parser.init(alloc);
-    defer parser.deinit();
+// runOp compiles the module (as a child job) and runs its entrypoint (as an
+// mvm.apply child job), all within this single root spore.run job. The mvm
+// result (an arbitrary bit pattern) is forwarded to the caller.
+fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
+    const io = jc.io;
+    const ro = jc.store.ro();
+    const wo = jc.store.wo();
 
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const w = &stdout_file_writer.interface;
+    // Compile: submit the same Task to the spore.compile op and read the
+    // built Module back from its result.
+    const compile_task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_COMPILE),
+        .input = try zigcelium.makeAnyValue(Task, io, wo, t),
+    };
+    const compile_id = try jc.spawn(compile_task);
+    const compile_job = try jc.job.getChild(compile_id);
+    try compile_job.start();
+    const compile_res = try compile_job.await();
 
-    for (files) |file| {
-        const ast = try parser.parseStr(file.contents);
-        try spore.printAst(w, ast);
-        try w.writeAll("\n");
-    }
-    try stdout_file_writer.flush();
+    const mod = switch (compile_res) {
+        .ok => |v| try zigcelium.unwrapAnyValue(spore.Module, io, alloc, ro, v),
+        .err => return compile_res,
+    };
+    const init = mod.init orelse return error.NoMain;
 
-    return .{ .ok = try zigcelium.makeAnyValue(void, io, wo, {}) };
+    const proc = try zigcelium.unwrapAnyValue(myc.Proc(anyopaque, anyopaque), io, alloc, ro, init);
+
+    // Run: apply the entrypoint Proc to an empty namespace via mvm.apply.
+    const ns = try zigcelium.marshal([]mvm.NSEntry, io, wo, &.{});
+    const apply_task = mvm.ApplyTask{ .main = proc, .ns = ns };
+    const run_task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
+        .input = try zigcelium.makeAnyValue(mvm.ApplyTask, io, wo, apply_task),
+    };
+    const run_id = try jc.spawn(run_task);
+    const run_job = try jc.job.getChild(run_id);
+    try run_job.start();
+    return try run_job.await();
 }
 
 test "spore.compile Task marshals and unmarshals" {
@@ -158,6 +221,95 @@ test "spore.compile Task syncs across stores" {
     try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
 }
 
+test "spore.run executes an entry point and returns a bit pattern" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+
+    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    defer w.deinit();
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 42)\n");
+    const root = try w.flush();
+
+    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "app.sp" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
+    };
+
+    const result = try system.spawn(rw.ro(), stask);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const value = try zigcelium.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 42), value);
+}
+
+test "spore.run wraps a literal in a Proc when main is a value" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    defer w.deinit();
+    try w.putFile("app.sp", 0o100644, "(main \"hello\")\n");
+    const source = try w.flush();
+
+    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = source } }, .path = "app.sp" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
+    };
+
+    const result = try system.spawn(rw.ro(), stask);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const value = try zigcelium.unwrapAnyValue([]const u8, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer std.testing.allocator.free(value);
+    try std.testing.expectEqualStrings("hello", value);
+}
+
+test "spore.run fails when the module has no main" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    defer w.deinit();
+    try w.putFile("app.sp", 0o100644, "(def x 1)\n");
+    const source = try w.flush();
+
+    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = source } }, .path = "app.sp" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
+    };
+
+    const result = try system.spawn(rw.ro(), stask);
+    const res = try result[1].await();
+    switch (res) {
+        .ok => return error.Unexpected,
+        .err => {},
+    }
+}
+
 test "spore.eval Task syncs a directory tree across stores" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -196,4 +348,96 @@ test "spore.eval Task syncs a directory tree across stores" {
             try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
         }
     }
+}
+
+test "spore.run with multiple source files" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+
+    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    defer w.deinit();
+    try w.startFile("mod", 0o040000);
+    try w.putFile("mod/app.sp", 0o100644, "(main entry)\n(defn entry () 77)\n");
+    try w.putFile("mod/lib.sp", 0o100644, "(def h 99)\n");
+    const root = try w.flush();
+
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod/app.sp" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
+    };
+
+    const result = try system.spawn(rw.ro(), stask);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const value = try zigcelium.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 77), value);
+}
+
+test "spore.run spawns a compile child and an mvm.apply child" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    defer w.deinit();
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 7)\n");
+    const root = try w.flush();
+
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
+    };
+
+    const result = try system.spawn(rw.ro(), stask);
+    const root_job = result[1];
+    const res = try root_job.await();
+
+    // A single root job orchestrates a compile child and an mvm.apply child.
+    try std.testing.expectEqual(@as(usize, 2), root_job.children.items.len);
+
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const value = try zigcelium.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 7), value);
+}
+
+test "spore.compile returns a marshalled Module" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    defer w.deinit();
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 1)\n");
+    const root = try w.flush();
+
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+    const spawned = try spawn(std.testing.io, &system, rw.ro(), rw.wo(), task);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const mod = try zigcelium.unwrapAnyValue(spore.Module, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expect(mod.init != null);
 }

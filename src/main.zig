@@ -96,7 +96,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  build   Import and build the current workspace\n");
     try stdout_writer.writeAll("  ui      Start the interactive UI\n");
     try stdout_writer.writeAll("  exec    Execute a binary within a container\n");
-    try stdout_writer.writeAll("  sp      Compile and print a spore module (sp build)\n");
+    try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.flush();
 }

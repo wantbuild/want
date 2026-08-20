@@ -32,9 +32,15 @@ pub const NSEntry = zmyc.assertType(struct {
 
 pub const NS = myc.List(zmyc.typeOfMarshal(NSEntry));
 
-pub const Module = packed struct {
+pub const Module = struct {
     ns: NS,
     src: wantfs.Root,
+    /// init is the module's entrypoint Proc, set by the `(main ...)`
+    /// directive. When present it is always a Proc value: either the named
+    /// Proc itself (checked to be Proc[NS, AnyValue]) or, for a non-Procc
+    /// compile-time constant, a synthesized Proc[NS, AnyValue] that returns
+    /// the constant via a single DATA node.
+    init: ?myc.AnyValue,
 };
 
 // AstIndex and ValueIndex hold the in-memory compile state. They are not the
@@ -150,6 +156,16 @@ pub const Compiler = struct {
         defer values_index.deinit(self.allocator);
         var ctx: CompileCtx = .{};
         defer ctx.deinit(self.allocator);
+        // proc_in records the request (input) type of each codegen'd Proc,
+        // keyed by symbol, so `(main ...)` can reject Procs of the wrong type
+        // at compile time.
+        var proc_in: std.StringHashMap(ProcIn) = .init(self.allocator);
+        defer {
+            var it = proc_in.keyIterator();
+            while (it.next()) |key| self.allocator.free(key.*);
+            proc_in.deinit();
+        }
+        var main_node: ?ast_mod.AST = null;
 
         for (package) |file| {
             const ast = try self.parser.parseStr(file.contents);
@@ -175,7 +191,10 @@ pub const Compiler = struct {
                         if (isDef(children)) {
                             try self.addDef(io, wo, self.allocator, &ast_index, &values_index, &scope, children);
                         } else if (isDefn(children)) {
-                            try self.addDefn(io, wo, &ctx, self.allocator, &ast_index, &values_index, &scope, children);
+                            try self.addDefn(io, wo, &ctx, self.allocator, &ast_index, &values_index, &proc_in, children);
+                        } else if (isMain(children)) {
+                            if (main_node != null) return error.DuplicateMain;
+                            main_node = children[1];
                         } else {
                             return error.UnknownDirective;
                         }
@@ -185,7 +204,11 @@ pub const Compiler = struct {
             }
         }
 
-        return .{ .ns = try buildNS(io, wo, self.allocator, &values_index), .src = src };
+        return .{
+            .ns = try buildNS(io, wo, self.allocator, &values_index),
+            .src = src,
+            .init = try self.resolveMain(io, wo, &values_index, &proc_in, main_node),
+        };
     }
 
     // scanImports returns the unique package paths imported by `package`, in
@@ -242,39 +265,97 @@ pub const Compiler = struct {
         try values_index.put(alloc, name, any_val);
     }
 
-    fn addDefn(self: *Self, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, scope: *const FileScope, nodes: []const ast_mod.AST) !void {
+    fn addDefn(self: *Self, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, proc_in: *std.StringHashMap(ProcIn), nodes: []const ast_mod.AST) !void {
         const name_node = nodes[1];
         const name = switch (name_node.parsed) {
             .Symbol => |s| s,
             else => return error.ExpectedSymbol,
         };
-        if (nodes.len < 3) return error.InvalidDirective;
+        if (nodes.len < 4) return error.InvalidDirective;
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
 
-        const args = nodes[2..];
-        const proc_args = try self.allocator.alloc(ast_mod.AST, 1 + args.len);
-        proc_args[0] = .{ .beg = 0, .end = 0, .parsed = .{ .Prim = ._proc } };
-        for (args, 0..) |arg, i| {
-            proc_args[1 + i] = arg;
-        }
+        // nodes[2] is the (possibly empty) parameter list; nodes[3..] is the
+        // body. v1 only supports a constant-returning body.
+        const params = nodes[2];
+        const body = nodes[3..];
+        const in_type: ProcIn = if (params.parsed == .SExpr and params.parsed.SExpr.len == 0)
+            .ns
+        else
+            .product;
 
-        const proc_sexpr: ast_mod.AST = .{
-            .beg = 0,
-            .end = 0,
-            .parsed = .{ .SExpr = proc_args },
+        const proc_value = try self.compileProc(io, wo, alloc, body);
+
+        // Record the symbol so `(main ...)` can reject Procs of the wrong
+        // input type at compile time.
+        const key = try alloc.dupe(u8, name);
+        errdefer alloc.free(key);
+        try proc_in.put(key, in_type);
+
+        try ctx._asts.append(self.allocator, name_node);
+        try ast_index.put(alloc, name, name_node);
+        try values_index.put(alloc, name, proc_value);
+    }
+
+    // compileProc lower a defn body to a runnable Proc. v1 supports a single
+    // integer-literal body that returns that value's bit pattern as `Array
+    // (Bit, n)`; the program is a single DATA node. The Proc is Proc[NS,
+    // AnyValue] only when the defn takes no parameters (see ProcIn).
+    fn compileProc(self: *Self, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, body: []const ast_mod.AST) !myc.AnyValue {
+        _ = self;
+        if (body.len != 1) return error.UnsupportedBody;
+        const n = switch (body[0].parsed) {
+            .Number => |s| try std.fmt.parseInt(u8, s, 0),
+            else => return error.UnsupportedBody,
         };
+        const value = try zmyc.makeAnyValue(u8, io, wo, n);
 
-        try ctx._asts.append(self.allocator, proc_sexpr);
+        var pb = myc.ProgBuilder.init(alloc);
+        defer pb.deinit();
+        const data_node = try pb.data();
+        _ = data_node;
+        const anyprog = try pb.flush(io, wo, value);
 
-        const def_nodes = try self.allocator.alloc(ast_mod.AST, 3);
-        try ctx._slices.append(self.allocator, def_nodes);
-        def_nodes[0] = .{ .beg = 0, .end = 0, .parsed = .{ .Prim = ._const } };
-        def_nodes[1] = name_node;
-        def_nodes[2] = proc_sexpr;
+        const proc = myc.Proc(anyopaque, anyopaque){ .prog = anyprog };
+        return zmyc.makeAnyValue(myc.Proc(anyopaque, anyopaque), io, wo, proc);
+    }
 
-        try self.addDef(io, wo, alloc, ast_index, values_index, scope, def_nodes);
+    // resolveMain resolves the `(main ...)` argument (if any) and turns it
+    // into the module's entrypoint Proc: an already-Proc value of the right
+    // input type is used as-is, any other compile-time value is wrapped in a
+    // Proc[NS, AnyValue] whose single DATA node returns it.
+    fn resolveMain(self: *Self, io: std.Io, wo: stores.WO, values_index: *const ValueIndex, proc_in: *const std.StringHashMap(ProcIn), main_node: ?ast_mod.AST) !?myc.AnyValue {
+        const node = main_node orelse return null;
+        const name: ?[]const u8 = switch (node.parsed) {
+            .Symbol => |s| s,
+            else => null,
+        };
+        const value = if (name) |s|
+            values_index.get(s) orelse return error.UndefinedMain
+        else
+            try self.encodeLiteral(io, wo, node);
+
+        if (value._type.type2.code != .PROC) {
+            return try self.constantInit(io, wo, value);
+        }
+        // Already a Proc: it is only a valid entrypoint if its input type is
+        // the namespace (e.g. a zero-parameter defn).
+        const in_type = proc_in.get(name.?) orelse return error.WrongMainType;
+        if (in_type != .ns) return error.WrongMainType;
+        return value;
+    }
+
+    // constantInit wraps a non-Procc compile-time value in a Proc[NS,
+    // AnyValue] that returns it via a single DATA node.
+    fn constantInit(self: *Self, io: std.Io, wo: stores.WO, value: myc.AnyValue) !myc.AnyValue {
+        var pb = myc.ProgBuilder.init(self.allocator);
+        defer pb.deinit();
+        const data_node = try pb.data();
+        _ = data_node;
+        const anyprog = try pb.flush(io, wo, value);
+        const proc = myc.Proc(anyopaque, anyopaque){ .prog = anyprog };
+        return zmyc.makeAnyValue(myc.Proc(anyopaque, anyopaque), io, wo, proc);
     }
 
     // resolveImports fetches each module referenced in an import directive and
@@ -394,3 +475,18 @@ fn isDefn(nodes: []const ast_mod.AST) bool {
 fn isImport(nodes: []const ast_mod.AST) bool {
     return nodes.len >= 1 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "import");
 }
+
+fn isMain(nodes: []const ast_mod.AST) bool {
+    return nodes.len == 2 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "main");
+}
+
+/// ProcIn records the input (request) type of a codegen'd Proc, used by
+/// `(main ...)` to reject Procs of the wrong type at compile time.
+const ProcIn = enum {
+    /// `.ns` means the Proc's input is the namespace (a zero-parameter
+    /// defn), the only kind valid as a module entrypoint.
+    ns,
+    /// `.product` means the Proc takes parameters (a Product input), so it
+    /// cannot be a module entrypoint.
+    product,
+};

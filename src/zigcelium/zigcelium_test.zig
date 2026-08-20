@@ -110,6 +110,8 @@ test "can_marshal accepts supported types" {
     try std.testing.expect(zigcelium.can_marshal([]const u32));
     try std.testing.expect(zigcelium.can_marshal(MyEnum));
     try std.testing.expect(zigcelium.can_marshal(StringOrInt));
+    try std.testing.expect(zigcelium.can_marshal(?u8));
+    try std.testing.expect(zigcelium.can_marshal(?[]const u8));
 }
 
 test "can_marshal rejects unsupported types" {
@@ -117,7 +119,7 @@ test "can_marshal rejects unsupported types" {
     try std.testing.expect(!zigcelium.can_marshal(f32));
     try std.testing.expect(!zigcelium.can_marshal(bool));
     try std.testing.expect(!zigcelium.can_marshal(*u8));
-    try std.testing.expect(!zigcelium.can_marshal(?u8));
+    try std.testing.expect(!zigcelium.can_marshal(?*u8));
     try std.testing.expect(!zigcelium.can_marshal([*]u8));
     try std.testing.expect(!zigcelium.can_marshal([2]f32));
     try std.testing.expect(!zigcelium.can_marshal(Untagged));
@@ -167,6 +169,28 @@ test "enum roundtrip" {
     try roundtrip(MyEnum, .a);
     try roundtrip(MyEnum, .b);
     try roundtrip(MyEnum, .c);
+}
+
+test "optional roundtrip" {
+    try roundtrip(?u8, null);
+    try roundtrip(?u8, 0);
+    try roundtrip(?u8, 0xFF);
+    try roundtrip(?u32, null);
+    try roundtrip(?u32, 0x01020304);
+    try roundtrip(?[]const u8, null);
+    try roundtrip(?[]const u8, "hello");
+    try roundtrip(?[]const u8, "");
+    try roundtrip(?Choice, null);
+    try roundtrip(?Choice, .{ .large = 0xBEEF });
+}
+
+test "optional of struct with optional roundtrip" {
+    const S = struct {
+        id: u8,
+        name: ?[]const u8,
+    };
+    try roundtrip(S, .{ .id = 1, .name = null });
+    try roundtrip(S, .{ .id = 2, .name = "x" });
 }
 
 test "string roundtrip" {
@@ -272,6 +296,8 @@ test "makeAnyValue/unwrapAnyValue roundtrip" {
     try anyValueRoundtrip([]const u8, "hello");
     try anyValueRoundtrip(StructWithString, .{ .name = "widget", .id = 42 });
     try anyValueRoundtrip(Choice, .{ .large = 0xBEEF });
+    try anyValueRoundtrip(?u8, null);
+    try anyValueRoundtrip(?u8, 0xAB);
 }
 
 test "unwrapAnyValue rejects type mismatch" {

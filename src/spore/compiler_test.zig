@@ -14,6 +14,7 @@ fn noopImport(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) 
     return .{
         .ns = try zmyc.marshal([]spore.NSEntry, io, wo, &.{}),
         .src = try w.flush(),
+        .init = null,
     };
 }
 
@@ -73,4 +74,93 @@ test "stdlib strings compiles" {
     const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
 
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "init is unset without a main directive" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(def x 1)\n" },
+    };
+
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    try std.testing.expect(output.init == null);
+}
+
+test "main on a zero-parameter defn sets init to a Proc" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(main entry)\n(defn entry () 42)\n" },
+    };
+
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
+}
+
+test "main on a literal wraps it in a Proc" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(main \"hello\")\n" },
+    };
+
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
+}
+
+test "main on an undefined symbol fails" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(main missing)\n" },
+    };
+
+    try std.testing.expectError(error.UndefinedMain, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+}
+
+test "main on a parameterized defn fails" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(main add)\n(defn add (a b) 42)\n" },
+    };
+
+    try std.testing.expectError(error.WrongMainType, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+}
+
+test "duplicate main directive fails" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(main 1)\n(main 2)\n" },
+    };
+
+    try std.testing.expectError(error.DuplicateMain, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
 }

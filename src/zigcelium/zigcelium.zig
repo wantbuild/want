@@ -44,6 +44,8 @@ pub fn can_marshal(x: type) bool {
             break :blk can_marshal(ptr_info.child);
         },
         .@"enum" => |enum_info| can_marshal(enum_info.tag_type),
+        // Optionals marshal to a 2-variant sum: None (void) and Some (child).
+        .optional => |opt_info| can_marshal(opt_info.child),
         else => false,
     };
 }
@@ -91,6 +93,8 @@ pub fn typeOfMarshal(x: type) type {
             else => @compileError("typeOfMarshal: only slices are supported"),
         },
         .@"enum" => |enum_info| typeOfMarshal(enum_info.tag_type),
+        // `?T` maps to a 2-variant sum: tag 0 is None (void), tag 1 is Some (T).
+        .optional => |opt_info| values.Sum(&.{ void, typeOfMarshal(opt_info.child) }),
         else => @compileError("typeOfMarshal: unsupported Zig type " ++ @typeName(x)),
     };
 }
@@ -137,6 +141,12 @@ pub fn marshal(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshal(
             break :blk try marshalList(ptr_info.child, io, s, x);
         },
         .@"enum" => |enum_info| try marshal(enum_info.tag_type, io, s, @intFromEnum(x)),
+        .optional => |opt_info| blk: {
+            const M = typeOfMarshal(T);
+            if (x == null) break :blk M.init(void, 0, {});
+            const m = try marshal(opt_info.child, io, s, x.?);
+            break :blk M.init(typeOfMarshal(opt_info.child), 1, m);
+        },
         else => @compileError("marshal: unsupported Zig type " ++ @typeName(T)),
     };
 }
@@ -210,6 +220,13 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro:
         .@"enum" => |enum_info| blk: {
             const i = try unmarshal(enum_info.tag_type, allocator, io, ro, x);
             break :blk @enumFromInt(i);
+        },
+        .optional => |opt_info| blk: {
+            if (x.tag == 0) break :blk null;
+            const Payload = typeOfMarshal(opt_info.child);
+            const Raw = @Int(.unsigned, @bitSizeOf(Payload));
+            const payload: Payload = @bitCast(@as(Raw, @truncate(x.data)));
+            break :blk try unmarshal(opt_info.child, allocator, io, ro, payload);
         },
         else => @compileError("unmarshal: unsupported Zig type " ++ @typeName(T)),
     };
