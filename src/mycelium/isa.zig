@@ -8,6 +8,10 @@ pub const I0 = packed struct(u30) {
         INPUT = 2,
         /// DATA evalutes to the program data.
         DATA = 3,
+        /// ZERO evaluates to the Bit 0.
+        ZERO = 4,
+        /// ONE evaluates to the Bit 1.
+        ONE = 5,
     },
 };
 
@@ -102,224 +106,302 @@ pub const I = union(enum(u2)) {
 };
 
 const std = @import("std");
+const stores = @import("stores");
 const myc = @import("mycelium.zig");
 
 /// used for building programs.
-pub const ProgBuilder = struct {
-    alloc: std.mem.Allocator,
-    buf: std.ArrayList(I),
+///
+/// Builder(cap) holds a fixed inline buffer of `cap` u32 slots (each
+/// instruction packs into 32 bits) rather than a heap-backed ArrayList, so
+/// programs can be built at comptime and their blobs serialized without a
+/// runtime allocator. Runtime callers should use `ProgBuilder`, the max-size
+/// instance; comptime construction (e.g. accelerators) should use a smaller
+/// capacity, since a huge comptime array is expensive to mutate.
+pub fn Builder(comptime cap: usize) type {
+    return struct {
+        /// The number of instructions this builder can hold.
+        pub const MAX_LEN: usize = cap;
 
-    pub fn init(alloc: std.mem.Allocator) ProgBuilder {
-        return .{ .alloc = alloc, .buf = std.ArrayList(I).initCapacity(alloc, 0) catch unreachable };
-    }
+        buf: [cap]u32,
+        /// n is the number of instructions emitted so far.
+        n: u32,
 
-    pub fn deinit(self: *ProgBuilder) void {
-        self.buf.deinit(self.alloc);
-    }
-
-    pub const Node = u32;
-
-    pub fn at(self: ProgBuilder, idx: Node) !I {
-        if (self.buf.items.len <= idx) {
-            return error.NodeDoesNotExist;
+        pub fn init(allocator: std.mem.Allocator) @This() {
+            _ = allocator; // retained for API compatibility; no heap is used
+            return .{ .buf = undefined, .n = 0 };
         }
-        return self.buf.items[idx];
-    }
 
-    fn rel8(self: *ProgBuilder, abs: Node) !u8 {
+        pub fn deinit(self: *@This()) void {
+            _ = self;
+        }
+
+        pub const Node = u32;
+
+        /// encode packs an instruction into a u32 slot: the 2-bit variant tag
+        /// in the high bits and the instruction's 30-bit packed payload in the
+        /// low bits. Every I variant is a `packed struct(u30)`, so lossless.
+        pub fn encode(ins: I) u32 {
+            return switch (ins) {
+                .i0 => |v| @as(u32, @as(u30, @bitCast(v))),
+                .i1 => |v| (@as(u32, 1) << 30) | @as(u32, @as(u30, @bitCast(v))),
+                .i2 => |v| (@as(u32, 2) << 30) | @as(u32, @as(u30, @bitCast(v))),
+                .i3 => |v| (@as(u32, 3) << 30) | @as(u32, @as(u30, @bitCast(v))),
+            };
+        }
+
+        /// decode recovers the instruction stored in a u32 slot.
+        pub fn decode(x: u32) I {
+            const payload: u30 = @truncate(x);
+            return switch (x >> 30) {
+                0 => I{ .i0 = @bitCast(payload) },
+                1 => I{ .i1 = @bitCast(payload) },
+                2 => I{ .i2 = @bitCast(payload) },
+                3 => I{ .i3 = @bitCast(payload) },
+                else => unreachable,
+            };
+        }
+
+        fn emit(self: *@This(), ins: I) void {
+            std.debug.assert(self.n < self.buf.len);
+            self.buf[self.n] = encode(ins);
+            self.n += 1;
+        }
+
+        pub fn at(self: @This(), idx: Node) !I {
+            if (self.n <= idx) {
+                return error.NodeDoesNotExist;
+            }
+            return decode(self.buf[idx]);
+        }
+
+    fn rel8(self: *@This(), abs: Node) !u8 {
         _ = try self.at(abs);
-        const curr = @as(u32, @intCast(self.buf.items.len));
+        const curr = self.n;
         const diff = curr - 1 - abs;
         return std.math.cast(u8, diff) orelse error.OffsetTooLarge;
     }
 
-    fn rel24(self: *ProgBuilder, abs: Node) !u24 {
+    fn rel24(self: *@This(), abs: Node) !u24 {
         _ = try self.at(abs);
-        const curr = @as(u32, @intCast(self.buf.items.len));
+        const curr = self.n;
         const diff = curr - 1 - abs;
         return std.math.cast(u24, diff) orelse error.OffsetTooLarge;
     }
 
-    pub fn craft(self: *ProgBuilder, ty: u32, val: u32) !Node {
+    pub fn craft(self: *@This(), ty: u32, val: u32) !Node {
         const r_ty = try self.rel8(ty);
         const r_val = try self.rel8(val);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
+        return self.n - 1;
     }
 
-    pub fn input(self: *ProgBuilder) !Node {
-        try self.buf.append(self.alloc, I{ .i0 = I0{ .op = .INPUT } });
-        return @intCast(self.buf.items.len - 1);
+    pub fn input(self: *@This()) !Node {
+        self.emit(I{ .i0 = I0{ .op = .INPUT } });
+        return self.n - 1;
     }
 
-    pub fn data(self: *ProgBuilder) !Node {
-        try self.buf.append(self.alloc, I{ .i0 = I0{ .op = .DATA } });
-        return @intCast(self.buf.items.len - 1);
+    pub fn data(self: *@This()) !Node {
+        self.emit(I{ .i0 = I0{ .op = .DATA } });
+        return self.n - 1;
     }
 
-    pub fn identity(self: *ProgBuilder, x: Node) !Node {
+    pub fn zero(self: *@This()) !Node {
+        self.emit(I{ .i0 = I0{ .op = .ZERO } });
+        return self.n - 1;
+    }
+
+    pub fn one(self: *@This()) !Node {
+        self.emit(I{ .i0 = I0{ .op = .ONE } });
+        return self.n - 1;
+    }
+
+    pub fn identity(self: *@This(), x: Node) !Node {
         const r_x = try self.rel24(x);
-        try self.buf.append(self.alloc, I{ .i1 = I1{ .op = .IDENTITY, .arg0 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i1 = I1{ .op = .IDENTITY, .arg0 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn apply(self: *ProgBuilder, proc: Node, input_arg: Node) !u32 {
+    pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
         const r_proc = try self.rel8(proc);
         const r_input = try self.rel8(input_arg);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
+        return self.n - 1;
     }
 
-    pub fn eval(self: *ProgBuilder, lazy: Node) !Node {
+    pub fn eval(self: *@This(), lazy: Node) !Node {
         const r_lazy = try self.rel8(lazy);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .EVAL, .arg0 = r_lazy, .arg1 = 0 } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .EVAL, .arg0 = r_lazy, .arg1 = 0 } });
+        return self.n - 1;
     }
 
-    pub fn eq(self: *ProgBuilder, a: Node, b: Node) !Node {
+    pub fn eq(self: *@This(), a: Node, b: Node) !Node {
         const r_a = try self.rel8(a);
         const r_b = try self.rel8(b);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .EQ, .arg0 = r_a, .arg1 = r_b } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .EQ, .arg0 = r_a, .arg1 = r_b } });
+        return self.n - 1;
     }
 
-    pub fn mux(self: *ProgBuilder, table: Node, sel: Node) !Node {
+    pub fn mux(self: *@This(), table: Node, sel: Node) !Node {
         const r_table = try self.rel8(table);
         const r_sel = try self.rel8(sel);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .MUX, .arg0 = r_table, .arg1 = r_sel } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .MUX, .arg0 = r_table, .arg1 = r_sel } });
+        return self.n - 1;
     }
 
-    pub fn postRef(self: *ProgBuilder, x: Node) !Node {
+    pub fn postRef(self: *@This(), x: Node) !Node {
         const r_x = try self.rel24(x);
-        try self.buf.append(self.alloc, I{ .i1 = I1{ .op = .POST, .arg0 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i1 = I1{ .op = .POST, .arg0 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn loadRef(self: *ProgBuilder, ref: Node) !Node {
+    pub fn loadRef(self: *@This(), ref: Node) !Node {
         const r_ref = try self.rel24(ref);
-        try self.buf.append(self.alloc, I{ .i1 = I1{ .op = .LOAD, .arg0 = r_ref } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i1 = I1{ .op = .LOAD, .arg0 = r_ref } });
+        return self.n - 1;
     }
 
-    pub fn root(self: *ProgBuilder) !Node {
-        try self.buf.append(self.alloc, I{ .i0 = I0{ .op = .ROOT } });
-        return @intCast(self.buf.items.len - 1);
+    pub fn root(self: *@This()) !Node {
+        self.emit(I{ .i0 = I0{ .op = .ROOT } });
+        return self.n - 1;
     }
 
-    pub fn selfNode(self: *ProgBuilder) !Node {
-        try self.buf.append(self.alloc, I{ .i0 = I0{ .op = .SELF } });
-        return @intCast(self.buf.items.len - 1);
+    pub fn selfNode(self: *@This()) !Node {
+        self.emit(I{ .i0 = I0{ .op = .SELF } });
+        return self.n - 1;
     }
 
-    pub fn uncraft(self: *ProgBuilder, x: Node) !Node {
+    pub fn uncraft(self: *@This(), x: Node) !Node {
         const r_x = try self.rel24(x);
-        try self.buf.append(self.alloc, I{ .i1 = I1{ .op = .UNCRAFT, .arg0 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i1 = I1{ .op = .UNCRAFT, .arg0 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn unite(self: *ProgBuilder, x: Node) !Node {
+    pub fn unite(self: *@This(), x: Node) !Node {
         const r_x = try self.rel24(x);
-        try self.buf.append(self.alloc, I{ .i1 = I1{ .op = .UNITE, .arg0 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i1 = I1{ .op = .UNITE, .arg0 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn concat(self: *ProgBuilder, a: Node, b: Node) !Node {
+    pub fn concat(self: *@This(), a: Node, b: Node) !Node {
         const r_a = try self.rel8(a);
         const r_b = try self.rel8(b);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .CONCAT, .arg0 = r_a, .arg1 = r_b } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .CONCAT, .arg0 = r_a, .arg1 = r_b } });
+        return self.n - 1;
     }
 
-    pub fn slot(self: *ProgBuilder, arr: Node, idx: Node) !Node {
+    pub fn slot(self: *@This(), arr: Node, idx: Node) !Node {
         const r_arr = try self.rel8(arr);
         const r_idx = try self.rel8(idx);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .SLOT, .arg0 = r_arr, .arg1 = r_idx } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .SLOT, .arg0 = r_arr, .arg1 = r_idx } });
+        return self.n - 1;
     }
 
-    pub fn field(self: *ProgBuilder, prod: Node, idx: Node) !Node {
+    pub fn field(self: *@This(), prod: Node, idx: Node) !Node {
         const r_prod = try self.rel8(prod);
         const r_idx = try self.rel8(idx);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .FIELD, .arg0 = r_prod, .arg1 = r_idx } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .FIELD, .arg0 = r_prod, .arg1 = r_idx } });
+        return self.n - 1;
     }
 
-    pub fn cond(self: *ProgBuilder, gate: Node, x: Node) !Node {
+    pub fn cond(self: *@This(), gate: Node, x: Node) !Node {
         const r_gate = try self.rel8(gate);
         const r_x = try self.rel8(x);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .COND, .arg0 = r_gate, .arg1 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .COND, .arg0 = r_gate, .arg1 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn condNot(self: *ProgBuilder, gate: Node, x: Node) !Node {
+    pub fn condNot(self: *@This(), gate: Node, x: Node) !Node {
         const r_gate = try self.rel8(gate);
         const r_x = try self.rel8(x);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .COND_NOT, .arg0 = r_gate, .arg1 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .COND_NOT, .arg0 = r_gate, .arg1 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn listSlot(self: *ProgBuilder, l: Node, idx: Node) !Node {
+    pub fn listSlot(self: *@This(), l: Node, idx: Node) !Node {
         const r_l = try self.rel8(l);
         const r_idx = try self.rel8(idx);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .LIST_SLOT, .arg0 = r_l, .arg1 = r_idx } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .LIST_SLOT, .arg0 = r_l, .arg1 = r_idx } });
+        return self.n - 1;
     }
 
-    pub fn listAppend(self: *ProgBuilder, l: Node, x: Node) !Node {
+    pub fn listAppend(self: *@This(), l: Node, x: Node) !Node {
         const r_l = try self.rel8(l);
         const r_x = try self.rel8(x);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .LIST_APPEND, .arg0 = r_l, .arg1 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .LIST_APPEND, .arg0 = r_l, .arg1 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn listConcat(self: *ProgBuilder, ls: Node) !Node {
+    pub fn listConcat(self: *@This(), ls: Node) !Node {
         const r_ls = try self.rel8(ls);
-        try self.buf.append(self.alloc, I{ .i2 = I2{ .op = .LIST_CONCAT, .arg0 = r_ls, .arg1 = 0 } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i2 = I2{ .op = .LIST_CONCAT, .arg0 = r_ls, .arg1 = 0 } });
+        return self.n - 1;
     }
 
-    pub fn procSep(self: *ProgBuilder, in_ty: Node, out_ty: Node, anyprog: Node) !Node {
+    pub fn procSep(self: *@This(), in_ty: Node, out_ty: Node, anyprog: Node) !Node {
         const r_in = try self.rel8(in_ty);
         const r_out = try self.rel8(out_ty);
         const r_prog = try self.rel8(anyprog);
-        try self.buf.append(self.alloc, I{ .i3 = I3{ .op = .PROC, .arg0 = r_in, .arg1 = r_out, .arg2 = r_prog } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i3 = I3{ .op = .PROC, .arg0 = r_in, .arg1 = r_out, .arg2 = r_prog } });
+        return self.n - 1;
     }
 
-    pub fn section(self: *ProgBuilder, arr: Node, start: Node, len: Node) !Node {
+    pub fn section(self: *@This(), arr: Node, start: Node, len: Node) !Node {
         const r_arr = try self.rel8(arr);
         const r_start = try self.rel8(start);
         const r_len = try self.rel8(len);
-        try self.buf.append(self.alloc, I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_len } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_len } });
+        return self.n - 1;
     }
 
-    pub fn listSection(self: *ProgBuilder, l: Node, start: Node, len: Node) !Node {
+    pub fn listSection(self: *@This(), l: Node, start: Node, len: Node) !Node {
         const r_l = try self.rel8(l);
         const r_start = try self.rel8(start);
         const r_len = try self.rel8(len);
-        try self.buf.append(self.alloc, I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_len } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_len } });
+        return self.n - 1;
     }
 
-    pub fn setSlot(self: *ProgBuilder, arr: Node, idx: Node, x: Node) !Node {
+    pub fn setSlot(self: *@This(), arr: Node, idx: Node, x: Node) !Node {
         const r_arr = try self.rel8(arr);
         const r_idx = try self.rel8(idx);
         const r_x = try self.rel8(x);
-        try self.buf.append(self.alloc, I{ .i3 = I3{ .op = .SET_SLOT, .arg0 = r_arr, .arg1 = r_idx, .arg2 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i3 = I3{ .op = .SET_SLOT, .arg0 = r_arr, .arg1 = r_idx, .arg2 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn setField(self: *ProgBuilder, prod: Node, idx: Node, x: Node) !Node {
+    pub fn setField(self: *@This(), prod: Node, idx: Node, x: Node) !Node {
         const r_prod = try self.rel8(prod);
         const r_idx = try self.rel8(idx);
         const r_x = try self.rel8(x);
-        try self.buf.append(self.alloc, I{ .i3 = I3{ .op = .SET_FIELD, .arg0 = r_prod, .arg1 = r_idx, .arg2 = r_x } });
-        return @intCast(self.buf.items.len - 1);
+        self.emit(I{ .i3 = I3{ .op = .SET_FIELD, .arg0 = r_prod, .arg1 = r_idx, .arg2 = r_x } });
+        return self.n - 1;
     }
 
-    pub fn flush(self: *ProgBuilder, io: std.Io, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
-        return myc.makeAnyProg(io, s, prog_data, self.buf.items);
+    /// flush serializes the program into a byte blob (the `AnyValue` data
+    /// bytes followed by the 4-byte instruction slots) and posts it,
+    /// returning the content-addressed AnyProg. No heap allocation is used, so
+    /// this works at comptime when `s` is a comptime-capable store such as
+    /// `stores.Null`.
+    pub fn flush(self: *@This(), io: std.Io, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
+        const av_size = @sizeOf(myc.AnyValue);
+        const n: usize = self.n;
+        const total = av_size + n * @sizeOf(u32);
+        var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+        @memcpy(buf[0..av_size], std.mem.asBytes(&prog_data)[0..av_size]);
+        @memcpy(buf[av_size..total], std.mem.sliceAsBytes(self.buf[0..n]));
+        const ref_cid = try s.post(io, buf[0..total]);
+        return myc.AnyProg{
+            .ref = .{ .cid = ref_cid },
+            .len = @intCast(n),
+            .has_data = true,
+        };
     }
-};
+    };
+}
+
+/// maxLen is the largest number of instructions a serialized program can
+/// hold, given the max blob size and 4 bytes per instruction slot.
+pub const maxLen: usize = (stores.MAX_BLOB_SIZE - @sizeOf(myc.AnyValue)) / @sizeOf(u32);
+
+/// ProgBuilder is the max-size builder for runtime program construction.
+pub const ProgBuilder = Builder(maxLen);

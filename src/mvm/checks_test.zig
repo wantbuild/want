@@ -18,6 +18,19 @@ test "analyze infers identity" {
     try std.testing.expectEqual(Type.Bit, infos[1]._type);
 }
 
+test "analyze infers zero and one as Bit" {
+    const allocator = std.testing.allocator;
+    const nodes = [_]myc.I{
+        .{ .i0 = .{ .op = .ZERO } },
+        .{ .i0 = .{ .op = .ONE } },
+    };
+    const prog = Prog{ .data = undefined, .nodes = &nodes };
+    const infos = try checks.analyze(allocator, prog, checks.Context{});
+    defer allocator.free(infos);
+    try std.testing.expectEqual(Type.Bit, infos[0]._type);
+    try std.testing.expectEqual(Type.Bit, infos[1]._type);
+}
+
 test "analyze infers apply output from proc type" {
     const allocator = std.testing.allocator;
     var in_ty: Type = .Bit;

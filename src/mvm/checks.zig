@@ -19,6 +19,8 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .SELF => ctx.self orelse return error.MissingSelfContext,
                 .INPUT => ctx.input orelse return error.MissingInputContext,
                 .DATA => ctx.data orelse return error.MissingDataContext,
+                .ZERO => Type.Bit,
+                .ONE => Type.Bit,
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try resolveType(infos, i, inst.arg0),

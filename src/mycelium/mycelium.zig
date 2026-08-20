@@ -82,18 +82,22 @@ pub const sync = values.sync_value;
 pub const String = values.String;
 pub const Byte = values.Byte;
 pub const ProgBuilder = isa.ProgBuilder;
+pub const Builder = isa.Builder;
 pub const I = isa.I;
 
 pub const dyn = @import("dyn.zig");
 
 pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(std.heap.page_allocator);
+    const av_size = @sizeOf(AnyValue);
+    const total = av_size + nodes.len * @sizeOf(u32);
+    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+    @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
+    for (nodes, 0..) |ins, k| {
+        const c: u32 = isa.ProgBuilder.encode(ins);
+        @memcpy(buf[av_size + k * @sizeOf(u32) ..][0..@sizeOf(u32)], std.mem.asBytes(&c));
+    }
 
-    try buf.appendSlice(std.heap.page_allocator, std.mem.asBytes(&data));
-    try buf.appendSlice(std.heap.page_allocator, std.mem.sliceAsBytes(nodes));
-
-    const ref_cid = try wo.post(io, buf.items);
+    const ref_cid = try wo.post(io, buf[0..total]);
 
     return AnyProg{
         .ref = .{ .cid = ref_cid },

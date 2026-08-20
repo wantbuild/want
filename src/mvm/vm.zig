@@ -1,6 +1,7 @@
 const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
+const accelerators = @import("accelerators.zig");
 
 
 const SELF_LAZY: myc.Type2 = .{ .code = myc.TypeCode.LAZY };
@@ -94,6 +95,12 @@ pub const VM = struct {
     }
 
     fn _apply(self: *VM, proc: myc.Proc(anyopaque, anyopaque), args: myc.AnyValue) anyerror!myc.AnyValue {
+        if (accelerators.Accels.lookup(proc.prog)) |acc| {
+            const arg_val = try self.loadAnyValue(args);
+            const res = try acc.f(self, arg_val);
+            const cid = try self.postData(res.data);
+            return myc.AnyValue{ ._type = res._type, .ref = .{ .cid = cid } };
+        }
         const prog = try self.loadProg(proc.prog);
         const proc_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&proc));
         return self.runProg(prog, args, proc_bytes, SELF_PROC);
@@ -122,12 +129,12 @@ pub const VM = struct {
     }
 
     fn loadProg(self: *VM, any_prog: myc.AnyProg) anyerror!Prog {
-        const alloc = self.arena.allocator();
+        const arena = self.arena.allocator();
         const sizeAv = @sizeOf(myc.AnyValue);
-        const nodes_bytes_len = any_prog.len * @sizeOf(myc.I);
+        const nodes_bytes_len = @as(usize, any_prog.len) * @sizeOf(u32);
         const total_bytes = sizeAv + nodes_bytes_len;
 
-        const buf = try alloc.alloc(u8, total_bytes);
+        const buf = try arena.alloc(u8, total_bytes);
 
         const data = self.loadData(any_prog.ref.cid, buf) orelse return error.UnknownRef;
         if (data.len != total_bytes) return error.InvalidNodesLength;
@@ -135,8 +142,13 @@ pub const VM = struct {
         var any_val: myc.AnyValue = undefined;
         @memcpy(std.mem.asBytes(&any_val), data[0..sizeAv]);
 
-        const nodes_bytes: []align(@alignOf(myc.I)) const u8 = @alignCast(data[sizeAv..]);
-        const nodes = std.mem.bytesAsSlice(myc.I, nodes_bytes);
+        // Instructions are serialized as compact 4-byte slots; decode each
+        // into a full I in the arena.
+        const slots = std.mem.bytesAsSlice(u32, data[sizeAv..]);
+        const nodes = try arena.alloc(myc.I, any_prog.len);
+        for (0..any_prog.len) |k| {
+            nodes[k] = myc.ProgBuilder.decode(slots[k]);
+        }
 
         return Prog{
             .data = any_val,
@@ -179,6 +191,8 @@ pub const VM = struct {
                 .DATA => {
                     return self.loadAnyValue(prog.data);
                 },
+                .ZERO => return self.bitConst(0),
+                .ONE => return self.bitConst(1),
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try self.resolveNode(results, i, inst.arg0),
@@ -590,8 +604,16 @@ pub const VM = struct {
 
     /// cellDefinedSingle builds a single-cell defined bitmap from the status
     /// of cell `k` of `v`, for a value produced by selecting that cell.
+    /// A bare bit-scalar (Array[Bit, n]) has a single cell, so every bit
+    /// inherits that cell's definition; `k` is then a bit index, not a cell.
     fn cellDefinedSingle(self: *VM, v: Value, k: usize) ![]const u8 {
-        const on = try self.cellDefined(v, k);
+        var ht = try self.heapType(v._type);
+        defer ht.deinit();
+        const cell = switch (ht.x) {
+            .array => |a| if (isBitLeaf(a.elem)) 0 else k,
+            else => k,
+        };
+        const on = try self.cellDefined(v, cell);
         const buf = try self.aa().alloc(u8, 1);
         buf[0] = if (on) 1 else 0;
         return buf;
@@ -712,6 +734,13 @@ pub const VM = struct {
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Bit };
     }
 
+    /// bitConst builds a constant Bit value (0 or 1) for ZERO/ONE.
+    fn bitConst(self: *VM, b: u1) !Value {
+        const buf = try self.aa().alloc(u8, 1);
+        buf[0] = b;
+        return Value{ ._type = try self.bitType(), .data = buf };
+    }
+
     /// packFields packs the semantic bits of `fields` back-to-back, matching
     /// a Product's bit layout.
     fn packFields(self: *VM, fields: []const Value) ![]u8 {
@@ -762,6 +791,12 @@ pub const VM = struct {
 
     fn aa(self: *VM) std.mem.Allocator {
         return self.arena.allocator();
+    }
+
+    /// alloc exposes the VM's arena allocator, for accelerator implementations
+    /// that build result values.
+    pub fn alloc(self: *VM) std.mem.Allocator {
+        return self.aa();
     }
 
     fn readBlob(self: *VM, cid: stores.CID) ![]u8 {

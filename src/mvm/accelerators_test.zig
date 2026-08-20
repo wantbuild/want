@@ -1,0 +1,202 @@
+const std = @import("std");
+const accels = @import("accelerators.zig");
+const vm = @import("vm.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
+
+fn applyAccel(comptime T: type, acc: accels.Accel, a: T, b: T, expected: T) !void {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const ro = mem.ro();
+
+    var v = vm.VM.init(allocator, std.testing.io, ro);
+    defer v.deinit();
+
+    const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = acc.prog };
+    const P = myc.Product(&.{ T, T });
+    const p: P = .{ .data = .{ .@"0" = a, .@"1" = b } };
+    const args = try myc.AnyValue.init(P, std.testing.io, mem.wo(), p);
+    const res = try v.apply(ro, proc, args);
+
+    const want = try myc.AnyValue.init(T, std.testing.io, mem.wo(), expected);
+    try std.testing.expectEqual(want._type.ref.cid, res._type.ref.cid);
+    try std.testing.expectEqual(want.ref.cid, res.ref.cid);
+}
+
+test "xor accelerator" {
+    try applyAccel(myc.Bit, accels.Accels.xor, 0, 0, 0);
+    try applyAccel(myc.Bit, accels.Accels.xor, 1, 0, 1);
+    try applyAccel(myc.Bit, accels.Accels.xor, 0, 1, 1);
+    try applyAccel(myc.Bit, accels.Accels.xor, 1, 1, 0);
+}
+
+test "or accelerator" {
+    try applyAccel(myc.Bit, accels.Accels.orr, 0, 0, 0);
+    try applyAccel(myc.Bit, accels.Accels.orr, 1, 0, 1);
+    try applyAccel(myc.Bit, accels.Accels.orr, 0, 1, 1);
+    try applyAccel(myc.Bit, accels.Accels.orr, 1, 1, 1);
+}
+
+test "and accelerator" {
+    try applyAccel(myc.Bit, accels.Accels.aand, 0, 0, 0);
+    try applyAccel(myc.Bit, accels.Accels.aand, 1, 0, 0);
+    try applyAccel(myc.Bit, accels.Accels.aand, 0, 1, 0);
+    try applyAccel(myc.Bit, accels.Accels.aand, 1, 1, 1);
+}
+
+test "add32 accelerator" {
+    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 0, 0, 0);
+    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 1, 1, 2);
+    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 0xFFFF_FFFF, 1, 0);
+    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 0x8000_0000, 0x8000_0000, 0);
+    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 123456789, 987654321, 1111111110);
+}
+
+test "zero and one ops" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const ro = mem.ro();
+
+    var v = vm.VM.init(allocator, std.testing.io, ro);
+    defer v.deinit();
+
+    {
+        var b = myc.ProgBuilder.init(allocator);
+        defer b.deinit();
+        _ = try b.zero();
+        const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const prog = try b.flush(std.testing.io, mem.wo(), data);
+        const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+        const args = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const res = try v.apply(ro, proc, args);
+        const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, 0));
+        try std.testing.expectEqual(want.ref.cid, res.ref.cid);
+    }
+    {
+        var b = myc.ProgBuilder.init(allocator);
+        defer b.deinit();
+        _ = try b.one();
+        const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const prog = try b.flush(std.testing.io, mem.wo(), data);
+        const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+        const args = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const res = try v.apply(ro, proc, args);
+        const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, 1));
+        try std.testing.expectEqual(want.ref.cid, res.ref.cid);
+    }
+}
+
+// The MUX-table bit-op program must also produce the correct result when
+// *interpreted* (not accelerated). We rebuild the same and-program with a
+// distinct DATA blob is unnecessary: our native tests use the exact program.
+// This exercises that MUX(DATA, Product[Bit,Bit]) selects correctly.
+test "bit-op mux logic interprets correctly" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const ro = mem.ro();
+
+    const DataT = myc.Array(myc.Bit, 4);
+    const data_av = try myc.AnyValue.init(DataT, std.testing.io, mem.wo(), @as(u4, 0b1000));
+
+    var b = myc.ProgBuilder.init(allocator);
+    defer b.deinit();
+    const in = try b.input();
+    const data = try b.data();
+    _ = try b.mux(data, in);
+    const prog = try b.flush(std.testing.io, mem.wo(), data_av);
+
+    var v = vm.VM.init(allocator, std.testing.io, ro);
+    defer v.deinit();
+    const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+    const P = myc.Product(&.{ myc.Bit, myc.Bit });
+
+    const cases = [_][3]u1{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 1, 1, 1 } };
+    for (cases) |c| {
+        const p: P = .{ .data = .{ .@"0" = c[0], .@"1" = c[1] } };
+        const args = try myc.AnyValue.init(P, std.testing.io, mem.wo(), p);
+        const res = try v.apply(ro, proc, args);
+        const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), c[2]);
+        try std.testing.expectEqual(want.ref.cid, res.ref.cid);
+    }
+}
+
+// The MUX-table full-adder must also produce the correct result when
+// *interpreted* (not accelerated). We rebuild the same full-adder program
+// with a plain (distinct) DATA blob so its AnyProg escapes lookup, and apply
+// it, which exercises the interpreter's ripple-carry logic.
+test "full-adder mux logic interprets correctly" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const ro = mem.ro();
+
+    const DataT = myc.Product(&.{ myc.Array(myc.Bit, 8), myc.Array(myc.Bit, 8) });
+    const data_av = try myc.AnyValue.init(DataT, std.testing.io, mem.wo(), .{ .data = .{
+        .@"0" = @as(u8, 0b1001_0110),
+        .@"1" = @as(u8, 0b1110_1000),
+    } });
+
+    var b = myc.ProgBuilder.init(allocator);
+    defer b.deinit();
+    const in = try b.input();
+    const a = try b.identity(try b.field(in, try b.zero()));
+    const a2 = try b.identity(try b.field(in, try b.one()));
+    var carry = try b.identity(try b.zero());
+    var result_node: ?myc.ProgBuilder.Node = null;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        const aN = try b.identity(a);
+        const bN = try b.identity(a2);
+        const dN = try b.data();
+        const zN = try b.zero();
+        const oN = try b.one();
+        const cN = try b.identity(carry);
+        const sumTable = try b.field(dN, zN);
+        const carryTable = try b.field(dN, oN);
+        const idx = try buildByte(&b, zN, oN, i);
+        const ai = try b.slot(aN, idx);
+        const bi = try b.slot(bN, idx);
+        const sel = try b.concat(try b.concat(ai, bi), cN);
+        const sumI = try b.mux(sumTable, sel);
+        const carryI = try b.mux(carryTable, sel);
+        result_node = if (result_node) |r| try b.concat(r, sumI) else sumI;
+        carry = carryI;
+    }
+    const prog = try b.flush(std.testing.io, mem.wo(), data_av);
+
+    var v = vm.VM.init(allocator, std.testing.io, ro);
+    defer v.deinit();
+    const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+    const B32 = myc.Array(myc.Bit, 32);
+    const P = myc.Product(&.{ B32, B32 });
+
+    const cases = [_][3]u32{ .{ 0, 0, 0 }, .{ 1, 1, 2 }, .{ 0xFFFF_FFFF, 1, 0 }, .{ 0x8000_0000, 0x8000_0000, 0 } };
+    for (cases) |c| {
+        const p: P = .{ .data = .{ .@"0" = c[0], .@"1" = c[1] } };
+        const args = try myc.AnyValue.init(P, std.testing.io, mem.wo(), p);
+        const res = try v.apply(ro, proc, args);
+        const want = try myc.AnyValue.init(B32, std.testing.io, mem.wo(), c[2]);
+        try std.testing.expectEqual(want.ref.cid, res.ref.cid);
+    }
+}
+
+fn buildByte(b: *myc.ProgBuilder, z: myc.ProgBuilder.Node, o: myc.ProgBuilder.Node, v: u64) !myc.ProgBuilder.Node {
+    var result = if ((v & 1) != 0) o else z;
+    var k: u6 = 1;
+    while (k < 32) : (k += 1) {
+        const bit = if (((v >> k) & 1) != 0) o else z;
+        result = try b.concat(result, bit);
+    }
+    return result;
+}
+
+// lookup finds an accel by AnyProg bit equality.
+test "lookup by AnyProg" {
+    try std.testing.expect(accels.Accels.lookup(accels.Accels.xor.prog) != null);
+    try std.testing.expect(accels.Accels.lookup(accels.Accels.orr.prog) != null);
+    try std.testing.expect(accels.Accels.lookup(accels.Accels.aand.prog) != null);
+    try std.testing.expect(accels.Accels.lookup(.{ .ref = .{ .cid = 42 }, .len = 0, .has_data = true }) == null);
+}
