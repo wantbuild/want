@@ -4,9 +4,16 @@ const git = @import("git.zig");
 const spore_cmd = @import("cmd/spore.zig");
 
 pub fn main(init: std.process.Init) !void {
-    const arena: std.mem.Allocator = init.gpa;
-    const io = init.io;
-    const args = try init.minimal.args.toSlice(arena);
+    const alloc: std.mem.Allocator = init.gpa;
+
+    var evented: std.Io.Evented = undefined;
+    try evented.init(init.gpa, .{
+        .backing_allocator_needs_mutex = true,
+        .log2_ring_entries = 8,
+    });
+    defer evented.deinit();
+    const io = evented.io();
+    const args = try init.minimal.args.toSlice(alloc);
 
     const program_name = if (args.len > 0) args[0] else "want";
     if (args.len < 2) {
@@ -30,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
     var runtime_dir = try std.Io.Dir.openDirAbsolute(io, "/tmp/want", .{ .iterate = true });
     defer runtime_dir.close(io);
 
-    var system = try sys.System.init(arena, io, runtime_dir);
+    var system = try sys.System.init(alloc, io, runtime_dir);
     defer system.deinit();
     try system.loadJobs();
 
@@ -52,14 +59,14 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
 
-        var ui = try @import("ui/ui.zig").UI.init(&system, arena, io, repo);
+        var ui = try @import("ui/ui.zig").UI.init(&system, alloc, io, repo);
         ui.run();
         return;
     }
 
     if (std.mem.eql(u8, command, "exec")) {
         if (args.len < 3) return error.MissingArgument;
-        try execCommand(io, arena, &system, args[2..]);
+        try execCommand(io, alloc, &system, args[2..]);
         return;
     }
 

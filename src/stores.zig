@@ -1,4 +1,5 @@
 const std = @import("std");
+const hasher = @import("hasher");
 
 // CID is a content identifier.
 pub const CID = u256;
@@ -111,11 +112,21 @@ pub fn copy(io: std.Io, ro: RO, wo: WO, cid: CID) anyerror!void {
 pub const Mem = struct {
     blobs: std.AutoHashMap(CID, []u8),
     allocator: std.mem.Allocator,
+    hasher: ?*hasher.Hasher,
 
     pub fn init(allocator: std.mem.Allocator) Mem {
         return .{
             .blobs = std.AutoHashMap(CID, []u8).init(allocator),
             .allocator = allocator,
+            .hasher = null,
+        };
+    }
+
+    pub fn initHasher(allocator: std.mem.Allocator, hasher_: *hasher.Hasher) Mem {
+        return .{
+            .blobs = std.AutoHashMap(CID, []u8).init(allocator),
+            .allocator = allocator,
+            .hasher = hasher_,
         };
     }
 
@@ -167,9 +178,11 @@ pub const Mem = struct {
     }
 
     fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!CID {
-        _ = io;
         const self: *Mem = @ptrCast(@alignCast(ptr));
-        const cid = hash(data);
+        const cid = if (self.hasher) |h| blk: {
+            var f = h.hash(io, data);
+            break :blk f.await(io);
+        } else hash(data);
         const gop = try self.blobs.getOrPut(cid);
         if (!gop.found_existing) {
             gop.value_ptr.* = try self.allocator.dupe(u8, data);

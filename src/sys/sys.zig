@@ -11,6 +11,7 @@ const Task = @import("job.zig").Task;
 const JobLimits = @import("job.zig").JobLimits;
 const WorkTree = @import("worktree.zig").WorkTree;
 const FSStore = @import("fsstore.zig").FSStore;
+const Hasher = @import("hasher").Hasher;
 const MemFS = wantfs.MemFS;
 
 const btree_branching_factor = 8;
@@ -23,6 +24,7 @@ pub const System = struct {
     execs: exec.Executor = exec.Executor.init(),
     lock: std.Io.RwLock = .init,
     fsstore: FSStore,
+    hasher: *Hasher,
 
     root_jobs: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
@@ -38,12 +40,17 @@ pub const System = struct {
         try runtime_dir.createDirPath(io, "blob");
         const blob_dir = try runtime_dir.openDir(io, "blob", .{});
 
+        const hasher = try allocator.create(Hasher);
+        errdefer allocator.destroy(hasher);
+        hasher.* = try Hasher.init(allocator, io, null);
+
         var self = System{
             .execs = .{},
             .alloc = allocator,
             .io = io,
             .runtime_dir = runtime_dir,
-            .fsstore = FSStore.init(blob_dir),
+            .fsstore = FSStore.initHasher(blob_dir, hasher),
+            .hasher = hasher,
             .root_jobs = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
@@ -54,6 +61,9 @@ pub const System = struct {
     }
 
     pub fn deinit(self: *System) void {
+        // Tear down the hasher pool first so workers stop before stores free.
+        self.hasher.deinit();
+        self.alloc.destroy(self.hasher);
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
@@ -304,14 +314,6 @@ pub const Port = union(enum) {
     host_ro: []const u8,
     host_rw: []const u8,
 };
-
-fn sleepMs(ms: u64) void {
-    const ns_total = ms * std.time.ns_per_ms;
-    const sec: isize = @intCast(ns_total / std.time.ns_per_s);
-    const nsec: isize = @intCast(ns_total % std.time.ns_per_s);
-    var ts = std.os.linux.timespec{ .sec = sec, .nsec = nsec };
-    _ = std.os.linux.nanosleep(&ts, null);
-}
 
 fn parseFQJobID(name: []const u8) !FQJobID {
     if (name.len != 32) return error.InvalidJobDirName;

@@ -292,14 +292,6 @@ pub const Job = struct {
     }
 };
 
-fn sleepMs(ms: u64) void {
-    const ns_total = ms * std.time.ns_per_ms;
-    const sec: isize = @intCast(ns_total / std.time.ns_per_s);
-    const nsec: isize = @intCast(ns_total % std.time.ns_per_s);
-    var ts = std.os.linux.timespec{ .sec = sec, .nsec = nsec };
-    _ = std.os.linux.nanosleep(&ts, null);
-}
-
 pub const JobCtx = struct {
     job: *Job,
     io: std.Io,
@@ -341,9 +333,8 @@ pub const JobCtx = struct {
             if (any_changed) break;
 
             // Wait for a short while before polling again if nothing has changed.
-            // Ideally we'd yield the thread or use an evented system, but a simple
-            // sleep is okay for the abstraction as long as we wait for the job system.
-            sleepMs(10);
+            // An async Io sleep yields the fiber instead of blocking the thread.
+            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
         }
     }
 

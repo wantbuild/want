@@ -283,7 +283,8 @@ pub const WorkTree = struct {
             } else if (!saw_event and now - self.last_compact_ns >= compact_interval_ns) {
                 self.rescanAndSnapshot() catch {};
             } else if (!saw_event) {
-                sleepMs(10);
+                // Async sleep that yields the fiber; never blocks the issuer thread.
+                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
             }
         }
 

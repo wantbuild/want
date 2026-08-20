@@ -72,9 +72,16 @@ pub fn build(b: *std.Build) void {
     const zwasm_module = zwasm_dep.module("zwasm");
     // END outside dependencies
 
+    const hasher_mod = b.addModule("hasher", .{
+        .root_source_file = b.path("src/hasher.zig"),
+        .target = target,
+    });
     const stores_mod = b.addModule("stores", .{
         .root_source_file = b.path("src/stores.zig"),
         .target = target,
+        .imports = &.{
+            .{ .name = "hasher", .module = hasher_mod },
+        },
     });
     const mycelium_mod = b.addModule("mycelium", .{
         .root_source_file = b.path("src/mycelium/mycelium.zig"),
@@ -146,6 +153,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ordered", .module = ordered_module },
             .{ .name = "raylib", .module = raylib_module },
             .{ .name = "stores", .module = stores_mod },
+            .{ .name = "hasher", .module = hasher_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod},
             .{ .name = "mvm", .module = mvm_mod },
@@ -219,6 +227,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "raylib", .module = raylib_module },
                 .{ .name = "ordered", .module = ordered_module },
                 .{ .name = "stores", .module = stores_mod },
+                .{ .name = "hasher", .module = hasher_mod },
                 .{ .name = "mycelium", .module = mycelium_mod },
                 .{ .name = "zigcelium", .module = zigcelium_mod},
                 .{ .name = "mvm", .module = mvm_mod },
@@ -271,6 +280,12 @@ pub fn build(b: *std.Build) void {
     const stores_tests = b.addTest(.{
         .root_module = stores_mod,
     });
+    const hasher_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hasher.zig"),
+            .target = target,
+        }),
+    });
     const mycelium_tests = b.addTest(.{
         .root_module = mycelium_mod,
     });
@@ -308,6 +323,9 @@ pub fn build(b: *std.Build) void {
     const stores_step = b.step("stores", "Build and test the stores module");
     stores_step.dependOn(&b.addRunArtifact(stores_tests).step);
 
+    const hasher_step = b.step("hasher", "Build and test the hasher module");
+    hasher_step.dependOn(&b.addRunArtifact(hasher_tests).step);
+
     const mycelium_step = b.step("mycelium", "Build and test the mycelium module");
     mycelium_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
 
@@ -333,6 +351,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(b.getInstallStep());
     test_step.dependOn(stores_step);
+    test_step.dependOn(hasher_step);
     test_step.dependOn(mycelium_step);
     test_step.dependOn(mvm_step);
     test_step.dependOn(spore_step);

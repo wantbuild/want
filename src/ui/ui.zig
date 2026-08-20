@@ -14,7 +14,7 @@ pub const State = struct {
     io: std.Io,
     root_state: root.State,
     state_lock: std.Io.Mutex,
-    update_threads: []std.Thread,
+    update_futures: []std.Io.Future(void),
     stop_updates: std.atomic.Value(bool),
 };
 
@@ -60,7 +60,7 @@ pub const UI = struct {
             .io = io,
             .root_state = root_state,
             .state_lock = .init,
-            .update_threads = &.{},
+            .update_futures = &.{},
             .stop_updates = .init(false),
         };
         
@@ -82,10 +82,10 @@ pub const UI = struct {
         for (self.state.worktrees) |wt| {
             wt.cancelPendingViews();
         }
-        for (self.state.update_threads) |t| {
-            t.join();
+        for (self.state.update_futures) |*f| {
+            f.await(self.state.io);
         }
-        self.state.alloc.free(self.state.update_threads);
+        self.state.alloc.free(self.state.update_futures);
 
         self.state.state_lock.lockUncancelable(self.state.io);
         defer self.state.state_lock.unlock(self.state.io);
@@ -96,13 +96,13 @@ pub const UI = struct {
     pub fn run(self: *UI) void {
         defer self.deinit();
 
-        var threads = self.state.alloc.alloc(std.Thread, self.state.worktrees.len) catch return;
-        self.state.update_threads = threads;
+        var futures = self.state.alloc.alloc(std.Io.Future(void), self.state.worktrees.len) catch return;
+        self.state.update_futures = futures;
 
         for (self.state.worktrees, 0..) |wt, i| {
             const ctx = self.state.alloc.create(UpdateCtx) catch continue;
             ctx.* = .{ .ui = self, .wt = wt };
-            threads[i] = std.Thread.spawn(.{}, updateLoop, .{ctx}) catch continue;
+            futures[i] = std.Io.async(self.state.io, updateLoop, .{ctx});
         }
 
         rl.setTraceLogLevel(.err);
@@ -154,11 +154,15 @@ pub const UI = struct {
                 s.deinit();
             }
 
+            // Advance the consumed generation before doing fallible work, so the
+            // next `view` blocks until a genuinely newer snapshot exists (avoiding
+            // a hot loop if export/apply fails).
+            last_gen = snap.gen;
+
             const fs = snap.exportFS(self.state.alloc) catch continue;
 
             self.state.state_lock.lockUncancelable(self.state.io);
             self.state.root_state.apply(self.state.alloc, self.state.io, .{ .update_fs = .{ .wt = wt, .fs = fs } });
-            last_gen = snap.gen;
             self.state.state_lock.unlock(self.state.io);
         }
     }

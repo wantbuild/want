@@ -6,7 +6,7 @@ const MAX_EVENTS = 64;
 pub const LiveFS = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
-    worker: ?std.Io.Future(void),
+    thread: ?std.Thread,
     ctx: *ThreadCtx,
 
     const ThreadCtx = struct {
@@ -67,18 +67,26 @@ pub const LiveFS = struct {
             try addWatch(ctx, abs_path_z, entry.path);
         }
 
-        const worker = std.Io.async(io, threadMainAsync, .{ctx});
-        return .{ .allocator = allocator, .io = io, .worker = worker, .ctx = ctx };
+        // The inotify watcher is a blocking poll/read loop, so it must run on a
+        // real OS thread, not as an `Io` fiber (which would block the single
+        // io_uring issuer thread). It hands events back to the loop via the
+        // cross-thread-safe `Io.Queue`; `poll()` drains that queue on the loop
+        // side asynchronously.
+        const thread = std.Thread.spawn(.{}, workerMain, .{ctx}) catch |err| {
+            // The errdefer above deinits and frees `ctx`.
+            return err;
+        };
+        return .{ .allocator = allocator, .io = io, .thread = thread, .ctx = ctx };
     }
 
     pub fn deinit(self: *LiveFS) void {
+        // Signal the watcher thread to stop (wakes its block on poll), then join.
         if (self.ctx.stop_pipe[1] >= 0) {
             _ = os.linux.write(self.ctx.stop_pipe[1], &.{1}, 1);
         }
-        if (self.worker) |*worker| {
-            worker.cancel(self.io);
-            worker.await(self.io);
-            self.worker = null;
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
         }
 
         deinitCtx(self.ctx);
@@ -116,7 +124,7 @@ pub const LiveFS = struct {
         try ctx.wd_paths.put(ctx.allocator, wd, rel_copy);
     }
 
-    fn threadMain(ctx: *ThreadCtx) void {
+    fn workerMain(ctx: *ThreadCtx) void {
         defer ctx.event_queue.close(ctx.io);
 
         var buf: [4096]u8 align(@alignOf(os.linux.inotify_event)) = undefined;
@@ -176,10 +184,6 @@ pub const LiveFS = struct {
                 }
             }
         }
-    }
-
-    fn threadMainAsync(ctx: *ThreadCtx) void {
-        threadMain(ctx);
     }
 
     fn deinitCtx(ctx: *ThreadCtx) void {
