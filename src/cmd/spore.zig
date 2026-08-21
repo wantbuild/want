@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("../sys/root.zig");
 const spore = @import("spore");
 const spore_exec = @import("../exec/spore/spore.zig");
+const myc = @import("mycelium");
 
 /// main dispatches the `want sp` command. `args` are the arguments following
 /// `sp` on the command line; the first is the subcommand name.
@@ -75,8 +76,8 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     const files = try entrypoint.import(io, allocator, v.target);
     defer {
         for (files) |file| {
-            allocator.free(file.contents);
             allocator.free(file.name);
+            allocator.free(file.contents);
         }
         allocator.free(files);
     }
@@ -88,8 +89,8 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;
     for (files) |file| {
-        const ast = try parser.parseStr(file.contents);
-        defer @constCast(&ast).deinit(allocator);
+        var ast = try parser.parseStr(file.contents);
+        defer ast.deinit(allocator);
         try spore.printAst(w, ast);
         try w.writeAll("\n");
     }
@@ -103,10 +104,27 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     defer v.deinit(bsys.alloc);
 
     const task = spore_exec.Task{
-        .srcs = &.{ .{ .prefix = "_/", .root = v.snap.root() } },
+        .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
         .path = v.target,
     };
     const spawned = try spore_exec.spawnRun(io, bsys, v.snap.ro, v.snap.wo(), task);
     const job = spawned[1];
-    _ = try job.await();
+    const result = try job.await();
+
+    // Printing the returned value is a CLI concern; the ops never write to the
+    // shared stdout. The value's blobs live in the system store.
+    const store = bsys.fsstore.rw().ro();
+
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
+    const w = &stdout_writer.interface;
+    switch (result) {
+        .ok => |value| try myc.print.AnyValue(w, io, bsys.alloc, store, value),
+        .err => |value| {
+            try w.writeAll("error: ");
+            try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+        },
+    }
+    try w.writeAll("\n");
+    try stdout_writer.flush();
 }

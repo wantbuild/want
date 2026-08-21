@@ -280,13 +280,13 @@ fn freeImportSlice(alloc: std.mem.Allocator, imports: [][]const u8) void {
     alloc.free(imports);
 }
 
-// freeFileSlice releases the buffers owned by `files` and the slice itself.
+// freeFileSlice releases the name and contents of every file, then the slice.
 fn freeFileSlice(alloc: std.mem.Allocator, files: FileSlice) void {
     for (files) |file| {
-        alloc.free(file.contents);
-        alloc.free(file.name);
+        alloc.free(@constCast(file.name));
+        alloc.free(@constCast(file.contents));
     }
-    alloc.free(files);
+    alloc.free(@constCast(files));
 }
 
 // basename returns the final path element of `path`, dropping any leading

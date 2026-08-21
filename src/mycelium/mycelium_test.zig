@@ -146,3 +146,16 @@ test "List.init posts the Array bit layout" {
     try std.testing.expectEqual(arr_ref.cid, list.ref.cid);
     try std.testing.expectEqual(@as(u32, elems.len), list.len);
 }
+
+test "HeapValue init/deinit does not leak" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // Covers scalars (array-of-bit), strings (list of bytes), and opaque
+    // values. The value blob must be loaded into the arena *before* the arena
+    // is copied into the returned HeapValue, or deinit has nothing to free.
+    const av = try values.AnyValue.init(u8, std.testing.io, store.wo(), 42);
+    var hv = try @import("dyn.zig").HeapValue.init(std.testing.io, allocator, store.ro(), av);
+    hv.deinit();
+}

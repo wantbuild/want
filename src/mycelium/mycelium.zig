@@ -86,6 +86,7 @@ pub const Builder = isa.Builder;
 pub const I = isa.I;
 
 pub const dyn = @import("dyn.zig");
+pub const print = @import("print.zig");
 
 pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
     const av_size = @sizeOf(AnyValue);

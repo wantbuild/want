@@ -244,36 +244,38 @@ pub const HeapValue = struct {
         var ty = try HeapType.init(io, alloc, s, av._type);
         errdefer ty.deinit();
 
+        const x: Value = switch (ty.x) {
+            .bit => blk: {
+                var b: [1]u8 = .{0};
+                _ = try s.get(io, av.ref.cid, &b);
+                break :blk .{ .bit = @as(u1, @truncate(b[0])) };
+            },
+            .array => .{ .array = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
+            .ref => blk: {
+                const r = try loadCID(values.Ref(values.Opaque), io, s, av.ref.cid);
+                break :blk .{ .ref = r };
+            },
+            .sum => .{ .sum = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
+            .product => .{ .product = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
+            .list => .{ .list = try loadCID(values.List(values.Opaque), io, s, av.ref.cid) },
+            .lazy => .{ .lazy = try loadCID(values.AnyProg, io, s, av.ref.cid) },
+            .proc => .{ .proc = try loadCID(values.AnyProg, io, s, av.ref.cid) },
+            .prog => @panic("TODO: dyn.Value.init for prog"),
+            .port => @panic("TODO: dyn.Value.init for port"),
+            .distinct => @panic("TODO: dyn.Value.init for distinct"),
+            .tree => @panic("TODO: dyn.Value.init for tree"),
+            .any_prog => .{ .any_prog = try loadCID(values.AnyProg, io, s, av.ref.cid) },
+            .any_type => .{ .any_type = try loadCID(values.AnyType, io, s, av.ref.cid) },
+            .any_value => .{ .any_value = try loadCID(values.AnyValue, io, s, av.ref.cid) },
+            .type2 => .{ .type2 = try loadCID(types.Type2, io, s, av.ref.cid) },
+            .opaque_kind => .{ .opaque_kind = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
+        };
+
         return .{
             .arena = arena,
             .av = av,
             .ty = ty,
-            .x = switch (ty.x) {
-                .bit => blk: {
-                    var b: [1]u8 = .{0};
-                    _ = try s.get(io, av.ref.cid, &b);
-                    break :blk .{ .bit = @as(u1, @truncate(b[0])) };
-                },
-                .array => .{ .array = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-                .ref => blk: {
-                    const r = try loadCID(values.Ref(values.Opaque), io, s, av.ref.cid);
-                    break :blk .{ .ref = r };
-                },
-                .sum => .{ .sum = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-                .product => .{ .product = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-                .list => .{ .list = try loadCID(values.List(values.Opaque), io, s, av.ref.cid) },
-                .lazy => .{ .lazy = try loadCID(values.AnyProg, io, s, av.ref.cid) },
-                .proc => .{ .proc = try loadCID(values.AnyProg, io, s, av.ref.cid) },
-                .prog => @panic("TODO: dyn.Value.init for prog"),
-                .port => @panic("TODO: dyn.Value.init for port"),
-                .distinct => @panic("TODO: dyn.Value.init for distinct"),
-                .tree => @panic("TODO: dyn.Value.init for tree"),
-                .any_prog => .{ .any_prog = try loadCID(values.AnyProg, io, s, av.ref.cid) },
-                .any_type => .{ .any_type = try loadCID(values.AnyType, io, s, av.ref.cid) },
-                .any_value => .{ .any_value = try loadCID(values.AnyValue, io, s, av.ref.cid) },
-                .type2 => .{ .type2 = try loadCID(types.Type2, io, s, av.ref.cid) },
-                .opaque_kind => .{ .opaque_kind = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-            },
+            .x = x,
         };
     }
 
