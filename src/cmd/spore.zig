@@ -73,7 +73,13 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     _ = try builder.build(io, ro, wo, v.target);
 
     const files = try entrypoint.import(io, allocator, v.target);
-    defer allocator.free(files);
+    defer {
+        for (files) |file| {
+            allocator.free(file.contents);
+            allocator.free(file.name);
+        }
+        allocator.free(files);
+    }
 
     var parser = spore.Parser.init(allocator);
     defer parser.deinit();
@@ -83,6 +89,7 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     const w = &stdout_writer.interface;
     for (files) |file| {
         const ast = try parser.parseStr(file.contents);
+        defer @constCast(&ast).deinit(allocator);
         try spore.printAst(w, ast);
         try w.writeAll("\n");
     }

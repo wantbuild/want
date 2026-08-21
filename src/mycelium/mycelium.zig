@@ -108,6 +108,7 @@ pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa
 
 pub fn readString(io: std.Io, ro: stores.RO, list: String, buf: []u8) !u32 {
     if (list.len > buf.len) return error.BufferTooSmall;
+    if (list.len == 0) return 0;
     const n = try ro.get(io, list.ref.cid, buf[0..list.len]);
     if (n != list.len) return error.InvalidStringLength;
     return n;

@@ -13,7 +13,9 @@ pub fn main(init: std.process.Init) !void {
     });
     defer evented.deinit();
     const io = evented.io();
+
     const args = try init.minimal.args.toSlice(alloc);
+    defer alloc.free(args);
 
     const program_name = if (args.len > 0) args[0] else "want";
     if (args.len < 2) {

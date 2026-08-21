@@ -71,6 +71,7 @@ pub const WantFSSource = struct {
         errdefer alloc.free(contents);
 
         const name = try alloc.dupe(u8, basename(path));
+        errdefer alloc.free(name);
         const out = try alloc.alloc(File, 1);
         errdefer alloc.free(out);
         out[0] = .{ .name = name, .contents = contents };
@@ -233,6 +234,7 @@ pub const Builder = struct {
         }
 
         const file_slice = try self.loadFileSlice(io, path);
+        defer freeFileSlice(self.allocator, file_slice);
 
         // Mark this path as in-progress before recursing into imports.
         const key = try self.allocator.dupe(u8, path);
@@ -276,6 +278,15 @@ fn dirImportFn(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8)
 fn freeImportSlice(alloc: std.mem.Allocator, imports: [][]const u8) void {
     for (imports) |p| alloc.free(p);
     alloc.free(imports);
+}
+
+// freeFileSlice releases the buffers owned by `files` and the slice itself.
+fn freeFileSlice(alloc: std.mem.Allocator, files: FileSlice) void {
+    for (files) |file| {
+        alloc.free(file.contents);
+        alloc.free(file.name);
+    }
+    alloc.free(files);
 }
 
 // basename returns the final path element of `path`, dropping any leading
