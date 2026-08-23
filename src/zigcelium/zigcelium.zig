@@ -140,7 +140,7 @@ pub fn marshal(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshal(
             if (ptr_info.child == u8) break :blk try marshalString(io, s, x);
             break :blk try marshalList(ptr_info.child, io, s, x);
         },
-        .@"enum" => |enum_info| try marshal(enum_info.tag_type, io, s, @intFromEnum(x)),
+        .@"enum" => |enum_info| try marshal(enum_info.tag_type, io, s, @backingInt(x)),
         .optional => |opt_info| blk: {
             const M = typeOfMarshal(T);
             if (x == null) break :blk M.init(void, 0, {});
@@ -219,7 +219,7 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro:
         },
         .@"enum" => |enum_info| blk: {
             const i = try unmarshal(enum_info.tag_type, allocator, io, ro, x);
-            break :blk @enumFromInt(i);
+            break :blk @fromBackingInt(@intCast(i));
         },
         .optional => |opt_info| blk: {
             if (x.tag == 0) break :blk null;
@@ -258,6 +258,166 @@ fn marshalList(comptime T: type, io: std.Io, wo: stores.WO, xs: []const T) !valu
     return .{ .ref = .{ .cid = cid }, .len = @intCast(xs.len) };
 }
 
+// ---------------------------------------------------------------------------
+// Runtime type-descriptor derivation
+//
+// mycelium's `AnyType.comptimeInit` evaluates the full descriptor closure
+// (recursive Blake3 hashes) inside the comptime interpreter, which is orders
+// of magnitude slower than runtime and dominates compile times for
+// type-heavy callers such as the spore compiler. `deriveAnyType` mirrors
+// mycelium's `anyTypeOf`/`typeOf` structurally — deriving and posting
+// descriptors through the public mycelium API at runtime — and never
+// evaluates a `values.zig` `mtype` decl for the container kinds
+// (Sum/Product/Array/Ref/List/Proc), which are the expensive ones.
+// Descriptors are content-addressed, so runtime-derived descriptors are
+// byte-identical (same CIDs) to comptime-derived ones.
+
+/// deriveAnyType computes the mycelium AnyType descriptor for the *marshaled*
+/// type `T` (i.e. `typeOfMarshal(X)` for a Zig type `X`), posting the full
+/// descriptor closure to `wo`. Leaf value types with small comptime
+/// descriptor chains (AnyValue, AnyType, AnyProg, Prog, ...) fall back to
+/// `comptimeInit`, which is cheap for them and correct by construction.
+pub fn deriveAnyType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.AnyType {
+    switch (@typeInfo(T)) {
+        .int => |i| {
+            if (i.bits == 1) {
+                return myc.AnyType.init(myc.BitType, io, wo, .{});
+            }
+            const bit_at = try deriveAnyType(u1, io, wo);
+            return myc.AnyType.init(myc.ArrayType, io, wo, .{
+                .elem = bit_at,
+                .len = @intCast(i.bits),
+            });
+        },
+        .void => {
+            const P0 = myc.ProductType(0);
+            const v: P0 = .{ .fields = myc.Array(myc.AnyType, 0).init([0]myc.AnyType{}) };
+            return myc.AnyType.init(P0, io, wo, v);
+        },
+        .array => |a| {
+            const elem_at = try deriveAnyType(a.child, io, wo);
+            return myc.AnyType.init(myc.ArrayType, io, wo, .{
+                .elem = elem_at,
+                .len = @intCast(a.len),
+            });
+        },
+        .pointer => |p| {
+            const elem_at = try deriveAnyType(p.child, io, wo);
+            const Desc = if (p.size == .slice) myc.ListType else myc.RefType;
+            return myc.AnyType.init(Desc, io, wo, .{ .elem = elem_at });
+        },
+        .@"opaque" => return .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque },
+        .@"struct", .@"union" => {
+            if (comptime myc.isValue(T)) return deriveValueType(T, io, wo);
+            @compileError("deriveAnyType: unsupported type " ++ @typeName(T) ++ "; pass the marshaled type, e.g. typeOfMarshal(T)");
+        },
+        else => @compileError("deriveAnyType: unsupported type " ++ @typeName(T)),
+    }
+}
+
+/// deriveValueType derives the descriptor of a mycelium value type (a type
+/// constructed by mycelium's Array/Ref/Sum/Product/List/Proc/... builders)
+/// from its structure, dispatching on the shape each builder produces. It
+/// never evaluates the type's `mtype` decl (which recursively computes
+/// comptime descriptor CIDs); unrecognized shapes fall back to
+/// `comptimeInit`, which is cheap for leaf kinds and always correct.
+fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.AnyType {
+    // values.Sum: `fields` decl plus `data`/`tag` fields.
+    if (comptime @hasDecl(T, "fields") and @hasField(T, "tag")) {
+        const fields = comptime @field(T, "fields");
+        return deriveSumProduct(myc.SumType(fields.len), fields, io, wo);
+    }
+    // values.Product: `fields` decl plus a `data` field.
+    if (comptime @hasDecl(T, "fields")) {
+        const fields = comptime @field(T, "fields");
+        return deriveSumProduct(myc.ProductType(fields.len), fields, io, wo);
+    }
+    // values.Array: `elem` decl plus a `slots` field (and a `len` decl).
+    if (comptime @hasDecl(T, "elem") and @hasField(T, "slots")) {
+        const elem_at = try deriveAnyType(@field(T, "elem"), io, wo);
+        return myc.AnyType.init(myc.ArrayType, io, wo, .{
+            .elem = elem_at,
+            .len = @field(T, "len"),
+        });
+    }
+    // values.List: `elem` decl plus `ref`/`len` fields.
+    if (comptime @hasDecl(T, "elem") and @hasField(T, "ref")) {
+        const elem_at = try deriveAnyType(@field(T, "elem"), io, wo);
+        return myc.AnyType.init(myc.ListType, io, wo, .{ .elem = elem_at });
+    }
+    // values.Ref: `elem` decl plus a `cid` field.
+    if (comptime @hasDecl(T, "elem") and @hasField(T, "cid")) {
+        const elem_at = try deriveAnyType(@field(T, "elem"), io, wo);
+        return myc.AnyType.init(myc.RefType, io, wo, .{ .elem = elem_at });
+    }
+    // values.Proc: `in`/`out` decls plus a `prog` field.
+    if (comptime @hasDecl(T, "in") and @hasDecl(T, "out")) {
+        const in_at = try deriveAnyType(@field(T, "in"), io, wo);
+        const out_at = try deriveAnyType(@field(T, "out"), io, wo);
+        return myc.AnyType.init(myc.ProcType, io, wo, .{ .in = in_at, .out = out_at });
+    }
+    // Leaf kinds (AnyValue, AnyType, AnyProg, Prog, Port, ...): their mtype
+    // chains have no recursive comptime descriptor computation, so the
+    // comptime fallback is fast and identical by construction.
+    return myc.AnyType.comptimeInit(T);
+}
+
+/// deriveSumProduct posts a Sum(n)/Product(n) descriptor whose fields are the
+/// runtime-derived descriptors of `fields`, byte-identical to mycelium's
+/// comptime packAnyTypes packing.
+fn deriveSumProduct(comptime Desc: type, comptime fields: []const type, io: std.Io, wo: stores.WO) anyerror!myc.AnyType {
+    const n = fields.len;
+    var children: [n]myc.AnyType = undefined;
+    inline for (fields, 0..) |f, i| {
+        children[i] = try deriveAnyType(f, io, wo);
+    }
+    const v: Desc = .{ .fields = myc.Array(myc.AnyType, n).init(children) };
+    return myc.AnyType.init(Desc, io, wo, v);
+}
+
+/// Ctx caches runtime-derived type descriptors for a single target store.
+/// Descriptors are content-addressed, so a cached AnyType is valid anywhere;
+/// the `wo` bound at init is where not-yet-cached descriptors are posted.
+/// Create one per compilation and pass it to the `*Ctx` entry points.
+pub const Ctx = struct {
+    alloc: std.mem.Allocator,
+    wo: stores.WO,
+    cache: std.StringHashMap(myc.AnyType),
+
+    pub fn init(alloc: std.mem.Allocator, wo: stores.WO) Ctx {
+        return .{
+            .alloc = alloc,
+            .wo = wo,
+            .cache = std.StringHashMap(myc.AnyType).init(alloc),
+        };
+    }
+
+    pub fn deinit(self: *Ctx) void {
+        self.cache.deinit();
+    }
+
+    /// anyTypeOf derives (or returns the cached) descriptor for the marshaled
+    /// type `T`, posting any not-yet-cached descriptors to this Ctx's store.
+    pub fn anyTypeOf(self: *Ctx, comptime T: type, io: std.Io) !myc.AnyType {
+        const name = @typeName(T);
+        if (self.cache.get(name)) |at| return at;
+        const at = try deriveAnyType(T, io, self.wo);
+        try self.cache.put(name, at);
+        return at;
+    }
+};
+
+/// makeAnyValueCtx is makeAnyValue with a Ctx: each distinct marshaled type's
+/// descriptor closure is derived (and posted) once per Ctx instead of once
+/// per call.
+pub fn makeAnyValueCtx(ctx: *Ctx, comptime T: type, io: std.Io, x: T) !values.AnyValue {
+    const MT = comptime typeOfMarshal(T);
+    const mx = try marshal(T, io, ctx.wo, x);
+    const at = try ctx.anyTypeOf(MT, io);
+    const ref = try myc.post(MT, io, ctx.wo, mx);
+    return .{ .ref = .{ .cid = ref.cid }, ._type = at };
+}
+
 /// assertType returns `x` unchanged, or raises a compile error if
 /// `can_marshal(x)` is false.
 pub fn assertType(x: type) type {
@@ -277,10 +437,15 @@ pub fn sync(comptime T: type, io: std.Io, src: stores.RO, dst: stores.WO, value:
 }
 
 /// makeAnyValue marshals `value` into a Mycelium value and wraps it in an
-/// `AnyValue` with its type descriptor.
+/// `AnyValue` with its type descriptor. The descriptor closure is derived at
+/// runtime (see deriveAnyType); callers doing many makeAnyValue calls against
+/// one store can use makeAnyValueCtx to cache derived descriptors.
 pub fn makeAnyValue(comptime T: type, io: std.Io, s: stores.WO, x: T) !values.AnyValue {
+    const MT = comptime typeOfMarshal(T);
     const mx = try marshal(T, io, s, x);
-    return try myc.AnyValue.init(typeOfMarshal(T), io, s, mx);
+    const at = try deriveAnyType(MT, io, s);
+    const ref = try myc.post(MT, io, s, mx);
+    return .{ .ref = .{ .cid = ref.cid }, ._type = at };
 }
 
 /// unwrapAnyValue verifies that `at` is a value of the Mycelium type
@@ -290,7 +455,10 @@ pub fn makeAnyValue(comptime T: type, io: std.Io, s: stores.WO, x: T) !values.An
 pub fn unwrapAnyValue(comptime T: type, io: std.Io, alloc: std.mem.Allocator, s: stores.RO, at: values.AnyValue) !T {
     @setEvalBranchQuota(1_000_000);
     const MT = comptime typeOfMarshal(T);
-    const want = comptime values.AnyType.comptimeInit(MT);
+    // Derive the expected descriptor at runtime against the Null store
+    // (hash-only, no writes): CIDs are content-addressed, so this matches
+    // the descriptor originally posted for the value regardless of store.
+    const want = try deriveAnyType(MT, io, stores.Null.wo());
     if (at._type.type2 != want.type2 or at._type.ref.cid != want.ref.cid) {
         return error.TypeMismatch;
     }

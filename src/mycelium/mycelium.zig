@@ -52,6 +52,7 @@ pub const TypeCode = types.TypeCode;
 
 pub const BitType = types.Bit;
 pub const ArrayType = types.Array;
+pub const RefType = types.Ref;
 pub const ProgType = types.Prog;
 pub const SumType = types.Sum;
 pub const ProductType = types.Product;

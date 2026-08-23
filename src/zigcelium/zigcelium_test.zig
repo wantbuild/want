@@ -358,3 +358,92 @@ fn expectExists(ro: stores.RO, cid: stores.CID) !void {
     var cids = [_]stores.CID{cid};
     try std.testing.expect(try ro.exists(std.testing.io, &cids));
 }
+
+// The corpus pins the byte-identity invariant of deriveAnyType: for every
+// marshalable kind, the runtime-derived descriptor must be bitwise equal to
+// mycelium's comptime comptimeInit descriptor (same CIDs), so values built
+// through either path are interchangeable.
+test "deriveAnyType is byte-identical to comptime comptimeInit" {
+    const io = std.testing.io;
+    const wo = stores.Null.wo();
+
+    // The spore compiler's arity machinery builds Proc[Product[Ctx, In], u8]
+    // types with up to 32 AnyValue parameters; those descriptor closures are
+    // the expensive ones the runtime path exists to avoid.
+    const ArityIn = comptime blk: {
+        var fields: [32]type = undefined;
+        for (&fields) |*f| f.* = mycelium.AnyValue;
+        const Fields = fields;
+        break :blk mycelium.Product(&Fields);
+    };
+
+    inline for (.{
+        u1,
+        u8,
+        u31,
+        u256,
+        void,
+        [3]u16,
+        []const u8,
+        zigcelium.typeOfMarshal(PlainStruct),
+        zigcelium.typeOfMarshal(PackedPair),
+        zigcelium.typeOfMarshal(Choice),
+        zigcelium.typeOfMarshal(SingleVariant),
+        zigcelium.typeOfMarshal(?u8),
+        zigcelium.typeOfMarshal(MyEnum),
+        zigcelium.typeOfMarshal(StructWithString),
+        zigcelium.typeOfMarshal(StructWithRef),
+        zigcelium.typeOfMarshal(WantValue),
+        mycelium.String,
+        mycelium.List(u16),
+        mycelium.Ref(u32),
+        mycelium.Array(u8, 4),
+        mycelium.Sum(&.{ u1, u8 }),
+        mycelium.Product(&.{ mycelium.String, mycelium.AnyValue }),
+        mycelium.AnyValue,
+        mycelium.AnyType,
+        mycelium.AnyProg,
+        mycelium.Proc(mycelium.Product(&.{ mycelium.String, mycelium.AnyValue }), u8),
+        ArityIn,
+        mycelium.Proc(ArityIn, u8),
+    }) |T| {
+        const want = comptime mycelium.AnyType.comptimeInit(T);
+        const got = try zigcelium.deriveAnyType(T, io, wo);
+        // AnyType is a packed struct whose @sizeOf includes alignment padding
+        // (0xAA garbage in runtime values); only the first bitSizeOf/8 bytes
+        // are the descriptor.
+        const n = @divExact(@bitSizeOf(mycelium.AnyType), 8);
+        try std.testing.expectEqualSlices(u8, std.mem.asBytes(&want)[0..n], std.mem.asBytes(&got)[0..n]);
+    }
+}
+
+test "Ctx caches descriptors and makeAnyValueCtx roundtrips" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+
+    var ctx = zigcelium.Ctx.init(allocator, mem.wo());
+    defer ctx.deinit();
+
+    const v1 = StructWithString{ .name = "widget", .id = 1 };
+    const v2 = StructWithString{ .name = "gadget", .id = 2 };
+
+    const av1 = try zigcelium.makeAnyValueCtx(&ctx, StructWithString, std.testing.io, v1);
+    const av2 = try zigcelium.makeAnyValueCtx(&ctx, StructWithString, std.testing.io, v2);
+
+    // Both values share one cached descriptor.
+    try std.testing.expectEqual(av1._type.ref.cid, av2._type.ref.cid);
+    try std.testing.expectEqual(@as(usize, 1), ctx.cache.count());
+
+    // Values built through Ctx unwrap with the uncached path (CID identity).
+    const got1 = try zigcelium.unwrapAnyValue(StructWithString, std.testing.io, allocator, mem.ro(), av1);
+    try std.testing.expectEqualDeep(v1, got1);
+    const got2 = try zigcelium.unwrapAnyValue(StructWithString, std.testing.io, allocator, mem.ro(), av2);
+    try std.testing.expectEqualDeep(v2, got2);
+
+    // The derived descriptor blob is posted to the Ctx's store.
+    try expectExists(mem.ro(), av1._type.ref.cid);
+}

@@ -273,10 +273,10 @@ const Gen = struct {
     }
 
     /// finalData builds the program's data value.
-    fn finalData(self: *Gen, io: std.Io, wo: stores.WO) !myc.AnyValue {
+    fn finalData(self: *Gen, zctx: *zmyc.Ctx, io: std.Io) !myc.AnyValue {
         if (self.data) |d| return d;
         const P = myc.Product(&.{});
-        return zmyc.makeAnyValue(P, io, wo, P{ .data = .{} });
+        return zmyc.makeAnyValueCtx(zctx, P, io, P{ .data = .{} });
     }
 };
 
@@ -344,6 +344,12 @@ pub const Compiler = struct {
         }
         var main_node: ?ast_mod.AST = null;
 
+        // zctx caches runtime-derived mycelium type descriptors for this
+        // compile's store, so each distinct type (e.g. each Proc arity) has
+        // its descriptor closure derived and posted once.
+        var zctx = zmyc.Ctx.init(self.allocator, wo);
+        defer zctx.deinit();
+
         for (package) |file| {
             const ast = try self.parser.parseStr(file.contents);
             try ctx._asts.append(self.allocator, ast);
@@ -366,9 +372,9 @@ pub const Compiler = struct {
                         }
                         if (children.len < 2) return error.InvalidDirective;
                         if (isDef(children)) {
-                            try self.addDef(io, wo, self.allocator, &ast_index, &values_index, &scope, children);
+                            try self.addDef(&zctx, io, wo, self.allocator, &ast_index, &values_index, &scope, children);
                         } else if (isDefn(children)) {
-                            try self.addDefn(io, wo, &ctx, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, children);
+                            try self.addDefn(&zctx, io, wo, &ctx, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, children);
                         } else if (isMain(children)) {
                             if (main_node != null) return error.DuplicateMain;
                             main_node = children[1];
@@ -384,7 +390,7 @@ pub const Compiler = struct {
         return .{
             .ns = try buildNS(io, wo, self.allocator, &values_index),
             .src = src,
-            .init = try self.resolveMain(io, wo, ro, &values_index, &defn_arity, main_node),
+            .init = try self.resolveMain(&zctx, io, wo, ro, &values_index, &defn_arity, main_node),
         };
     }
 
@@ -426,7 +432,7 @@ pub const Compiler = struct {
         return self.compile(io, wo, ro, pkg[0..]);
     }
 
-    fn addDef(self: *Self, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, scope: *const FileScope, nodes: []const ast_mod.AST) !void {
+    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, scope: *const FileScope, nodes: []const ast_mod.AST) !void {
         const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
             else => return error.ExpectedSymbol,
@@ -438,11 +444,11 @@ pub const Compiler = struct {
         }
         try ast_index.put(alloc, name, value);
 
-        const any_val = try self.toAnyValue(io, wo, values_index, scope, value);
+        const any_val = try self.toAnyValue(zctx, io, wo, values_index, scope, value);
         try values_index.put(alloc, name, any_val);
     }
 
-    fn addDefn(self: *Self, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, nodes: []const ast_mod.AST) !void {
+    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, nodes: []const ast_mod.AST) !void {
         const name_node = nodes[1];
         const name = switch (name_node.parsed) {
             .Symbol => |s| s,
@@ -459,7 +465,7 @@ pub const Compiler = struct {
         const body = nodes[3..];
         const n = paramCount(params);
 
-        const proc_value = try self.compileDefnArity(io, wo, alloc, n, params, body, values_index, builtins);
+        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, n, params, body, values_index, builtins);
 
         // Record the arity so `(main ...)` can rebuild the Proc with an
         // In-only input type.
@@ -474,9 +480,9 @@ pub const Compiler = struct {
 
     /// compileDefnArity dispatches a defn's compilation to the typed Proc
     /// builder for its runtime parameter count.
-    fn compileDefnArity(self: *Self, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
+    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileDefn(io, wo, alloc, k, params, body, values, builtins);
+            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, k, params, body, values, builtins);
         }
         return error.TooManyParameters;
     }
@@ -484,7 +490,7 @@ pub const Compiler = struct {
     /// compileDefn lowers a defn's parameters and body to a runnable Proc.
     /// Parameters read from the Proc input as fields of `In`; the body's last
     /// expression is the result.
-    fn compileDefn(self: *Self, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
+    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
         // The Builder's buffer is MAX_BLOB_SIZE bytes (~4MB); allocate it on
         // the heap so it does not sit on the (bounded) worker-thread stack,
         // especially when contextCodegen recurses into body compilation.
@@ -520,11 +526,11 @@ pub const Compiler = struct {
         if (body.len != 1) return error.UnsupportedBody;
         _ = try self.compileBody(io, wo, &gen, &scope, body[0]);
 
-        const data = try gen.finalData(io, wo);
+        const data = try gen.finalData(zctx, io);
         const anyprog = try pb.flush(io, wo, data);
         const ProcT = procDefnType(n);
         const proc = ProcT{ .prog = anyprog };
-        return zmyc.makeAnyValue(ProcT, io, wo, proc);
+        return zmyc.makeAnyValueCtx(zctx, ProcT, io, proc);
     }
 
     /// compileBody lowers a defn's single body expression to a program node.
@@ -746,7 +752,7 @@ pub const Compiler = struct {
     // promoting one to main "converts it back" to a Proc[In, Out] by
     // stripping the context. Any other compile-time value is wrapped in a
     // Proc[In, Out] whose single DATA node returns it.
-    fn resolveMain(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, values_index: *const ValueIndex, defn_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) !?myc.AnyValue {
+    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, values_index: *const ValueIndex, defn_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) !?myc.AnyValue {
         const node = main_node orelse return null;
         const name: ?[]const u8 = switch (node.parsed) {
             .Symbol => |s| s,
@@ -755,39 +761,39 @@ pub const Compiler = struct {
         const value = if (name) |s|
             values_index.get(s) orelse return error.UndefinedMain
         else
-            try self.encodeLiteral(io, wo, node);
+            try self.encodeLiteral(zctx, io, wo, node);
 
         if (value._type.type2.code != .PROC) {
-            return try self.constantInit(io, wo, value);
+            return try self.constantInit(zctx, io, wo, value);
         }
         // Already a Proc: promote it to main by re-typing as Proc[In, Out].
         // The arity tells us the shape of In.
         const n = if (name) |s| defn_arity.get(s) orelse return error.WrongMainType else 0;
-        return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, n, value));
+        return @as(?myc.AnyValue, try self.mainProc(zctx, io, ro, n, value));
     }
 
     /// mainProc reapplies an In-only input type to a defn Proc, converting
     /// Proc[Product[Ctx, In], Out] into the entrypoint's Proc[In, Out].
-    fn mainProc(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
+    fn mainProc(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.mainProcN(io, wo, ro, k, defn_value);
+            if (n == k) return try self.mainProcN(zctx, io, ro, k, defn_value);
         }
         return error.TooManyParameters;
     }
 
-    fn mainProcN(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, comptime n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
+    fn mainProcN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, comptime n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
         _ = self;
         // Re-read the defn's program (its data is the packed Proc value, i.e.
         // just the AnyProg) and re-post it under the In-only entrypoint type.
         const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = defn_value.ref.cid });
         const MainT = procMainType(n);
         const proc = MainT{ .prog = loaded.prog };
-        return zmyc.makeAnyValue(MainT, io, wo, proc);
+        return zmyc.makeAnyValueCtx(zctx, MainT, io, proc);
     }
 
     // constantInit wraps a non-Procc compile-time value in a Proc[In, Out]
     // (In empty) that returns it via a single DATA node.
-    fn constantInit(self: *Self, io: std.Io, wo: stores.WO, value: myc.AnyValue) !myc.AnyValue {
+    fn constantInit(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, value: myc.AnyValue) !myc.AnyValue {
         const pb = try self.allocator.create(myc.ProgBuilder);
         defer self.allocator.destroy(pb);
         pb.* = myc.ProgBuilder.init(self.allocator);
@@ -797,10 +803,10 @@ pub const Compiler = struct {
         const anyprog = try pb.flush(io, wo, value);
         const MainT = procMainType(0);
         const proc = MainT{ .prog = anyprog };
-        return zmyc.makeAnyValue(MainT, io, wo, proc);
+        return zmyc.makeAnyValueCtx(zctx, MainT, io, proc);
     }
 
-// resolveImports fetches each module referenced in an import directive and
+    // resolveImports fetches each module referenced in an import directive and
     // dumps its symbols into the current file's scope, prefixed with the
     // package path.
     fn resolveImports(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, imports: *ImportMap, scope: *FileScope, children: []const ast_mod.AST) !void {
@@ -839,38 +845,38 @@ pub const Compiler = struct {
     // toAnyValue converts a definition's value node into a mycelium value. A
     // bare symbol is resolved as a reference (imported alias or a locally
     // defined value); any other node is treated as a structural literal.
-    fn toAnyValue(self: *Self, io: std.Io, wo: stores.WO, values_index: *const ValueIndex, scope: *const FileScope, node: ast_mod.AST) !myc.AnyValue {
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, values_index: *const ValueIndex, scope: *const FileScope, node: ast_mod.AST) !myc.AnyValue {
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            else => try self.encodeLiteral(io, wo, node),
+            else => try self.encodeLiteral(zctx, io, wo, node),
         };
     }
 
     // encodeLiteral structurally encodes an expression node as a mycelium
     // value: atoms become strings, and SExpr/Array/Product become lists. An
     // explicit error set is needed because encodeList is mutually recursive.
-    fn encodeLiteral(self: *Self, io: std.Io, wo: stores.WO, node: ast_mod.AST) anyerror!myc.AnyValue {
+    fn encodeLiteral(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, node: ast_mod.AST) anyerror!myc.AnyValue {
         return switch (node.parsed) {
-            .String => |s| zmyc.makeAnyValue([]const u8, io, wo, s),
-            .Number => |s| zmyc.makeAnyValue([]const u8, io, wo, s),
-            .Symbol => |s| zmyc.makeAnyValue([]const u8, io, wo, s),
-            .SExpr => |children| try self.encodeList(io, wo, children),
-            .Array => |children| try self.encodeList(io, wo, children),
-            .Product => |children| try self.encodeList(io, wo, children),
-            .Comment, .Newline => zmyc.makeAnyValue([]const u8, io, wo, ""),
+            .String => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .Number => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .Symbol => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .SExpr => |children| try self.encodeList(zctx, io, wo, children),
+            .Array => |children| try self.encodeList(zctx, io, wo, children),
+            .Product => |children| try self.encodeList(zctx, io, wo, children),
+            .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
             else => error.UnsupportedExpr,
         };
     }
 
-    fn encodeList(self: *Self, io: std.Io, wo: stores.WO, nodes: []const ast_mod.AST) anyerror!myc.AnyValue {
+    fn encodeList(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, nodes: []const ast_mod.AST) anyerror!myc.AnyValue {
         var items: std.ArrayList(myc.AnyValue) = .empty;
         defer items.deinit(self.allocator);
-        for (nodes) |n| try items.append(self.allocator, try self.encodeLiteral(io, wo, n));
-        return zmyc.makeAnyValue([]myc.AnyValue, io, wo, items.items);
+        for (nodes) |n| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, n));
+        return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
     }
 };
 
