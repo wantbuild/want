@@ -255,6 +255,9 @@ pub fn List(comptime T: type) type {
 /// String is a list of bytes
 pub const String = List(u8);
 
+/// Unit is the empty product.
+pub const Unit = Product(&.{});
+
 pub fn Lazy(comptime T: type) type {
     return packed struct {
         prog: AnyProg,

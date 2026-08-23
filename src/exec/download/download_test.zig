@@ -7,6 +7,11 @@ const wantfs = @import("wantfs");
 const download = @import("download.zig");
 const oci_mock = @import("oci_mock.zig");
 
+// Set to `true` to run the download tests that fetch from remote servers
+// (raw.githubusercontent.com / github.com). They are skipped by default so
+// the suite runs offline and hermetic.
+var remote_download_tests_enabled = false;
+
 test "download executor advertises its ops" {
     try std.testing.expectEqualStrings("download.file", download.Executor.op_names[0]);
     try std.testing.expectEqualStrings("download.tree", download.Executor.op_names[1]);
@@ -151,6 +156,10 @@ test "system spawns download.file root job" {
 }
 
 test "download.file fetches go.mod from the pinned blobcache commit" {
+    // SKIP: fetches from a remote server. Set `remote_download_tests_enabled`
+    // to `true` at the top of this file to re-enable.
+    if (!remote_download_tests_enabled) return error.SkipZigTest;
+
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -221,6 +230,10 @@ fn cidFromHex(comptime hex: []const u8) stores.CID {
 }
 
 test "download.tree expands tar.gz and zip archives through the system" {
+    // SKIP: fetches from a remote server. Set `remote_download_tests_enabled`
+    // to `true` at the top of this file to re-enable.
+    if (!remote_download_tests_enabled) return error.SkipZigTest;
+
     const blobs = [_]struct {
         url: []const u8,
         format: download.ArchiveFormat,

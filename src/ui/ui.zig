@@ -2,9 +2,9 @@ const std = @import("std");
 const rl = @import("raylib");
 const root = @import("comp/root.zig");
 const framectx = @import("framectx.zig");
-const git = @import("../git.zig");
-const System = @import("../sys/sys.zig").System;
-const WorkTree = @import("../sys/root.zig").WorkTree;
+const git = @import("git");
+const System = @import("sys").System;
+const WorkTree = @import("sys").WorkTree;
 
 pub const State = struct {
     system: *System,

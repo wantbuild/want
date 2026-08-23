@@ -5,6 +5,8 @@ const zigcelium = @import("zigcelium");
 const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
 const WorkTree = @import("worktree.zig").WorkTree;
+const wasm = @import("../exec/wasm/wasm.zig");
+const want_init = @embedFile("../want/embedded/want-init.wasm");
 
 // Pipeline continuously builds a worktree, by spawning new jobs on System.
 // The caller is responsible for calling deinit.
@@ -105,9 +107,14 @@ pub const Pipeline = struct {
             defer snap.deinit();
             last_gen = snap.gen;
 
-            const op = zigcelium.marshal([]const u8, self.system.io, snap.wo(), "want.build") catch continue;
+            const op = zigcelium.marshal([]const u8, self.system.io, snap.wo(), "wasm.run") catch continue;
             const root = snap.root();
-            const input = zigcelium.makeAnyValue(wantfs.Root, self.system.io, snap.wo(), root) catch continue;
+            const root_val = zigcelium.makeAnyValue(wantfs.Root, self.system.io, snap.wo(), root) catch continue;
+            const exec_task = wasm.Task{
+                .wasm_binary = want_init,
+                .input = root_val,
+            };
+            const input = exec_task.toAnyValue(self.system.io, snap.wo()) catch continue;
 
             const spawned = self.system.spawn(snap.ro, .{ .op_name = op, .input = input }) catch continue;
             self.state_lock.lockUncancelable(self.system.io);

@@ -1,7 +1,7 @@
 const std = @import("std");
-const sys = @import("../sys/root.zig");
+const sys = @import("sys");
 const spore = @import("spore");
-const spore_exec = @import("../exec/spore/spore.zig");
+const spore_exec = sys.exec.spore;
 const myc = @import("mycelium");
 
 /// main dispatches the `want sp` command. `args` are the arguments following

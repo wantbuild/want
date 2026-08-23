@@ -4,10 +4,11 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const zwasm = @import("zwasm");
-const syscall = @import("syscall.zig");
+pub const syscall = @import("syscall.zig");
 
 pub const Task = struct {
     wasm_binary: []const u8,
+    input: myc.AnyValue,
 
     pub fn toAnyValue(self: Task, io: std.Io, s: stores.WO) !myc.AnyValue {
         return zigcelium.makeAnyValue(Task, io, s, self);
@@ -36,7 +37,7 @@ pub const Executor = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const t = try Task.fromAnyValue(alloc, jc.io, jc.store.ro(), task.input);
+        const t = try Task.fromAnyValue(alloc, jc.io, jc.job.input_store, task.input);
 
         var eng = try zwasm.Engine.init(alloc, .{});
         defer eng.deinit();
@@ -53,11 +54,12 @@ pub const Executor = struct {
         defer inst.deinit();
 
         const start = inst.typedFunc(fn () void, "_start");
-        start.call(.{}) catch |err| {
-            std.debug.print("start.call failed: {any}\n", .{err});
-        };
+        try start.call(.{});
 
-        return error.NotImplemented; // Replace with proper return when defined
+        if (jc.output) |out| {
+            return out;
+        }
+        return error.NotImplemented;
     }
 };
 
@@ -103,8 +105,6 @@ test "basic wasm execution" {
 
     // For WASI, there's usually a start function like _start
     const start = inst.typedFunc(fn () void, "_start");
-    start.call(.{}) catch |err| {
-        std.debug.print("start.call failed: {any}\n", .{err});
-        return err;
-    };
+    try start.call(.{});
+    try std.testing.expect(jc.output != null);
 }

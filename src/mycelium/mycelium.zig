@@ -81,6 +81,7 @@ pub const sync = values.sync_value;
 
 pub const String = values.String;
 pub const Byte = values.Byte;
+pub const Unit = values.Unit;
 pub const ProgBuilder = isa.ProgBuilder;
 pub const Builder = isa.Builder;
 pub const I = isa.I;

@@ -144,22 +144,81 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    const mod = b.addModule("want", .{
+    // `sys` is the core system module. It must NOT depend on the UI (raylib);
+    // only the `cmd` module (the application entry point) pulls in the UI.
+    const sys_mod = b.addModule("sys", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .link_libc = false,
         .link_libcpp = false,
         .imports = &.{
             .{ .name = "ordered", .module = ordered_module },
-            .{ .name = "raylib", .module = raylib_module },
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "hasher", .module = hasher_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod},
+            .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "zwasm", .module = zwasm_module },
+        },
+        .error_tracing = true,
+    });
+
+    // `want` is the build-system module. It depends on `sys` (for the System
+    // and wasm executor) and is used by `cmd` for the `build` command.
+    const want_mod = b.addModule("want", .{
+        .root_source_file = b.path("src/want/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "spore", .module = spore_mod },
+        },
+    });
+
+    // `git` is the git worktree discovery helper used by `cmd` and `ui`.
+    const git_mod = b.addModule("git", .{
+        .root_source_file = b.path("src/git.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+        },
+    });
+
+    // `ui` is the interactive UI. It depends on `sys`, `git`, and raylib. It
+    // is only referenced by `cmd`, keeping `sys` free of any UI dependency.
+    const ui_mod = b.addModule("ui", .{
+        .root_source_file = b.path("src/ui/ui.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "git", .module = git_mod },
+            .{ .name = "raylib", .module = raylib_module },
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
+    });
+
+    // `cmd` is the application entry point. It references `sys` and `ui` and
+    // is the only module that depends on the UI (raylib).
+    const cmd_mod = b.addModule("cmd", .{
+        .root_source_file = b.path("src/cmd/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "ui", .module = ui_mod },
+            .{ .name = "git", .module = git_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "spore", .module = spore_mod },
+            .{ .name = "want", .module = want_mod },
         },
         .error_tracing = true,
     });
@@ -190,6 +249,28 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    // `harness_mod` is the standalone WASM syscall bridge
+    // (src/exec/wasm/harness.zig). It is libc-free and pulls in nothing beyond
+    // std, stores, mycelium, and zigcelium, so a wasm payload importing only it
+    // can build without libc (which would otherwise force crt1's `_start` and
+    // preclude `export fn _start`). `link_libc = false` is explicit so any future
+    // import that touches `std.c.*` (e.g. zwasm's std.c.getenv) fails to compile
+    // rather than silently re-introducing the libc dependency.
+    const harness_mod = b.addModule("harness", .{
+        .root_source_file = b.path("src/exec/wasm/harness.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .wasm32,
+            .os_tag = .wasi,
+        }),
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
+    });
+
     const wasm_payload_test_exe = b.addExecutable(.{
         .name = "want-wasm-payload-test",
         .root_module = b.createModule(.{
@@ -199,6 +280,32 @@ pub fn build(b: *std.Build) void {
                 .os_tag = .wasi,
             }),
             .optimize = optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "harness", .module = harness_mod },
+            },
+        }),
+    });
+
+    // `want-init` is the WASI entrypoint for the `want` build system, rooted
+    // at src/want/init.zig. It imports only `harness`, keeping the dep graph
+    // free of `sys`/`zwasm`/libc so the wasi-libc crt1 is not linked and the
+    // module's own `export fn _start` is the WASI entry symbol (matching the
+    // payload_test_main.zig pattern). `link_libc = false` guards against
+    // regressions: adding a libc-dependent import will fail the build.
+    const want_init_exe = b.addExecutable(.{
+        .name = "want-init",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/want/init.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .wasm32,
+                .os_tag = .wasi,
+            }),
+            .optimize = optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "harness", .module = harness_mod },
+            },
         }),
     });
 
@@ -206,36 +313,11 @@ pub fn build(b: *std.Build) void {
     embedded_bins.addCopyFileToSource(shim_exe.getEmittedBin(), "src/embedded/want-shim");
     embedded_bins.addCopyFileToSource(payload_test_exe.getEmittedBin(), "src/embedded/want-payload-test");
     embedded_bins.addCopyFileToSource(wasm_payload_test_exe.getEmittedBin(), "src/embedded/want-wasm-payload-test.wasm");
+    embedded_bins.addCopyFileToSource(want_init_exe.getEmittedBin(), "src/want/embedded/want-init.wasm");
 
     const exe = b.addExecutable(.{
         .name = "want",
-        .root_module = b.createModule(.{
-            // b.createModule defines a new module just like b.addModule but,
-            // unlike b.addModule, it does not expose the module to consumers of
-            // this package, which is why in this case we don't have to give it a name.
-            .root_source_file = b.path("src/main.zig"),
-            // Target and optimization levels must be explicitly wired in when
-            // defining an executable or library (in the root module), and you
-            // can also hardcode a specific target for an executable or library
-            // definition if desireable (e.g. firmware for embedded devices).
-            .target = target,
-            .optimize = optimize,
-            // List of modules available for import in source files part of the
-            // root module.
-            .imports = &.{
-                .{ .name = "want", .module = mod },
-                .{ .name = "raylib", .module = raylib_module },
-                .{ .name = "ordered", .module = ordered_module },
-                .{ .name = "stores", .module = stores_mod },
-                .{ .name = "hasher", .module = hasher_mod },
-                .{ .name = "mycelium", .module = mycelium_mod },
-                .{ .name = "zigcelium", .module = zigcelium_mod},
-                .{ .name = "mvm", .module = mvm_mod },
-                .{ .name = "wantfs", .module = wantfs_mod },
-                .{ .name = "spore", .module = spore_mod },
-                .{ .name = "zwasm", .module = zwasm_module },
-            },
-        }),
+        .root_module = cmd_mod,
     });
     exe.root_module.linkLibrary(raylib_artifact);
     exe.step.dependOn(&embedded_bins.step);
@@ -245,6 +327,7 @@ pub fn build(b: *std.Build) void {
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
+    b.installArtifact(want_init_exe);
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
@@ -299,17 +382,40 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zigcelium/zigcelium_test.zig"),
             .target = target,
-            .imports = &.{
-                .{ .name = "stores", .module = stores_mod },
-                .{ .name = "mycelium", .module = mycelium_mod},
-                .{ .name = "zigcelium", .module = zigcelium_mod },
-            },
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
         }),
     });
     const mod_tests = b.addTest(.{
-        .root_module = mod,
+        .root_module = sys_mod,
     });
     mod_tests.step.dependOn(&embedded_bins.step);
+
+    // `want_tests` covers src/want/test.zig, which runs the embedded
+    // `want-init.wasm` through the host wasm executor. The module root is
+    // `src/want/`, so the test's `@embedFile("embedded/want-init.wasm")`
+    // resolves to the in-module `src/want/embedded/want-init.wasm`.
+    // It depends on `embedded_bins` for the @embedFile of want-init.wasm.
+    const want_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/want/test.zig"),
+            .target = target,
+            .imports = &.{
+                .{ .name = "sys", .module = sys_mod },
+                .{ .name = "stores", .module = stores_mod },
+                .{ .name = "mycelium", .module = mycelium_mod },
+                .{ .name = "zigcelium", .module = zigcelium_mod },
+                .{ .name = "wantfs", .module = wantfs_mod },
+                .{ .name = "zwasm", .module = zwasm_module },
+            },
+        }),
+    });
+    want_tests.step.dependOn(&embedded_bins.step);
+
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
     });
@@ -338,11 +444,13 @@ pub fn build(b: *std.Build) void {
     const zigcelium_step = b.step("zigcelium", "Build and test the zigcelium module");
     zigcelium_step.dependOn(&b.addRunArtifact(zigcelium_tests).step);
 
-    // `want` covers both the library module (`mod`, src/root.zig) and the
-    // application's root module (src/main.zig), since a test executable only
-    // covers one module at a time.
-    const want_step = b.step("want", "Build and test the want module and executable");
+    // `want` covers both the `sys` library module (src/root.zig), the `want`
+    // module test (src/want/test.zig runs want-init.wasm on the wasm executor),
+    // and the application's `cmd` root module (src/cmd/main.zig), since a test
+    // executable only covers one module at a time.
+    const want_step = b.step("want", "Build and test the sys, want, and cmd modules");
     want_step.dependOn(&b.addRunArtifact(mod_tests).step);
+    want_step.dependOn(&b.addRunArtifact(want_tests).step);
     want_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
     // Aggregate `test` step: runs every module's tests (and installs the

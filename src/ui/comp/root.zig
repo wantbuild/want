@@ -7,10 +7,9 @@ const output = @import("output.zig");
 const palette = @import("palette.zig");
 const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
-const git = @import("../../git.zig");
+const git = @import("git");
 const wantfs = @import("wantfs");
-const sys = @import("../../sys/root.zig");
-const linux_cfg = @import("../../exec/linux/config.zig");
+const sys = @import("sys");
 
 const filetree_min_width: f32 = 500;
 const selection_base_color: framectx.U32 = 0xFF7F6C3F;

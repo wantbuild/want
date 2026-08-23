@@ -11,6 +11,9 @@ pub fn defineSyscalls(linker: *zwasm.Linker, jc: *sys.JobCtx) !void {
     try linker.defineFuncCtx("env", "sys_yield", jc, fn (*zwasm.Caller, u32, u32, u32) u32, hostYield);
     try linker.defineFuncCtx("env", "sys_post", jc, fn (*zwasm.Caller, u32, u32, u32) u32, hostPost);
     try linker.defineFuncCtx("env", "sys_get", jc, fn (*zwasm.Caller, u32, u32, u32, u32) u32, hostGet);
+    try linker.defineFuncCtx("env", "sys_log", jc, fn (*zwasm.Caller, u32, u32, u32, u32) u32, hostLog);
+    try linker.defineFuncCtx("env", "sys_task", jc, fn (*zwasm.Caller, u32, u32, u32, u32) u32, hostTask);
+    try linker.defineFuncCtx("env", "sys_output", jc, fn (*zwasm.Caller, u32, u32) u32, hostOutput);
 }
 
 fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_ptr: u32, out_job_id_ptr: u32) u32 {
@@ -91,14 +94,93 @@ fn hostPost(caller: *zwasm.Caller, data_ptr: u32, data_len: u32, out_cid_ptr: u3
 fn hostGet(caller: *zwasm.Caller, cid_ptr: u32, out_buf_ptr: u32, out_buf_len: u32, out_len_ptr: u32) u32 {
     const jc = caller.data(sys.JobCtx);
     const mem = caller.memory() orelse return 1;
-    
+
     const cid_bytes = mem.sliceAt(cid_ptr, @sizeOf(stores.CID)) catch return 1;
     var cid: stores.CID = undefined;
     @memcpy(std.mem.asBytes(&cid), cid_bytes);
-    
+
     const out_buf = mem.sliceAt(out_buf_ptr, out_buf_len) catch return 1;
-    const len = jc.get(cid, out_buf) catch return 1;
-    
+    const len = jc.get(cid, out_buf) catch |err| {
+        std.debug.print("hostGet error: {any} for cid={x} out_buf_len={d}\n", .{ err, cid, out_buf_len });
+        return 1;
+    };
+
     mem.write(out_len_ptr, @as(u32, len)) catch return 1;
+    return 0;
+}
+
+fn hostLog(caller: *zwasm.Caller, name_ptr: u32, name_len: u32, data_ptr: u32, data_len: u32) u32 {
+    const jc = caller.data(sys.JobCtx);
+    const mem = caller.memory() orelse return 1;
+
+    const name_bytes = mem.sliceAt(name_ptr, name_len) catch return 1;
+    const data_bytes = mem.sliceAt(data_ptr, data_len) catch return 1;
+
+    const w = jc.openLog(jc.io, name_bytes) catch return 1;
+    w.writeAll(data_bytes) catch return 1;
+    w.flush() catch return 1;
+    return 0;
+}
+
+fn hostTask(caller: *zwasm.Caller, op_name_ptr: u32, max_op_name_len: u32, out_op_name_len_ptr: u32, out_input_ptr: u32) u32 {
+    const jc = caller.data(sys.JobCtx);
+    const mem = caller.memory() orelse return 1;
+
+    const task = jc.job.task;
+
+    var op_name_buf: [256]u8 = undefined;
+    var op_name_slice: []const u8 = "";
+    if (task.op_name.len > 0) {
+        if (jc.job.system.op_names.get(task.op_name)) |name| {
+            op_name_slice = name;
+        } else if (task.op_name.ref.cid != 0) {
+            if (jc.get(task.op_name.ref.cid, &op_name_buf)) |read_len| {
+                const actual_len = @min(read_len, task.op_name.len);
+                op_name_slice = op_name_buf[0..actual_len];
+            } else |_| {}
+        }
+    }
+
+    const to_copy = @min(op_name_slice.len, max_op_name_len);
+    if (to_copy > 0 and op_name_ptr != 0) {
+        const dest = mem.sliceAt(op_name_ptr, @as(u32, @intCast(to_copy))) catch return 1;
+        @memcpy(dest, op_name_slice[0..to_copy]);
+    }
+
+    if (out_op_name_len_ptr != 0) {
+        mem.write(out_op_name_len_ptr, @as(u32, @intCast(to_copy))) catch return 1;
+    }
+
+    if (out_input_ptr != 0) {
+        var input_val = task.input;
+        var arena = std.heap.ArenaAllocator.init(jc.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const wasm_mod = @import("wasm.zig");
+        if (wasm_mod.Task.fromAnyValue(alloc, jc.io, jc.job.input_store, task.input)) |wt| {
+            input_val = wt.input;
+        } else |_| {}
+
+        const input_dest = mem.sliceAt(out_input_ptr, @sizeOf(myc.AnyValue)) catch return 1;
+        @memcpy(input_dest, std.mem.asBytes(&input_val));
+    }
+
+    return 0;
+}
+
+fn hostOutput(caller: *zwasm.Caller, tag: u32, any_value_ptr: u32) u32 {
+    const jc = caller.data(sys.JobCtx);
+    const mem = caller.memory() orelse return 1;
+
+    const any_value_bytes = mem.sliceAt(any_value_ptr, @sizeOf(myc.AnyValue)) catch return 1;
+    var av: myc.AnyValue = undefined;
+    @memcpy(std.mem.asBytes(&av), any_value_bytes);
+
+    const res: sys.Result = switch (tag) {
+        0 => .{ .ok = av },
+        1 => .{ .err = av },
+        else => return 1,
+    };
+    jc.output = res;
     return 0;
 }

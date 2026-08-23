@@ -2,7 +2,7 @@ const std = @import("std");
 const framectx = @import("../framectx.zig");
 const filetree = @import("filetree.zig");
 const viewport = @import("../viewport.zig");
-const sys = @import("../../sys/root.zig");
+const sys = @import("sys");
 const icons = @import("../icons.zig");
 
 pub const TreeEntry = struct {

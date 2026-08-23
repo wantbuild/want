@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
 const myc = @import("mycelium");
@@ -221,14 +222,70 @@ pub const Job = struct {
     }
 
     fn run(self: *Job) !Result {
-        std.log.info("job run: created_at={d} op={any} input={any}", .{ self.created_at, self.task.op_name, self.task.input });
+        self.logStart();
         var jc = JobCtx{
             .job = self,
             .io = self.system.io,
             .allocator = self.system.alloc,
             .store = self.system.fsstore.rw(),
         };
-        return self.system.execs.exec(&jc, self.task);
+        const result = self.system.execs.exec(&jc, self.task);
+        self.logEnd(result);
+        return result;
+    }
+
+    fn logStart(self: *Job) void {
+        // Per-job start logging is routine diagnostics; skip it in test builds
+        // so expected job failures in tests don't flood the harness stderr
+        // (std.log is otherwise routed correctly and would not fail the tests).
+        if (comptime builtin.is_test) return;
+        var aw = std.Io.Writer.Allocating.init(self.system.alloc);
+        const w = &aw.writer;
+        w.print("job run: created_at={d} op=", .{self.created_at}) catch return;
+
+        var op_buf: [128]u8 = undefined;
+        const op_len = myc.readString(self.system.io, self.input_store, self.task.op_name, &op_buf) catch 0;
+        myc.print.StringLog(w, op_buf[0..op_len]) catch return;
+
+        w.writeAll(" input=") catch return;
+        myc.print.AnyValueLog(w, self.task.input) catch return;
+
+        const msg = aw.toOwnedSlice() catch return;
+        defer self.system.alloc.free(msg);
+        std.log.info("{s}", .{msg});
+    }
+
+    fn logEnd(self: *Job, result: anyerror!Result) void {
+        if (comptime builtin.is_test) return;
+        if (result) |r| {
+            switch (r) {
+                .ok => std.log.info("job done: created_at={d} ok", .{self.created_at}),
+                .err => self.logErr(self.created_at, r.err),
+            }
+        } else |err| {
+            std.log.warn("job done: created_at={d} error: {s}", .{ self.created_at, @errorName(err) });
+        }
+    }
+
+    fn logErr(self: *Job, created_at: u64, err_val: myc.AnyValue) void {
+        var aw = std.Io.Writer.Allocating.init(self.system.alloc);
+        defer aw.deinit();
+        const w = &aw.writer;
+        w.print("job done: created_at={d} err: ", .{created_at}) catch return;
+
+        // The err is a Failure (product of code/message/trace strings), so it
+        // must be resolved against the live system store. Best-effort: if the
+        // pretty print fails, fall back to the compact reference form.
+        const ro = self.system.fsstore.rw().ro();
+        var arena = std.heap.ArenaAllocator.init(self.system.alloc);
+        defer arena.deinit();
+        myc.print.AnyValue(w, self.system.io, arena.allocator(), ro, err_val) catch {
+            myc.print.AnyValueLog(w, err_val) catch return;
+        };
+
+        const msg = aw.toOwnedSlice() catch return;
+        defer self.system.alloc.free(msg);
+        std.log.warn("{s}", .{msg});
     }
 
     fn runAsync(self: *Job) anyerror!Result {
@@ -297,6 +354,7 @@ pub const JobCtx = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     store: stores.RW,
+    output: ?Result = null,
 
     pub fn spawn(self: *JobCtx, task: Task) !JobID {
         return try self.job.spawn(task);
@@ -343,7 +401,11 @@ pub const JobCtx = struct {
     }
 
     pub fn get(self: *JobCtx, cid: stores.CID, buf: []u8) !u32 {
-        return try self.store.get(self.io, cid, buf);
+        if (self.store.get(self.io, cid, buf)) |len| {
+            return len;
+        } else |_| {
+            return try self.job.input_store.get(self.io, cid, buf);
+        }
     }
 
     // openLog opens a log writer.

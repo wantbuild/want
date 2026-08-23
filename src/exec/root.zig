@@ -4,11 +4,17 @@ const myc = @import("mycelium");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 
-const Linux = @import("linux/linux.zig");
-const Wasm = @import("wasm/wasm.zig");
-const Mvm = @import("mvm/mvm.zig");
-const Download = @import("download/download.zig");
-const Spore = @import("spore/spore.zig");
+pub const linux = @import("linux/linux.zig");
+pub const wasm = @import("wasm/wasm.zig");
+pub const mvm = @import("mvm/mvm.zig");
+pub const download = @import("download/download.zig");
+pub const spore = @import("spore/spore.zig");
+
+const Linux = linux;
+const Wasm = wasm;
+const Mvm = mvm;
+const Download = download;
+const Spore = spore;
 
 const ExecutorKind = enum { linux, wasm, mvm, download, spore };
 

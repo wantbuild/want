@@ -1,7 +1,8 @@
 const std = @import("std");
-const sys = @import("sys/root.zig");
-const git = @import("git.zig");
-const spore_cmd = @import("cmd/spore.zig");
+const sys = @import("sys");
+const git = @import("git");
+const spore_cmd = @import("spore.zig");
+const want = @import("want");
 
 pub fn main(init: std.process.Init) !void {
     const alloc: std.mem.Allocator = init.gpa;
@@ -43,7 +44,7 @@ pub fn main(init: std.process.Init) !void {
     defer system.deinit();
 
     if (std.mem.eql(u8, command, "build")) {
-        try build(&system, io, dir);
+        try want.build(&system);
         return;
     }
 
@@ -60,7 +61,7 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
 
-        var ui = try @import("ui/ui.zig").UI.init(&system, alloc, io, repo);
+        var ui = try @import("ui").UI.init(&system, alloc, io, repo);
         ui.run();
         return;
     }
@@ -109,17 +110,6 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.flush();
 }
 
-pub fn build(bsys: *sys.System, io: std.Io, dir: std.Io.Dir) !void {
-    const fs = try bsys.import(dir);
-
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
-    try stdout_writer.writeAll("Imported FS:\n");
-    try fs.print(stdout_writer);
-    try stdout_writer.flush();
-}
-
 const stores = @import("stores");
 
 /// execTerminal runs a terminal
@@ -136,7 +126,7 @@ pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTre
     };
     const wantfs = @import("wantfs");
     const initBin = try wantfs.importPath(io, s.wo(), program_path);
-    const exec_linux = @import("exec/linux/linux.zig");
+    const exec_linux = sys.exec.linux;
     var mounts = [_]exec_linux.CSpawnTask.Mount{
         .{ .dst = "/proc", .src = .procfs },
         .{ .dst = "/root", .src = .empty_dir },

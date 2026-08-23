@@ -53,8 +53,36 @@ pub const Type = union(enum) {
             .array => |a| try a.syncValue(io, alloc, src, dst, value),
             .sum => |s| try types.syncSumValue(s, io, alloc, src, dst, value),
             .product => |p| try types.syncProductValue(p, io, alloc, src, dst, value),
+            .any_value => {
+                const tight = comptime (@bitSizeOf(values.AnyValue) + 7) / 8;
+                var av: values.AnyValue = std.mem.zeroes(values.AnyValue);
+                @memcpy(std.mem.asBytes(&av)[0..tight], value[0..tight]);
+                try av.sync(io, alloc, src, dst);
+            },
+            .any_type => {
+                const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
+                var at: values.AnyType = std.mem.zeroes(values.AnyType);
+                @memcpy(std.mem.asBytes(&at)[0..tight], value[0..tight]);
+                try at.sync(io, alloc, src, dst);
+            },
             else => {},
         }
+    }
+
+    /// containsRefs reports whether a value of this type can reference blobs
+    /// outside its own inline representation. Types whose syncValue is a no-op
+    /// (bits, type2, opaque, prog, ports, &c) and arrays of such scalars cannot,
+    /// so list/array element-wise syncing can skip them entirely.
+    pub fn containsRefs(self: Type, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!bool {
+        return switch (self) {
+            .ref, .list, .sum, .product, .any_value => true,
+            .array => |a| blk: {
+                var elem_ty = try HeapType.init(io, alloc, s, a.elem);
+                defer elem_ty.deinit();
+                break :blk try elem_ty.x.containsRefs(io, alloc, s);
+            },
+            else => false,
+        };
     }
 };
 

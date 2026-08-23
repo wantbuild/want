@@ -98,11 +98,11 @@ pub const Array = packed struct {
     }
 
     pub fn syncValue(self: Array, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: []const u8) anyerror!void {
-        if (self.elem.ref.cid == 0) return;
         var elem_ty = try dyn.HeapType.init(io, alloc, src, self.elem);
         defer elem_ty.deinit();
         const elem_bits = try elem_ty.sizeOf(io, alloc, src);
         if (elem_bits == 0) return;
+        if (!try elem_ty.x.containsRefs(io, alloc, src)) return;
         for (0..self.len) |i| {
             const elem = try sliceBits(alloc, value, @as(usize, i) * elem_bits, elem_bits);
             defer alloc.free(elem);
@@ -156,21 +156,19 @@ pub const List = packed struct {
         if (list.ref.cid == 0) return;
         var cids = [_]stores.CID{list.ref.cid};
         if (try dst.exists(io, &cids)) return;
-        if (self.elem.ref.cid != 0) {
-            var elem_ty = try dyn.HeapType.init(io, alloc, src, self.elem);
-            defer elem_ty.deinit();
-            const elem_bits = try elem_ty.sizeOf(io, alloc, src);
-            if (elem_bits != 0) {
-                // Elements are packed back-to-back at byte granularity, so use
-                // the byte size (not the bit size) to locate each element.
-                const elem_bytes = (elem_bits + 7) / 8;
-                const buf = try alloc.alloc(u8, @as(usize, list.len) * elem_bytes);
-                defer alloc.free(buf);
-                _ = try src.get(io, list.ref.cid, buf);
-                for (0..list.len) |i| {
-                    const elem = buf[@as(usize, i) * elem_bytes ..][0..elem_bytes];
-                    try elem_ty.x.syncValue(io, alloc, src, dst, elem);
-                }
+        var elem_ty = try dyn.HeapType.init(io, alloc, src, self.elem);
+        defer elem_ty.deinit();
+        const elem_bits = try elem_ty.sizeOf(io, alloc, src);
+        if (elem_bits != 0 and try elem_ty.x.containsRefs(io, alloc, src)) {
+            // Elements are packed back-to-back at byte granularity, so use
+            // the byte size (not the bit size) to locate each element.
+            const elem_bytes = (elem_bits + 7) / 8;
+            const buf = try alloc.alloc(u8, @as(usize, list.len) * elem_bytes);
+            defer alloc.free(buf);
+            _ = try src.get(io, list.ref.cid, buf);
+            for (0..list.len) |i| {
+                const elem = buf[@as(usize, i) * elem_bytes ..][0..elem_bytes];
+                try elem_ty.x.syncValue(io, alloc, src, dst, elem);
             }
         }
         try stores.copy(io, src, dst, list.ref.cid);
@@ -212,7 +210,6 @@ pub fn syncProduct(self: []align(1) const values.AnyType, io: std.Io, alloc: std
 pub fn syncSumValue(self: []align(1) const values.AnyType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: []const u8) anyerror!void {
     var max_bits: usize = 0;
     for (self) |e| {
-        if (e.ref.cid == 0) continue;
         var e_ty = try dyn.HeapType.init(io, alloc, src, e);
         defer e_ty.deinit();
         max_bits = @max(max_bits, try e_ty.sizeOf(io, alloc, src));
@@ -224,7 +221,6 @@ pub fn syncSumValue(self: []align(1) const values.AnyType, io: std.Io, alloc: st
     };
     const tag: usize = if (tag_bits == 0) 0 else @intCast(readBits(value, max_bits, tag_bits));
     if (tag >= self.len) return;
-    if (self[tag].ref.cid == 0) return;
     var active_ty = try dyn.HeapType.init(io, alloc, src, self[tag]);
     defer active_ty.deinit();
     const bits = try active_ty.sizeOf(io, alloc, src);
@@ -236,19 +232,13 @@ pub fn syncSumValue(self: []align(1) const values.AnyType, io: std.Io, alloc: st
 pub fn syncProductValue(self: []align(1) const values.AnyType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: []const u8) anyerror!void {
     var off: usize = 0;
     for (self) |e| {
-        const bits: usize = blk: {
-            if (e.ref.cid != 0) {
-                var e_ty = try dyn.HeapType.init(io, alloc, src, e);
-                defer e_ty.deinit();
-                const b = try e_ty.sizeOf(io, alloc, src);
-                const elem = try sliceBits(alloc, value, off, b);
-                defer alloc.free(elem);
-                try e_ty.x.syncValue(io, alloc, src, dst, elem);
-                break :blk b;
-            }
-            break :blk structuralBits(e.type2);
-        };
-        off += bits;
+        var e_ty = try dyn.HeapType.init(io, alloc, src, e);
+        defer e_ty.deinit();
+        const b = try e_ty.sizeOf(io, alloc, src);
+        const elem = try sliceBits(alloc, value, off, b);
+        defer alloc.free(elem);
+        try e_ty.x.syncValue(io, alloc, src, dst, elem);
+        off += b;
     }
 }
 

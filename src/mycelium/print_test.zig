@@ -83,3 +83,37 @@ test "print: list of integers" {
     const av = try values.AnyValue.init(values.List(u16), std.testing.io, store.wo(), l);
     try expectPrint(alloc, &store, av, "[1, 2, 3]");
 }
+
+fn expectLog(alloc: std.mem.Allocator, av: values.AnyValue, expected: []const u8) !void {
+    var sw = std.Io.Writer.Allocating.init(alloc);
+    defer sw.deinit();
+    const w = &sw.writer;
+    try print.AnyValueLog(w, av);
+    const got = try sw.toOwnedSlice();
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings(expected, got);
+}
+
+test "print: AnyValueLog compact form" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const av = try values.AnyValue.init(u8, std.testing.io, store.wo(), @as(u8, 42));
+    const expected = try std.fmt.allocPrint(alloc, "AnyValue{{@{x}, @{x}, ARRAY}}", .{ av.ref.cid, av._type.ref.cid });
+    defer alloc.free(expected);
+    try expectLog(alloc, av, expected);
+}
+
+test "print: StringLog double quotes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var sw = std.Io.Writer.Allocating.init(alloc);
+    defer sw.deinit();
+    try print.StringLog(&sw.writer, "hello\nworld");
+    const got = try sw.toOwnedSlice();
+    defer alloc.free(got);
+    try std.testing.expectEqualStrings("\"hello\\nworld\"", got);
+}

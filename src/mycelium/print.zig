@@ -21,6 +21,17 @@ pub fn AnyValue(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, s: stor
     try p.print(av);
 }
 
+/// AnyValueLog prints `av` in a compact single-line form for log messages:
+/// `AnyValue{@<value ref>, @<type ref>, <type2>}`. It needs no store access.
+pub fn AnyValueLog(w: *std.Io.Writer, av: values.AnyValue) !void {
+    try w.print("AnyValue{{@{x}, @{x}, {s}}}", .{ av.ref.cid, av._type.ref.cid, @tagName(av._type.type2.code) });
+}
+
+/// StringLog prints `s` as a double-quoted, escaped string.
+pub fn StringLog(w: *std.Io.Writer, s: []const u8) !void {
+    try printString(w, s);
+}
+
 pub const Printer = struct {
     io: std.Io,
     alloc: std.mem.Allocator,

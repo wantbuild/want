@@ -95,16 +95,38 @@ pub const disabled: usize = 0;
 /// has room to run after the probe fires.
 ///
 /// Returns `disabled` (= 0) on platforms without a supported
-/// query OR when the per-platform call fails.
+/// query OR when the per-platform call fails. Also returns
+/// `disabled` when the current stack pointer is NOT within the
+/// thread's native stack — i.e. the caller is running on a
+/// heap-allocated stack (fiber / async task, e.g. std.Io.Evented).
+/// In that case the pthread-derived limit is meaningless (the fiber
+/// stack lives elsewhere in the address space) and would trap valid
+/// code immediately, so the probe degrades to "always pass" and the
+/// interpreter's `frame_buf[256]` guard remains the sole ceiling.
 pub fn computeStackLimit(headroom: usize) usize {
+    return computeStackLimitForSp(@frameAddress(), headroom);
+}
+
+/// `computeStackLimitForSp` is `computeStackLimit` with the stack pointer
+/// supplied explicitly (so tests can exercise both the fiber and the
+/// in-bounds cases without running on a fiber).
+pub fn computeStackLimitForSp(sp: usize, headroom: usize) usize {
+    const b = stackBounds() orelse return disabled;
+    if (sp < b.low or sp >= b.high) return disabled;
+    return b.low + headroom;
+}
+
+/// Returns the current thread's native stack bounds `[low, high)`, or
+/// `null` on unsupported platforms / query failure.
+pub fn stackBounds() ?StackBounds {
     if (comptime builtin.os.tag == .macos) {
-        return computeMacos(headroom);
+        return macosStackBounds();
     } else if (comptime builtin.os.tag == .linux) {
-        return computeLinux(headroom);
+        return linuxStackBounds();
     } else if (comptime builtin.os.tag == .windows) {
-        return computeWindows(headroom);
+        return windowsStackBounds();
     } else {
-        return disabled;
+        return null;
     }
 }
 
@@ -115,21 +137,21 @@ pub fn computeStackLimit(headroom: usize) usize {
 extern "c" fn pthread_get_stackaddr_np(thread: std.c.pthread_t) ?*anyopaque;
 extern "c" fn pthread_get_stacksize_np(thread: std.c.pthread_t) usize;
 
-fn computeMacos(headroom: usize) usize {
+fn macosStackBounds() ?StackBounds {
     const self = std.c.pthread_self();
     const high_opt = pthread_get_stackaddr_np(self);
-    const high_ptr = high_opt orelse return disabled;
+    const high_ptr = high_opt orelse return null;
     const high = @intFromPtr(high_ptr);
     const size = pthread_get_stacksize_np(self);
-    if (size == 0 or size > high) return disabled;
-    return high - size + headroom;
+    if (size == 0 or size > high) return null;
+    return .{ .low = high - size, .high = high };
 }
 
 // ============================================================
 // Linux (glibc + musl/other fallback)
 // ============================================================
 
-const StackBounds = struct { low: usize, high: usize };
+pub const StackBounds = struct { low: usize, high: usize };
 
 /// Parse the `[stack]` mapping from `/proc/self/maps` for the current
 /// process. The kernel labels only the MAIN thread's stack `[stack]`, so
@@ -206,26 +228,26 @@ extern "c" fn pthread_getattr_np(thread: std.c.pthread_t, attr: *PthreadAttr) c_
 extern "c" fn pthread_attr_getstack(attr: *const PthreadAttr, stackaddr: *?*anyopaque, stacksize: *usize) c_int;
 extern "c" fn pthread_attr_destroy(attr: *PthreadAttr) c_int;
 
-fn computeLinux(headroom: usize) usize {
+fn linuxStackBounds() ?StackBounds {
     if (comptime !builtin.abi.isGnu()) {
         // musl / non-glibc: top from /proc, true low = top - RLIMIT_STACK
-        // (the grow-limit glibc would report). Disabled if either is
+        // (the grow-limit glibc would report). Null if either is
         // unavailable — the prologue then relies on the OS guard page.
-        const b = procStackBounds() orelse return disabled;
-        const rlimit = linuxStackRlimit() orelse return disabled;
-        if (rlimit >= b.high) return disabled;
-        return b.high - rlimit + headroom;
+        const b = procStackBounds() orelse return null;
+        const rlimit = linuxStackRlimit() orelse return null;
+        if (rlimit >= b.high) return null;
+        return .{ .low = b.high - rlimit, .high = b.high };
     }
     var attr: PthreadAttr = .{ ._opaque = @as([64]u8, @splat(0)) };
-    if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return disabled;
+    if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return null;
     defer _ = pthread_attr_destroy(&attr);
     var low_opt: ?*anyopaque = null;
     var size: usize = 0;
-    if (pthread_attr_getstack(&attr, &low_opt, &size) != 0) return disabled;
-    const low_ptr = low_opt orelse return disabled;
+    if (pthread_attr_getstack(&attr, &low_opt, &size) != 0) return null;
+    const low_ptr = low_opt orelse return null;
     const low = @intFromPtr(low_ptr);
-    if (size == 0) return disabled;
-    return low + headroom;
+    if (size == 0) return null;
+    return .{ .low = low, .high = low + size };
 }
 
 // ============================================================
@@ -234,12 +256,12 @@ fn computeLinux(headroom: usize) usize {
 
 extern "kernel32" fn GetCurrentThreadStackLimits(low: *usize, high: *usize) callconv(.winapi) void;
 
-fn computeWindows(headroom: usize) usize {
+fn windowsStackBounds() ?StackBounds {
     var low: usize = 0;
     var high: usize = 0;
     GetCurrentThreadStackLimits(&low, &high);
-    if (low == 0 or high <= low) return disabled;
-    return low + headroom;
+    if (low == 0 or high <= low) return null;
+    return .{ .low = low, .high = high };
 }
 
 // ============================================================
@@ -257,30 +279,8 @@ fn computeWindows(headroom: usize) usize {
 /// then skips the native-stack scan (the interp walk still runs, so
 /// correctness is preserved under the non-moving no-reclaim model).
 pub fn nativeStackHigh() usize {
-    if (comptime builtin.os.tag == .macos) {
-        const high_opt = pthread_get_stackaddr_np(std.c.pthread_self());
-        return @intFromPtr(high_opt orelse return 0);
-    } else if (comptime builtin.os.tag == .linux) {
-        if (comptime !builtin.abi.isGnu()) {
-            const b = procStackBounds() orelse return 0;
-            return b.high;
-        }
-        var attr: PthreadAttr = .{ ._opaque = @as([64]u8, @splat(0)) };
-        if (pthread_getattr_np(std.c.pthread_self(), &attr) != 0) return 0;
-        defer _ = pthread_attr_destroy(&attr);
-        var low_opt: ?*anyopaque = null;
-        var size: usize = 0;
-        if (pthread_attr_getstack(&attr, &low_opt, &size) != 0) return 0;
-        const low = @intFromPtr(low_opt orelse return 0);
-        return low + size;
-    } else if (comptime builtin.os.tag == .windows) {
-        var low: usize = 0;
-        var high: usize = 0;
-        GetCurrentThreadStackLimits(&low, &high);
-        return high;
-    } else {
-        return 0;
-    }
+    const b = stackBounds() orelse return 0;
+    return b.high;
 }
 
 // ============================================================
@@ -413,4 +413,20 @@ test "nativeStackHigh: top-of-stack is above the current frame on supported host
     // And it must sit above `computeStackLimit`'s low-end limit.
     const limit = computeStackLimit(0);
     if (limit != disabled) try testing.expect(high > limit);
+}
+
+test "computeStackLimit: disabled when SP is outside the native stack (fiber / heap stack)" {
+    const b = stackBounds() orelse return; // unsupported host — nothing to assert
+    // A heap-allocated stack address (far below any pthread stack) must
+    // make the limit compute as disabled, exactly the std.Io.Evented fiber
+    // case that previously trapped valid wasm with CallStackExhausted.
+    const heap_addr = b.low -| (1 << 30);
+    const limit = computeStackLimitForSp(heap_addr, STACK_GUARD_HEADROOM);
+    try testing.expectEqual(disabled, limit);
+}
+
+test "computeStackLimit: applies headroom to a SP inside the native stack" {
+    const b = stackBounds() orelse return;
+    const limit = computeStackLimitForSp(b.low + 1024, STACK_GUARD_HEADROOM);
+    try testing.expectEqual(b.low + STACK_GUARD_HEADROOM, limit);
 }
