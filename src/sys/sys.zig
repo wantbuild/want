@@ -26,7 +26,7 @@ pub const System = struct {
     fsstore: FSStore,
     hasher: *Hasher,
 
-    root_jobs: RootJobMap,
+    root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
     // watched_dirs are directories that are being continuously imported.
     watched_dirs: WorkTreeHM = .{},
@@ -51,7 +51,7 @@ pub const System = struct {
             .runtime_dir = runtime_dir,
             .fsstore = FSStore.initHasher(blob_dir, hasher),
             .hasher = hasher,
-            .root_jobs = RootJobMap.init(allocator),
+            .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
             .watched_dirs = .{},
@@ -67,14 +67,14 @@ pub const System = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
-        var jit = self.root_jobs.iterator() catch return;
+        var jit = self.root_job_cache.iterator() catch return;
         defer jit.deinit();
         while (jit.next() catch null) |entry| {
             const job = entry.value;
             job.deinit();
             self.alloc.destroy(job);
         }
-        self.root_jobs.deinit();
+        self.root_job_cache.deinit();
 
         var oit = self.op_names.iterator();
         while (oit.next()) |entry| {
@@ -189,13 +189,14 @@ pub const System = struct {
         root_job.* = try Job.init(self, job_dir, ro, task, fqid.created_at, .{ .max_mem_bytes = 1024 * 1024 });
         errdefer root_job.deinit();
         if (parent == null) {
-            try self.root_jobs.put(fqid, root_job);
+            try self.root_job_cache.put(fqid, root_job);
             try root_job.start();
         }
         return .{ fqid, root_job };
     }
 
-    // listRootJobs lists all of the root jobs
+    // listRootJobs lists all of the root jobs. Only their IDs are returned;
+    // individual jobs are loaded into the cache lazily on access.
     pub fn listRootJobs(self: *System, alloc: std.mem.Allocator) ![]FQJobID {
         self.lock.lockSharedUncancelable(self.io);
         defer self.lock.unlockShared(self.io);
@@ -203,62 +204,56 @@ pub const System = struct {
         var list = std.ArrayList(FQJobID).empty;
         defer list.deinit(alloc);
 
-        var it = try self.root_jobs.iterator();
+        // Include IDs already in the cache (jobs spawned this session).
+        var it = self.root_job_cache.iterator() catch return error.Invalid;
         defer it.deinit();
         while (try it.next()) |entry| {
             try list.append(alloc, entry.key);
+        }
+
+        // Scan the on-disk root_job directory for jobs not yet cached.
+        const root_job_dir = self.runtime_dir.openDir(self.io, "root_job", .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) return list.toOwnedSlice(alloc);
+            return err;
+        };
+        defer root_job_dir.close(self.io);
+
+        var dit = root_job_dir.iterate();
+        while (try dit.next(self.io)) |entry| {
+            if (entry.kind != .sym_link and entry.kind != .directory) continue;
+            const fqid = parseFQJobID(entry.name) catch continue;
+            if (self.root_job_cache.contains(fqid)) continue;
+            try list.append(alloc, fqid);
         }
 
         return list.toOwnedSlice(alloc);
     }
 
     pub fn getRootJob(self: *System, id: FQJobID) !*Job {
-        self.lock.lockSharedUncancelable(self.io);
-        defer self.lock.unlockShared(self.io);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
 
-        const pjob = self.root_jobs.get(id) orelse return error.RootJobNotFound;
-        return pjob.*;
+        if (self.root_job_cache.get(id)) |pjob| return pjob.*;
+        return try self.loadRootJob(id);
     }
 
-    pub fn loadJobs(self: *System) !void {
-        const root_job_dir = self.runtime_dir.openDir(self.io, "root_job", .{ .iterate = true }) catch |err| {
-            if (err == error.FileNotFound) return;
+    // loadRootJob loads a single root job from disk into the cache on demand.
+    fn loadRootJob(self: *System, id: FQJobID) !*Job {
+        const hex = id.toString();
+        var root_path_buf: [9 + 32 + 1]u8 = undefined;
+        const root_path = try std.fmt.bufPrint(&root_path_buf, "root_job/{s}", .{hex[0..]});
+        const sub_dir = self.runtime_dir.openDir(self.io, root_path, .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) return error.RootJobNotFound;
             return err;
         };
-        defer root_job_dir.close(self.io);
+        errdefer sub_dir.close(self.io);
 
-        var it = root_job_dir.iterate();
-        while (try it.next(self.io)) |entry| {
-            if (entry.kind != .sym_link and entry.kind != .directory) continue;
+        const root_job = try self.alloc.create(Job);
+        errdefer self.alloc.destroy(root_job);
 
-            const fqid = parseFQJobID(entry.name) catch {
-                std.log.err("failed to parse root_job entry name: {s}", .{entry.name});
-                continue;
-            };
-
-            const sub_dir = root_job_dir.openDir(self.io, entry.name, .{ .iterate = true }) catch |err| {
-                std.log.err("failed to open root_job entry {s}: {any}", .{ entry.name, err });
-                continue;
-            };
-            errdefer sub_dir.close(self.io);
-
-            const root_job = self.alloc.create(Job) catch |err| {
-                sub_dir.close(self.io);
-                return err;
-            };
-            root_job.* = Job.initDone(self, sub_dir, .{ .max_mem_bytes = 1024 * 1024 }) catch |err| {
-                sub_dir.close(self.io);
-                self.alloc.destroy(root_job);
-                std.log.err("failed to init done job {s}: {any}", .{ entry.name, err });
-                continue;
-            };
-
-            self.root_jobs.put(fqid, root_job) catch |err| {
-                sub_dir.close(self.io);
-                self.alloc.destroy(root_job);
-                return err;
-            };
-        }
+        root_job.* = try Job.initDone(self, sub_dir, .{ .max_mem_bytes = 1024 * 1024 });
+        try self.root_job_cache.put(id, root_job);
+        return root_job;
     }
 
     /// add_port adds a port to the system.

@@ -41,7 +41,6 @@ pub fn main(init: std.process.Init) !void {
 
     var system = try sys.System.init(alloc, io, runtime_dir);
     defer system.deinit();
-    try system.loadJobs();
 
     if (std.mem.eql(u8, command, "build")) {
         try build(&system, io, dir);

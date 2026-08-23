@@ -13,7 +13,6 @@ test "system and pipeline init/deinit workflow" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root.txt", .data = "ok" });
 
     var system = try System.init(std.testing.allocator, std.testing.io, tmp.dir);
-    try system.loadJobs();
     defer system.deinit();
 
     const wt = try system.addDir(tmp.dir);
