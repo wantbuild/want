@@ -3,7 +3,6 @@ const myc = @import("mycelium");
 const stores = @import("stores");
 const accelerators = @import("accelerators.zig");
 
-
 const SELF_LAZY: myc.Type2 = .{ .code = myc.TypeCode.LAZY };
 const SELF_PROC: myc.Type2 = .{ .code = myc.TypeCode.PROC };
 
@@ -13,6 +12,10 @@ const AT_BYTES = @bitSizeOf(myc.AnyType) / 8;
 
 /// LIST_BYTES is the packed byte length of a mycelium List value (288 bits).
 const LIST_BYTES = @bitSizeOf(myc.List(anyopaque)) / 8;
+
+/// PROC_BYTES is the packed byte length of a mycelium Proc value, equal to
+/// its AnyProg payload (288 bits).
+const PROC_BYTES = @bitSizeOf(myc.Proc(anyopaque, anyopaque)) / 8;
 
 // Prog is the format of a mycelium program.
 // It is what the reference in myc.AnyProg points to.
@@ -200,12 +203,22 @@ pub const VM = struct {
                 .UNITE => try self.opUnite(results, i, inst),
                 .POST => try self.opPost(results, i, inst),
                 .LOAD => try self.opLoad(results, i, inst),
+                .LIST_CONCAT => try self.opListConcat(results, i, inst),
+                .EVAL => blk: {
+                    const lazy_val = try self.resolveNode(results, i, inst.arg0);
+                    if (lazy_val._type.type2.code != .LAZY) return error.TypeMismatch;
+                    const lazy = decodeLazy(lazy_val);
+
+                    const res_any = try self._eval(lazy);
+                    break :blk try self.loadAnyValue(res_any);
+                },
             },
             .i2 => |inst| switch (inst.op) {
                 .CRAFT => try self.opCraft(results, i, inst),
                 .CONCAT => try self.opConcat(results, i, inst),
                 .SLOT => try self.opSlot(results, i, inst),
                 .FIELD => try self.opField(results, i, inst),
+                .WHICH => unreachable,
                 .APPLY => blk: {
                     const proc_val = try self.resolveNode(results, i, inst.arg0);
                     const input_val = try self.resolveNode(results, i, inst.arg1);
@@ -218,21 +231,12 @@ pub const VM = struct {
                     const res_any = try self._apply(proc, input_any_val);
                     break :blk try self.loadAnyValue(res_any);
                 },
-                .EVAL => blk: {
-                    const lazy_val = try self.resolveNode(results, i, inst.arg0);
-                    if (lazy_val._type.type2.code != .LAZY) return error.TypeMismatch;
-                    const lazy = decodeLazy(lazy_val);
-
-                    const res_any = try self._eval(lazy);
-                    break :blk try self.loadAnyValue(res_any);
-                },
                 .ASK => error.NotImplemented, // TODO: port effects
                 .DO => error.NotImplemented, // TODO: port effects
                 .COND => try self.opCond(results, i, inst, false),
                 .COND_NOT => try self.opCond(results, i, inst, true),
                 .LIST_SLOT => try self.opListSlot(results, i, inst),
                 .LIST_APPEND => try self.opListAppend(results, i, inst),
-                .LIST_CONCAT => try self.opListConcat(results, i, inst),
                 .EQ => try self.opEq(results, i, inst),
                 .MUX => try self.opMux(results, i, inst),
             },
@@ -242,6 +246,7 @@ pub const VM = struct {
                 .LIST_SECTION => try self.opListSection(results, i, inst),
                 .SET_SLOT => try self.opSetSlot(results, i, inst),
                 .SET_FIELD => try self.opSetField(results, i, inst),
+                .IMM => try self.opImm(results, i, inst),
             },
         };
     }
@@ -538,6 +543,29 @@ pub const VM = struct {
         return Value{ ._type = arr._type, .data = buf };
     }
 
+    /// IMM evaluates to a constant bit array of `inst.arg0` bits whose value
+    /// is the little-endian immediate held in (arg1, arg2), low `width` bits.
+    fn opImm(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        _ = results;
+        _ = i;
+        const width: usize = inst.arg0;
+        const imm: u16 = (@as(u16, inst.arg1)) | (@as(u16, inst.arg2) << 8);
+        const ty = try self.bitArrayType(@intCast(width));
+        const buf = try self.aa().alloc(u8, (width + 7) / 8);
+        @memset(buf, 0);
+        // Copy `width` low bits of `imm`, little-endian.
+        for (0..width) |k| {
+            const bit: u16 = (imm >> @intCast(k)) & 1;
+            buf[k / 8] |= @as(u8, @intCast(bit)) << @intCast(k % 8);
+        }
+        return Value{ ._type = ty, .data = buf };
+    }
+
+    /// bitArrayType builds the type of an Array(Bit, n) scalar value.
+    fn bitArrayType(self: *VM, n: usize) !myc.AnyType {
+        return self.arrayType(try self.bitType(), @intCast(n));
+    }
+
     fn opSetField(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
         const prod = try self.resolveNode(results, i, inst.arg0);
         const idx = readU32((try self.resolveNode(results, i, inst.arg1)).data);
@@ -705,7 +733,7 @@ pub const VM = struct {
         const blen = fields.len * AT_BYTES;
         const buf = try self.aa().alloc(u8, blen);
         for (fields, 0..) |f, k| {
-            @memcpy(buf[k * AT_BYTES..][0..AT_BYTES], anyTypeBytes(f._type));
+            @memcpy(buf[k * AT_BYTES ..][0..AT_BYTES], anyTypeBytes(f._type));
         }
         const ref = try self.mem.rw().post(self.io, buf);
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Product(@intCast(fields.len)) };
@@ -848,7 +876,7 @@ fn decodeList(data: []const u8) DecodedList {
 
 fn decodeProc(v: Value) myc.Proc(anyopaque, anyopaque) {
     var p: myc.Proc(anyopaque, anyopaque) = undefined;
-    @memcpy(std.mem.asBytes(&p), v.data[0..@sizeOf(myc.Proc(anyopaque, anyopaque))]);
+    @memcpy(std.mem.asBytes(&p)[0..PROC_BYTES], v.data[0..PROC_BYTES]);
     return p;
 }
 

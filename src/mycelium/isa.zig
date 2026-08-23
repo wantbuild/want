@@ -24,12 +24,16 @@ pub const I1 = packed struct(u30) {
         /// unite(oneof: Array[T, _]) -> T , with conditions removed.
         /// panics unless only a single value is defined.
         UNITE = 2,
+        /// eval (l: Lazy[T]) => T
+        EVAL = 3,
         /// post(x: T) => Ref[T]
         /// posts x to the store and returns a reference to it.
-        POST = 3,
+        POST = 5,
         /// load(ref: Ref[T]) => T
         /// loads and evaluates the value referenced by ref.
-        LOAD = 4,
+        LOAD = 6,
+        /// (ls: Array[List[T], _]) => List[T]
+        LIST_CONCAT = 7,
     },
     arg0: u24,
 };
@@ -39,16 +43,24 @@ pub const I2 = packed struct(u30) {
         /// craft (T: type, value) => T
         /// craft takes a type and value.  value must be the right number of bits for the type.
         CRAFT = 0,
+        /// eq(a: T, b: T) => Bit
+        /// evaluates to 1 if a and b are equal, else 0.
+        EQ,
+        /// mux(table: Array[T, 2^n], sel: Array[Bit, n]) => T
+        /// evaluates to table[sel]. The table is already evaluated.
+        MUX,
         /// concat merges two values, the result is always the bitwise concatenation.
         CONCAT,
         /// SLOT (array, ) =>
         SLOT,
         /// FIELD (product, u32) => field
+        /// FIELD (sum, u32) => field
         FIELD,
+        /// WHICH (x: Sum[...]) Array[Bit, taglen(typeOf(x))]
+        /// WHICH returns which field of a Sum is set at runtime.
+        WHICH,
         /// apply (proc, input) => output
         APPLY,
-        /// eval (l: Lazy[T]) => T
-        EVAL,
 
         // request response interaction on a port.
         // if the value is not used, then ask must be referenced by `do` to have an effect.
@@ -66,14 +78,6 @@ pub const I2 = packed struct(u30) {
         LIST_SLOT,
         /// (l: List(T), x: T) => T
         LIST_APPEND,
-        /// (ls: Array[List[T], _]) => List[T]
-        LIST_CONCAT,
-        /// eq(a: T, b: T) => Bit
-        /// evaluates to 1 if a and b are equal, else 0.
-        EQ,
-        /// mux(table: Array[T, 2^n], sel: Array[Bit, n]) => T
-        /// evaluates to table[sel]. The table is already evaluated.
-        MUX,
     },
     arg0: u8,
     arg1: u8,
@@ -82,15 +86,20 @@ pub const I2 = packed struct(u30) {
 pub const I3 = packed struct(u30) {
     op: enum(u6) {
         /// proc (input_type, output_type, anyprog)
-        PROC,
-        /// section returns a section from an Array.
-        SECTION,
-        /// evaluates to the section of an array.
-        LIST_SECTION,
+        PROC = 0,
+        /// section (array, start, len) returns a section from an Array.
+        SECTION = 1,
+        /// evaluates to the section of a list.
+        LIST_SECTION = 2,
         // SET_SLOT(x: Array[T, _], i: u32, val: T) Array[T, _]
-        SET_SLOT,
+        SET_SLOT = 3,
         // SET_SLOT(x: Product[... T ...], i: u32, val: T) => Product[... T ...]
-        SET_FIELD,
+        SET_FIELD = 4,
+        /// IMM constructs a constant value: `arg0` is the width in bits
+        /// (1..=24), and the low `arg0` bits of the 16-bit immediate held in
+        /// `arg1` (low byte) and `arg2` (high byte) are its little-endian
+        /// value. Used to synthesize field indices, literals, and MUX tables.
+        IMM = 5,
     },
     arg0: u8,
     arg1: u8,
@@ -167,235 +176,247 @@ pub fn Builder(comptime cap: usize) type {
             self.n += 1;
         }
 
-        pub fn at(self: @This(), idx: Node) !I {
+        pub fn at(self: *@This(), idx: Node) !I {
             if (self.n <= idx) {
                 return error.NodeDoesNotExist;
             }
             return decode(self.buf[idx]);
         }
 
-    fn rel8(self: *@This(), abs: Node) !u8 {
-        _ = try self.at(abs);
-        const curr = self.n;
-        const diff = curr - 1 - abs;
-        return std.math.cast(u8, diff) orelse error.OffsetTooLarge;
-    }
+        fn rel8(self: *@This(), abs: Node) !u8 {
+            _ = try self.at(abs);
+            const curr = self.n;
+            const diff = curr - 1 - abs;
+            return std.math.cast(u8, diff) orelse error.OffsetTooLarge;
+        }
 
-    fn rel24(self: *@This(), abs: Node) !u24 {
-        _ = try self.at(abs);
-        const curr = self.n;
-        const diff = curr - 1 - abs;
-        return std.math.cast(u24, diff) orelse error.OffsetTooLarge;
-    }
+        fn rel24(self: *@This(), abs: Node) !u24 {
+            _ = try self.at(abs);
+            const curr = self.n;
+            const diff = curr - 1 - abs;
+            return std.math.cast(u24, diff) orelse error.OffsetTooLarge;
+        }
 
-    pub fn craft(self: *@This(), ty: u32, val: u32) !Node {
-        const r_ty = try self.rel8(ty);
-        const r_val = try self.rel8(val);
-        self.emit(I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
-        return self.n - 1;
-    }
+        pub fn craft(self: *@This(), ty: u32, val: u32) !Node {
+            const r_ty = try self.rel8(ty);
+            const r_val = try self.rel8(val);
+            self.emit(I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
+            return self.n - 1;
+        }
 
-    pub fn input(self: *@This()) !Node {
-        self.emit(I{ .i0 = I0{ .op = .INPUT } });
-        return self.n - 1;
-    }
+        pub fn input(self: *@This()) !Node {
+            self.emit(I{ .i0 = I0{ .op = .INPUT } });
+            return self.n - 1;
+        }
 
-    pub fn data(self: *@This()) !Node {
-        self.emit(I{ .i0 = I0{ .op = .DATA } });
-        return self.n - 1;
-    }
+        pub fn data(self: *@This()) !Node {
+            self.emit(I{ .i0 = I0{ .op = .DATA } });
+            return self.n - 1;
+        }
 
-    pub fn zero(self: *@This()) !Node {
-        self.emit(I{ .i0 = I0{ .op = .ZERO } });
-        return self.n - 1;
-    }
+        pub fn zero(self: *@This()) !Node {
+            self.emit(I{ .i0 = I0{ .op = .ZERO } });
+            return self.n - 1;
+        }
 
-    pub fn one(self: *@This()) !Node {
-        self.emit(I{ .i0 = I0{ .op = .ONE } });
-        return self.n - 1;
-    }
+        pub fn one(self: *@This()) !Node {
+            self.emit(I{ .i0 = I0{ .op = .ONE } });
+            return self.n - 1;
+        }
 
-    pub fn identity(self: *@This(), x: Node) !Node {
-        const r_x = try self.rel24(x);
-        self.emit(I{ .i1 = I1{ .op = .IDENTITY, .arg0 = r_x } });
-        return self.n - 1;
-    }
+        pub fn identity(self: *@This(), x: Node) !Node {
+            const r_x = try self.rel24(x);
+            self.emit(I{ .i1 = I1{ .op = .IDENTITY, .arg0 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
-        const r_proc = try self.rel8(proc);
-        const r_input = try self.rel8(input_arg);
-        self.emit(I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
-        return self.n - 1;
-    }
+        pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
+            const r_proc = try self.rel8(proc);
+            const r_input = try self.rel8(input_arg);
+            self.emit(I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
+            return self.n - 1;
+        }
 
-    pub fn eval(self: *@This(), lazy: Node) !Node {
-        const r_lazy = try self.rel8(lazy);
-        self.emit(I{ .i2 = I2{ .op = .EVAL, .arg0 = r_lazy, .arg1 = 0 } });
-        return self.n - 1;
-    }
+        pub fn eval(self: *@This(), lazy: Node) !Node {
+            const r_lazy = try self.rel8(lazy);
+            self.emit(I{ .i2 = I2{ .op = .EVAL, .arg0 = r_lazy, .arg1 = 0 } });
+            return self.n - 1;
+        }
 
-    pub fn eq(self: *@This(), a: Node, b: Node) !Node {
-        const r_a = try self.rel8(a);
-        const r_b = try self.rel8(b);
-        self.emit(I{ .i2 = I2{ .op = .EQ, .arg0 = r_a, .arg1 = r_b } });
-        return self.n - 1;
-    }
+        pub fn eq(self: *@This(), a: Node, b: Node) !Node {
+            const r_a = try self.rel8(a);
+            const r_b = try self.rel8(b);
+            self.emit(I{ .i2 = I2{ .op = .EQ, .arg0 = r_a, .arg1 = r_b } });
+            return self.n - 1;
+        }
 
-    pub fn mux(self: *@This(), table: Node, sel: Node) !Node {
-        const r_table = try self.rel8(table);
-        const r_sel = try self.rel8(sel);
-        self.emit(I{ .i2 = I2{ .op = .MUX, .arg0 = r_table, .arg1 = r_sel } });
-        return self.n - 1;
-    }
+        pub fn mux(self: *@This(), table: Node, sel: Node) !Node {
+            const r_table = try self.rel8(table);
+            const r_sel = try self.rel8(sel);
+            self.emit(I{ .i2 = I2{ .op = .MUX, .arg0 = r_table, .arg1 = r_sel } });
+            return self.n - 1;
+        }
 
-    pub fn postRef(self: *@This(), x: Node) !Node {
-        const r_x = try self.rel24(x);
-        self.emit(I{ .i1 = I1{ .op = .POST, .arg0 = r_x } });
-        return self.n - 1;
-    }
+        pub fn postRef(self: *@This(), x: Node) !Node {
+            const r_x = try self.rel24(x);
+            self.emit(I{ .i1 = I1{ .op = .POST, .arg0 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn loadRef(self: *@This(), ref: Node) !Node {
-        const r_ref = try self.rel24(ref);
-        self.emit(I{ .i1 = I1{ .op = .LOAD, .arg0 = r_ref } });
-        return self.n - 1;
-    }
+        pub fn loadRef(self: *@This(), ref: Node) !Node {
+            const r_ref = try self.rel24(ref);
+            self.emit(I{ .i1 = I1{ .op = .LOAD, .arg0 = r_ref } });
+            return self.n - 1;
+        }
 
-    pub fn root(self: *@This()) !Node {
-        self.emit(I{ .i0 = I0{ .op = .ROOT } });
-        return self.n - 1;
-    }
+        pub fn root(self: *@This()) !Node {
+            self.emit(I{ .i0 = I0{ .op = .ROOT } });
+            return self.n - 1;
+        }
 
-    pub fn selfNode(self: *@This()) !Node {
-        self.emit(I{ .i0 = I0{ .op = .SELF } });
-        return self.n - 1;
-    }
+        pub fn selfNode(self: *@This()) !Node {
+            self.emit(I{ .i0 = I0{ .op = .SELF } });
+            return self.n - 1;
+        }
 
-    pub fn uncraft(self: *@This(), x: Node) !Node {
-        const r_x = try self.rel24(x);
-        self.emit(I{ .i1 = I1{ .op = .UNCRAFT, .arg0 = r_x } });
-        return self.n - 1;
-    }
+        pub fn uncraft(self: *@This(), x: Node) !Node {
+            const r_x = try self.rel24(x);
+            self.emit(I{ .i1 = I1{ .op = .UNCRAFT, .arg0 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn unite(self: *@This(), x: Node) !Node {
-        const r_x = try self.rel24(x);
-        self.emit(I{ .i1 = I1{ .op = .UNITE, .arg0 = r_x } });
-        return self.n - 1;
-    }
+        pub fn unite(self: *@This(), x: Node) !Node {
+            const r_x = try self.rel24(x);
+            self.emit(I{ .i1 = I1{ .op = .UNITE, .arg0 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn concat(self: *@This(), a: Node, b: Node) !Node {
-        const r_a = try self.rel8(a);
-        const r_b = try self.rel8(b);
-        self.emit(I{ .i2 = I2{ .op = .CONCAT, .arg0 = r_a, .arg1 = r_b } });
-        return self.n - 1;
-    }
+        pub fn concat(self: *@This(), a: Node, b: Node) !Node {
+            const r_a = try self.rel8(a);
+            const r_b = try self.rel8(b);
+            self.emit(I{ .i2 = I2{ .op = .CONCAT, .arg0 = r_a, .arg1 = r_b } });
+            return self.n - 1;
+        }
 
-    pub fn slot(self: *@This(), arr: Node, idx: Node) !Node {
-        const r_arr = try self.rel8(arr);
-        const r_idx = try self.rel8(idx);
-        self.emit(I{ .i2 = I2{ .op = .SLOT, .arg0 = r_arr, .arg1 = r_idx } });
-        return self.n - 1;
-    }
+        pub fn slot(self: *@This(), arr: Node, idx: Node) !Node {
+            const r_arr = try self.rel8(arr);
+            const r_idx = try self.rel8(idx);
+            self.emit(I{ .i2 = I2{ .op = .SLOT, .arg0 = r_arr, .arg1 = r_idx } });
+            return self.n - 1;
+        }
 
-    pub fn field(self: *@This(), prod: Node, idx: Node) !Node {
-        const r_prod = try self.rel8(prod);
-        const r_idx = try self.rel8(idx);
-        self.emit(I{ .i2 = I2{ .op = .FIELD, .arg0 = r_prod, .arg1 = r_idx } });
-        return self.n - 1;
-    }
+        pub fn field(self: *@This(), prod: Node, idx: Node) !Node {
+            const r_prod = try self.rel8(prod);
+            const r_idx = try self.rel8(idx);
+            self.emit(I{ .i2 = I2{ .op = .FIELD, .arg0 = r_prod, .arg1 = r_idx } });
+            return self.n - 1;
+        }
 
-    pub fn cond(self: *@This(), gate: Node, x: Node) !Node {
-        const r_gate = try self.rel8(gate);
-        const r_x = try self.rel8(x);
-        self.emit(I{ .i2 = I2{ .op = .COND, .arg0 = r_gate, .arg1 = r_x } });
-        return self.n - 1;
-    }
+        pub fn cond(self: *@This(), gate: Node, x: Node) !Node {
+            const r_gate = try self.rel8(gate);
+            const r_x = try self.rel8(x);
+            self.emit(I{ .i2 = I2{ .op = .COND, .arg0 = r_gate, .arg1 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn condNot(self: *@This(), gate: Node, x: Node) !Node {
-        const r_gate = try self.rel8(gate);
-        const r_x = try self.rel8(x);
-        self.emit(I{ .i2 = I2{ .op = .COND_NOT, .arg0 = r_gate, .arg1 = r_x } });
-        return self.n - 1;
-    }
+        pub fn condNot(self: *@This(), gate: Node, x: Node) !Node {
+            const r_gate = try self.rel8(gate);
+            const r_x = try self.rel8(x);
+            self.emit(I{ .i2 = I2{ .op = .COND_NOT, .arg0 = r_gate, .arg1 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn listSlot(self: *@This(), l: Node, idx: Node) !Node {
-        const r_l = try self.rel8(l);
-        const r_idx = try self.rel8(idx);
-        self.emit(I{ .i2 = I2{ .op = .LIST_SLOT, .arg0 = r_l, .arg1 = r_idx } });
-        return self.n - 1;
-    }
+        pub fn listSlot(self: *@This(), l: Node, idx: Node) !Node {
+            const r_l = try self.rel8(l);
+            const r_idx = try self.rel8(idx);
+            self.emit(I{ .i2 = I2{ .op = .LIST_SLOT, .arg0 = r_l, .arg1 = r_idx } });
+            return self.n - 1;
+        }
 
-    pub fn listAppend(self: *@This(), l: Node, x: Node) !Node {
-        const r_l = try self.rel8(l);
-        const r_x = try self.rel8(x);
-        self.emit(I{ .i2 = I2{ .op = .LIST_APPEND, .arg0 = r_l, .arg1 = r_x } });
-        return self.n - 1;
-    }
+        pub fn listAppend(self: *@This(), l: Node, x: Node) !Node {
+            const r_l = try self.rel8(l);
+            const r_x = try self.rel8(x);
+            self.emit(I{ .i2 = I2{ .op = .LIST_APPEND, .arg0 = r_l, .arg1 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn listConcat(self: *@This(), ls: Node) !Node {
-        const r_ls = try self.rel8(ls);
-        self.emit(I{ .i2 = I2{ .op = .LIST_CONCAT, .arg0 = r_ls, .arg1 = 0 } });
-        return self.n - 1;
-    }
+        pub fn listConcat(self: *@This(), ls: Node) !Node {
+            const r_ls = try self.rel8(ls);
+            self.emit(I{ .i1 = I1{ .op = .LIST_CONCAT, .arg0 = r_ls } });
+            return self.n - 1;
+        }
 
-    pub fn procSep(self: *@This(), in_ty: Node, out_ty: Node, anyprog: Node) !Node {
-        const r_in = try self.rel8(in_ty);
-        const r_out = try self.rel8(out_ty);
-        const r_prog = try self.rel8(anyprog);
-        self.emit(I{ .i3 = I3{ .op = .PROC, .arg0 = r_in, .arg1 = r_out, .arg2 = r_prog } });
-        return self.n - 1;
-    }
+        pub fn procSep(self: *@This(), in_ty: Node, out_ty: Node, anyprog: Node) !Node {
+            const r_in = try self.rel8(in_ty);
+            const r_out = try self.rel8(out_ty);
+            const r_prog = try self.rel8(anyprog);
+            self.emit(I{ .i3 = I3{ .op = .PROC, .arg0 = r_in, .arg1 = r_out, .arg2 = r_prog } });
+            return self.n - 1;
+        }
 
-    pub fn section(self: *@This(), arr: Node, start: Node, len: Node) !Node {
-        const r_arr = try self.rel8(arr);
-        const r_start = try self.rel8(start);
-        const r_len = try self.rel8(len);
-        self.emit(I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_len } });
-        return self.n - 1;
-    }
+        pub fn section(self: *@This(), arr: Node, start: Node, len: Node) !Node {
+            const r_arr = try self.rel8(arr);
+            const r_start = try self.rel8(start);
+            const r_len = try self.rel8(len);
+            self.emit(I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_len } });
+            return self.n - 1;
+        }
 
-    pub fn listSection(self: *@This(), l: Node, start: Node, len: Node) !Node {
-        const r_l = try self.rel8(l);
-        const r_start = try self.rel8(start);
-        const r_len = try self.rel8(len);
-        self.emit(I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_len } });
-        return self.n - 1;
-    }
+        pub fn listSection(self: *@This(), l: Node, start: Node, len: Node) !Node {
+            const r_l = try self.rel8(l);
+            const r_start = try self.rel8(start);
+            const r_len = try self.rel8(len);
+            self.emit(I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_len } });
+            return self.n - 1;
+        }
 
-    pub fn setSlot(self: *@This(), arr: Node, idx: Node, x: Node) !Node {
-        const r_arr = try self.rel8(arr);
-        const r_idx = try self.rel8(idx);
-        const r_x = try self.rel8(x);
-        self.emit(I{ .i3 = I3{ .op = .SET_SLOT, .arg0 = r_arr, .arg1 = r_idx, .arg2 = r_x } });
-        return self.n - 1;
-    }
+        pub fn setSlot(self: *@This(), arr: Node, idx: Node, x: Node) !Node {
+            const r_arr = try self.rel8(arr);
+            const r_idx = try self.rel8(idx);
+            const r_x = try self.rel8(x);
+            self.emit(I{ .i3 = I3{ .op = .SET_SLOT, .arg0 = r_arr, .arg1 = r_idx, .arg2 = r_x } });
+            return self.n - 1;
+        }
 
-    pub fn setField(self: *@This(), prod: Node, idx: Node, x: Node) !Node {
-        const r_prod = try self.rel8(prod);
-        const r_idx = try self.rel8(idx);
-        const r_x = try self.rel8(x);
-        self.emit(I{ .i3 = I3{ .op = .SET_FIELD, .arg0 = r_prod, .arg1 = r_idx, .arg2 = r_x } });
-        return self.n - 1;
-    }
+        pub fn setField(self: *@This(), prod: Node, idx: Node, x: Node) !Node {
+            const r_prod = try self.rel8(prod);
+            const r_idx = try self.rel8(idx);
+            const r_x = try self.rel8(x);
+            self.emit(I{ .i3 = I3{ .op = .SET_FIELD, .arg0 = r_prod, .arg1 = r_idx, .arg2 = r_x } });
+            return self.n - 1;
+        }
 
-    /// flush serializes the program into a byte blob (the `AnyValue` data
-    /// bytes followed by the 4-byte instruction slots) and posts it,
-    /// returning the content-addressed AnyProg. No heap allocation is used, so
-    /// this works at comptime when `s` is a comptime-capable store such as
-    /// `stores.Null`.
-    pub fn flush(self: *@This(), io: std.Io, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
-        const av_size = @sizeOf(myc.AnyValue);
-        const n: usize = self.n;
-        const total = av_size + n * @sizeOf(u32);
-        var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-        @memcpy(buf[0..av_size], std.mem.asBytes(&prog_data)[0..av_size]);
-        @memcpy(buf[av_size..total], std.mem.sliceAsBytes(self.buf[0..n]));
-        const ref_cid = try s.post(io, buf[0..total]);
-        return myc.AnyProg{
-            .ref = .{ .cid = ref_cid },
-            .len = @intCast(n),
-            .has_data = true,
-        };
-    }
+        /// imm appends an IMM node that evaluates to a constant bit array of
+        /// `width` bits whose value is `v` (only the low `width` bits are
+        /// significant). `width` may be 0, yielding an empty (0-bit) product
+        /// used as a Ctx placeholder.
+        pub fn imm(self: *@This(), width: u8, v: u16) !Node {
+            if (width > 24) return error.InvalidImmediate;
+            const lo: u8 = @truncate(v);
+            const hi: u8 = @truncate(v >> 8);
+            self.emit(I{ .i3 = I3{ .op = .IMM, .arg0 = width, .arg1 = lo, .arg2 = hi } });
+            return self.n - 1;
+        }
+
+        /// flush serializes the program into a byte blob (the `AnyValue` data
+        /// bytes followed by the 4-byte instruction slots) and posts it,
+        /// returning the content-addressed AnyProg. No heap allocation is used, so
+        /// this works at comptime when `s` is a comptime-capable store such as
+        /// `stores.Null`.
+        pub fn flush(self: *@This(), io: std.Io, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
+            const av_size = @sizeOf(myc.AnyValue);
+            const n: usize = self.n;
+            const total = av_size + n * @sizeOf(u32);
+            var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+            @memcpy(buf[0..av_size], std.mem.asBytes(&prog_data)[0..av_size]);
+            @memcpy(buf[av_size..total], std.mem.sliceAsBytes(self.buf[0..n]));
+            const ref_cid = try s.post(io, buf[0..total]);
+            return myc.AnyProg{
+                .ref = .{ .cid = ref_cid },
+                .len = @intCast(n),
+                .has_data = true,
+            };
+        }
     };
 }
 

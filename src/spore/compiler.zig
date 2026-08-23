@@ -9,6 +9,77 @@ const wantfs = @import("wantfs");
 
 pub const preamble = @embedFile("preamble.sp");
 
+/// In the new model every spore Proc (a defn, and everything it calls) has a
+/// Product[Ctx, In] input: `Ctx` is a product of the captured outer-scope
+/// variables, `In` is the input as the user sees it. v1 does not yet capture
+/// any outer variables, so Ctx is always the empty product.
+const CtxType = myc.Product(&.{});
+
+/// paramsType builds the user-visible input product for a defn taking `n`
+/// parameters. Each parameter is an `AnyValue` slot (v1 has no parameter
+/// types, so a parameter is "an arbitrary value").
+fn paramsType(comptime n: usize) type {
+    const FieldArr = blk: {
+        var fields: [n]type = undefined;
+        inline for (0..n) |i| fields[i] = myc.AnyValue;
+        break :blk fields;
+    };
+    return myc.Product(&FieldArr);
+}
+
+/// defnInputType is the full Product[Ctx, In] input of a defn with `n` params.
+fn defnInputType(comptime n: usize) type {
+    return myc.Product(&.{ CtxType, paramsType(n) });
+}
+
+/// mainInputType is the In-only input type of a module entrypoint (Ctx is
+/// stripped when a defn is promoted to main).
+fn mainInputType(comptime n: usize) type {
+    return paramsType(n);
+}
+
+/// MaxParams bounds the number of parameters a defn may declare; the
+/// comptime dispatch below is bounded by it.
+const MaxParams = 32;
+
+fn procDefnType(comptime n: usize) type {
+    return myc.Proc(defnInputType(n), u8);
+}
+
+fn procMainType(comptime n: usize) type {
+    return myc.Proc(mainInputType(n), u8);
+}
+
+/// paramCount returns the number of declared parameters of a defn's param
+/// node, or 0 if it is not a parenthesized list.
+fn paramCount(params: ast_mod.AST) usize {
+    if (params.parsed == .SExpr) return params.parsed.SExpr.len;
+    return 0;
+}
+
+/// numWidth returns the smallest bit width that can hold `v`: 1 bit for 0/1,
+/// 8 for a byte, otherwise 16 (the largest value imm can encode is 24 bits,
+/// and match value constants are limited to u16).
+fn numWidth(v: u16) u8 {
+    if (v <= 1) return 1;
+    if (v <= 0xFF) return 8;
+    return 16;
+}
+
+/// WidthType maps a static bit width to the mycelium type used to build
+/// Array[T, n] descriptors for multi-arm match.
+const WidthType = struct {
+    bits: u8,
+    T: type,
+};
+
+/// matchWidths are the statically-supported arm widths for multi-arm match.
+const matchWidths = [_]WidthType{
+    .{ .bits = 1, .T = u1 },
+    .{ .bits = 8, .T = u8 },
+    .{ .bits = 16, .T = u16 },
+};
+
 pub const File = struct {
     name: []const u8,
     contents: []const u8,
@@ -36,10 +107,10 @@ pub const Module = struct {
     ns: NS,
     src: wantfs.Root,
     /// init is the module's entrypoint Proc, set by the `(main ...)`
-    /// directive. When present it is always a Proc value: either the named
-    /// Proc itself (checked to be Proc[NS, AnyValue]) or, for a non-Procc
-    /// compile-time constant, a synthesized Proc[NS, AnyValue] that returns
-    /// the constant via a single DATA node.
+    /// directive. When present it is always a Proc[In, Out] value: a defn's
+    /// Proc[Product[Ctx, In], Out] promoted to main (context stripped) or,
+    /// for a non-Procc compile-time constant, a synthesized Proc[{}, Out]
+    /// whose single DATA node returns it.
     init: ?myc.AnyValue,
 };
 
@@ -91,6 +162,58 @@ const FileScope = struct {
     }
 };
 
+/// Code is a compiled expression: the program node it lowered to plus its
+/// statically-known bit width (null when the width is dynamic, e.g. an
+/// untyped parameter or a function call).
+const Code = struct {
+    node: myc.ProgBuilder.Node,
+    bits: ?u16 = null,
+};
+
+/// Scope is a compile-time symbol table threaded through body compilation.
+/// `!let` introduces a child scope; resolution walks the parent chain so an
+/// inner name shadows an outer one naturally.
+const Scope = struct {
+    allocator: std.mem.Allocator,
+    parent: ?*const Scope,
+    map: std.StringHashMap(Code),
+
+    fn init(allocator: std.mem.Allocator, parent: ?*const Scope) Scope {
+        return .{ .allocator = allocator, .parent = parent, .map = std.StringHashMap(Code).init(allocator) };
+    }
+    fn deinit(self: *Scope) void {
+        var it = self.map.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        self.map.deinit();
+    }
+    fn get(self: *const Scope, key: []const u8) ?Code {
+        var cur: ?*const Scope = self;
+        while (cur) |s| {
+            if (s.map.get(key)) |b| return b;
+            cur = s.parent;
+        }
+        return null;
+    }
+    fn put(self: *Scope, key: []const u8, c: Code) !void {
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        try self.map.put(owned, c);
+    }
+};
+
+/// collectParamNames gathers the declared parameter names of a defn.
+fn collectParamNames(alloc: std.mem.Allocator, params: ast_mod.AST) ![][]const u8 {
+    const items = if (params.parsed == .SExpr) params.parsed.SExpr else &[_]ast_mod.AST{};
+    const out = try alloc.alloc([]const u8, items.len);
+    for (items, 0..) |it, i| {
+        out[i] = switch (it.parsed) {
+            .Symbol => |s| s,
+            else => return error.ExpectedSymbol,
+        };
+    }
+    return out;
+}
+
 const CompileCtx = struct {
     _asts: std.ArrayListUnmanaged(ast_mod.AST) = .empty,
     _slices: std.ArrayListUnmanaged([]ast_mod.AST) = .empty,
@@ -104,6 +227,56 @@ const CompileCtx = struct {
             allocator.free(slice);
         }
         self._slices.deinit(allocator);
+    }
+};
+
+/// Gen is the state used to lower a single defn body into a program. It owns
+/// the ProgBuilder and, when the body refers to one callee, stores that Proc
+/// value directly as the program's data (v1 supports a single referenced
+/// constant per Proc). Referencing it again after the first is an error.
+const Gen = struct {
+    alloc: std.mem.Allocator,
+    pb: *myc.ProgBuilder,
+    values: *const ValueIndex,
+    builtins: *const ValueIndex,
+    /// data holds a single referenced Proc value, emitted as the program's
+    /// data and read back via the DATA node.
+    data: ?myc.AnyValue = null,
+    data_node: ?myc.ProgBuilder.Node = null,
+
+    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins };
+    }
+
+    fn deinit(self: *Gen) void {
+        _ = self;
+    }
+
+    /// dataNode returns (creating on first use) the DATA node carrying the
+    /// referenced constant.
+    fn dataNode(self: *Gen) !myc.ProgBuilder.Node {
+        if (self.data_node) |n| return n;
+        const n = try self.pb.data();
+        self.data_node = n;
+        return n;
+    }
+
+    /// refConst records the referenced value as the program's data and
+    /// returns the DATA node evaluating to it. Only one reference is allowed.
+    fn refConst(self: *Gen, v: myc.AnyValue) !myc.ProgBuilder.Node {
+        if (self.data) |cur| {
+            _ = cur;
+            return error.TooManyReferences;
+        }
+        self.data = v;
+        return self.dataNode();
+    }
+
+    /// finalData builds the program's data value.
+    fn finalData(self: *Gen, io: std.Io, wo: stores.WO) !myc.AnyValue {
+        if (self.data) |d| return d;
+        const P = myc.Product(&.{});
+        return zmyc.makeAnyValue(P, io, wo, P{ .data = .{} });
     }
 };
 
@@ -154,16 +327,20 @@ pub const Compiler = struct {
         defer ast_index.deinit(self.allocator);
         var values_index: ValueIndex = .{};
         defer values_index.deinit(self.allocator);
+        // builtins are functions available to bodies but not exported in the
+        // module's namespace.
+        var builtins: ValueIndex = .{};
+        defer builtins.deinit(self.allocator);
         var ctx: CompileCtx = .{};
         defer ctx.deinit(self.allocator);
-        // proc_in records the request (input) type of each codegen'd Proc,
-        // keyed by symbol, so `(main ...)` can reject Procs of the wrong type
-        // at compile time.
-        var proc_in: std.StringHashMap(ProcIn) = .init(self.allocator);
+        // defn_arity records the number of declared parameters of each
+        // codegen'd defn, keyed by symbol, so `(main ...)` can rebuild a
+        // defn's Proc with an In-only input type at compile time.
+        var defn_arity: std.StringHashMap(usize) = .init(self.allocator);
         defer {
-            var it = proc_in.keyIterator();
+            var it = defn_arity.keyIterator();
             while (it.next()) |key| self.allocator.free(key.*);
-            proc_in.deinit();
+            defn_arity.deinit();
         }
         var main_node: ?ast_mod.AST = null;
 
@@ -191,7 +368,7 @@ pub const Compiler = struct {
                         if (isDef(children)) {
                             try self.addDef(io, wo, self.allocator, &ast_index, &values_index, &scope, children);
                         } else if (isDefn(children)) {
-                            try self.addDefn(io, wo, &ctx, self.allocator, &ast_index, &values_index, &proc_in, children);
+                            try self.addDefn(io, wo, &ctx, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, children);
                         } else if (isMain(children)) {
                             if (main_node != null) return error.DuplicateMain;
                             main_node = children[1];
@@ -207,7 +384,7 @@ pub const Compiler = struct {
         return .{
             .ns = try buildNS(io, wo, self.allocator, &values_index),
             .src = src,
-            .init = try self.resolveMain(io, wo, &values_index, &proc_in, main_node),
+            .init = try self.resolveMain(io, wo, ro, &values_index, &defn_arity, main_node),
         };
     }
 
@@ -265,7 +442,7 @@ pub const Compiler = struct {
         try values_index.put(alloc, name, any_val);
     }
 
-    fn addDefn(self: *Self, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, proc_in: *std.StringHashMap(ProcIn), nodes: []const ast_mod.AST) !void {
+    fn addDefn(self: *Self, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, nodes: []const ast_mod.AST) !void {
         const name_node = nodes[1];
         const name = switch (name_node.parsed) {
             .Symbol => |s| s,
@@ -277,55 +454,299 @@ pub const Compiler = struct {
         }
 
         // nodes[2] is the (possibly empty) parameter list; nodes[3..] is the
-        // body. v1 only supports a constant-returning body.
+        // body.
         const params = nodes[2];
         const body = nodes[3..];
-        const in_type: ProcIn = if (params.parsed == .SExpr and params.parsed.SExpr.len == 0)
-            .ns
-        else
-            .product;
+        const n = paramCount(params);
 
-        const proc_value = try self.compileProc(io, wo, alloc, body);
+        const proc_value = try self.compileDefnArity(io, wo, alloc, n, params, body, values_index, builtins);
 
-        // Record the symbol so `(main ...)` can reject Procs of the wrong
-        // input type at compile time.
+        // Record the arity so `(main ...)` can rebuild the Proc with an
+        // In-only input type.
         const key = try alloc.dupe(u8, name);
         errdefer alloc.free(key);
-        try proc_in.put(key, in_type);
+        try defn_arity.put(key, n);
 
         try ctx._asts.append(self.allocator, name_node);
         try ast_index.put(alloc, name, name_node);
         try values_index.put(alloc, name, proc_value);
     }
 
-    // compileProc lower a defn body to a runnable Proc. v1 supports a single
-    // integer-literal body that returns that value's bit pattern as `Array
-    // (Bit, n)`; the program is a single DATA node. The Proc is Proc[NS,
-    // AnyValue] only when the defn takes no parameters (see ProcIn).
-    fn compileProc(self: *Self, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, body: []const ast_mod.AST) !myc.AnyValue {
-        _ = self;
-        if (body.len != 1) return error.UnsupportedBody;
-        const n = switch (body[0].parsed) {
-            .Number => |s| try std.fmt.parseInt(u8, s, 0),
-            else => return error.UnsupportedBody,
-        };
-        const value = try zmyc.makeAnyValue(u8, io, wo, n);
-
-        var pb = myc.ProgBuilder.init(alloc);
-        defer pb.deinit();
-        const data_node = try pb.data();
-        _ = data_node;
-        const anyprog = try pb.flush(io, wo, value);
-
-        const proc = myc.Proc(anyopaque, anyopaque){ .prog = anyprog };
-        return zmyc.makeAnyValue(myc.Proc(anyopaque, anyopaque), io, wo, proc);
+    /// compileDefnArity dispatches a defn's compilation to the typed Proc
+    /// builder for its runtime parameter count.
+    fn compileDefnArity(self: *Self, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
+        inline for (0..MaxParams + 1) |k| {
+            if (n == k) return try self.compileDefn(io, wo, alloc, k, params, body, values, builtins);
+        }
+        return error.TooManyParameters;
     }
 
-    // resolveMain resolves the `(main ...)` argument (if any) and turns it
-    // into the module's entrypoint Proc: an already-Proc value of the right
-    // input type is used as-is, any other compile-time value is wrapped in a
-    // Proc[NS, AnyValue] whose single DATA node returns it.
-    fn resolveMain(self: *Self, io: std.Io, wo: stores.WO, values_index: *const ValueIndex, proc_in: *const std.StringHashMap(ProcIn), main_node: ?ast_mod.AST) !?myc.AnyValue {
+    /// compileDefn lowers a defn's parameters and body to a runnable Proc.
+    /// Parameters read from the Proc input as fields of `In`; the body's last
+    /// expression is the result.
+    fn compileDefn(self: *Self, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
+        // The Builder's buffer is MAX_BLOB_SIZE bytes (~4MB); allocate it on
+        // the heap so it does not sit on the (bounded) worker-thread stack,
+        // especially when contextCodegen recurses into body compilation.
+        const pb = try alloc.create(myc.ProgBuilder);
+        defer alloc.destroy(pb);
+        pb.* = myc.ProgBuilder.init(alloc);
+        defer pb.deinit();
+        var gen = Gen.init(alloc, pb, values, builtins);
+        defer gen.deinit();
+
+        var scope = Scope.init(alloc, null);
+        defer scope.deinit();
+
+        // Bind each parameter name to a read of its input field. The Proc
+        // input is Product[Ctx, In]: Ctx is field 0 (empty for now) and In is
+        // field 1. For a single parameter In is the parameter itself; for
+        // several it is a product whose fields are the parameters.
+        const names = try collectParamNames(alloc, params);
+        defer alloc.free(names);
+        if (names.len > 0) {
+            const input_node = try pb.input();
+            const in_prod = try pb.field(input_node, try pb.imm(8, 1));
+            for (names, 0..) |nm, k| {
+                const nd = if (names.len == 1)
+                    in_prod
+                else
+                    try pb.field(in_prod, try pb.imm(8, @intCast(k)));
+                // Parameters are untyped (AnyValue), so no static width.
+                try scope.put(nm, .{ .node = nd });
+            }
+        }
+
+        if (body.len != 1) return error.UnsupportedBody;
+        _ = try self.compileBody(io, wo, &gen, &scope, body[0]);
+
+        const data = try gen.finalData(io, wo);
+        const anyprog = try pb.flush(io, wo, data);
+        const ProcT = procDefnType(n);
+        const proc = ProcT{ .prog = anyprog };
+        return zmyc.makeAnyValue(ProcT, io, wo, proc);
+    }
+
+    /// compileBody lowers a defn's single body expression to a program node.
+    /// Returns the node and, when statically known, its bit width.
+    fn compileBody(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, node: ast_mod.AST) anyerror!Code {
+        return switch (node.parsed) {
+            .Number => |s| blk: {
+                const v = try std.fmt.parseInt(u16, s, 0);
+                const width: u8 = numWidth(v);
+                const n = try gen.pb.imm(width, v);
+                break :blk .{ .node = n, .bits = width };
+            },
+            .Symbol => |s| blk: {
+                const b = scope.get(s) orelse return error.UndefinedSymbol;
+                break :blk .{ .node = b.node, .bits = b.bits };
+            },
+            .SExpr => |children| self.compileSExpr(io, wo, gen, scope, children),
+            else => error.UnsupportedExpr,
+        };
+    }
+
+    /// compileSExpr lowers an SExpr: `!let` bindings, `match`, primitive op
+    /// forms, or a function application.
+    fn compileSExpr(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, children: []const ast_mod.AST) anyerror!Code {
+        // !let {k: e, ...} body...
+        if (children.len >= 2 and children[0].parsed == .Prim and children[0].parsed.Prim == .let) {
+            const table = switch (children[1].parsed) {
+                .Table => |t| t,
+                else => return error.UnsupportedBody,
+            };
+            var child = Scope.init(gen.alloc, scope);
+            defer child.deinit();
+            for (table) |pair| {
+                const nm = switch (pair.left.parsed) {
+                    .Symbol => |s| s,
+                    else => return error.ExpectedSymbol,
+                };
+                const v = try self.compileBody(io, wo, gen, scope, pair.right);
+                try child.put(nm, v);
+            }
+            if (children.len != 3) return error.UnsupportedBody;
+            return self.compileBody(io, wo, gen, &child, children[2]);
+        }
+        // match: (match <input> { value : <expr>, ... })
+        if (children.len == 3 and children[0].parsed == .Symbol and std.mem.eql(u8, children[0].parsed.Symbol, "match")) {
+            return self.compileMatch(io, wo, gen, scope, children);
+        }
+        // Primitive op forms: (cond gate x), (condNot gate x), (concat a b),
+        // (unite x). These lower to mycelium instructions rather than to a
+        // call of some Proc.
+        if (children.len >= 2 and children[0].parsed == .Symbol) {
+            const head = children[0].parsed.Symbol;
+            if (std.mem.eql(u8, head, "cond") and children.len == 3) {
+                const gate = try self.compileBody(io, wo, gen, scope, children[1]);
+                const x = try self.compileBody(io, wo, gen, scope, children[2]);
+                return .{ .node = try gen.pb.cond(gate.node, x.node), .bits = x.bits };
+            }
+            if (std.mem.eql(u8, head, "condNot") and children.len == 3) {
+                const gate = try self.compileBody(io, wo, gen, scope, children[1]);
+                const x = try self.compileBody(io, wo, gen, scope, children[2]);
+                return .{ .node = try gen.pb.condNot(gate.node, x.node), .bits = x.bits };
+            }
+            if (std.mem.eql(u8, head, "concat") and children.len == 3) {
+                const a = try self.compileBody(io, wo, gen, scope, children[1]);
+                const b = try self.compileBody(io, wo, gen, scope, children[2]);
+                const bits = if (a.bits != null and b.bits != null) a.bits.? + b.bits.? else null;
+                return .{ .node = try gen.pb.concat(a.node, b.node), .bits = bits };
+            }
+            if (std.mem.eql(u8, head, "unite") and children.len == 2) {
+                const x = try self.compileBody(io, wo, gen, scope, children[1]);
+                return .{ .node = try gen.pb.unite(x.node), .bits = null };
+            }
+            if (std.mem.eql(u8, head, "xor") and children.len == 3) {
+                // xor compiles inline (no secondary Proc), so it never needs a
+                // second Builder. a and b are 1-bit; concat to a 2-bit select
+                // and MUX over the [0,1,1,0] truth table.
+                const a = try self.compileBody(io, wo, gen, scope, children[1]);
+                const b = try self.compileBody(io, wo, gen, scope, children[2]);
+                const sel = try gen.pb.concat(a.node, b.node);
+                const table = try gen.pb.imm(4, 0b0110);
+                const result = try gen.pb.mux(table, sel);
+                return .{ .node = result, .bits = @as(?u16, 1) };
+            }
+        }
+        return self.compileApply(io, wo, gen, scope, children);
+    }
+
+    /// compileMatch lowers `(match <input> { value : <expr>, ... })` to
+    /// cond/condNot/concat/unite. The input is compared against each table
+    /// value in order; the first arm whose value equals the input is
+    /// selected. Each arm lowers to `cond(eq(input, v_i), e_i)` with the
+    /// "not already matched" condition folded in via `condNot`, and the arms
+    /// are united. All arm expressions must be the same type.
+    fn compileMatch(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, children: []const ast_mod.AST) anyerror!Code {
+        const input = try self.compileBody(io, wo, gen, scope, children[1]);
+        const table = switch (children[2].parsed) {
+            .Table => |t| t,
+            else => return error.ExpectedMatchTable,
+        };
+        if (table.len == 0) return error.EmptyMatch;
+
+        // Compile each arm, recording its node, its constant value, and its
+        // static bit width so we can enforce that all arms have the same type.
+        var arms: [MaxParams]Code = undefined;
+        var values: [MaxParams]u16 = undefined;
+        var ref_bits: ?u16 = null;
+        if (table.len > MaxParams) return error.TooManyParameters;
+        for (table, 0..) |pair, i| {
+            const v = switch (pair.left.parsed) {
+                .Number => |s| try std.fmt.parseInt(u16, s, 0),
+                else => return error.MatchValueNotConstant,
+            };
+            const arm = try self.compileBody(io, wo, gen, scope, pair.right);
+            // If the arm's width is statically known, it must agree with the
+            // first statically-known arm.
+            if (arm.bits) |b| {
+                if (ref_bits) |r| {
+                    if (r != b) return error.MatchTypeMismatch;
+                } else {
+                    ref_bits = b;
+                }
+            }
+            arms[i] = arm;
+            values[i] = v;
+        }
+
+        // Build gates: g_i = eq(input, const_i). The constant is emitted at
+        // the input's width when known, else at its own natural width.
+        var gates: [MaxParams]myc.ProgBuilder.Node = undefined;
+        for (values, 0..) |v, i| {
+            const cwidth: u8 = if (input.bits) |ib|
+                if (ib <= 24) @intCast(ib) else 24
+            else
+                numWidth(v);
+            const c = try gen.pb.imm(cwidth, v);
+            gates[i] = try gen.pb.eq(input.node, c);
+        }
+
+        const n = table.len;
+        // For two arms a single concat is already a flat 2-cell product, so
+        // unite works without a type descriptor.
+        if (n == 2) {
+            const a0 = try gen.pb.cond(gates[0], arms[0].node);
+            const a1 = try gen.pb.cond(gates[1], arms[1].node);
+            const rest = try gen.pb.condNot(gates[0], a1);
+            const pair = try gen.pb.concat(a0, rest);
+            const result = try gen.pb.unite(pair);
+            return .{ .node = result, .bits = ref_bits };
+        }
+        // More than two arms: pack the arms into an Array[T, n] (concat of n
+        // cells would nest products and break unite's cell count). The arm
+        // width must be statically known to build the Array type descriptor.
+        const bits = ref_bits orelse return error.MatchTypeUnknown;
+        var cells: [MaxParams]myc.ProgBuilder.Node = undefined;
+        for (0..n) |i| {
+            // cell_i is defined iff g_i holds. The gates are mutually exclusive
+            // when the constants are distinct, so at most one cell is defined.
+            cells[i] = try gen.pb.cond(gates[i], arms[i].node);
+        }
+        var packed_v = cells[0];
+        for (1..n) |i| packed_v = try gen.pb.concat(packed_v, cells[i]);
+
+        // Dispatch on the static width to build an Array[T, n] type descriptor
+        // (T and its comptime descriptor cannot be chosen at runtime).
+        inline for (matchWidths) |w| {
+            if (bits == w.bits) {
+                const at = try myc.AnyType.init(myc.ArrayType, io, wo, myc.ArrayType{
+                    .elem = myc.AnyType.comptimeInit(w.T),
+                    .len = @intCast(n),
+                });
+                const type_av = try myc.AnyValue.init(myc.AnyType, io, wo, at);
+                const type_node = try gen.refConst(type_av);
+                const crafted = try gen.pb.craft(type_node, packed_v);
+                const result = try gen.pb.unite(crafted);
+                return .{ .node = result, .bits = ref_bits };
+            }
+        }
+        return error.MatchTypeUnknown;
+    }
+
+    /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
+    /// an input crafted as Product[Ctx, In] with Ctx implicitly empty.
+    fn compileApply(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, children: []const ast_mod.AST) anyerror!Code {
+        if (children.len < 2) return error.UnsupportedBody;
+        const head = switch (children[0].parsed) {
+            .Symbol => |s| s,
+            else => return error.UnsupportedBody,
+        };
+        const callee: ?myc.AnyValue = gen.builtins.get(head) orelse gen.values.get(head);
+        if (callee == null) return error.UndefinedSymbol;
+        const callee_v = callee.?;
+
+        // Compile the arguments.
+        var args: [MaxParams]myc.ProgBuilder.Node = undefined;
+        if (children.len - 1 > MaxParams) return error.TooManyParameters;
+        for (children[1..], 0..) |arg, i| {
+            const a = try self.compileBody(io, wo, gen, scope, arg);
+            args[i] = a.node;
+        }
+
+        // Build In = product of the args, then the full input =
+        // Product[Ctx, In] with Ctx the empty product.
+        const in_node = if (children.len - 1 == 1)
+            args[0]
+        else blk: {
+            var acc = try gen.pb.concat(args[0], args[1]);
+            for (2..(children.len - 1)) |i| acc = try gen.pb.concat(acc, args[i]);
+            break :blk acc;
+        };
+        const empty_ctx = try gen.pb.imm(0, 0);
+        const input_node = try gen.pb.concat(empty_ctx, in_node);
+
+        const callee_node = try gen.refConst(callee_v);
+        return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = null };
+    }
+
+    /// resolveMain resolves the `(main ...)` argument (if any) and turns it
+    // into the module's entrypoint Proc. Every defn Proc is Product[Ctx, In];
+    // promoting one to main "converts it back" to a Proc[In, Out] by
+    // stripping the context. Any other compile-time value is wrapped in a
+    // Proc[In, Out] whose single DATA node returns it.
+    fn resolveMain(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, values_index: *const ValueIndex, defn_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) !?myc.AnyValue {
         const node = main_node orelse return null;
         const name: ?[]const u8 = switch (node.parsed) {
             .Symbol => |s| s,
@@ -339,26 +760,47 @@ pub const Compiler = struct {
         if (value._type.type2.code != .PROC) {
             return try self.constantInit(io, wo, value);
         }
-        // Already a Proc: it is only a valid entrypoint if its input type is
-        // the namespace (e.g. a zero-parameter defn).
-        const in_type = proc_in.get(name.?) orelse return error.WrongMainType;
-        if (in_type != .ns) return error.WrongMainType;
-        return value;
+        // Already a Proc: promote it to main by re-typing as Proc[In, Out].
+        // The arity tells us the shape of In.
+        const n = if (name) |s| defn_arity.get(s) orelse return error.WrongMainType else 0;
+        return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, n, value));
     }
 
-    // constantInit wraps a non-Procc compile-time value in a Proc[NS,
-    // AnyValue] that returns it via a single DATA node.
+    /// mainProc reapplies an In-only input type to a defn Proc, converting
+    /// Proc[Product[Ctx, In], Out] into the entrypoint's Proc[In, Out].
+    fn mainProc(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
+        inline for (0..MaxParams + 1) |k| {
+            if (n == k) return try self.mainProcN(io, wo, ro, k, defn_value);
+        }
+        return error.TooManyParameters;
+    }
+
+    fn mainProcN(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, comptime n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
+        _ = self;
+        // Re-read the defn's program (its data is the packed Proc value, i.e.
+        // just the AnyProg) and re-post it under the In-only entrypoint type.
+        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = defn_value.ref.cid });
+        const MainT = procMainType(n);
+        const proc = MainT{ .prog = loaded.prog };
+        return zmyc.makeAnyValue(MainT, io, wo, proc);
+    }
+
+    // constantInit wraps a non-Procc compile-time value in a Proc[In, Out]
+    // (In empty) that returns it via a single DATA node.
     fn constantInit(self: *Self, io: std.Io, wo: stores.WO, value: myc.AnyValue) !myc.AnyValue {
-        var pb = myc.ProgBuilder.init(self.allocator);
+        const pb = try self.allocator.create(myc.ProgBuilder);
+        defer self.allocator.destroy(pb);
+        pb.* = myc.ProgBuilder.init(self.allocator);
         defer pb.deinit();
         const data_node = try pb.data();
         _ = data_node;
         const anyprog = try pb.flush(io, wo, value);
-        const proc = myc.Proc(anyopaque, anyopaque){ .prog = anyprog };
-        return zmyc.makeAnyValue(myc.Proc(anyopaque, anyopaque), io, wo, proc);
+        const MainT = procMainType(0);
+        const proc = MainT{ .prog = anyprog };
+        return zmyc.makeAnyValue(MainT, io, wo, proc);
     }
 
-    // resolveImports fetches each module referenced in an import directive and
+// resolveImports fetches each module referenced in an import directive and
     // dumps its symbols into the current file's scope, prefixed with the
     // package path.
     fn resolveImports(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, imports: *ImportMap, scope: *FileScope, children: []const ast_mod.AST) !void {
@@ -479,14 +921,3 @@ fn isImport(nodes: []const ast_mod.AST) bool {
 fn isMain(nodes: []const ast_mod.AST) bool {
     return nodes.len == 2 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "main");
 }
-
-/// ProcIn records the input (request) type of a codegen'd Proc, used by
-/// `(main ...)` to reject Procs of the wrong type at compile time.
-const ProcIn = enum {
-    /// `.ns` means the Proc's input is the namespace (a zero-parameter
-    /// defn), the only kind valid as a module entrypoint.
-    ns,
-    /// `.product` means the Proc takes parameters (a Product input), so it
-    /// cannot be a module entrypoint.
-    product,
-};

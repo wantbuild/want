@@ -1,0 +1,215 @@
+const std = @import("std");
+const spore = @import("root.zig");
+const stores = @import("stores");
+const myc = @import("mycelium");
+const zmyc = @import("zigcelium");
+const wantfs = @import("wantfs");
+const mvm = @import("mvm");
+
+var noop_data: u8 = 0;
+
+fn noopImport(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!spore.Module {
+    _ = data;
+    _ = pkgpath;
+    var w = wantfs.Writer.init(std.testing.allocator, io, wo);
+    defer w.deinit();
+    return .{
+        .ns = try zmyc.marshal([]spore.NSEntry, io, wo, &.{}),
+        .src = try w.flush(),
+        .init = null,
+    };
+}
+
+const noop_source = spore.ModuleImporter{ .data = @ptrCast(&noop_data), .func = noopImport };
+
+/// Runner owns the store that everything is compiled into and run against,
+/// so the compiled Proc blob and the input args are all readable by the VM.
+const Runner = struct {
+    store: stores.Mem,
+
+    fn init() Runner {
+        return .{ .store = stores.Mem.init(std.testing.allocator) };
+    }
+    fn deinit(self: *Runner) void {
+        self.store.deinit();
+    }
+    fn io(self: *Runner) std.Io {
+        _ = self;
+        return std.testing.io;
+    }
+    fn ro(self: *Runner) stores.RO {
+        return self.store.ro();
+    }
+    fn wo(self: *Runner) stores.WO {
+        return self.store.wo();
+    }
+
+    /// compileSymbol compiles a single-file package and returns the AnyValue
+    /// for the symbol `name` in the module namespace.
+    fn compileSymbol(self: *Runner, source: []const u8, name: []const u8) !myc.AnyValue {
+        var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+        defer compiler.deinit();
+
+        const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
+        const mod = try compiler.compile(self.io(), self.wo(), self.ro(), files[0..]);
+
+        const entries = try zmyc.unmarshal([]spore.NSEntry, std.testing.allocator, self.io(), self.ro(), mod.ns);
+        defer std.testing.allocator.free(entries);
+        for (entries) |e| {
+            const key = try zmyc.unmarshal([]u8, std.testing.allocator, self.io(), self.ro(), e.key);
+            defer std.testing.allocator.free(key);
+            if (std.mem.eql(u8, key, name)) return e.value;
+        }
+        return error.SymbolNotFound;
+    }
+
+    /// runProc applies the compiled Proc value (whose ref is the AnyProg) to
+    /// `args` in a fresh mvm VM, and returns the result AnyValue.
+    fn runProc(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue) !myc.AnyValue {
+        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
+        var vm_state = mvm.VM.init(std.testing.allocator, self.io(), self.ro());
+        defer vm_state.deinit();
+        return vm_state.apply(self.ro(), loaded, args);
+    }
+};
+
+/// expectValue asserts that a VM result is content-identical to the value
+/// produced by marshaling `x` of comptime type `T` (both type and data).
+fn expectValue(r: *Runner, result: myc.AnyValue, comptime T: type, x: T) !void {
+    const want = try myc.AnyValue.init(T, r.io(), r.wo(), x);
+    try std.testing.expectEqual(want._type.ref.cid, result._type.ref.cid);
+    try std.testing.expectEqual(want._type.type2.code, result._type.type2.code);
+    try std.testing.expectEqual(want.ref.cid, result.ref.cid);
+}
+
+test "compiled identity proc returns its Array[Bit,32] input" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(defn id (x) x)\n", "id");
+
+    // The Proc's input is Product[Ctx, In]; Ctx is the empty product and In
+    // is the single parameter (a B32 / u32).
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{ Ctx, u32 });
+    const arg_val: InputT = .{ .data = .{
+        .@"0" = Ctx{ .data = .{} },
+        .@"1" = @as(u32, 0xDEADBEEF),
+    } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 0xDEADBEEF));
+}
+
+test "compiled select proc uses cond/condNot/unite to pick one of two B32s" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const source =
+        \\(defn select (which ifzero ifone) (unite (concat (cond which ifzero) (condNot which ifone))))
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "select");
+
+    const Ctx = myc.Product(&.{});
+    const Inner = myc.Product(&.{ u1, u32, u32 });
+    const InputT = myc.Product(&.{ Ctx, Inner });
+
+    // which=1 -> pick ifzero.
+    {
+        const arg_val: InputT = .{ .data = .{
+            .@"0" = Ctx{ .data = .{} },
+            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
+        } };
+        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u32, @as(u32, 0x11111111));
+    }
+
+    // which=0 -> pick ifone.
+    {
+        const arg_val: InputT = .{ .data = .{
+            .@"0" = Ctx{ .data = .{} },
+            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
+        } };
+        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u32, @as(u32, 0x22222222));
+    }
+}
+
+test "match lowers to cond/condNot/unite and selects an arm" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // select(which, ifzero, ifone) uses match instead of raw cond primitives.
+    const source =
+        \\(defn select (which ifzero ifone) (match which { 0 : ifzero, 1 : ifone }))
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "select");
+
+    const Ctx = myc.Product(&.{});
+    const Inner = myc.Product(&.{ u1, u32, u32 });
+    const InputT = myc.Product(&.{ Ctx, Inner });
+
+    // which=1 -> ifone
+    {
+        const arg_val: InputT = .{ .data = .{
+            .@"0" = Ctx{ .data = .{} },
+            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
+        } };
+        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u32, @as(u32, 0x22222222));
+    }
+    // which=0 -> ifzero
+    {
+        const arg_val: InputT = .{ .data = .{
+            .@"0" = Ctx{ .data = .{} },
+            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
+        } };
+        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u32, @as(u32, 0x11111111));
+    }
+}
+
+test "match with three arms selects in order" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // tri(x) matches 0, 1, 2 against an 8-bit input.
+    const source =
+        \\(defn tri (x) (match x { 0 : 10, 1 : 20, 2 : 30 }))
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "tri");
+
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{ Ctx, u8 });
+
+    for ([_]u8{ 0, 1, 2 }) |x| {
+        const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} }, .@"1" = x } };
+        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const result = try r.runProc(proc_value, args);
+        const want: u8 = switch (x) {
+            0 => 10,
+            1 => 20,
+            else => 30,
+        };
+        try expectValue(&r, result, u8, want);
+    }
+}
+
+test "match arms must have the same type" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const source =
+        \\(defn bad (x) (match x { 0 : 1, 1 : 256 }))
+        \\
+    ;
+    try std.testing.expectError(error.MatchTypeMismatch, r.compileSymbol(source, "bad"));
+}

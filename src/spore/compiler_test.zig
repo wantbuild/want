@@ -137,7 +137,7 @@ test "main on an undefined symbol fails" {
     try std.testing.expectError(error.UndefinedMain, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
 }
 
-test "main on a parameterized defn fails" {
+test "main on a parameterized defn sets init to a Proc" {
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
     defer store.deinit();
@@ -148,7 +148,9 @@ test "main on a parameterized defn fails" {
         .{ .name = "a.sp", .contents = "(main add)\n(defn add (a b) 42)\n" },
     };
 
-    try std.testing.expectError(error.WrongMainType, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
 test "duplicate main directive fails" {
@@ -163,4 +165,33 @@ test "duplicate main directive fails" {
     };
 
     try std.testing.expectError(error.DuplicateMain, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+}
+
+test "defn with a let body compiles to a Proc" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(defn f () (!let {x: 42} x))\n" },
+    };
+
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "defn let with an undefined symbol fails" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(defn f () (!let {x: 42} missing))\n" },
+    };
+
+    try std.testing.expectError(error.UndefinedSymbol, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
 }

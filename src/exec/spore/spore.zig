@@ -160,7 +160,10 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     };
     const init = mod.init orelse return error.NoMain;
 
-    const proc = try zigcelium.unwrapAnyValue(myc.Proc(anyopaque, anyopaque), io, alloc, ro, init);
+    // The entrypoint is a typed Proc (main is Proc[In, Out]); its value
+    // packs to exactly the AnyProg it runs. Read it generically.
+    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = init.ref.cid });
+    const proc = myc.Proc(anyopaque, anyopaque){ .prog = prog };
 
     // Run: apply the entrypoint Proc to an empty namespace via mvm.apply.
     const ns = try zigcelium.marshal([]mvm.NSEntry, io, wo, &.{});
@@ -440,4 +443,74 @@ test "spore.compile returns a marshalled Module" {
 
     const mod = try zigcelium.unwrapAnyValue(spore.Module, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expect(mod.init != null);
+}
+
+const runSnippet = struct {
+    fn run(tmp: std.testing.TmpDir, source: []const u8, comptime T: type, expected: T) !void {
+        var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+        defer system.deinit();
+        const rw = system.fsstore.rw();
+        var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+        defer w.deinit();
+        try w.putFile("app.sp", 0o100644, source);
+        const root = try w.flush();
+        const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+        const stask = sys.Task{
+            .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+            .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
+        };
+        const spawned = try system.spawn(rw.ro(), stask);
+        const res = try spawned[1].await();
+        const got = switch (res) {
+            .ok => |v| v,
+            .err => return error.Unexpected,
+        };
+        const value = try zigcelium.unwrapAnyValue(T, std.testing.io, std.testing.allocator, rw.ro(), got);
+        try std.testing.expectEqual(expected, value);
+    }
+};
+
+test "spore.run executes a defn with a let binding" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {x: 42} x))\n", u8, @as(u8, 42));
+}
+
+test "spore.run let binds multiple variables and returns the named one" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {a: 1, b: 2} b))\n", u8, @as(u8, 2));
+}
+
+test "spore.run let shadowing picks the inner binding" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {a: 1} (!let {a: 2} a)))\n", u8, @as(u8, 2));
+}
+
+test "spore.run let body may use an outer binding" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {a: 7} (!let {b: a} b)))\n", u8, @as(u8, 7));
+}
+
+test "spore.run applies xor to two bits and returns the XOR" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // xor(1,1) = 0 (a single bit)
+    try runSnippet.run(tmp, "(main f)\n(defn f () (xor 1 1))\n", u1, @as(u1, 0));
+}
+
+test "spore.run applies xor to differing bits and returns 1" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // xor(1,0) = 1 (a single bit)
+    try runSnippet.run(tmp, "(main f)\n(defn f () (xor 1 0))\n", u1, @as(u1, 1));
+}
+
+test "spore.run reads a regular input parameter" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // id(a) returns its parameter, so run's call id(5) yields 5.
+    try runSnippet.run(tmp, "(main f)\n(defn id (a) a)\n(defn f () (id 5))\n", u8, @as(u8, 5));
 }

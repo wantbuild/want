@@ -37,6 +37,7 @@ test "vm eval apply" {
         .{ .name = "set_slot", .testFn = testSetSlot },
         .{ .name = "set_field", .testFn = testSetField },
         .{ .name = "proc", .testFn = testProc },
+        .{ .name = "imm", .testFn = testImm },
     };
 
     var failed = false;
@@ -596,6 +597,21 @@ fn testSetField() !void {
     const result = try r.apply(prog, args);
     const want: P = .{ .data = .{ .@"0" = 0, .@"1" = 0xBBBB } };
     try expectValue(&r, result, P, want);
+}
+
+fn testImm() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+
+    var b = myc.ProgBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    _ = try b.imm(8, 0xAB);
+    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data);
+
+    const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
+    try expectValue(&r, result, u8, @as(u8, 0xAB));
 }
 
 fn testProc() !void {

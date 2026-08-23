@@ -45,6 +45,18 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     if (t == .Ref) break :blk t.Ref.elem.*;
                     break :blk Type.Opaque;
                 },
+                .EVAL => blk: {
+                    const lazy_type = try resolveType(infos, i, inst.arg0);
+                    if (lazy_type == .Lazy) {
+                        break :blk lazy_type.Lazy.out.*;
+                    }
+                    return error.TypeMismatch;
+                },
+                .LIST_CONCAT => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t == .Array and t.Array.elem.* == .List) break :blk t.Array.elem.*;
+                    break :blk Type.Opaque;
+                },
             },
             .i2 => |inst| switch (inst.op) {
                 .CRAFT => Type.Opaque, // result type is the type value of arg0, not statically known
@@ -70,13 +82,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     }
                     return error.TypeMismatch;
                 },
-                .EVAL => blk: {
-                    const lazy_type = try resolveType(infos, i, inst.arg0);
-                    if (lazy_type == .Lazy) {
-                        break :blk lazy_type.Lazy.out.*;
-                    }
-                    return error.TypeMismatch;
-                },
+                .WHICH => unreachable,
                 .ASK => Type.Opaque, // TODO: port effects
                 .DO => try resolveType(infos, i, inst.arg1), // do(effect, b) evaluates to b
                 .LIST_SLOT => blk: {
@@ -85,11 +91,6 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     break :blk Type.Opaque;
                 },
                 .LIST_APPEND => try resolveType(infos, i, inst.arg0), // List[T] -> List[T]
-                .LIST_CONCAT => blk: {
-                    const t = try resolveType(infos, i, inst.arg0);
-                    if (t == .Array and t.Array.elem.* == .List) break :blk t.Array.elem.*;
-                    break :blk Type.Opaque;
-                },
                 .COND => try resolveType(infos, i, inst.arg1), // cond(gate, x) -> x
                 .COND_NOT => try resolveType(infos, i, inst.arg1), // condNot(gate, x) -> x
                 .EQ => Type.Bit, // eq(a, b) -> Bit
@@ -116,6 +117,10 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .LIST_SECTION => try resolveType(infos, i, inst.arg0), // List[T] -> List[T]
                 .SET_SLOT => try resolveType(infos, i, inst.arg0), // Array -> Array
                 .SET_FIELD => try resolveType(infos, i, inst.arg0), // Product -> Product
+                .IMM => blk: {
+                    const w: u32 = inst.arg0;
+                    break :blk (Type{ .Array = .{ .elem = &bit_elem, .n = w } });
+                },
             },
         };
 
@@ -143,6 +148,8 @@ pub fn checkProg(allocator: std.mem.Allocator, prog: Prog, ctx: Context) !void {
     // The per-node input_types/gates invariants are not yet enforced;
     // `analyze` already performs dependency and operand-kind validation.
 }
+
+pub const bit_elem: Type = .Bit;
 
 pub const Type = union(enum) {
     Opaque,

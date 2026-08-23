@@ -27,4 +27,5 @@ test {
     _ = @import("parser_test.zig");
     _ = @import("print_test.zig");
     _ = @import("spore_test.zig");
+    _ = @import("mvm_run_test.zig");
 }
