@@ -93,9 +93,29 @@ const Built = struct {
     entrypoint: spore.Source,
 };
 
+// Failure is the marshalled application error carried in sys.Result.err. It
+// mirrors the top-level Failure shape (a product of code/message/trace
+// strings), so the same CLI printers show it, but lets the spore executor
+// carry compilation diagnostics in `message`.
+const Failure = struct {
+    code: myc.String,
+    message: myc.String,
+    trace: myc.String,
+};
+
+/// PlainFailure is the unmarshalled shape of a Failure (a product of three
+/// strings), used to read diagnostics back in tests.
+const PlainFailure = struct {
+    code: []const u8,
+    message: []const u8,
+    trace: []const u8,
+};
+
 // build compiles the module at `t.path` from `t.srcs`, returning the built
-// Module and the Source that owns the entrypoint.
-fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8) !Built {
+// Module and the Source that owns the entrypoint. When compilation produces
+// diagnostics (an error in the sources), the details are written to `diags`
+// before error.CompileFailed is returned.
+fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !Built {
     const io = jc.io;
     const ro = jc.store.ro();
 
@@ -118,8 +138,26 @@ fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, 
 
     var builder = spore.Builder.init(alloc, srcs);
     defer builder.deinit();
-    const mod = try builder.build(io, ro, jc.store.wo(), path);
+    const mod = try builder.build(io, ro, jc.store.wo(), path, diags);
     return .{ .mod = mod, .entrypoint = entrypoint.? };
+}
+
+// appFailure marshals a compile failure into a Failure AnyValue whose message
+// carries the rendered diagnostics.
+fn appFailure(jc: *sys.JobCtx, err: anyerror, diags: *spore.Diagnostics) !myc.AnyValue {
+    const io = jc.io;
+    const wo = jc.store.wo();
+    const message = if (diags.count() > 0)
+        try diags.render(jc.allocator)
+    else
+        try jc.allocator.dupe(u8, "");
+    defer jc.allocator.free(message);
+    const f = Failure{
+        .code = try zigcelium.marshal([]const u8, io, wo, @errorName(err)),
+        .message = try zigcelium.marshal([]const u8, io, wo, message),
+        .trace = try zigcelium.marshal([]const u8, io, wo, ""),
+    };
+    return try zigcelium.makeAnyValue(Failure, io, wo, f);
 }
 
 // compileOp builds the module at `t.path` and returns it. It does not write
@@ -131,7 +169,14 @@ fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
-    const b = try build(jc, alloc, t.srcs, t.path);
+    var diags = spore.Diagnostics.init(alloc);
+    defer diags.deinit();
+    const b = build(jc, alloc, t.srcs, t.path, &diags) catch |err| {
+        // Surface compilation diagnostics in the failure value so the caller
+        // sees more than just the error code.
+        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
+        return err;
+    };
     return .{ .ok = try zigcelium.makeAnyValue(spore.Module, io, wo, b.mod) };
 }
 
@@ -384,6 +429,38 @@ test "spore.run with multiple source files" {
 
     const value = try zigcelium.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 77), value);
+}
+
+test "spore.compile surfaces diagnostics in the failure value" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    defer w.deinit();
+    try w.putFile("app.sp", 0o100644, "(defn bad () missing)\n");
+    const root = try w.flush();
+
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+    const spawned = try spawn(std.testing.io, &system, rw.ro(), rw.wo(), task);
+    const res = try spawned[1].await();
+
+    // The compile op fails, marshalling the diagnostics into the err value.
+    const err_val = switch (res) {
+        .ok => return error.Unexpected,
+        .err => |v| v,
+    };
+    const fail = try zigcelium.unwrapAnyValue(PlainFailure, std.testing.io, std.testing.allocator, rw.ro(), err_val);
+    defer {
+        std.testing.allocator.free(fail.code);
+        std.testing.allocator.free(fail.message);
+        std.testing.allocator.free(fail.trace);
+    }
+    try std.testing.expectEqualStrings("CompileFailed", fail.code);
+    try std.testing.expect(std.mem.indexOf(u8, fail.message, "undefined symbol") != null);
 }
 
 test "spore.run spawns a compile child and an mvm.apply child" {

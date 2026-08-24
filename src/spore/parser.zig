@@ -1,5 +1,25 @@
 const std = @import("std");
 const ast = @import("ast.zig");
+const Diagnostics = @import("diag.zig").Diagnostics;
+
+/// ParseError is the error set returned by the parser. It is also extended
+/// with the allocator's error so OOM can propagate out of any parse function.
+pub const ParseError = std.mem.Allocator.Error || error{
+    UnexpectedEnd,
+    UnexpectedToken,
+    ExpectedSymbol,
+    InvalidSymbol,
+    UnknownPrim,
+    ExpectedPrim,
+    ExpectedString,
+    ExpectedLambda,
+    InvalidRefLength,
+    InvalidRef,
+    ExpectedRef,
+    UnterminatedString,
+    ExpectedNumber,
+    UnexpectedCommaInBody,
+};
 
 pub const Parser = struct {
     const Self = @This();
@@ -15,12 +35,16 @@ pub const Parser = struct {
         _ = self;
     }
 
-    pub fn parseStr(self: *Self, source: []const u8) !ast.AST {
+    /// parseStr parses `source` into an AST. Multiple independent errors are
+    /// collected into `diags`; the parse is not aborted by the first one, so
+    /// a single file can yield several diagnostics. Only genuine failures that
+    /// prevent further parsing (OOM) are returned as an error.
+    pub fn parseStr(self: *Self, source: []const u8, diags: *Diagnostics) ParseError!ast.AST {
         var index: usize = 0;
-        return self.parseSExpr(source, &index);
+        return self.parseSExpr(source, &index, diags);
     }
 
-    fn parseSExpr(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseSExpr(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
         var nodes = std.ArrayList(ast.AST).empty;
         defer nodes.deinit(self.allocator);
@@ -39,6 +63,7 @@ pub const Parser = struct {
             }
             self.skipWhitespace(source, index);
             if (index.* >= source.len) break;
+            const item_beg = index.*;
             // Comments are checked after whitespace so a blank line between a
             // comment and the next comment does not strand the parser on the
             // `//` (the comment itself consumes its trailing newline).
@@ -51,8 +76,14 @@ pub const Parser = struct {
                 continue;
             }
 
-            const node = try self.parseValue(source, index);
-            try nodes.append(self.allocator, node);
+            const value = self.parseValue(source, index, diags);
+            if (value) |node| {
+                try nodes.append(self.allocator, node);
+            } else |err| {
+                try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
+                self.resync(source, index);
+                if (index.* <= item_beg) break;
+            }
             self.skipHorizontalWhitespace(source, index);
             _ = self.consumeIf(source, index, ',');
         }
@@ -65,7 +96,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseValue(self: *Self, source: []const u8, index: *usize) anyerror!ast.AST {
+    fn parseValue(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         self.skipWhitespace(source, index);
         if (index.* >= source.len) return error.UnexpectedEnd;
 
@@ -77,23 +108,23 @@ pub const Parser = struct {
             // (tuple), and neither makes a Body.
             return switch (braceKind(source, index.*)) {
                 .table => blk: {
-                    const table = try self.parseTable(source, index);
+                    const table = try self.parseTable(source, index, diags);
                     break :blk .{
                         .beg = @as(u32, @intCast(start)),
                         .end = @as(u32, @intCast(index.*)),
                         .parsed = .{ .Table = table },
                     };
                 },
-                .product => self.parseProduct(source, index),
-                .body => self.parseBody(source, index),
+                .product => self.parseProduct(source, index, diags),
+                .body => self.parseBody(source, index, diags),
             };
         }
 
-        if (ch == '(') return self.parseParenSExpr(source, index);
+        if (ch == '(') return self.parseParenSExpr(source, index, diags);
 
-        if (ch == '[') return self.parseArray(source, index);
+        if (ch == '[') return self.parseArray(source, index, diags);
         if (ch == '"') {
-            const string = try self.parseString(source, index);
+            const string = try self.parseString(source, index, diags);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -101,7 +132,7 @@ pub const Parser = struct {
             };
         }
         if (ch == '@') {
-            const ref = try self.parseRef(source, index);
+            const ref = try self.parseRef(source, index, diags);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -109,7 +140,7 @@ pub const Parser = struct {
             };
         }
         if (ch == '#') {
-            const prim = try self.parsePrim(source, index);
+            const prim = try self.parsePrim(source, index, diags);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -117,7 +148,7 @@ pub const Parser = struct {
             };
         }
         if (ch == '\\') {
-            const lambda = try self.parseLambda(source, index);
+            const lambda = try self.parseLambda(source, index, diags);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -125,14 +156,14 @@ pub const Parser = struct {
             };
         }
         if (self.isNumberStart(source, index.*)) {
-            const number = try self.parseNumber(source, index);
+            const number = try self.parseNumber(source, index, diags);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
                 .parsed = .{ .Number = number },
             };
         }
-        const symbol = try self.parseSymbol(source, index);
+        const symbol = try self.parseSymbol(source, index, diags);
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -140,7 +171,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseParenSExpr(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseParenSExpr(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '(');
 
@@ -171,17 +202,24 @@ pub const Parser = struct {
             }
             self.skipWhitespace(source, index);
             if (self.consumeIf(source, index, ')')) break;
+            const item_beg = index.*;
             if (self.parseComment(source, index)) |comment_text| {
                 try nodes.append(self.allocator, .{
-                    .beg = @as(u32, @intCast(pos)),
+                    .beg = @as(u32, @intCast(index.*)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .{ .Comment = comment_text },
                 });
                 continue;
             }
 
-            const value = try self.parseValue(source, index);
-            try nodes.append(self.allocator, value);
+            const value = self.parseValue(source, index, diags);
+            if (value) |node| {
+                try nodes.append(self.allocator, node);
+            } else |err| {
+                try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
+                self.resync(source, index);
+                if (index.* <= item_beg) break;
+            }
             self.skipHorizontalWhitespace(source, index);
 
             if (self.consumeIf(source, index, ',')) {
@@ -201,7 +239,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseProduct(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseProduct(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '{');
 
@@ -220,8 +258,15 @@ pub const Parser = struct {
         }
 
         while (true) {
-            const value = try self.parseValue(source, index);
-            try nodes.append(self.allocator, value);
+            const item_beg = index.*;
+            const value = self.parseValue(source, index, diags);
+            if (value) |node| {
+                try nodes.append(self.allocator, node);
+            } else |err| {
+                try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
+                self.resync(source, index);
+                if (index.* <= item_beg) break;
+            }
             self.skipWhitespace(source, index);
 
             if (self.consumeIf(source, index, ',')) {
@@ -244,7 +289,7 @@ pub const Parser = struct {
     /// parseBody parses a `{expr...}` Body node: a sequence of expressions
     /// separated only by whitespace. Unlike a Product (tuple), a Body has no
     /// commas.
-    fn parseBody(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseBody(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '{');
 
@@ -263,8 +308,15 @@ pub const Parser = struct {
         }
 
         while (true) {
-            const value = try self.parseValue(source, index);
-            try nodes.append(self.allocator, value);
+            const item_beg = index.*;
+            const value = self.parseValue(source, index, diags);
+            if (value) |node| {
+                try nodes.append(self.allocator, node);
+            } else |err| {
+                try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
+                self.resync(source, index);
+                if (index.* <= item_beg) break;
+            }
             self.skipWhitespace(source, index);
 
             // A Body has no commas; a top-level comma would make it a Product.
@@ -281,7 +333,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseArray(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseArray(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '[');
 
@@ -300,8 +352,15 @@ pub const Parser = struct {
         }
 
         while (true) {
-            const value = try self.parseValue(source, index);
-            try nodes.append(self.allocator, value);
+            const item_beg = index.*;
+            const value = self.parseValue(source, index, diags);
+            if (value) |node| {
+                try nodes.append(self.allocator, node);
+            } else |err| {
+                try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
+                self.resync(source, index);
+                if (index.* <= item_beg) break;
+            }
             self.skipWhitespace(source, index);
 
             if (self.consumeIf(source, index, ',')) {
@@ -321,7 +380,7 @@ pub const Parser = struct {
         };
     }
 
-    fn parseTable(self: *Self, source: []const u8, index: *usize) anyerror![]ast.AST.Pair {
+    fn parseTable(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError![]ast.AST.Pair {
         try self.expectChar(source, index, '{');
 
         var entries = std.ArrayList(ast.AST.Pair).empty;
@@ -334,17 +393,28 @@ pub const Parser = struct {
         }
 
         while (true) {
-            const key = try self.parseValue(source, index);
-            self.skipWhitespace(source, index);
-            try self.expectChar(source, index, ':');
-            self.skipWhitespace(source, index);
+            const key_beg = index.*;
+            const key = self.parseValue(source, index, diags);
+            if (key) |k| {
+                self.skipWhitespace(source, index);
+                try self.expectChar(source, index, ':');
 
-            const value = try self.parseValue(source, index);
-            try entries.append(self.allocator, .{
-                .left = key,
-                .right = value,
-            });
-            self.skipWhitespace(source, index);
+                self.skipWhitespace(source, index);
+                const val_beg = index.*;
+                const value = self.parseValue(source, index, diags);
+                if (value) |v| {
+                    try entries.append(self.allocator, .{ .left = k, .right = v });
+                } else |err| {
+                    try self.record(diags, err, @intCast(val_beg), @intCast(index.*));
+                    self.resync(source, index);
+                    if (index.* <= val_beg) break;
+                }
+                self.skipWhitespace(source, index);
+            } else |err| {
+                try self.record(diags, err, @intCast(key_beg), @intCast(index.*));
+                self.resync(source, index);
+                if (index.* <= key_beg) break;
+            }
 
             if (self.consumeIf(source, index, ',')) {
                 self.skipWhitespace(source, index);
@@ -359,13 +429,15 @@ pub const Parser = struct {
         return owned;
     }
 
-    fn parseSymbol(self: *Self, source: []const u8, index: *usize) ![]const u8 {
+    fn parseSymbol(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError![]const u8 {
         _ = self;
+        _ = diags;
         return try consumeSymbol(source, index);
     }
 
-    fn parsePrim(self: *Self, source: []const u8, index: *usize) !ast.AST.Prim {
+    fn parsePrim(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.Prim {
         _ = self;
+        _ = diags;
         if (index.* >= source.len or source[index.*] != '#') return error.ExpectedPrim;
         index.* += 1;
 
@@ -388,18 +460,18 @@ pub const Parser = struct {
     /// table, the return type expression, and the body Body. The arguments
     /// are forced to a Table and the body to a Body, so an empty `{}`
     /// arguments list still parses as a table.
-    fn parseLambda(self: *Self, source: []const u8, index: *usize) !ast.AST.Lambda {
+    fn parseLambda(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.Lambda {
         if (index.* >= source.len or source[index.*] != '\\') return error.ExpectedLambda;
         index.* += 1;
 
         self.skipWhitespace(source, index);
-        const args = try self.parseLambdaArgs(source, index);
+        const args = try self.parseLambdaArgs(source, index, diags);
 
         self.skipWhitespace(source, index);
-        const ret = try self.parseValue(source, index);
+        const ret = try self.parseValue(source, index, diags);
 
         self.skipWhitespace(source, index);
-        const body = try self.parseBody(source, index);
+        const body = try self.parseBody(source, index, diags);
 
         const children = try self.allocator.alloc(ast.AST, 3);
         children[0] = args;
@@ -411,9 +483,9 @@ pub const Parser = struct {
     /// parseLambdaArgs parses the arguments table of a Lambda, always as a
     /// Table node (even when empty, where `{}` would otherwise parse as an
     /// empty Product).
-    fn parseLambdaArgs(self: *Self, source: []const u8, index: *usize) !ast.AST {
+    fn parseLambdaArgs(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
-        const pairs = try self.parseTable(source, index);
+        const pairs = try self.parseTable(source, index, diags);
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -421,16 +493,18 @@ pub const Parser = struct {
         };
     }
 
-    fn parseString(self: *Self, source: []const u8, index: *usize) ![]const u8 {
+    fn parseString(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError![]const u8 {
         _ = self;
+        _ = diags;
         const start = index.*;
         try expectQuotedString(source, index);
 
         return source[start + 1 .. index.* - 1];
     }
 
-    fn parseRef(self: *Self, source: []const u8, index: *usize) !ast.AST.Ref {
+    fn parseRef(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.Ref {
         _ = self;
+        _ = diags;
         if (index.* >= source.len or source[index.*] != '@') return error.ExpectedRef;
         index.* += 1;
 
@@ -456,8 +530,9 @@ pub const Parser = struct {
         return .{ .cid = cid };
     }
 
-    fn parseNumber(self: *Self, source: []const u8, index: *usize) ![]const u8 {
+    fn parseNumber(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError![]const u8 {
         _ = self;
+        _ = diags;
         const start = index.*;
         try consumeNumber(source, index);
         return source[start..index.*];
@@ -520,7 +595,7 @@ pub const Parser = struct {
         return true;
     }
 
-    fn expectChar(self: *Self, source: []const u8, index: *usize, ch: u8) !void {
+    fn expectChar(self: *Self, source: []const u8, index: *usize, ch: u8) ParseError!void {
         _ = self;
         if (index.* >= source.len) return error.UnexpectedEnd;
         if (source[index.*] != ch) return error.UnexpectedToken;
@@ -536,6 +611,56 @@ pub const Parser = struct {
             return index + 1 < source.len and std.ascii.isDigit(source[index + 1]);
         }
         return false;
+    }
+
+    /// record appends a Diagnostic describing `err` at the given source range.
+    /// OOM is re-raised rather than converted into a diagnostic.
+    fn record(self: *Self, diags: *Diagnostics, err: anyerror, beg: u32, end: u32) ParseError!void {
+        _ = self;
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const msg = switch (err) {
+            error.UnexpectedEnd => "unexpected end of input",
+            error.UnexpectedToken => "unexpected token",
+            error.ExpectedSymbol => "expected a symbol",
+            error.InvalidSymbol => "invalid symbol",
+            error.UnknownPrim => "unknown primitive",
+            error.ExpectedPrim => "expected a primitive",
+            error.InvalidRefLength => "invalid ref: expected 64 hex digits",
+            error.InvalidRef => "invalid ref",
+            error.ExpectedRef => "expected a ref",
+            error.ExpectedString => "expected a string",
+            error.UnterminatedString => "unterminated string",
+            error.ExpectedNumber => "expected a number",
+            error.UnexpectedCommaInBody => "unexpected comma in a body",
+            else => "parse error",
+        };
+        try diags.append(msg, beg, end);
+    }
+
+    /// resync advances `index` past the malformed remainder of a value after a
+    /// parse error, stopping at a natural resume point: a comma, the closing
+    /// delimiter at the current nesting depth, or a newline. This lets the
+    /// enclosing collection loop recover and go on to record further
+    /// independent errors in the same file.
+    fn resync(self: *Self, source: []const u8, index: *usize) void {
+        _ = self;
+        var depth: usize = 0;
+        while (index.* < source.len) : (index.* += 1) {
+            const ch = source[index.*];
+            switch (ch) {
+                '{', '[', '(' => depth += 1,
+                '}', ']', ')' => {
+                    if (depth == 0) return;
+                    depth -= 1;
+                },
+                // Whitespace and commas separate tokens at the current depth;
+                // newlines end the current line.
+                ' ', '\t', '\r', '\n', ',' => {
+                    if (depth == 0) return;
+                },
+                else => {},
+            }
+        }
     }
 };
 
@@ -624,7 +749,7 @@ fn hexNibble(ch: u8) ?u8 {
     };
 }
 
-fn consumeSymbol(source: []const u8, index: *usize) ![]const u8 {
+fn consumeSymbol(source: []const u8, index: *usize) ParseError![]const u8 {
     if (index.* >= source.len or !isSymbolStart(source[index.*])) {
         return error.ExpectedSymbol;
     }
@@ -654,7 +779,7 @@ fn isSymbolContinue(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.';
 }
 
-fn expectQuotedString(source: []const u8, index: *usize) !void {
+fn expectQuotedString(source: []const u8, index: *usize) ParseError!void {
     if (index.* >= source.len or source[index.*] != '"') return error.ExpectedString;
     index.* += 1;
 
@@ -678,7 +803,7 @@ fn expectQuotedString(source: []const u8, index: *usize) !void {
     return error.UnterminatedString;
 }
 
-fn consumeNumber(source: []const u8, index: *usize) !void {
+fn consumeNumber(source: []const u8, index: *usize) ParseError!void {
     if (index.* >= source.len) return error.ExpectedNumber;
 
     if (source[index.*] == '-' or source[index.*] == '+') {

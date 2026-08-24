@@ -44,14 +44,24 @@ const Runner = struct {
         return self.store.wo();
     }
 
-    /// compileSymbol compiles a single-file package and returns the AnyValue
-    /// for the symbol `name` in the module namespace.
-    fn compileSymbol(self: *Runner, source: []const u8, name: []const u8) !myc.AnyValue {
+    /// compileModule compiles a single-file package, writing diagnostics
+    /// into `diags`.
+    fn compileModule(self: *Runner, source: []const u8, diags: *spore.Diagnostics) !spore.Module {
         var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
         defer compiler.deinit();
 
         const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
-        const mod = try compiler.compile(self.io(), self.wo(), self.ro(), files[0..]);
+        return compiler.compile(self.io(), self.wo(), self.ro(), files[0..], diags);
+    }
+
+    /// compileSymbol compiles a single-file package and returns the AnyValue
+    /// for the symbol `name` in the module namespace, requiring the compile
+    /// to be clean (no diagnostics).
+    fn compileSymbol(self: *Runner, source: []const u8, name: []const u8) !myc.AnyValue {
+        var diags = spore.Diagnostics.init(std.testing.allocator);
+        defer diags.deinit();
+        const mod = try self.compileModule(source, &diags);
+        try std.testing.expectEqual(@as(usize, 0), diags.count());
 
         const entries = try zmyc.unmarshal([]spore.NSEntry, std.testing.allocator, self.io(), self.ro(), mod.ns);
         defer std.testing.allocator.free(entries);
@@ -229,5 +239,11 @@ test "match arms must have the same type" {
         \\(defn bad (x) (match x { 0 : 1, 1 : 256 }))
         \\
     ;
-    try std.testing.expectError(error.MatchTypeMismatch, r.compileSymbol(source, "bad"));
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    const mod = try r.compileModule(source, &diags);
+    try std.testing.expectEqual(@as(usize, 1), diags.count());
+    try std.testing.expectEqualStrings("match arm types differ", diags.items.items[0].msg);
+    // The mismatched defn is skipped, so it never reaches the namespace.
+    try std.testing.expectEqual(@as(usize, 0), mod.ns.len);
 }

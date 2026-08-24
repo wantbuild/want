@@ -47,9 +47,17 @@ test "parser table" {
     };
 
     for (cases) |case| {
-        const parsed = parser.parseStr(case.source);
+        var diags = spore.Diagnostics.init(allocator);
+        defer diags.deinit();
+        const parsed = parser.parseStr(case.source, &diags);
         switch (case.expected) {
-            .err => |expected_err| try std.testing.expectError(expected_err, parsed),
+            .err => {
+                // Recovery records the failure as a diagnostic rather than
+                // aborting the whole parse, so parseStr still returns an AST.
+                var ast = try parsed;
+                defer ast.deinit(allocator);
+                try std.testing.expect(diags.count() >= 1);
+            },
             .root_count => |expected_count| {
                 var ast = try parsed;
                 defer ast.deinit(allocator);
@@ -87,4 +95,85 @@ test "parser table" {
             },
         }
     }
+}
+
+const Allocator = std.mem.Allocator;
+
+fn parseCheckingErrors(allocator: Allocator, source: []const u8, want_errors: usize) !void {
+    var parser = spore.Parser.init(allocator);
+    defer parser.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+    const parsed = parser.parseStr(source, &diags);
+    var ast = try parsed;
+    defer ast.deinit(allocator);
+    try std.testing.expectEqual(want_errors, diags.count());
+}
+
+test "parser recovers multiple independent errors in one file" {
+    const allocator = std.testing.allocator;
+    try parseCheckingErrors(allocator, "#\n@00\nalpha.\n\"unterminated", 4);
+}
+
+test "parser recovers a bad value between two valid ones" {
+    const allocator = std.testing.allocator;
+    const source = "a @00 b";
+    var parser = spore.Parser.init(allocator);
+    defer parser.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+    var ast = try parser.parseStr(source, &diags);
+    defer ast.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.count());
+    try std.testing.expectEqualStrings("invalid ref: expected 64 hex digits", diags.items.items[0].msg);
+
+    // Both valid siblings must still have been parsed.
+    switch (ast.parsed) {
+        .SExpr => |nodes| {
+            try std.testing.expectEqual(@as(usize, 2), nodes.len);
+            try std.testing.expectEqual(.Symbol, std.meta.activeTag(nodes[0].parsed));
+            try std.testing.expectEqual(.Symbol, std.meta.activeTag(nodes[1].parsed));
+        },
+        else => return error.ExpectedSExpr,
+    }
+}
+
+test "parser recovers inside a product" {
+    const allocator = std.testing.allocator;
+    const source = "{a, @0, b}";
+    var parser = spore.Parser.init(allocator);
+    defer parser.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+    var ast = try parser.parseStr(source, &diags);
+    defer ast.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.count());
+    switch (ast.parsed) {
+        .SExpr => |root| {
+            // The bad `@0` is dropped, but `a` and `b` survive.
+            try std.testing.expectEqual(@as(usize, 1), root.len);
+            const prod = &root[0];
+            try std.testing.expectEqual(.Product, std.meta.activeTag(prod.parsed));
+            try std.testing.expectEqual(@as(usize, 2), prod.parsed.Product.len);
+        },
+        else => return error.ExpectedSExpr,
+    }
+}
+
+test "parser records a diagnostic for an unterminated string" {
+    const allocator = std.testing.allocator;
+    const source = "\"oops";
+    var parser = spore.Parser.init(allocator);
+    defer parser.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+    var ast = try parser.parseStr(source, &diags);
+    defer ast.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), diags.count());
+    try std.testing.expectEqualStrings("unterminated string", diags.items.items[0].msg);
+    // The diagnostic's range covers the offending string.
+    try std.testing.expect(diags.items.items[0].beg < diags.items.items[0].end);
 }

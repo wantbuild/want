@@ -1,5 +1,8 @@
 pub const AST = @import("ast.zig").AST;
 pub const Parser = @import("parser.zig").Parser;
+pub const ParseError = @import("parser.zig").ParseError;
+pub const Diagnostic = @import("diag.zig").Diagnostic;
+pub const Diagnostics = @import("diag.zig").Diagnostics;
 pub const VM = @import("mvm").VM;
 pub const Expr = @import("mvm").Expr;
 pub const printAst = @import("print.zig").printAst;

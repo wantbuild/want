@@ -71,7 +71,9 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 
     var builder = spore.Builder.init(allocator, srcs);
     defer builder.deinit();
-    _ = try builder.build(io, ro, wo, v.target);
+    var build_diags = spore.Diagnostics.init(allocator);
+    defer build_diags.deinit();
+    _ = try builder.build(io, ro, wo, v.target, &build_diags);
 
     const files = try entrypoint.import(io, allocator, v.target);
     defer {
@@ -89,7 +91,9 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;
     for (files) |file| {
-        var ast = try parser.parseStr(file.contents);
+        var diags = spore.Diagnostics.init(allocator);
+        defer diags.deinit();
+        var ast = try parser.parseStr(file.contents, &diags);
         defer ast.deinit(allocator);
         try spore.printAst(w, ast);
         try w.writeAll("\n");

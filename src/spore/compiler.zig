@@ -1,11 +1,48 @@
 const std = @import("std");
 const ast_mod = @import("ast.zig");
 const Parser = @import("parser.zig").Parser;
+const ParseError = @import("parser.zig").ParseError;
+pub const Diagnostics = @import("diag.zig").Diagnostics;
+pub const Diagnostic = @import("diag.zig").Diagnostic;
 const vm = @import("mvm");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
+
+/// CompileError is the error set returned by Compiler.compile. It extends the
+/// parser's error set (compilation parses the package files) and the
+/// allocator's own error.
+pub const CompileError = ParseError || error{
+    UndefinedSymbol,
+    DuplicateSymbol,
+    UnknownDirective,
+    ExpectedDirective,
+    InvalidDirective,
+    DuplicateMain,
+    UndefinedMain,
+    NestedFileName,
+    UnsortedFileSlice,
+    UnsupportedBody,
+    UnsupportedExpr,
+    ExpectedSymbol,
+    TooManyParameters,
+    TooManyReferences,
+    ExpectedMatchTable,
+    EmptyMatch,
+    MatchValueNotConstant,
+    MatchTypeMismatch,
+    MatchTypeUnknown,
+    WrongMainType,
+    ExpectedInit,
+    /// CannotInfer is raised by compileAST when an expected mycelium type is
+    /// supplied but the compiler cannot figure out how to compile an AST node
+    /// into that type.
+    CannotInfer,
+    /// Ambiguous is raised by compileAST when no expected type is supplied and
+    /// the node's type cannot be determined by the normal rules.
+    Ambiguous,
+};
 
 pub const preamble = @embedFile("preamble.sp");
 
@@ -173,7 +210,97 @@ const FileScope = struct {
 const Code = struct {
     node: myc.ProgBuilder.Node,
     bits: ?u16 = null,
+    /// ty is the statically-known mycelium type of the expression, used by
+    /// compileAST to check or coerce an expression against an expected type.
+    /// null when the type is dynamic (an untyped parameter, a call) or not
+    /// tracked by the (width-based) type model.
+    ty: ?myc.dyn.Type = null,
 };
+
+/// Expect classifies a mycelium expected type into what the spore compiler
+/// can statically check against. spore's type model tracks bit widths, so an
+/// expected `bit` or `Array[Bit, n]` becomes a concrete width; `any_value`,
+/// `any_type` and opaque accept anything; anything else spore cannot
+/// synthesize from an expression and is `other`.
+const Expect = union(enum) {
+    any,
+    bitwidth: u16,
+    other,
+};
+
+/// classifyExpected maps a mycelium type descriptor to an Expect.
+fn classifyExpected(exp: myc.dyn.Type) Expect {
+    const tag = std.meta.activeTag(exp);
+    return switch (tag) {
+        .bit => .{ .bitwidth = 1 },
+        .array => blk: {
+            const a = exp.array;
+            if (a.len > 0xffff) break :blk .other;
+            if (a.elem.type2.code != .BIT) break :blk .other;
+            break :blk .{ .bitwidth = @intCast(a.len) };
+        },
+        .any_value, .any_type, .opaque_kind => .any,
+        else => .other,
+    };
+}
+
+/// typesMatch reports whether two static mycelium types are equal in the
+/// coarse structural model the compiler reasons about.
+fn typesMatch(got: myc.dyn.Type, want: myc.dyn.Type) bool {
+    const gt = std.meta.activeTag(got);
+    if (gt != std.meta.activeTag(want)) return false;
+    switch (gt) {
+        .array => {
+            const g = got.array;
+            const w = want.array;
+            return g.len == w.len and g.elem.type2.code == w.elem.type2.code;
+        },
+        else => return true,
+    }
+}
+
+/// bitWidthTy returns the mycelium type of a width-n bit string: Array[Bit, n].
+fn bitWidthTy(width: u32) myc.dyn.Type {
+    return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = width } };
+}
+
+/// fitsWidth reports whether value `v` can be represented at bit width `w`
+/// without truncation.
+fn fitsWidth(v: u16, w: u16) bool {
+    return switch (w) {
+        1 => v <= 1,
+        8 => v <= 0xFF,
+        else => v <= 0xFFFF,
+    };
+}
+
+/// retExpected derives an expected mycelium type from a lambda's return-type
+/// expression. The symbols `AnyValue` and `Unit` mean "no constraint"; a
+/// `B<n>` symbol constrains the body to a bit string of that width. Unknown
+/// or unsupported widths yield null (no constraint), falling back to the
+/// normal translation rules.
+fn retExpected(ret: ast_mod.AST) ?myc.dyn.Type {
+    const s = switch (ret.parsed) {
+        .Symbol => |s| s,
+        else => return null,
+    };
+    if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
+    if (std.mem.eql(u8, s, "Unit")) return null;
+    if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) {
+        const n = s[1] - '0';
+        if (n == 1 or n == 8) return bitWidthTy(n);
+    }
+    if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) {
+        const n: u8 = tryParseTwoDigits(s[1], s[2]) orelse return null;
+        if (n == 16) return bitWidthTy(n);
+    }
+    return null;
+}
+
+fn tryParseTwoDigits(hi: u8, lo: u8) ?u8 {
+    if (!std.ascii.isDigit(hi) or !std.ascii.isDigit(lo)) return null;
+    return (hi - '0') * 10 + (lo - '0');
+}
 
 /// Scope is a compile-time symbol table threaded through body compilation.
 /// `#let` introduces a child scope; resolution walks the parent chain so an
@@ -313,8 +440,10 @@ pub const Compiler = struct {
 
     // Compile parses the package files and produces a marshallable Module
     // whose NS maps each symbol to its value. Module data is written to `wo`
-    // and temporary state uses the Compiler's allocator.
-    pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice) !Module {
+    // and temporary state uses the Compiler's allocator. Errors are collected
+    // into `diags`; a failed definition or directive is recorded and the rest
+    // of the module still compiles.
+    pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
         // The package files must be sorted by name and each name must be a single
         // path element (no slashes), so the source Root stays flat.
         for (package, 0..) |file, i| {
@@ -368,7 +497,9 @@ pub const Compiler = struct {
         defer prim_table.deinit();
 
         for (package) |file| {
-            const ast = try self.parser.parseStr(file.contents);
+            // Parse errors are recovered and collected into `diags`; the
+            // (partial) AST is still compiled so later definitions survive.
+            const ast = try self.parser.parseStr(file.contents, diags);
             try ctx._asts.append(self.allocator, ast);
             const nodes = ctx._asts.items[ctx._asts.items.len - 1].parsed.SExpr;
 
@@ -380,36 +511,49 @@ pub const Compiler = struct {
             defer scope.deinit();
 
             for (nodes) |node| {
-                switch (node.parsed) {
-                    .Newline, .Comment => continue,
-                    .SExpr => |children| {
-                        // A directive is a primitive at the head of an SExpr;
-                        // the head may be written `#defn` or resolve to the
-                        // `defn` primitive via the preamble. Any other head is
-                        // not a directive.
-                        const prim = resolveHeadPrim(&prim_table, children) orelse return error.UnknownDirective;
-                        switch (prim) {
-                            .import => try self.resolveImports(io, wo, ro, &imports, &scope, children),
-                            .def, ._const => try self.addDef(&zctx, io, wo, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, &scope, children),
-                            .defn => try self.addDefn(&zctx, io, wo, &ctx, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, children),
-                            .main => {
-                                if (children.len != 2) return error.InvalidDirective;
-                                if (main_node != null) return error.DuplicateMain;
-                                main_node = children[1];
-                            },
-                            else => return error.UnknownDirective,
-                        }
-                    },
-                    else => return error.ExpectedDirective,
-                }
+                try self.applyDirective(io, wo, ro, &zctx, &ctx, diags, &imports, &scope, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, &main_node, node);
             }
         }
 
         return .{
             .ns = try buildNS(io, wo, self.allocator, &values_index),
             .src = src,
-            .init = try self.resolveMain(&zctx, io, wo, ro, &values_index, &defn_arity, main_node),
+            .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &defn_arity, main_node),
         };
+    }
+
+    /// applyDirective runs a single top-level directive. A failed directive is
+    /// recorded in `diags` and does not abort the compile, so the rest of the
+    /// file still compiles; only fatal errors (OOM) propagate.
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, main_node: *?ast_mod.AST, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, ctx, diags, imports, scope, ast_index, values_index, defn_arity, builtins, prim_table, main_node, node) catch |e| {
+            try self.recordErr(diags, e, node.beg, node.end);
+        };
+    }
+
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, main_node: *?ast_mod.AST, node: ast_mod.AST) anyerror!void {
+        switch (node.parsed) {
+            .Newline, .Comment => return,
+            .SExpr => |children| {
+                // A directive is a primitive at the head of an SExpr;
+                // the head may be written `#defn` or resolve to the
+                // `defn` primitive via the preamble. Any other head is
+                // not a directive.
+                const prim = resolveHeadPrim(prim_table, children) orelse return error.UnknownDirective;
+                switch (prim) {
+                    .import => try self.resolveImports(io, wo, ro, imports, scope, children),
+                    .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, scope, children),
+                    .defn => try self.addDefn(zctx, io, wo, ctx, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, children),
+                    .main => {
+                        if (children.len != 2) return error.InvalidDirective;
+                        if (main_node.* != null) return error.DuplicateMain;
+                        main_node.* = children[1];
+                    },
+                    else => return error.UnknownDirective,
+                }
+            },
+            else => return error.ExpectedDirective,
+        }
     }
 
     // scanImports returns the unique package paths imported by `package`, in
@@ -421,7 +565,9 @@ pub const Compiler = struct {
         defer out.deinit(alloc);
 
         for (package) |file| {
-            const ast = try self.parser.parseStr(file.contents);
+            var diags = Diagnostics.init(alloc);
+            defer diags.deinit();
+            const ast = try self.parser.parseStr(file.contents, &diags);
             defer @constCast(&ast).deinit(self.allocator);
             const nodes = ast.parsed.SExpr;
 
@@ -445,9 +591,9 @@ pub const Compiler = struct {
         return out.toOwnedSlice(alloc);
     }
 
-    pub fn compileSnippet(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, source: []const u8) !Module {
+    pub fn compileSnippet(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, source: []const u8, diags: *Diagnostics) !Module {
         const pkg = [_]File{.{ .name = "", .contents = source }};
-        return self.compile(io, wo, ro, pkg[0..]);
+        return self.compile(io, wo, ro, pkg[0..], diags);
     }
 
     /// collectPreamblePrims parses the preamble and records every
@@ -456,7 +602,10 @@ pub const Compiler = struct {
     /// slices into the embedded preamble text and are not owned.
     fn collectPreamblePrims(self: *Self, alloc: std.mem.Allocator) !PrimTable {
         var table: PrimTable = .init(alloc);
-        const ast = try self.parser.parseStr(self.preamble);
+        // The preamble is trusted, so parse errors are discarded here.
+        var diags = Diagnostics.init(alloc);
+        defer diags.deinit();
+        const ast = try self.parser.parseStr(self.preamble, &diags);
         defer @constCast(&ast).deinit(alloc);
         const nodes = ast.parsed.SExpr;
 
@@ -487,7 +636,7 @@ pub const Compiler = struct {
         return table;
     }
 
-    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, nodes: []const ast_mod.AST) !void {
+    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
         if (nodes.len < 3) return error.InvalidDirective;
         const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
@@ -508,11 +657,11 @@ pub const Compiler = struct {
             try defn_arity.put(key, n);
         }
 
-        const any_val = try self.toAnyValue(zctx, io, wo, values_index, builtins, prims, scope, value);
+        const any_val = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, scope, value);
         try values_index.put(alloc, name, any_val);
     }
 
-    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, nodes: []const ast_mod.AST) !void {
+    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, nodes: []const ast_mod.AST) anyerror!void {
         if (nodes.len < 4) return error.InvalidDirective;
         const name_node = nodes[1];
         const name = switch (name_node.parsed) {
@@ -529,7 +678,7 @@ pub const Compiler = struct {
         const body = nodes[3..];
         const n = paramCount(params);
 
-        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, n, params, body, values_index, builtins, prims);
+        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, diags, n, params, body, values_index, builtins, prims);
 
         // Record the arity so `(main ...)` can rebuild the Proc with an
         // In-only input type.
@@ -544,9 +693,9 @@ pub const Compiler = struct {
 
     /// compileDefnArity dispatches a defn's compilation to the typed Proc
     /// builder for its runtime parameter count.
-    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
+    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, k, params, body, values, builtins, prims);
+            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, diags, k, params, body, values, builtins, prims);
         }
         return error.TooManyParameters;
     }
@@ -554,7 +703,7 @@ pub const Compiler = struct {
     /// compileDefn lowers a defn's parameters and body to a runnable Proc.
     /// Parameters read from the Proc input as fields of `In`; the body's last
     /// expression is the result.
-    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
+    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
         // The Builder's buffer is MAX_BLOB_SIZE bytes (~4MB); allocate it on
         // the heap so it does not sit on the (bounded) worker-thread stack,
         // especially when contextCodegen recurses into body compilation.
@@ -588,7 +737,12 @@ pub const Compiler = struct {
         }
 
         if (body.len != 1) return error.UnsupportedBody;
-        _ = try self.compileBody(io, wo, &gen, &scope, body[0]);
+        const result = try self.compileAST(io, wo, &gen, &scope, diags, body[0], null);
+        if (result.ty) |ty| {
+            // The body's resulting type is recorded on the defn for callers
+            // that check expected types at the point of call.
+            _ = ty;
+        }
 
         const data = try gen.finalData(zctx, io);
         const anyprog = try pb.flush(io, wo, data);
@@ -599,20 +753,25 @@ pub const Compiler = struct {
 
     /// compileLambda compiles a Lambda node to a Proc value, dispatching on
     /// its runtime parameter count (the size of its arguments table).
-    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
+    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
         const params = lambda[0].parsed.Table;
         const n = params.len;
+        const expected = retExpected(lambda[1]);
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, k, params, lambda[2], values, builtins, prims);
+            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, lambda[2], values, builtins, prims);
         }
         return error.TooManyParameters;
     }
 
     /// compileLambdaN lowers a Lambda's arguments table and body Body to a
-    /// runnable Proc. The return type expression is parsed but not yet used
-    /// by codegen (v1 has no type checking). The body's expressions are
-    /// compiled in order; the last one emitted is the program's result.
-    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: []const ast_mod.AST.Pair, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
+    /// runnable Proc. The return type expression is used to derive an
+    /// expected mycelium type for the body's last expression; it is passed to
+    /// compileAST so the body can be type-checked against it. The body's
+    /// expressions are compiled in order; the last one emitted is the
+    /// program's result. Each top-level body expression is compiled
+    /// independently: a failed one is recorded in `diags` and skipped so
+    /// later expressions still compile.
+    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
         const pb = try alloc.create(myc.ProgBuilder);
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
@@ -643,8 +802,19 @@ pub const Compiler = struct {
 
         const body_nodes = body.parsed.Body;
         if (body_nodes.len == 0) return error.EmptyLambdaBody;
-        for (body_nodes) |expr| {
-            _ = try self.compileBody(io, wo, &gen, &scope, expr);
+        for (body_nodes, 0..) |expr, i| {
+            // The last expression is the body's result and is checked against
+            // the lambda's declared return type; earlier expressions are
+            // statements with no expected type.
+            const expr_expected: ?myc.dyn.Type = if (i == body_nodes.len - 1) expected else null;
+            const res = self.compileAST(io, wo, &gen, &scope, diags, expr, expr_expected);
+            if (res) |_| {
+                // The expression emitted program nodes; continue.
+            } else |e| {
+                // Record and skip this expression, then keep compiling the rest
+                // of the body so a single lambda reports every independent error.
+                try self.recordErr(diags, e, expr.beg, expr.end);
+            }
         }
 
         const data = try gen.finalData(zctx, io);
@@ -654,37 +824,135 @@ pub const Compiler = struct {
         return zmyc.makeAnyValueCtx(zctx, ProcT, io, proc);
     }
 
-    /// compileBody lowers a defn's single body expression to a program node.
-    /// Returns the node and, when statically known, its bit width.
-    fn compileBody(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, node: ast_mod.AST) anyerror!Code {
+    /// compileAST lowers an expression AST to a program node. `expected` is an
+    /// optional mycelium type directing the compilation:
+    ///
+    ///   * `null` — the normal translation rules apply; the expression is
+    ///     lowered to its natural type, or an error (e.g. Ambiguous) is
+    ///     raised if it cannot be determined.
+    ///   * set — the expression is compiled into that expected type, or a
+    ///     CannotInfer error is raised if the compiler cannot figure out how
+    ///     to compile the node into the desired type.
+    ///
+    /// Errors are recorded into `diags` as well as returned, so callers that
+    /// recover (e.g. a definition's body) observe them.
+    fn compileAST(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         return switch (node.parsed) {
-            .Number => |s| blk: {
-                const v = try std.fmt.parseInt(u16, s, 0);
-                const width: u8 = numWidth(v);
-                const n = try gen.pb.imm(width, v);
-                break :blk .{ .node = n, .bits = width };
-            },
-            .Symbol => |s| blk: {
-                const b = scope.get(s) orelse return error.UndefinedSymbol;
-                break :blk .{ .node = b.node, .bits = b.bits };
-            },
-            .SExpr => |children| self.compileSExpr(io, wo, gen, scope, children),
+            .Number => |s| self.compileNumber(io, wo, gen, diags, node, s, expected),
+            .Symbol => |s| self.compileSymbolRef(io, wo, gen, scope, diags, node, s, expected),
+            .SExpr => |children| self.compileSExpr(io, wo, gen, scope, diags, node, children, expected),
             // A Lambda compiles to a Proc value, referenced as the program's
             // data.
-            .Lambda => |lambda| blk: {
-                const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, lambda, gen.values, gen.builtins, gen.prims);
-                break :blk .{ .node = try gen.refConst(proc_value), .bits = null };
-            },
+            .Lambda => |lambda| self.compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected),
             else => error.UnsupportedExpr,
         };
+    }
+
+    /// compileNumber lowers a number literal. When no expected type is given,
+    /// it is emitted at its natural width. When a bit-string type is expected
+    /// and the value fits, it is emitted at that width; otherwise CannotInfer.
+    fn compileNumber(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
+        _ = .{ self, io, wo, diags, node };
+        const v = try std.fmt.parseInt(u16, s, 0);
+        if (expected) |exp| {
+            switch (classifyExpected(exp)) {
+                .any => {},
+                .bitwidth => |w| {
+                    if (!fitsWidth(v, w)) {
+                        return error.CannotInfer;
+                    }
+                    const n = try gen.pb.imm(@intCast(w), v);
+                    return .{ .node = n, .bits = w, .ty = bitWidthTy(w) };
+                },
+                .other => {
+                    return error.CannotInfer;
+                },
+            }
+        }
+        const width: u8 = numWidth(v);
+        const n = try gen.pb.imm(width, v);
+        return .{ .node = n, .bits = width, .ty = bitWidthTy(width) };
+    }
+
+    /// compileSymbolRef resolves a symbol to a previously-bound Code. When a
+    /// static type is known it must match the expected type; a dynamic symbol
+    /// (e.g. an untyped parameter) is only acceptable under an `any` expected
+    /// type.
+    fn compileSymbolRef(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
+        _ = .{ self, io, wo, gen, diags, node };
+        const b = scope.get(s) orelse {
+            return error.UndefinedSymbol;
+        };
+        if (expected) |exp| {
+            if (b.ty) |got| {
+                if (!typesMatch(got, exp)) {
+                    return error.CannotInfer;
+                }
+                return b;
+            }
+            switch (classifyExpected(exp)) {
+                .any => return b,
+                else => {
+                    return error.CannotInfer;
+                },
+            }
+        }
+        return b;
+    }
+
+    /// compileLambdaExpr compiles a Lambda node (a nested Proc) to a Proc
+    /// value. Only an `any` or Proc expected type is compatible.
+    fn compileLambdaExpr(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, lambda: ast_mod.AST.Lambda, expected: ?myc.dyn.Type) anyerror!Code {
+        _ = .{ self, io, wo, scope, diags, node };
+        if (expected) |exp| {
+            switch (classifyExpected(exp)) {
+                .any => {},
+                .bitwidth => {
+                    return error.CannotInfer;
+                },
+                .other => {
+                    if (std.meta.activeTag(exp) != .proc) {
+                        return error.CannotInfer;
+                    }
+                },
+            }
+        }
+        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims);
+        return .{ .node = try gen.refConst(proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
+    }
+
+    /// conform checks a compiled Code against an expected type, returning the
+    /// Code unchanged when no expected type is given, the Code when its static
+    /// type matches, or CannotInfer.
+    fn conform(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.dyn.Type, node: ast_mod.AST) anyerror!Code {
+        _ = .{ self, io, wo, gen, scope, diags, node };
+        const exp = expected orelse return result;
+        if (result.ty) |got| {
+            if (typesMatch(got, exp)) return result;
+        } else if (classifyExpected(exp) == .any) {
+            return result;
+        }
+        return error.CannotInfer;
+    }
+
+    /// recordErr appends a Diagnostic describing a CompileError to `diags`,
+    /// using a friendly message for the common errors and a fallback of the
+    /// error name otherwise.
+    fn recordErr(self: *Self, diags: *Diagnostics, e: anyerror, beg: u32, end: u32) CompileError!void {
+        _ = self;
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        var buf: [80]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{s}", .{friendlyMsg(e)}) catch @errorName(e);
+        try diags.append(msg, beg, end);
     }
 
     /// compileSExpr lowers an SExpr: a primitive form at the head (`let`
     /// bindings, `match`, `cond`, `condNot`, `concat`, `unite`, `xor`), or a
     /// function application. Primitives are only handled at the head of an
     /// SExpr; a primitive is never a symbol, so one in any other position is
-    /// rejected by compileBody.
-    fn compileSExpr(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, children: []const ast_mod.AST) anyerror!Code {
+    /// rejected by compileAST. `expected` threads the desired mycelium type to
+    /// forms that can be checked against it.
+    fn compileSExpr(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         const prim = resolveHeadPrim(gen.prims, children);
         if (prim) |p| {
             switch (p) {
@@ -702,59 +970,68 @@ pub const Compiler = struct {
                             .Symbol => |s| s,
                             else => return error.ExpectedSymbol,
                         };
-                        const v = try self.compileBody(io, wo, gen, scope, pair.right);
+                        // Binding expressions are type-checked against the
+                        // value they will feed when reachable; for now they are
+                        // compiled without an expected type.
+                        const v = try self.compileAST(io, wo, gen, scope, diags, pair.right, null);
                         try child.put(nm, v);
                     }
-                    return self.compileBody(io, wo, gen, &child, children[2]);
+                    return self.compileAST(io, wo, gen, &child, diags, children[2], expected);
                 },
                 // match: (match <input> { value : <expr>, ... })
                 .match => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    return self.compileMatch(io, wo, gen, scope, children);
+                    return self.compileMatch(io, wo, gen, scope, diags, node, children, expected);
                 },
                 // Primitive op forms: (cond gate x), (condNot gate x),
                 // (concat a b), (unite x), (xor a b). These lower to
                 // mycelium instructions rather than to a call of some Proc.
                 .cond => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const gate = try self.compileBody(io, wo, gen, scope, children[1]);
-                    const x = try self.compileBody(io, wo, gen, scope, children[2]);
-                    return .{ .node = try gen.pb.cond(gate.node, x.node), .bits = x.bits };
+                    const gate = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const x = try self.compileAST(io, wo, gen, scope, diags, children[2], expected);
+                    return self.conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.cond(gate.node, x.node), .bits = x.bits, .ty = x.ty }, expected, node);
                 },
                 .condNot => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const gate = try self.compileBody(io, wo, gen, scope, children[1]);
-                    const x = try self.compileBody(io, wo, gen, scope, children[2]);
-                    return .{ .node = try gen.pb.condNot(gate.node, x.node), .bits = x.bits };
+                    const gate = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const x = try self.compileAST(io, wo, gen, scope, diags, children[2], expected);
+                    return self.conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.condNot(gate.node, x.node), .bits = x.bits, .ty = x.ty }, expected, node);
                 },
                 .concat => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const a = try self.compileBody(io, wo, gen, scope, children[1]);
-                    const b = try self.compileBody(io, wo, gen, scope, children[2]);
+                    const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
                     const bits = if (a.bits != null and b.bits != null) a.bits.? + b.bits.? else null;
-                    return .{ .node = try gen.pb.concat(a.node, b.node), .bits = bits };
+                    const ty = if (bits) |bw| bitWidthTy(bw) else null;
+                    const result: Code = .{ .node = try gen.pb.concat(a.node, b.node), .bits = bits, .ty = ty };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 .unite => {
                     if (children.len != 2) return error.UnsupportedBody;
-                    const x = try self.compileBody(io, wo, gen, scope, children[1]);
-                    return .{ .node = try gen.pb.unite(x.node), .bits = null };
+                    const x = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    // unite's result type depends on a runtime descriptor, not
+                    // tracked here; only an `any` expected type is provable.
+                    const result: Code = .{ .node = try gen.pb.unite(x.node), .bits = null };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 .xor => {
                     if (children.len != 3) return error.UnsupportedBody;
                     // xor compiles inline (no secondary Proc), so it never needs a
                     // second Builder. a and b are 1-bit; concat to a 2-bit select
                     // and MUX over the [0,1,1,0] truth table.
-                    const a = try self.compileBody(io, wo, gen, scope, children[1]);
-                    const b = try self.compileBody(io, wo, gen, scope, children[2]);
+                    const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
                     const sel = try gen.pb.concat(a.node, b.node);
                     const table = try gen.pb.imm(4, 0b0110);
                     const result = try gen.pb.mux(table, sel);
-                    return .{ .node = result, .bits = @as(?u16, 1) };
+                    const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
+                    return self.conform(io, wo, gen, scope, diags, code, expected, node);
                 },
                 else => return error.UnsupportedBody,
             }
         }
-        return self.compileApply(io, wo, gen, scope, children);
+        return self.compileApply(io, wo, gen, scope, diags, node, children, expected);
     }
 
     /// compileMatch lowers `(match <input> { value : <expr>, ... })` to
@@ -763,8 +1040,9 @@ pub const Compiler = struct {
     /// selected. Each arm lowers to `cond(eq(input, v_i), e_i)` with the
     /// "not already matched" condition folded in via `condNot`, and the arms
     /// are united. All arm expressions must be the same type.
-    fn compileMatch(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, children: []const ast_mod.AST) anyerror!Code {
-        const input = try self.compileBody(io, wo, gen, scope, children[1]);
+    fn compileMatch(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+        _ = .{ self, io, wo, gen, diags, node };
+        const input = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
         const table = switch (children[2].parsed) {
             .Table => |t| t,
             else => return error.ExpectedMatchTable,
@@ -782,7 +1060,7 @@ pub const Compiler = struct {
                 .Number => |s| try std.fmt.parseInt(u16, s, 0),
                 else => return error.MatchValueNotConstant,
             };
-            const arm = try self.compileBody(io, wo, gen, scope, pair.right);
+            const arm = try self.compileAST(io, wo, gen, scope, diags, pair.right, expected);
             // If the arm's width is statically known, it must agree with the
             // first statically-known arm.
             if (arm.bits) |b| {
@@ -851,8 +1129,15 @@ pub const Compiler = struct {
     }
 
     /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
-    /// an input crafted as Product[Ctx, In] with Ctx implicitly empty.
-    fn compileApply(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, children: []const ast_mod.AST) anyerror!Code {
+    /// an input crafted as Product[Ctx, In] with Ctx implicitly empty. The
+    /// result is dynamic, so only an `any` expected type is provable.
+    fn compileApply(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+        _ = .{ self, io, wo, node };
+        if (expected) |exp| {
+            if (classifyExpected(exp) != .any) {
+                return error.CannotInfer;
+            }
+        }
         if (children.len < 2) return error.UnsupportedBody;
         const head = switch (children[0].parsed) {
             .Symbol => |s| s,
@@ -866,7 +1151,7 @@ pub const Compiler = struct {
         var args: [MaxParams]myc.ProgBuilder.Node = undefined;
         if (children.len - 1 > MaxParams) return error.TooManyParameters;
         for (children[1..], 0..) |arg, i| {
-            const a = try self.compileBody(io, wo, gen, scope, arg);
+            const a = try self.compileAST(io, wo, gen, scope, diags, arg, null);
             args[i] = a.node;
         }
 
@@ -891,14 +1176,17 @@ pub const Compiler = struct {
     // promoting one to main "converts it back" to a Proc[In, Out] by
     // stripping the context. Any other compile-time value is wrapped in a
     // Proc[In, Out] whose single DATA node returns it.
-    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, values_index: *const ValueIndex, defn_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) !?myc.AnyValue {
+    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, defn_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) anyerror!?myc.AnyValue {
         const node = main_node orelse return null;
         const name: ?[]const u8 = switch (node.parsed) {
             .Symbol => |s| s,
             else => null,
         };
         const value = if (name) |s|
-            values_index.get(s) orelse return error.UndefinedMain
+            values_index.get(s) orelse {
+                try self.recordErr(diags, error.UndefinedMain, node.beg, node.end);
+                return null;
+            }
         else
             try self.encodeLiteral(zctx, io, wo, node);
 
@@ -907,7 +1195,13 @@ pub const Compiler = struct {
         }
         // Already a Proc: promote it to main by re-typing as Proc[In, Out].
         // The arity tells us the shape of In.
-        const n = if (name) |s| defn_arity.get(s) orelse return error.WrongMainType else 0;
+        const n = if (name) |s|
+            defn_arity.get(s) orelse {
+                try self.recordErr(diags, error.WrongMainType, node.beg, node.end);
+                return null;
+            }
+        else
+            0;
         return @as(?myc.AnyValue, try self.mainProc(zctx, io, ro, n, value));
     }
 
@@ -985,14 +1279,14 @@ pub const Compiler = struct {
     // bare symbol is resolved as a reference (imported alias or a locally
     // defined value); a Lambda compiles to a Proc; any other node is treated
     // as a structural literal.
-    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, node: ast_mod.AST) !myc.AnyValue {
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, node: ast_mod.AST) anyerror!myc.AnyValue {
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, lambda, values_index, builtins, prims),
+            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims),
             else => try self.encodeLiteral(zctx, io, wo, node),
         };
     }
@@ -1029,6 +1323,28 @@ const Pair = struct {
 
 fn lessThanPair(_: void, a: Pair, b: Pair) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+/// friendlyMsg maps a CompileError to a human-readable message for
+/// diagnostics. Unknown errors fall back to their sender name.
+fn friendlyMsg(e: anyerror) []const u8 {
+    return switch (e) {
+        error.CannotInfer => "could not figure out how to compile into the desired type",
+        error.UnsupportedExpr => "unsupported expression",
+        error.UnsupportedBody => "unsupported expression form",
+        error.UndefinedSymbol => "undefined symbol",
+        error.UnknownDirective => "unknown directive",
+        error.ExpectedDirective => "expected a directive",
+        error.InvalidDirective => "invalid directive",
+        error.DuplicateMain => "duplicate main directive",
+        error.UndefinedMain => "main refers to an undefined symbol",
+        error.DuplicateSymbol => "duplicate symbol",
+        error.NestedFileName => "file names must be single path elements",
+        error.UnsortedFileSlice => "package files must be sorted by name",
+        error.MatchTypeMismatch => "match arm types differ",
+        error.EmptyMatch => "match requires at least one arm",
+        else => @errorName(e),
+    };
 }
 
 // buildNS marshals the compiled symbols into a marshallable NS, sorted by

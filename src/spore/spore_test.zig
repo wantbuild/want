@@ -25,7 +25,7 @@ test "builder builds a simple multi-file module" {
     var builder = spore.Builder.init(allocator, &.{ wf.source() });
     defer builder.deinit();
 
-    const module = try builder.build(std.testing.io, store.ro(), store.wo(), "");
+    const module = try buildExpectClean(&builder, &store, "");
 
     // Two files, each with an info entry and one extent => 4 entries total.
     try std.testing.expectEqual(@as(u32, 4), module.src.idx.item_count);
@@ -80,7 +80,7 @@ test "builder resolves imports and references alias definitions" {
     // The main module defines B8 and Alias, referencing symbols from the
     // imported bits package (added implicitly as the Builder's last source);
     // those aliases are bumped into this Module's NS.
-    const module = try builder.build(std.testing.io, store.ro(), store.wo(), "main.sp");
+    const module = try buildExpectClean(&builder, &store, "main.sp");
     try std.testing.expectEqual(@as(usize, 2), module.ns.len);
 
     // The imported bits package was compiled and cached too.
@@ -106,5 +106,15 @@ test "builder rejects import cycles" {
     var builder = spore.Builder.init(allocator, &.{ wf.source() });
     defer builder.deinit();
 
-    try std.testing.expectError(error.ImportCycle, builder.build(std.testing.io, store.ro(), store.wo(), "a.sp"));
+    try std.testing.expectError(error.ImportCycle, buildExpectClean(&builder, &store, "a.sp"));
+}
+
+/// buildExpectClean builds `path` via `builder`, requiring that no diagnostics
+/// were produced. It owns the diagnostics buffer and returns the Module.
+fn buildExpectClean(builder: *spore.Builder, store: *stores.Mem, path: []const u8) !spore.Module {
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    const mod = try builder.build(std.testing.io, store.ro(), store.wo(), path, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    return mod;
 }

@@ -15,6 +15,7 @@ const FileSlice = compiler.FileSlice;
 
 const Module = compiler.Module;
 const Compiler = compiler.Compiler;
+const Diagnostics = compiler.Diagnostics;
 const preamble = compiler.preamble;
 const ModuleImporter = compiler.ModuleImporter;
 
@@ -198,8 +199,10 @@ pub const Builder = struct {
     // build compiles the package at `path` and returns its Module. Source files
     // come from the Builder's `srcs`, modules are marshalled into `wo`, and `ro`
     // is the read handle for the same store (used to resolve imported symbols).
-    pub fn build(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8) !Module {
-        return self.buildPath(io, ro, wo, path);
+    // When the compilation fails (diagnostics are produced), `diags` is
+    // populated with the error details and error.CompileFailed is returned.
+    pub fn build(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
+        return self.buildPath(io, ro, wo, path, diags);
     }
 
     // moduleImporter returns the single ModuleImporter callback, which looks
@@ -225,7 +228,8 @@ pub const Builder = struct {
     // buildPath builds (or returns the cached) Module for `path`, recursively
     // building any imported packages first. Paths currently being built are
     // tracked in `building` so import cycles fail instead of recursing forever.
-    fn buildPath(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8) !Module {
+    // Diagnostic details of a failed compilation are written to `diags`.
+    fn buildPath(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
         if (self.modules.get(path)) |mod| {
             return mod;
         }
@@ -247,14 +251,16 @@ pub const Builder = struct {
         defer comp.deinit();
 
         // Recursively build every imported package before compiling so that
-        // imports resolve purely as lookups during compilation.
+        // imports resolve purely as lookups during compilation. A failing
+        // import propagates its diagnostics straight up via `diags`.
         const imports = try comp.scanImports(self.allocator, file_slice);
         defer freeImportSlice(self.allocator, imports);
         for (imports) |dep| {
-            _ = try self.buildPath(io, ro, wo, dep);
+            _ = try self.buildPath(io, ro, wo, dep, diags);
         }
 
-        const mod = try comp.compile(io, wo, ro, file_slice);
+        const mod = try comp.compile(io, wo, ro, file_slice, diags);
+        if (diags.count() > 0) return error.CompileFailed;
 
         // Transfer the owned key from the in-progress set to the module cache.
         _ = self.building.remove(path);

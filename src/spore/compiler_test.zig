@@ -20,225 +20,258 @@ fn noopImport(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) 
 
 const noop_source = spore.ModuleImporter{ .data = @ptrCast(&noop_data), .func = noopImport };
 
+/// compileSource compiles a single-file package, writing diagnostics into
+/// `diags` (owned by the caller, which must keep the `store` alive).
+fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const u8) !spore.Module {
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
+    return compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], diags);
+}
+
+fn fresh() struct { store: stores.Mem, diags: spore.Diagnostics, allocator: std.mem.Allocator } {
+    const allocator = std.testing.allocator;
+    return .{
+        .store = stores.Mem.init(allocator),
+        .diags = spore.Diagnostics.init(allocator),
+        .allocator = allocator,
+    };
+}
+
+fn compileOk(source: []const u8) !struct { store: stores.Mem, diags: spore.Diagnostics, output: spore.Module } {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    errdefer store.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    errdefer diags.deinit();
+    const output = try compileSource(&store, &diags, source);
+    return .{ .store = store, .diags = diags, .output = output };
+}
+
 test "compiler empty package" {
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
     defer store.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+    const files: [0]spore.File = .{};
     var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
     defer compiler.deinit();
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], &diags);
 
-    const files: [0]spore.File = .{};
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
-
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
-test "compiler rejects literals" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
+test "compiler records an expected-directive diag for a literal at top level" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "42");
 
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "42" },
-    };
-
-    try std.testing.expectError(error.ExpectedDirective, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("expected a directive", d.diags.items.items[0].msg);
+    // The literal is not a directive, so nothing is exported.
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
 test "compiler import directive" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(import \"foo\" \"bar\")");
 
-    const files = [_]spore.File{
-        .{ .name = "test.sp", .contents = "(import \"foo\" \"bar\")" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
-
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
 test "stdlib strings compiles" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
     const files: [0]spore.File = .{};
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &d.diags);
 
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
 test "init is unset without a main directive" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def x 1)\n");
 
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(def x 1)\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expect(output.init == null);
 }
 
 test "main on a zero-parameter defn sets init to a Proc" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(main entry)\n(defn entry () 42)\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main entry)\n(defn entry () 42)\n");
     const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
 test "main on a literal wraps it in a Proc" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(main \"hello\")\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main \"hello\")\n");
     const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "main on an undefined symbol fails" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
+test "main on an undefined symbol records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main missing)\n");
 
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(main missing)\n" },
-    };
-
-    try std.testing.expectError(error.UndefinedMain, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("main refers to an undefined symbol", d.diags.items.items[0].msg);
+    try std.testing.expect(output.init == null);
 }
 
 test "main on a parameterized defn sets init to a Proc" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(main add)\n(defn add (a b) 42)\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main add)\n(defn add (a b) 42)\n");
     const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "duplicate main directive fails" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
+test "duplicate main directive records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main 1)\n(main 2)\n");
 
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(main 1)\n(main 2)\n" },
-    };
-
-    try std.testing.expectError(error.DuplicateMain, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("duplicate main directive", d.diags.items.items[0].msg);
+    try std.testing.expect(output.init != null);
 }
 
 test "defn with a let body compiles to a Proc" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(defn f () (#let {x: 42} x))\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(defn f () (#let {x: 42} x))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "defn let with an undefined symbol fails" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
+test "defn let with an undefined symbol records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(defn f () (#let {x: 42} missing))\n");
 
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(defn f () (#let {x: 42} missing))\n" },
-    };
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
+    // The defn failed, so it is not present in the module.
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
 
-    try std.testing.expectError(error.UndefinedSymbol, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+test "multi-error recovery collects independent failing defns" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags,
+        "(defn good () 42)\n" ++
+            "(defn bad1 () missing1)\n" ++
+            "(defn bad2 () missing2)\n" ++
+            "(defn bad3 () missing3)\n");
+
+    // Three independent failures plus the surviving good def.
+    try std.testing.expectEqual(@as(usize, 3), d.diags.count());
+    for (d.diags.items.items) |dg| {
+        try std.testing.expectEqualStrings("undefined symbol", dg.msg);
+    }
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "lambda body records multiple independent errors" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {missing1 missing2})\n");
+
+    // Two independent undefined-symbol errors in the same lambda body.
+    try std.testing.expectEqual(@as(usize, 2), d.diags.count());
+    for (d.diags.items.items) |dg| {
+        try std.testing.expectEqualStrings("undefined symbol", dg.msg);
+    }
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
 test "def with a lambda value compiles to a Proc" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(def f \\{} Unit {42})\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {42})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
 test "main on a lambda-defined def sets init to a Proc" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(main f)\n(def f \\{} Unit {42})\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main f)\n(def f \\{} Unit {42})\n");
     const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
 test "main on a parameterized lambda-defined def sets init to a Proc" {
-    const allocator = std.testing.allocator;
-    var store = stores.Mem.init(allocator);
-    defer store.deinit();
-    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-
-    const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(main add)\n(def add \\{a: B32, b: B32} B32 {(concat a b)})\n" },
-    };
-
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main add)\n(def add \\{a: B32, b: B32} B32 {(concat a b)})\n");
     const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
+}
+
+test "lambda return type constrains the body's expected type" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The body emits a 7 at the declared B8 width; 7 fits, so it compiles.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {7})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "lambda return type rejects an out-of-range body" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {300})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+    // The defn is recovered: the failed body is recorded but the definition
+    // still exists so the rest of the module compiles.
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "lambda return type rejects an untyped parameter body" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A lambda whose body is a parameter can't be proven to be a B8 bit
+    // string, so the expected type cannot be satisfied.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{x: AnyValue} B8 {x})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
