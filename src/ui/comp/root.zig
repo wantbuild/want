@@ -24,6 +24,7 @@ pub const KeyMap = struct {
     job_toggle_input_key: framectx.Key,
     job_toggle_output_key: framectx.Key,
     job_toggle_children_key: framectx.Key,
+    job_toggle_telemetry_key: framectx.Key,
     focus_right_key: framectx.Key,
     toggle_watchlist_chord: framectx.KeyChord,
     show_inspector_chord: framectx.KeyChord,
@@ -51,6 +52,7 @@ pub const KeyMap = struct {
             .job_toggle_input_key = .i,
             .job_toggle_output_key = .o,
             .job_toggle_children_key = .c,
+            .job_toggle_telemetry_key = .y,
             .focus_right_key = .i,
             .toggle_watchlist_chord = .{ .key = .w, .ctrl = false },
             .show_inspector_chord = .{ .key = .i, .ctrl = true },
@@ -122,7 +124,7 @@ pub const State = struct {
     palette_state: palette.State,
     repo_remote_url: ?[:0]const u8,
 
-    pub fn init(alloc: std.mem.Allocator, io: std.Io, repo: git.Repo, system: *sys.System, worktrees: []const *sys.WorkTree) !State {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, repo: git.Repo, system: *sys.System, worktrees: []const *sys.WorkTree, state_lock: *std.Io.Mutex) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd_len = try std.Io.Dir.realPath(repo.dir, io, &cwd_buf);
         const wd_path = try alloc.dupeSentinel(u8, cwd_buf[0..cwd_len], 0);
@@ -148,7 +150,7 @@ pub const State = struct {
         return .{
             .file_view = try fileview.State.init(alloc, io, worktrees),
             .inspector_state = inspector.State.init(),
-            .job_forrest_state = job.JobForrest.init(alloc, selection_base_color),
+            .job_forrest_state = job.JobForrest.init(alloc, io, state_lock, selection_base_color),
             .watchlist_state = try watchlist.State.init(alloc),
             .output_state = .{},
             .style = framectx.Style.init(),
@@ -183,6 +185,10 @@ pub const State = struct {
         if (self.repo_remote_url) |url| alloc.free(url);
     }
 
+    pub fn telemStop(self: *State) void {
+        self.job_forrest_state.telemStop();
+    }
+
     pub fn clearPalette(self: *State, alloc: std.mem.Allocator) void {
         for (self.palette_state.entries) |entry| {
             switch (entry.action) {
@@ -212,7 +218,7 @@ pub const State = struct {
                 mut_h.deinit();
             } else |_| {}
         }
-        
+
         if (handle_ptr) |ptr| {
             entries.append(alloc, .{
                 .key = .t,
@@ -236,7 +242,7 @@ pub const State = struct {
         _ = alloc;
         switch (action) {
             .launch_tool => |t| {
-                std.log.info("Action performed: launch_tool path={s} handle={*}", .{t.path, t.snapshot});
+                std.log.info("Action performed: launch_tool path={s} handle={*}", .{ t.path, t.snapshot });
                 // We do NOT free the Action here because clearPalette handles freeing all entries' actions.
             },
         }
@@ -517,6 +523,9 @@ pub const State = struct {
                 if (ctx.isKeyPressed(self.keymap.job_toggle_children_key, false)) {
                     if (shifted) self.job_forrest_state.toggleSectionAll(.children) else self.job_forrest_state.toggleSectionSelected(.children);
                 }
+                if (ctx.isKeyPressed(self.keymap.job_toggle_telemetry_key, false)) {
+                    if (shifted) self.job_forrest_state.toggleSectionAll(.telemetry) else self.job_forrest_state.toggleSectionSelected(.telemetry);
+                }
             }
 
             const show_inspector = ctx.isChordPressed(self.keymap.show_inspector_chord);
@@ -579,10 +588,10 @@ pub const State = struct {
         const right_size = right_ctx.size();
 
         const prev_sel = self.file_view.currentSelectedPath();
-        
-        // Let the file_view handle its own mouse events if needed, but for now we'll 
+
+        // Let the file_view handle its own mouse events if needed, but for now we'll
         // delegate drawing. We need to clip the whole left pane.
-        
+
         tree_ctx.beginClip(.{ .x = 0, .y = 0, .w = tree_size.x, .h = tree_size.y });
         _ = self.file_view.draw(tree_ctx);
         if (self.focus != .left) {
@@ -601,7 +610,7 @@ pub const State = struct {
             if (current_sel) |c| !std.mem.eql(u8, p, c) else true
         else
             current_sel != null;
-            
+
         if (sel_changed) {
             self.apply(alloc, io, .selection_changed);
         }
@@ -646,10 +655,10 @@ pub const State = struct {
 
 fn drawHeaderWithFps(ctx: framectx.FrameCtx, wd_path: [:0]const u8, remote_url: ?[:0]const u8) f32 {
     const line_h = ctx.lineHeight();
-    
+
     var header_buf: [1024]u8 = undefined;
     const header_text = if (remote_url) |url|
-        std.fmt.bufPrint(&header_buf, "{s} - {s}", .{wd_path, url}) catch wd_path
+        std.fmt.bufPrint(&header_buf, "{s} - {s}", .{ wd_path, url }) catch wd_path
     else
         wd_path;
 

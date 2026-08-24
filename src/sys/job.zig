@@ -65,6 +65,7 @@ pub const Job = struct {
     limits: JobLimits,
 
     log_writers: ?std.StringHashMapUnmanaged(*LogWriter) = null,
+    log_readers: ?std.StringHashMapUnmanaged(*LogReader) = null,
     log_dir_created: bool = false,
 
     pub fn init(system: *System, dir: std.Io.Dir, ro: stores.RO, task: Task, created_at: u64, limit: JobLimits) !Job {
@@ -149,6 +150,16 @@ pub const Job = struct {
                 self.system.alloc.destroy(lw);
             }
             log_writers.deinit(self.system.alloc);
+        }
+        if (self.log_readers) |*log_readers| {
+            var it = log_readers.iterator();
+            while (it.next()) |entry| {
+                const lr = entry.value_ptr.*;
+                lr.file.close(self.system.io);
+                self.system.alloc.free(lr.name);
+                self.system.alloc.destroy(lr);
+            }
+            log_readers.deinit(self.system.alloc);
         }
         for (self.children.items) |*child| {
             child.deinit();
@@ -347,6 +358,82 @@ pub const Job = struct {
         self.log_writers.?.put(alloc, name_dupe, lw) catch @panic("OOM");
         return lw;
     }
+
+    // logNames returns the names of all log streams for this job.
+    pub fn logNames(self: *Job, alloc: std.mem.Allocator) ![]const []const u8 {
+        var names = std.ArrayList([]const u8).empty;
+        errdefer {
+            for (names.items) |name| alloc.free(name);
+            names.deinit(alloc);
+        }
+
+        var log_dir = self.dir.openDir(self.system.io, "log", .{ .iterate = true }) catch |err| {
+            if (err == error.FileNotFound) return names.toOwnedSlice(alloc);
+            return err;
+        };
+        defer log_dir.close(self.system.io);
+
+        var it = log_dir.iterate();
+        while (try it.next(self.system.io)) |entry| {
+            if (entry.kind == .directory or entry.kind == .sym_link) continue;
+            const name = try alloc.dupe(u8, entry.name);
+            errdefer alloc.free(name);
+            try names.append(alloc, name);
+        }
+        return names.toOwnedSlice(alloc);
+    }
+
+    // flushLog flushes any buffered writer for the named stream, ensuring its
+    // data is readable on disk. Returns true if a writer exists for the name.
+    pub fn flushLog(self: *Job, name: []const u8) bool {
+        self.system.lock.lockSharedUncancelable(self.system.io);
+        defer self.system.lock.unlockShared(self.system.io);
+
+        if (self.log_writers) |*writers| {
+            if (writers.get(name)) |lw| {
+                lw.file_writer.flush() catch {};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // openLogReader returns a positioned reader over the given log stream,
+    // caching the open file descriptor. The returned LogReader is stateless:
+    // the caller tracks its own offset and calls readPositional.
+    pub fn openLogReader(self: *Job, name: []const u8) ?*LogReader {
+        const alloc = self.system.alloc;
+        const io = self.system.io;
+
+        self.system.lock.lockSharedUncancelable(io);
+        defer self.system.lock.unlockShared(io);
+
+        if (self.log_readers == null) {
+            self.log_readers = .{};
+        }
+
+        if (self.log_readers.?.get(name)) |lr| {
+            return lr;
+        }
+
+        const name_dupe = alloc.dupe(u8, name) catch @panic("OOM");
+        errdefer alloc.free(name_dupe);
+
+        const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
+        defer alloc.free(log_path);
+
+        const file = self.dir.openFile(io, log_path, .{ .mode = .read_only }) catch return null;
+        errdefer file.close(io);
+
+        const lr = alloc.create(LogReader) catch @panic("OOM");
+        lr.* = .{
+            .name = name_dupe,
+            .file = file,
+        };
+
+        self.log_readers.?.put(alloc, name_dupe, lr) catch @panic("OOM");
+        return lr;
+    }
 };
 
 pub const JobCtx = struct {
@@ -422,5 +509,17 @@ pub const LogWriter = struct {
 
     pub fn writer(self: *LogWriter) *std.Io.Writer {
         return &self.file_writer.interface;
+    }
+};
+
+// LogReader is a stateless positioned reader over a job log stream. It owns
+// the open file descriptor and re-exposes positional read methods; the caller
+// is responsible for tracking its own offset.
+pub const LogReader = struct {
+    name: []const u8,
+    file: std.Io.File,
+
+    pub fn readPositional(self: *LogReader, io: std.Io, buf: []u8, offset: u64) !usize {
+        return self.file.readPositional(io, &.{buf}, offset);
     }
 };

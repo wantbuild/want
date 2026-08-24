@@ -10,7 +10,7 @@ const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 const anyvalue_field_lines: usize = 4;
 const btree_branching_factor = 8;
 
-pub const IOKind = enum { input, output, children };
+pub const IOKind = enum { input, output, children, telemetry };
 
 const NodeKey = struct {
     root_id: sys.FQJobID,
@@ -21,6 +21,39 @@ const IOKey = struct {
     node: NodeKey,
     kind: IOKind,
 };
+
+// JobLog holds the UI-side state for a job's telemetry (log) view. The sys
+// LogReader is stateless (positional), so the owning offset and accumulated
+// tail live here. Log data is read on a background fiber so that the UI can
+// show a spinner instead of blocking on the read. All access is serialized
+// against the render thread via the shared state_lock (the render holds it for
+// the whole frame; the fiber acquires it around its buffer mutations).
+const JobLog = struct {
+    reader: ?*sys.LogReader = null,
+    buffer: std.ArrayListUnmanaged(u8) = .empty,
+    offset: u64 = 0,
+    running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    eof: bool = false,
+    future: ?std.Io.Future(void) = null,
+    active_name: ?[]u8 = null,
+    follow: bool = true,
+    viewport: viewport.State = .{},
+};
+
+const TelemReadCtx = struct {
+    job: *sys.Job,
+    log: *JobLog,
+    io: std.Io,
+    state_lock: *std.Io.Mutex,
+};
+
+fn telemFreeName(alloc: std.mem.Allocator, log: *JobLog) void {
+    if (log.active_name) |n| {
+        alloc.free(n);
+        log.active_name = null;
+    }
+}
 
 fn sectionDefaultExpanded(kind: IOKind) bool {
     _ = kind;
@@ -102,7 +135,7 @@ pub const JobTree = struct {
             .{ .x = content_w, .y = body_h },
         );
         var y: f32 = 0;
-        drawNodeRows(forrest, self.root_id, self.root_job, body_ctx, &y, 0, null, false);
+        drawNodeRows(forrest, io, self.root_id, self.root_job, body_ctx, &y, 0, null, false);
 
         const out_key: IOKey = .{ .node = .{ .root_id = self.root_id, .ptr = @intFromPtr(self.root_job) }, .kind = .output };
         const layout = nodeLayout(body_ctx);
@@ -127,6 +160,7 @@ pub const JobTree = struct {
 
         drawJobChildren(
             forrest,
+            io,
             self.root_id,
             self.root_job,
             tail_ctx,
@@ -149,6 +183,8 @@ const RootTreeMap = ordered.BTreeMap(sys.FQJobID, JobTree, compareFQJobIDs, btre
 
 pub const JobForrest = struct {
     alloc: std.mem.Allocator,
+    io: std.Io,
+    state_lock: *std.Io.Mutex,
     selection_color: framectx.U32,
     roots: RootTreeMap,
     cursor: ?sys.FQJobID = null,
@@ -156,6 +192,7 @@ pub const JobForrest = struct {
     io_state: std.AutoHashMapUnmanaged(IOKey, bool) = .{},
     viewport_state: viewport.State = .{},
     children_viewports: std.AutoHashMapUnmanaged(NodeKey, viewport.State) = .{},
+    log_states: std.AutoHashMapUnmanaged(NodeKey, *JobLog) = .{},
     prev_max_created_at: ?u64 = null,
 
     pub const Action = enum {
@@ -166,9 +203,11 @@ pub const JobForrest = struct {
         cursor_toggle,
     };
 
-    pub fn init(alloc: std.mem.Allocator, selection_color: framectx.U32) JobForrest {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, state_lock: *std.Io.Mutex, selection_color: framectx.U32) JobForrest {
         return .{
             .alloc = alloc,
+            .io = io,
+            .state_lock = state_lock,
             .selection_color = selection_color,
             .roots = RootTreeMap.init(alloc),
             .cursor = null,
@@ -176,15 +215,24 @@ pub const JobForrest = struct {
             .io_state = .{},
             .viewport_state = .{},
             .children_viewports = .{},
+            .log_states = .{},
         };
     }
 
     pub fn deinit(self: *JobForrest, alloc: std.mem.Allocator) void {
         _ = alloc;
+        self.telemStopAll();
         self.roots.deinit();
         self.expanded.deinit(self.alloc);
         self.io_state.deinit(self.alloc);
         self.children_viewports.deinit(self.alloc);
+        var lit = self.log_states.iterator();
+        while (lit.next()) |entry| {
+            telemFreeName(self.alloc, entry.value_ptr.*);
+            entry.value_ptr.*.buffer.deinit(self.alloc);
+            self.alloc.destroy(entry.value_ptr.*);
+        }
+        self.log_states.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -199,6 +247,25 @@ pub const JobForrest = struct {
         for (ids) |id| {
             const root_job = system.getRootJob(id) catch continue;
             next.put(id, .{ .root_id = id, .root_job = root_job }) catch return;
+        }
+
+        // Prune telemetry state for roots that no longer exist, joining any
+        // in-flight read fibers before the underlying jobs go away.
+        var dead = std.ArrayList(NodeKey).empty;
+        defer dead.deinit(self.alloc);
+        var lit = self.log_states.iterator();
+        while (lit.next()) |entry| {
+            if (next.get(entry.key_ptr.root_id) == null) {
+                dead.append(self.alloc, entry.key_ptr.*) catch return;
+            }
+        }
+        for (dead.items) |nk| {
+            const log = self.log_states.get(nk) orelse continue;
+            telemJoin(self, log);
+            telemFreeName(self.alloc, log);
+            log.buffer.deinit(self.alloc);
+            self.alloc.destroy(log);
+            _ = self.log_states.remove(nk);
         }
 
         self.roots.deinit();
@@ -405,6 +472,26 @@ pub const JobForrest = struct {
         return self.children_viewports.getPtr(key).?;
     }
 
+    fn logState(self: *JobForrest, key: NodeKey) *JobLog {
+        if (self.log_states.getPtr(key)) |v| return v.*;
+        const l = self.alloc.create(JobLog) catch @panic("OOM");
+        l.* = .{};
+        self.log_states.put(self.alloc, key, l) catch @panic("OOM");
+        return self.log_states.getPtr(key).?.*;
+    }
+
+    // telemStopAll joins and tears down all telemetry read fibers.
+    fn telemStopAll(self: *JobForrest) void {
+        var it = self.log_states.iterator();
+        while (it.next()) |entry| {
+            telemJoin(self, entry.value_ptr.*);
+        }
+    }
+
+    pub fn telemStop(self: *JobForrest) void {
+        self.telemStopAll();
+    }
+
     fn orderedRootIDs(self: *const JobForrest) ![]sys.FQJobID {
         var out = std.ArrayList(sys.FQJobID).empty;
         defer out.deinit(self.alloc);
@@ -438,10 +525,16 @@ fn nodeHeight(forrest: *const JobForrest, root_id: sys.FQJobID, job: *const sys.
             total += childrenViewportHeight(ctx);
         }
     }
+    const telem_key: IOKey = .{ .node = .{ .root_id = root_id, .ptr = @intFromPtr(job) }, .kind = .telemetry };
+    total += line_h;
+    if (forrest.ioExpanded(telem_key, sectionDefaultExpanded(.telemetry))) {
+        total += line_h; // tab bar
+        total += childrenViewportHeight(ctx);
+    }
     return total;
 }
 
-fn drawNodeRows(forrest: *JobForrest, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize, job_id: ?sys.JobID, show_children_section: bool) void {
+fn drawNodeRows(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize, job_id: ?sys.JobID, show_children_section: bool) void {
     const size = ctx.size();
     if (size.x <= 0 or size.y <= 0 or y.* >= size.y) return;
 
@@ -476,8 +569,10 @@ fn drawNodeRows(forrest: *JobForrest, root_id: sys.FQJobID, job: *const sys.Job,
     drawJobIO(forrest, ctx, io_x, y, io_w, "input", in_key, info.task.input, sectionDefaultExpanded(.input));
 
     if (show_children_section) {
-        drawJobChildren(forrest, root_id, job, ctx, y, io_x, io_w, depth, expanded);
+        drawJobChildren(forrest, io, root_id, job, ctx, y, io_x, io_w, depth, expanded);
     }
+
+    drawJobTelemetry(forrest, root_id, @constCast(job), ctx, y, io_x, io_w);
 }
 
 pub const Output = struct {
@@ -543,7 +638,7 @@ fn drawJobIO(forrest: *JobForrest, ctx: framectx.FrameCtx, x: f32, y: *f32, widt
     }
 }
 
-fn drawJobChildren(forrest: *JobForrest, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, x: f32, width: f32, depth: usize, expanded: bool) void {
+fn drawJobChildren(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, x: f32, width: f32, depth: usize, expanded: bool) void {
     const line_h = ctx.lineHeight();
     const key_node: NodeKey = .{ .root_id = root_id, .ptr = @intFromPtr(job) };
     const key: IOKey = .{ .node = key_node, .kind = .children };
@@ -594,6 +689,7 @@ fn drawJobChildren(forrest: *JobForrest, root_id: sys.FQJobID, job: *const sys.J
             var child_local_y = inner_y - viewport_region.y;
             drawNodeRows(
                 forrest,
+                io,
                 root_id,
                 child,
                 ctx.transform(.{ .x = label_x, .y = viewport_region.y }),
@@ -608,6 +704,275 @@ fn drawJobChildren(forrest: *JobForrest, root_id: sys.FQJobID, job: *const sys.J
     vps.endClip();
 
     y.* += viewport_h;
+}
+
+const telem_max_buffer = 128 * 1024;
+const telem_read_chunk = 4096;
+
+// telemReadLoop is the background fiber driving a single log stream. It reads
+// positionally from the sys LogReader and appends into the JobLog tail buffer.
+// It runs on an event-loop worker thread, serialized against the render thread
+// via the shared state_lock.
+fn telemReadLoop(ctx: *TelemReadCtx) void {
+    const log = ctx.log;
+    const job = ctx.job;
+    const io = ctx.io;
+    defer {
+        log.running.store(false, .release);
+        job.system.alloc.destroy(ctx);
+    }
+
+    var buf: [telem_read_chunk]u8 = undefined;
+    while (true) {
+        if (log.stop.load(.acquire)) break;
+
+        // The render thread holds state_lock for the whole frame, so acquiring
+        // it here makes our buffer access mutually exclusive with drawing.
+        // Use tryLock (plus a yield) rather than a blocking lock so the fiber
+        // never blocks indefinitely on the render thread's lock: this keeps
+        // telemJoin deadlock-safe even when called while the lock is held.
+        if (!ctx.state_lock.tryLock()) {
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+            continue;
+        }
+
+        const reader = log.reader orelse {
+            ctx.state_lock.unlock(io);
+            break;
+        };
+        const n = reader.readPositional(io, &buf, log.offset) catch {
+            ctx.state_lock.unlock(io);
+            break;
+        };
+        if (n > 0) {
+            telemAppend(log, job.system.alloc, buf[0..n]);
+            ctx.state_lock.unlock(io);
+            // Let the render thread draw with the latest data.
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+            continue;
+        }
+
+        // No new data right now.
+        if (telemJobDone(job)) {
+            _ = job.flushLog(reader.name);
+            const t = reader.readPositional(io, &buf, log.offset) catch {
+                ctx.state_lock.unlock(io);
+                break;
+            };
+            if (t > 0) telemAppend(log, job.system.alloc, buf[0..t]);
+            log.eof = true;
+        }
+        ctx.state_lock.unlock(io);
+
+        if (log.eof) break;
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(1), .awake) catch break;
+    }
+}
+
+fn telemJobDone(job: *sys.Job) bool {
+    const info = job.info() catch return false;
+    return switch (info.state) {
+        .running => false,
+        .done => true,
+    };
+}
+
+// Append a chunk read by the background fiber under state_lock. The buffer is
+// pre-reserved to telem_max_buffer on the render thread, so telemAppend only
+// ever shifts in place and never grows the allocation; the reserved capacity
+// bounds any single append within its limit.
+fn telemAppend(log: *JobLog, alloc: std.mem.Allocator, data_: []const u8) void {
+    if (data_.len == 0) return;
+
+    const keep_cap = telem_max_buffer;
+    const data: []const u8 = if (data_.len > keep_cap) data_[data_.len - keep_cap ..] else data_;
+
+    if (log.buffer.items.len + data.len > keep_cap) {
+        const excess = log.buffer.items.len + data.len - keep_cap;
+        const trim = @min(excess, log.buffer.items.len);
+        const keep = log.buffer.items.len - trim;
+        std.mem.copyForwards(u8, log.buffer.items[0..keep], log.buffer.items[trim..]);
+        log.buffer.items.len = keep;
+    }
+
+    log.buffer.appendSlice(alloc, data) catch return;
+    log.offset += data.len;
+}
+
+// telemJoin stops and joins a job's telemetry read fiber, if any.
+fn telemJoin(forrest: *JobForrest, log: *JobLog) void {
+    if (log.future) |*fut| {
+        log.stop.store(true, .release);
+        _ = fut.cancel(forrest.io);
+        fut.await(forrest.io);
+    }
+    log.future = null;
+    log.running.store(false, .release);
+}
+
+// telemSwitch stops any in-flight fiber, then starts a fresh one reading from
+// the given log stream from offset 0.
+fn telemSwitch(log: *JobLog, forrest: *JobForrest, job: *sys.Job, name: []const u8) void {
+    telemJoin(forrest, log);
+    telemFreeName(forrest.alloc, log);
+    // Reserve the full cap up front on the render thread so the background
+    // fiber (which runs on an event-loop worker thread) never allocates,
+    // avoiding a heap race with the render thread's own allocations.
+    log.buffer.ensureTotalCapacity(forrest.alloc, telem_max_buffer) catch @panic("OOM");
+    log.buffer.clearRetainingCapacity();
+    log.offset = 0;
+    log.eof = false;
+    log.follow = true;
+    log.stop.store(false, .release);
+    log.reader = job.openLogReader(name) orelse return; // retried next frame
+
+    const ctx = forrest.alloc.create(TelemReadCtx) catch @panic("OOM");
+    ctx.* = .{ .job = job, .log = log, .io = forrest.io, .state_lock = forrest.state_lock };
+    log.active_name = forrest.alloc.dupe(u8, name) catch @panic("OOM");
+    log.running.store(true, .release);
+    log.future = std.Io.async(forrest.io, telemReadLoop, .{ctx});
+}
+
+fn drawJobTelemetry(forrest: *JobForrest, root_id: sys.FQJobID, job: *sys.Job, ctx: framectx.FrameCtx, y: *f32, x: f32, width: f32) void {
+    const line_h = ctx.lineHeight();
+    const node_key: NodeKey = .{ .root_id = root_id, .ptr = @intFromPtr(job) };
+    const key: IOKey = .{ .node = node_key, .kind = .telemetry };
+    const disclosure_w = disclosureWidth(ctx);
+    const icon_gap = @max(ctx.fontSize() * 0.4, 8.0);
+    const label_x = x + disclosure_w + icon_gap;
+
+    const region = framectx.Region{ .x = x, .y = y.*, .w = width, .h = line_h };
+    if (ctx.mouseIn(region)) {
+        forrest.toggleIO(key, sectionDefaultExpanded(.telemetry));
+    }
+
+    const section_open = forrest.ioExpanded(key, sectionDefaultExpanded(.telemetry));
+    drawDisclosureArrow(ctx, x, y.*, section_open, ctx.color(framectx.Col.Text), ctx.fontSize() * 0.2);
+    ctx.textEx(label_x, y.*, "telemetry");
+    y.* += line_h;
+
+    if (!section_open) return;
+
+    const log = forrest.logState(node_key);
+
+    var names: ?[]const []const u8 = null;
+    defer if (names) |ns| {
+        for (ns) |nm| forrest.alloc.free(nm);
+        forrest.alloc.free(ns);
+    };
+    names = job.logNames(forrest.alloc) catch null;
+    const all_names = names orelse &[_][]const u8{};
+
+    // Tab bar
+    const tab_h = line_h;
+    const tab_y = y.*;
+    y.* += tab_h;
+
+    if (all_names.len > 0) {
+        // Map the active tab name onto the current set of names; pick the first
+        // if the stored active tab is no longer present.
+        var active_name: []const u8 = all_names[0];
+        if (log.active_name) |at| {
+            for (all_names) |n| {
+                if (std.mem.eql(u8, n, at)) {
+                    active_name = n;
+                    break;
+                }
+            }
+        }
+        const still_active = if (log.active_name) |at| std.mem.eql(u8, at, active_name) else false;
+        if (!still_active) {
+            // First time (or stream changed externally): start reading.
+            telemSwitch(log, forrest, job, active_name);
+        }
+
+        // Draw tabs
+        var tab_x = label_x;
+        for (all_names) |n| {
+            const is_active = std.mem.eql(u8, n, active_name);
+            const w = ctx.textSize(n).x + ctx.fontSize();
+            const tab_region = framectx.Region{ .x = tab_x, .y = tab_y, .w = w, .h = tab_h };
+            ctx.rectFilled(tab_x, tab_y, w, tab_h, if (is_active) ctx.color(framectx.Col.Header) else ctx.color(framectx.Col.ChildBg));
+            ctx.textEx(tab_x + ctx.fontSize() * 0.5, tab_y, n);
+            if (!is_active and ctx.mouseIn(tab_region)) {
+                telemSwitch(log, forrest, job, n);
+            }
+            tab_x += w;
+        }
+    }
+
+    // Content viewport
+    const viewport_h = childrenViewportHeight(ctx);
+    const viewport_region = framectx.Region{ .x = label_x, .y = y.*, .w = @max(1, x + width - label_x), .h = viewport_h };
+    const backdrop_pad: f32 = 4;
+    ctx.rectFilled(viewport_region.x - backdrop_pad, viewport_region.y - 1, viewport_region.w + backdrop_pad * 2, viewport_region.h + 2, ctx.color(framectx.Col.ChildBg));
+
+    if (all_names.len > 0) {
+        telemDrawContent(log, ctx, viewport_region, line_h);
+    } else {
+        ctx.textEx(viewport_region.x, viewport_region.y, "<no logs>");
+    }
+    y.* += viewport_h;
+}
+
+fn telemDrawContent(log: *JobLog, ctx: framectx.FrameCtx, region: framectx.Region, line_h: f32) void {
+    // The render thread holds state_lock for the whole frame, which is the same
+    // lock the read fiber acquires before mutating the buffer, so `data` is
+    // stable for the entire draw.
+    const data = log.buffer.items;
+    var line_count: usize = if (data.len > 0) 1 else 0;
+    for (data) |b| {
+        if (b == '\n') line_count += 1;
+    }
+    const content_h = @as(f32, @floatFromInt(line_count)) * line_h;
+
+    var vps = log.viewport.begin(ctx, region, content_h);
+    const wheel = ctx.mouseWheelY();
+    if (wheel != 0 and ctx.mouseOver(region)) {
+        if (wheel > 0) log.follow = false; // scrolled up: stop following
+        if (wheel < 0) log.follow = true;
+    }
+    _ = vps.consumeWheel(line_h * 2);
+    vps.tick();
+    if (log.follow) {
+        log.viewport.offset_y = vps.max_scroll;
+        log.viewport.velocity_y = 0;
+    }
+
+    vps.beginClip();
+    const sub_ctx = ctx.transform(.{ .x = region.x, .y = region.y });
+    var draw_y: f32 = -vps.offsetY();
+
+    // `data` is stable for the entire draw: the read fiber can only append
+    // while holding state_lock, which the render thread holds for this frame.
+    var line_start: usize = 0;
+    while (line_start < data.len) {
+        if (draw_y > region.h) break;
+        const line_end = std.mem.indexOfScalarPos(u8, data, line_start, '\n') orelse data.len;
+        if (draw_y + line_h >= 0) {
+            sub_ctx.textEx(0, draw_y, data[line_start..line_end]);
+        }
+        if (line_end < data.len) {
+            line_start = line_end + 1;
+        } else {
+            line_start = line_end;
+        }
+        draw_y += line_h;
+    }
+
+    if (log.running.load(.acquire)) {
+        const glyph = telemSpinnerGlyph(ctx);
+        sub_ctx.textEx(0, @max(0, draw_y), glyph);
+    }
+
+    vps.endClip();
+}
+
+const telem_spinner = [_][]const u8{ "|", "/", "-", "\\" };
+
+fn telemSpinnerGlyph(ctx: framectx.FrameCtx) []const u8 {
+    const idx = @as(usize, @intFromFloat(@mod(ctx.time * 8.0, @as(f64, @floatFromInt(telem_spinner.len)))));
+    return telem_spinner[idx];
 }
 
 fn childrenViewportHeight(ctx: framectx.FrameCtx) f32 {

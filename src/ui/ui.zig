@@ -13,7 +13,7 @@ pub const State = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
     root_state: root.State,
-    state_lock: std.Io.Mutex,
+    state_lock: *std.Io.Mutex,
     update_futures: []std.Io.Future(void),
     stop_updates: std.atomic.Value(bool),
 };
@@ -42,12 +42,16 @@ pub const UI = struct {
 
         var wts = try alloc.alloc(*WorkTree, git_wts.len);
         errdefer alloc.free(wts);
-        
+
         for (git_wts, 0..) |gwt, i| {
             wts[i] = try system.addDir(gwt.dir);
         }
 
-        const root_state = root.State.init(alloc, io, repo, system, wts) catch |err| {
+        const state_lock = try alloc.create(std.Io.Mutex);
+        errdefer alloc.destroy(state_lock);
+        state_lock.* = .init;
+
+        const root_state = root.State.init(alloc, io, repo, system, wts, state_lock) catch |err| {
             std.log.warn("failed to init root: {}", .{err});
             return error.RootFailed;
         };
@@ -59,11 +63,11 @@ pub const UI = struct {
             .alloc = alloc,
             .io = io,
             .root_state = root_state,
-            .state_lock = .init,
+            .state_lock = state_lock,
             .update_futures = &.{},
             .stop_updates = .init(false),
         };
-        
+
         for (wts) |wt| {
             if (wt.view(io, null)) |snap| {
                 if (snap.exportFS(alloc)) |fs| {
@@ -87,10 +91,15 @@ pub const UI = struct {
         }
         self.state.alloc.free(self.state.update_futures);
 
-        self.state.state_lock.lockUncancelable(self.state.io);
-        defer self.state.state_lock.unlock(self.state.io);
+        // Join any telemetry read fibers before taking the lock, so the join
+        // (which awaits a worker-thread fiber) never happens while holding it.
+        self.state.root_state.telemStop();
+
+        self.state.state_lock.*.lockUncancelable(self.state.io);
         self.state.root_state.deinit(self.state.alloc);
         self.state.alloc.free(self.state.worktrees);
+        self.state.state_lock.*.unlock(self.state.io);
+        self.state.alloc.destroy(self.state.state_lock);
     }
 
     pub fn run(self: *UI) void {
@@ -127,9 +136,9 @@ pub const UI = struct {
             rl.beginDrawing();
             rl.clearBackground(rl.Color.init(26, 26, 26, 255));
 
-            self.state.state_lock.lockUncancelable(self.state.io);
+            self.state.state_lock.*.lockUncancelable(self.state.io);
             self.state.root_state.render(self.state.alloc, self.state.io);
-            self.state.state_lock.unlock(self.state.io);
+            self.state.state_lock.*.unlock(self.state.io);
 
             rl.endDrawing();
         }
@@ -161,9 +170,9 @@ pub const UI = struct {
 
             const fs = snap.exportFS(self.state.alloc) catch continue;
 
-            self.state.state_lock.lockUncancelable(self.state.io);
+            self.state.state_lock.*.lockUncancelable(self.state.io);
             self.state.root_state.apply(self.state.alloc, self.state.io, .{ .update_fs = .{ .wt = wt, .fs = fs } });
-            self.state.state_lock.unlock(self.state.io);
+            self.state.state_lock.*.unlock(self.state.io);
         }
     }
 };

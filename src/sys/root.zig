@@ -9,6 +9,7 @@ pub const JobCtx = @import("job.zig").JobCtx;
 pub const Result = @import("job.zig").Result;
 pub const Pipeline = @import("pipeline.zig").Pipeline;
 pub const JobID = @import("job.zig").JobID;
+pub const LogReader = @import("job.zig").LogReader;
 pub const FQJobID = @import("sys.zig").FQJobID;
 pub const Post = @import("sys.zig").Port;
 
