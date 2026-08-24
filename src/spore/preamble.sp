@@ -41,6 +41,9 @@
 
 (def Byte (#Array #Bit 8))
 (def String (#List Byte))
+(def Unit (Product))
+
+// (def Maybe (#macro {elem} (Sum elem Unit)))
 
 // TYPES END
 

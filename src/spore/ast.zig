@@ -94,7 +94,9 @@ pub const AST = struct {
         Bit,
         Lazy,
         Proc,
+
         lazy,
+        macro,
     };
 
     /// primFromName resolves a symbol's text to its primitive, or null when

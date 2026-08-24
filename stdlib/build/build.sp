@@ -1,13 +1,14 @@
-
-// TODO move these into Spore standard library.
-(def NSEntry (Product String AnyValue))
-(def NS (List NSEntry)
+(import "ns")
 
 /// Build context, a namespace of resources.
-(def Ctx NS)
+(def Ctx ns.NS)
+
+(def Dep (Lazy Module))
 
 // ModuleConfig is the parsed contents of the WANT file.
 (def ModuleConfig (#Struct {
+    ignore: (List String),
+    deps : (List (Product String Dep)),
 })
 
 // Module is the type of Modules in want.
@@ -22,3 +23,5 @@
 (defn buildModule {modcfg: ModuleConfig, fs : FS} Module
   ()
 )
+
+(

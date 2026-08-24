@@ -22,11 +22,17 @@
     env: (List String),
     mounts: (List MountSrc),
 }))
+
 (def Mount (#Struct {
     dst: String,
     src: MountSrc,
 }))
+
 (def MountSrc (#TaggedUnion {
     hostRO: String,
     hostRW: String,
 }))
+
+(def FilePort (Port Bytes Bytes Bytes Bytes))
+
+(def stdin \{ctx: Ctx} FilePort)

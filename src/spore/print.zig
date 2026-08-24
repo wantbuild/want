@@ -73,6 +73,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             .Lazy => try writer.writeAll("#Lazy"),
             .Proc => try writer.writeAll("#Proc"),
             .lazy => try writer.writeAll("#lazy"),
+            .macro => try writer.writeAll("#macro"),
         },
         .Symbol => |symbol| try writer.writeAll(symbol),
         .Lambda => |children| {
