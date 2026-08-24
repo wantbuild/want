@@ -1,21 +1,47 @@
 // Standard preamble for spore compilations.
 // Defines built-in symbols available in every spore program.
 
+// Directives
+(def def #def)
+(def defn #defn)
+(def import #import)
+(def main #main)
+
+// Body forms
+(def let #let)
+(def match #match)
+(def cond #cond)
+(def condNot #condNot)
+(def concat #concat)
+(def unite #unite)
+(def xor #xor)
+
+// Core primitives
+(def eval #eval)
+(def apply #apply)
+(def const #const)
+(def interact #interact)
+(def post #post)
+(def load #load)
+(def proc #proc)
+
 // TYPES BEGIN
-(def List !List)
-(def Array !Array)
-(def Product !Product)
-(def Sum !Sum)
+(def List #List)
+(def Array #Array)
+(def Product #Product)
+(def Sum #Sum)
+(def Distinct #Distinct)
+(def Bit #Bit)
 
 /// Lazy defines a Lazy type
-(def Lazy !Lazy)
+(def Lazy #Lazy)
 
 /// Proc defines a Proc type
-(def Proc !Proc)
+(def Proc #Proc)
 
-(def Byte (!Array Bit 8))
-(def String (!List Byte))
+(def Byte (#Array #Bit 8))
+(def String (#List Byte))
 
 // TYPES END
 
-(def lazy !lazy)
+(def lazy #lazy)

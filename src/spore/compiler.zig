@@ -130,6 +130,11 @@ const ValueIndex = std.HashMapUnmanaged(
     std.hash_map.default_max_load_percentage,
 );
 
+/// PrimTable maps a symbol's name to the primitive it resolves to, as
+/// declared by the preamble's `(def X #prim)` directives. The compiler uses it
+/// to resolve Symbols to primitives at compile time.
+const PrimTable = std.StringHashMap(ast_mod.AST.Prim);
+
 // ImportMap holds the Modules a single file imports from, keyed by package
 // path. Imports only pollute the namespace of the file that declares them.
 const ImportMap = std.StringHashMap(Module);
@@ -171,7 +176,7 @@ const Code = struct {
 };
 
 /// Scope is a compile-time symbol table threaded through body compilation.
-/// `!let` introduces a child scope; resolution walks the parent chain so an
+/// `#let` introduces a child scope; resolution walks the parent chain so an
 /// inner name shadows an outer one naturally.
 const Scope = struct {
     allocator: std.mem.Allocator,
@@ -239,13 +244,19 @@ const Gen = struct {
     pb: *myc.ProgBuilder,
     values: *const ValueIndex,
     builtins: *const ValueIndex,
+    /// prims resolves Symbols to primitives at compile time. It is only
+    /// consulted for the head of an SExpr; a primitive is never a symbol.
+    prims: *const PrimTable,
+    /// zctx caches runtime-derived mycelium type descriptors, needed to
+    /// compile a Lambda (a nested Proc) to a value.
+    zctx: *zmyc.Ctx,
     /// data holds a single referenced Proc value, emitted as the program's
     /// data and read back via the DATA node.
     data: ?myc.AnyValue = null,
     data_node: ?myc.ProgBuilder.Node = null,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex) Gen {
-        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins };
+    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, zctx: *zmyc.Ctx) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .zctx = zctx };
     }
 
     fn deinit(self: *Gen) void {
@@ -350,6 +361,12 @@ pub const Compiler = struct {
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
 
+        // prim_table resolves Symbols to primitives at compile time, built
+        // from the preamble's `(def X #prim)` declarations. Keys are slices
+        // into the embedded preamble text, so they are not owned.
+        var prim_table = try self.collectPreamblePrims(self.allocator);
+        defer prim_table.deinit();
+
         for (package) |file| {
             const ast = try self.parser.parseStr(file.contents);
             try ctx._asts.append(self.allocator, ast);
@@ -366,20 +383,21 @@ pub const Compiler = struct {
                 switch (node.parsed) {
                     .Newline, .Comment => continue,
                     .SExpr => |children| {
-                        if (isImport(children)) {
-                            try self.resolveImports(io, wo, ro, &imports, &scope, children);
-                            continue;
-                        }
-                        if (children.len < 2) return error.InvalidDirective;
-                        if (isDef(children)) {
-                            try self.addDef(&zctx, io, wo, self.allocator, &ast_index, &values_index, &scope, children);
-                        } else if (isDefn(children)) {
-                            try self.addDefn(&zctx, io, wo, &ctx, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, children);
-                        } else if (isMain(children)) {
-                            if (main_node != null) return error.DuplicateMain;
-                            main_node = children[1];
-                        } else {
-                            return error.UnknownDirective;
+                        // A directive is a primitive at the head of an SExpr;
+                        // the head may be written `#defn` or resolve to the
+                        // `defn` primitive via the preamble. Any other head is
+                        // not a directive.
+                        const prim = resolveHeadPrim(&prim_table, children) orelse return error.UnknownDirective;
+                        switch (prim) {
+                            .import => try self.resolveImports(io, wo, ro, &imports, &scope, children),
+                            .def, ._const => try self.addDef(&zctx, io, wo, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, &scope, children),
+                            .defn => try self.addDefn(&zctx, io, wo, &ctx, self.allocator, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, children),
+                            .main => {
+                                if (children.len != 2) return error.InvalidDirective;
+                                if (main_node != null) return error.DuplicateMain;
+                                main_node = children[1];
+                            },
+                            else => return error.UnknownDirective,
                         }
                     },
                     else => return error.ExpectedDirective,
@@ -432,29 +450,75 @@ pub const Compiler = struct {
         return self.compile(io, wo, ro, pkg[0..]);
     }
 
-    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, scope: *const FileScope, nodes: []const ast_mod.AST) !void {
+    /// collectPreamblePrims parses the preamble and records every
+    /// `(def X #prim)` declaration as X -> prim, so the compiler can resolve
+    /// Symbols to primitives at compile time. The returned map's keys are
+    /// slices into the embedded preamble text and are not owned.
+    fn collectPreamblePrims(self: *Self, alloc: std.mem.Allocator) !PrimTable {
+        var table: PrimTable = .init(alloc);
+        const ast = try self.parser.parseStr(self.preamble);
+        defer @constCast(&ast).deinit(alloc);
+        const nodes = ast.parsed.SExpr;
+
+        for (nodes) |node| {
+            if (node.parsed != .SExpr) continue;
+            const children = node.parsed.SExpr;
+            if (children.len < 3) continue;
+            // Only `def`/`const` directives declare primitives. `def` is the
+            // one directive the compiler recognizes directly so the preamble
+            // can bootstrap itself.
+            const head_prim: ?ast_mod.AST.Prim = switch (children[0].parsed) {
+                .Prim => |p| p,
+                .Symbol => |s| ast_mod.AST.primFromName(s),
+                else => null,
+            };
+            const hp = head_prim orelse continue;
+            if (hp != .def and hp != ._const) continue;
+            const name = switch (children[1].parsed) {
+                .Symbol => |s| s,
+                else => continue,
+            };
+            const prim = switch (children[2].parsed) {
+                .Prim => |p| p,
+                else => continue,
+            };
+            try table.put(name, prim);
+        }
+        return table;
+    }
+
+    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, nodes: []const ast_mod.AST) !void {
+        if (nodes.len < 3) return error.InvalidDirective;
         const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
             else => return error.ExpectedSymbol,
         };
-        if (nodes.len < 3) return error.InvalidDirective;
         const value = nodes[2];
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
         try ast_index.put(alloc, name, value);
 
-        const any_val = try self.toAnyValue(zctx, io, wo, values_index, scope, value);
+        // A Lambda value defines a Proc; record its arity so `(main ...)` can
+        // rebuild the Proc with an In-only input type, exactly as for defn.
+        if (value.parsed == .Lambda) {
+            const n = value.parsed.Lambda[0].parsed.Table.len;
+            const key = try alloc.dupe(u8, name);
+            errdefer alloc.free(key);
+            try defn_arity.put(key, n);
+        }
+
+        const any_val = try self.toAnyValue(zctx, io, wo, values_index, builtins, prims, scope, value);
         try values_index.put(alloc, name, any_val);
     }
 
-    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, nodes: []const ast_mod.AST) !void {
+    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, nodes: []const ast_mod.AST) !void {
+        if (nodes.len < 4) return error.InvalidDirective;
         const name_node = nodes[1];
         const name = switch (name_node.parsed) {
             .Symbol => |s| s,
             else => return error.ExpectedSymbol,
         };
-        if (nodes.len < 4) return error.InvalidDirective;
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
@@ -465,7 +529,7 @@ pub const Compiler = struct {
         const body = nodes[3..];
         const n = paramCount(params);
 
-        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, n, params, body, values_index, builtins);
+        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, n, params, body, values_index, builtins, prims);
 
         // Record the arity so `(main ...)` can rebuild the Proc with an
         // In-only input type.
@@ -480,9 +544,9 @@ pub const Compiler = struct {
 
     /// compileDefnArity dispatches a defn's compilation to the typed Proc
     /// builder for its runtime parameter count.
-    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
+    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, k, params, body, values, builtins);
+            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, k, params, body, values, builtins, prims);
         }
         return error.TooManyParameters;
     }
@@ -490,7 +554,7 @@ pub const Compiler = struct {
     /// compileDefn lowers a defn's parameters and body to a runnable Proc.
     /// Parameters read from the Proc input as fields of `In`; the body's last
     /// expression is the result.
-    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex) !myc.AnyValue {
+    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
         // The Builder's buffer is MAX_BLOB_SIZE bytes (~4MB); allocate it on
         // the heap so it does not sit on the (bounded) worker-thread stack,
         // especially when contextCodegen recurses into body compilation.
@@ -498,7 +562,7 @@ pub const Compiler = struct {
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
         defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins);
+        var gen = Gen.init(alloc, pb, values, builtins, prims, zctx);
         defer gen.deinit();
 
         var scope = Scope.init(alloc, null);
@@ -533,6 +597,63 @@ pub const Compiler = struct {
         return zmyc.makeAnyValueCtx(zctx, ProcT, io, proc);
     }
 
+    /// compileLambda compiles a Lambda node to a Proc value, dispatching on
+    /// its runtime parameter count (the size of its arguments table).
+    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
+        const params = lambda[0].parsed.Table;
+        const n = params.len;
+        inline for (0..MaxParams + 1) |k| {
+            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, k, params, lambda[2], values, builtins, prims);
+        }
+        return error.TooManyParameters;
+    }
+
+    /// compileLambdaN lowers a Lambda's arguments table and body Body to a
+    /// runnable Proc. The return type expression is parsed but not yet used
+    /// by codegen (v1 has no type checking). The body's expressions are
+    /// compiled in order; the last one emitted is the program's result.
+    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, comptime n: usize, params: []const ast_mod.AST.Pair, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) !myc.AnyValue {
+        const pb = try alloc.create(myc.ProgBuilder);
+        defer alloc.destroy(pb);
+        pb.* = myc.ProgBuilder.init(alloc);
+        defer pb.deinit();
+        var gen = Gen.init(alloc, pb, values, builtins, prims, zctx);
+        defer gen.deinit();
+
+        var scope = Scope.init(alloc, null);
+        defer scope.deinit();
+
+        // Bind each parameter name to a read of its input field, mirroring
+        // compileDefn: input is Product[Ctx, In] with In at field 1.
+        if (n > 0) {
+            const input_node = try pb.input();
+            const in_prod = try pb.field(input_node, try pb.imm(8, 1));
+            for (params, 0..) |pair, k| {
+                const nm = switch (pair.left.parsed) {
+                    .Symbol => |s| s,
+                    else => return error.ExpectedSymbol,
+                };
+                const nd = if (n == 1)
+                    in_prod
+                else
+                    try pb.field(in_prod, try pb.imm(8, @intCast(k)));
+                try scope.put(nm, .{ .node = nd });
+            }
+        }
+
+        const body_nodes = body.parsed.Body;
+        if (body_nodes.len == 0) return error.EmptyLambdaBody;
+        for (body_nodes) |expr| {
+            _ = try self.compileBody(io, wo, &gen, &scope, expr);
+        }
+
+        const data = try gen.finalData(zctx, io);
+        const anyprog = try pb.flush(io, wo, data);
+        const ProcT = procDefnType(n);
+        const proc = ProcT{ .prog = anyprog };
+        return zmyc.makeAnyValueCtx(zctx, ProcT, io, proc);
+    }
+
     /// compileBody lowers a defn's single body expression to a program node.
     /// Returns the node and, when statically known, its bit width.
     fn compileBody(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, node: ast_mod.AST) anyerror!Code {
@@ -548,71 +669,89 @@ pub const Compiler = struct {
                 break :blk .{ .node = b.node, .bits = b.bits };
             },
             .SExpr => |children| self.compileSExpr(io, wo, gen, scope, children),
+            // A Lambda compiles to a Proc value, referenced as the program's
+            // data.
+            .Lambda => |lambda| blk: {
+                const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, lambda, gen.values, gen.builtins, gen.prims);
+                break :blk .{ .node = try gen.refConst(proc_value), .bits = null };
+            },
             else => error.UnsupportedExpr,
         };
     }
 
-    /// compileSExpr lowers an SExpr: `!let` bindings, `match`, primitive op
-    /// forms, or a function application.
+    /// compileSExpr lowers an SExpr: a primitive form at the head (`let`
+    /// bindings, `match`, `cond`, `condNot`, `concat`, `unite`, `xor`), or a
+    /// function application. Primitives are only handled at the head of an
+    /// SExpr; a primitive is never a symbol, so one in any other position is
+    /// rejected by compileBody.
     fn compileSExpr(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, children: []const ast_mod.AST) anyerror!Code {
-        // !let {k: e, ...} body...
-        if (children.len >= 2 and children[0].parsed == .Prim and children[0].parsed.Prim == .let) {
-            const table = switch (children[1].parsed) {
-                .Table => |t| t,
+        const prim = resolveHeadPrim(gen.prims, children);
+        if (prim) |p| {
+            switch (p) {
+                // let {k: e, ...} body...
+                .let => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const table = switch (children[1].parsed) {
+                        .Table => |t| t,
+                        else => return error.UnsupportedBody,
+                    };
+                    var child = Scope.init(gen.alloc, scope);
+                    defer child.deinit();
+                    for (table) |pair| {
+                        const nm = switch (pair.left.parsed) {
+                            .Symbol => |s| s,
+                            else => return error.ExpectedSymbol,
+                        };
+                        const v = try self.compileBody(io, wo, gen, scope, pair.right);
+                        try child.put(nm, v);
+                    }
+                    return self.compileBody(io, wo, gen, &child, children[2]);
+                },
+                // match: (match <input> { value : <expr>, ... })
+                .match => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    return self.compileMatch(io, wo, gen, scope, children);
+                },
+                // Primitive op forms: (cond gate x), (condNot gate x),
+                // (concat a b), (unite x), (xor a b). These lower to
+                // mycelium instructions rather than to a call of some Proc.
+                .cond => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const gate = try self.compileBody(io, wo, gen, scope, children[1]);
+                    const x = try self.compileBody(io, wo, gen, scope, children[2]);
+                    return .{ .node = try gen.pb.cond(gate.node, x.node), .bits = x.bits };
+                },
+                .condNot => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const gate = try self.compileBody(io, wo, gen, scope, children[1]);
+                    const x = try self.compileBody(io, wo, gen, scope, children[2]);
+                    return .{ .node = try gen.pb.condNot(gate.node, x.node), .bits = x.bits };
+                },
+                .concat => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const a = try self.compileBody(io, wo, gen, scope, children[1]);
+                    const b = try self.compileBody(io, wo, gen, scope, children[2]);
+                    const bits = if (a.bits != null and b.bits != null) a.bits.? + b.bits.? else null;
+                    return .{ .node = try gen.pb.concat(a.node, b.node), .bits = bits };
+                },
+                .unite => {
+                    if (children.len != 2) return error.UnsupportedBody;
+                    const x = try self.compileBody(io, wo, gen, scope, children[1]);
+                    return .{ .node = try gen.pb.unite(x.node), .bits = null };
+                },
+                .xor => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    // xor compiles inline (no secondary Proc), so it never needs a
+                    // second Builder. a and b are 1-bit; concat to a 2-bit select
+                    // and MUX over the [0,1,1,0] truth table.
+                    const a = try self.compileBody(io, wo, gen, scope, children[1]);
+                    const b = try self.compileBody(io, wo, gen, scope, children[2]);
+                    const sel = try gen.pb.concat(a.node, b.node);
+                    const table = try gen.pb.imm(4, 0b0110);
+                    const result = try gen.pb.mux(table, sel);
+                    return .{ .node = result, .bits = @as(?u16, 1) };
+                },
                 else => return error.UnsupportedBody,
-            };
-            var child = Scope.init(gen.alloc, scope);
-            defer child.deinit();
-            for (table) |pair| {
-                const nm = switch (pair.left.parsed) {
-                    .Symbol => |s| s,
-                    else => return error.ExpectedSymbol,
-                };
-                const v = try self.compileBody(io, wo, gen, scope, pair.right);
-                try child.put(nm, v);
-            }
-            if (children.len != 3) return error.UnsupportedBody;
-            return self.compileBody(io, wo, gen, &child, children[2]);
-        }
-        // match: (match <input> { value : <expr>, ... })
-        if (children.len == 3 and children[0].parsed == .Symbol and std.mem.eql(u8, children[0].parsed.Symbol, "match")) {
-            return self.compileMatch(io, wo, gen, scope, children);
-        }
-        // Primitive op forms: (cond gate x), (condNot gate x), (concat a b),
-        // (unite x). These lower to mycelium instructions rather than to a
-        // call of some Proc.
-        if (children.len >= 2 and children[0].parsed == .Symbol) {
-            const head = children[0].parsed.Symbol;
-            if (std.mem.eql(u8, head, "cond") and children.len == 3) {
-                const gate = try self.compileBody(io, wo, gen, scope, children[1]);
-                const x = try self.compileBody(io, wo, gen, scope, children[2]);
-                return .{ .node = try gen.pb.cond(gate.node, x.node), .bits = x.bits };
-            }
-            if (std.mem.eql(u8, head, "condNot") and children.len == 3) {
-                const gate = try self.compileBody(io, wo, gen, scope, children[1]);
-                const x = try self.compileBody(io, wo, gen, scope, children[2]);
-                return .{ .node = try gen.pb.condNot(gate.node, x.node), .bits = x.bits };
-            }
-            if (std.mem.eql(u8, head, "concat") and children.len == 3) {
-                const a = try self.compileBody(io, wo, gen, scope, children[1]);
-                const b = try self.compileBody(io, wo, gen, scope, children[2]);
-                const bits = if (a.bits != null and b.bits != null) a.bits.? + b.bits.? else null;
-                return .{ .node = try gen.pb.concat(a.node, b.node), .bits = bits };
-            }
-            if (std.mem.eql(u8, head, "unite") and children.len == 2) {
-                const x = try self.compileBody(io, wo, gen, scope, children[1]);
-                return .{ .node = try gen.pb.unite(x.node), .bits = null };
-            }
-            if (std.mem.eql(u8, head, "xor") and children.len == 3) {
-                // xor compiles inline (no secondary Proc), so it never needs a
-                // second Builder. a and b are 1-bit; concat to a 2-bit select
-                // and MUX over the [0,1,1,0] truth table.
-                const a = try self.compileBody(io, wo, gen, scope, children[1]);
-                const b = try self.compileBody(io, wo, gen, scope, children[2]);
-                const sel = try gen.pb.concat(a.node, b.node);
-                const table = try gen.pb.imm(4, 0b0110);
-                const result = try gen.pb.mux(table, sel);
-                return .{ .node = result, .bits = @as(?u16, 1) };
             }
         }
         return self.compileApply(io, wo, gen, scope, children);
@@ -844,14 +983,16 @@ pub const Compiler = struct {
 
     // toAnyValue converts a definition's value node into a mycelium value. A
     // bare symbol is resolved as a reference (imported alias or a locally
-    // defined value); any other node is treated as a structural literal.
-    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, values_index: *const ValueIndex, scope: *const FileScope, node: ast_mod.AST) !myc.AnyValue {
+    // defined value); a Lambda compiles to a Proc; any other node is treated
+    // as a structural literal.
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, node: ast_mod.AST) !myc.AnyValue {
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
+            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, lambda, values_index, builtins, prims),
             else => try self.encodeLiteral(zctx, io, wo, node),
         };
     }
@@ -867,6 +1008,7 @@ pub const Compiler = struct {
             .SExpr => |children| try self.encodeList(zctx, io, wo, children),
             .Array => |children| try self.encodeList(zctx, io, wo, children),
             .Product => |children| try self.encodeList(zctx, io, wo, children),
+            .Body => |children| try self.encodeList(zctx, io, wo, children),
             .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
             else => error.UnsupportedExpr,
         };
@@ -909,21 +1051,26 @@ fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *c
     return zmyc.marshal([]NSEntry, io, wo, entries.items);
 }
 
-fn isDef(nodes: []const ast_mod.AST) bool {
-    const first = nodes[0];
-    if (first.parsed == .Prim and first.parsed.Prim == ._const) return true;
-    if (first.parsed == .Symbol and std.mem.eql(u8, first.parsed.Symbol, "def")) return true;
-    return false;
-}
-
-fn isDefn(nodes: []const ast_mod.AST) bool {
-    return nodes.len >= 1 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "defn");
+/// resolveHeadPrim returns the primitive an SExpr's head denotes, either by
+/// being a `#prim` token or by resolving a Symbol through the preamble's prim
+/// table. A primitive is only meaningful at the head of an SExpr; any other
+/// position is rejected by the caller. Returns null when the head is not a
+/// primitive (e.g. a plain symbol or a literal), so the caller can fall back
+/// to function application.
+fn resolveHeadPrim(prim_table: *const PrimTable, children: []const ast_mod.AST) ?ast_mod.AST.Prim {
+    if (children.len == 0) return null;
+    return switch (children[0].parsed) {
+        .Prim => |p| p,
+        .Symbol => |s| prim_table.get(s),
+        else => null,
+    };
 }
 
 fn isImport(nodes: []const ast_mod.AST) bool {
-    return nodes.len >= 1 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "import");
-}
-
-fn isMain(nodes: []const ast_mod.AST) bool {
-    return nodes.len == 2 and nodes[0].parsed == .Symbol and std.mem.eql(u8, nodes[0].parsed.Symbol, "main");
+    if (nodes.len == 0) return false;
+    return switch (nodes[0].parsed) {
+        .Prim => |p| p == .import,
+        .Symbol => |s| std.mem.eql(u8, s, "import"),
+        else => false,
+    };
 }

@@ -473,25 +473,37 @@ const runSnippet = struct {
 test "spore.run executes a defn with a let binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {x: 42} x))\n", u8, @as(u8, 42));
+    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {x: 42} x))\n", u8, @as(u8, 42));
+}
+
+test "spore.run executes a def with a lambda body" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try runSnippet.run(tmp, "(main f)\n(def f \\{} Unit {42})\n", u8, @as(u8, 42));
+}
+
+test "spore.run executes a lambda with a parameter" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try runSnippet.run(tmp, "(main f)\n(def id \\{x: B32} B32 {x})\n(defn f () (id 5))\n", u8, @as(u8, 5));
 }
 
 test "spore.run let binds multiple variables and returns the named one" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {a: 1, b: 2} b))\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {a: 1, b: 2} b))\n", u8, @as(u8, 2));
 }
 
 test "spore.run let shadowing picks the inner binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {a: 1} (!let {a: 2} a)))\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {a: 1} (#let {a: 2} a)))\n", u8, @as(u8, 2));
 }
 
 test "spore.run let body may use an outer binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (!let {a: 7} (!let {b: a} b)))\n", u8, @as(u8, 7));
+    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {a: 7} (#let {b: a} b)))\n", u8, @as(u8, 7));
 }
 
 test "spore.run applies xor to two bits and returns the XOR" {

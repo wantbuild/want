@@ -175,7 +175,7 @@ test "defn with a let body compiles to a Proc" {
     defer compiler.deinit();
 
     const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(defn f () (!let {x: 42} x))\n" },
+        .{ .name = "a.sp", .contents = "(defn f () (#let {x: 42} x))\n" },
     };
 
     const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
@@ -190,8 +190,55 @@ test "defn let with an undefined symbol fails" {
     defer compiler.deinit();
 
     const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "(defn f () (!let {x: 42} missing))\n" },
+        .{ .name = "a.sp", .contents = "(defn f () (#let {x: 42} missing))\n" },
     };
 
     try std.testing.expectError(error.UndefinedSymbol, compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]));
+}
+
+test "def with a lambda value compiles to a Proc" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(def f \\{} Unit {42})\n" },
+    };
+
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "main on a lambda-defined def sets init to a Proc" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(main f)\n(def f \\{} Unit {42})\n" },
+    };
+
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
+}
+
+test "main on a parameterized lambda-defined def sets init to a Proc" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(main add)\n(def add \\{a: B32, b: B32} B32 {(concat a b)})\n" },
+    };
+
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..]);
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
 }

@@ -37,6 +37,11 @@ pub const Parser = struct {
                 });
                 continue;
             }
+            self.skipWhitespace(source, index);
+            if (index.* >= source.len) break;
+            // Comments are checked after whitespace so a blank line between a
+            // comment and the next comment does not strand the parser on the
+            // `//` (the comment itself consumes its trailing newline).
             if (self.parseComment(source, index)) |comment_text| {
                 try nodes.append(self.allocator, .{
                     .beg = @as(u32, @intCast(pos)),
@@ -45,8 +50,6 @@ pub const Parser = struct {
                 });
                 continue;
             }
-            self.skipWhitespace(source, index);
-            if (index.* >= source.len) break;
 
             const node = try self.parseValue(source, index);
             try nodes.append(self.allocator, node);
@@ -69,15 +72,21 @@ pub const Parser = struct {
         const start = index.*;
         const ch = source[index.*];
         if (ch == '{') {
-            if (isTableLiteral(source, index.*)) {
-                const table = try self.parseTable(source, index);
-                return .{
-                    .beg = @as(u32, @intCast(start)),
-                    .end = @as(u32, @intCast(index.*)),
-                    .parsed = .{ .Table = table },
-                };
-            }
-            return self.parseProduct(source, index);
+            // The three brace-delimited types are distinguished by their
+            // top-level content: a `:` makes a Table, a `,` makes a Product
+            // (tuple), and neither makes a Body.
+            return switch (braceKind(source, index.*)) {
+                .table => blk: {
+                    const table = try self.parseTable(source, index);
+                    break :blk .{
+                        .beg = @as(u32, @intCast(start)),
+                        .end = @as(u32, @intCast(index.*)),
+                        .parsed = .{ .Table = table },
+                    };
+                },
+                .product => self.parseProduct(source, index),
+                .body => self.parseBody(source, index),
+            };
         }
 
         if (ch == '(') return self.parseParenSExpr(source, index);
@@ -99,12 +108,20 @@ pub const Parser = struct {
                 .parsed = .{ .Ref = ref },
             };
         }
-        if (ch == '!') {
+        if (ch == '#') {
             const prim = try self.parsePrim(source, index);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
                 .parsed = .{ .Prim = prim },
+            };
+        }
+        if (ch == '\\') {
+            const lambda = try self.parseLambda(source, index);
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .Lambda = lambda },
             };
         }
         if (self.isNumberStart(source, index.*)) {
@@ -152,6 +169,8 @@ pub const Parser = struct {
                 });
                 continue;
             }
+            self.skipWhitespace(source, index);
+            if (self.consumeIf(source, index, ')')) break;
             if (self.parseComment(source, index)) |comment_text| {
                 try nodes.append(self.allocator, .{
                     .beg = @as(u32, @intCast(pos)),
@@ -160,8 +179,6 @@ pub const Parser = struct {
                 });
                 continue;
             }
-            self.skipWhitespace(source, index);
-            if (self.consumeIf(source, index, ')')) break;
 
             const value = try self.parseValue(source, index);
             try nodes.append(self.allocator, value);
@@ -221,6 +238,46 @@ pub const Parser = struct {
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
             .parsed = .{ .Product = owned },
+        };
+    }
+
+    /// parseBody parses a `{expr...}` Body node: a sequence of expressions
+    /// separated only by whitespace. Unlike a Product (tuple), a Body has no
+    /// commas.
+    fn parseBody(self: *Self, source: []const u8, index: *usize) !ast.AST {
+        const start = index.*;
+        try self.expectChar(source, index, '{');
+
+        var nodes = std.ArrayList(ast.AST).empty;
+        defer nodes.deinit(self.allocator);
+        errdefer deinitNodeSlice(self.allocator, nodes.items);
+
+        self.skipWhitespace(source, index);
+        if (self.consumeIf(source, index, '}')) {
+            const empty = try self.allocator.alloc(ast.AST, 0);
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .Body = empty },
+            };
+        }
+
+        while (true) {
+            const value = try self.parseValue(source, index);
+            try nodes.append(self.allocator, value);
+            self.skipWhitespace(source, index);
+
+            // A Body has no commas; a top-level comma would make it a Product.
+            if (self.consumeIf(source, index, ',')) return error.UnexpectedCommaInBody;
+
+            if (self.consumeIf(source, index, '}')) break;
+        }
+
+        const owned = try nodes.toOwnedSlice(self.allocator);
+        return .{
+            .beg = @as(u32, @intCast(start)),
+            .end = @as(u32, @intCast(index.*)),
+            .parsed = .{ .Body = owned },
         };
     }
 
@@ -309,7 +366,7 @@ pub const Parser = struct {
 
     fn parsePrim(self: *Self, source: []const u8, index: *usize) !ast.AST.Prim {
         _ = self;
-        if (index.* >= source.len or source[index.*] != '!') return error.ExpectedPrim;
+        if (index.* >= source.len or source[index.*] != '#') return error.ExpectedPrim;
         index.* += 1;
 
         if (index.* >= source.len or !isSymbolStart(source[index.*])) return error.ExpectedSymbol;
@@ -319,44 +376,49 @@ pub const Parser = struct {
             index.* += 1;
         }
 
-        const has_bang_suffix = if (index.* < source.len and source[index.*] == '!') blk: {
-            index.* += 1;
-            break :blk true;
-        } else false;
-
         if (index.* < source.len and !isDelimiter(source[index.*])) {
             return error.InvalidSymbol;
         }
 
-        const prim_symbol = source[prim_start .. index.* - @intFromBool(has_bang_suffix)];
-        const prim = if (std.mem.eql(u8, prim_symbol, "eval") and !has_bang_suffix)
-            ast.AST.Prim.eval
-        else if (std.mem.eql(u8, prim_symbol, "apply") and !has_bang_suffix)
-            ast.AST.Prim.apply
-        else if (std.mem.eql(u8, prim_symbol, "let") and !has_bang_suffix)
-            ast.AST.Prim.let
-        else if (std.mem.eql(u8, prim_symbol, "const") and !has_bang_suffix)
-            ast.AST.Prim._const
-        else if (std.mem.eql(u8, prim_symbol, "interact") and !has_bang_suffix)
-            ast.AST.Prim.interact
-        else if (std.mem.eql(u8, prim_symbol, "post") and !has_bang_suffix)
-            ast.AST.Prim.post
-        else if (std.mem.eql(u8, prim_symbol, "load") and !has_bang_suffix)
-            ast.AST.Prim.load
-        else if (std.mem.eql(u8, prim_symbol, "proc") and has_bang_suffix)
-            ast.AST.Prim._proc
-        else if (std.mem.eql(u8, prim_symbol, "List") and !has_bang_suffix)
-            ast.AST.Prim.List
-        else if (std.mem.eql(u8, prim_symbol, "Array") and !has_bang_suffix)
-            ast.AST.Prim.Array
-        else if (std.mem.eql(u8, prim_symbol, "Product") and !has_bang_suffix)
-            ast.AST.Prim.Product
-        else if (std.mem.eql(u8, prim_symbol, "Sum") and !has_bang_suffix)
-            ast.AST.Prim.Sum
-        else
-            return error.UnknownPrim;
+        const prim_symbol = source[prim_start..index.*];
+        return ast.AST.primFromName(prim_symbol) orelse error.UnknownPrim;
+    }
 
-        return prim;
+    /// parseLambda reads a `\` token followed by three nodes: the arguments
+    /// table, the return type expression, and the body Body. The arguments
+    /// are forced to a Table and the body to a Body, so an empty `{}`
+    /// arguments list still parses as a table.
+    fn parseLambda(self: *Self, source: []const u8, index: *usize) !ast.AST.Lambda {
+        if (index.* >= source.len or source[index.*] != '\\') return error.ExpectedLambda;
+        index.* += 1;
+
+        self.skipWhitespace(source, index);
+        const args = try self.parseLambdaArgs(source, index);
+
+        self.skipWhitespace(source, index);
+        const ret = try self.parseValue(source, index);
+
+        self.skipWhitespace(source, index);
+        const body = try self.parseBody(source, index);
+
+        const children = try self.allocator.alloc(ast.AST, 3);
+        children[0] = args;
+        children[1] = ret;
+        children[2] = body;
+        return children;
+    }
+
+    /// parseLambdaArgs parses the arguments table of a Lambda, always as a
+    /// Table node (even when empty, where `{}` would otherwise parse as an
+    /// empty Product).
+    fn parseLambdaArgs(self: *Self, source: []const u8, index: *usize) !ast.AST {
+        const start = index.*;
+        const pairs = try self.parseTable(source, index);
+        return .{
+            .beg = @as(u32, @intCast(start)),
+            .end = @as(u32, @intCast(index.*)),
+            .parsed = .{ .Table = pairs },
+        };
     }
 
     fn parseString(self: *Self, source: []const u8, index: *usize) ![]const u8 {
@@ -490,7 +552,12 @@ fn deinitPairSlice(allocator: std.mem.Allocator, pairs: []ast.AST.Pair) void {
     }
 }
 
-fn isTableLiteral(source: []const u8, brace_index: usize) bool {
+/// braceKind classifies a `{`-delimited literal by its top-level content: a
+/// `:` at depth 0 makes a Table, a `,` at depth 0 makes a Product (tuple),
+/// and neither makes a Body.
+const BraceKind = enum { table, product, body };
+
+fn braceKind(source: []const u8, brace_index: usize) BraceKind {
     var i = brace_index + 1;
     var depth: usize = 0;
     var in_string = false;
@@ -516,20 +583,25 @@ fn isTableLiteral(source: []const u8, brace_index: usize) bool {
             '{', '[', '(' => depth += 1,
             '}', ']', ')' => {
                 if (depth == 0) {
-                    return false;
+                    return .body;
                 }
                 depth -= 1;
             },
             ':' => {
                 if (depth == 0) {
-                    return true;
+                    return .table;
+                }
+            },
+            ',' => {
+                if (depth == 0) {
+                    return .product;
                 }
             },
             else => {},
         }
     }
 
-    return false;
+    return .body;
 }
 
 fn isDelimiter(ch: u8) bool {

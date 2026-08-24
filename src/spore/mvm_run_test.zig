@@ -102,6 +102,24 @@ test "compiled identity proc returns its Array[Bit,32] input" {
     try expectValue(&r, result, u32, @as(u32, 0xDEADBEEF));
 }
 
+test "def with a lambda compiles to a Proc that returns its input" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(def id \\{x: B32} B32 {x})\n", "id");
+
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{ Ctx, u32 });
+    const arg_val: InputT = .{ .data = .{
+        .@"0" = Ctx{ .data = .{} },
+        .@"1" = @as(u32, 0xCAFEBABE),
+    } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 0xCAFEBABE));
+}
+
 test "compiled select proc uses cond/condNot/unite to pick one of two B32s" {
     var r = Runner.init();
     defer r.deinit();

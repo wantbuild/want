@@ -13,6 +13,8 @@ pub const AST = struct {
         Symbol,
         String,
         Number,
+        Lambda,
+        Body,
     };
 
     beg: u32,
@@ -29,6 +31,8 @@ pub const AST = struct {
         Symbol: Symbol,
         String: String,
         Number: Number,
+        Lambda: Lambda,
+        Body: Body,
     },
 
     pub const SExpr = []const AST;
@@ -50,6 +54,17 @@ pub const AST = struct {
 
     pub const Table = []Pair;
 
+    /// Body is a `{expr...}` node: a sequence of expressions without commas,
+    /// used for a Lambda's body. The expressions are evaluated in order and
+    /// the last one is the result.
+    pub const Body = []const AST;
+
+    /// Lambda is a `\args ret body` node holding exactly three child nodes:
+    /// the arguments table, the return type expression, and the body Body.
+    /// It compiles to a spore Proc and does not need to be wrapped in an
+    /// SExpr.
+    pub const Lambda = []const AST;
+
     pub const Prim = union(enum) {
         eval,
         apply,
@@ -60,12 +75,67 @@ pub const AST = struct {
         load,
         _proc,
 
+        def,
+        defn,
+        import,
+        main,
+        match,
+        cond,
+        condNot,
+        concat,
+        unite,
+        xor,
+
         Array,
         Sum,
         Product,
         List,
         Distinct,
+        Bit,
+        Lazy,
+        Proc,
+        lazy,
     };
+
+    /// primFromName resolves a symbol's text to its primitive, or null when
+    /// the name is not a primitive. It is the single name->Prim mapping used
+    /// both by the parser (for `#name` tokens) and by the compiler (to resolve
+    /// Symbols to primitives at compile time).
+    pub fn primFromName(name: []const u8) ?Prim {
+        const prims = .{
+            .{ "eval", Prim.eval },
+            .{ "apply", Prim.apply },
+            .{ "let", Prim.let },
+            .{ "const", Prim._const },
+            .{ "interact", Prim.interact },
+            .{ "post", Prim.post },
+            .{ "load", Prim.load },
+            .{ "proc", Prim._proc },
+            .{ "def", Prim.def },
+            .{ "defn", Prim.defn },
+            .{ "import", Prim.import },
+            .{ "main", Prim.main },
+            .{ "match", Prim.match },
+            .{ "cond", Prim.cond },
+            .{ "condNot", Prim.condNot },
+            .{ "concat", Prim.concat },
+            .{ "unite", Prim.unite },
+            .{ "xor", Prim.xor },
+            .{ "Array", Prim.Array },
+            .{ "Sum", Prim.Sum },
+            .{ "Product", Prim.Product },
+            .{ "List", Prim.List },
+            .{ "Distinct", Prim.Distinct },
+            .{ "Bit", Prim.Bit },
+            .{ "Lazy", Prim.Lazy },
+            .{ "Proc", Prim.Proc },
+            .{ "lazy", Prim.lazy },
+        };
+        inline for (prims) |p| {
+            if (std.mem.eql(u8, name, p[0])) return p[1];
+        }
+        return null;
+    }
 
     pub fn deinit(self: *AST, allocator: std.mem.Allocator) void {
         switch (self.parsed) {
@@ -93,6 +163,18 @@ pub const AST = struct {
                     pair.right.deinit(allocator);
                 }
                 allocator.free(pairs);
+            },
+            .Lambda => |children| {
+                for (children) |*child| {
+                    @constCast(child).deinit(allocator);
+                }
+                allocator.free(children);
+            },
+            .Body => |nodes| {
+                for (nodes) |*node| {
+                    @constCast(node).deinit(allocator);
+                }
+                allocator.free(nodes);
             },
             .Newline, .Comment, .Ref, .Prim, .Symbol, .String, .Number => {},
         }

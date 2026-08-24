@@ -19,6 +19,11 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             try printNodeList(writer, nodes, ", ");
             try writer.writeByte('}');
         },
+        .Body => |nodes| {
+            try writer.writeByte('{');
+            try printNodeList(writer, nodes, " ");
+            try writer.writeByte('}');
+        },
         .Array => |nodes| {
             try writer.writeByte('[');
             try printNodeList(writer, nodes, ", ");
@@ -41,21 +46,43 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             }
         },
         .Prim => |prim| switch (prim) {
-            .eval => try writer.writeAll("!eval"),
-            .apply => try writer.writeAll("!apply"),
-            .let => try writer.writeAll("!let"),
-            ._const => try writer.writeAll("!const"),
-            .interact => try writer.writeAll("!interact"),
-            .post => try writer.writeAll("!post"),
-            .load => try writer.writeAll("!load"),
-            ._proc => try writer.writeAll("!proc!"),
-            .List => try writer.writeAll("!List"),
-            .Array => try writer.writeAll("!Array"),
-            .Product => try writer.writeAll("!Product"),
-            .Sum => try writer.writeAll("!Sum"),
-            .Distinct => try writer.writeAll("!Distinct"),
+            .eval => try writer.writeAll("#eval"),
+            .apply => try writer.writeAll("#apply"),
+            .let => try writer.writeAll("#let"),
+            ._const => try writer.writeAll("#const"),
+            .interact => try writer.writeAll("#interact"),
+            .post => try writer.writeAll("#post"),
+            .load => try writer.writeAll("#load"),
+            ._proc => try writer.writeAll("#proc"),
+            .def => try writer.writeAll("#def"),
+            .defn => try writer.writeAll("#defn"),
+            .import => try writer.writeAll("#import"),
+            .main => try writer.writeAll("#main"),
+            .match => try writer.writeAll("#match"),
+            .cond => try writer.writeAll("#cond"),
+            .condNot => try writer.writeAll("#condNot"),
+            .concat => try writer.writeAll("#concat"),
+            .unite => try writer.writeAll("#unite"),
+            .xor => try writer.writeAll("#xor"),
+            .Array => try writer.writeAll("#Array"),
+            .Sum => try writer.writeAll("#Sum"),
+            .Product => try writer.writeAll("#Product"),
+            .List => try writer.writeAll("#List"),
+            .Distinct => try writer.writeAll("#Distinct"),
+            .Bit => try writer.writeAll("#Bit"),
+            .Lazy => try writer.writeAll("#Lazy"),
+            .Proc => try writer.writeAll("#Proc"),
+            .lazy => try writer.writeAll("#lazy"),
         },
         .Symbol => |symbol| try writer.writeAll(symbol),
+        .Lambda => |children| {
+            try writer.writeByte('\\');
+            try printNode(writer, children[0], false);
+            try writer.writeByte(' ');
+            try printNode(writer, children[1], false);
+            try writer.writeByte(' ');
+            try printNode(writer, children[2], false);
+        },
         .String => |string| {
             try writer.writeByte('"');
             for (string) |ch| {

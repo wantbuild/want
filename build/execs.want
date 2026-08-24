@@ -1,0 +1,14 @@
+// this file evaluates to a directory of executable binaries
+(import "build")
+(import "fs")
+(import "ziglang")
+
+(def configs {
+    "want_amd64_linux" : (ziglang.newConfig {"amd64", "linux"}),
+})
+
+(fs.tree (map configs (proc {name: String, cfg: Config} fs.FS
+    (fs.ent name 0o644
+        (ziglang.buildExec build.DERIVED, cfg)
+    )
+)))
