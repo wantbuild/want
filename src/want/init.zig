@@ -36,33 +36,17 @@ pub fn run(h: *Harness, alloc: std.mem.Allocator) !void {
     const t = h.task();
     const root = try zigcelium.unwrapAnyValue(wantfs.Root, io, alloc, ro, t.input);
 
-    const mentries = try zigcelium.unmarshal([]wantfs.MEntry, alloc, io, ro, root.idx.entries);
-    defer alloc.free(mentries);
+    var it = try wantfs.Iter.init(alloc, io, ro, root);
+    defer it.deinit();
 
-    var prev_path: []const u8 = "";
-    var prev_end_at: u64 = 0;
     var top_dirs: std.ArrayList([]const u8) = .empty;
     defer {
         for (top_dirs.items) |d| alloc.free(d);
         top_dirs.deinit(alloc);
     }
 
-    for (mentries) |m| {
-        const append = try zigcelium.unmarshal([]u8, alloc, io, ro, m.key.append);
-        defer alloc.free(append);
-
-        const keep = prev_path.len - @as(usize, @intCast(m.key.backup));
-        const full_path = try alloc.alloc(u8, keep + append.len);
-        if (keep > 0) @memcpy(full_path[0..keep], prev_path[0..keep]);
-        if (append.len > 0) @memcpy(full_path[keep..], append);
-        if (prev_path.len > 0) alloc.free(prev_path);
-        prev_path = full_path;
-
-        const end_at: u64 = if (m.key.end_at_delta == wantfs.END_AT_RESET)
-            0
-        else
-            prev_end_at + @as(u64, m.key.end_at_delta);
-        prev_end_at = end_at;
+    while (try it.next()) |entry| {
+        const full_path = entry.key.path;
 
         var top_dir: ?[]const u8 = null;
         if (std.mem.indexOfScalar(u8, full_path, '/')) |slash_idx| {
@@ -70,7 +54,7 @@ pub fn run(h: *Harness, alloc: std.mem.Allocator) !void {
                 top_dir = full_path[0..slash_idx];
             }
         } else {
-            switch (m.value) {
+            switch (entry.value) {
                 .info => |info| {
                     if ((info.mode & 0o170000) == 0o040000 and full_path.len > 0) {
                         top_dir = full_path;
@@ -94,7 +78,6 @@ pub fn run(h: *Harness, alloc: std.mem.Allocator) !void {
             }
         }
     }
-    if (prev_path.len > 0) alloc.free(prev_path);
 
     for (top_dirs.items) |dir_name| {
         try h.log("stderr", dir_name);

@@ -1,6 +1,5 @@
 const std = @import("std");
 const stores = @import("stores");
-const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const compiler = @import("compiler.zig");
 
@@ -55,10 +54,7 @@ pub const WantFSSource = struct {
 
     // load materializes the FileSlice for `path` out of the Root.
     fn load(self: *WantFSSource, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !FileSlice {
-        const mentries = try zmyc.unmarshal([]wantfs.MEntry, alloc, io, self.ro, self.root.idx.entries);
-        defer alloc.free(mentries);
-
-        const entries = try decodeEntries(alloc, io, self.ro, mentries);
+        const entries = try decodeEntries(alloc, io, self.ro, self.root);
         defer freeEntries(alloc, entries);
 
         if (try isDir(entries, path)) {
@@ -407,41 +403,31 @@ fn readFile(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, entries: []cons
     return out;
 }
 
-// decodeEntries reconstructs full Keys from their delta-encoded wire form, so
-// each Entry carries its complete path. Paths are allocated from `alloc`.
-fn decodeEntries(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, mentries: []const wantfs.MEntry) ![]wantfs.Entry {
-    const out = try alloc.alloc(wantfs.Entry, mentries.len);
+// decodeEntries reconstructs full Keys from their delta-encoded wire form via
+// wantfs.Iter, so each Entry carries its complete path. Paths are allocated
+// from `alloc` and freed by `freeEntries`.
+fn decodeEntries(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wantfs.Root) ![]wantfs.Entry {
+    var it = try wantfs.Iter.init(alloc, io, ro, root);
+    defer it.deinit();
+
+    var out: std.ArrayList(wantfs.Entry) = .empty;
     errdefer {
-        var done: usize = 0;
-        while (done < mentries.len and out[done].key.path.len > 0) : (done += 1) {
-            alloc.free(out[done].key.path);
-        }
-        alloc.free(out);
+        for (out.items) |entry| alloc.free(entry.key.path);
+        out.deinit(alloc);
     }
 
-    var prev_path: []const u8 = "";
-    var prev_end_at: u64 = 0;
-    for (mentries, 0..) |m, i| {
-        // The wire form stores the path as a delta-encoded suffix; load it
-        // back out of the store before reconstructing the full path.
-        const append = try zmyc.unmarshal([]u8, alloc, io, ro, m.key.append);
-        defer alloc.free(append);
-
-        const keep = prev_path.len - @as(usize, @intCast(m.key.backup));
-        const path = try alloc.alloc(u8, keep + append.len);
-        if (keep > 0) @memcpy(path[0..keep], prev_path[0..keep]);
-        if (append.len > 0) @memcpy(path[keep..], append);
-
-        const end_at: u64 = if (m.key.end_at_delta == wantfs.END_AT_RESET)
-            0
-        else
-            prev_end_at + @as(u64, m.key.end_at_delta);
-
-        out[i] = .{ .key = .{ .path = path, .end_at = end_at }, .value = m.value };
-        prev_path = path;
-        prev_end_at = end_at;
+    while (try it.next()) |entry| {
+        // The iterator reuses a single path buffer across entries, so each
+        // entry's path must be copied to keep it valid after the iterator
+        // advances.
+        const path = try alloc.dupe(u8, entry.key.path);
+        errdefer alloc.free(path);
+        try out.append(alloc, .{
+            .key = .{ .path = path, .end_at = entry.key.end_at },
+            .value = entry.value,
+        });
     }
-    return out;
+    return out.toOwnedSlice(alloc);
 }
 
 fn freeEntries(alloc: std.mem.Allocator, entries: []const wantfs.Entry) void {

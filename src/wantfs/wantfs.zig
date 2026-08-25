@@ -173,117 +173,7 @@ pub const MemFS = struct {
     }
 };
 
-// PathSet is an expression referring to a set of paths.
-pub const PathSet = union(enum) {
-    empty,
-    unit: Path,
-    prefix: Path,
-    suffix: Path,
-    NOT: *const PathSet,
-    AND: []const PathSet,
-    OR: []const PathSet,
-
-    // contains returns true if the PathSet contains the Path
-    pub fn contains(self: PathSet, x: Path) bool {
-        switch (self) {
-            .empty => false,
-            .unit => |p| std.mem.eql(u8, p, x),
-            .prefix => |p| x.len >= p.len and std.mem.startsWith(u8, x, p),
-            .suffix => |p| x.len >= p.len and std.mem.endsWith(u8, x, p),
-            .NOT => |child| !child.contains(x),
-            .AND => |children| {
-                for (children) |child| {
-                    if (!child.contains(x)) return false;
-                }
-                return true;
-            },
-            .OR => |children| {
-                for (children) |child| {
-                    if (child.contains(x)) return true;
-                }
-                return false;
-            },
-        }
-    }
-
-    // destroy recursively frees the PathSet memory from allocator.
-    // Depending on how the PathSet was allocated, you may never need to call this.
-    pub fn destroy(self: *PathSet, alloc: std.mem.Allocator) void {
-        switch (self.*) {
-            .empty => {},
-            .unit => |p| alloc.free(p),
-            .prefix => |p| alloc.free(p),
-            .suffix => |p| alloc.free(p),
-            .NOT => |child| {
-                @constCast(child).deinit(alloc);
-                alloc.destroy(child);
-            },
-            .AND => |children| {
-                for (children) |*child| @constCast(child).deinit(alloc);
-                alloc.free(children);
-            },
-            .OR => |children| {
-                for (children) |*child| @constCast(child).deinit(alloc);
-                alloc.free(children);
-            },
-        }
-    }
-
-    pub fn deinit(self: *PathSet, alloc: std.mem.Allocator) void {
-        self.destroy(alloc);
-    }
-
-    pub fn destory(self: *PathSet, alloc: std.mem.Allocator) void {
-        self.destroy(alloc);
-    }
-
-    pub fn clone(self: PathSet, alloc: std.mem.Allocator) !PathSet {
-        return switch (self) {
-            .empty => .empty,
-            .unit => |p| .{ .unit = try alloc.dupe(u8, p) },
-            .prefix => |p| .{ .prefix = try alloc.dupe(u8, p) },
-            .suffix => |p| .{ .suffix = try alloc.dupe(u8, p) },
-            .NOT => |child| blk: {
-                const out = try alloc.create(PathSet);
-                errdefer alloc.destroy(out);
-                out.* = try child.clone(alloc);
-                break :blk .{ .NOT = out };
-            },
-            .AND => |children| blk: {
-                var out = try alloc.alloc(PathSet, children.len);
-                errdefer alloc.free(out);
-
-                var i: usize = 0;
-                errdefer {
-                    var j: usize = 0;
-                    while (j < i) : (j += 1) out[j].destroy(alloc);
-                    alloc.free(out);
-                }
-                for (children) |child| {
-                    out[i] = try child.clone(alloc);
-                    i += 1;
-                }
-                break :blk .{ .AND = out };
-            },
-            .OR => |children| blk: {
-                var out = try alloc.alloc(PathSet, children.len);
-                errdefer alloc.free(out);
-
-                var i: usize = 0;
-                errdefer {
-                    var j: usize = 0;
-                    while (j < i) : (j += 1) out[j].destroy(alloc);
-                    alloc.free(out);
-                }
-                for (children) |child| {
-                    out[i] = try child.clone(alloc);
-                    i += 1;
-                }
-                break :blk .{ .OR = out };
-            },
-        };
-    }
-};
+pub const PathSet = @import("pathset.zig").PathSet;
 
 pub const WireIndex = struct {
     entries: []const WireEntry,
@@ -305,49 +195,6 @@ pub const MIndex = zmyc.assertType(packed struct {
 pub const Root = packed struct {
     idx: MIndex,
 };
-
-pub fn importPath(io: std.Io, dst: stores.WO, p: Path) !Root {
-    var f = try std.Io.Dir.openFileAbsolute(io, p, .{});
-    defer f.close(io);
-    return try importFile(io, dst, f);
-}
-
-// importFile imports a single regular file into the store and returns
-// a Root referencing it. The first entry is an Info entry with an empty
-// path. The file contents are split into extents of at most
-// MAX_BLOB_SIZE bytes each.
-pub fn importFile(io: std.Io, dst: stores.WO, f: std.Io.File) !Root {
-    const stat = try f.stat(io);
-    const total_size = stat.size;
-
-    var entries: std.ArrayList(Entry) = .empty;
-    defer entries.deinit(std.heap.page_allocator);
-
-    // Info entry for the file path.
-    try entries.append(std.heap.page_allocator, .{
-        .key = .{ .path = "", .end_at = 0 },
-        .value = .{ .info = .{ .mode = stat.permissions.toMode() } },
-    });
-
-    // Read the file contents and post as one or more extents.
-    var offset: u64 = 0;
-    var end_at: u64 = 0;
-    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-    while (offset < total_size) {
-        const chunk_size = @min(@as(usize, stores.MAX_BLOB_SIZE), @as(usize, @intCast(total_size - offset)));
-        const n = try std.Io.File.readPositionalAll(f, io, buf[0..chunk_size], offset);
-        if (n != chunk_size) return error.UnexpectedEof;
-        const cid = try dst.post(io, buf[0..n]);
-        end_at += n;
-        try entries.append(std.heap.page_allocator, .{
-            .key = .{ .path = "", .end_at = end_at },
-            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
-        });
-        offset += n;
-    }
-
-    return try rootFromEntries(io, dst, &entries, total_size);
-}
 
 // importStream imports a single regular file into the store and returns
 // a Root referencing it, reading from `reader`. The first entry is an Info
@@ -386,7 +233,7 @@ pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Root {
 
 // rootFromEntries encodes `entries` into wire format and returns a Root which
 // references them in the store.
-fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList(Entry), byte_count: u64) !Root {
+pub fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList(Entry), byte_count: u64) !Root {
     // Convert entries to wire format.
     var wire_entries = std.ArrayList(WireEntry).empty;
     defer wire_entries.deinit(std.heap.page_allocator);
@@ -419,15 +266,19 @@ fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList(Ent
 // readFile reads all file data from a Root and returns it as an owned
 // slice. The Root must have been created by importFile (flat, depth 0).
 pub fn readFile(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: Root) ![]u8 {
-    // Unmarshal the entries list from the store.
-    const entries = try zmyc.unmarshal([]MEntry, allocator, io, ro, root.idx.entries);
-    defer allocator.free(entries);
+    var it = try Iter.init(allocator, io, ro, root);
+    defer it.deinit();
 
-    // Calculate total extent data size.
+    // Collect extents and compute the total size in a single pass.
+    var extents: std.ArrayList(Extent) = .empty;
+    defer extents.deinit(allocator);
     var total: usize = 0;
-    for (entries) |mentr| {
-        switch (mentr.value) {
-            .extent => |ext| total += ext.len,
+    while (try it.next()) |entry| {
+        switch (entry.value) {
+            .extent => |ext| {
+                try extents.append(allocator, ext);
+                total += ext.len;
+            },
             .info => {},
         }
     }
@@ -436,15 +287,10 @@ pub fn readFile(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: R
     const out = try allocator.alloc(u8, total);
     errdefer allocator.free(out);
     var off: usize = 0;
-    for (entries) |mentr| {
-        switch (mentr.value) {
-            .extent => |ext| {
-                const got = try ro.get(io, ext.ref.cid, out[off .. off + ext.len]);
-                if (got != ext.len) return error.InvalidLoadSize;
-                off += ext.len;
-            },
-            .info => {},
-        }
+    for (extents.items) |ext| {
+        const got = try ro.get(io, ext.ref.cid, out[off .. off + ext.len]);
+        if (got != ext.len) return error.InvalidLoadSize;
+        off += ext.len;
     }
     return out;
 }
@@ -454,200 +300,14 @@ pub fn readFile(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: R
 /// the file's info entry) followed by zero or more `appendData` calls (which
 /// post extents referencing the file's content). File content is posted to the
 /// store as it is appended, so only entry metadata is buffered in memory.
-pub const Writer = struct {
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    dst: stores.WO,
-    entries: std.ArrayList(Entry) = .empty,
-    paths: std.ArrayList([]const u8) = .empty,
-    prev_path: ?[]const u8 = null,
-    byte_count: u64 = 0,
+pub const Writer = @import("./writer.zig");
+pub const Iter = @import("./iterator.zig");
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, dst: stores.WO) Writer {
-        return .{ .allocator = allocator, .io = io, .dst = dst };
-    }
-
-    pub fn deinit(self: *Writer) void {
-        for (self.paths.items) |p| self.allocator.free(p);
-        self.paths.deinit(self.allocator);
-        self.entries.deinit(self.allocator);
-        self.* = undefined;
-    }
-
-    /// putFile appends a regular file at `path`, posting `data` as extents.
-    pub fn putFile(self: *Writer, path: []const u8, mode: u32, data: []const u8) !void {
-        try self.startFile(path, mode);
-        try self.appendData(data);
-    }
-
-    /// startFile begins a new file at `path`, posting its info entry. The path
-    /// is duplicated and owned by the Writer until deinit or flush.
-    ///
-    /// Paths must be added in strictly increasing byte order: the wire format
-    /// delta-encodes each path against the previous one, so an out-of-order
-    /// path would corrupt the resulting Root.
-    pub fn startFile(self: *Writer, path: []const u8, mode: u32) !void {
-        if (self.prev_path) |prev| {
-            if (std.mem.order(u8, prev, path) != .lt) return error.OutOfOrderPath;
-        }
-        const owned = try self.allocator.dupe(u8, path);
-        errdefer self.allocator.free(owned);
-        self.prev_path = owned;
-        try self.paths.append(self.allocator, owned);
-        try self.entries.append(self.allocator, .{
-            .key = .{ .path = owned, .end_at = 0 },
-            .value = .{ .info = .{ .mode = mode } },
-        });
-    }
-
-    /// appendData posts `data` as one or more extents of the most recent file.
-    pub fn appendData(self: *Writer, data: []const u8) !void {
-        if (data.len == 0) return;
-        if (self.entries.items.len == 0) return error.AppendWithoutFile;
-        const idx = self.entries.items.len - 1;
-        const path = self.entries.items[idx].key.path;
-        var end_at = self.entries.items[idx].key.end_at;
-        var offset: usize = 0;
-        while (offset < data.len) {
-            const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
-            const cid = try self.dst.post(self.io, data[offset .. offset + n]);
-            end_at += n;
-            self.byte_count += n;
-            try self.entries.append(self.allocator, .{
-                .key = .{ .path = path, .end_at = end_at },
-                .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
-            });
-            offset += n;
-        }
-    }
-
-    /// flush produces a Root referencing the buffered entries.
-    pub fn flush(self: *Writer) !Root {
-        return try rootFromEntries(self.io, self.dst, &self.entries, self.byte_count);
-    }
-};
-
-// materialize reconstructs the filesystem tree described by `root` into the
-// host directory `dir`. Directories and regular files are created with the
-// modes recorded in their Info entries; symlinks and other special file types
-// are skipped (wantfs does not represent link targets).
-pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void {
-    const alloc = std.heap.page_allocator;
-    const entries = try zmyc.unmarshal([]MEntry, alloc, io, ro, root.idx.entries);
-    defer alloc.free(entries);
-
-    var prev_path: []const u8 = "";
-    var prev_end_at: u64 = 0;
-    var cur_file: ?std.Io.File = null;
-    defer if (cur_file) |*f| f.close(io);
-    var cur_end_at: u64 = 0;
-
-    for (entries) |m| {
-        const append = try zmyc.unmarshal([]u8, alloc, io, ro, m.key.append);
-        defer alloc.free(append);
-
-        const keep = prev_path.len - @as(usize, @intCast(m.key.backup));
-        const full_path = try alloc.alloc(u8, keep + append.len);
-        if (keep > 0) @memcpy(full_path[0..keep], prev_path[0..keep]);
-        if (append.len > 0) @memcpy(full_path[keep..], append);
-        if (prev_path.len > 0) alloc.free(prev_path);
-        prev_path = full_path;
-
-        const end_at: u64 = if (m.key.end_at_delta == END_AT_RESET)
-            0
-        else
-            prev_end_at + @as(u64, m.key.end_at_delta);
-        prev_end_at = end_at;
-
-        switch (m.value) {
-            .info => |info| {
-                if (cur_file) |*f| {
-                    f.close(io);
-                    cur_file = null;
-                }
-                if (full_path.len == 0) continue; // the root itself is implicit.
-                switch (info.mode & 0o170000) {
-                    0o040000 => try dir.createDirPath(io, full_path),
-                    0o100000 => {
-                        cur_file = try dir.createFile(io, full_path, .{
-                            .permissions = .fromMode(info.mode & 0o7777),
-                        });
-                        cur_end_at = 0;
-                    },
-                    else => {}, // symlinks and other special files are skipped.
-                }
-            },
-            .extent => |ext| {
-                if (cur_file) |*f| {
-                    if (end_at != cur_end_at + ext.len) return error.InvalidExtentEndAt;
-                    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-                    const got = try ro.get(io, ext.ref.cid, buf[0..ext.len]);
-                    if (got != ext.len) return error.InvalidLoadSize;
-                    try f.writeStreamingAll(io, buf[0..got]);
-                    cur_end_at = end_at;
-                } else {
-                    return error.MaterializeExtentWithoutFile;
-                }
-            },
-        }
-    }
-}
-
-// importDir walks the host directory `dir` and imports it into the store,
-// returning a Root referencing the resulting tree. Paths are added in strictly
-// increasing byte order via a sorted depth-first walk. Symlinks are skipped.
-pub fn importDir(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir) !Root {
-    var writer = Writer.init(alloc, io, wo);
-    defer writer.deinit();
-    try importDirInto(io, alloc, &writer, dir, "");
-    return try writer.flush();
-}
-
-fn importDirInto(io: std.Io, alloc: std.mem.Allocator, writer: *Writer, dir: std.Io.Dir, prefix: []const u8) !void {
-    var names = std.ArrayList([]const u8).empty;
-    defer names.deinit(alloc);
-
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if (entry.kind == .sym_link) continue;
-        const name = try alloc.dupe(u8, entry.name);
-        errdefer alloc.free(name);
-        try names.append(alloc, name);
-    }
-
-    std.mem.sort([]const u8, names.items, {}, lessThanPath);
-
-    for (names.items) |name| {
-        defer alloc.free(name);
-        const sub_path = try std.fs.path.join(alloc, &.{ prefix, name });
-        defer alloc.free(sub_path);
-
-        const st = try dir.statFile(io, name, .{});
-        switch (st.kind) {
-            .directory => {
-                try writer.startFile(sub_path, 0o040000 | (st.permissions.toMode() & 0o7777));
-                var sub_dir = try dir.openDir(io, name, .{ .iterate = true });
-                defer sub_dir.close(io);
-                try importDirInto(io, alloc, writer, sub_dir, sub_path);
-            },
-            .file => {
-                try writer.startFile(sub_path, 0o100000 | (st.permissions.toMode() & 0o7777));
-                var f = try dir.openFile(io, name, .{});
-                defer f.close(io);
-                var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-                var offset: u64 = 0;
-                while (true) {
-                    const n = try f.readPositionalAll(io, &buf, offset);
-                    if (n == 0) break;
-                    try writer.appendData(buf[0..n]);
-                    offset += n;
-                }
-            },
-            else => {},
-        }
-    }
-}
-
-fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
-}
+// Port consolidates all operations that read from or write to the real POSIX
+// filesystem (importPath, importFile, importDir, materialize). The individual
+// symbols are re-exported below for compatibility with existing call sites.
+pub const porting = @import("./porting.zig");
+pub const importPath = porting.importPath;
+pub const importFile = porting.importFile;
+pub const materialize = porting.materialize;
+pub const importDir = porting.importDir;
