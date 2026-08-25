@@ -247,3 +247,44 @@ test "match arms must have the same type" {
     // The mismatched defn is skipped, so it never reaches the namespace.
     try std.testing.expectEqual(@as(usize, 0), mod.ns.len);
 }
+
+test "macro expands in expression position" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // `(Id v)` expands to `v`, so the argument 42 is substituted into the
+    // defn's body. The macro itself is dropped from the namespace.
+    const source =
+        \\(def Id (#macro {v} v))
+        \\(defn f () (Id 42))
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "f");
+
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{ Ctx });
+    const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u8, @as(u8, 42));
+}
+
+test "macro expansion nests so a macro can feed another" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Ibx (identity box) expands to a Byte; a def with an Ibx value expands
+    // that macro once, then the outer macro expands the result.
+    const source =
+        \\(def Pair (#macro {a b} (Sum a b)))
+        \\(def pair (Pair B8 B16))
+        \\
+    ;
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    const mod = try r.compileModule(source, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    // Both macros are dropped; only the alias remains.
+    try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
+}

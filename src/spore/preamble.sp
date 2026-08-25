@@ -6,6 +6,7 @@
 (def defn #defn)
 (def import #import)
 (def main #main)
+(def macro #macro)
 
 // Body forms
 (def let #let)
@@ -45,6 +46,7 @@
 (def Empty (Sum))
 
 // (def Maybe (#macro {elem} (Sum elem Unit)))
+(def Maybe (#macro {elem} (Sum elem Unit)))
 
 // TYPES END
 

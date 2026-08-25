@@ -20,6 +20,7 @@ test "parser table" {
     const cases = [_]Case{
         .{ .source = "", .expected = .{ .root_count = 0 } },
         .{ .source = "#eval", .expected = .{ .root_count = 1 } },
+        .{ .source = "#macro", .expected = .{ .root_count = 1 } },
         .{ .source = "alpha 42 [1,2]", .expected = .{ .root_count = 3 } },
         .{ .source = "alpha\n\nbeta", .expected = .{ .root_count = 3 } },
         .{ .source = "alpha // note\nbeta", .expected = .{ .root_count = 3 } },

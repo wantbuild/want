@@ -129,9 +129,10 @@ pub const AST = struct {
             .{ "List", Prim.List },
             .{ "Distinct", Prim.Distinct },
             .{ "Bit", Prim.Bit },
-            .{ "Lazy", Prim.Lazy },
-            .{ "Proc", Prim.Proc },
-            .{ "lazy", Prim.lazy },
+.{ "Lazy", Prim.Lazy },
+             .{ "Proc", Prim.Proc },
+             .{ "lazy", Prim.lazy },
+             .{ "macro", Prim.macro },
         };
         inline for (prims) |p| {
             if (std.mem.eql(u8, name, p[0])) return p[1];

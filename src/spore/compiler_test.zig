@@ -275,3 +275,67 @@ test "lambda return type rejects an untyped parameter body" {
     try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
+
+test "macro definition is dropped from module output" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A `#macro` definition has no runtime representation, so it must not
+    // appear in the module's namespace.
+    const output = try compileSource(&d.store, &d.diags, "(def Maybe (#macro {elem} (Sum elem Unit)))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "def value expands a macro" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // `(def MyBox (Box 1))` expands the Box macro to `(Product 1)`.
+    // The macro itself stays out of the namespace; only the alias remains.
+    const output = try compileSource(&d.store, &d.diags, "(def Box (#macro {elem} (Product elem)))\n(def MyBox (Box 1))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "preamble macro is available globally" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The preamble defines `Maybe` as a macro; it can be called without a local
+    // definition. The macro itself stays out of the namespace; only the `Unit`
+    // value and the `MyMaybe` alias remain.
+    const output = try compileSource(&d.store, &d.diags, "(def Unit (Product))\n(def MyMaybe (Maybe 1))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
+}
+
+test "macro called with wrong arity records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def Maybe (#macro {elem} (Sum elem Unit)))\n(def Bad (Maybe B8 B16))\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("macro called with the wrong number of arguments", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "macro with non-symbol parameter records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def Bad (#macro {42} 1))\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("macro parameters must be a tuple of symbols", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "macro definition must take exactly two arguments" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def Bad (#macro {a}))\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("macro called with the wrong number of arguments", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}

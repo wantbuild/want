@@ -42,6 +42,12 @@ pub const CompileError = ParseError || error{
     /// Ambiguous is raised by compileAST when no expected type is supplied and
     /// the node's type cannot be determined by the normal rules.
     Ambiguous,
+    /// MacroArity is raised when a macro is called with a number of arguments
+    /// that does not match the number of parameters it declares.
+    MacroArity,
+    /// ExpectedMacroParams is raised when a `#macro` definition's first
+    /// argument is not a tuple of symbols.
+    ExpectedMacroParams,
 };
 
 pub const preamble = @embedFile("preamble.sp");
@@ -166,6 +172,18 @@ const ValueIndex = std.HashMapUnmanaged(
     std.hash_map.StringContext,
     std.hash_map.default_max_load_percentage,
 );
+
+/// MacroDef is a compile-time macro: a tuple of parameter symbols whose
+/// occurrences in `body` are replaced by the call's arguments. Macros have
+/// no runtime representation, so they are dropped from module output.
+const MacroDef = struct {
+    params: []const ast_mod.AST,
+    body: ast_mod.AST,
+};
+
+/// MacroIndex maps a macro name to its definition. Keys are slices into
+/// source text (the preamble or a package file), so they are not owned.
+const MacroIndex = std.StringHashMap(MacroDef);
 
 /// PrimTable maps a symbol's name to the primitive it resolves to, as
 /// declared by the preamble's `(def X #prim)` directives. The compiler uses it
@@ -374,6 +392,8 @@ const Gen = struct {
     /// prims resolves Symbols to primitives at compile time. It is only
     /// consulted for the head of an SExpr; a primitive is never a symbol.
     prims: *const PrimTable,
+    /// macros resolves Symbols to compile-time macro definitions.
+    macros: *const MacroIndex,
     /// zctx caches runtime-derived mycelium type descriptors, needed to
     /// compile a Lambda (a nested Proc) to a value.
     zctx: *zmyc.Ctx,
@@ -382,8 +402,8 @@ const Gen = struct {
     data: ?myc.AnyValue = null,
     data_node: ?myc.ProgBuilder.Node = null,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, zctx: *zmyc.Ctx) Gen {
-        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .zctx = zctx };
+    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .macros = macros, .zctx = zctx };
     }
 
     fn deinit(self: *Gen) void {
@@ -484,6 +504,23 @@ pub const Compiler = struct {
         }
         var main_node: ?ast_mod.AST = null;
 
+        // Parse the preamble once and keep its AST alive in `ctx` for the
+        // whole compile, so preamble macros (whose definitions reference the
+        // preamble's AST nodes directly) stay valid.
+        var preamble_diags = Diagnostics.init(self.allocator);
+        defer preamble_diags.deinit();
+        const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
+        try ctx._asts.append(self.allocator, preamble_ast);
+        const preamble_nodes = preamble_ast.parsed.SExpr;
+
+        // macro_index resolves Symbols to compile-time macros. It is seeded
+        // from the preamble's `(def X (#macro ...))` declarations, so preamble
+        // macros are available globally, then extended by package files. Keys
+        // are slices into the embedded preamble or package source, so they are
+        // not owned.
+        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_nodes);
+        defer macro_index.deinit();
+
         // zctx caches runtime-derived mycelium type descriptors for this
         // compile's store, so each distinct type (e.g. each Proc arity) has
         // its descriptor closure derived and posted once.
@@ -511,7 +548,7 @@ pub const Compiler = struct {
             defer scope.deinit();
 
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, &ctx, diags, &imports, &scope, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, &main_node, node);
+                try self.applyDirective(io, wo, ro, &zctx, &ctx, diags, &imports, &scope, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, &macro_index, &main_node, node);
             }
         }
 
@@ -525,13 +562,13 @@ pub const Compiler = struct {
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, main_node: *?ast_mod.AST, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, ctx, diags, imports, scope, ast_index, values_index, defn_arity, builtins, prim_table, main_node, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, ctx, diags, imports, scope, ast_index, values_index, defn_arity, builtins, prim_table, macro_index, main_node, node) catch |e| {
             try self.recordErr(diags, e, node.beg, node.end);
         };
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, main_node: *?ast_mod.AST, node: ast_mod.AST) anyerror!void {
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
@@ -542,8 +579,8 @@ pub const Compiler = struct {
                 const prim = resolveHeadPrim(prim_table, children) orelse return error.UnknownDirective;
                 switch (prim) {
                     .import => try self.resolveImports(io, wo, ro, imports, scope, children),
-                    .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, scope, children),
-                    .defn => try self.addDefn(zctx, io, wo, ctx, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, children),
+                    .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, macro_index, scope, children),
+                    .defn => try self.addDefn(zctx, io, wo, ctx, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, macro_index, children),
                     .main => {
                         if (children.len != 2) return error.InvalidDirective;
                         if (main_node.* != null) return error.DuplicateMain;
@@ -636,7 +673,48 @@ pub const Compiler = struct {
         return table;
     }
 
-    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
+    /// collectPreambleMacros records every `(def X (#macro ...))` declaration
+    /// of the preamble as X -> define, so preamble macros (e.g. the `Maybe`
+    /// type constructor) are available globally before any package file is
+    /// compiled. `nodes` are the preamble's top-level SExpr nodes; the returned
+    /// definitions reference them directly, so the preamble AST must outlive
+    /// the returned table. The map's keys are slices into the embedded pretext
+    /// and are not owned.
+    fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, nodes: []const ast_mod.AST) !MacroIndex {
+        _ = self;
+        var table: MacroIndex = .init(alloc);
+
+        for (nodes) |node| {
+            if (node.parsed != .SExpr) continue;
+            const children = node.parsed.SExpr;
+            if (children.len < 3) continue;
+            const head_prim: ?ast_mod.AST.Prim = switch (children[0].parsed) {
+                .Prim => |p| p,
+                .Symbol => |s| ast_mod.AST.primFromName(s),
+                else => null,
+            };
+            const hp = head_prim orelse continue;
+            if (hp != .def and hp != ._const) continue;
+            const name = switch (children[1].parsed) {
+                .Symbol => |s| s,
+                else => continue,
+            };
+            const value = children[2];
+            // Only `(#macro ...)` values are macro definitions.
+            const is_macro = switch (value.parsed) {
+                .SExpr => |c| c.len > 0 and switch (c[0].parsed) {
+                    .Prim => |p| p == .macro,
+                    else => false,
+                },
+                else => false,
+            };
+            if (!is_macro) continue;
+            try table.put(name, try macroDefn(value));
+        }
+        return table;
+    }
+
+    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
         if (nodes.len < 3) return error.InvalidDirective;
         const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
@@ -648,6 +726,22 @@ pub const Compiler = struct {
         }
         try ast_index.put(alloc, name, value);
 
+        // A value whose SExpr head resolves to `#macro` defines a compile-time
+        // macro: it is validated, stored in the macro table, and dropped from
+        // the runtime namespace (a macro has no runtime representation).
+        const is_macro = switch (value.parsed) {
+            .SExpr => |c| blk: {
+                const p = resolveHeadPrim(prims, c) orelse break :blk false;
+                break :blk p == .macro;
+            },
+            else => false,
+        };
+        if (is_macro) {
+            const md = try macroDefn(value);
+            try macro_index.put(name, md);
+            return;
+        }
+
         // A Lambda value defines a Proc; record its arity so `(main ...)` can
         // rebuild the Proc with an In-only input type, exactly as for defn.
         if (value.parsed == .Lambda) {
@@ -657,11 +751,11 @@ pub const Compiler = struct {
             try defn_arity.put(key, n);
         }
 
-        const any_val = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, scope, value);
+        const any_val = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value);
         try values_index.put(alloc, name, any_val);
     }
 
-    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, nodes: []const ast_mod.AST) anyerror!void {
+    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, nodes: []const ast_mod.AST) anyerror!void {
         if (nodes.len < 4) return error.InvalidDirective;
         const name_node = nodes[1];
         const name = switch (name_node.parsed) {
@@ -678,7 +772,7 @@ pub const Compiler = struct {
         const body = nodes[3..];
         const n = paramCount(params);
 
-        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, diags, n, params, body, values_index, builtins, prims);
+        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, diags, n, params, body, values_index, builtins, prims, macro_index);
 
         // Record the arity so `(main ...)` can rebuild the Proc with an
         // In-only input type.
@@ -693,9 +787,9 @@ pub const Compiler = struct {
 
     /// compileDefnArity dispatches a defn's compilation to the typed Proc
     /// builder for its runtime parameter count.
-    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
+    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, diags, k, params, body, values, builtins, prims);
+            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, diags, k, params, body, values, builtins, prims, macros);
         }
         return error.TooManyParameters;
     }
@@ -703,7 +797,7 @@ pub const Compiler = struct {
     /// compileDefn lowers a defn's parameters and body to a runnable Proc.
     /// Parameters read from the Proc input as fields of `In`; the body's last
     /// expression is the result.
-    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
+    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
         // The Builder's buffer is MAX_BLOB_SIZE bytes (~4MB); allocate it on
         // the heap so it does not sit on the (bounded) worker-thread stack,
         // especially when contextCodegen recurses into body compilation.
@@ -711,7 +805,7 @@ pub const Compiler = struct {
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
         defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins, prims, zctx);
+        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx);
         defer gen.deinit();
 
         var scope = Scope.init(alloc, null);
@@ -753,12 +847,12 @@ pub const Compiler = struct {
 
     /// compileLambda compiles a Lambda node to a Proc value, dispatching on
     /// its runtime parameter count (the size of its arguments table).
-    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
+    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
         const params = lambda[0].parsed.Table;
         const n = params.len;
         const expected = retExpected(lambda[1]);
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, lambda[2], values, builtins, prims);
+            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, lambda[2], values, builtins, prims, macros);
         }
         return error.TooManyParameters;
     }
@@ -771,12 +865,12 @@ pub const Compiler = struct {
     /// program's result. Each top-level body expression is compiled
     /// independently: a failed one is recorded in `diags` and skipped so
     /// later expressions still compile.
-    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable) anyerror!myc.AnyValue {
+    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
         const pb = try alloc.create(myc.ProgBuilder);
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
         defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins, prims, zctx);
+        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx);
         defer gen.deinit();
 
         var scope = Scope.init(alloc, null);
@@ -917,7 +1011,7 @@ pub const Compiler = struct {
                 },
             }
         }
-        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims);
+        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims, gen.macros);
         return .{ .node = try gen.refConst(proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
     }
 
@@ -1133,6 +1227,12 @@ pub const Compiler = struct {
     /// result is dynamic, so only an `any` expected type is provable.
     fn compileApply(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         _ = .{ self, io, wo, node };
+        // A macro call in expression position expands to its body, which is
+        // then compiled normally (so nested macro calls and prim forms expand).
+        if (try expandMacro(gen.alloc, gen.macros, node)) |expanded| {
+            defer freeAST(gen.alloc, expanded);
+            return self.compileAST(io, wo, gen, scope, diags, expanded, expected);
+        }
         if (expected) |exp| {
             if (classifyExpected(exp) != .any) {
                 return error.CannotInfer;
@@ -1279,15 +1379,26 @@ pub const Compiler = struct {
     // bare symbol is resolved as a reference (imported alias or a locally
     // defined value); a Lambda compiles to a Proc; any other node is treated
     // as a structural literal.
-    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, scope: *const FileScope, node: ast_mod.AST) anyerror!myc.AnyValue {
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST) anyerror!myc.AnyValue {
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims),
-            else => try self.encodeLiteral(zctx, io, wo, node),
+            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims, macro_index),
+            else => blk: {
+                // An SExpr whose head is a defined macro is expanded one level
+                // and the result encoded (recursing), so `(def X (Maybe B8))`
+                // resolves the macro at compile time and drops it from output.
+                if (node.parsed == .SExpr) {
+                    if (try expandMacro(self.allocator, macro_index, node)) |expanded| {
+                        defer freeAST(self.allocator, expanded);
+                        break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, expanded);
+                    }
+                }
+                break :blk try self.encodeLiteral(zctx, io, wo, node);
+            },
         };
     }
 
@@ -1343,6 +1454,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnsortedFileSlice => "package files must be sorted by name",
         error.MatchTypeMismatch => "match arm types differ",
         error.EmptyMatch => "match requires at least one arm",
+        error.MacroArity => "macro called with the wrong number of arguments",
+        error.ExpectedMacroParams => "macro parameters must be a tuple of symbols",
         else => @errorName(e),
     };
 }
@@ -1389,4 +1502,109 @@ fn isImport(nodes: []const ast_mod.AST) bool {
         .Symbol => |s| std.mem.eql(u8, s, "import"),
         else => false,
     };
+}
+
+/// macroDefn validates a `(#macro {params} body)` value and returns the
+/// extracted definition. The head must already resolve to the macro
+/// primitive. `#macro` requires exactly two arguments; the first must be a
+/// tuple of symbols, the second is the (unexpanded) template body.
+fn macroDefn(value: ast_mod.AST) anyerror!MacroDef {
+    const children = value.parsed.SExpr;
+    if (children.len != 3) return error.MacroArity;
+    // The params tuple may parse as a Product (`{a, b, c}`) or, without
+    // commas, a Body (`{elem}`); either way each element must be a symbol.
+    const params = switch (children[1].parsed) {
+        .Product => |p| p,
+        .Body => |b| b,
+        else => return error.ExpectedMacroParams,
+    };
+    for (params) |p| {
+        if (p.parsed != .Symbol) return error.ExpectedMacroParams;
+    }
+    return .{ .params = params, .body = children[2] };
+}
+
+/// expandMacro substitutes a macro call's arguments into its body, returning
+/// an owned AST (released with freeAST) when `node` is an SExpr whose head is
+/// a defined macro, or null when it is not a macro call.
+fn expandMacro(alloc: std.mem.Allocator, macros: *const MacroIndex, node: ast_mod.AST) !?ast_mod.AST {
+    const children = switch (node.parsed) {
+        .SExpr => |c| c,
+        else => return null,
+    };
+    if (children.len == 0) return null;
+    const head = switch (children[0].parsed) {
+        .Symbol => |s| s,
+        else => return null,
+    };
+    const def = macros.get(head) orelse return null;
+    const args = children[1..];
+    if (args.len != def.params.len) return error.MacroArity;
+    return @as(?ast_mod.AST, try substitute(alloc, def.params, args, def.body));
+}
+
+/// substitute deep-copies `node`, replacing every Symbol that names one of
+/// `params` with a deep copy of the corresponding `args` entry. The returned
+/// tree is owned by `alloc` and released with freeAST.
+fn substitute(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, node: ast_mod.AST) anyerror!ast_mod.AST {
+    const parsed: @TypeOf(node.parsed) = switch (node.parsed) {
+        .Symbol => |name| blk: {
+            for (params, args) |p, a| {
+                if (std.mem.eql(u8, p.parsed.Symbol, name)) {
+                    const sub = try substitute(alloc, params, args, a);
+                    break :blk sub.parsed;
+                }
+            }
+            break :blk node.parsed;
+        },
+        .SExpr => |nodes| .{ .SExpr = try mapSlice(alloc, params, args, nodes) },
+        .Product => |nodes| .{ .Product = try mapSlice(alloc, params, args, nodes) },
+        .Array => |nodes| .{ .Array = try mapSlice(alloc, params, args, nodes) },
+        .Body => |nodes| .{ .Body = try mapSlice(alloc, params, args, nodes) },
+        .Lambda => |children| .{ .Lambda = try mapSlice(alloc, params, args, children) },
+        .Table => |pairs| .{ .Table = try mapPairs(alloc, params, args, pairs) },
+        else => node.parsed,
+    };
+    return .{ .beg = node.beg, .end = node.end, .parsed = parsed };
+}
+
+fn mapSlice(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, nodes: []const ast_mod.AST) anyerror![]ast_mod.AST {
+    const out = try alloc.alloc(ast_mod.AST, nodes.len);
+    for (nodes, 0..) |n, i| out[i] = try substitute(alloc, params, args, n);
+    return out;
+}
+
+fn mapPairs(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, pairs: []const ast_mod.AST.Pair) anyerror![]ast_mod.AST.Pair {
+    const out = try alloc.alloc(ast_mod.AST.Pair, pairs.len);
+    for (pairs, 0..) |p, i| {
+        out[i].left = try substitute(alloc, params, args, p.left);
+        out[i].right = try substitute(alloc, params, args, p.right);
+    }
+    return out;
+}
+
+/// freeAST releases the structured children of an owned AST tree. Atom nodes
+/// (Symbol/String/Number/Prim/Ref/Comment/Newline) carry slices into source
+/// text and are intentionally not freed.
+fn freeAST(alloc: std.mem.Allocator, node: ast_mod.AST) void {
+    switch (node.parsed) {
+        .SExpr => |nodes| freeSlice(alloc, nodes),
+        .Product => |nodes| freeSlice(alloc, nodes),
+        .Array => |nodes| freeSlice(alloc, nodes),
+        .Body => |nodes| freeSlice(alloc, nodes),
+        .Lambda => |children| freeSlice(alloc, children),
+        .Table => |pairs| {
+            for (pairs) |p| {
+                freeAST(alloc, p.left);
+                freeAST(alloc, p.right);
+            }
+            alloc.free(pairs);
+        },
+        else => {},
+    }
+}
+
+fn freeSlice(alloc: std.mem.Allocator, nodes: []const ast_mod.AST) void {
+    for (nodes) |n| freeAST(alloc, n);
+    alloc.free(nodes);
 }
