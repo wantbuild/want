@@ -38,6 +38,7 @@ test "vm eval apply" {
         .{ .name = "set_field", .testFn = testSetField },
         .{ .name = "proc", .testFn = testProc },
         .{ .name = "imm", .testFn = testImm },
+        .{ .name = "interact", .testFn = testInteract },
     };
 
     var failed = false;
@@ -612,6 +613,51 @@ fn testImm() !void {
     const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
     try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
     try expectValue(&r, result, u8, @as(u8, 0xAB));
+}
+
+const TestHandler = struct {
+    port: myc.Port(void, void) = .{ .token = 0 },
+    value: myc.AnyValue = undefined,
+};
+
+fn testInteractFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, store: stores.RW) anyerror!myc.AnyValue {
+    const h: *TestHandler = @ptrCast(@alignCast(ctx));
+    h.port = port;
+    h.value = value;
+    const v = try myc.load(u8, std.testing.io, store.ro(), myc.Ref(u8){ .cid = value.ref.cid });
+    return myc.AnyValue.init(u8, std.testing.io, store.wo(), @as(u8, v + 1));
+}
+
+/// INTERACT resolves the port and value from the program data, dispatches
+/// through the registered IOHandler, and evaluates to the response.
+fn testInteract() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+
+    // Program: data = Product[Port, u8]; result = INTERACT(field(data, 0),
+    // field(data, 1)).
+    var b = myc.ProgBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    const data = try b.data();
+    const z = try b.imm(8, 0);
+    const o = try b.imm(8, 1);
+    const port = try b.field(data, z);
+    const value = try b.field(data, o);
+    _ = try b.interact(port, value);
+    const P = myc.Product(&.{ myc.Port(void, void), u8 });
+    const p: P = .{ .data = .{ .@"0" = myc.Port(void, void){ .token = 0xABCD }, .@"1" = @as(u8, 5) } };
+    const data_av = try myc.AnyValue.init(P, std.testing.io, r.mem.wo(), p);
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data_av);
+
+    var handler = TestHandler{ .port = .{ .token = 0 }, .value = undefined };
+    r.v.io_handler = .{ .ctx = &handler, .interact = testInteractFn };
+
+    const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    // The handler saw the port token and the value (5), and returned 6.
+    try std.testing.expectEqual(@as(u256, 0xABCD), handler.port.token);
+    const want_cid = try r.mem.wo().post(std.testing.io, &[_]u8{5});
+    try std.testing.expectEqual(want_cid, handler.value.ref.cid);
+    try expectValue(&r, result, u8, @as(u8, 6));
 }
 
 fn testProc() !void {

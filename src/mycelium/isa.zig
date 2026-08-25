@@ -78,6 +78,9 @@ pub const I2 = packed struct(u30) {
         LIST_SLOT,
         /// (l: List(T), x: T) => T
         LIST_APPEND,
+        /// interact (port: Port, value: AnyValue) => AnyValue
+        /// sends `value` to the host on `port` and evaluates to the response.
+        INTERACT,
     },
     arg0: u8,
     arg1: u8,
@@ -238,8 +241,8 @@ pub fn Builder(comptime cap: usize) type {
         }
 
         pub fn eval(self: *@This(), lazy: Node) !Node {
-            const r_lazy = try self.rel8(lazy);
-            self.emit(I{ .i2 = I2{ .op = .EVAL, .arg0 = r_lazy, .arg1 = 0 } });
+            const r_lazy = try self.rel24(lazy);
+            self.emit(I{ .i1 = I1{ .op = .EVAL, .arg0 = r_lazy } });
             return self.n - 1;
         }
 
@@ -343,6 +346,13 @@ pub fn Builder(comptime cap: usize) type {
         pub fn listConcat(self: *@This(), ls: Node) !Node {
             const r_ls = try self.rel8(ls);
             self.emit(I{ .i1 = I1{ .op = .LIST_CONCAT, .arg0 = r_ls } });
+            return self.n - 1;
+        }
+
+        pub fn interact(self: *@This(), port: Node, value: Node) !Node {
+            const r_port = try self.rel8(port);
+            const r_value = try self.rel8(value);
+            self.emit(I{ .i2 = I2{ .op = .INTERACT, .arg0 = r_port, .arg1 = r_value } });
             return self.n - 1;
         }
 

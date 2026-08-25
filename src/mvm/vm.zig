@@ -2,6 +2,7 @@ const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const accelerators = @import("accelerators.zig");
+const io_mod = @import("io.zig");
 
 const SELF_LAZY: myc.Type2 = .{ .code = myc.TypeCode.LAZY };
 const SELF_PROC: myc.Type2 = .{ .code = myc.TypeCode.PROC };
@@ -56,6 +57,9 @@ pub const VM = struct {
     /// cur_self is the value `SELF` evaluates to: the currently-running
     /// Proc (in an apply context) or Lazy (in an eval context).
     cur_self: ?Value,
+    /// io_handler is the optional host callback consulted by the `interact`
+    /// instruction. Null in pure/test contexts.
+    io_handler: ?io_mod.IOHandler = null,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, s: stores.RO) VM {
         return .{
@@ -233,6 +237,7 @@ pub const VM = struct {
                 },
                 .ASK => error.NotImplemented, // TODO: port effects
                 .DO => error.NotImplemented, // TODO: port effects
+                .INTERACT => try self.opInteract(results, i, inst),
                 .COND => try self.opCond(results, i, inst, false),
                 .COND_NOT => try self.opCond(results, i, inst, true),
                 .LIST_SLOT => try self.opListSlot(results, i, inst),
@@ -450,6 +455,27 @@ pub const VM = struct {
         const e = try self.bitSizeType(a.elem);
         const data = try self.sliceBits(table.data, idx * e, e);
         return Value{ ._type = a.elem, .data = data };
+    }
+
+    /// INTERACT(port, value) sends `value` to the host on `port` and
+    /// evaluates to the response. The port must evaluate to a Port value
+    /// (its 256-bit token is dispatched through the registered IOHandler);
+    /// the value is posted to the store and passed as an AnyValue.
+    fn opInteract(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+        const handler = self.io_handler orelse return error.NoIOHandler;
+        const port_val = try self.resolveNode(results, i, inst.arg0);
+        const value_val = try self.resolveNode(results, i, inst.arg1);
+        if (port_val._type.type2.code != .PORT) return error.TypeMismatch;
+        if (port_val.data.len < 32) return error.InvalidDataLength;
+
+        var port: myc.Port(void, void) = undefined;
+        @memcpy(std.mem.asBytes(&port), port_val.data[0..32]);
+
+        const value_cid = try self.postData(value_val.data);
+        const any_value = myc.AnyValue{ ._type = value_val._type, .ref = .{ .cid = value_cid } };
+
+        const result = try handler.interact(handler.ctx, port, any_value, self.mem.rw());
+        return self.loadAnyValue(result);
     }
 
     /// POST(x: T) posts x's bytes to the store and evaluates to a Ref[T].

@@ -81,6 +81,16 @@ const Runner = struct {
         defer vm_state.deinit();
         return vm_state.apply(self.ro(), loaded, args);
     }
+
+    /// runProcWith is runProc with an IOHandler registered on the VM, so a
+    /// program using `interact` dispatches through `handler`.
+    fn runProcWith(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue, handler: mvm.IOHandler) !myc.AnyValue {
+        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
+        var vm_state = mvm.VM.init(std.testing.allocator, self.io(), self.ro());
+        defer vm_state.deinit();
+        vm_state.io_handler = handler;
+        return vm_state.apply(self.ro(), loaded, args);
+    }
 };
 
 /// expectValue asserts that a VM result is content-identical to the value
@@ -287,4 +297,39 @@ test "macro expansion nests so a macro can feed another" {
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     // Both macros are dropped; only the alias remains.
     try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
+}
+
+const TestHandler = struct {
+    port: myc.Port(void, void) = .{ .token = 0 },
+    value: myc.AnyValue = undefined,
+};
+
+fn testInteractFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, store: stores.RW) anyerror!myc.AnyValue {
+    const h: *TestHandler = @ptrCast(@alignCast(ctx));
+    h.port = port;
+    h.value = value;
+    const v = try myc.load(u8, std.testing.io, store.ro(), myc.Ref(u8){ .cid = value.ref.cid });
+    return myc.AnyValue.init(u8, std.testing.io, store.wo(), @as(u8, v + 1));
+}
+
+test "compiled interact dispatches through the registered handler" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // f(port) = interact(port, 7): the port is an untyped parameter, the
+    // value is the literal 7. The registered handler returns 8.
+    const proc_value = try r.compileSymbol("(defn f (port) (interact port 7))\n", "f");
+
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{ Ctx, myc.Port(void, void) });
+    const arg_val: InputT = .{ .data = .{
+        .@"0" = Ctx{ .data = .{} },
+        .@"1" = myc.Port(void, void){ .token = 0x1234 },
+    } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+
+    var handler = TestHandler{ .port = .{ .token = 0 }, .value = undefined };
+    const result = try r.runProcWith(proc_value, args, .{ .ctx = &handler, .interact = testInteractFn });
+    try std.testing.expectEqual(@as(u256, 0x1234), handler.port.token);
+    try expectValue(&r, result, u8, @as(u8, 8));
 }

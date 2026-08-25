@@ -1122,6 +1122,60 @@ pub const Compiler = struct {
                     const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
                     return self.conform(io, wo, gen, scope, diags, code, expected, node);
                 },
+                // Core primitives, each lowering to its mycelium instruction.
+                // interact(port, value) sends `value` to the host on `port`
+                // and evaluates to the response.
+                .interact => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const port = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const value = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const result: Code = .{ .node = try gen.pb.interact(port.node, value.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // post(x) => Ref[T]
+                .post => {
+                    if (children.len != 2) return error.UnsupportedBody;
+                    const x = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const result: Code = .{ .node = try gen.pb.postRef(x.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // load(ref) => T
+                .load => {
+                    if (children.len != 2) return error.UnsupportedBody;
+                    const ref = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const result: Code = .{ .node = try gen.pb.loadRef(ref.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // apply(proc, input) => output
+                .apply => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const proc = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const input = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const result: Code = .{ .node = try gen.pb.apply(proc.node, input.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // eval(lazy) => T
+                .eval => {
+                    if (children.len != 2) return error.UnsupportedBody;
+                    const lazy = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const result: Code = .{ .node = try gen.pb.eval(lazy.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // const(x) evaluates to its argument, marking it a
+                // compile-time constant.
+                ._const => {
+                    if (children.len != 2) return error.UnsupportedBody;
+                    return self.compileAST(io, wo, gen, scope, diags, children[1], expected);
+                },
+                // proc(in_ty, out_ty, anyprog) => Proc
+                ._proc => {
+                    if (children.len != 4) return error.UnsupportedBody;
+                    const in_ty = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const out_ty = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const prog = try self.compileAST(io, wo, gen, scope, diags, children[3], null);
+                    const result: Code = .{ .node = try gen.pb.procSep(in_ty.node, out_ty.node, prog.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
                 else => return error.UnsupportedBody,
             }
         }
