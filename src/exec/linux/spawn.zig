@@ -23,17 +23,11 @@ pub const SpawnConfig = struct {
     mounts: []const config.MountConfig,
     network: []const config.NetworkConfig,
     /// fds are the file descriptors that are passed to the container.
-    fds: []const config.FdConfig,
+    fds: []const i32,
     stdin: FDConfig,
     stdout: FDConfig,
     stderr: FDConfig,
 };
-
-fn fdConfigNumber(fd_cfg: config.FdConfig) i32 {
-    return switch (fd_cfg) {
-        .inherit => |fd| @intCast(fd),
-    };
-}
 
 pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.process.Child {
     // The payload is moved onto fd 4 (the reserved main fd). Relocate any
@@ -59,13 +53,12 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         }
     }.get;
 
-    var shim_fds = std.ArrayList(config.FdConfig).empty;
+    var shim_fds = std.ArrayList(config.ShimFD).empty;
     defer shim_fds.deinit(alloc);
 
-    for (cfg.fds) |fd_cfg| {
-        const fd_num = fdConfigNumber(fd_cfg);
+    for (cfg.fds) |fd_num| {
         const shim_fd = try shimFdFor(&relocated, fd_num);
-        try shim_fds.append(alloc, .{ .inherit = @intCast(shim_fd) });
+        try shim_fds.append(alloc, shim_fd);
     }
 
     var mounts = std.ArrayList(config.MountConfig).empty;
@@ -77,7 +70,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
                 try mounts.append(alloc, .{ .dst = mc.dst, .src = .{ .seeded = @intCast(shim_fd) } });
                 // Keep the donor directory open in the shim until it is copied
                 // and closed, so closeExtraFds does not reap it.
-                try shim_fds.append(alloc, .{ .inherit = @intCast(shim_fd) });
+                try shim_fds.append(alloc, shim_fd);
             },
             else => try mounts.append(alloc, mc),
         }
@@ -99,8 +92,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         .fds = shim_fds.items,
     };
 
-    for (container_cfg.fds) |fd_cfg| {
-        const fd_num = fdConfigNumber(fd_cfg);
+    for (container_cfg.fds) |fd_num| {
         const flags = linux.fcntl(fd_num, linux.F.GETFD, 0);
         if (std.posix.errno(flags) == .SUCCESS) {
             _ = linux.fcntl(fd_num, linux.F.SETFD, flags & ~@as(usize, linux.FD_CLOEXEC));

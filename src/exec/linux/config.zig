@@ -28,16 +28,8 @@ pub const NetworkConfig = struct {};
 /// ShimFD is a file descriptor number as seen in the shim's fd table. The shim
 /// and the spawning host do not share an fd table, so an fd number presented
 /// to the shim is reported as a ShimFD to avoid conflating the two tables.
-pub const ShimFD = u32;
-
-// FdConfig describes the source of a file descriptor presented to the shim.
-pub const FdConfig = union(enum) {
-    /// inherit is a file descriptor presented to the shim, which is kept open
-    /// for the duration of the container set up. Note that this descriptor is
-    /// opened by the spawning host, so its number is a ShimFD as far as the
-    /// shim is concerned.
-    inherit: ShimFD,
-};
+///
+pub const ShimFD = i32;
 
 /// ContainerConfig is what is passed to the shim, json-encoded, as an argument.
 pub const ContainerConfig = struct {
@@ -52,5 +44,9 @@ pub const ContainerConfig = struct {
     mounts: []const MountConfig,
     network: []const NetworkConfig,
     /// fds are the file descriptors that are passed to the container.
-    fds: []FdConfig,
+    /// This is an authorative list,
+    /// 0 in this slice will be the 0 fd (aka stdin)
+    /// 1 in this slice will be the 1 fd (aka stdout)
+    /// 2 in this slice will be the 2 fd (aka stderr)
+    fds: []ShimFD,
 };

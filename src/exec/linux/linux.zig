@@ -8,7 +8,6 @@ const zigcelium = @import("zigcelium");
 const MountConfig = @import("config.zig").MountConfig;
 const NetworkConfig = @import("config.zig").NetworkConfig;
 const ContainerConfig = @import("config.zig").ContainerConfig;
-const FdConfig = @import("config.zig").FdConfig;
 const SpawnConfig = @import("spawn.zig").SpawnConfig;
 const spawn_mod = @import("spawn.zig");
 
@@ -63,7 +62,7 @@ pub const Executor = struct {
         defer mounts.deinit(alloc);
 
         // Sync fds passed to the shim, and the staging dirs they reference.
-        var fds: std.ArrayList(FdConfig) = .empty;
+        var fds: std.ArrayList(i32) = .empty;
         defer fds.deinit(alloc);
 
         // Staging dirs opened for sync; kept open for the container run.
@@ -134,7 +133,7 @@ pub const Executor = struct {
                 switch (port) {
                     .stdin => {
                         // Bind the host stdin through to the payload.
-                        try fds.append(alloc, .{ .inherit = 0 });
+                        try fds.append(alloc, 0);
                         break :blk .inherit;
                     },
                     else => return error.InvalidStdinPort,
