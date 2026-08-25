@@ -128,7 +128,7 @@ pub const CSpawnTask = struct {
     pub const Mount = struct {
         pub const Src = union(enum) {
             snapshot: wantfs.Root,
-            port: myc.Port(void, void, myc.AnyValue, myc.AnyValue),
+            port: myc.Port(void, void),
             empty_dir,
             procfs,
             sysfs,

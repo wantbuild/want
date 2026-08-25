@@ -283,18 +283,14 @@ pub const Tree = packed struct {
 };
 
 pub const Port = packed struct {
-    sample: values.AnyType = undefined,
-    tell: values.AnyType = undefined,
-    req: values.AnyType,
-    resp: values.AnyType,
+    motor: values.AnyType = undefined,
+    sensor: values.AnyType = undefined,
 
     pub const mtype: dyn.Type = .{ .type2 = Type2.Port };
 
     pub fn sync(self: Port, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-        try self.sample.sync(io, alloc, src, dst);
-        try self.tell.sync(io, alloc, src, dst);
-        try self.req.sync(io, alloc, src, dst);
-        try self.resp.sync(io, alloc, src, dst);
+        try self.motor.sync(io, alloc, src, dst);
+        try self.sensor.sync(io, alloc, src, dst);
     }
 };
 

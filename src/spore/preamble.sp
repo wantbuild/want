@@ -39,9 +39,10 @@
 /// Proc defines a Proc type
 (def Proc #Proc)
 
-(def Byte (#Array #Bit 8))
-(def String (#List Byte))
+(def Byte (Array #Bit 8))
+(def String (List Byte))
 (def Unit (Product))
+(def Empty (Sum))
 
 // (def Maybe (#macro {elem} (Sum elem Unit)))
 

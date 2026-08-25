@@ -30,7 +30,7 @@ pub fn productTypeBits(n: u24) u32 {
 pub const LIST_TYPE_BITS = ANY_TYPE_BITS;
 pub const LAZY_TYPE_BITS = ANY_TYPE_BITS;
 pub const PROC_TYPE_BITS = 2 * ANY_TYPE_BITS;
-pub const PORT_TYPE_BITS = 4 * ANY_TYPE_BITS;
+pub const PORT_TYPE_BITS = 2 * ANY_TYPE_BITS;
 pub const FRACTAL_TYPE_BITS = ANY_TYPE_BITS;
 pub const ANY_TYPE_TYPE_BITS = 0;
 pub const ANY_VALUE_TYPE_BITS = 0;

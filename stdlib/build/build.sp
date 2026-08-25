@@ -3,7 +3,8 @@
 /// Build context, a namespace of resources.
 (def Ctx ns.NS)
 
-(def Dep (Lazy Module))
+// Dep is a delayed computation producing another module.
+(def Dep (Proc Ctx Module))
 
 // ModuleConfig is the parsed contents of the WANT file.
 (def ModuleConfig (#Struct {
@@ -19,9 +20,17 @@
   modcfg : ModuleConfig,
 }))
 
-// buildModule runs a build on the module
-(defn buildModule {modcfg: ModuleConfig, fs : FS} Module
-  ()
-)
+(def InputStream (Port Empty Bytes))
+(def OutputStream (Port Bytes Empty))
 
-(
+(def stdin \{ctx: Ctx} InputStream {
+    (#unwrapAnyValue InputStream (ns.get ctx "stdin"))
+})
+
+(def stdout \{ctx: Ctx} OutputStream {
+    (#unwrapAnyValue OutputStream (ns.get ctx "stdout"))
+})
+
+(def stderr \{ctx: Ctx} OutputStream {
+    (#unwrapAnyValue OutputStream (ns.get ctx "stderr"))
+})

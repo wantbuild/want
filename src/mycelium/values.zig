@@ -296,20 +296,16 @@ pub fn Proc(comptime _in: type, comptime _out: type) type {
     };
 }
 
-pub fn Port(comptime _samp: type, comptime _tell: type, comptime _req: type, comptime _resp: type) type {
+pub fn Port(comptime _motor: type, comptime _sensor: type) type {
     return packed struct {
         token: u256,
 
-        const samp = _samp;
-        const tell = _tell;
-        const req = _req;
-        const resp = _resp;
+        const motor = _motor;
+        const sensor = _sensor;
 
         pub const mtype: dyn.Type = .{ .port = types.Port{
-            .sample = AnyType.comptimeInit(_samp),
-            .tell = AnyType.comptimeInit(_tell),
-            .req = AnyType.comptimeInit(_req),
-            .resp = AnyType.comptimeInit(_resp),
+            .motor = AnyType.comptimeInit(_motor),
+            .sensor = AnyType.comptimeInit(_sensor),
         } };
 
         pub fn sync(_: @This(), _: std.Io, _: stores.RO, _: stores.WO) anyerror!void {}
@@ -636,7 +632,7 @@ fn childTypesOf(comptime T: type) []const type {
             return switch (T.mtype) {
                 .array, .ref, .list => &.{@field(T, "elem")},
                 .sum, .product => @field(T, "fields"),
-                .port => &.{ @field(T, "samp"), @field(T, "tell"), @field(T, "req"), @field(T, "resp") },
+                .port => &.{ @field(T, "motor"), @field(T, "sensor") },
                 .proc => &.{ @field(T, "in"), @field(T, "out") },
                 else => &.{},
             };

@@ -33,7 +33,7 @@ pub const System = struct {
     ports: PortHM,
 
     const WorkTreeHM = std.StringHashMapUnmanaged(*WorkTree);
-    pub const MycPort = myc.Port(void, void, myc.AnyValue, myc.AnyValue);
+    pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Port);
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, runtime_dir: std.Io.Dir) !System {
