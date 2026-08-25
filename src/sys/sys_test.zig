@@ -104,8 +104,195 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
         .err => return error.Unexpected,
     };
 
-    // The result should be a u8 exit code. With the /dev mount, the
-    // payload should succeed (exit 0).
-    const exit_code = try zmyc.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, rw.ro(), got);
-    try std.testing.expectEqual(@as(u8, 0), exit_code);
+    // The result should carry the payload's exit code. With the /dev mount,
+    // the payload should succeed (exit 0).
+    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), cspawn_result.outputs.len);
+}
+
+test "linux.cspawn snapshot mount materializes wantfs root into container" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
+    var payload_file = try tmp.dir.openFile(std.testing.io, "payload", .{});
+    defer payload_file.close(std.testing.io);
+
+    const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
+
+    // Build a snapshot root containing a single file.
+    var writer = wantfs.Writer.init(std.testing.allocator, std.testing.io, wo);
+    defer writer.deinit();
+    try writer.startFile("file.txt", 0o100644);
+    try writer.appendData("snapshot-ok\n");
+    const snapshot_root = try writer.flush();
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/ci", .src = .{ .snapshot = snapshot_root } },
+    };
+
+    const cspawn_task = linux.CSpawnTask{
+        .init = init_root,
+        .args = &.{ "payload", "check", "/ci/file.txt", "snapshot-ok\n" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const input = try zmyc.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+
+    const task = Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const result = try system.spawn(rw.ro(), task);
+    const job = result[1];
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+}
+
+test "linux.cspawn output mount captures container dir into wantfs root" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
+    var payload_file = try tmp.dir.openFile(std.testing.io, "payload", .{});
+    defer payload_file.close(std.testing.io);
+
+    const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/out", .src = .output },
+    };
+
+    const cspawn_task = linux.CSpawnTask{
+        .init = init_root,
+        .args = &.{ "payload", "/out/foo.txt" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const input = try zmyc.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+
+    const task = Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const result = try system.spawn(rw.ro(), task);
+    const job = result[1];
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    defer std.testing.allocator.free(cspawn_result.outputs);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), cspawn_result.outputs.len);
+
+    // Materialize the captured output tree and verify the payload's file.
+    var out_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer out_tmp.cleanup();
+    try wantfs.materialize(std.testing.io, rw.ro(), cspawn_result.outputs[0], out_tmp.dir);
+
+    var out_buf: [64]u8 = undefined;
+    const written = try out_tmp.dir.readFile(std.testing.io, "foo.txt", &out_buf);
+    try std.testing.expectEqualStrings("spawn-ok\n", written);
+}
+
+test "linux.cspawn binds port-backed stdin/stdout" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
+    var payload_file = try tmp.dir.openFile(std.testing.io, "payload", .{});
+    defer payload_file.close(std.testing.io);
+
+    const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
+
+    const stdin_port = try system.add_port(.stdin);
+    const stdout_port = try system.add_port(.stdin);
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/dev", .src = .empty_dir },
+    };
+
+    const cspawn_task = linux.CSpawnTask{
+        .init = init_root,
+        .args = &.{ "payload", "/dev/out.txt" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .{ .port = stdin_port },
+        .stderr = .log,
+        .stdout = .{ .port = stdout_port },
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const input = try zmyc.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+
+    const task = Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const result = try system.spawn(rw.ro(), task);
+    const job = result[1];
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }

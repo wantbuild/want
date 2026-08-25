@@ -526,3 +526,128 @@ pub const Writer = struct {
         return try rootFromEntries(self.io, self.dst, &self.entries, self.byte_count);
     }
 };
+
+// materialize reconstructs the filesystem tree described by `root` into the
+// host directory `dir`. Directories and regular files are created with the
+// modes recorded in their Info entries; symlinks and other special file types
+// are skipped (wantfs does not represent link targets).
+pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void {
+    const alloc = std.heap.page_allocator;
+    const entries = try zmyc.unmarshal([]MEntry, alloc, io, ro, root.idx.entries);
+    defer alloc.free(entries);
+
+    var prev_path: []const u8 = "";
+    var prev_end_at: u64 = 0;
+    var cur_file: ?std.Io.File = null;
+    defer if (cur_file) |*f| f.close(io);
+    var cur_end_at: u64 = 0;
+
+    for (entries) |m| {
+        const append = try zmyc.unmarshal([]u8, alloc, io, ro, m.key.append);
+        defer alloc.free(append);
+
+        const keep = prev_path.len - @as(usize, @intCast(m.key.backup));
+        const full_path = try alloc.alloc(u8, keep + append.len);
+        if (keep > 0) @memcpy(full_path[0..keep], prev_path[0..keep]);
+        if (append.len > 0) @memcpy(full_path[keep..], append);
+        if (prev_path.len > 0) alloc.free(prev_path);
+        prev_path = full_path;
+
+        const end_at: u64 = if (m.key.end_at_delta == END_AT_RESET)
+            0
+        else
+            prev_end_at + @as(u64, m.key.end_at_delta);
+        prev_end_at = end_at;
+
+        switch (m.value) {
+            .info => |info| {
+                if (cur_file) |*f| {
+                    f.close(io);
+                    cur_file = null;
+                }
+                if (full_path.len == 0) continue; // the root itself is implicit.
+                switch (info.mode & 0o170000) {
+                    0o040000 => try dir.createDirPath(io, full_path),
+                    0o100000 => {
+                        cur_file = try dir.createFile(io, full_path, .{
+                            .permissions = .fromMode(info.mode & 0o7777),
+                        });
+                        cur_end_at = 0;
+                    },
+                    else => {}, // symlinks and other special files are skipped.
+                }
+            },
+            .extent => |ext| {
+                if (cur_file) |*f| {
+                    if (end_at != cur_end_at + ext.len) return error.InvalidExtentEndAt;
+                    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+                    const got = try ro.get(io, ext.ref.cid, buf[0..ext.len]);
+                    if (got != ext.len) return error.InvalidLoadSize;
+                    try f.writeStreamingAll(io, buf[0..got]);
+                    cur_end_at = end_at;
+                } else {
+                    return error.MaterializeExtentWithoutFile;
+                }
+            },
+        }
+    }
+}
+
+// importDir walks the host directory `dir` and imports it into the store,
+// returning a Root referencing the resulting tree. Paths are added in strictly
+// increasing byte order via a sorted depth-first walk. Symlinks are skipped.
+pub fn importDir(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir) !Root {
+    var writer = Writer.init(alloc, io, wo);
+    defer writer.deinit();
+    try importDirInto(io, alloc, &writer, dir, "");
+    return try writer.flush();
+}
+
+fn importDirInto(io: std.Io, alloc: std.mem.Allocator, writer: *Writer, dir: std.Io.Dir, prefix: []const u8) !void {
+    var names = std.ArrayList([]const u8).empty;
+    defer names.deinit(alloc);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind == .sym_link) continue;
+        const name = try alloc.dupe(u8, entry.name);
+        errdefer alloc.free(name);
+        try names.append(alloc, name);
+    }
+
+    std.mem.sort([]const u8, names.items, {}, lessThanPath);
+
+    for (names.items) |name| {
+        defer alloc.free(name);
+        const sub_path = try std.fs.path.join(alloc, &.{ prefix, name });
+        defer alloc.free(sub_path);
+
+        const st = try dir.statFile(io, name, .{});
+        switch (st.kind) {
+            .directory => {
+                try writer.startFile(sub_path, 0o040000 | (st.permissions.toMode() & 0o7777));
+                var sub_dir = try dir.openDir(io, name, .{ .iterate = true });
+                defer sub_dir.close(io);
+                try importDirInto(io, alloc, writer, sub_dir, sub_path);
+            },
+            .file => {
+                try writer.startFile(sub_path, 0o100000 | (st.permissions.toMode() & 0o7777));
+                var f = try dir.openFile(io, name, .{});
+                defer f.close(io);
+                var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+                var offset: u64 = 0;
+                while (true) {
+                    const n = try f.readPositionalAll(io, &buf, offset);
+                    if (n == 0) break;
+                    try writer.appendData(buf[0..n]);
+                    offset += n;
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}

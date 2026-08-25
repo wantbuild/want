@@ -90,6 +90,7 @@ pub const System = struct {
             self.alloc.destroy(tfs);
         }
         self.watched_dirs.deinit(self.alloc);
+        self.ports.deinit();
         self.fsstore.dir.close(self.io);
     }
 

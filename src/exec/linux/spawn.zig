@@ -22,12 +22,67 @@ pub const SpawnConfig = struct {
     root: std.Io.Dir,
     mounts: []const config.MountConfig,
     network: []const config.NetworkConfig,
+    /// fds are the file descriptors that are passed to the container.
+    fds: []const config.FdConfig,
     stdin: FDConfig,
     stdout: FDConfig,
     stderr: FDConfig,
 };
 
+fn fdConfigNumber(fd_cfg: config.FdConfig) i32 {
+    return switch (fd_cfg) {
+        .inherit => |fd| @intCast(fd),
+    };
+}
+
 pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.process.Child {
+    // The payload is moved onto fd 4 (the reserved main fd). Relocate any
+    // inherited fds (from stdin/seed mounts/fds) that already occupy fd 4 so
+    // the move does not clobber them; the shim memfd is created after these
+    // fds are open, so it can never collide with them.
+    //
+    // We collect every fd the shim must keep open: the explicit inherit fds,
+    // plus the donor directory fd of each seeded mount.
+    var relocated = std.AutoHashMap(i32, i32).init(alloc);
+    defer relocated.deinit();
+
+    const shimFdFor = struct {
+        fn get(rc: *std.AutoHashMap(i32, i32), fd: i32) !i32 {
+            if (fd == 4) {
+                if (rc.get(fd)) |existing| return existing;
+                const new_fd = try dupFd(fd);
+                closeFd(fd);
+                try rc.put(fd, new_fd);
+                return new_fd;
+            }
+            return fd;
+        }
+    }.get;
+
+    var shim_fds = std.ArrayList(config.FdConfig).empty;
+    defer shim_fds.deinit(alloc);
+
+    for (cfg.fds) |fd_cfg| {
+        const fd_num = fdConfigNumber(fd_cfg);
+        const shim_fd = try shimFdFor(&relocated, fd_num);
+        try shim_fds.append(alloc, .{ .inherit = @intCast(shim_fd) });
+    }
+
+    var mounts = std.ArrayList(config.MountConfig).empty;
+    defer mounts.deinit(alloc);
+    for (cfg.mounts) |mc| {
+        switch (mc.src) {
+            .seeded => |spfd| {
+                const shim_fd = try shimFdFor(&relocated, @intCast(spfd));
+                try mounts.append(alloc, .{ .dst = mc.dst, .src = .{ .seeded = @intCast(shim_fd) } });
+                // Keep the donor directory open in the shim until it is copied
+                // and closed, so closeExtraFds does not reap it.
+                try shim_fds.append(alloc, .{ .inherit = @intCast(shim_fd) });
+            },
+            else => try mounts.append(alloc, mc),
+        }
+    }
+
     const payload_fd = try createExecutableMemfd("want-payload", cfg.binary);
     errdefer closeFd(payload_fd);
 
@@ -39,15 +94,16 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         .main = @intCast(target_fd),
         .args = cfg.args,
         .env = cfg.env,
-        .mounts = cfg.mounts,
+        .mounts = mounts.items,
         .network = cfg.network,
-        .fds = &.{},
+        .fds = shim_fds.items,
     };
 
     for (container_cfg.fds) |fd_cfg| {
-        const flags = linux.fcntl(@intCast(fd_cfg.fd), linux.F.GETFD, 0);
+        const fd_num = fdConfigNumber(fd_cfg);
+        const flags = linux.fcntl(fd_num, linux.F.GETFD, 0);
         if (std.posix.errno(flags) == .SUCCESS) {
-            _ = linux.fcntl(@intCast(fd_cfg.fd), linux.F.SETFD, flags & ~@as(usize, linux.FD_CLOEXEC));
+            _ = linux.fcntl(fd_num, linux.F.SETFD, flags & ~@as(usize, linux.FD_CLOEXEC));
         }
     }
 
@@ -157,6 +213,12 @@ fn writeAll(fd: i32, bytes: []const u8) !void {
 
 fn closeFd(fd: i32) void {
     _ = linux.close(fd);
+}
+
+fn dupFd(fd: i32) !i32 {
+    const rc = linux.dup(fd);
+    try checkSyscall(rc);
+    return @intCast(rc);
 }
 
 fn checkSyscall(rc: usize) !void {

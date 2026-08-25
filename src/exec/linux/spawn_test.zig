@@ -3,6 +3,8 @@ const builtin = @import("builtin");
 
 const linux_cfg = @import("config.zig");
 const spawn_mod = @import("spawn.zig");
+const stores = @import("stores");
+const wantfs = @import("wantfs");
 
 const payload_binary = @embedFile("../../embedded/want-payload-test");
 
@@ -40,6 +42,7 @@ test "spawn runs payload in shim container" {
         .root = tmpRoot.dir,
         .mounts = mounts[0..],
         .network = networks[0..],
+        .fds = &.{},
         .stdin = .closed,
         .stdout = .closed,
         .stderr = .closed,
@@ -119,6 +122,7 @@ test "spawn combinations" {
             .root = rootfs.dir,
             .mounts = scenario.mounts,
             .network = &.{},
+            .fds = &.{},
             .stdin = .closed,
             .stdout = .closed,
             .stderr = .closed,
@@ -157,6 +161,7 @@ test "spawn rejects non-empty working directory" {
         .root = tmp.dir,
         .mounts = &.{},
         .network = &.{},
+        .fds = &.{},
         .stdin = .closed,
         .stdout = .closed,
         .stderr = .closed,
@@ -179,6 +184,143 @@ test "spawn rejects non-empty working directory" {
 fn createFileAt(io: std.Io, path: []const u8) !void {
     var file = try std.Io.Dir.createFileAbsolute(io, path, .{ .read = true });
     file.close(io);
+}
+
+test "spawn seeded mount copies staging dir into container" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Host staging dir containing a file to be seeded into the container.
+    var staging = std.testing.tmpDir(.{ .iterate = true });
+    defer staging.cleanup();
+    try staging.dir.writeFile(io, .{ .sub_path = "file.txt", .data = "copy-in-ok\n" });
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
+    defer alloc.free(tmp_abs);
+
+    const host_out = try std.mem.concat(alloc, u8, &.{ tmp_abs, "/out" });
+    defer alloc.free(host_out);
+    try std.Io.Dir.cwd().createDirPath(io, host_out);
+
+    const out_file = try std.mem.concat(alloc, u8, &.{ host_out, "/cat.txt" });
+    defer alloc.free(out_file);
+
+    var argv = [_][]const u8{ "payload", "cat", "/ci/file.txt", "/rw/cat.txt" };
+    const mounts = [_]linux_cfg.MountConfig{
+        .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
+        .{ .dst = "/ci", .src = .{ .seeded = @intCast(staging.dir.handle) } },
+    };
+
+    var rootfs = std.testing.tmpDir(.{ .iterate = true });
+    defer rootfs.cleanup();
+
+    const cfg = spawn_mod.SpawnConfig{
+        .binary = payload_binary,
+        .args = argv[0..],
+        .env = &.{},
+        .root = rootfs.dir,
+        .mounts = mounts[0..],
+        .network = &.{},
+        .fds = &.{},
+        .stdin = .closed,
+        .stdout = .closed,
+        .stderr = .closed,
+    };
+
+    var child = try spawn_mod.spawn(io, alloc, cfg);
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+        else => return error.Unexpected,
+    }
+
+    var out_buf: [64]u8 = undefined;
+    const written = try std.Io.Dir.cwd().readFile(io, out_file, &out_buf);
+    try std.testing.expectEqualStrings("copy-in-ok\n", written);
+}
+
+test "spawn outputs into host_rw mount" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
+    defer alloc.free(tmp_abs);
+
+    // Host staging dir the container's writes to /out land in.
+    const host_out = try std.mem.concat(alloc, u8, &.{ tmp_abs, "/out" });
+    defer alloc.free(host_out);
+    try std.Io.Dir.cwd().createDirPath(io, host_out);
+
+    // The payload's default mode writes "spawn-ok\n" to args[1].
+    var argv = [_][]const u8{ "payload", "/out/foo.txt" };
+    const mounts = [_]linux_cfg.MountConfig{
+        .{ .dst = "/out", .src = .{ .host_rw = host_out } },
+    };
+
+    var rootfs = std.testing.tmpDir(.{ .iterate = true });
+    defer rootfs.cleanup();
+
+    const cfg = spawn_mod.SpawnConfig{
+        .binary = payload_binary,
+        .args = argv[0..],
+        .env = &.{},
+        .root = rootfs.dir,
+        .mounts = mounts[0..],
+        .network = &.{},
+        .fds = &.{},
+        .stdin = .closed,
+        .stdout = .closed,
+        .stderr = .closed,
+    };
+
+    var child = try spawn_mod.spawn(io, alloc, cfg);
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+        else => return error.Unexpected,
+    }
+
+    var out_buf: [64]u8 = undefined;
+    const out_file = try std.mem.concat(alloc, u8, &.{ host_out, "/foo.txt" });
+    defer alloc.free(out_file);
+    const written = try std.Io.Dir.cwd().readFile(io, out_file, &out_buf);
+    try std.testing.expectEqualStrings("spawn-ok\n", written);
+}
+
+test "wantfs materialize/importDir roundtrip" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var src = std.testing.tmpDir(.{ .iterate = true });
+    defer src.cleanup();
+    try src.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello\n" });
+    try src.dir.createDirPath(io, "sub");
+    try src.dir.writeFile(io, .{ .sub_path = "sub/b.txt", .data = "world\n" });
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const root = try wantfs.importDir(io, alloc, mem.wo(), src.dir);
+
+    var dst = std.testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    try wantfs.materialize(io, mem.ro(), root, dst.dir);
+
+    var buf: [64]u8 = undefined;
+    const a = try dst.dir.readFile(io, "a.txt", &buf);
+    try std.testing.expectEqualStrings("hello\n", a);
+    const b = try dst.dir.readFile(io, "sub/b.txt", &buf);
+    try std.testing.expectEqualStrings("world\n", b);
 }
 
 fn tmpDirAbsolute(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {

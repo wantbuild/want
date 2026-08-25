@@ -8,6 +8,7 @@ const zigcelium = @import("zigcelium");
 const MountConfig = @import("config.zig").MountConfig;
 const NetworkConfig = @import("config.zig").NetworkConfig;
 const ContainerConfig = @import("config.zig").ContainerConfig;
+const FdConfig = @import("config.zig").FdConfig;
 const SpawnConfig = @import("spawn.zig").SpawnConfig;
 const spawn_mod = @import("spawn.zig");
 
@@ -60,6 +61,28 @@ pub const Executor = struct {
         // Convert mounts.
         var mounts: std.ArrayList(MountConfig) = .empty;
         defer mounts.deinit(alloc);
+
+        // Sync fds passed to the shim, and the staging dirs they reference.
+        var fds: std.ArrayList(FdConfig) = .empty;
+        defer fds.deinit(alloc);
+
+        // Staging dirs opened for sync; kept open for the container run.
+        var sync_dirs: std.ArrayList(std.Io.Dir) = .empty;
+        defer {
+            for (sync_dirs.items) |*d| d.close(io);
+            sync_dirs.deinit(alloc);
+        }
+
+        // Output staging dirs to import into wantfs after the child exits.
+        var output_dirs: std.ArrayList(std.Io.Dir) = .empty;
+        defer {
+            for (output_dirs.items) |*d| d.close(io);
+            output_dirs.deinit(alloc);
+        }
+
+        var sync_in_count: u32 = 0;
+        var sync_out_count: u32 = 0;
+
         for (task.mounts) |m| {
             const cfg: MountConfig = switch (m.src) {
                 .empty_dir => .{ .dst = m.dst, .src = .empty_dir },
@@ -67,7 +90,21 @@ pub const Executor = struct {
                 .sysfs => .{ .dst = m.dst, .src = .sysfs },
                 .cgroup2fs => .{ .dst = m.dst, .src = .cgroup2fs },
                 .devpts => .{ .dst = m.dst, .src = .devpts },
-                .snapshot => return error.SnapshotMountsNotImplemented,
+                .snapshot => |root| blk: {
+                    const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-in", sync_in_count);
+                    sync_in_count += 1;
+                    try sync_dirs.append(alloc, dir);
+                    try wantfs.materialize(io, ro, root, dir);
+                    break :blk .{ .dst = m.dst, .src = .{ .seeded = @intCast(dir.handle) } };
+                },
+                .output => blk: {
+                    const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-out", sync_out_count);
+                    sync_out_count += 1;
+                    try output_dirs.append(alloc, dir);
+                    // abs_path is arena-allocated and lives for the duration of exec().
+                    const abs_path = try realDirPath(io, alloc, dir);
+                    break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
+                },
                 .port => |p| blk: {
                     const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
                     break :blk switch (port) {
@@ -83,6 +120,52 @@ pub const Executor = struct {
             try mounts.append(alloc, cfg);
         }
 
+        const stdin_cfg: spawn_mod.FDConfig = switch (task.stdin) {
+            .closed => .closed,
+            .attach => |p| blk: {
+                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                break :blk switch (port) {
+                    .stdin => .inherit,
+                    else => return error.InvalidStdinPort,
+                };
+            },
+            .port => |p| blk: {
+                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                switch (port) {
+                    .stdin => {
+                        // Bind the host stdin through to the payload.
+                        try fds.append(alloc, .{ .inherit = 0 });
+                        break :blk .inherit;
+                    },
+                    else => return error.InvalidStdinPort,
+                }
+            },
+        };
+
+        const stdout_cfg: spawn_mod.FDConfig = switch (task.stdout) {
+            .closed => .closed,
+            .log => .{ .file = jc.job.openLog("stdout").file_writer.file },
+            .port => |p| blk: {
+                // For now, stdout ports map to the job stdout log until real
+                // stdout port plumbing exists.
+                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                _ = port;
+                break :blk .{ .file = jc.job.openLog("stdout").file_writer.file };
+            },
+        };
+
+        const stderr_cfg: spawn_mod.FDConfig = switch (task.stderr) {
+            .closed => .closed,
+            .log => .{ .file = jc.job.openLog("stderr").file_writer.file },
+            .port => |p| blk: {
+                // For now, stderr ports map to the job stderr log until real
+                // stderr port plumbing exists.
+                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                _ = port;
+                break :blk .{ .file = jc.job.openLog("stderr").file_writer.file };
+            },
+        };
+
         const cfg = SpawnConfig{
             .binary = binary,
             .args = task.args,
@@ -90,24 +173,10 @@ pub const Executor = struct {
             .root = rootfs_dir,
             .mounts = mounts.items,
             .network = &.{},
-            .stdin = switch (task.stdin) {
-                .closed => .closed,
-                .attach => |p| blk: {
-                    const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
-                    break :blk switch (port) {
-                        .stdin => .inherit,
-                        else => return error.InvalidStdinPort,
-                    };
-                },
-            },
-            .stdout = switch (task.stdout) {
-                .closed => .closed,
-                .log => .{ .file = jc.job.openLog("stdout").file_writer.file },
-            },
-            .stderr = switch (task.stderr) {
-                .closed => .closed,
-                .log => .{ .file = jc.job.openLog("stderr").file_writer.file },
-            },
+            .fds = fds.items,
+            .stdin = stdin_cfg,
+            .stdout = stdout_cfg,
+            .stderr = stderr_cfg,
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -118,8 +187,46 @@ pub const Executor = struct {
             .signal => 255,
             else => return error.UnexpectedExit,
         };
-        return .{ .ok = try zigcelium.makeAnyValue(u8, io, jc.store.wo(), exit_code) };
+
+        // Capture the output staging dirs into wantfs.
+        const wo = jc.store.wo();
+        var outputs = std.ArrayList(wantfs.Root).empty;
+        defer outputs.deinit(alloc);
+        for (output_dirs.items) |*d| {
+            const root = try wantfs.importDir(io, alloc, wo, d.*);
+            try outputs.append(alloc, root);
+        }
+
+        const result = CSpawnResult{
+            .exit_code = exit_code,
+            .outputs = outputs.items,
+        };
+        return .{ .ok = try zigcelium.makeAnyValue(CSpawnResult, io, wo, result) };
     }
+};
+
+// createStagingDir allocates a fresh empty directory `sub/<n>` under the job
+// dir and returns it opened for iteration.
+fn createStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, sub: []const u8, n: u32) !std.Io.Dir {
+    const path = try std.fmt.allocPrint(alloc, "{s}/{d}", .{ sub, n });
+    defer alloc.free(path);
+    try job_dir.createDirPath(io, path);
+    return job_dir.openDir(io, path, .{ .iterate = true });
+}
+
+// realDirPath resolves `dir` to an absolute host filesystem path.
+fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try std.Io.Dir.realPath(dir, io, &buf);
+    const out = try alloc.dupe(u8, buf[0..n]);
+    return out;
+}
+
+// CSpawnResult is the result of a cspawn: the payload's exit code plus the
+// wantfs trees captured from any output mounts.
+pub const CSpawnResult = struct {
+    exit_code: u8,
+    outputs: []const wantfs.Root,
 };
 
 // CSpawn is a task for the linux executor
@@ -128,6 +235,7 @@ pub const CSpawnTask = struct {
     pub const Mount = struct {
         pub const Src = union(enum) {
             snapshot: wantfs.Root,
+            output,
             port: myc.Port(void, void),
             empty_dir,
             procfs,
@@ -142,10 +250,12 @@ pub const CSpawnTask = struct {
     pub const Input = union(enum) {
         closed,
         attach: sys.System.MycPort,
+        port: sys.System.MycPort,
     };
     pub const Output = union(enum) {
         closed,
         log,
+        port: sys.System.MycPort,
     };
     /// binary is a wantfs.Root with the binary at the root.
     init: wantfs.Root,

@@ -46,10 +46,11 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
                 var status: i32 = 0;
                 _ = linux.waitpid(child_pid, &status, 0);
                 const status_u32: u32 = @bitCast(status);
+                var exit_code: u8 = 1;
                 if (std.posix.W.IFEXITED(status_u32)) {
-                    linux.exit_group(std.posix.W.EXITSTATUS(status_u32));
+                    exit_code = std.posix.W.EXITSTATUS(status_u32);
                 }
-                linux.exit_group(1);
+                linux.exit_group(exit_code);
             }
         },
         else => return error.ForkFailed,
@@ -64,6 +65,8 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
     // now mount everything that needs to be after the container.
     try applyMountsAfterEnter(io, alloc, cfg.mounts);
     try setHostname("");
+
+    try seedSeededMounts(io, cfg.mounts);
 
     try execFromFd(alloc, cfg);
     unreachable;
@@ -240,7 +243,10 @@ fn closeExtraFds(io: std.Io, cfg: ContainerConfig) !void {
         if (fd_num == 0 or fd_num == 1 or fd_num == 2 or fd_num == cfg.main or fd_num == dir.handle) continue;
         var keep = false;
         for (cfg.fds) |fd_cfg| {
-            if (fd_num == fd_cfg.fd) {
+            const referenced_fd: i32 = switch (fd_cfg) {
+                .inherit => |fd| @intCast(fd),
+            };
+            if (fd_num == referenced_fd) {
                 keep = true;
                 break;
             }
@@ -250,6 +256,156 @@ fn closeExtraFds(io: std.Io, cfg: ContainerConfig) !void {
         }
     }
     dir.close(io);
+}
+
+fn seedSeededMounts(io: std.Io, mounts: []const config.MountConfig) !void {
+    for (mounts) |mc| {
+        switch (mc.src) {
+            .seeded => |fd| {
+                try std.Io.Dir.cwd().createDirPath(io, mc.dst);
+                try mountRaw("tmpfs", mc.dst, "tmpfs", 0, "size=100m,mode=755");
+                try copyTreeFromFd(@intCast(fd), mc.dst);
+                // The donor directory's contents have been copied; close it so
+                // the payload never inherits a handle into the host staging dir.
+                closeFd(@intCast(fd));
+            },
+            else => {},
+        }
+    }
+}
+
+// copyTreeFromFd copies the contents of the directory at `fd` into the
+// container path `dst` (relative to the container root).
+fn copyTreeFromFd(fd: i32, dst: []const u8) !void {
+    // The inherited fd's file position is unknown; rewind it so we read the
+    // whole directory from the start.
+    const rc = linux.lseek(fd, 0, linux.SEEK.SET);
+    try checkSyscall(rc);
+    try mkdirPathRaw(dst);
+    try copyDirContentsFromFd(fd, dst);
+}
+
+fn copyDirContentsFromFd(fd: i32, dst: []const u8) !void {
+    var iter = DirIter.init(fd);
+    while (try iter.next()) |ent| {
+        const name = ent.name;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const dst_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}/{s}", .{ dst, name });
+        defer std.heap.page_allocator.free(dst_path);
+        switch (ent.type) {
+            linux.DT.DIR => {
+                const sub_fd = try openatFd(fd, name, .{ .ACCMODE = .RDONLY, .DIRECTORY = true });
+                defer closeFd(sub_fd);
+                try mkdirPathRaw(dst_path);
+                try copyDirContentsFromFd(sub_fd, dst_path);
+            },
+            linux.DT.REG => {
+                const src_fd = try openatFd(fd, name, .{ .ACCMODE = .RDONLY });
+                defer closeFd(src_fd);
+                const out_fd = try openatFd(linux.AT.FDCWD, dst_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true });
+                defer closeFd(out_fd);
+                try copyFdToFd(src_fd, out_fd);
+                const mode = try fstatMode(src_fd);
+                try checkSyscall(linux.fchmod(out_fd, mode & 0o7777));
+            },
+            else => {}, // symlinks and other special files are skipped.
+        }
+    }
+}
+
+const DirIter = struct {
+    fd: i32,
+    buf: [8192]u8 align(8) = undefined,
+    pos: usize = 0,
+    len: usize = 0,
+
+    const Entry = struct {
+        type: u8,
+        name: []const u8,
+    };
+
+    fn init(fd: i32) DirIter {
+        return .{ .fd = fd };
+    }
+
+    fn next(self: *DirIter) !?Entry {
+        while (self.pos >= self.len) {
+            const rc = linux.getdents64(self.fd, &self.buf, self.buf.len);
+            try checkSyscall(rc);
+            if (rc == 0) return null;
+            self.pos = 0;
+            self.len = rc;
+        }
+        const ent: *linux.dirent64 = @ptrCast(@alignCast(&self.buf[self.pos]));
+        self.pos += ent.reclen;
+        const name_ptr: [*]const u8 = @ptrCast(&ent.name);
+        const name = name_ptr[0 .. ent.reclen - @offsetOf(linux.dirent64, "name")];
+        const trimmed = std.mem.indexOfScalar(u8, name, 0) orelse name.len;
+        return .{ .type = ent.type, .name = name[0..trimmed] };
+    }
+};
+
+fn openatFd(dirfd: i32, path: []const u8, flags: linux.O) !i32 {
+    const z = try std.heap.page_allocator.dupeSentinel(u8, path, 0);
+    defer std.heap.page_allocator.free(z);
+    const rc = linux.openat(dirfd, z.ptr, flags, 0);
+    try checkSyscall(rc);
+    return @intCast(rc);
+}
+
+fn copyFdToFd(src: i32, dst: i32) !void {
+    var buf: [64 * 1024]u8 = undefined;
+    while (true) {
+        const rrc = linux.read(src, &buf, buf.len);
+        switch (std.posix.errno(rrc)) {
+            .SUCCESS => {},
+            .INTR, .AGAIN => continue,
+            else => |e| return errnoToError(e),
+        }
+        if (rrc == 0) break;
+        var off: usize = 0;
+        while (off < rrc) {
+            const wrc = linux.write(dst, buf[off..].ptr, rrc - off);
+            switch (std.posix.errno(wrc)) {
+                .SUCCESS => {},
+                .INTR, .AGAIN => continue,
+                else => |e| return errnoToError(e),
+            }
+            off += wrc;
+        }
+    }
+}
+
+fn fstatMode(fd: i32) !u16 {
+    var stx: linux.Statx = undefined;
+    const rc = linux.statx(fd, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &stx);
+    try checkSyscall(rc);
+    return stx.mode;
+}
+
+fn mkdirPathRaw(path: []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var len: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0) continue;
+        if (len > 0) {
+            buf[len] = '/';
+            len += 1;
+        }
+        @memcpy(buf[len..][0..part.len], part);
+        len += part.len;
+        const z = buf[0..len :0];
+        const rc = linux.mkdirat(linux.AT.FDCWD, z.ptr, 0o755);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS, .EXIST => {},
+            else => |e| return errnoToError(e),
+        }
+    }
+}
+
+fn closeFd(fd: i32) void {
+    _ = linux.close(fd);
 }
 
 fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
