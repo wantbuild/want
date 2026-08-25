@@ -54,9 +54,10 @@ pub fn importFile(io: std.Io, dst: stores.WO, f: std.Io.File) !Root {
 }
 
 // materialize reconstructs the filesystem tree described by `root` into the
-// host directory `dir`. Directories and regular files are created with the
-// modes recorded in their Info entries; symlinks and other special file types
-// are skipped (wantfs does not represent link targets).
+// host directory `dir`. Directories, regular files, and symlinks are created
+// with the modes recorded in their Info entries; other special file types are
+// skipped. A symlink is represented as a regular file whose contents are the
+// link-target path and whose mode has the symlink type bits set (0o120000).
 pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void {
     const alloc = std.heap.page_allocator;
     var it = try Iter.init(alloc, io, ro, root);
@@ -66,12 +67,23 @@ pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void
     defer if (cur_file) |*f| f.close(io);
     var cur_end_at: u64 = 0;
 
+    var cur_link_path: ?[]const u8 = null;
+    defer if (cur_link_path) |p| alloc.free(p);
+    var cur_link_target: std.ArrayList(u8) = .empty;
+    defer cur_link_target.deinit(alloc);
+
     while (try it.next()) |entry| {
         switch (entry.value) {
             .info => |info| {
                 if (cur_file) |*f| {
                     f.close(io);
                     cur_file = null;
+                }
+                if (cur_link_path) |p| {
+                    try dir.symLink(io, cur_link_target.items, p, .{});
+                    alloc.free(p);
+                    cur_link_path = null;
+                    cur_link_target.clearRetainingCapacity();
                 }
                 const path = entry.key.path;
                 if (path.len == 0) continue; // the root itself is implicit.
@@ -83,28 +95,41 @@ pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void
                         });
                         cur_end_at = 0;
                     },
-                    else => {}, // symlinks and other special files are skipped.
+                    0o120000 => {
+                        cur_link_path = try alloc.dupe(u8, path);
+                        cur_end_at = 0;
+                    },
+                    else => {}, // other special files are skipped.
                 }
             },
             .extent => |ext| {
+                if (entry.key.end_at != cur_end_at + ext.len) return error.InvalidExtentEndAt;
+                var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+                const got = try ro.get(io, ext.ref.cid, buf[0..ext.len]);
+                if (got != ext.len) return error.InvalidLoadSize;
                 if (cur_file) |*f| {
-                    if (entry.key.end_at != cur_end_at + ext.len) return error.InvalidExtentEndAt;
-                    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-                    const got = try ro.get(io, ext.ref.cid, buf[0..ext.len]);
-                    if (got != ext.len) return error.InvalidLoadSize;
                     try f.writeStreamingAll(io, buf[0..got]);
-                    cur_end_at = entry.key.end_at;
+                } else if (cur_link_path != null) {
+                    try cur_link_target.appendSlice(alloc, buf[0..got]);
                 } else {
                     return error.MaterializeExtentWithoutFile;
                 }
+                cur_end_at = entry.key.end_at;
             },
         }
+    }
+    if (cur_link_path) |p| {
+        try dir.symLink(io, cur_link_target.items, p, .{});
+        alloc.free(p);
+        cur_link_path = null;
     }
 }
 
 // importDir walks the host directory `dir` and imports it into the store,
 // returning a Root referencing the resulting tree. Paths are added in strictly
-// increasing byte order via a sorted depth-first walk. Symlinks are skipped.
+// increasing byte order via a sorted depth-first walk. Symlinks are stored as
+// regular files whose contents are the link-target path and whose mode has the
+// symlink type bits set (0o120000).
 pub fn importDir(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir) !Root {
     var writer = Writer.init(alloc, io, wo);
     defer writer.deinit();
@@ -118,7 +143,6 @@ fn importDirInto(io: std.Io, alloc: std.mem.Allocator, writer: *Writer, dir: std
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind == .sym_link) continue;
         const name = try alloc.dupe(u8, entry.name);
         errdefer alloc.free(name);
         try names.append(alloc, name);
@@ -131,7 +155,7 @@ fn importDirInto(io: std.Io, alloc: std.mem.Allocator, writer: *Writer, dir: std
         const sub_path = try std.fs.path.join(alloc, &.{ prefix, name });
         defer alloc.free(sub_path);
 
-        const st = try dir.statFile(io, name, .{});
+        const st = try dir.statFile(io, name, .{ .follow_symlinks = false });
         switch (st.kind) {
             .directory => {
                 try writer.startFile(sub_path, 0o040000 | (st.permissions.toMode() & 0o7777));
@@ -151,6 +175,12 @@ fn importDirInto(io: std.Io, alloc: std.mem.Allocator, writer: *Writer, dir: std
                     try writer.appendData(buf[0..n]);
                     offset += n;
                 }
+            },
+            .sym_link => {
+                try writer.startFile(sub_path, 0o120000 | (st.permissions.toMode() & 0o7777));
+                var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const n = try dir.readLink(io, name, &buf);
+                try writer.appendData(buf[0..n]);
             },
             else => {},
         }

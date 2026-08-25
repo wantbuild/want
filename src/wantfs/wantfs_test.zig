@@ -125,3 +125,60 @@ test "wire types marshal and unmarshal" {
     try std.testing.expectEqual(index_in.item_count, index_out.item_count);
     try std.testing.expectEqual(index_in.byte_count, index_out.byte_count);
 }
+
+test "symlinks roundtrip through importDir and materialize" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var src = std.testing.tmpDir(.{ .iterate = true });
+    defer src.cleanup();
+    try src.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "hello\n" });
+    try src.dir.symLink(io, "a.txt", "link-to-a", .{});
+    try src.dir.symLink(io, "/etc/hostname", "abs-link", .{});
+    try src.dir.createDirPath(io, "sub");
+    try src.dir.symLink(io, "../a.txt", "sub/rel-link", .{});
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const root = try wantfs.importDir(io, alloc, mem.wo(), src.dir);
+
+    var dst = std.testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    try wantfs.materialize(io, mem.ro(), root, dst.dir);
+
+    // materialize creates real symlinks on the host with the right targets.
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const t1 = try dst.dir.readLink(io, "link-to-a", &buf);
+    try std.testing.expectEqualStrings("a.txt", buf[0..t1]);
+    const t2 = try dst.dir.readLink(io, "abs-link", &buf);
+    try std.testing.expectEqualStrings("/etc/hostname", buf[0..t2]);
+    const t3 = try dst.dir.readLink(io, "sub/rel-link", &buf);
+    try std.testing.expectEqualStrings("../a.txt", buf[0..t3]);
+
+    // Re-import the materialized tree and confirm the symlink path, target,
+    // and mode (0o120000) survive the round-trip.
+    const root2 = try wantfs.importDir(io, alloc, mem.wo(), dst.dir);
+
+    var it = try wantfs.Iter.init(alloc, io, mem.ro(), root2);
+    defer it.deinit();
+    var info_seen = false;
+    var extent_seen = false;
+    while (try it.next()) |entry| {
+        if (!std.mem.eql(u8, entry.key.path, "link-to-a")) continue;
+        switch (entry.value) {
+            .info => |info| {
+                try std.testing.expectEqual(@as(u32, 0o120000), info.mode & 0o170000);
+                info_seen = true;
+            },
+            .extent => |ext| {
+                var ebuf: [64]u8 = undefined;
+                const n = try mem.ro().get(io, ext.ref.cid, ebuf[0..ext.len]);
+                try std.testing.expectEqualStrings("a.txt", ebuf[0..n]);
+                extent_seen = true;
+            },
+        }
+    }
+    try std.testing.expect(info_seen);
+    try std.testing.expect(extent_seen);
+}
