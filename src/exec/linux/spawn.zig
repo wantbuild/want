@@ -7,8 +7,11 @@ const ContainerConfig = config.ContainerConfig;
 const shim_binary = @embedFile("../../embedded/want-shim");
 
 pub const FDConfig = union(enum) {
-    /// inherit the corresponding file descriptor from this process.
-    inherit,
+    /// host is a host file descriptor number to place at this container slot.
+    /// For slots 0/1/2, spawn arranges for the shim's stdio to come from this
+    /// fd (inherit if the number equals the slot, dup2 otherwise). For slots
+    /// >=3 the fd survives at its own host number (no remap to the slot index).
+    host: i32,
     closed,
     file: std.Io.File,
 };
@@ -22,27 +25,46 @@ pub const SpawnConfig = struct {
     root: std.Io.Dir,
     mounts: []const config.MountConfig,
     network: []const config.NetworkConfig,
-    /// fds are the file descriptors that are passed to the container.
-    fds: []const i32,
-    stdin: FDConfig,
-    stdout: FDConfig,
-    stderr: FDConfig,
+    /// fds is the authoritative, positional table of what the container sees.
+    /// fds[0] is the container's stdin, fds[1] stdout, fds[2] stderr.
+    /// Slots >=3 become extra container fds (kept at their host fd number).
+    /// Missing slots (len < 3) default to .closed.
+    /// Slot `main` is reserved for the payload; spawn() picks the lowest free
+    /// slot >= 3 whose entry is .closed (or beyond fds.len).
+    fds: []const FDConfig,
 };
 
 pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.process.Child {
-    // The payload is moved onto fd 4 (the reserved main fd). Relocate any
-    // inherited fds (from stdin/seed mounts/fds) that already occupy fd 4 so
-    // the move does not clobber them; the shim memfd is created after these
-    // fds are open, so it can never collide with them.
-    //
-    // We collect every fd the shim must keep open: the explicit inherit fds,
-    // plus the donor directory fd of each seeded mount.
+    // Resolve the container stdio from the positional fds table. Missing slots
+    // (len < 3) default to .closed.
+    const stdio: struct { stdin: std.process.SpawnOptions.StdIo, stdout: std.process.SpawnOptions.StdIo, stderr: std.process.SpawnOptions.StdIo } = .{
+        .stdin = fdConfigToStdIo(cfg.fds, 0),
+        .stdout = fdConfigToStdIo(cfg.fds, 1),
+        .stderr = fdConfigToStdIo(cfg.fds, 2),
+    };
+
+    // Pick the main payload slot: the lowest n >= 3 whose container entry is
+    // .closed (or beyond fds.len). std.process.spawn only ever dup2/close's
+    // slots 0/1/2, so main must avoid those. We never reuse a non-closed slot
+    // claimed by the caller so the positional fd-table contract holds.
+    const main_slot = blk: {
+        var n: usize = 3;
+        while (true) : (n += 1) {
+            if (n >= cfg.fds.len) break :blk n;
+            if (cfg.fds[n] == .closed) break :blk n;
+        }
+    };
+    const main_fd: i32 = @intCast(main_slot);
+
+    // Relocate any inherited/donor fd that already occupies the main slot so
+    // the payload move does not clobber it. The shim memfd is created after
+    // these fds are open, so it can never collide with them.
     var relocated = std.AutoHashMap(i32, i32).init(alloc);
     defer relocated.deinit();
 
     const shimFdFor = struct {
-        fn get(rc: *std.AutoHashMap(i32, i32), fd: i32) !i32 {
-            if (fd == 4) {
+        fn get(rc: *std.AutoHashMap(i32, i32), fd: i32, main: i32) !i32 {
+            if (fd == main) {
                 if (rc.get(fd)) |existing| return existing;
                 const new_fd = try dupFd(fd);
                 closeFd(fd);
@@ -53,11 +75,28 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         }
     }.get;
 
+    // Build the shim keep-list (ContainerConfig.fds): the fd numbers the shim
+    // must preserve through closeExtraFds so the payload inherits them. This
+    // is a flat list of fd numbers, NOT positional.
+    //
+    // For slots 0/1/2, std.process.spawn places the value at that fileno in
+    // the shim child (via dup2 for .file/.host, or inheritance when the host
+    // number equals the slot), so the shim keeps fd i. For slots >=3,
+    // std.process.spawn does nothing; the host fd survives at its own number
+    // (.host -> n, .file -> file.handle), so we keep that number.
     var shim_fds = std.ArrayList(config.ShimFD).empty;
     defer shim_fds.deinit(alloc);
 
-    for (cfg.fds) |fd_num| {
-        const shim_fd = try shimFdFor(&relocated, fd_num);
+    for (cfg.fds, 0..) |fd_cfg, i| {
+        const slot: i32 = @intCast(i);
+        const keep: i32 = switch (fd_cfg) {
+            .closed => continue,
+            // Slots 0/1/2: std.process.spawn places the value at fileno `slot`.
+            // Slots >=3: no remap; the fd survives at its host number.
+            .host => |n| if (i < 3) slot else n,
+            .file => |f| if (i < 3) slot else f.handle,
+        };
+        const shim_fd = try shimFdFor(&relocated, keep, main_fd);
         try shim_fds.append(alloc, shim_fd);
     }
 
@@ -66,7 +105,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     for (cfg.mounts) |mc| {
         switch (mc.src) {
             .seeded => |spfd| {
-                const shim_fd = try shimFdFor(&relocated, @intCast(spfd));
+                const shim_fd = try shimFdFor(&relocated, @intCast(spfd), main_fd);
                 try mounts.append(alloc, .{ .dst = mc.dst, .src = .{ .seeded = @intCast(shim_fd) } });
                 // Keep the donor directory open in the shim until it is copied
                 // and closed, so closeExtraFds does not reap it.
@@ -79,12 +118,11 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     const payload_fd = try createExecutableMemfd("want-payload", cfg.binary);
     errdefer closeFd(payload_fd);
 
-    const target_fd: i32 = 4;
-    const restore_fd = try replaceFd(payload_fd, target_fd);
+    const restore_fd = try replaceFd(payload_fd, main_fd);
     defer restore_fd.restore();
 
     const container_cfg = ContainerConfig{
-        .main = @intCast(target_fd),
+        .main = main_fd,
         .args = cfg.args,
         .env = cfg.env,
         .mounts = mounts.items,
@@ -113,22 +151,25 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     return std.process.spawn(io, .{
         .argv = argv[0..],
         .cwd = .{ .dir = cfg.root },
-        .stdin = switch (cfg.stdin) {
-            .inherit => .inherit,
-            .closed => .close,
-            .file => |f| .{ .file = f },
-        },
-        .stdout = switch (cfg.stdout) {
-            .inherit => .inherit,
-            .closed => .close,
-            .file => |f| .{ .file = f },
-        },
-        .stderr = switch (cfg.stderr) {
-            .inherit => .inherit,
-            .closed => .close,
-            .file => |f| .{ .file = f },
-        },
+        .stdin = stdio.stdin,
+        .stdout = stdio.stdout,
+        .stderr = stdio.stderr,
     });
+}
+
+fn fdConfigToStdIo(fds: []const FDConfig, slot: usize) std.process.SpawnOptions.StdIo {
+    if (slot >= fds.len) return .close;
+    return switch (fds[slot]) {
+        // When the host fd equals the slot, the child inherits it directly via
+        // fork. Otherwise we wrap the raw fd so std.process.spawn dup2's it to
+        // the slot in the shim child.
+        .host => |n| if (n == @as(i32, @intCast(slot)))
+            .inherit
+        else
+            .{ .file = .{ .handle = n, .flags = .{ .nonblocking = false } } },
+        .closed => .close,
+        .file => |f| .{ .file = f },
+    };
 }
 
 const FdRestore = struct {

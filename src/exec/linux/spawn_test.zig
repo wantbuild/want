@@ -42,10 +42,7 @@ test "spawn runs payload in shim container" {
         .root = tmpRoot.dir,
         .mounts = mounts[0..],
         .network = networks[0..],
-        .fds = &.{},
-        .stdin = .closed,
-        .stdout = .closed,
-        .stderr = .closed,
+        .fds = &.{ .closed, .closed, .closed },
     };
 
     var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -122,10 +119,7 @@ test "spawn combinations" {
             .root = rootfs.dir,
             .mounts = scenario.mounts,
             .network = &.{},
-            .fds = &.{},
-            .stdin = .closed,
-            .stdout = .closed,
-            .stderr = .closed,
+.fds = &.{ .closed, .closed, .closed },
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -161,10 +155,7 @@ test "spawn rejects non-empty working directory" {
         .root = tmp.dir,
         .mounts = &.{},
         .network = &.{},
-        .fds = &.{},
-        .stdin = .closed,
-        .stdout = .closed,
-        .stderr = .closed,
+        .fds = &.{ .closed, .closed, .closed },
     };
 
     var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -225,10 +216,7 @@ test "spawn seeded mount copies staging dir into container" {
         .root = rootfs.dir,
         .mounts = mounts[0..],
         .network = &.{},
-        .fds = &.{},
-        .stdin = .closed,
-        .stdout = .closed,
-        .stderr = .closed,
+        .fds = &.{ .closed, .closed, .closed },
     };
 
     var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -275,10 +263,7 @@ test "spawn outputs into host_rw mount" {
         .root = rootfs.dir,
         .mounts = mounts[0..],
         .network = &.{},
-        .fds = &.{},
-        .stdin = .closed,
-        .stdout = .closed,
-        .stderr = .closed,
+        .fds = &.{ .closed, .closed, .closed },
     };
 
     var child = try spawn_mod.spawn(io, alloc, cfg);

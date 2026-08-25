@@ -240,7 +240,7 @@ fn closeExtraFds(io: std.Io, cfg: ContainerConfig) !void {
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
         const fd_num = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-        if (fd_num == 0 or fd_num == 1 or fd_num == 2 or fd_num == cfg.main or fd_num == dir.handle) continue;
+        if (fd_num == cfg.main or fd_num == dir.handle) continue;
         var keep = false;
         for (cfg.fds) |shim_fd| {
             const referenced_fd: i32 = @intCast(shim_fd);

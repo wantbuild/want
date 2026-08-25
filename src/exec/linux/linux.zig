@@ -62,7 +62,7 @@ pub const Executor = struct {
         defer mounts.deinit(alloc);
 
         // Sync fds passed to the shim, and the staging dirs they reference.
-        var fds: std.ArrayList(i32) = .empty;
+        var fds: std.ArrayList(spawn_mod.FDConfig) = .empty;
         defer fds.deinit(alloc);
 
         // Staging dirs opened for sync; kept open for the container run.
@@ -119,29 +119,28 @@ pub const Executor = struct {
             try mounts.append(alloc, cfg);
         }
 
-        const stdin_cfg: spawn_mod.FDConfig = switch (task.stdin) {
+        // Container stdio, built from the task's stdin/stdout/stderr. These occupy
+        // fds[0]/[1]/[2] of the positional fd table handed to spawn().
+        const stdin_fd: spawn_mod.FDConfig = switch (task.stdin) {
             .closed => .closed,
             .attach => |p| blk: {
                 const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
-                    .stdin => .inherit,
+                    .stdin => .{ .host = 0 },
                     else => return error.InvalidStdinPort,
                 };
             },
             .port => |p| blk: {
                 const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
                 switch (port) {
-                    .stdin => {
-                        // Bind the host stdin through to the payload.
-                        try fds.append(alloc, 0);
-                        break :blk .inherit;
-                    },
+                    .stdin => break :blk .{ .host = 0 },
                     else => return error.InvalidStdinPort,
                 }
             },
         };
+        try fds.append(alloc, stdin_fd);
 
-        const stdout_cfg: spawn_mod.FDConfig = switch (task.stdout) {
+        const stdout_fd: spawn_mod.FDConfig = switch (task.stdout) {
             .closed => .closed,
             .log => .{ .file = jc.job.openLog("stdout").file_writer.file },
             .port => |p| blk: {
@@ -152,8 +151,9 @@ pub const Executor = struct {
                 break :blk .{ .file = jc.job.openLog("stdout").file_writer.file };
             },
         };
+        try fds.append(alloc, stdout_fd);
 
-        const stderr_cfg: spawn_mod.FDConfig = switch (task.stderr) {
+        const stderr_fd: spawn_mod.FDConfig = switch (task.stderr) {
             .closed => .closed,
             .log => .{ .file = jc.job.openLog("stderr").file_writer.file },
             .port => |p| blk: {
@@ -164,6 +164,7 @@ pub const Executor = struct {
                 break :blk .{ .file = jc.job.openLog("stderr").file_writer.file };
             },
         };
+        try fds.append(alloc, stderr_fd);
 
         const cfg = SpawnConfig{
             .binary = binary,
@@ -173,9 +174,6 @@ pub const Executor = struct {
             .mounts = mounts.items,
             .network = &.{},
             .fds = fds.items,
-            .stdin = stdin_cfg,
-            .stdout = stdout_cfg,
-            .stderr = stderr_cfg,
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);
