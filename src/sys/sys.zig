@@ -303,6 +303,8 @@ pub const System = struct {
 pub const Port = union(enum) {
     sys,
     stdin,
+    stdout,
+    stderr,
     /// wtro is a read-only WorkTree
     wt_ro: *WorkTree,
     // wtrw is a read-write WorkTree

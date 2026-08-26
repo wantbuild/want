@@ -113,6 +113,8 @@ pub const Executor = struct {
                         .wt_rw => return error.WorkTreeMountsNotImplemented,
                         .sys => return error.SysPortNotImplemented,
                         .stdin => return error.StdinPortNotForMounts,
+                        .stdout => return error.StdoutPortNotForMounts,
+                        .stderr => return error.StderrPortNotForMounts,
                     };
                 },
             };

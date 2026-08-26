@@ -10,10 +10,12 @@ const mvm = @import("../mvm/mvm.zig");
 /// Task is the input for both the OP_COMPILE and OP_RUN ops: the sources to
 /// build from and the path within them. Each Source namespaces its files
 /// under a `prefix`; the standard library is added implicitly by the Builder,
-/// so it need not be listed here.
+/// so it need not be listed here. `ns` is the namespace (build context)
+/// applied to the entrypoint when `run`ning; it is ignored by compile.
 pub const Task = struct {
     srcs: []const Source,
     path: []const u8,
+    ns: mvm.NS = .{ .ref = .{ .cid = 0 }, .len = 0 },
 };
 
 /// Source is a filesystem root plus the prefix its files live under.
@@ -210,9 +212,8 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = init.ref.cid });
     const proc = myc.Proc(anyopaque, anyopaque){ .prog = prog };
 
-    // Run: apply the entrypoint Proc to an empty namespace via mvm.apply.
-    const ns = try zigcelium.marshal([]mvm.NSEntry, io, wo, &.{});
-    const apply_task = mvm.ApplyTask{ .main = proc, .ns = ns };
+    // Run: apply the entrypoint Proc to the task's namespace via mvm.apply.
+    const apply_task = mvm.ApplyTask{ .main = proc, .ns = t.ns };
     const run_task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
         .input = try zigcelium.makeAnyValue(mvm.ApplyTask, io, wo, apply_task),
@@ -267,6 +268,64 @@ test "spore.compile Task syncs across stores" {
 
     var cids = [_]stores.CID{ root.idx.entries.ref.cid };
     try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
+}
+
+test "spore.run Task marshals and unmarshals a namespace" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    const ns = try zigcelium.marshal([]mvm.NSEntry, std.testing.io, store.wo(), &.{});
+    const task = Task{ .srcs = &.{}, .path = "a.sp", .ns = ns };
+    const av = try zigcelium.makeAnyValue(Task, std.testing.io, store.wo(), task);
+    const got = try zigcelium.unwrapAnyValue(Task, std.testing.io, alloc, store.ro(), av);
+
+    try std.testing.expectEqual(ns.ref.cid, got.ns.ref.cid);
+}
+
+test "spore.run passes the task namespace through to mvm.apply" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var w = wantfs.Writer.init(alloc, io, rw.wo());
+    defer w.deinit();
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 42)\n");
+    const root = try w.flush();
+
+    // A populated namespace: one well-known key bound to a non-sys port token.
+    const port = try system.add_port(.stdout);
+    const entry = mvm.NSEntry{
+        .key = try myc.String.init(io, rw.wo(), "stdout"),
+        .value = try zigcelium.makeAnyValue(myc.Port(void, void), io, rw.wo(), port),
+    };
+    var entries = [_]mvm.NSEntry{entry};
+    const ns = try zigcelium.marshal([]mvm.NSEntry, io, rw.wo(), entries[0..]);
+
+    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "app.sp", .ns = ns };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, io, rw.wo(), task),
+    };
+
+    const result = try system.spawn(rw.ro(), stask);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 42), value);
 }
 
 test "spore.run executes an entry point and returns a bit pattern" {

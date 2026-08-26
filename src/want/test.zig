@@ -1,11 +1,14 @@
 const std = @import("std");
 const sys_mod = @import("sys");
 const stores = @import("stores");
+const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
 const want = @import("want");
 const want_stdlib = @import("stdlib");
+
+const mvm = sys_mod.exec.mvm;
 
 const sys = sys_mod;
 const wasm = sys_mod.exec.wasm;
@@ -70,8 +73,55 @@ test "want stdlib is importable from the want module via the spore Source" {
     try std.testing.expectEqualStrings("fs.sp", fs_files[0].name);
 
     const build_files = try src.import(std.testing.io, alloc, "build");
-    try std.testing.expectEqual(@as(usize, 1), build_files.len);
+    try std.testing.expectEqual(@as(usize, 2), build_files.len);
     try std.testing.expectEqualStrings("build.sp", build_files[0].name);
+    try std.testing.expectEqualStrings("fs.sp", build_files[1].name);
+}
+
+test "assembleCtx interns the four well-known build-context ports" {
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys_mod.System.init(alloc, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const ns = try want.assembleCtx(std.testing.io, &system, rw.wo());
+
+    const entries = try zigcelium.unmarshal([]mvm.NSEntry, alloc, std.testing.io, rw.ro(), ns);
+    defer alloc.free(entries);
+
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+
+    const exp = [_]struct { key: []const u8, tag: sys_mod.Post }{
+        .{ .key = "sys", .tag = .sys },
+        .{ .key = "stdin", .tag = .stdin },
+        .{ .key = "stdout", .tag = .stdout },
+        .{ .key = "stderr", .tag = .stderr },
+    };
+
+    var tokens = std.AutoHashMap(u256, void).init(alloc);
+    defer tokens.deinit();
+    for (entries, 0..) |e, i| {
+        var key_buf: [32]u8 = undefined;
+        const key_len = try myc.readString(std.testing.io, rw.ro(), e.key, &key_buf);
+        try std.testing.expectEqualStrings(exp[i].key, key_buf[0..key_len]);
+
+        const port = try zigcelium.unwrapAnyValue(myc.Port(void, void), std.testing.io, alloc, rw.ro(), e.value);
+        const got = system.get_port(port) orelse return error.UnknownPort;
+        try std.testing.expect(std.meta.activeTag(got) == exp[i].tag);
+
+        // The sys port is the canonical token 0; every token is unique.
+        if (exp[i].tag == .sys) {
+            try std.testing.expectEqual(@as(u256, 0), port.token);
+        } else {
+            try std.testing.expect(port.token != 0);
+        }
+        try std.testing.expect(tokens.get(port.token) == null);
+        try tokens.put(port.token, {});
+    }
 }
 
 test "want-init runs on the wasm executor and logs top-level directories" {

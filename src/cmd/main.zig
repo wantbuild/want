@@ -72,6 +72,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, command, "run")) {
+        if (args.len < 3) return error.MissingArgument;
+        try want.run(io, &system, args[2]);
+        return;
+    }
+
     if (std.mem.eql(u8, command, "sp")) {
         if (args.len < 3) return error.MissingArgument;
         try spore_cmd.main(io, &system, args[2..]);
@@ -105,6 +111,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  build   Import and build the current workspace\n");
     try stdout_writer.writeAll("  ui      Start the interactive UI\n");
     try stdout_writer.writeAll("  exec    Execute a binary within a container\n");
+    try stdout_writer.writeAll("  run     Compile and run a spore program with a build context\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.flush();

@@ -245,7 +245,7 @@ pub const Value = union(enum) {
     /// array/sum/product/ref/list payloads).
     pub fn sync(self: Value, ty: Type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         switch (self) {
-            .bit, .type2, .opaque_kind => {},
+            .bit, .type2, .opaque_kind, .port => {},
             .ref => |r| try ty.ref.syncValue(io, alloc, src, dst, r.cid),
             .list => |l| try ty.list.syncValue(io, alloc, src, dst, l),
             .array => |p| try ty.array.syncValue(io, alloc, src, dst, p),
@@ -254,7 +254,7 @@ pub const Value = union(enum) {
             .lazy, .proc, .any_prog => |ap| try ap.sync(io, src, dst),
             .any_type => |at| try at.sync(io, alloc, src, dst),
             .any_value => |av| try av.sync(io, alloc, src, dst),
-            .prog, .port, .distinct, .tree => @panic("TODO: dyn.Value.sync for this kind"),
+            .prog, .distinct, .tree => @panic("TODO: dyn.Value.sync for this kind"),
         }
     }
 };
@@ -289,7 +289,13 @@ pub const HeapValue = struct {
             .lazy => .{ .lazy = try loadCID(values.AnyProg, io, s, av.ref.cid) },
             .proc => .{ .proc = try loadCID(values.AnyProg, io, s, av.ref.cid) },
             .prog => @panic("TODO: dyn.Value.init for prog"),
-            .port => @panic("TODO: dyn.Value.init for port"),
+            .port => blk: {
+                // A port is a self-contained token; load (and discard) it so
+                // the value is materializable for sync/print.
+                var buf: [32]u8 = undefined;
+                _ = try s.get(io, av.ref.cid, &buf);
+                break :blk .{ .port = {} };
+            },
             .distinct => @panic("TODO: dyn.Value.init for distinct"),
             .tree => @panic("TODO: dyn.Value.init for tree"),
             .any_prog => .{ .any_prog = try loadCID(values.AnyProg, io, s, av.ref.cid) },
