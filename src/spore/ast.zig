@@ -85,6 +85,9 @@ pub const AST = struct {
         concat,
         unite,
         xor,
+        eq,
+        field,
+        listslot,
 
         Array,
         Sum,
@@ -94,6 +97,7 @@ pub const AST = struct {
         Bit,
         Lazy,
         Proc,
+        Port,
 
         lazy,
         macro,
@@ -123,6 +127,9 @@ pub const AST = struct {
             .{ "concat", Prim.concat },
             .{ "unite", Prim.unite },
             .{ "xor", Prim.xor },
+            .{ "eq", Prim.eq },
+            .{ "field", Prim.field },
+            .{ "listslot", Prim.listslot },
             .{ "Array", Prim.Array },
             .{ "Sum", Prim.Sum },
             .{ "Product", Prim.Product },
@@ -131,6 +138,7 @@ pub const AST = struct {
             .{ "Bit", Prim.Bit },
 .{ "Lazy", Prim.Lazy },
              .{ "Proc", Prim.Proc },
+             .{ "Port", Prim.Port },
              .{ "lazy", Prim.lazy },
              .{ "macro", Prim.macro },
         };

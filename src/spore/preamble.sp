@@ -17,6 +17,11 @@
 (def unite #unite)
 (def xor #xor)
 
+// Value forms
+(def eq #eq)
+(def field #field)
+(def listslot #listslot)
+
 // Core primitives
 (def eval #eval)
 (def apply #apply)
@@ -39,6 +44,9 @@
 
 /// Proc defines a Proc type
 (def Proc #Proc)
+
+/// Port defines a Port type with motor M and sensor S.
+(def Port #Port)
 
 (def Byte (Array #Bit 8))
 (def String (List Byte))

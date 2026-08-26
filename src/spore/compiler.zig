@@ -258,6 +258,7 @@ fn classifyExpected(exp: myc.dyn.Type) Expect {
             break :blk .{ .bitwidth = @intCast(a.len) };
         },
         .any_value, .any_type, .opaque_kind => .any,
+        .port => .other,
         else => .other,
     };
 }
@@ -282,6 +283,14 @@ fn bitWidthTy(width: u32) myc.dyn.Type {
     return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = width } };
 }
 
+/// portType returns the structural spore Port type: both motor and sensor are
+/// opaque AnyTypes (void), matching what `myc.Port(void, void)` produces.
+/// Spore has no first-class motor/sensor types yet, so every `(Port M S)`
+/// reference collapses to the same opaque structural type.
+fn portType() myc.dyn.Type {
+    return .{ .port = .{ .motor = myc.AnyType.comptimeInit(void), .sensor = myc.AnyType.comptimeInit(void) } };
+}
+
 /// fitsWidth reports whether value `v` can be represented at bit width `w`
 /// without truncation.
 fn fitsWidth(v: u16, w: u16) bool {
@@ -298,6 +307,21 @@ fn fitsWidth(v: u16, w: u16) bool {
 /// or unsupported widths yield null (no constraint), falling back to the
 /// normal translation rules.
 fn retExpected(ret: ast_mod.AST) ?myc.dyn.Type {
+    // A `(Port M S)` return type resolves to the structural Port type; the
+    // motor/sensor arguments are not yet first-class spore types, so they are
+    // structurally void.
+    if (ret.parsed == .SExpr) {
+        const children = ret.parsed.SExpr;
+        if (children.len > 0) {
+            const head = switch (children[0].parsed) {
+                .Prim => |p| p == .Port,
+                .Symbol => |s| std.mem.eql(u8, s, "Port"),
+                else => false,
+            };
+            if (head) return portType();
+        }
+        return null;
+    }
     const s = switch (ret.parsed) {
         .Symbol => |s| s,
         else => return null,
@@ -1122,7 +1146,30 @@ pub const Compiler = struct {
                     const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
                     return self.conform(io, wo, gen, scope, diags, code, expected, node);
                 },
-                // Core primitives, each lowering to its mycelium instruction.
+                // eq(a, b) => Bit: content equality of two runtime values.
+                .eq => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const code = Code{ .node = try gen.pb.eq(a.node, b.node), .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
+                    return self.conform(io, wo, gen, scope, diags, code, expected, node);
+                },
+                // field(prod, i) evaluates to the i-th field of a Product.
+                .field => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const prod = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const result: Code = .{ .node = try gen.pb.field(prod.node, idx.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // listslot(list, idx) evaluates to the idx-th element of a List.
+                .listslot => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const list = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const result: Code = .{ .node = try gen.pb.listSlot(list.node, idx.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
                 // interact(port, value) sends `value` to the host on `port`
                 // and evaluates to the response.
                 .interact => {

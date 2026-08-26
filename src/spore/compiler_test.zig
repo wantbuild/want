@@ -339,3 +339,16 @@ test "macro definition must take exactly two arguments" {
     try std.testing.expectEqualStrings("macro called with the wrong number of arguments", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
+
+test "def with a Port-typed value compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A def whose value is a `(Port M S)` type reference: M and S are
+    // structural (opaque void in the lowered mycelium type).
+    const output = try compileSource(&d.store, &d.diags,
+        "(def InputStream (Port Empty Byte))\n" ++
+            "(def InputStream2 (Port AnyValue AnyValue))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
+}

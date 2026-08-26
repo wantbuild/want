@@ -82,6 +82,18 @@ const Runner = struct {
         return vm_state.apply(self.ro(), loaded, args);
     }
 
+    /// runProcSync is runProc but syncs the VM's result (posted in the VM's
+    /// internal store) into the Runner's store, so the result's ref is
+    /// readable from `ro()`.
+    fn runProcSync(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue) !myc.AnyValue {
+        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
+        var vm_state = mvm.VM.init(std.testing.allocator, self.io(), self.ro());
+        defer vm_state.deinit();
+        const result = try vm_state.apply(self.ro(), loaded, args);
+        try result.sync(self.io(), std.testing.allocator, vm_state.store(), self.wo());
+        return result;
+    }
+
     /// runProcWith is runProc with an IOHandler registered on the VM, so a
     /// program using `interact` dispatches through `handler`.
     fn runProcWith(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue, handler: mvm.IOHandler) !myc.AnyValue {
@@ -272,7 +284,7 @@ test "macro expands in expression position" {
     const proc_value = try r.compileSymbol(source, "f");
 
     const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx });
+    const InputT = myc.Product(&.{Ctx});
     const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
 
@@ -332,4 +344,69 @@ test "compiled interact dispatches through the registered handler" {
     const result = try r.runProcWith(proc_value, args, .{ .ctx = &handler, .interact = testInteractFn });
     try std.testing.expectEqual(@as(u256, 0x1234), handler.port.token);
     try expectValue(&r, result, u8, @as(u8, 8));
+}
+
+test "stdlib ns.get looks up a key and returns its value" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Compile the stdlib bits/ns package verbatim (Entry, NS and get), so the
+    // test exercises the exact source other spore packages import.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ns_files = try spore.StdLib.source().import(std.testing.io, arena.allocator(), "ns");
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const mod = try compiler.compile(r.io(), r.wo(), r.ro(), ns_files, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const entries = try zmyc.unmarshal([]spore.NSEntry, std.testing.allocator, r.io(), r.ro(), mod.ns);
+    defer std.testing.allocator.free(entries);
+    var get_val: ?myc.AnyValue = null;
+    for (entries) |e| {
+        const key = try zmyc.unmarshal([]u8, std.testing.allocator, r.io(), r.ro(), e.key);
+        defer std.testing.allocator.free(key);
+        if (std.mem.eql(u8, key, "get")) get_val = e.value;
+    }
+    const proc = get_val orelse return error.SymbolNotFound;
+
+    // Build a namespace of four entries; the get body reads exactly the four
+    // slots that make up a build Ctx (stdin/stdout/stderr/sys).
+    var ns_entries: [4]spore.NSEntry = undefined;
+    const ns_keys = [_][]const u8{ "stdin", "stdout", "stderr", "sys" };
+    const ns_vals = [_]u8{ 1, 2, 3, 4 };
+    for (ns_keys, ns_vals, 0..) |key, val, i| {
+        ns_entries[i] = .{
+            .key = try myc.String.init(r.io(), r.wo(), key),
+            .value = try zmyc.makeAnyValue(u8, r.io(), r.wo(), val),
+        };
+    }
+    const ns = try zmyc.marshal([]spore.NSEntry, r.io(), r.wo(), &ns_entries);
+
+    // Apply get to the namespace and the key "stderr"; the body selects the
+    // entry whose key equals name and returns its AnyValue.
+    const NSM = myc.List(zmyc.typeOfMarshal(spore.NSEntry));
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{ Ctx, myc.Product(&.{ NSM, myc.String }) });
+    const arg_val: InputT = .{ .data = .{
+        .@"0" = Ctx{ .data = .{} },
+        .@"1" = .{ .data = .{
+            .@"0" = ns,
+            .@"1" = try myc.String.init(r.io(), r.wo(), "stderr"),
+        } },
+    } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+
+    const result = try r.runProcSync(proc, args);
+
+    // get returns the stored AnyValue for key "stderr", wrapped as an
+    // AnyValue-typed value: unwrap it and check it is content-identical to
+    // the AnyValue we put in the namespace.
+    const want = try zmyc.makeAnyValue(u8, r.io(), r.wo(), @as(u8, 3));
+    const inner = try zmyc.unwrapAnyValue(myc.AnyValue, r.io(), std.testing.allocator, r.ro(), result);
+    try std.testing.expectEqual(.ANY_VALUE, result._type.type2.code);
+    try std.testing.expectEqual(want.ref.cid, inner.ref.cid);
+    try std.testing.expectEqual(want._type.ref.cid, inner._type.ref.cid);
 }
