@@ -21,6 +21,7 @@
 (def eq #eq)
 (def field #field)
 (def listslot #listslot)
+(def typed #typed)
 
 // Core primitives
 (def eval #eval)

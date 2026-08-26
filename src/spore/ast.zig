@@ -88,6 +88,7 @@ pub const AST = struct {
         eq,
         field,
         listslot,
+        typed,
 
         Array,
         Sum,
@@ -130,6 +131,7 @@ pub const AST = struct {
             .{ "eq", Prim.eq },
             .{ "field", Prim.field },
             .{ "listslot", Prim.listslot },
+            .{ "typed", Prim.typed },
             .{ "Array", Prim.Array },
             .{ "Sum", Prim.Sum },
             .{ "Product", Prim.Product },

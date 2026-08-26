@@ -819,8 +819,12 @@ pub const VM = struct {
 
     /// reader returns an RO that reads the external store first and falls
     /// back to the VM's own writable store (where VM-built descriptors and
-    /// values are posted). Content-addressing makes this safe.
-    fn reader(self: *VM) stores.RO {
+    /// values are posted). Content-addressing makes this safe. Use this (not
+    /// store) as the source when syncing a VM-produced value into an external
+    /// store: the value's own blob likely lives in the VM's writable store,
+    /// but the type descriptors it references were posted at compile time
+    /// into the external store.
+    pub fn reader(self: *VM) stores.RO {
         return .{
             .ptr = self,
             .getFn = roGet,

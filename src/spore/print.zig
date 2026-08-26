@@ -67,6 +67,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             .eq => try writer.writeAll("#eq"),
             .field => try writer.writeAll("#field"),
             .listslot => try writer.writeAll("#listslot"),
+            .typed => try writer.writeAll("#typed"),
             .Array => try writer.writeAll("#Array"),
             .Sum => try writer.writeAll("#Sum"),
             .Product => try writer.writeAll("#Product"),

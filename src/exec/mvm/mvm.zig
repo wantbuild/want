@@ -83,7 +83,7 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     defer vm_state.deinit();
     vm_state.io_handler = .{ .ctx = jc, .interact = interactFn };
     const result = try vm_state.apply(ro, t.main, args);
-    try result.sync(io, alloc, vm_state.store(), wo);
+    try result.sync(io, alloc, vm_state.reader(), wo);
     return .{ .ok = result };
 }
 

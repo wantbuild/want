@@ -90,7 +90,7 @@ const Runner = struct {
         var vm_state = mvm.VM.init(std.testing.allocator, self.io(), self.ro());
         defer vm_state.deinit();
         const result = try vm_state.apply(self.ro(), loaded, args);
-        try result.sync(self.io(), std.testing.allocator, vm_state.store(), self.wo());
+        try result.sync(self.io(), std.testing.allocator, vm_state.reader(), self.wo());
         return result;
     }
 
@@ -409,4 +409,41 @@ test "stdlib ns.get looks up a key and returns its value" {
     try std.testing.expectEqual(.ANY_VALUE, result._type.type2.code);
     try std.testing.expectEqual(want.ref.cid, inner.ref.cid);
     try std.testing.expectEqual(want._type.ref.cid, inner._type.ref.cid);
+}
+
+test "string literal compiles to a String value" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // compileSymbol requires a clean compile (zero diagnostics), so reaching
+    // here proves a string literal in a defn body compiles.
+    const proc_value = try r.compileSymbol("(defn f () \"hello\")\n", "f");
+
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{Ctx});
+    const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    const want = try myc.String.init(r.io(), r.wo(), "hello");
+    try expectValue(&r, result, myc.String, want);
+}
+
+test "#typed builds a product value from field literals" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(defn f () (#typed (Product {a: String, b: String}) {a: \"hi\", b: \"yo\"}))\n", "f");
+
+    const Ctx = myc.Product(&.{});
+    const InputT = myc.Product(&.{Ctx});
+    const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    const P = myc.Product(&.{ myc.String, myc.String });
+    const want_val: P = .{ .data = .{
+        .@"0" = try myc.String.init(r.io(), r.wo(), "hi"),
+        .@"1" = try myc.String.init(r.io(), r.wo(), "yo"),
+    } };
+    try expectValue(&r, result, P, want_val);
 }

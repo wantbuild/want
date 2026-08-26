@@ -291,6 +291,181 @@ fn portType() myc.dyn.Type {
     return .{ .port = .{ .motor = myc.AnyType.comptimeInit(void), .sensor = myc.AnyType.comptimeInit(void) } };
 }
 
+/// InvalidTypeExpr is raised when a type expression cannot be resolved to a
+/// mycelium type at compile time.
+const InvalidTypeExpr = error.InvalidTypeExpr;
+
+/// TypeName is the head of a type application SExpr: `(Product ...)`,
+/// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`.
+const TypeName = union(enum) {
+    product,
+    sum,
+    list,
+    array,
+    port,
+    proc,
+};
+
+/// resolveTypeName maps a symbol to the type constructor it names, or null.
+fn resolveTypeName(sym: []const u8) ?TypeName {
+    if (std.mem.eql(u8, sym, "Product")) return .product;
+    if (std.mem.eql(u8, sym, "Sum")) return .sum;
+    if (std.mem.eql(u8, sym, "List")) return .list;
+    if (std.mem.eql(u8, sym, "Array")) return .array;
+    if (std.mem.eql(u8, sym, "Port")) return .port;
+    if (std.mem.eql(u8, sym, "Proc")) return .proc;
+    return null;
+}
+
+/// anyTypeBytes is the tight (padding-free) byte length of an AnyType value.
+const anyTypeBytes = (@bitSizeOf(myc.AnyType) + 7) / 8;
+
+/// tightBytes returns the packed (padding-free) byte representation of a
+/// packed struct value: `@sizeOf` includes alignment padding, but mycelium
+/// values are serialized back-to-back at their packed bit size, so constants
+/// must be recorded without that trailing padding.
+fn tightBytes(comptime T: type, x: *const T) []const u8 {
+    return std.mem.asBytes(x)[0 .. @bitSizeOf(T) / 8];
+}
+
+/// structAnyType packs `fields` into a Product/Sum type descriptor and returns
+/// the resulting AnyType.
+fn structAnyType(io: std.Io, wo: stores.WO, comptime kind: enum { product, sum }, fields: []align(1) const myc.AnyType) !myc.AnyType {
+    const n = fields.len;
+    const buf = try std.heap.page_allocator.alloc(u8, n * anyTypeBytes);
+    defer std.heap.page_allocator.free(buf);
+    for (fields, 0..) |f, i| {
+        const fb = std.mem.asBytes(&f);
+        @memcpy(buf[i * anyTypeBytes ..][0..anyTypeBytes], fb[0..anyTypeBytes]);
+    }
+    const cid = try wo.post(io, buf);
+    return .{
+        .ref = .{ .cid = cid },
+        .type2 = switch (kind) {
+            .product => myc.Type2.Product(@intCast(n)),
+            .sum => myc.Type2.Sum(@intCast(n)),
+        },
+    };
+}
+
+/// anyTypeFor serializes a resolved dyn.Type into its AnyType descriptor,
+/// posting any composite descriptors it needs.
+fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.dyn.Type) !myc.AnyType {
+    return switch (ty) {
+        .bit => myc.AnyType.comptimeInit(myc.Bit),
+        .array => |a| myc.AnyType.init(myc.ArrayType, io, wo, a),
+        .list => |l| myc.AnyType.init(myc.ListType, io, wo, l),
+        .port => |p| myc.AnyType.init(myc.PortType, io, wo, p),
+        .proc => |p| myc.AnyType.init(myc.ProcType, io, wo, p),
+        .product => |fields| structAnyType(io, wo, .product, fields),
+        .sum => |fields| structAnyType(io, wo, .sum, fields),
+        .any_value => myc.AnyType.comptimeInit(myc.AnyValue),
+        .any_type => myc.AnyType.comptimeInit(myc.AnyType),
+        else => error.CannotInfer,
+    };
+}
+
+/// byteType returns the mycelium type of a Byte (Array[Bit, 8]).
+fn byteType() myc.dyn.Type {
+    return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = 8 } };
+}
+
+/// resolveType resolves a spore type expression (a `def` value) to a mycelium
+/// dyn.Type. It understands the built-in type constructors and the prelude
+/// aliases; named types are resolved by re-evaluating their `def` AST from
+/// `ast_index`.
+fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!myc.dyn.Type {
+    return switch (node.parsed) {
+        .Symbol => |s| try resolveTypeSym(allocator, io, wo, ast_index, s),
+        .SExpr => |children| try resolveTypeSExpr(allocator, io, wo, ast_index, children),
+        else => error.InvalidTypeExpr,
+    };
+}
+
+fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, s: []const u8) anyerror!myc.dyn.Type {
+    if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
+    if (std.mem.eql(u8, s, "AnyType")) return .{ .any_type = .{} };
+    if (std.mem.eql(u8, s, "Bit")) return .{ .bit = .{} };
+    if (std.mem.eql(u8, s, "Unit")) return .{ .product = &.{} };
+    if (std.mem.eql(u8, s, "Empty")) return .{ .sum = &.{} };
+    if (std.mem.eql(u8, s, "Byte")) return byteType();
+    if (std.mem.eql(u8, s, "String")) return .{ .list = .{ .elem = try anyTypeFor(io, wo, byteType()) } };
+    if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) {
+        return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = s[1] - '0' } };
+    }
+    if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) {
+        const n = tryParseTwoDigits(s[1], s[2]) orelse return error.InvalidTypeExpr;
+        return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = n } };
+    }
+    // A defined type alias: re-evaluate its `def` value as a type expression.
+    if (ast_index.get(s)) |type_ast| {
+        return resolveType(allocator, io, wo, ast_index, type_ast);
+    }
+    return error.InvalidTypeExpr;
+}
+
+fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.dyn.Type {
+    if (children.len == 0) return error.InvalidTypeExpr;
+    const head_sym: ?[]const u8 = switch (children[0].parsed) {
+        .Symbol => |s| s,
+        else => null,
+    };
+    const tn = if (head_sym) |s| resolveTypeName(s) else null;
+    const kind = tn orelse return error.InvalidTypeExpr;
+
+    switch (kind) {
+        .product => {
+            var fields: std.ArrayList(myc.AnyType) = .empty;
+            defer fields.deinit(allocator);
+            try collectFields(allocator, io, wo, ast_index, children, &fields);
+            const slice = try allocator.allocWithOptions(myc.AnyType, fields.items.len, std.mem.Alignment.@"1", null);
+            @memcpy(slice, fields.items);
+            return .{ .product = slice };
+        },
+        .sum => {
+            var fields: std.ArrayList(myc.AnyType) = .empty;
+            defer fields.deinit(allocator);
+            try collectFields(allocator, io, wo, ast_index, children, &fields);
+            const slice = try allocator.allocWithOptions(myc.AnyType, fields.items.len, std.mem.Alignment.@"1", null);
+            @memcpy(slice, fields.items);
+            return .{ .sum = slice };
+        },
+        .list => {
+            if (children.len != 2) return error.InvalidTypeExpr;
+            return .{ .list = .{ .elem = try anyTypeFor(io, wo, try resolveType(allocator, io, wo, ast_index, children[1])) } };
+        },
+        .array => {
+            if (children.len != 3) return error.InvalidTypeExpr;
+            const elem = try resolveType(allocator, io, wo, ast_index, children[1]);
+            const len: u32 = switch (children[2].parsed) {
+                .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
+                else => return error.InvalidTypeExpr,
+            };
+            return .{ .array = .{ .elem = try anyTypeFor(io, wo, elem), .len = len } };
+        },
+        .port => {
+            return portType();
+        },
+        .proc => {
+            return error.InvalidTypeExpr;
+        },
+    }
+}
+
+/// collectFields resolves each field type in a `(Product {...})`/`(Sum ...)`
+/// table and appends its serialized AnyType.
+fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, children: []const ast_mod.AST, out: *std.ArrayList(myc.AnyType)) anyerror!void {
+    if (children.len == 1) return; // empty (Product)/(Sum)
+    const table = switch (children[1].parsed) {
+        .Table => |t| t,
+        else => return error.InvalidTypeExpr,
+    };
+    for (table) |pair| {
+        const ft = try resolveType(allocator, io, wo, ast_index, pair.right);
+        try out.append(allocator, try anyTypeFor(io, wo, ft));
+    }
+}
+
 /// fitsWidth reports whether value `v` can be represented at bit width `w`
 /// without truncation.
 fn fitsWidth(v: u16, w: u16) bool {
@@ -421,13 +596,23 @@ const Gen = struct {
     /// zctx caches runtime-derived mycelium type descriptors, needed to
     /// compile a Lambda (a nested Proc) to a value.
     zctx: *zmyc.Ctx,
+    /// asts resolves type-constructor symbols to their `def` ASTs, needed to
+    /// resolve named type expressions (e.g. a def'd `CSpec`) in `#typed`.
+    asts: *const AstIndex,
     /// data holds a single referenced Proc value, emitted as the program's
     /// data and read back via the DATA node.
     data: ?myc.AnyValue = null,
     data_node: ?myc.ProgBuilder.Node = null,
+    /// const_bytes/const_types hold the raw value bytes and types of the
+    /// compile-time constants a body references (string literals, type
+    /// descriptors). They are packed into the program's data product so the
+    /// DATA node's `field` picks each one out. Up to MaxParams constants.
+    n_consts: usize = 0,
+    const_bytes: [MaxParams][]u8 = undefined,
+    const_types: [MaxParams]myc.AnyType = undefined,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx) Gen {
-        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .macros = macros, .zctx = zctx };
+    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .macros = macros, .zctx = zctx, .asts = asts };
     }
 
     fn deinit(self: *Gen) void {
@@ -454,11 +639,48 @@ const Gen = struct {
         return self.dataNode();
     }
 
-    /// finalData builds the program's data value.
-    fn finalData(self: *Gen, zctx: *zmyc.Ctx, io: std.Io) !myc.AnyValue {
+    /// addConst records a compile-time constant by its raw value bytes and
+    /// its AnyType, returning a `field(DATA, i)` node evaluating to it. Unlike
+    /// refConst it supports multiple constants recorded into a data product.
+    fn addConst(self: *Gen, bytes: []const u8, ty: myc.AnyType) !myc.ProgBuilder.Node {
+        const i = self.n_consts;
+        if (i >= MaxParams) return error.TooManyReferences;
+        const owned = try std.heap.page_allocator.alloc(u8, bytes.len);
+        @memcpy(owned, bytes);
+        self.const_bytes[i] = owned;
+        self.const_types[i] = ty;
+        self.n_consts += 1;
+        const dn = try self.dataNode();
+        return try self.pb.field(dn, try self.pb.imm(8, @intCast(i)));
+    }
+
+    /// finalData builds the program's data value: the product of any recorded
+    /// constants, else the single refConst value, else the empty product.
+    fn finalData(self: *Gen, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO) !myc.AnyValue {
+        if (self.n_consts > 0) return try self.buildConstProduct(io, wo);
         if (self.data) |d| return d;
         const P = myc.Product(&.{});
         return zmyc.makeAnyValueCtx(zctx, P, io, P{ .data = .{} });
+    }
+
+    /// buildConstProduct packs the recorded constants (value bytes and types)
+    /// into a single Product data value and returns it.
+    fn buildConstProduct(self: *Gen, io: std.Io, wo: stores.WO) !myc.AnyValue {
+        const n = self.n_consts;
+        const tys = try std.heap.page_allocator.allocWithOptions(myc.AnyType, n, std.mem.Alignment.@"1", null);
+        for (0..n) |i| tys[i] = self.const_types[i];
+        const prod_type = try structAnyType(io, wo, .product, tys);
+
+        var total: usize = 0;
+        for (0..n) |i| total += self.const_bytes[i].len;
+        const value = try std.heap.page_allocator.alloc(u8, total);
+        var off: usize = 0;
+        for (0..n) |i| {
+            @memcpy(value[off..][0..self.const_bytes[i].len], self.const_bytes[i]);
+            off += self.const_bytes[i].len;
+        }
+        const cid = try wo.post(io, value);
+        return .{ .ref = .{ .cid = cid }, ._type = prod_type };
     }
 };
 
@@ -775,7 +997,7 @@ pub const Compiler = struct {
             try defn_arity.put(key, n);
         }
 
-        const any_val = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value);
+        const any_val = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
         try values_index.put(alloc, name, any_val);
     }
 
@@ -796,7 +1018,7 @@ pub const Compiler = struct {
         const body = nodes[3..];
         const n = paramCount(params);
 
-        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, diags, n, params, body, values_index, builtins, prims, macro_index);
+        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, diags, n, params, body, values_index, builtins, prims, macro_index, ast_index);
 
         // Record the arity so `(main ...)` can rebuild the Proc with an
         // In-only input type.
@@ -811,9 +1033,9 @@ pub const Compiler = struct {
 
     /// compileDefnArity dispatches a defn's compilation to the typed Proc
     /// builder for its runtime parameter count.
-    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
+    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, diags, k, params, body, values, builtins, prims, macros);
+            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, diags, k, params, body, values, builtins, prims, macros, asts);
         }
         return error.TooManyParameters;
     }
@@ -821,7 +1043,7 @@ pub const Compiler = struct {
     /// compileDefn lowers a defn's parameters and body to a runnable Proc.
     /// Parameters read from the Proc input as fields of `In`; the body's last
     /// expression is the result.
-    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
+    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
         // The Builder's buffer is MAX_BLOB_SIZE bytes (~4MB); allocate it on
         // the heap so it does not sit on the (bounded) worker-thread stack,
         // especially when contextCodegen recurses into body compilation.
@@ -829,7 +1051,7 @@ pub const Compiler = struct {
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
         defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx);
+        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx, asts);
         defer gen.deinit();
 
         var scope = Scope.init(alloc, null);
@@ -862,7 +1084,7 @@ pub const Compiler = struct {
             _ = ty;
         }
 
-        const data = try gen.finalData(zctx, io);
+        const data = try gen.finalData(zctx, io, wo);
         const anyprog = try pb.flush(io, wo, data);
         const ProcT = procDefnType(n);
         const proc = ProcT{ .prog = anyprog };
@@ -871,12 +1093,12 @@ pub const Compiler = struct {
 
     /// compileLambda compiles a Lambda node to a Proc value, dispatching on
     /// its runtime parameter count (the size of its arguments table).
-    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
+    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
         const params = lambda[0].parsed.Table;
         const n = params.len;
         const expected = retExpected(lambda[1]);
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, lambda[2], values, builtins, prims, macros);
+            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, lambda[2], values, builtins, prims, macros, asts);
         }
         return error.TooManyParameters;
     }
@@ -889,12 +1111,12 @@ pub const Compiler = struct {
     /// program's result. Each top-level body expression is compiled
     /// independently: a failed one is recorded in `diags` and skipped so
     /// later expressions still compile.
-    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex) anyerror!myc.AnyValue {
+    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
         const pb = try alloc.create(myc.ProgBuilder);
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
         defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx);
+        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx, asts);
         defer gen.deinit();
 
         var scope = Scope.init(alloc, null);
@@ -935,7 +1157,7 @@ pub const Compiler = struct {
             }
         }
 
-        const data = try gen.finalData(zctx, io);
+        const data = try gen.finalData(zctx, io, wo);
         const anyprog = try pb.flush(io, wo, data);
         const ProcT = procDefnType(n);
         const proc = ProcT{ .prog = anyprog };
@@ -962,6 +1184,10 @@ pub const Compiler = struct {
             // A Lambda compiles to a Proc value, referenced as the program's
             // data.
             .Lambda => |lambda| self.compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected),
+            .String => |s| self.compileStringLiteral(io, wo, gen, scope, diags, node, s, expected),
+            .Array => |items| self.compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
+            .Product => |items| self.compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
+            .Table => |pairs| self.compileTableLiteral(io, wo, gen, scope, diags, node, pairs, expected),
             else => error.UnsupportedExpr,
         };
     }
@@ -1035,7 +1261,7 @@ pub const Compiler = struct {
                 },
             }
         }
-        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims, gen.macros);
+        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims, gen.macros, gen.asts);
         return .{ .node = try gen.refConst(proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
     }
 
@@ -1062,6 +1288,81 @@ pub const Compiler = struct {
         var buf: [80]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "{s}", .{friendlyMsg(e)}) catch @errorName(e);
         try diags.append(msg, beg, end);
+    }
+
+    /// compileStringLiteral compiles a string literal to a String value, recorded
+    /// as a compile-time constant in the program data.
+    fn compileStringLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
+        const str_val = try myc.String.init(io, wo, s);
+        const byte_ty = try anyTypeFor(io, wo, byteType());
+        const string_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
+        const result = Code{
+            .node = try gen.addConst(tightBytes(myc.String, &str_val), string_ty),
+            .ty = .{ .list = .{ .elem = byte_ty } },
+        };
+        return self.conform(io, wo, gen, scope, diags, result, expected, node);
+    }
+
+    /// compileListLiteral compiles a list literal of string elements into a
+    /// constant List(String) value.
+    fn compileListLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+        if (items.len > MaxParams) return error.TooManyParameters;
+        var strs: [MaxParams]myc.String = undefined;
+        for (items, 0..) |it, i| {
+            switch (it.parsed) {
+                .String => |s| strs[i] = try myc.String.init(io, wo, s),
+                else => return error.UnsupportedExpr,
+            }
+        }
+        const list = try myc.List(myc.String).init(io, wo, strs[0..items.len]);
+        const byte_ty = try anyTypeFor(io, wo, byteType());
+        const string_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
+        const list_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = string_ty } });
+        const result = Code{
+            .node = try gen.addConst(tightBytes(myc.List(myc.String), &list), list_ty),
+            .ty = .{ .list = .{ .elem = string_ty } },
+        };
+        return self.conform(io, wo, gen, scope, diags, result, expected, node);
+    }
+
+    /// compileProductLiteral compiles a positional `{a, b}` literal against an
+    /// expected product type.
+    fn compileProductLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+        const exp = expected orelse return error.CannotInfer;
+        const fields = switch (exp) {
+            .product => |fs| fs,
+            else => return error.CannotInfer,
+        };
+        return self.compileProductVals(io, wo, gen, scope, diags, node, fields, items, expected);
+    }
+
+    /// compileTableLiteral compiles a named `{k: v, ...}` literal against an
+    /// expected product type (matched by field order).
+    fn compileTableLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, pairs: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type) anyerror!Code {
+        const exp = expected orelse return error.CannotInfer;
+        const fields = switch (exp) {
+            .product => |fs| fs,
+            else => return error.UnsupportedExpr, // Sum literals not yet supported
+        };
+        if (pairs.len != fields.len) return error.CannotInfer;
+        if (pairs.len > MaxParams) return error.TooManyParameters;
+        var exprs: [MaxParams]ast_mod.AST = undefined;
+        for (pairs, 0..) |pair, i| exprs[i] = pair.right;
+        return self.compileProductVals(io, wo, gen, scope, diags, node, fields, exprs[0..pairs.len], expected);
+    }
+
+    /// compileProductVals builds a Product value from `fields` types and `exprs`
+    /// field values: concat the fields, then craft with the product type.
+    fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+        if (exprs.len == 0 or exprs.len != fields.len) return error.CannotInfer;
+        var field_bits = (try self.compileAST(io, wo, gen, scope, diags, exprs[0], null)).node;
+        for (1..exprs.len) |i| {
+            field_bits = try gen.pb.concat(field_bits, (try self.compileAST(io, wo, gen, scope, diags, exprs[i], null)).node);
+        }
+        const prod_type = try structAnyType(io, wo, .product, fields);
+        const type_node = try gen.addConst(tightBytes(myc.AnyType, &prod_type), myc.AnyType.comptimeInit(myc.AnyType));
+        const crafted = try gen.pb.craft(type_node, field_bits);
+        return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .product = fields } }, expected, node);
     }
 
     /// compileSExpr lowers an SExpr: a primitive form at the head (`let`
@@ -1168,6 +1469,14 @@ pub const Compiler = struct {
                     const list = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
                     const result: Code = .{ .node = try gen.pb.listSlot(list.node, idx.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // typed(T, expr) compiles `expr` with expected type T, where T is
+                // a type expression known at compile time.
+                .typed => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const ty = try resolveType(std.heap.page_allocator, io, wo, gen.asts, children[1]);
+                    const result = try self.compileAST(io, wo, gen, scope, diags, children[2], ty);
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 // interact(port, value) sends `value` to the host on `port`
@@ -1480,14 +1789,14 @@ pub const Compiler = struct {
     // bare symbol is resolved as a reference (imported alias or a locally
     // defined value); a Lambda compiles to a Proc; any other node is treated
     // as a structural literal.
-    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST) anyerror!myc.AnyValue {
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims, macro_index),
+            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims, macro_index, asts),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`
@@ -1495,7 +1804,7 @@ pub const Compiler = struct {
                 if (node.parsed == .SExpr) {
                     if (try expandMacro(self.allocator, macro_index, node)) |expanded| {
                         defer freeAST(self.allocator, expanded);
-                        break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, expanded);
+                        break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, expanded, asts);
                     }
                 }
                 break :blk try self.encodeLiteral(zctx, io, wo, node);
