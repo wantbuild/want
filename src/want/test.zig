@@ -3,9 +3,76 @@ const sys_mod = @import("sys");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
+const spore = @import("spore");
+const want = @import("want");
+const want_stdlib = @import("stdlib");
 
 const sys = sys_mod;
 const wasm = sys_mod.exec.wasm;
+
+test "want stdlib is embedded and every .sp package parses" {
+    const alloc = std.testing.allocator;
+
+    // The embedding lives on the want module; check its JSON source resolves
+    // a package the same way the loaders will.
+    const want_stdlib_json = want_stdlib.json;
+    try std.testing.expect(want_stdlib_json.len > 0);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, want_stdlib_json, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.ExpectedStdLibObject,
+    };
+
+    // The expected package set for bash.sp/execs.want + the build system.
+    try std.testing.expect(obj.contains("build/build.sp"));
+    try std.testing.expect(obj.contains("fs/fs.sp"));
+    try std.testing.expect(obj.contains("linux/linux.sp"));
+    try std.testing.expect(obj.contains("docker/docker.sp"));
+
+    // Every embedded .sp package must parse cleanly.
+    var parser = spore.Parser.init(alloc);
+    defer parser.deinit();
+    var sp_count: usize = 0;
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const path = kv.key_ptr.*;
+        if (!std.mem.endsWith(u8, path, ".sp")) continue;
+        sp_count += 1;
+        const source = switch (kv.value_ptr.*) {
+            .string => |s| s,
+            else => continue,
+        };
+        var diags = spore.Diagnostics.init(alloc);
+        defer diags.deinit();
+        var ast = try parser.parseStr(source, &diags);
+        defer ast.deinit(alloc);
+        if (diags.count() > 0) {
+            std.debug.print("errors: {s}\n", .{path});
+        }
+        try std.testing.expectEqual(@as(usize, 0), diags.count());
+    }
+    // No stray non-.sp payload may hide in the embedded object.
+    try std.testing.expectEqual(sp_count, obj.count());
+}
+
+test "want stdlib is importable from the want module via the spore Source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // The want module exposes the embedding as a spore JSONSource; importing
+    // a package through it is exactly the path `run` will use.
+    const src = want.StdLib.source();
+    const fs_files = try src.import(std.testing.io, alloc, "fs");
+    try std.testing.expectEqual(@as(usize, 1), fs_files.len);
+    try std.testing.expectEqualStrings("fs.sp", fs_files[0].name);
+
+    const build_files = try src.import(std.testing.io, alloc, "build");
+    try std.testing.expectEqual(@as(usize, 1), build_files.len);
+    try std.testing.expectEqualStrings("build.sp", build_files[0].name);
+}
 
 test "want-init runs on the wasm executor and logs top-level directories" {
     const alloc = std.testing.allocator;

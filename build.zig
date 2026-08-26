@@ -9,11 +9,51 @@ fn ltStdLib(_: void, a: StdLibEntry, b: StdLibEntry) bool {
     return std.mem.order(u8, a.path, b.path) == .lt;
 }
 
-// generateStdLib walks src/spore/stdlib and returns a JSON object mapping each
-// package-relative path (e.g. "bits/bits.sp") to its file contents.
-fn generateStdLib(b: *std.Build) ![]const u8 {
+/// generateSporeStdLib walks src/spore/stdlib and returns a JSON object mapping each
+/// package-relative path (e.g. "bits/bits.sp") to its file contents.
+fn generateSporeStdLib(b: *std.Build) ![]const u8 {
     const io = b.graph.io;
     var dir = try b.root.openDir(io, "src/spore/stdlib", .{ .iterate = true });
+    defer dir.close(io);
+
+    var list: std.ArrayList(StdLibEntry) = .empty;
+    defer list.deinit(b.allocator);
+
+    var walker = try dir.walk(b.allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
+        const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
+        const path = try b.allocator.dupe(u8, entry.path);
+        try list.append(b.allocator, .{ .path = path, .data = data });
+    }
+
+    std.mem.sort(StdLibEntry, list.items, {}, ltStdLib);
+
+    var out = std.Io.Writer.Allocating.init(b.allocator);
+    defer out.deinit();
+    var w = &out.writer;
+    try w.writeAll("{");
+    for (list.items, 0..) |entry, i| {
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.value(entry.path, .{}, w);
+        try w.writeByte(':');
+        try std.json.Stringify.value(entry.data, .{}, w);
+    }
+    try w.writeAll("}");
+    return out.toOwnedSlice();
+}
+
+// generateWantStdLib walks the top-level stdlib directory (the *want* build
+// standard library, as opposed to the spore stdlib under src/spore/stdlib)
+// and returns a JSON object mapping each package-relative path (e.g.
+// "linux/linux.sp") to its file contents. It is embedded into the `want`
+// module so `run` can hand it to the spore Builder next to the worktree
+// source and the spore stdlib.
+fn generateWantStdLib(b: *std.Build) ![]const u8 {
+    const io = b.graph.io;
+    var dir = try b.root.openDir(io, "stdlib", .{ .iterate = true });
     defer dir.close(io);
 
     var list: std.ArrayList(StdLibEntry) = .empty;
@@ -117,7 +157,7 @@ pub fn build(b: *std.Build) void {
     });
     // Generate a Zig source containing the standard library as a JSON object of
     // package path -> contents, embedded into the spore module at compile time.
-    const stdlib_json = generateStdLib(b) catch |err| {
+    const stdlib_json = generateSporeStdLib(b) catch |err| {
         std.debug.print("failed to generate the spore standard library: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -129,6 +169,25 @@ pub fn build(b: *std.Build) void {
     ) catch @panic("OOM"));
     const spore_stdlib_mod = b.addModule("spore_stdlib", .{
         .root_source_file = stdlib_mod,
+        .target = target,
+    });
+    // Generate a Zig source for the *want* build standard library (top-level
+    // stdlib/), independent of the spore stdlib: a JSON object of package
+    // path -> contents embedded into the `want` module (not spore_stdlib) so
+    // `run` can pass it to a spore Builder alongside the worktree source and
+    // the spore stdlib.
+    const want_stdlib_json = generateWantStdLib(b) catch |err| {
+        std.debug.print("failed to generate the want standard library: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+    const want_stdlib_wf = b.addWriteFiles();
+    const want_stdlib_file = want_stdlib_wf.add("want_stdlib.zig", std.fmt.allocPrint(
+        b.allocator,
+        "pub const json = \\\\{s}\n;\n",
+        .{want_stdlib_json},
+    ) catch @panic("OOM"));
+    const want_stdlib_mod = b.addModule("stdlib", .{
+        .root_source_file = want_stdlib_file,
         .target = target,
     });
     const spore_mod = b.addModule("spore", .{
@@ -177,6 +236,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "spore", .module = spore_mod },
+            .{ .name = "stdlib", .module = want_stdlib_mod },
         },
     });
 
@@ -382,12 +442,12 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/zigcelium/zigcelium_test.zig"),
             .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-        },
+            .imports = &.{
+                .{ .name = "stores", .module = stores_mod },
+                .{ .name = "mycelium", .module = mycelium_mod },
+                .{ .name = "zigcelium", .module = zigcelium_mod },
+                .{ .name = "wantfs", .module = wantfs_mod },
+            },
         }),
     });
     const mod_tests = b.addTest(.{
@@ -410,6 +470,9 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "mycelium", .module = mycelium_mod },
                 .{ .name = "zigcelium", .module = zigcelium_mod },
                 .{ .name = "wantfs", .module = wantfs_mod },
+                .{ .name = "spore", .module = spore_mod },
+                .{ .name = "stdlib", .module = want_stdlib_mod },
+                .{ .name = "want", .module = want_mod },
                 .{ .name = "zwasm", .module = zwasm_module },
             },
         }),

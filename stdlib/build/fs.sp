@@ -1,7 +1,5 @@
 
 // FS is the type of a filesystem in want
-(def FS (Product {
-    Index,
-})
+(def FS (Product))
 
-(defn pick {fs: FS, x: String} FS)
+(def pick \{fs: FS, x: String} FS {})

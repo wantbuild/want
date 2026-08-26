@@ -1,4 +1,4 @@
-const wantfs = @import("wantfs");
+pub const wantfs = @import("wantfs");
 const sys = @import("sys");
 const myc = @import("mycelium");
 const spore = @import("spore");
@@ -6,6 +6,13 @@ const zigcelium = @import("zigcelium");
 const want_init = @embedFile("embedded/want-init.wasm");
 
 const wasm = sys.exec.wasm;
+
+// StdLib is the want standard library: a JSONSource whose keys are package
+// paths relative to the top-level stdlib/ (e.g. "build/build.sp") and whose
+// values are the package sources. It is exposed from the want module (not
+// spore_stdlib) so `run` can hand it to a spore Builder alongside the
+// worktree source and the spore stdlib.
+pub const StdLib = spore.JSONSource.init(@import("stdlib").json);
 
 pub const ModuleConfig = struct {
     deps: struct { prefix: []const u8, root: wantfs.Root },

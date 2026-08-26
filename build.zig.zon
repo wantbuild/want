@@ -53,6 +53,7 @@
         "build.zig.zon",
         "src",
         "vendor",
+        "stdlib",
         // For example...
         //"LICENSE",
         //"README.md",
