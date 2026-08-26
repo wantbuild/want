@@ -30,7 +30,7 @@ test "want stdlib is embedded and every .sp package parses" {
 
     // The expected package set for bash.sp/execs.want + the build system.
     try std.testing.expect(obj.contains("build/build.sp"));
-    try std.testing.expect(obj.contains("fs/fs.sp"));
+    try std.testing.expect(obj.contains("build/fs.sp"));
     try std.testing.expect(obj.contains("linux/linux.sp"));
     try std.testing.expect(obj.contains("docker/docker.sp"));
 
@@ -68,9 +68,9 @@ test "want stdlib is importable from the want module via the spore Source" {
     // The want module exposes the embedding as a spore JSONSource; importing
     // a package through it is exactly the path `run` will use.
     const src = want.StdLib.source();
-    const fs_files = try src.import(std.testing.io, alloc, "fs");
+    const fs_files = try src.import(std.testing.io, alloc, "docker");
     try std.testing.expectEqual(@as(usize, 1), fs_files.len);
-    try std.testing.expectEqualStrings("fs.sp", fs_files[0].name);
+    try std.testing.expectEqualStrings("docker.sp", fs_files[0].name);
 
     const build_files = try src.import(std.testing.io, alloc, "build");
     try std.testing.expectEqual(@as(usize, 2), build_files.len);

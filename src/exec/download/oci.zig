@@ -367,6 +367,28 @@ pub fn cidToHex(cid: stores.CID, buf: *[64]u8) []const u8 {
     return buf[0..];
 }
 
+// sha256Hex returns the lowercase hex SHA-256 content digest of `data`, in the
+// form used by OCI content-address blob paths (blobs/sha256/<hex>).
+pub fn sha256Hex(data: []const u8, buf: *[64]u8) []const u8 {
+    var digest: [32]u8 = undefined;
+    sha2.Sha256.hash(data, &digest, .{});
+    return cidToHex(@bitCast(digest), buf);
+}
+
+// layoutIndex renders an OCI image layout index.json document: an OCI image
+// index with a single manifest descriptor. `manifest_digest` is the full
+// content-address of the image manifest ("sha256:<hex>") and `manifest_size`
+// its byte size.
+pub fn layoutIndex(allocator: std.mem.Allocator, manifest_digest: []const u8, manifest_size: usize) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\"," ++
+            "\"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," ++
+            "\"digest\":\"{s}\",\"size\":{d}}}]}}",
+        .{ manifest_digest, manifest_size },
+    );
+}
+
 // algoMatches reports whether `data` hashes to `expected` under `algo`.
 pub fn algoMatches(data: []const u8, expected: stores.CID, algo: []const u8) !bool {
     if (std.mem.eql(u8, algo, "blake3")) {

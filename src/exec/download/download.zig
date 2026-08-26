@@ -132,12 +132,14 @@ pub const Executor = struct {
     }
 
     /// execOciImage pulls a container image from `task.url` whose manifest hashes
-    /// to `task.hash`, and writes the image into a wantfs filesystem:
+    /// to `task.hash`, and writes the image into a wantfs filesystem as an OCI
+    /// image layout (https://github.com/opencontainers/image-spec) that tools
+    /// like umoci can unpack:
     ///
-    ///   index.json    - the root manifest/index bytes served for the image id
-    ///   manifest.json - the resolved image manifest for the chosen platform
-    ///   config.json   - the image config blob
-    ///   blob/NNNNNN-<hex> - the image layer blobs, ordered, content-addressed
+    ///   blobs/sha256/<hex> - image blobs (manifest, config, layers), each
+    ///                        content-addressed by the SHA-256 of its bytes
+    ///   index.json         - an OCI image index referencing the image manifest
+    ///   oci-layout         - {"imageLayoutVersion":"1.0.0"}
     ///
     /// The manifest and every blob are verified against their content-address
     /// digest under `task.algo` before being committed. The resulting Root is
@@ -151,46 +153,91 @@ pub const Executor = struct {
         if (index_body.len == 0) return error.DownloadFailed;
 
         const resolved = try reg.resolveManifest(index_body);
+        defer jc.allocator.free(resolved.manifest);
+        defer jc.allocator.free(resolved.config);
+        defer jc.allocator.free(resolved.layers);
+
+        // The wantfs Writer requires paths in strictly increasing byte order.
+        // blobs/sha256/<hex> sorts before index.json, which sorts before
+        // oci-layout (b < i < o), so blobs are emitted first and then the two
+        // layout metadata files. Blobs are content-addressed, so gather every
+        // blob (manifest, config, layers) and sort their paths by digest hex.
+        var blobs = std.array_list.Managed(Blob).init(jc.allocator);
+        defer blobs.deinit();
+        // blob data stays owned here and is freed once wantfs has committed
+        // it, since the blob list retains pointers into it after appending.
+        var blob_data = std.array_list.Managed([]const u8).init(jc.allocator);
+        defer blob_data.deinit();
+
+        // The resolved image manifest is the target of index.json; its digest
+        // is the SHA-256 of the manifest bytes.
+        try appendBlob(&blobs, resolved.manifest);
+
+        // config blob.
+        const config = try reg.blob(resolved.config);
+        try blob_data.append(config);
+        try appendBlob(&blobs, config);
+
+        // layer blobs, in the application order the manifest lists them. Each
+        // digest is freed at the end of its iteration (after reg.blob has
+        // consumed it), while the fetched layer data lingers until the write.
+        for (resolved.layers) |digest| {
+            defer jc.allocator.free(digest);
+            const layer = try reg.blob(digest);
+            try blob_data.append(layer);
+            try appendBlob(&blobs, layer);
+        }
+
+        std.mem.sort(Blob, blobs.items, {}, lessBlob);
 
         var w = wantfs.Writer.init(jc.allocator, jc.io, jc.store.wo());
         defer w.deinit();
 
-        // The wantfs Writer requires paths in strictly increasing byte order,
-        // so files are added sorted by name: layers, then config, index and
-        // manifest. Layers keep their application order via a zero-padded
-        // index prefix (which also sorts lexicographically) and embed their
-        // content-address digest for provenance.
-        var layer_name_buf: [64 + 16]u8 = undefined;
-        for (resolved.layers, 0..) |digest, i| {
-            defer jc.allocator.free(digest);
-            const layer = try reg.blob(digest);
-            defer jc.allocator.free(layer);
-
-            const cid = try oci.digestToCid(task.algo, digest);
-            var hex_buf: [64]u8 = undefined;
-            const hex = oci.cidToHex(cid, &hex_buf);
-            const layer_name = try std.fmt.bufPrint(&layer_name_buf, "blob/{d:0>6}-{s}", .{ i, hex });
-            try w.putFile(layer_name, 0o100644, layer);
+        var path_buf: [128]u8 = undefined;
+        for (blobs.items) |blob| {
+            const path = try std.fmt.bufPrint(&path_buf, "blobs/sha256/{s}", .{blob.hex[0..]});
+            try w.putFile(path, 0o100644, blob.data);
         }
-        jc.allocator.free(resolved.layers);
+        // wantfs has committed the blob bytes, so their data can be released.
+        for (blob_data.items) |data| jc.allocator.free(data);
 
-        // config.json is the image configuration blob.
-        const config = try reg.blob(resolved.config);
-        defer jc.allocator.free(config);
-        jc.allocator.free(resolved.config);
-        try w.putFile("config.json", 0o100644, config);
+        // index.json is an OCI image index naming the image manifest.
+        var manifest_hex_buf: [64]u8 = undefined;
+        const manifest_hex = oci.sha256Hex(resolved.manifest, &manifest_hex_buf);
+        const manifest_digest = try std.fmt.allocPrint(jc.allocator, "sha256:{s}", .{manifest_hex});
+        defer jc.allocator.free(manifest_digest);
+        const index_json = try oci.layoutIndex(jc.allocator, manifest_digest, resolved.manifest.len);
+        defer jc.allocator.free(index_json);
+        try w.putFile("index.json", 0o100644, index_json);
 
-        // index.json is the root manifest/index bytes served for the image id.
-        try w.putFile("index.json", 0o100644, index_body);
-
-        // manifest.json is the resolved single-image manifest.
-        try w.putFile("manifest.json", 0o100644, resolved.manifest);
-        defer jc.allocator.free(resolved.manifest);
+        try w.putFile("oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
 
         const root = try w.flush();
         return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
 };
+
+// Blob is a piece of image content together with its content-address hex, for
+// emitting an OCI image layout's blobs/sha256/<hex> files in sorted order.
+const Blob = struct {
+    hex: [64]u8,
+    data: []const u8,
+};
+
+// appendBlob hashes `data` and appends it to `blobs`, keeping the blob's
+// content-address hex together with its bytes for content-addressed storage.
+fn appendBlob(blobs: *std.array_list.Managed(Blob), data: []const u8) !void {
+    var entry: Blob = undefined;
+    entry.data = data;
+    _ = oci.sha256Hex(data, &entry.hex);
+    try blobs.append(entry);
+}
+
+// lessBlob orders blobs by their content-address hex byte string, so blob
+// paths (blobs/sha256/<hex>) are emitted in strictly increasing byte order.
+fn lessBlob(_: void, a: Blob, b: Blob) bool {
+    return std.mem.order(u8, a.hex[0..], b.hex[0..]) == .lt;
+}
 
 // downloadBytes fetches `uri` into an owned in-memory slice of the response
 // body (HTTP content-encoding decompressed).

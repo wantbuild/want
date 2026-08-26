@@ -5,6 +5,7 @@ const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const download = @import("download.zig");
+const oci = @import("oci.zig");
 const oci_mock = @import("oci_mock.zig");
 
 // Set to `true` to run the download tests that fetch from remote servers
@@ -340,11 +341,121 @@ test "download.oci_image pulls a container image from a mock registry" {
     };
     const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
 
-    // The image must have been pulled into a tree with at least the root
-    // index, the resolved manifest, the config blob and one layer blob.
-    const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
-    defer std.testing.allocator.free(entries);
-    try std.testing.expect(entries.len >= 4);
+    // The pull must have produced a valid OCI image layout.
+    var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), root);
+    defer freeFiles(&files);
+
+    // oci-layout marks a 1.0.0 OCI image layout.
+    const oci_layout = findFile(files, "oci-layout") orelse return error.MissingOciLayout;
+    try std.testing.expectEqualStrings("{\"imageLayoutVersion\":\"1.0.0\"}", oci_layout.data.items);
+
+    // index.json is a parseable OCI image index describing the image manifest.
+    const index_file = findFile(files, "index.json") orelse return error.MissingIndexJson;
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, index_file.data.items, .{});
+    defer parsed.deinit();
+    const index_obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.IndexNotAnObject,
+    };
+    try std.testing.expectEqual(@as(i64, 2), index_obj.get("schemaVersion").?.integer);
+    const manifests_arr = switch (index_obj.get("manifests").?) {
+        .array => |a| a,
+        else => return error.IndexManifestsNotAnArray,
+    };
+    try std.testing.expectEqual(@as(usize, 1), manifests_arr.items.len);
+    const descriptor = switch (manifests_arr.items[0]) {
+        .object => |o| o,
+        else => return error.IndexDescriptorNotAnObject,
+    };
+    try std.testing.expectEqualStrings("application/vnd.oci.image.manifest.v1+json", descriptor.get("mediaType").?.string);
+    const manifest_digest = descriptor.get("digest").?.string;
+    if (!std.mem.startsWith(u8, manifest_digest, "sha256:")) return error.IndexDigestNotSha256;
+    const manifest_size = descriptor.get("size").?.integer;
+
+    // Exactly the manifest, config, and one layer blob, plus both metadata
+    // files: five entries in the layout tree.
+    try std.testing.expectEqual(@as(usize, 5), files.items.len);
+
+    // Every blob lives at blobs/sha256/<hex> and its content hashes to that
+    // path, and the descriptor's manifest blob matches what was served.
+    var blob_saw_manifest = false;
+    for (files.items) |f| {
+        const prefix = "blobs/sha256/";
+        if (!std.mem.startsWith(u8, f.path, prefix)) continue;
+        try std.testing.expectEqual(@as(usize, 64), f.path.len - prefix.len);
+
+        var hex_buf: [64]u8 = undefined;
+        const hex = oci.cidToHex(@as(stores.CID, @bitCast(sha256(f.data.items))), &hex_buf);
+        try std.testing.expectEqualStrings(f.path[prefix.len..], hex);
+
+        if (std.mem.eql(u8, f.path[prefix.len..], manifest_digest["sha256:".len..])) {
+            blob_saw_manifest = true;
+            try std.testing.expectEqualStrings(reg.manifest, f.data.items);
+            try std.testing.expectEqual(@as(i64, @intCast(f.data.items.len)), manifest_size);
+        }
+    }
+    try std.testing.expect(blob_saw_manifest);
+}
+
+// sha256 returns the raw SHA-256 digest of `data` as a 32-byte value.
+fn sha256(data: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return digest;
+}
+
+// TestFile is one regular file read out of a wantfs Root: its path and owned
+// content bytes.
+const TestFile = struct {
+    path: []u8,
+    data: std.array_list.Managed(u8),
+};
+
+// collectTree reads every file in `root` out of the store as owned
+// path/content pairs, in the root's path order.
+fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wantfs.Root) !std.array_list.Managed(TestFile) {
+    var files = std.array_list.Managed(TestFile).init(allocator);
+    errdefer freeFiles(&files);
+
+    var it = try wantfs.Iter.init(allocator, io, ro, root);
+    defer it.deinit();
+
+    var cur: ?*TestFile = null;
+    while (try it.next()) |entry| {
+        switch (entry.value) {
+            .info => {
+                const f = try files.addOne();
+                f.* = .{ .path = try allocator.dupe(u8, entry.key.path), .data = std.array_list.Managed(u8).init(allocator) };
+                cur = f;
+            },
+            .extent => |ext| {
+                const f = cur orelse return error.ExtentWithoutFile;
+                const start = f.data.items.len;
+                try f.data.resize(start + ext.len);
+                const got = try ro.get(io, ext.ref.cid, f.data.items[start..]);
+                if (got != ext.len) return error.ShortRead;
+            },
+        }
+    }
+    return files;
+}
+
+// freeFiles releases every owned path and data buffer in `files`, then the
+// list itself.
+fn freeFiles(files: *std.array_list.Managed(TestFile)) void {
+    for (files.items) |f| {
+        files.allocator.free(f.path);
+        f.data.deinit();
+    }
+    files.deinit();
+}
+
+// findFile returns the file in `files` whose path equals `path`, or null.
+fn findFile(files: std.array_list.Managed(TestFile), path: []const u8) ?*TestFile {
+    for (files.items) |*f| {
+        if (std.mem.eql(u8, f.path, path)) return f;
+    }
+    return null;
 }
 
 // runtimeCidFromHex parses a 64-character hex digest into a CID at runtime
