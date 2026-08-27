@@ -77,7 +77,6 @@ pub const AST = struct {
         closure,
 
         def,
-        defn,
         import,
         main,
         match,
@@ -121,7 +120,6 @@ pub const AST = struct {
             .{ "proc", Prim._proc },
             .{ "closure", Prim.closure },
             .{ "def", Prim.def },
-            .{ "defn", Prim.defn },
             .{ "import", Prim.import },
             .{ "main", Prim.main },
             .{ "match", Prim.match },

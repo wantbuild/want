@@ -63,11 +63,7 @@ pub const Executor = struct {
 };
 
 /// spawn marshals a spore.compile task into `wo` and schedules it as a root job.
-pub fn spawn(
-    io: std.Io,
-    bsys: *sys.System,
-    ro: stores.RO,
-    wo: stores.WO, x: Task) !struct { sys.FQJobID, *sys.Job } {
+pub fn spawn(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, x: Task) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_COMPILE),
         .input = try zigcelium.makeAnyValue(Task, io, wo, x),
@@ -237,7 +233,7 @@ test "spore.compile Task marshals and unmarshals" {
     try w.putFile("a.sp", 0o100644, "(def x 1)\n");
     const root = try w.flush();
 
-    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "a.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "a.sp" };
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, store.wo(), task);
     const got = try zigcelium.unwrapAnyValue(Task, std.testing.io, alloc, store.ro(), av);
 
@@ -260,13 +256,13 @@ test "spore.compile Task syncs across stores" {
     try w.putFile("a.sp", 0o100644, "(def x 1)\n");
     const root = try w.flush();
 
-    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "a.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "a.sp" };
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
 
     try zigcelium.sync(sys.Task, std.testing.io, src.ro(), dst.wo(), stask);
 
-    var cids = [_]stores.CID{ root.idx.entries.ref.cid };
+    var cids = [_]stores.CID{root.idx.entries.ref.cid};
     try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
 }
 
@@ -299,7 +295,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
 
     var w = wantfs.Writer.init(alloc, io, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 42)\n");
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {42})\n");
     const root = try w.flush();
 
     // A populated namespace: one well-known key bound to a non-sys port token.
@@ -311,7 +307,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     var entries = [_]mvm.NSEntry{entry};
     const ns = try zigcelium.marshal([]mvm.NSEntry, io, rw.wo(), entries[0..]);
 
-    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "app.sp", .ns = ns };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp", .ns = ns };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN),
         .input = try zigcelium.makeAnyValue(Task, io, rw.wo(), task),
@@ -339,10 +335,10 @@ test "spore.run executes an entry point and returns a bit pattern" {
 
     var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 42)\n");
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {42})\n");
     const root = try w.flush();
 
-    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -372,7 +368,7 @@ test "spore.run wraps a literal in a Proc when main is a value" {
     try w.putFile("app.sp", 0o100644, "(main \"hello\")\n");
     const source = try w.flush();
 
-    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = source } }, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -403,7 +399,7 @@ test "spore.run fails when the module has no main" {
     try w.putFile("app.sp", 0o100644, "(def x 1)\n");
     const source = try w.flush();
 
-    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = source } }, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try zigcelium.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -434,7 +430,7 @@ test "spore.eval Task syncs a directory tree across stores" {
     try w.putFile("mod/b.sp", 0o100644, "(def b 2)\n");
     const root = try w.flush();
 
-    const task = Task{ .srcs = &.{ .{ .prefix = "", .root = root } }, .path = "mod" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
 
@@ -469,7 +465,7 @@ test "spore.run with multiple source files" {
     var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
     defer w.deinit();
     try w.startFile("mod", 0o040000);
-    try w.putFile("mod/app.sp", 0o100644, "(main entry)\n(defn entry () 77)\n");
+    try w.putFile("mod/app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {77})\n");
     try w.putFile("mod/lib.sp", 0o100644, "(def h 99)\n");
     const root = try w.flush();
 
@@ -500,7 +496,7 @@ test "spore.compile surfaces diagnostics in the failure value" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(defn bad () missing)\n");
+    try w.putFile("app.sp", 0o100644, "(def bad \\{} B8 {missing})\n");
     const root = try w.flush();
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
@@ -532,7 +528,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 7)\n");
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {7})\n");
     const root = try w.flush();
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
@@ -566,7 +562,7 @@ test "spore.compile returns a marshalled Module" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(defn entry () 1)\n");
+    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {1})\n");
     const root = try w.flush();
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
@@ -606,10 +602,10 @@ const runSnippet = struct {
     }
 };
 
-test "spore.run executes a defn with a let binding" {
+test "spore.run executes a lambda with a let binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {x: 42} x))\n", u8, @as(u8, 42));
+    try runSnippet.run(tmp, "(main f)\n(def f \\{} B8 {(#let {x: 42} x)})\n", u8, @as(u8, 42));
 }
 
 test "spore.run executes a def with a lambda body" {
@@ -621,44 +617,44 @@ test "spore.run executes a def with a lambda body" {
 test "spore.run executes a lambda with a parameter" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(def id \\{x: B32} B32 {x})\n(defn f () (id 5))\n", u8, @as(u8, 5));
+    try runSnippet.run(tmp, "(main f)\n(def id \\{x: B32} B32 {x})\n(def f \\{} AnyValue {(id 5)})\n", u8, @as(u8, 5));
 }
 
 test "spore.run let binds multiple variables and returns the named one" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {a: 1, b: 2} b))\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, "(main f)\n(def f \\{} B8 {(#let {a: 1, b: 2} b)})\n", u8, @as(u8, 2));
 }
 
 test "spore.run let shadowing picks the inner binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {a: 1} (#let {a: 2} a)))\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, "(main f)\n(def f \\{} B8 {(#let {a: 1} (#let {a: 2} a))})\n", u8, @as(u8, 2));
 }
 
 test "spore.run let body may use an outer binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(main f)\n(defn f () (#let {a: 7} (#let {b: a} b)))\n", u8, @as(u8, 7));
+    try runSnippet.run(tmp, "(main f)\n(def f \\{} B8 {(#let {a: 7} (#let {b: a} b))})\n", u8, @as(u8, 7));
 }
 
 test "spore.run applies xor to two bits and returns the XOR" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // xor(1,1) = 0 (a single bit)
-    try runSnippet.run(tmp, "(main f)\n(defn f () (xor 1 1))\n", u1, @as(u1, 0));
+    try runSnippet.run(tmp, "(main f)\n(def f \\{} B1 {(#xor 1 1)})\n", u1, @as(u1, 0));
 }
 
 test "spore.run applies xor to differing bits and returns 1" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // xor(1,0) = 1 (a single bit)
-    try runSnippet.run(tmp, "(main f)\n(defn f () (xor 1 0))\n", u1, @as(u1, 1));
+    try runSnippet.run(tmp, "(main f)\n(def f \\{} B1 {(#xor 1 0)})\n", u1, @as(u1, 1));
 }
 
 test "spore.run reads a regular input parameter" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // id(a) returns its parameter, so run's call id(5) yields 5.
-    try runSnippet.run(tmp, "(main f)\n(defn id (a) a)\n(defn f () (id 5))\n", u8, @as(u8, 5));
+    try runSnippet.run(tmp, "(main f)\n(def id \\{a: B32} B32 {a})\n(def f \\{} AnyValue {(id 5)})\n", u8, @as(u8, 5));
 }

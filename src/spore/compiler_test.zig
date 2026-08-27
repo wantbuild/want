@@ -108,11 +108,11 @@ test "init is unset without a main directive" {
     try std.testing.expect(output.init == null);
 }
 
-test "main on a zero-parameter defn sets init to a Proc" {
+test "main on a closure-shaped lambda def sets init to a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(main entry)\n(defn entry () 42)\n");
+    const output = try compileSource(&d.store, &d.diags, "(main entry)\n(def entry (#closure \\{} B8 {42}))\n");
     const init = output.init orelse return error.ExpectedInit;
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
@@ -139,11 +139,11 @@ test "main on an undefined symbol records a diag" {
     try std.testing.expect(output.init == null);
 }
 
-test "main on a parameterized defn sets init to a Proc" {
+test "main on a parameterized closure-shaped lambda def sets init to a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(main add)\n(defn add (a b) 42)\n");
+    const output = try compileSource(&d.store, &d.diags, "(main add)\n(def add (#closure \\{a: B32, b: B32} B32 {42}))\n");
     const init = output.init orelse return error.ExpectedInit;
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
@@ -160,42 +160,44 @@ test "duplicate main directive records a diag" {
     try std.testing.expect(output.init != null);
 }
 
-test "defn with a let body compiles to a Proc" {
+test "def with a let body compiles to a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(defn f () (#let {x: 42} x))\n");
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(#let {x: 42} x)})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "defn let with an undefined symbol records a diag" {
+test "lambda let with an undefined symbol records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(defn f () (#let {x: 42} missing))\n");
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(#let {x: 42} missing)})\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
-    // The defn failed, so it is not present in the module.
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+    // The failed body is recorded but the def is still recovered into the
+    // module.
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "multi-error recovery collects independent failing defns" {
+test "multi-error recovery collects independent failing defs" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(defn good () 42)\n" ++
-        "(defn bad1 () missing1)\n" ++
-        "(defn bad2 () missing2)\n" ++
-        "(defn bad3 () missing3)\n");
+    const output = try compileSource(&d.store, &d.diags, "(def good \\{} B8 {42})\n" ++
+        "(def bad1 \\{} B8 {missing1})\n" ++
+        "(def bad2 \\{} B8 {missing2})\n" ++
+        "(def bad3 \\{} B8 {missing3})\n");
 
-    // Three independent failures plus the surviving good def.
+    // Three independent failures; each failed body is recorded while the
+    // def itself is recovered, so all four defs reach the module.
     try std.testing.expectEqual(@as(usize, 3), d.diags.count());
     for (d.diags.items.items) |dg| {
         try std.testing.expectEqualStrings("undefined symbol", dg.msg);
     }
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+    try std.testing.expectEqual(@as(usize, 4), output.ns.len);
 }
 
 test "lambda body records multiple independent errors" {
@@ -255,30 +257,32 @@ test "#proc on a lambda that closes over a variable records a diag" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // x is f's runtime parameter: a proc has no closure-context parameter,
-    // so the reference cannot be closed over at compile time.
-    const output = try compileSource(&d.store, &d.diags, "(defn f (x) (#proc \\{} Unit {x}))\n");
+    // so the reference cannot be closed over at compile time. The failing
+    // statement is recorded and skipped; the trailing 42 keeps the body
+    // non-empty, so f itself still compiles.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{x: B32} B32 {(#proc \\{} Unit {x}) 42})\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("variable cannot be closed over at compile time", d.diags.items.items[0].msg);
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
 test "#proc on a lambda that closes over a let binding records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(defn f () (#let {x: 1} (#proc \\{} Unit {x})))\n");
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(#let {x: 1} (#proc \\{} Unit {x})) 42})\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("variable cannot be closed over at compile time", d.diags.items.items[0].msg);
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
 test "#closure on a lambda that closes over a variable compiles" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(defn f (x) (#closure \\{y: B8} AnyValue {(concat x y)}))\n");
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{x: B32} B32 {(#closure \\{y: B8} AnyValue {(concat x y)}) 42})\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -288,7 +292,7 @@ test "a plain lambda that closes over a variable compiles to a closure" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(defn f (x) \\{y: B8} AnyValue {(concat x y)})\n");
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{x: B32} B32 {\\{y: B8} AnyValue {(concat x y)} 42})\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -298,9 +302,9 @@ test "a plain lambda with no captures compiles to a proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // Nothing outside the lambda is referenced, so the auto rule compiles a
-    // plain proc; #proc on the same body must also succeed.
-    const output = try compileSource(&d.store, &d.diags, "(defn f (x) (#proc \\{} Unit {42}))\n");
+    // Nothing outside the inner lambda is referenced, so the auto rule
+    // compiles a plain proc; #proc on the same body must also succeed.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{x: B32} B32 {(#proc \\{} Unit {42}) 42})\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -311,7 +315,7 @@ test "a lambda's own let bindings do not force a closure" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // x is bound by the lambda's own #let, so the body closes over nothing.
-    const output = try compileSource(&d.store, &d.diags, "(defn f () (#proc \\{} Unit {(#let {x: 1} x)}))\n");
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(#proc \\{} Unit {(#let {x: 1} x)}) 42})\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -354,7 +358,7 @@ test "lambda return type rejects an out-of-range body" {
     const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {300})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
-    // The defn is recovered: the failed body is recorded but the definition
+    // The def is recovered: the failed body is recorded but the definition
     // still exists so the rest of the module compiles.
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }

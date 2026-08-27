@@ -3,7 +3,6 @@
 
 // Directives
 (def def #def)
-(def defn #defn)
 (def import #import)
 (def main #main)
 (def macro #macro)
@@ -11,11 +10,7 @@
 // Body forms
 (def let #let)
 (def match #match)
-(def cond #cond)
-(def condNot #condNot)
 (def concat #concat)
-(def unite #unite)
-(def xor #xor)
 
 // Value forms
 (def eq #eq)
@@ -55,7 +50,6 @@
 (def Unit (Product))
 (def Empty (Sum))
 
-// (def Maybe (#macro {elem} (Sum elem Unit)))
 (def Maybe (#macro {elem} (Sum elem Unit)))
 
 // TYPES END

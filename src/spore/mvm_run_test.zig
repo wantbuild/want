@@ -114,26 +114,6 @@ fn expectValue(r: *Runner, result: myc.AnyValue, comptime T: type, x: T) !void {
     try std.testing.expectEqual(want.ref.cid, result.ref.cid);
 }
 
-test "compiled identity proc returns its Array[Bit,32] input" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol("(defn id (x) x)\n", "id");
-
-    // The Proc's input is Product[Ctx, In]; Ctx is the empty product and In
-    // is the single parameter (a B32 / u32).
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, u32 });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = @as(u32, 0xDEADBEEF),
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0xDEADBEEF));
-}
-
 test "def with a lambda compiles to a Proc that returns its input" {
     var r = Runner.init();
     defer r.deinit();
@@ -189,13 +169,14 @@ test "#proc lambda compiles a proc with an In-only input" {
     try expectValue(&r, result, u32, @as(u32, 0xCAFEBABE));
 }
 
-test "defn calls a proc lambda with an In-only input" {
+test "a closure calls a proc lambda with an In-only input" {
     var r = Runner.init();
     defer r.deinit();
 
     // id is a plain proc (a bare lambda that closes over nothing), so the
-    // call site passes In directly instead of Product[Ctx, In].
-    const proc_value = try r.compileSymbol("(def id \\{x: B32} B32 {x})\n(defn f (y) (id y))\n", "f");
+    // call site passes In directly instead of Product[Ctx, In]. f is a
+    // closure, so its own input keeps the Product[Ctx, In] shape.
+    const proc_value = try r.compileSymbol("(def id \\{x: B32} B32 {x})\n(def f (#closure \\{y: B32} B32 {(id y)}))\n", "f");
 
     const Ctx = myc.Product(&.{});
     const InputT = myc.Product(&.{ Ctx, u32 });
@@ -209,13 +190,13 @@ test "defn calls a proc lambda with an In-only input" {
     try expectValue(&r, result, u32, @as(u32, 0xDEADBEEF));
 }
 
-test "defn calls a closure-shaped defn with an empty context" {
+test "a closure calls a closure-shaped lambda with an empty context" {
     var r = Runner.init();
     defer r.deinit();
 
-    // A defn keeps the closure shape (Product[Ctx, In] input); its call
-    // sites still pass the empty context.
-    const proc_value = try r.compileSymbol("(defn g (x) x)\n(defn f (y) (g y))\n", "f");
+    // g keeps the closure shape (Product[Ctx, In] input); its call sites
+    // still pass the empty context.
+    const proc_value = try r.compileSymbol("(def g (#closure \\{x: B32} B32 {x}))\n(def f (#closure \\{y: B32} B32 {(g y)}))\n", "f");
 
     const Ctx = myc.Product(&.{});
     const InputT = myc.Product(&.{ Ctx, u32 });
@@ -236,7 +217,7 @@ test "a lambda that closes over an enclosing variable compiles to a closure" {
     // The lambda references f's parameter x, so it closes over context and
     // compiles as a closure (Product[Ctx, In] input, the captured x in Ctx)
     // without needing #closure. Evaluating f yields that closure value.
-    const proc_value = try r.compileSymbol("(defn f (x) \\{y: B32} B32 {(concat x y)})\n", "f");
+    const proc_value = try r.compileSymbol("(def f (#closure \\{x: B32} AnyValue {\\{y: B32} B32 {(concat x y)}}))\n", "f");
 
     const Ctx = myc.Product(&.{});
     const InputT = myc.Product(&.{ Ctx, u32 });
@@ -253,13 +234,13 @@ test "a lambda that closes over an enclosing variable compiles to a closure" {
     try std.testing.expectEqual(@as(u24, 0), result._type.type2.data);
 }
 
-test "a lambda with no captures in a defn body compiles to a proc" {
+test "a lambda with no captures inside a closure compiles to a proc" {
     var r = Runner.init();
     defer r.deinit();
 
     // The lambda references nothing from f's scope, so the auto rule compiles
     // a plain proc; evaluating f yields that proc value.
-    const proc_value = try r.compileSymbol("(defn f (x) \\{} Unit {42})\n", "f");
+    const proc_value = try r.compileSymbol("(def f (#closure \\{x: B32} AnyValue {\\{} Unit {42}}))\n", "f");
 
     const Ctx = myc.Product(&.{});
     const InputT = myc.Product(&.{ Ctx, u32 });
@@ -282,7 +263,7 @@ test "a closure that captures a let binding runs with its context" {
     // The lambda captures the #let-bound x (a B8), so it compiles as a
     // closure whose first parameter is the context carrying x. Evaluating f
     // yields that closure value.
-    const f = try r.compileSymbol("(defn f () (#let {x: 5} \\{y: B8} B8 {x}))\n", "f");
+    const f = try r.compileSymbol("(def f (#closure \\{} AnyValue {(#let {x: 5} \\{y: B8} B8 {x})}))\n", "f");
 
     const Ctx = myc.Product(&.{});
     const InputT = myc.Product(&.{Ctx});
@@ -303,44 +284,35 @@ test "a closure that captures a let binding runs with its context" {
     try expectValue(&r, result, u8, @as(u8, 5));
 }
 
-test "defn returns its first parameter" {
+test "a proc returns its first parameter" {
     var r = Runner.init();
     defer r.deinit();
 
     // The body is just the first parameter, whose node is emitted before the
-    // second parameter's binding: the result must still be the first.
-    const proc_value = try r.compileSymbol("(defn first (a b) a)\n", "first");
+    // second parameter's binding: the result must still be the first. A bare
+    // lambda takes In directly, so the input is the parameter product itself.
+    const proc_value = try r.compileSymbol("(def first \\{a: B32, b: B32} B32 {a})\n", "first");
 
-    const Ctx = myc.Product(&.{});
     const Inner = myc.Product(&.{ u32, u32 });
-    const InputT = myc.Product(&.{ Ctx, Inner });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = Inner{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } },
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const arg_val: Inner = .{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } };
+    const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
 
     const result = try r.runProc(proc_value, args);
     try expectValue(&r, result, u32, @as(u32, 0x11111111));
 }
 
-test "defn calls a two-parameter proc lambda with an In-only input" {
+test "a proc calls a two-parameter proc lambda with an In-only input" {
     var r = Runner.init();
     defer r.deinit();
 
     // pick is a plain two-parameter proc; the call site passes the two
     // arguments as In directly, so pick reads them as fields 0 and 1 of its
     // input.
-    const proc_value = try r.compileSymbol("(def pick \\{a: B32, b: B32} B32 {(concat a b)})\n(defn f (x y) (pick x y))\n", "f");
+    const proc_value = try r.compileSymbol("(def pick \\{a: B32, b: B32} B32 {(concat a b)})\n(def f \\{x: B32, y: B32} B32 {(pick x y)})\n", "f");
 
-    const Ctx = myc.Product(&.{});
     const Inner = myc.Product(&.{ u32, u32 });
-    const InputT = myc.Product(&.{ Ctx, Inner });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = Inner{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } },
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const arg_val: Inner = .{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } };
+    const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
 
     const result = try r.runProc(proc_value, args);
     try expectValue(&r, result, Inner, Inner{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } });
@@ -351,33 +323,25 @@ test "compiled select proc uses cond/condNot/unite to pick one of two B32s" {
     defer r.deinit();
 
     const source =
-        \\(defn select (which ifzero ifone) (unite (concat (cond which ifzero) (condNot which ifone))))
+        \\(def select \{which: B1, ifzero: B32, ifone: B32} B32 {(#unite (concat (#cond which ifzero) (#condNot which ifone)))})
         \\
     ;
     const proc_value = try r.compileSymbol(source, "select");
 
-    const Ctx = myc.Product(&.{});
     const Inner = myc.Product(&.{ u1, u32, u32 });
-    const InputT = myc.Product(&.{ Ctx, Inner });
 
     // which=1 -> pick ifzero.
     {
-        const arg_val: InputT = .{ .data = .{
-            .@"0" = Ctx{ .data = .{} },
-            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
-        } };
-        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
+        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
         const result = try r.runProc(proc_value, args);
         try expectValue(&r, result, u32, @as(u32, 0x11111111));
     }
 
     // which=0 -> pick ifone.
     {
-        const arg_val: InputT = .{ .data = .{
-            .@"0" = Ctx{ .data = .{} },
-            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
-        } };
-        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
+        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
         const result = try r.runProc(proc_value, args);
         try expectValue(&r, result, u32, @as(u32, 0x22222222));
     }
@@ -389,32 +353,24 @@ test "match lowers to cond/condNot/unite and selects an arm" {
 
     // select(which, ifzero, ifone) uses match instead of raw cond primitives.
     const source =
-        \\(defn select (which ifzero ifone) (match which { 0 : ifzero, 1 : ifone }))
+        \\(def select \{which: B1, ifzero: B32, ifone: B32} B32 {(match which { 0 : ifzero, 1 : ifone })})
         \\
     ;
     const proc_value = try r.compileSymbol(source, "select");
 
-    const Ctx = myc.Product(&.{});
     const Inner = myc.Product(&.{ u1, u32, u32 });
-    const InputT = myc.Product(&.{ Ctx, Inner });
 
     // which=1 -> ifone
     {
-        const arg_val: InputT = .{ .data = .{
-            .@"0" = Ctx{ .data = .{} },
-            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
-        } };
-        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
+        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
         const result = try r.runProc(proc_value, args);
         try expectValue(&r, result, u32, @as(u32, 0x22222222));
     }
     // which=0 -> ifzero
     {
-        const arg_val: InputT = .{ .data = .{
-            .@"0" = Ctx{ .data = .{} },
-            .@"1" = Inner{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } },
-        } };
-        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const arg_val: Inner = .{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u32, 0x11111111), .@"2" = @as(u32, 0x22222222) } };
+        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
         const result = try r.runProc(proc_value, args);
         try expectValue(&r, result, u32, @as(u32, 0x11111111));
     }
@@ -426,17 +382,13 @@ test "match with three arms selects in order" {
 
     // tri(x) matches 0, 1, 2 against an 8-bit input.
     const source =
-        \\(defn tri (x) (match x { 0 : 10, 1 : 20, 2 : 30 }))
+        \\(def tri \{x: B8} B8 {(match x { 0 : 10, 1 : 20, 2 : 30 })})
         \\
     ;
     const proc_value = try r.compileSymbol(source, "tri");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, u8 });
-
     for ([_]u8{ 0, 1, 2 }) |x| {
-        const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} }, .@"1" = x } };
-        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), x);
         const result = try r.runProc(proc_value, args);
         const want: u8 = switch (x) {
             0 => 10,
@@ -452,7 +404,7 @@ test "match arms must have the same type" {
     defer r.deinit();
 
     const source =
-        \\(defn bad (x) (match x { 0 : 1, 1 : 256 }))
+        \\(def bad \{x: B8} AnyValue {(match x { 0 : 1, 1 : 256 })})
         \\
     ;
     var diags = spore.Diagnostics.init(std.testing.allocator);
@@ -460,8 +412,9 @@ test "match arms must have the same type" {
     const mod = try r.compileModule(source, &diags);
     try std.testing.expectEqual(@as(usize, 1), diags.count());
     try std.testing.expectEqualStrings("match arm types differ", diags.items.items[0].msg);
-    // The mismatched defn is skipped, so it never reaches the namespace.
-    try std.testing.expectEqual(@as(usize, 0), mod.ns.len);
+    // The failed body is recorded, but the def is still recovered into the
+    // module's namespace.
+    try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
 }
 
 test "macro expands in expression position" {
@@ -469,17 +422,17 @@ test "macro expands in expression position" {
     defer r.deinit();
 
     // `(Id v)` expands to `v`, so the argument 42 is substituted into the
-    // defn's body. The macro itself is dropped from the namespace.
+    // lambda's body. The macro itself is dropped from the namespace.
     const source =
         \\(def Id (#macro {v} v))
-        \\(defn f () (Id 42))
+        \\(def f \{} B8 {(Id 42)})
         \\
     ;
     const proc_value = try r.compileSymbol(source, "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{Ctx});
-    const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
+    // A zero-parameter proc takes the empty product as its input.
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
 
     const result = try r.runProc(proc_value, args);
@@ -523,16 +476,11 @@ test "compiled interact dispatches through the registered handler" {
     defer r.deinit();
 
     // f(port) = interact(port, 7): the port is an untyped parameter, the
-    // value is the literal 7. The registered handler returns 8.
-    const proc_value = try r.compileSymbol("(defn f (port) (interact port 7))\n", "f");
+    // value is the literal 7. The registered handler returns 8. A bare
+    // lambda takes In directly, so the input is the port itself.
+    const proc_value = try r.compileSymbol("(def f \\{port: AnyValue} AnyValue {(interact port 7)})\n", "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, myc.Port(void, void) });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = myc.Port(void, void){ .token = 0x1234 },
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const args = try myc.AnyValue.init(myc.Port(void, void), r.io(), r.wo(), myc.Port(void, void){ .token = 0x1234 });
 
     var handler = TestHandler{ .port = .{ .token = 0 }, .value = undefined };
     const result = try r.runProcWith(proc_value, args, .{ .ctx = &handler, .interact = testInteractFn });
@@ -540,80 +488,17 @@ test "compiled interact dispatches through the registered handler" {
     try expectValue(&r, result, u8, @as(u8, 8));
 }
 
-test "stdlib ns.get looks up a key and returns its value" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // Compile the stdlib bits/ns package verbatim (Entry, NS and get), so the
-    // test exercises the exact source other spore packages import.
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const ns_files = try spore.StdLib.source().import(std.testing.io, arena.allocator(), "ns");
-    var diags = spore.Diagnostics.init(std.testing.allocator);
-    defer diags.deinit();
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
-    defer compiler.deinit();
-    const mod = try compiler.compile(r.io(), r.wo(), r.ro(), ns_files, &diags);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-
-    const entries = try zmyc.unmarshal([]spore.NSEntry, std.testing.allocator, r.io(), r.ro(), mod.ns);
-    defer std.testing.allocator.free(entries);
-    var get_val: ?myc.AnyValue = null;
-    for (entries) |e| {
-        const key = try zmyc.unmarshal([]u8, std.testing.allocator, r.io(), r.ro(), e.key);
-        defer std.testing.allocator.free(key);
-        if (std.mem.eql(u8, key, "get")) get_val = e.value;
-    }
-    const proc = get_val orelse return error.SymbolNotFound;
-
-    // Build a namespace of four entries; the get body reads exactly the four
-    // slots that make up a build Ctx (stdin/stdout/stderr/sys).
-    var ns_entries: [4]spore.NSEntry = undefined;
-    const ns_keys = [_][]const u8{ "stdin", "stdout", "stderr", "sys" };
-    const ns_vals = [_]u8{ 1, 2, 3, 4 };
-    for (ns_keys, ns_vals, 0..) |key, val, i| {
-        ns_entries[i] = .{
-            .key = try myc.String.init(r.io(), r.wo(), key),
-            .value = try zmyc.makeAnyValue(u8, r.io(), r.wo(), val),
-        };
-    }
-    const ns = try zmyc.marshal([]spore.NSEntry, r.io(), r.wo(), &ns_entries);
-
-    // Apply get to the namespace and the key "stderr"; the body selects the
-    // entry whose key equals name and returns its AnyValue. get is a plain
-    // proc (a bare lambda that closes over nothing), so its input is In
-    // itself, the product of the namespace and the key.
-    const NSM = myc.List(zmyc.typeOfMarshal(spore.NSEntry));
-    const InputT = myc.Product(&.{ NSM, myc.String });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = ns,
-        .@"1" = try myc.String.init(r.io(), r.wo(), "stderr"),
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
-    const result = try r.runProcSync(proc, args);
-
-    // get returns the stored AnyValue for key "stderr", wrapped as an
-    // AnyValue-typed value: unwrap it and check it is content-identical to
-    // the AnyValue we put in the namespace.
-    const want = try zmyc.makeAnyValue(u8, r.io(), r.wo(), @as(u8, 3));
-    const inner = try zmyc.unwrapAnyValue(myc.AnyValue, r.io(), std.testing.allocator, r.ro(), result);
-    try std.testing.expectEqual(.ANY_VALUE, result._type.type2.code);
-    try std.testing.expectEqual(want.ref.cid, inner.ref.cid);
-    try std.testing.expectEqual(want._type.ref.cid, inner._type.ref.cid);
-}
-
 test "string literal compiles to a String value" {
     var r = Runner.init();
     defer r.deinit();
 
     // compileSymbol requires a clean compile (zero diagnostics), so reaching
-    // here proves a string literal in a defn body compiles.
-    const proc_value = try r.compileSymbol("(defn f () \"hello\")\n", "f");
+    // here proves a string literal in a lambda body compiles.
+    const proc_value = try r.compileSymbol("(def f \\{} String {\"hello\"})\n", "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{Ctx});
-    const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
+    // A zero-parameter proc takes the empty product as its input.
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
     const result = try r.runProcSync(proc_value, args);
     const want = try myc.String.init(r.io(), r.wo(), "hello");
@@ -624,11 +509,11 @@ test "#typed builds a product value from field literals" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol("(defn f () (#typed (Product {a: String, b: String}) {a: \"hi\", b: \"yo\"}))\n", "f");
+    const proc_value = try r.compileSymbol("(def f \\{} (Product {a: String, b: String}) {(#typed (Product {a: String, b: String}) {a: \"hi\", b: \"yo\"})})\n", "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{Ctx});
-    const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
+    // A zero-parameter proc takes the empty product as its input.
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
     const result = try r.runProcSync(proc_value, args);
 

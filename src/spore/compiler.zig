@@ -60,13 +60,13 @@ pub const CompileError = ParseError || error{
 
 pub const preamble = @embedFile("preamble.sp");
 
-/// In the new model every spore Proc (a defn, and everything it calls) has a
-/// Product[Ctx, In] input: `Ctx` is a product of the captured outer-scope
-/// variables, `In` is the input as the user sees it. v1 does not yet capture
-/// any outer variables, so Ctx is always the empty product.
+/// In the new model a closure-shaped spore Proc has a Product[Ctx, In] input:
+/// `Ctx` is a product of the captured outer-scope variables, `In` is the
+/// input as the user sees it. When nothing is captured Ctx is the empty
+/// product.
 const CtxType = myc.Product(&.{});
 
-/// paramsType builds the user-visible input product for a defn taking `n`
+/// paramsType builds the user-visible input product for a proc taking `n`
 /// parameters. Each parameter is an `AnyValue` slot (v1 has no parameter
 /// types, so a parameter is "an arbitrary value").
 fn paramsType(comptime n: usize) type {
@@ -78,23 +78,24 @@ fn paramsType(comptime n: usize) type {
     return myc.Product(&FieldArr);
 }
 
-/// defnInputType is the full Product[Ctx, In] input of a defn with `n` params.
-fn defnInputType(comptime n: usize) type {
+/// closureInputType is the full Product[Ctx, In] input of a closure with `n`
+/// params.
+fn closureInputType(comptime n: usize) type {
     return myc.Product(&.{ CtxType, paramsType(n) });
 }
 
 /// mainInputType is the In-only input type of a module entrypoint (Ctx is
-/// stripped when a defn is promoted to main).
+/// stripped when a closure-shaped proc is promoted to main).
 fn mainInputType(comptime n: usize) type {
     return paramsType(n);
 }
 
-/// MaxParams bounds the number of parameters a defn may declare; the
+/// MaxParams bounds the number of parameters a lambda may declare; the
 /// comptime dispatch below is bounded by it.
 const MaxParams = 32;
 
-fn procDefnType(comptime n: usize) type {
-    return myc.Proc(defnInputType(n), u8);
+fn procClosureType(comptime n: usize) type {
+    return myc.Proc(closureInputType(n), u8);
 }
 
 fn procMainType(comptime n: usize) type {
@@ -292,13 +293,6 @@ fn collectCaptures(alloc: std.mem.Allocator, prims: *const PrimTable, lambda: as
     return w.captures.toOwnedSlice(alloc);
 }
 
-/// paramCount returns the number of declared parameters of a defn's param
-/// node, or 0 if it is not a parenthesized list.
-fn paramCount(params: ast_mod.AST) usize {
-    if (params.parsed == .SExpr) return params.parsed.SExpr.len;
-    return 0;
-}
-
 /// numWidth returns the smallest bit width that can hold `v`: 1 bit for 0/1,
 /// 8 for a byte, otherwise 16 (the largest value imm can encode is 24 bits,
 /// and match value constants are limited to u16).
@@ -349,10 +343,11 @@ pub const Module = struct {
     ns: NS,
     src: wantfs.Root,
     /// init is the module's entrypoint Proc, set by the `(main ...)`
-    /// directive. When present it is always a Proc[In, Out] value: a defn's
-    /// Proc[Product[Ctx, In], Out] promoted to main (context stripped) or,
-    /// for a non-Procc compile-time constant, a synthesized Proc[{}, Out]
-    /// whose single DATA node returns it.
+    /// directive. When present it is always a Proc[In, Out] value: a
+    /// lambda's Proc[Product[Ctx, In], Out] promoted to main (context
+    /// stripped), a Proc[In, Out] used as-is, or, for a non-Procc
+    /// compile-time constant, a synthesized Proc[{}, Out] whose single DATA
+    /// node returns it.
     init: ?myc.AnyValue,
 };
 
@@ -791,19 +786,6 @@ const Scope = struct {
     }
 };
 
-/// collectParamNames gathers the declared parameter names of a defn.
-fn collectParamNames(alloc: std.mem.Allocator, params: ast_mod.AST) ![][]const u8 {
-    const items = if (params.parsed == .SExpr) params.parsed.SExpr else &[_]ast_mod.AST{};
-    const out = try alloc.alloc([]const u8, items.len);
-    for (items, 0..) |it, i| {
-        out[i] = switch (it.parsed) {
-            .Symbol => |s| s,
-            else => return error.ExpectedSymbol,
-        };
-    }
-    return out;
-}
-
 const CompileCtx = struct {
     _asts: std.ArrayListUnmanaged(ast_mod.AST) = .empty,
     _slices: std.ArrayListUnmanaged([]ast_mod.AST) = .empty,
@@ -820,7 +802,7 @@ const CompileCtx = struct {
     }
 };
 
-/// Gen is the state used to lower a single defn body into a program. It owns
+/// Gen is the state used to lower a single lambda body into a program. It owns
 /// the ProgBuilder and, when the body refers to one callee, stores that Proc
 /// value directly as the program's data (v1 supports a single referenced
 /// constant per Proc). Referencing it again after the first is an error.
@@ -980,14 +962,14 @@ pub const Compiler = struct {
         defer builtins.deinit(self.allocator);
         var ctx: CompileCtx = .{};
         defer ctx.deinit(self.allocator);
-        // defn_arity records the number of declared parameters of each
-        // codegen'd defn, keyed by symbol, so `(main ...)` can rebuild a
-        // defn's Proc with an In-only input type at compile time.
-        var defn_arity: std.StringHashMap(usize) = .init(self.allocator);
+        // def_arity records the number of declared parameters of each
+        // codegen'd lambda-valued def, keyed by symbol, so `(main ...)` can
+        // rebuild the def's Proc with an In-only input type at compile time.
+        var def_arity: std.StringHashMap(usize) = .init(self.allocator);
         defer {
-            var it = defn_arity.keyIterator();
+            var it = def_arity.keyIterator();
             while (it.next()) |key| self.allocator.free(key.*);
-            defn_arity.deinit();
+            def_arity.deinit();
         }
         var main_node: ?ast_mod.AST = null;
 
@@ -1035,39 +1017,38 @@ pub const Compiler = struct {
             defer scope.deinit();
 
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, &ctx, diags, &imports, &scope, &ast_index, &values_index, &defn_arity, &builtins, &prim_table, &macro_index, &main_node, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, node);
             }
         }
 
         return .{
             .ns = try buildNS(io, wo, self.allocator, &values_index),
             .src = src,
-            .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &defn_arity, main_node),
+            .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node),
         };
     }
 
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, ctx, diags, imports, scope, ast_index, values_index, defn_arity, builtins, prim_table, macro_index, main_node, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, node) catch |e| {
             try self.recordErr(diags, e, node.beg, node.end);
         };
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, ctx: *CompileCtx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) anyerror!void {
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
                 // A directive is a primitive at the head of an SExpr;
-                // the head may be written `#defn` or resolve to the
-                // `defn` primitive via the preamble. Any other head is
+                // the head may be written `#def` or resolve to the
+                // `def` primitive via the preamble. Any other head is
                 // not a directive.
                 const prim = resolveHeadPrim(prim_table, children) orelse return error.UnknownDirective;
                 switch (prim) {
                     .import => try self.resolveImports(io, wo, ro, imports, scope, children),
-                    .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, macro_index, scope, children),
-                    .defn => try self.addDefn(zctx, io, wo, ctx, self.allocator, diags, ast_index, values_index, defn_arity, builtins, prim_table, macro_index, children),
+                    .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, def_arity, builtins, prim_table, macro_index, scope, children),
                     .main => {
                         if (children.len != 2) return error.InvalidDirective;
                         if (main_node.* != null) return error.DuplicateMain;
@@ -1201,7 +1182,7 @@ pub const Compiler = struct {
         return table;
     }
 
-    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
+    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
         if (nodes.len < 3) return error.InvalidDirective;
         const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
@@ -1230,113 +1211,17 @@ pub const Compiler = struct {
         }
 
         // A Lambda value defines a Proc; record its arity so `(main ...)` can
-        // rebuild the Proc with an In-only input type, exactly as for defn.
-        // The lambda may be bare or wrapped in a #proc/#closure directive.
+        // rebuild the Proc with an In-only input type. The lambda may be bare
+        // or wrapped in a #proc/#closure directive.
         if (lambdaValueOf(prims, value)) |lam| {
             const n = lam[0].parsed.Table.len;
             const key = try alloc.dupe(u8, name);
             errdefer alloc.free(key);
-            try defn_arity.put(key, n);
+            try def_arity.put(key, n);
         }
 
         const any_val = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
         try values_index.put(alloc, name, any_val);
-    }
-
-    fn addDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ctx: *CompileCtx, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, defn_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, nodes: []const ast_mod.AST) anyerror!void {
-        if (nodes.len < 4) return error.InvalidDirective;
-        const name_node = nodes[1];
-        const name = switch (name_node.parsed) {
-            .Symbol => |s| s,
-            else => return error.ExpectedSymbol,
-        };
-        if (ast_index.contains(name)) {
-            return error.DuplicateSymbol;
-        }
-
-        // nodes[2] is the (possibly empty) parameter list; nodes[3..] is the
-        // body.
-        const params = nodes[2];
-        const body = nodes[3..];
-        const n = paramCount(params);
-
-        const proc_value = try self.compileDefnArity(zctx, io, wo, alloc, diags, n, params, body, values_index, builtins, prims, macro_index, ast_index);
-
-        // Record the arity so `(main ...)` can rebuild the Proc with an
-        // In-only input type.
-        const key = try alloc.dupe(u8, name);
-        errdefer alloc.free(key);
-        try defn_arity.put(key, n);
-
-        try ctx._asts.append(self.allocator, name_node);
-        try ast_index.put(alloc, name, name_node);
-        try values_index.put(alloc, name, proc_value);
-    }
-
-    /// compileDefnArity dispatches a defn's compilation to the typed Proc
-    /// builder for its runtime parameter count.
-    fn compileDefnArity(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
-        inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileDefn(zctx, io, wo, alloc, diags, k, params, body, values, builtins, prims, macros, asts);
-        }
-        return error.TooManyParameters;
-    }
-
-    /// compileDefn lowers a defn's parameters and body to a runnable Proc.
-    /// Parameters read from the Proc input as fields of `In`; the body's last
-    /// expression is the result.
-    fn compileDefn(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: ast_mod.AST, body: []const ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
-        // The Builder's buffer is MAX_BLOB_SIZE bytes (~4MB); allocate it on
-        // the heap so it does not sit on the (bounded) worker-thread stack,
-        // especially when contextCodegen recurses into body compilation.
-        const pb = try alloc.create(myc.ProgBuilder);
-        defer alloc.destroy(pb);
-        pb.* = myc.ProgBuilder.init(alloc);
-        defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx, asts);
-        defer gen.deinit();
-
-        var scope = Scope.init(alloc, null);
-        defer scope.deinit();
-
-        // Bind each parameter name to a read of its input field. The Proc
-        // input is Product[Ctx, In]: Ctx is field 0 (empty for now) and In is
-        // field 1. For a single parameter In is the parameter itself; for
-        // several it is a product whose fields are the parameters.
-        const names = try collectParamNames(alloc, params);
-        defer alloc.free(names);
-        if (names.len > 0) {
-            const input_node = try pb.input();
-            const in_prod = try pb.field(input_node, try pb.imm(8, 1));
-            for (names, 0..) |nm, k| {
-                const nd = if (names.len == 1)
-                    in_prod
-                else
-                    try pb.field(in_prod, try pb.imm(8, @intCast(k)));
-                // Parameters are untyped (AnyValue), so no static width.
-                try scope.put(nm, .{ .node = nd });
-            }
-        }
-
-        if (body.len != 1) return error.UnsupportedBody;
-        const result = try self.compileAST(io, wo, &gen, &scope, diags, body[0], null);
-        if (result.ty) |ty| {
-            // The body's resulting type is recorded on the defn for callers
-            // that check expected types at the point of call.
-            _ = ty;
-        }
-        // The program's result is its final node; re-emit the body's result
-        // when it references a node emitted before the parameter bindings'
-        // last node (e.g. a body that is just an earlier parameter).
-        if (result.node != pb.n - 1) {
-            _ = try pb.identity(result.node);
-        }
-
-        const data = try gen.finalData(zctx, io, wo);
-        const anyprog = try pb.flush(io, wo, data);
-        const ProcT = procDefnType(n);
-        const proc = ProcT{ .prog = anyprog };
-        return zmyc.makeAnyValueCtx(zctx, ProcT, io, proc);
     }
 
     /// compileLambda compiles a Lambda node to a Proc value, dispatching on
@@ -1469,7 +1354,7 @@ pub const Compiler = struct {
         }
         if (captures.len == 0) {
             // A closure over a Unit context: Product[Unit, In] input.
-            const ProcT = procDefnType(n);
+            const ProcT = procClosureType(n);
             return zmyc.makeAnyValueCtx(zctx, ProcT, io, ProcT{ .prog = anyprog });
         }
         // A closure capturing variables: Product[Ctx, In] with Ctx the
@@ -2006,7 +1891,7 @@ pub const Compiler = struct {
         }
 
         // Build In = product of the args, then the full input. A
-        // closure-shaped callee (a defn, or a lambda forced to #closure)
+        // closure-shaped callee (a lambda forced to #closure)
         // takes Product[Ctx, In] with Ctx the empty product; a proc-shaped
         // lambda (flagged in its type) takes In directly.
         const in_node = if (children.len - 1 == 1)
@@ -2028,11 +1913,12 @@ pub const Compiler = struct {
     }
 
     /// resolveMain resolves the `(main ...)` argument (if any) and turns it
-    // into the module's entrypoint Proc. Every defn Proc is Product[Ctx, In];
-    // promoting one to main "converts it back" to a Proc[In, Out] by
-    // stripping the context. Any other compile-time value is wrapped in a
-    // Proc[In, Out] whose single DATA node returns it.
-    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, defn_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) anyerror!?myc.AnyValue {
+    // into the module's entrypoint Proc. A closure-shaped Proc is
+    // Product[Ctx, In]; promoting one to main "converts it back" to a
+    // Proc[In, Out] by stripping the context. A proc-shaped Proc already has
+    // an In-only input and is re-typed identically. Any other compile-time
+    // value is wrapped in a Proc[In, Out] whose single DATA node returns it.
+    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, def_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) anyerror!?myc.AnyValue {
         const node = main_node orelse return null;
         const name: ?[]const u8 = switch (node.parsed) {
             .Symbol => |s| s,
@@ -2052,7 +1938,7 @@ pub const Compiler = struct {
         // Already a Proc: promote it to main by re-typing as Proc[In, Out].
         // The arity tells us the shape of In.
         const n = if (name) |s|
-            defn_arity.get(s) orelse {
+            def_arity.get(s) orelse {
                 try self.recordErr(diags, error.WrongMainType, node.beg, node.end);
                 return null;
             }
@@ -2061,20 +1947,20 @@ pub const Compiler = struct {
         return @as(?myc.AnyValue, try self.mainProc(zctx, io, ro, n, value));
     }
 
-    /// mainProc reapplies an In-only input type to a defn Proc, converting
+    /// mainProc reapplies an In-only input type to a def's Proc, converting
     /// Proc[Product[Ctx, In], Out] into the entrypoint's Proc[In, Out].
-    fn mainProc(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
+    fn mainProc(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.mainProcN(zctx, io, ro, k, defn_value);
+            if (n == k) return try self.mainProcN(zctx, io, ro, k, proc_value);
         }
         return error.TooManyParameters;
     }
 
-    fn mainProcN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, comptime n: usize, defn_value: myc.AnyValue) !myc.AnyValue {
+    fn mainProcN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, comptime n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
         _ = self;
-        // Re-read the defn's program (its data is the packed Proc value, i.e.
+        // Re-read the def's program (its data is the packed Proc value, i.e.
         // just the AnyProg) and re-post it under the In-only entrypoint type.
-        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = defn_value.ref.cid });
+        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = proc_value.ref.cid });
         const MainT = procMainType(n);
         const proc = MainT{ .prog = loaded.prog };
         return zmyc.makeAnyValueCtx(zctx, MainT, io, proc);
