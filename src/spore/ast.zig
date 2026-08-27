@@ -74,6 +74,7 @@ pub const AST = struct {
         post,
         load,
         _proc,
+        closure,
 
         def,
         defn,
@@ -118,6 +119,7 @@ pub const AST = struct {
             .{ "post", Prim.post },
             .{ "load", Prim.load },
             .{ "proc", Prim._proc },
+            .{ "closure", Prim.closure },
             .{ "def", Prim.def },
             .{ "defn", Prim.defn },
             .{ "import", Prim.import },
@@ -138,11 +140,11 @@ pub const AST = struct {
             .{ "List", Prim.List },
             .{ "Distinct", Prim.Distinct },
             .{ "Bit", Prim.Bit },
-.{ "Lazy", Prim.Lazy },
-             .{ "Proc", Prim.Proc },
-             .{ "Port", Prim.Port },
-             .{ "lazy", Prim.lazy },
-             .{ "macro", Prim.macro },
+            .{ "Lazy", Prim.Lazy },
+            .{ "Proc", Prim.Proc },
+            .{ "Port", Prim.Port },
+            .{ "lazy", Prim.lazy },
+            .{ "macro", Prim.macro },
         };
         inline for (prims) |p| {
             if (std.mem.eql(u8, name, p[0])) return p[1];

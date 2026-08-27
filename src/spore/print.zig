@@ -54,6 +54,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             .post => try writer.writeAll("#post"),
             .load => try writer.writeAll("#load"),
             ._proc => try writer.writeAll("#proc"),
+            .closure => try writer.writeAll("#closure"),
             .def => try writer.writeAll("#def"),
             .defn => try writer.writeAll("#defn"),
             .import => try writer.writeAll("#import"),

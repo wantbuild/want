@@ -31,6 +31,7 @@
 (def post #post)
 (def load #load)
 (def proc #proc)
+(def closure #closure)
 
 // TYPES BEGIN
 (def List #List)

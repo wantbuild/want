@@ -185,11 +185,10 @@ test "multi-error recovery collects independent failing defns" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags,
-        "(defn good () 42)\n" ++
-            "(defn bad1 () missing1)\n" ++
-            "(defn bad2 () missing2)\n" ++
-            "(defn bad3 () missing3)\n");
+    const output = try compileSource(&d.store, &d.diags, "(defn good () 42)\n" ++
+        "(defn bad1 () missing1)\n" ++
+        "(defn bad2 () missing2)\n" ++
+        "(defn bad3 () missing3)\n");
 
     // Three independent failures plus the surviving good def.
     try std.testing.expectEqual(@as(usize, 3), d.diags.count());
@@ -218,6 +217,102 @@ test "def with a lambda value compiles to a Proc" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {42})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "def with a #proc directive lambda value compiles to a Proc" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f (#proc \\{} Unit {42}))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "def with a #closure directive lambda value compiles to a Proc" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f (#closure \\{} Unit {42}))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "#proc directive on a non-lambda records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f (#proc 42))\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("expected a lambda", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "#proc on a lambda that closes over a variable records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // x is f's runtime parameter: a proc has no closure-context parameter,
+    // so the reference cannot be closed over at compile time.
+    const output = try compileSource(&d.store, &d.diags, "(defn f (x) (#proc \\{} Unit {x}))\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("variable cannot be closed over at compile time", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "#proc on a lambda that closes over a let binding records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(defn f () (#let {x: 1} (#proc \\{} Unit {x})))\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("variable cannot be closed over at compile time", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "#closure on a lambda that closes over a variable compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(defn f (x) (#closure \\{y: B8} AnyValue {(concat x y)}))\n");
+
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a plain lambda that closes over a variable compiles to a closure" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(defn f (x) \\{y: B8} AnyValue {(concat x y)})\n");
+
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a plain lambda with no captures compiles to a proc" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Nothing outside the lambda is referenced, so the auto rule compiles a
+    // plain proc; #proc on the same body must also succeed.
+    const output = try compileSource(&d.store, &d.diags, "(defn f (x) (#proc \\{} Unit {42}))\n");
+
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a lambda's own let bindings do not force a closure" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // x is bound by the lambda's own #let, so the body closes over nothing.
+    const output = try compileSource(&d.store, &d.diags, "(defn f () (#proc \\{} Unit {(#let {x: 1} x)}))\n");
+
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -346,9 +441,8 @@ test "def with a Port-typed value compiles" {
     defer d.diags.deinit();
     // A def whose value is a `(Port M S)` type reference: M and S are
     // structural (opaque void in the lowered mycelium type).
-    const output = try compileSource(&d.store, &d.diags,
-        "(def InputStream (Port Empty Byte))\n" ++
-            "(def InputStream2 (Port AnyValue AnyValue))\n");
+    const output = try compileSource(&d.store, &d.diags, "(def InputStream (Port Empty Byte))\n" ++
+        "(def InputStream2 (Port AnyValue AnyValue))\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }

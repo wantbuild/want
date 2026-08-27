@@ -48,6 +48,14 @@ pub const CompileError = ParseError || error{
     /// ExpectedMacroParams is raised when a `#macro` definition's first
     /// argument is not a tuple of symbols.
     ExpectedMacroParams,
+    /// CannotCloseOver is raised when a `#proc` lambda references a variable
+    /// from the enclosing scope that would have to be captured at runtime:
+    /// a proc has no closure-context parameter, so the variable cannot be
+    /// closed over at compile time.
+    CannotCloseOver,
+    /// ExpectedLambdaValue is raised when a `#proc`/`#closure` directive is
+    /// applied to something other than a lambda expression.
+    ExpectedLambdaValue,
 };
 
 pub const preamble = @embedFile("preamble.sp");
@@ -91,6 +99,197 @@ fn procDefnType(comptime n: usize) type {
 
 fn procMainType(comptime n: usize) type {
     return myc.Proc(mainInputType(n), u8);
+}
+
+/// proc_input_flag is recorded in a Proc value's type2.data to mark a proc
+/// whose input is In-only, i.e. compiled without the closure-context first
+/// parameter (a plain lambda). Closures keep data at 0: their input is
+/// Product[Ctx, In]. Call sites read the flag to build the right input shape.
+/// type2.data is otherwise unused for PROC types.
+const proc_input_flag: u24 = 1;
+
+/// LambdaKind selects how a Lambda is compiled:
+///
+///   * `.auto` — compile a closure only when the lambda closes over any
+///     enclosing-scope variable; otherwise compile a plain proc.
+///   * `.closure` — always compile a closure (Product[Ctx, In] input), even
+///     when the closure context is Unit.
+///   * `.proc` — always compile a plain proc (In-only input); a lambda that
+///     closes over enclosing-scope variables is an error, since those cannot
+///     be closed over at compile time.
+const LambdaKind = enum { auto, closure, proc };
+
+/// Capture is an enclosing-scope variable a lambda's body references: its
+/// name plus the binding's statically-known type (the node belongs to the
+/// enclosing program and is never used directly by the lambda).
+const Capture = struct {
+    name: []const u8,
+    code: Code,
+};
+
+/// lambdaDirectiveValue recognizes a `(#proc <lambda>)` / `(#closure
+/// <lambda>)` directive value: an SExpr whose head resolves to the matching
+/// primitive and whose single argument is a Lambda. It returns null for any
+/// other node, and ExpectedLambdaValue when the head matches but the
+/// argument is not a Lambda.
+fn lambdaDirectiveValue(prims: *const PrimTable, node: ast_mod.AST) anyerror!?struct { kind: LambdaKind, lambda: ast_mod.AST.Lambda } {
+    const children = switch (node.parsed) {
+        .SExpr => |c| c,
+        else => return null,
+    };
+    if (children.len != 2) return null;
+    const p = resolveHeadPrim(prims, children) orelse return null;
+    const kind: LambdaKind = switch (p) {
+        ._proc => .proc,
+        .closure => .closure,
+        else => return null,
+    };
+    const lambda = switch (children[1].parsed) {
+        .Lambda => |l| l,
+        else => return error.ExpectedLambdaValue,
+    };
+    return .{ .kind = kind, .lambda = lambda };
+}
+
+/// lambdaValueOf returns the Lambda a definition's value denotes, either a
+/// bare Lambda or one wrapped in a `(#proc ...)`/`(#closure ...)` directive.
+/// A malformed directive yields null here; toAnyValue reports it.
+fn lambdaValueOf(prims: *const PrimTable, node: ast_mod.AST) ?ast_mod.AST.Lambda {
+    if (node.parsed == .Lambda) return node.parsed.Lambda;
+    const children = switch (node.parsed) {
+        .SExpr => |c| c,
+        else => return null,
+    };
+    if (children.len != 2) return null;
+    switch (resolveHeadPrim(prims, children) orelse return null) {
+        ._proc, .closure => {},
+        else => return null,
+    }
+    return switch (children[1].parsed) {
+        .Lambda => |l| l,
+        else => null,
+    };
+}
+
+/// CaptureWalker collects the enclosing-scope variables a lambda's body
+/// references. Names bound by the lambda itself — its parameters, `#let`
+/// bindings inside the body, and inner lambdas' parameters — are not
+/// captures. Call heads are skipped: they resolve at compile time through the
+/// values/builtins indexes. Nested lambdas are skipped entirely: they are
+/// analyzed when they are compiled. Names that resolve nowhere are left for
+/// body compilation to report as undefined symbols.
+const CaptureWalker = struct {
+    alloc: std.mem.Allocator,
+    prims: *const PrimTable,
+    parent: *const Scope,
+    bound: std.StringHashMap(void),
+    captures: std.ArrayList(Capture),
+
+    fn init(alloc: std.mem.Allocator, prims: *const PrimTable, parent: *const Scope) CaptureWalker {
+        return .{
+            .alloc = alloc,
+            .prims = prims,
+            .parent = parent,
+            .bound = std.StringHashMap(void).init(alloc),
+            .captures = .empty,
+        };
+    }
+
+    fn deinit(self: *CaptureWalker) void {
+        self.bound.deinit();
+        self.captures.deinit(self.alloc);
+    }
+
+    fn hasCapture(self: *const CaptureWalker, name: []const u8) bool {
+        for (self.captures.items) |c| {
+            if (std.mem.eql(u8, c.name, name)) return true;
+        }
+        return false;
+    }
+
+    fn walkNode(self: *CaptureWalker, node: ast_mod.AST) anyerror!void {
+        switch (node.parsed) {
+            .Symbol => |s| try self.walkSymbol(s),
+            .SExpr => |children| try self.walkSExpr(children),
+            .Product => |children| for (children) |c| try self.walkNode(c),
+            .Array => |children| for (children) |c| try self.walkNode(c),
+            .Body => |children| for (children) |c| try self.walkNode(c),
+            .Table => |pairs| for (pairs) |pair| try self.walkNode(pair.right),
+            // A nested lambda compiles to its own Proc value; its own body is
+            // analyzed (against this scope) when it is compiled.
+            .Lambda => {},
+            else => {},
+        }
+    }
+
+    fn walkSymbol(self: *CaptureWalker, s: []const u8) anyerror!void {
+        if (self.bound.contains(s)) return;
+        if (self.hasCapture(s)) return;
+        const b = self.parent.get(s) orelse return;
+        try self.captures.append(self.alloc, .{ .name = s, .code = b });
+    }
+
+    fn walkSExpr(self: *CaptureWalker, children: []const ast_mod.AST) anyerror!void {
+        if (children.len == 0) return;
+        const prim = resolveHeadPrim(self.prims, children);
+        if (prim) |p| {
+            // A `#let` binds its table keys within its body only: the binding
+            // values are walked first (they see the outer names), then the
+            // keys shadow for the body, then the shadowing is reverted.
+            if (p == .let and children.len == 3 and children[1].parsed == .Table) {
+                const table = children[1].parsed.Table;
+                for (table) |pair| try self.walkNode(pair.right);
+                var added: [MaxParams][]const u8 = undefined;
+                var n_added: usize = 0;
+                for (table) |pair| {
+                    const nm = switch (pair.left.parsed) {
+                        .Symbol => |s| s,
+                        else => continue,
+                    };
+                    if (self.bound.contains(nm)) continue;
+                    if (n_added >= added.len) break;
+                    try self.bound.put(nm, {});
+                    added[n_added] = nm;
+                    n_added += 1;
+                }
+                try self.walkNode(children[2]);
+                for (added[0..n_added]) |nm| {
+                    _ = self.bound.remove(nm);
+                }
+                return;
+            }
+            // A `#typed` type expression is not value-compiled; only the
+            // value argument is walked.
+            if (p == .typed and children.len == 3) {
+                return self.walkNode(children[2]);
+            }
+        }
+        // The head of an application resolves at compile time (a module-level
+        // value), so only the arguments are walked as references.
+        for (children[1..]) |c| try self.walkNode(c);
+    }
+};
+
+/// collectCaptures returns the enclosing-scope variables `lambda`'s body
+/// references, in first-encountered order and deduplicated. `parent` is the
+/// scope at the lambda's position; null means the lambda has no enclosing
+/// scope (a top-level definition), so it can never close over anything. The
+/// returned slice is owned by `alloc`.
+fn collectCaptures(alloc: std.mem.Allocator, prims: *const PrimTable, lambda: ast_mod.AST.Lambda, parent: ?*const Scope) ![]Capture {
+    const p = parent orelse return try alloc.alloc(Capture, 0);
+    var w = CaptureWalker.init(alloc, prims, p);
+    defer w.deinit();
+
+    // The lambda's own parameters shadow enclosing names.
+    for (lambda[0].parsed.Table) |pair| {
+        switch (pair.left.parsed) {
+            .Symbol => |s| try w.bound.put(s, {}),
+            else => {},
+        }
+    }
+    try w.walkNode(lambda[2]);
+
+    return w.captures.toOwnedSlice(alloc);
 }
 
 /// paramCount returns the number of declared parameters of a defn's param
@@ -368,6 +567,48 @@ fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.dyn.Type) !myc.AnyType {
 /// byteType returns the mycelium type of a Byte (Array[Bit, 8]).
 fn byteType() myc.dyn.Type {
     return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = 8 } };
+}
+
+/// makeCapturedProcValue builds the Proc value of a closure that captures
+/// variables: Proc[Product[Ctx, In], u8] where Ctx is the product of the
+/// captured variables' types (each an AnyValue slot when its static type is
+/// unknown) and In is the params product. The descriptors are derived while
+/// compiling — content-addressed, so byte-identical to comptime-derived ones —
+/// because the captured types are runtime type descriptors, not comptime
+/// types. The Proc value's bits are just the AnyProg, identical for every
+/// Proc type.
+fn makeCapturedProcValue(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, comptime n: usize, captures: []const Capture, anyprog: myc.AnyProg) !myc.AnyValue {
+    const page = std.heap.page_allocator;
+    const k = captures.len;
+
+    // Ctx: one field per captured variable, at its statically-known type.
+    const ctx_fields = try page.allocWithOptions(myc.AnyType, k, std.mem.Alignment.@"1", null);
+    defer page.free(ctx_fields);
+    for (captures, 0..) |cap, i| {
+        ctx_fields[i] = capType(io, wo, cap) catch myc.AnyType.comptimeInit(myc.AnyValue);
+    }
+    const ctx_at = try structAnyType(io, wo, .product, ctx_fields);
+
+    // In: the params product; Input: Product[Ctx, In]; Out: u8.
+    const in_at = try zctx.anyTypeOf(paramsType(n), io);
+    const input_fields = try page.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer page.free(input_fields);
+    input_fields[0] = ctx_at;
+    input_fields[1] = in_at;
+    const input_at = try structAnyType(io, wo, .product, input_fields);
+    const out_at = try zctx.anyTypeOf(u8, io);
+
+    const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{ .in = input_at, .out = out_at });
+    const PT = myc.Proc(anyopaque, anyopaque);
+    const ref = try myc.post(PT, io, wo, PT{ .prog = anyprog });
+    return .{ .ref = .{ .cid = ref.cid }, ._type = proc_at };
+}
+
+/// capType returns the declared type of a captured variable's Ctx slot: the
+/// binding's statically-known mycelium type when tracked, else an AnyValue.
+fn capType(io: std.Io, wo: stores.WO, cap: Capture) !myc.AnyType {
+    const ty = cap.code.ty orelse return myc.AnyType.comptimeInit(myc.AnyValue);
+    return anyTypeFor(io, wo, ty);
 }
 
 /// resolveType resolves a spore type expression (a `def` value) to a mycelium
@@ -990,8 +1231,9 @@ pub const Compiler = struct {
 
         // A Lambda value defines a Proc; record its arity so `(main ...)` can
         // rebuild the Proc with an In-only input type, exactly as for defn.
-        if (value.parsed == .Lambda) {
-            const n = value.parsed.Lambda[0].parsed.Table.len;
+        // The lambda may be bare or wrapped in a #proc/#closure directive.
+        if (lambdaValueOf(prims, value)) |lam| {
+            const n = lam[0].parsed.Table.len;
             const key = try alloc.dupe(u8, name);
             errdefer alloc.free(key);
             try defn_arity.put(key, n);
@@ -1083,6 +1325,12 @@ pub const Compiler = struct {
             // that check expected types at the point of call.
             _ = ty;
         }
+        // The program's result is its final node; re-emit the body's result
+        // when it references a node emitted before the parameter bindings'
+        // last node (e.g. a body that is just an earlier parameter).
+        if (result.node != pb.n - 1) {
+            _ = try pb.identity(result.node);
+        }
 
         const data = try gen.finalData(zctx, io, wo);
         const anyprog = try pb.flush(io, wo, data);
@@ -1092,26 +1340,40 @@ pub const Compiler = struct {
     }
 
     /// compileLambda compiles a Lambda node to a Proc value, dispatching on
-    /// its runtime parameter count (the size of its arguments table).
-    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
+    /// its runtime parameter count (the size of its arguments table). `kind`
+    /// selects the closure/proc shape (see LambdaKind); `parent` is the scope
+    /// at the lambda's position, used to determine which enclosing-scope
+    /// variables the lambda closes over.
+    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
         const params = lambda[0].parsed.Table;
         const n = params.len;
         const expected = retExpected(lambda[1]);
+        const captures = try collectCaptures(alloc, prims, lambda, parent);
+        defer alloc.free(captures);
+        if (captures.len > MaxParams) return error.TooManyParameters;
+        const closure = switch (kind) {
+            .closure => true,
+            .proc => if (captures.len > 0) return error.CannotCloseOver else false,
+            .auto => captures.len > 0,
+        };
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, lambda[2], values, builtins, prims, macros, asts);
+            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, lambda[2], values, builtins, prims, macros, asts, closure, captures);
         }
         return error.TooManyParameters;
     }
 
     /// compileLambdaN lowers a Lambda's arguments table and body Body to a
-    /// runnable Proc. The return type expression is used to derive an
-    /// expected mycelium type for the body's last expression; it is passed to
-    /// compileAST so the body can be type-checked against it. The body's
+    /// runnable Proc. `closure` selects the input shape: a closure's input is
+    /// Product[Ctx, In] — the closure context (the captured enclosing-scope
+    /// variables, Unit when there are none) as the first parameter — while a
+    /// proc's input is In itself. The return type expression is used to derive
+    /// an expected mycelium type for the body's last expression; it is passed
+    /// to compileAST so the body can be type-checked against it. The body's
     /// expressions are compiled in order; the last one emitted is the
     /// program's result. Each top-level body expression is compiled
     /// independently: a failed one is recorded in `diags` and skipped so
     /// later expressions still compile.
-    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
+    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
         const pb = try alloc.create(myc.ProgBuilder);
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
@@ -1122,46 +1384,97 @@ pub const Compiler = struct {
         var scope = Scope.init(alloc, null);
         defer scope.deinit();
 
-        // Bind each parameter name to a read of its input field, mirroring
-        // compileDefn: input is Product[Ctx, In] with In at field 1.
-        if (n > 0) {
+        if (n > 0 or captures.len > 0) {
             const input_node = try pb.input();
-            const in_prod = try pb.field(input_node, try pb.imm(8, 1));
-            for (params, 0..) |pair, k| {
-                const nm = switch (pair.left.parsed) {
-                    .Symbol => |s| s,
-                    else => return error.ExpectedSymbol,
-                };
-                const nd = if (n == 1)
-                    in_prod
-                else
-                    try pb.field(in_prod, try pb.imm(8, @intCast(k)));
-                try scope.put(nm, .{ .node = nd });
+            if (closure) {
+                // A closure's input is Product[Ctx, In]: the captured
+                // variables are fields of Ctx (field 0), the parameters are
+                // fields of In (field 1).
+                if (captures.len > 0) {
+                    const ctx_node = try pb.field(input_node, try pb.imm(8, 0));
+                    for (captures, 0..) |cap, i| {
+                        const nd = if (captures.len == 1)
+                            ctx_node
+                        else
+                            try pb.field(ctx_node, try pb.imm(8, @intCast(i)));
+                        try scope.put(cap.name, .{ .node = nd, .bits = cap.code.bits, .ty = cap.code.ty });
+                    }
+                }
+                if (n > 0) {
+                    const in_prod = try pb.field(input_node, try pb.imm(8, 1));
+                    for (params, 0..) |pair, k| {
+                        const nm = switch (pair.left.parsed) {
+                            .Symbol => |s| s,
+                            else => return error.ExpectedSymbol,
+                        };
+                        const nd = if (n == 1)
+                            in_prod
+                        else
+                            try pb.field(in_prod, try pb.imm(8, @intCast(k)));
+                        try scope.put(nm, .{ .node = nd });
+                    }
+                }
+            } else {
+                // A proc's input is In itself: the parameters are its fields.
+                for (params, 0..) |pair, k| {
+                    const nm = switch (pair.left.parsed) {
+                        .Symbol => |s| s,
+                        else => return error.ExpectedSymbol,
+                    };
+                    const nd = if (n == 1)
+                        input_node
+                    else
+                        try pb.field(input_node, try pb.imm(8, @intCast(k)));
+                    try scope.put(nm, .{ .node = nd });
+                }
             }
         }
 
         const body_nodes = body.parsed.Body;
         if (body_nodes.len == 0) return error.EmptyLambdaBody;
+        var last: ?Code = null;
         for (body_nodes, 0..) |expr, i| {
             // The last expression is the body's result and is checked against
             // the lambda's declared return type; earlier expressions are
             // statements with no expected type.
             const expr_expected: ?myc.dyn.Type = if (i == body_nodes.len - 1) expected else null;
             const res = self.compileAST(io, wo, &gen, &scope, diags, expr, expr_expected);
-            if (res) |_| {
-                // The expression emitted program nodes; continue.
+            if (res) |code| {
+                last = code;
             } else |e| {
                 // Record and skip this expression, then keep compiling the rest
                 // of the body so a single lambda reports every independent error.
                 try self.recordErr(diags, e, expr.beg, expr.end);
             }
         }
+        // The program's result is its final node. When the body's result is a
+        // node emitted before the last one (e.g. a body that is just a
+        // captured variable or an earlier parameter), re-emit it so it is the
+        // final node.
+        if (last) |code| {
+            if (code.node != pb.n - 1) {
+                _ = try pb.identity(code.node);
+            }
+        }
 
         const data = try gen.finalData(zctx, io, wo);
         const anyprog = try pb.flush(io, wo, data);
-        const ProcT = procDefnType(n);
-        const proc = ProcT{ .prog = anyprog };
-        return zmyc.makeAnyValueCtx(zctx, ProcT, io, proc);
+        if (!closure) {
+            // A proc: input is In-only. The type2.data flag lets call sites
+            // recognize the In-only input shape.
+            const ProcT = procMainType(n);
+            var proc_val = try zmyc.makeAnyValueCtx(zctx, ProcT, io, ProcT{ .prog = anyprog });
+            proc_val._type.type2.data = proc_input_flag;
+            return proc_val;
+        }
+        if (captures.len == 0) {
+            // A closure over a Unit context: Product[Unit, In] input.
+            const ProcT = procDefnType(n);
+            return zmyc.makeAnyValueCtx(zctx, ProcT, io, ProcT{ .prog = anyprog });
+        }
+        // A closure capturing variables: Product[Ctx, In] with Ctx the
+        // product of the captured variables' types.
+        return try makeCapturedProcValue(zctx, io, wo, n, captures, anyprog);
     }
 
     /// compileAST lowers an expression AST to a program node. `expected` is an
@@ -1182,8 +1495,9 @@ pub const Compiler = struct {
             .Symbol => |s| self.compileSymbolRef(io, wo, gen, scope, diags, node, s, expected),
             .SExpr => |children| self.compileSExpr(io, wo, gen, scope, diags, node, children, expected),
             // A Lambda compiles to a Proc value, referenced as the program's
-            // data.
-            .Lambda => |lambda| self.compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected),
+            // data. A bare lambda uses the auto rule: a closure only when it
+            // closes over enclosing-scope variables.
+            .Lambda => |lambda| self.compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected, .auto),
             .String => |s| self.compileStringLiteral(io, wo, gen, scope, diags, node, s, expected),
             .Array => |items| self.compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
             .Product => |items| self.compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
@@ -1245,9 +1559,12 @@ pub const Compiler = struct {
     }
 
     /// compileLambdaExpr compiles a Lambda node (a nested Proc) to a Proc
-    /// value. Only an `any` or Proc expected type is compatible.
-    fn compileLambdaExpr(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, lambda: ast_mod.AST.Lambda, expected: ?myc.dyn.Type) anyerror!Code {
-        _ = .{ self, io, wo, scope, diags, node };
+    /// value, referenced as the program's data. `kind` selects the closure/
+    /// proc shape (see LambdaKind); the current scope is the lambda's
+    /// enclosing scope for capture analysis. Only an `any` or Proc expected
+    /// type is compatible.
+    fn compileLambdaExpr(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, lambda: ast_mod.AST.Lambda, expected: ?myc.dyn.Type, kind: LambdaKind) anyerror!Code {
+        _ = .{ self, io, wo, diags, node };
         if (expected) |exp| {
             switch (classifyExpected(exp)) {
                 .any => {},
@@ -1261,7 +1578,7 @@ pub const Compiler = struct {
                 },
             }
         }
-        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims, gen.macros, gen.asts);
+        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims, gen.macros, gen.asts, kind, scope);
         return .{ .node = try gen.refConst(proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
     }
 
@@ -1523,14 +1840,37 @@ pub const Compiler = struct {
                     if (children.len != 2) return error.UnsupportedBody;
                     return self.compileAST(io, wo, gen, scope, diags, children[1], expected);
                 },
-                // proc(in_ty, out_ty, anyprog) => Proc
+                // (#proc <lambda>) compiles the lambda as a proc: an In-only
+                // input, no closure-context parameter. The lambda must not
+                // close over any enclosing-scope variable: those cannot be
+                // closed over at compile time, so a capturing lambda is an
+                // error. The 3-argument form is the mycelium-level
+                // proc(in_ty, out_ty, anyprog) constructor.
                 ._proc => {
+                    if (children.len == 2) {
+                        const lambda = switch (children[1].parsed) {
+                            .Lambda => |l| l,
+                            else => return error.ExpectedLambdaValue,
+                        };
+                        return self.compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected, .proc);
+                    }
                     if (children.len != 4) return error.UnsupportedBody;
                     const in_ty = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const out_ty = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
                     const prog = try self.compileAST(io, wo, gen, scope, diags, children[3], null);
                     const result: Code = .{ .node = try gen.pb.procSep(in_ty.node, out_ty.node, prog.node) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // (#closure <lambda>) always compiles the lambda as a closure:
+                // a Product[Ctx, In] input with the closure context as the
+                // first parameter, even when the context is Unit.
+                .closure => {
+                    if (children.len != 2) return error.UnsupportedBody;
+                    const lambda = switch (children[1].parsed) {
+                        .Lambda => |l| l,
+                        else => return error.ExpectedLambdaValue,
+                    };
+                    return self.compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected, .closure);
                 },
                 else => return error.UnsupportedBody,
             }
@@ -1665,8 +2005,10 @@ pub const Compiler = struct {
             args[i] = a.node;
         }
 
-        // Build In = product of the args, then the full input =
-        // Product[Ctx, In] with Ctx the empty product.
+        // Build In = product of the args, then the full input. A
+        // closure-shaped callee (a defn, or a lambda forced to #closure)
+        // takes Product[Ctx, In] with Ctx the empty product; a proc-shaped
+        // lambda (flagged in its type) takes In directly.
         const in_node = if (children.len - 1 == 1)
             args[0]
         else blk: {
@@ -1674,8 +2016,12 @@ pub const Compiler = struct {
             for (2..(children.len - 1)) |i| acc = try gen.pb.concat(acc, args[i]);
             break :blk acc;
         };
-        const empty_ctx = try gen.pb.imm(0, 0);
-        const input_node = try gen.pb.concat(empty_ctx, in_node);
+        const input_node = if (isProcInput(callee_v))
+            in_node
+        else blk: {
+            const empty_ctx = try gen.pb.imm(0, 0);
+            break :blk try gen.pb.concat(empty_ctx, in_node);
+        };
 
         const callee_node = try gen.refConst(callee_v);
         return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = null };
@@ -1787,16 +2133,20 @@ pub const Compiler = struct {
 
     // toAnyValue converts a definition's value node into a mycelium value. A
     // bare symbol is resolved as a reference (imported alias or a locally
-    // defined value); a Lambda compiles to a Proc; any other node is treated
-    // as a structural literal.
+    // defined value); a Lambda compiles to a Proc (bare, or wrapped in a
+    // #proc/#closure directive that selects the shape); any other node is
+    // treated as a structural literal.
     fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
+        if (try lambdaDirectiveValue(prims, node)) |dv| {
+            return try self.compileLambda(zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, prims, macro_index, asts, dv.kind, null);
+        }
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims, macro_index, asts),
+            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims, macro_index, asts, .auto, null),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`
@@ -1866,6 +2216,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.EmptyMatch => "match requires at least one arm",
         error.MacroArity => "macro called with the wrong number of arguments",
         error.ExpectedMacroParams => "macro parameters must be a tuple of symbols",
+        error.CannotCloseOver => "variable cannot be closed over at compile time",
+        error.ExpectedLambdaValue => "expected a lambda",
         else => @errorName(e),
     };
 }
@@ -1888,6 +2240,12 @@ fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *c
         try entries.append(alloc, .{ .key = key, .value = p.value });
     }
     return zmyc.marshal([]NSEntry, io, wo, entries.items);
+}
+
+/// isProcInput reports whether a compiled Proc value takes an In-only input
+/// (no closure-context first parameter), as recorded by proc_input_flag.
+fn isProcInput(v: myc.AnyValue) bool {
+    return v._type.type2.code == .PROC and v._type.type2.data == proc_input_flag;
 }
 
 /// resolveHeadPrim returns the primitive an SExpr's head denotes, either by
