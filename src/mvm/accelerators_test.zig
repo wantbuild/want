@@ -200,3 +200,29 @@ test "lookup by AnyProg" {
     try std.testing.expect(accels.Accels.lookup(accels.Accels.aand.prog) != null);
     try std.testing.expect(accels.Accels.lookup(.{ .ref = .{ .cid = 42 }, .len = 0, .has_data = true }) == null);
 }
+
+// buildFullAdder against a real store writes the program blob (and its data
+// blob) so it can be loaded and interpreted by a VM without the accelerator.
+test "buildFullAdder writes the adder program to a real store" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+
+    const prog = try accels.buildFullAdder(std.testing.io, mem.wo());
+
+    // The runtime build is byte-identical to the comptime accelerator program,
+    // so the VM's accelerator lookup still matches first.
+    try std.testing.expectEqual(accels.Accels.add32.prog, prog);
+
+    // The program blob (packed AnyValue data + instruction slots) is present
+    // in the store, so a non-accelerating VM could load and run the full-adder.
+    var cids = [_]stores.CID{prog.ref.cid};
+    try std.testing.expect(try mem.ro().exists(std.testing.io, &cids));
+
+    const total_bytes = AV_BYTES + @as(usize, prog.len) * @sizeOf(u32);
+    var buf: [4096]u8 = undefined;
+    const n = try mem.ro().get(std.testing.io, prog.ref.cid, &buf);
+    try std.testing.expectEqual(total_bytes, n);
+}
+
+const AV_BYTES = @bitSizeOf(myc.AnyValue) / 8;

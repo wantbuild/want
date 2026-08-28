@@ -35,6 +35,13 @@ pub const CompileError = ParseError || error{
     MatchTypeUnknown,
     WrongMainType,
     ExpectedInit,
+    /// AddTypeMismatch is raised by `#add` when its arguments are not two
+    /// equally-sized Array[Bit, n] values.
+    AddTypeMismatch,
+    /// AddWidthUnsupported is raised by `#add` when its (equally-sized)
+    /// arguments are not a supported width. Only Array[Bit, 32] is supported
+    /// for now.
+    AddWidthUnsupported,
     /// CannotInfer is raised by compileAST when an expected mycelium type is
     /// supplied but the compiler cannot figure out how to compile an AST node
     /// into that type.
@@ -755,6 +762,38 @@ fn tryParseTwoDigits(hi: u8, lo: u8) ?u8 {
     return (hi - '0') * 10 + (lo - '0');
 }
 
+/// paramWidth returns the static bit width declared by a parameter's type
+/// annotation when it is a `B<n>` bit-string type, else null. `AnyValue`,
+/// Ports, products, etc. have no statically-known width and return null,
+/// leaving the parameter untyped ("an arbitrary value").
+fn paramWidth(annot: ast_mod.AST) ?u16 {
+    const s = switch (annot.parsed) {
+        .Symbol => |s| s,
+        else => return null,
+    };
+    if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) {
+        return s[1] - '0';
+    }
+    if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) {
+        return tryParseTwoDigits(s[1], s[2]) orelse return null;
+    }
+    return null;
+}
+
+/// boundParam builds the scope Code for a lambda parameter bound to `node`:
+/// when the parameter's type annotation declares a static `B<n>` width, the
+/// binding carries that width (and the Array[Bit, n] type) so later uses —
+/// e.g. a `#add` size check — can reason about it. Any other annotation leaves
+/// the binding untyped.
+fn boundParam(node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
+    const bits = paramWidth(annot);
+    return .{
+        .node = node,
+        .bits = bits,
+        .ty = if (bits) |w| bitWidthTy(w) else null,
+    };
+}
+
 /// Scope is a compile-time symbol table threaded through body compilation.
 /// `#let` introduces a child scope; resolution walks the parent chain so an
 /// inner name shadows an outer one naturally.
@@ -1296,7 +1335,7 @@ pub const Compiler = struct {
                             in_prod
                         else
                             try pb.field(in_prod, try pb.imm(8, @intCast(k)));
-                        try scope.put(nm, .{ .node = nd });
+                        try scope.put(nm, boundParam(nd, pair.right));
                     }
                 }
             } else {
@@ -1310,7 +1349,7 @@ pub const Compiler = struct {
                         input_node
                     else
                         try pb.field(input_node, try pb.imm(8, @intCast(k)));
-                    try scope.put(nm, .{ .node = nd });
+                    try scope.put(nm, boundParam(nd, pair.right));
                 }
             }
         }
@@ -1473,10 +1512,12 @@ pub const Compiler = struct {
     fn conform(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.dyn.Type, node: ast_mod.AST) anyerror!Code {
         _ = .{ self, io, wo, gen, scope, diags, node };
         const exp = expected orelse return result;
+        // An `any` expected type (AnyValue, AnyType, opaque) accepts any
+        // statically-typed result; a concrete expected type (e.g. Array[Bit,
+        // n]) must match the result's static type exactly.
+        if (classifyExpected(exp) == .any) return result;
         if (result.ty) |got| {
             if (typesMatch(got, exp)) return result;
-        } else if (classifyExpected(exp) == .any) {
-            return result;
         }
         return error.CannotInfer;
     }
@@ -1656,6 +1697,15 @@ pub const Compiler = struct {
                     const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
                     const code = Code{ .node = try gen.pb.eq(a.node, b.node), .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
                     return self.conform(io, wo, gen, scope, diags, code, expected, node);
+                },
+                // add(a, b) => Array[Bit, 32]: modular 32-bit addition. Both
+                // operands must be statically Array[Bit, 32]; an unknown or
+                // differing width is a type error, and any other equal width is
+                // unsupported for now. It lowers to an apply of the add32
+                // accelerator Proc (a full-adder program) to concat(a, b).
+                .add => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    return self.compileAdd(io, wo, gen, scope, diags, node, children, expected);
                 },
                 // field(prod, i) evaluates to the i-th field of a Product.
                 .field => {
@@ -1855,6 +1905,41 @@ pub const Compiler = struct {
             }
         }
         return error.MatchTypeUnknown;
+    }
+
+    /// compileAdd lowers `(add a b)` to an apply of the add32 accelerator
+    /// Proc to Product[a, b] (their concat). Both operands must be statically
+    /// known Array[Bit, n] values with the same n, and for now n must be 32:
+    /// a wider add has no lowering yet, and a narrower one is rejected too
+    /// (the operands are not Array[Bit, 32] as declared). The result is
+    /// statically Array[Bit, 32].
+    fn compileAdd(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+        _ = .{ self, io, wo, gen, scope, diags, node };
+        const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+        const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+        if (a.bits == null or b.bits == null or a.bits.? != b.bits.?) return error.AddTypeMismatch;
+        const width = a.bits.?;
+        if (width != 32) return error.AddWidthUnsupported;
+
+        // The add32 accelerator program, built (and written) to the output
+        // store at compile time: Proc[Product[Array[Bit, 32], Array[Bit, 32]],
+        // Array[Bit, 32]]. The VM accelerates applies whose program is
+        // bit-equal to Accels.add32.prog, so this apply runs the native
+        // wrapping add; the same blob is now in the store, so a VM without the
+        // accelerator can still load and interpret the full-adder program.
+        const adder_prog = try vm.accelerators.buildFullAdder(io, wo);
+        std.debug.assert(adder_prog == vm.accelerators.Accels.add32.prog);
+        const PT = myc.Proc(myc.Product(&.{ u32, u32 }), u32);
+        const proc_ty = try zmyc.deriveAnyType(PT, io, wo);
+        const proc_node = try gen.addConst(tightBytes(PT, &PT{ .prog = adder_prog }), proc_ty);
+
+        const both = try gen.pb.concat(a.node, b.node);
+        const result: Code = .{
+            .node = try gen.pb.apply(proc_node, both),
+            .bits = @as(?u16, 32),
+            .ty = bitWidthTy(32),
+        };
+        return self.conform(io, wo, gen, scope, diags, result, expected, node);
     }
 
     /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
@@ -2100,6 +2185,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnsortedFileSlice => "package files must be sorted by name",
         error.MatchTypeMismatch => "match arm types differ",
         error.EmptyMatch => "match requires at least one arm",
+        error.AddTypeMismatch => "add requires two equally-sized Array[Bit, n] arguments",
+        error.AddWidthUnsupported => "add currently supports only Array[Bit, 32]",
         error.MacroArity => "macro called with the wrong number of arguments",
         error.ExpectedMacroParams => "macro parameters must be a tuple of symbols",
         error.CannotCloseOver => "variable cannot be closed over at compile time",

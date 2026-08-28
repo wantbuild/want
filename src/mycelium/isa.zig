@@ -414,7 +414,7 @@ pub fn Builder(comptime cap: usize) type {
         /// this works at comptime when `s` is a comptime-capable store such as
         /// `stores.Null`.
         pub fn flush(self: *@This(), io: std.Io, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
-            const av_size = @sizeOf(myc.AnyValue);
+            const av_size = @bitSizeOf(myc.AnyValue) / 8;
             const n: usize = self.n;
             const total = av_size + n * @sizeOf(u32);
             var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
@@ -432,7 +432,7 @@ pub fn Builder(comptime cap: usize) type {
 
 /// maxLen is the largest number of instructions a serialized program can
 /// hold, given the max blob size and 4 bytes per instruction slot.
-pub const maxLen: usize = (stores.MAX_BLOB_SIZE - @sizeOf(myc.AnyValue)) / @sizeOf(u32);
+pub const maxLen: usize = (stores.MAX_BLOB_SIZE - (@bitSizeOf(myc.AnyValue) / 8)) / @sizeOf(u32);
 
 /// ProgBuilder is the max-size builder for runtime program construction.
 pub const ProgBuilder = Builder(maxLen);

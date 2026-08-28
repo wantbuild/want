@@ -91,7 +91,7 @@ pub const dyn = @import("dyn.zig");
 pub const print = @import("print.zig");
 
 pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
-    const av_size = @sizeOf(AnyValue);
+    const av_size = @bitSizeOf(AnyValue) / 8;
     const total = av_size + nodes.len * @sizeOf(u32);
     var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
     @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
@@ -116,21 +116,6 @@ pub fn readString(io: std.Io, ro: stores.RO, list: String, buf: []u8) !u32 {
     if (n != list.len) return error.InvalidStringLength;
     return n;
 }
-
-// Re-export all Zig-interfacing comptime APIs (marshal, unmarshal,
-// typeOfMarshal, makeAnyValue, unwrapAnyValue, is_type, sync, etc.)
-// from zigcelium.zig. `usingnamespace` is unavailable in this Zig
-// fork, so each public declaration is re-exported explicitly.
-// const zig = @import("zigcelium.zig");
-// pub const makeAnyValue = zig.makeAnyValue;
-// pub const unwrapAnyValue = zig.unwrapAnyValue;
-// pub const can_marshal = zig.can_marshal;
-// pub const is_value = values.is_value;
-// pub const typeOfMarshal = zig.typeOfMarshal;
-// pub const marshal = zig.marshal;
-// pub const unmarshal = zig.unmarshal;
-// pub const assertType = zig.assertType;
-// pub const sync = zig.sync;
 
 test {
     std.testing.refAllDecls(@This());

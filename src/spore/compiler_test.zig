@@ -375,6 +375,57 @@ test "lambda return type rejects an untyped parameter body" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
+test "add on two B32 parameters compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{a: B32, b: B32} B32 {(add a b)})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "add on unequal widths records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{a: B32, b: B16} B32 {(add a b)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("add requires two equally-sized Array[Bit, n] arguments", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "add on an untyped parameter records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{a: B32, b: AnyValue} B32 {(add a b)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("add requires two equally-sized Array[Bit, n] arguments", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "add on an unsupported equal width records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{a: B16, b: B16} B16 {(add a b)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("add currently supports only Array[Bit, 32]", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "add on short literal operands records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Literals compile at their natural width (1/8 bit), not Array[Bit, 32],
+    // so (add 1 2) is rejected like any other unequally-sized operands.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B32 {(add 1 2)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("add requires two equally-sized Array[Bit, n] arguments", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
 test "macro definition is dropped from module output" {
     var d = fresh();
     defer d.store.deinit();

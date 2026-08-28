@@ -14,6 +14,7 @@
 
 // Value forms
 (def eq #eq)
+(def add #add)
 (def field #field)
 (def listslot #listslot)
 (def typed #typed)

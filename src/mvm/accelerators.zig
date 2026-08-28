@@ -84,8 +84,11 @@ fn buildBytes(b: *Builder, z: CNode, o: CNode, v: u64, bits: u6) !CNode {
 /// full-adder program. DATA holds the 1-bit sum and 1-bit carry look-up tables
 /// (each Array[Bit,8], indexed by (cin, bi, ai)). The body ripples a carry
 /// across all 32 bits, pulling each bit via SLOT with a constant index, and
-/// MUX-selecting sum/carry from the tables.
-fn buildFullAdder() myc.AnyProg {
+/// MUX-selecting sum/carry from the tables. It writes the program blob (and its
+/// data blob) to `wo`, so a caller can materialize the adder in a real store at
+/// runtime; comptime callers pass `stores.Null.wo()`, which hashes but discards.
+
+pub fn buildFullAdder(io_arg: std.Io, wo: stores.WO) !myc.AnyProg {
     @setEvalBranchQuota(10_000_000);
     var b = Builder.init(undefined);
     defer b.deinit();
@@ -129,18 +132,18 @@ fn buildFullAdder() myc.AnyProg {
         carry = carryI;
     }
 
-    return b.flush(io, stores.Null.wo(), fullAdderData()) catch unreachable;
+    return b.flush(io_arg, wo, try fullAdderData(io_arg, wo));
 }
 
 const FullAdderData = myc.Product(&.{ myc.Array(myc.Bit, 8), myc.Array(myc.Bit, 8) });
 
 // sum[ai + 2bi + 4cin] = ai xor bi xor cin ; carry[ai+2bi+4cin] = majority.
-fn fullAdderData() myc.AnyValue {
+fn fullAdderData(io_arg: std.Io, wo: stores.WO) !myc.AnyValue {
     const v: FullAdderData = .{ .data = .{
         .@"0" = 0b1001_0110, // sum table
         .@"1" = 0b1110_1000, // carry table
     } };
-    return myc.AnyValue.init(FullAdderData, io, stores.Null.wo(), v) catch unreachable;
+    return myc.AnyValue.init(FullAdderData, io_arg, wo, v);
 }
 
 /// Native 32-bit unsigned wrapping add. Referenced unqualified only from
@@ -159,7 +162,7 @@ pub const Accels = struct {
     pub const xor = Accel{ .prog = buildBitOp(0b0110), .f = binBit(xorFn) };
     pub const orr = Accel{ .prog = buildBitOp(0b1110), .f = binBit(orrFn) };
     pub const aand = Accel{ .prog = buildBitOp(0b1000), .f = binBit(aandFn) };
-    pub const add32 = Accel{ .prog = buildFullAdder(), .f = nativeAdd32 };
+    pub const add32 = Accel{ .prog = buildFullAdder(undefined, stores.Null.wo()) catch unreachable, .f = nativeAdd32 };
 
     fn xorFn(a: u1, b: u1) u1 {
         return a ^ b;

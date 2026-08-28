@@ -64,6 +64,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             .concat => try writer.writeAll("#concat"),
             .unite => try writer.writeAll("#unite"),
             .xor => try writer.writeAll("#xor"),
+            .add => try writer.writeAll("#add"),
             .eq => try writer.writeAll("#eq"),
             .field => try writer.writeAll("#field"),
             .listslot => try writer.writeAll("#listslot"),

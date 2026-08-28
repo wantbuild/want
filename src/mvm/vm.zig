@@ -11,6 +11,10 @@ const SELF_PROC: myc.Type2 = .{ .code = myc.TypeCode.PROC };
 /// @sizeOf(myc.AnyType) includes alignment padding, so it cannot be used.
 const AT_BYTES = @bitSizeOf(myc.AnyType) / 8;
 
+/// AV_BYTES is the packed byte length of a mycelium AnyValue (544 bits), as
+/// serialized at the head of a program blob (see myc.Builder.flush).
+const AV_BYTES = @bitSizeOf(myc.AnyValue) / 8;
+
 /// LIST_BYTES is the packed byte length of a mycelium List value (288 bits).
 const LIST_BYTES = @bitSizeOf(myc.List(anyopaque)) / 8;
 
@@ -137,7 +141,7 @@ pub const VM = struct {
 
     fn loadProg(self: *VM, any_prog: myc.AnyProg) anyerror!Prog {
         const arena = self.arena.allocator();
-        const sizeAv = @sizeOf(myc.AnyValue);
+        const sizeAv = AV_BYTES;
         const nodes_bytes_len = @as(usize, any_prog.len) * @sizeOf(u32);
         const total_bytes = sizeAv + nodes_bytes_len;
 
@@ -147,7 +151,7 @@ pub const VM = struct {
         if (data.len != total_bytes) return error.InvalidNodesLength;
 
         var any_val: myc.AnyValue = undefined;
-        @memcpy(std.mem.asBytes(&any_val), data[0..sizeAv]);
+        @memcpy(std.mem.asBytes(&any_val)[0..AV_BYTES], data[0..sizeAv]);
 
         // Instructions are serialized as compact 4-byte slots; decode each
         // into a full I in the arena.

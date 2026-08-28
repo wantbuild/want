@@ -13,6 +13,7 @@ test "parse/print roundtrip table" {
         "\"hello\"",
         "#eval",
         "#macro",
+        "#add",
         "#closure",
         "#proc",
         "[]",

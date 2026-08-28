@@ -301,6 +301,35 @@ test "a proc returns its first parameter" {
     try expectValue(&r, result, u32, @as(u32, 0x11111111));
 }
 
+test "add sums two B32 values with modular wrapping" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (add a b) lowers to an apply of the add32 accelerator Proc, which
+    // performs unsigned modulo-2^32 addition. The compiler writes the adder's
+    // program blob into the output store at compile time, so the module is
+    // self-contained: a VM without the accelerator could interpret it.
+    const proc_value = try r.compileSymbol("(def plus \\{a: B32, b: B32} B32 {(add a b)})\n", "plus");
+
+    const adder_prog = try mvm.accelerators.buildFullAdder(r.io(), r.wo());
+    var adder_cids = [_]stores.CID{adder_prog.ref.cid};
+    try std.testing.expect(try r.ro().exists(r.io(), &adder_cids));
+
+    const Inner = myc.Product(&.{ u32, u32 });
+    const cases = [_][2]u32{
+        .{ 1, 2 },
+        .{ 0xFFFF_FFFF, 1 },
+        .{ 0xFFFF_FFFF, 0xFFFF_FFFF },
+        .{ 0x8000_0000, 0x8000_0000 },
+    };
+    for (cases) |c| {
+        const arg_val: Inner = .{ .data = .{ .@"0" = c[0], .@"1" = c[1] } };
+        const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u32, c[0] +% c[1]);
+    }
+}
+
 test "a proc calls a two-parameter proc lambda with an In-only input" {
     var r = Runner.init();
     defer r.deinit();
