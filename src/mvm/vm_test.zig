@@ -16,6 +16,7 @@ test "vm eval apply" {
         .{ .name = "eval_empty_product", .testFn = testEvalEmptyProduct },
         .{ .name = "root", .testFn = testRoot },
         .{ .name = "self", .testFn = testSelf },
+        .{ .name = "recursion", .testFn = testRecursion },
         .{ .name = "uncraft", .testFn = testUncraft },
         .{ .name = "unite", .testFn = testUnite },
         .{ .name = "unite_other", .testFn = testUniteOther },
@@ -232,6 +233,36 @@ fn testSelf() !void {
 
     const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
     try std.testing.expectEqual(myc.TypeCode.PROC, result._type.type2.code);
+}
+
+/// A self-referential proc: apply(self, 0) guarded by cond/condNot/unite.
+/// n==0 returns 0; otherwise self is applied to 0. The dead (recursive) arm
+/// must not run, and applying self to 0 must terminate with 0.
+fn testRecursion() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+
+    var b = myc.ProgBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    const in = try b.input(); // u8 n
+    const z = try b.imm(8, 0);
+    const g = try b.eq(in, z); // gate: n == 0
+    const base = try b.imm(8, 0); // 0 when n==0
+    const s = try b.selfNode();
+    const rec_in = try b.imm(8, 0);
+    const rec = try b.apply(s, rec_in); // apply(self, 0) — runs unless dead
+    const c0 = try b.cond(g, base);
+    const c1 = try b.condNot(g, rec);
+    const pair = try b.concat(c0, c1);
+    _ = try b.unite(pair);
+    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data);
+
+    for ([_]u8{ 0, 1, 2, 3 }) |n| {
+        const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), n);
+        const result = try r.apply(prog, args);
+        try expectValue(&r, result, u8, @as(u8, 0));
+    }
 }
 
 fn testUncraft() !void {

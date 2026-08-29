@@ -553,3 +553,31 @@ test "#typed builds a product value from field literals" {
     } };
     try expectValue(&r, result, P, want_val);
 }
+
+test "a recursive countdown from 3 to 0 terminates" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // countdown decrements its argument by recursing: each `(apply self n-1)`
+    // applies the currently-running proc (the `self` op) to the smaller input.
+    // At 0 the base arm returns without recursing, so the countdown from 3 to
+    // 0 stops and returns 0.
+    const proc_value = try r.compileSymbol(
+        \\(def countdown \ {n: B8} B8 {
+        \\    (match n {
+        \\        0 : 250,
+        \\        1 : (apply self (typed B8 0)),
+        \\        2 : (apply self (typed B8 1)),
+        \\        3 : (apply self (typed B8 2)),
+        \\    })
+        \\})
+        \\
+    , "countdown");
+
+    // A single-parameter proc takes In directly (its input is the byte itself).
+    for ([_]u8{ 0, 1, 2, 3 }) |n| {
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), n);
+        const result = try r.runProcSync(proc_value, args);
+        try expectValue(&r, result, u8, @as(u8, 250));
+    }
+}

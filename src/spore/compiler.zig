@@ -1613,8 +1613,23 @@ pub const Compiler = struct {
     /// (e.g. an untyped parameter) is only acceptable under an `any` expected
     /// type.
     fn compileSymbolRef(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
-        _ = .{ self, io, wo, gen, diags, node };
+        _ = .{ self, io, wo, diags, node };
         const b = scope.get(s) orelse {
+            // `self` is the currently-running Proc: a recursion may apply it to
+            // a new input. It has no scope binding (it refers to the Proc that
+            // is running the very program being built), so it is recognized
+            // here.
+            if (std.mem.eql(u8, s, "self")) {
+                if (expected) |exp| {
+                    switch (classifyExpected(exp)) {
+                        .any => {},
+                        // An apply whose callee is `self` only ever comes
+                        // through the untyped `(apply self ...)` rule below.
+                        else => return error.CannotInfer,
+                    }
+                }
+                return .{ .node = try gen.pb.selfNode() };
+            }
             return error.UndefinedSymbol;
         };
         if (expected) |exp| {
@@ -1961,12 +1976,26 @@ pub const Compiler = struct {
                     const result: Code = .{ .node = try gen.pb.loadRef(ref.node) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
-                // apply(proc, input) => output
+                // apply(proc, input) => output. When the callee is the self
+                // op (a recursion), the result has the enclosing lambda's
+                // return type; the input is compiled at its natural width
+                // (typed B<n> forces the declared parameter width).
                 .apply => {
                     if (children.len != 3) return error.UnsupportedBody;
                     const proc = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const input = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
-                    const result: Code = .{ .node = try gen.pb.apply(proc.node, input.node) };
+                    var result: Code = .{ .node = try gen.pb.apply(proc.node, input.node) };
+                    if (isSelfRef(children[1])) {
+                        if (expected) |exp| {
+                            if (classifyExpected(exp) != .any) {
+                                // The recursion returns the lambda's own type.
+                                result.ty = exp;
+                                if (std.meta.activeTag(exp) == .array) {
+                                    result.bits = @intCast(exp.array.len);
+                                }
+                            }
+                        }
+                    }
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 // eval(lazy) => T
@@ -2437,6 +2466,15 @@ fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *c
         try entries.append(alloc, .{ .key = key, .value = p.value });
     }
     return zmyc.marshal([]NSEntry, io, wo, entries.items);
+}
+
+/// isSelfRef reports whether a node is the `self` symbol: a recursion's
+/// apply target, which compiles to the SELF opcode.
+fn isSelfRef(node: ast_mod.AST) bool {
+    return switch (node.parsed) {
+        .Symbol => |s| std.mem.eql(u8, s, "self"),
+        else => false,
+    };
 }
 
 /// isProcInput reports whether a compiled Proc value takes an In-only input

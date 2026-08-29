@@ -39,6 +39,19 @@ pub const Prog = struct {
     }
 };
 
+/// Frame is the state threaded through one program's graph evaluation: the
+/// running program, its input, the lazily-filled node results, and the
+/// per-node "done" bitmap marking which nodes have been evaluated with full
+/// effects. Nodes are evaluated on demand from the final node; a node whose
+/// value is only needed to size a type (a dead COND arm) is evaluated with
+/// effects disabled so applies/interacts inside it do not run.
+const Frame = struct {
+    prog: Prog,
+    args: ?myc.AnyValue,
+    results: []Value,
+    done: []bool,
+};
+
 pub const Value = struct {
     _type: myc.AnyType,
     data: []const u8,
@@ -167,6 +180,10 @@ pub const VM = struct {
         };
     }
 
+    /// runProg evaluates a program. The final node is evaluated on demand
+    /// (graphs are evaluated lazily from the output), so nodes that no defined
+    /// cell needs — e.g. the dead arm of a COND — are never executed with
+    /// effects. See evalNode.
     fn runProg(self: *VM, prog: Prog, args: ?myc.AnyValue, self_bytes: []const u8, self_kind: myc.Type2) anyerror!myc.AnyValue {
         const saved = self.cur_self;
         self.cur_self = Value{
@@ -180,84 +197,103 @@ pub const VM = struct {
         }
 
         const results = try self.arena.allocator().alloc(Value, prog.nodes.len);
+        const done = try self.arena.allocator().alloc(bool, prog.nodes.len);
+        @memset(done, false);
 
-        for (prog.nodes, 0..) |node, i| {
-            results[i] = try self.evalNode(prog, args, results, i, node);
-        }
+        var rf: Frame = .{ .prog = prog, .args = args, .results = results, .done = done };
+        const final_val = try self.evalNode(&rf, prog.nodes.len - 1, true);
 
-        const final_val = results[prog.nodes.len - 1];
         const cid = try self.postData(final_val.data);
         return myc.AnyValue{ ._type = final_val._type, .ref = .{ .cid = cid } };
     }
 
-    fn evalNode(self: *VM, prog: Prog, args: ?myc.AnyValue, results: []Value, i: usize, node: myc.I) anyerror!Value {
-        return switch (node) {
+    /// evalNode evaluates node `i` of the running program, on demand from the
+    /// final node. A node whose value is only needed to size a type (the dead
+    /// arm of a COND) is evaluated with effects disabled, so `apply`/`eval`/
+    /// `interact` inside it return a type placeholder rather than running.
+    /// This is what makes recursion terminate: a match's unselected arms are
+    /// not recursed into. Caching: a node computed with full effects is stored
+    /// in `rf` and reused; a node computed without effects is never cached, so
+    /// it is re-evaluated normally if a later demand needs its real value.
+    fn evalNode(self: *VM, rf: *Frame, i: usize, effects: bool) anyerror!Value {
+        if (effects and rf.done[i]) return rf.results[i];
+        const node = rf.prog.nodes[i];
+
+        const v: anyerror!Value = switch (node) {
             .i0 => |inst| switch (inst.op) {
-                .ROOT => self.immRoot(),
+                .ROOT => try self.immRoot(),
                 .SELF => if (self.cur_self) |s| s else error.NoSelfContext,
-                .INPUT => {
-                    const arg_val = args orelse return error.InvalidInputForLazy;
-                    return self.loadAnyValue(arg_val);
+                .INPUT => blk: {
+                    const arg_val = rf.args orelse return error.InvalidInputForLazy;
+                    break :blk try self.loadAnyValue(arg_val);
                 },
-                .DATA => {
-                    return self.loadAnyValue(prog.data);
-                },
-                .ZERO => return self.bitConst(0),
-                .ONE => return self.bitConst(1),
+                .DATA => try self.loadAnyValue(rf.prog.data),
+                .ZERO => try self.bitConst(0),
+                .ONE => try self.bitConst(1),
             },
             .i1 => |inst| switch (inst.op) {
-                .IDENTITY => try self.resolveNode(results, i, inst.arg0),
-                .UNCRAFT => try self.opUncraft(results, i, inst),
-                .UNITE => try self.opUnite(results, i, inst),
-                .POST => try self.opPost(results, i, inst),
-                .LOAD => try self.opLoad(results, i, inst),
-                .LIST_CONCAT => try self.opListConcat(results, i, inst),
-                .EVAL => blk: {
-                    const lazy_val = try self.resolveNode(results, i, inst.arg0);
-                    if (lazy_val._type.type2.code != .LAZY) return error.TypeMismatch;
-                    const lazy = decodeLazy(lazy_val);
-
-                    const res_any = try self._eval(lazy);
-                    break :blk try self.loadAnyValue(res_any);
-                },
+                .IDENTITY => try self.resolve(rf, i, inst.arg0, effects),
+                .UNCRAFT => try self.opUncraft(rf, i, inst, effects),
+                .UNITE => try self.opUnite(rf, i, inst, effects),
+                .POST => try self.opPost(rf, i, inst, effects),
+                .LOAD => try self.opLoad(rf, i, inst, effects),
+                .LIST_CONCAT => try self.opListConcat(rf, i, inst, effects),
+                .EVAL => try self.opEvalLazy(rf, i, inst, effects),
             },
             .i2 => |inst| switch (inst.op) {
-                .CRAFT => try self.opCraft(results, i, inst),
-                .CONCAT => try self.opConcat(results, i, inst),
-                .SLOT => try self.opSlot(results, i, inst),
-                .FIELD => try self.opField(results, i, inst),
+                .CRAFT => try self.opCraft(rf, i, inst, effects),
+                .CONCAT => try self.opConcat(rf, i, inst, effects),
+                .SLOT => try self.opSlot(rf, i, inst, effects),
+                .FIELD => try self.opField(rf, i, inst, effects),
                 .WHICH => unreachable,
-                .APPLY => blk: {
-                    const proc_val = try self.resolveNode(results, i, inst.arg0);
-                    const input_val = try self.resolveNode(results, i, inst.arg1);
-                    if (proc_val._type.type2.code != .PROC) return error.TypeMismatch;
-                    const proc = decodeProc(proc_val);
-
-                    const input_cid = try self.postData(input_val.data);
-                    const input_any_val = myc.AnyValue{ ._type = input_val._type, .ref = .{ .cid = input_cid } };
-
-                    const res_any = try self._apply(proc, input_any_val);
-                    break :blk try self.loadAnyValue(res_any);
-                },
+                .APPLY => try self.opApply(rf, i, inst, effects),
                 .ASK => error.NotImplemented, // TODO: port effects
                 .DO => error.NotImplemented, // TODO: port effects
-                .INTERACT => try self.opInteract(results, i, inst),
-                .COND => try self.opCond(results, i, inst, false),
-                .COND_NOT => try self.opCond(results, i, inst, true),
-                .LIST_SLOT => try self.opListSlot(results, i, inst),
-                .LIST_APPEND => try self.opListAppend(results, i, inst),
-                .EQ => try self.opEq(results, i, inst),
-                .MUX => try self.opMux(results, i, inst),
+                .INTERACT => try self.opInteract(rf, i, inst, effects),
+                .COND => try self.opCond(rf, i, inst, false, effects),
+                .COND_NOT => try self.opCond(rf, i, inst, true, effects),
+                .LIST_SLOT => try self.opListSlot(rf, i, inst, effects),
+                .LIST_APPEND => try self.opListAppend(rf, i, inst, effects),
+                .EQ => try self.opEq(rf, i, inst, effects),
+                .MUX => try self.opMux(rf, i, inst, effects),
             },
             .i3 => |inst| switch (inst.op) {
-                .PROC => try self.opProc(results, i, inst),
-                .SECTION => try self.opSection(results, i, inst),
-                .LIST_SECTION => try self.opListSection(results, i, inst),
-                .SET_SLOT => try self.opSetSlot(results, i, inst),
-                .SET_FIELD => try self.opSetField(results, i, inst),
-                .IMM => try self.opImm(results, i, inst),
+                .PROC => try self.opProc(rf, i, inst, effects),
+                .SECTION => try self.opSection(rf, i, inst, effects),
+                .LIST_SECTION => try self.opListSection(rf, i, inst, effects),
+                .SET_SLOT => try self.opSetSlot(rf, i, inst, effects),
+                .SET_FIELD => try self.opSetField(rf, i, inst, effects),
+                .IMM => try self.opImm(rf, i, inst),
             },
         };
+
+        const val = try v;
+        if (effects) {
+            rf.results[i] = val;
+            rf.done[i] = true;
+        }
+        return val;
+    }
+
+    /// resolve evaluates the node in [0, i) that node i refers to via the
+    /// relative argument `rel` (the (rel+1)-th node before i), inheriting the
+    /// caller's effects mode.
+    fn resolve(self: *VM, rf: *Frame, i: usize, rel_arg: anytype, effects: bool) anyerror!Value {
+        const rel: usize = rel_arg;
+        if (rel >= i) return error.InvalidNodeReference;
+        const target = i - 1 - rel;
+        return self.evalNode(rf, target, effects);
+    }
+
+    /// zeroValue builds a type-correct zero-filled placeholder for a value of
+    /// type `ty`. An effects-disabled (dead) arm only contributes its shape
+    /// (bit size) to the enclosing concat/craft/unite; the placeholder is never
+    /// selected by UNITE.
+    fn zeroValue(self: *VM, ty: myc.AnyType) !Value {
+        const size = try self.bitSizeType(ty);
+        const buf = try self.aa().alloc(u8, (size + 7) / 8);
+        @memset(buf, 0);
+        return Value{ ._type = ty, .data = buf };
     }
 
     // ------------------------------------------------------------------
@@ -276,8 +312,8 @@ pub const VM = struct {
 
     /// UNCRAFT deconstructs a crafted value into its canonical form. For a
     /// Distinct type it returns the underlying base value (mark stripped).
-    fn opUncraft(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const v = try self.resolveNode(results, i, inst.arg0);
+    fn opUncraft(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const v = try self.resolve(rf, i, inst.arg0, effects);
         if (v._type.type2.code != .DISTINCT) return v;
         var ht = try self.heapType(v._type);
         defer ht.deinit();
@@ -286,8 +322,8 @@ pub const VM = struct {
 
     /// UNITE folds an Array[T, _] or Product into its single *defined* cell T,
     /// with conditions removed. Panics unless exactly one cell is defined.
-    fn opUnite(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const arr = try self.resolveNode(results, i, inst.arg0);
+    fn opUnite(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const arr = try self.resolve(rf, i, inst.arg0, effects);
         const n = try self.cellCount(arr);
         var defined_count: usize = 0;
         var cell: usize = 0;
@@ -302,12 +338,29 @@ pub const VM = struct {
         return self.elementAt(arr, cell);
     }
 
+    /// EVAL(lazy: Lazy[T]) evaluates to T. In a dead arm (effects off) the
+    /// lazy is not run; a placeholder of its output type is returned instead,
+    /// so enclosing concat/craft/unite still see a correctly sized cell.
+    fn opEvalLazy(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const lazy_val = try self.resolve(rf, i, inst.arg0, effects);
+        if (lazy_val._type.type2.code != .LAZY) return error.TypeMismatch;
+        if (!effects) {
+            var ht = try self.heapType(lazy_val._type);
+            defer ht.deinit();
+            return self.zeroValue(ht.x.lazy.out);
+        }
+        const lazy = decodeLazy(lazy_val);
+
+        const res_any = try self._eval(lazy);
+        return self.loadAnyValue(res_any);
+    }
+
     // ------------------------------------------------------------------
     // I2 helpers
 
-    fn opCraft(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const t = try self.resolveNode(results, i, inst.arg0);
-        const v = try self.resolveNode(results, i, inst.arg1);
+    fn opCraft(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const t = try self.resolve(rf, i, inst.arg0, effects);
+        const v = try self.resolve(rf, i, inst.arg1, effects);
         const ty = try self.craftType(t);
         const want = try self.bitSizeType(ty);
         const have = try self.bitSize(v);
@@ -315,18 +368,18 @@ pub const VM = struct {
         return Value{ ._type = ty, .data = v.data, .defined = v.defined };
     }
 
-    fn opConcat(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const a = try self.resolveNode(results, i, inst.arg0);
-        const b = try self.resolveNode(results, i, inst.arg1);
+    fn opConcat(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const a = try self.resolve(rf, i, inst.arg0, effects);
+        const b = try self.resolve(rf, i, inst.arg1, effects);
         const ty = try self.productType(&[_]Value{ a, b });
         const data = try self.packFields(&[_]Value{ a, b });
         const defined = try self.mergeDefined(&[_]Value{ a, b });
         return Value{ ._type = ty, .data = data, .defined = defined };
     }
 
-    fn opSlot(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const arr = try self.resolveNode(results, i, inst.arg0);
-        const idxv = try self.resolveNode(results, i, inst.arg1);
+    fn opSlot(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const arr = try self.resolve(rf, i, inst.arg0, effects);
+        const idxv = try self.resolve(rf, i, inst.arg1, effects);
         const idx = readU32(idxv.data);
         var ht = try self.heapType(arr._type);
         defer ht.deinit();
@@ -338,9 +391,9 @@ pub const VM = struct {
         return Value{ ._type = a.elem, .data = data, .defined = defined };
     }
 
-    fn opField(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const prod = try self.resolveNode(results, i, inst.arg0);
-        const idxv = try self.resolveNode(results, i, inst.arg1);
+    fn opField(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const prod = try self.resolve(rf, i, inst.arg0, effects);
+        const idxv = try self.resolve(rf, i, inst.arg1, effects);
         const idx = readU32(idxv.data);
         var ht = try self.heapType(prod._type);
         defer ht.deinit();
@@ -362,20 +415,53 @@ pub const VM = struct {
     }
 
     /// COND(gate, x) evaluates to x, but only *defined* when gate is true.
-    /// COND_NOT(gate, x) is defined only when gate is false. The value is
-    /// conditionally defined, not zero-filled.
-    fn opCond(self: *VM, results: []Value, i: usize, inst: anytype, not: bool) !Value {
-        const gate = try self.resolveNode(results, i, inst.arg0);
-        const x = try self.resolveNode(results, i, inst.arg1);
+    /// COND_NOT(gate, x) is defined only when gate is false. When the gate
+    /// makes the arm undefined, x is evaluated with effects disabled (so a
+    /// recursion or other effect in the dead arm does not run) and only its
+    /// cell shape is used.
+    fn opCond(self: *VM, rf: *Frame, i: usize, inst: anytype, not: bool, effects: bool) !Value {
+        const gate = try self.resolve(rf, i, inst.arg0, effects);
         const g = readU32(gate.data) & 1;
         const on = if (not) g == 0 else g == 1;
+        const arm_effects = if (on) effects else false;
+        const x = try self.resolve(rf, i, inst.arg1, arm_effects);
         const defined = try self.allDefined(x, on);
         return Value{ ._type = x._type, .data = x.data, .defined = defined };
     }
 
-    fn opListSlot(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const l = try self.resolveNode(results, i, inst.arg0);
-        const slotv = try self.resolveNode(results, i, inst.arg1);
+    /// APPLY applies a Proc to its input, exactly as the top-level apply does.
+    /// In a dead arm (effects off) the apply is not executed: a type
+    /// placeholder of the proc's output type is returned instead. A
+    /// self-application carries only a marker descriptor (the current
+    /// proc's SELF), so a recursion in a dead arm is shaped by its input type,
+    /// which recursion contracts preserve.
+    fn opApply(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const proc_val = try self.resolve(rf, i, inst.arg0, effects);
+        if (proc_val._type.type2.code != .PROC) return error.TypeMismatch;
+        if (!effects) {
+            if (proc_val._type.ref.cid == 0) {
+                // `SELF` carries only a marker descriptor; shape the dead
+                // recursion by its input's type.
+                const input_val = try self.resolve(rf, i, inst.arg1, false);
+                return self.zeroValue(input_val._type);
+            }
+            var ht = try self.heapType(proc_val._type);
+            defer ht.deinit();
+            return self.zeroValue(ht.x.proc.out);
+        }
+        const proc = decodeProc(proc_val);
+        const input_val = try self.resolve(rf, i, inst.arg1, effects);
+
+        const input_cid = try self.postData(input_val.data);
+        const input_any_val = myc.AnyValue{ ._type = input_val._type, .ref = .{ .cid = input_cid } };
+
+        const res_any = try self._apply(proc, input_any_val);
+        return self.loadAnyValue(res_any);
+    }
+
+    fn opListSlot(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const l = try self.resolve(rf, i, inst.arg0, effects);
+        const slotv = try self.resolve(rf, i, inst.arg1, effects);
         const slot = readU32(slotv.data);
         const list = decodeList(l.data);
         if (slot >= list.len) return error.IndexOutOfRange;
@@ -388,9 +474,9 @@ pub const VM = struct {
         return Value{ ._type = elem_ty, .data = data };
     }
 
-    fn opListAppend(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const l = try self.resolveNode(results, i, inst.arg0);
-        const x = try self.resolveNode(results, i, inst.arg1);
+    fn opListAppend(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const l = try self.resolve(rf, i, inst.arg0, effects);
+        const x = try self.resolve(rf, i, inst.arg1, effects);
         const list = decodeList(l.data);
         var ht = try self.heapType(l._type);
         defer ht.deinit();
@@ -409,8 +495,8 @@ pub const VM = struct {
         return Value{ ._type = l._type, .data = data };
     }
 
-    fn opListConcat(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const ls = try self.resolveNode(results, i, inst.arg0);
+    fn opListConcat(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const ls = try self.resolve(rf, i, inst.arg0, effects);
         var lht = try self.heapType(ls._type);
         defer lht.deinit();
         const arr = lht.x.array;
@@ -439,21 +525,21 @@ pub const VM = struct {
 
     /// EQ(a: T, b: T) evaluates to a Bit that is 1 if a and b are equal
     /// (content equality), else 0.
-    fn opEq(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const a = try self.resolveNode(results, i, inst.arg0);
-        const b = try self.resolveNode(results, i, inst.arg1);
+    fn opEq(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const a = try self.resolve(rf, i, inst.arg0, effects);
+        const b = try self.resolve(rf, i, inst.arg1, effects);
         const equal = a.data.len == b.data.len and std.mem.eql(u8, a.data, b.data);
         const buf = try self.aa().alloc(u8, 1);
         buf[0] = if (equal) 1 else 0;
-        return Value{ ._type = try self.bitType(), .data = buf };
+        return .{ ._type = try self.bitType(), .data = buf };
     }
 
     /// MUX(table: Array[T, 2^n], sel: Array[Bit, n]) evaluates to table[sel].
     /// The table has already been evaluated; this is a plain lookup and does
     /// not perform any conditional execution.
-    fn opMux(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const table = try self.resolveNode(results, i, inst.arg0);
-        const sel = try self.resolveNode(results, i, inst.arg1);
+    fn opMux(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const table = try self.resolve(rf, i, inst.arg0, effects);
+        const sel = try self.resolve(rf, i, inst.arg1, effects);
         const idx = readU32(sel.data);
         var ht = try self.heapType(table._type);
         defer ht.deinit();
@@ -461,19 +547,25 @@ pub const VM = struct {
         if (idx >= a.len) return error.IndexOutOfRange;
         const e = try self.bitSizeType(a.elem);
         const data = try self.sliceBits(table.data, idx * e, e);
-        return Value{ ._type = a.elem, .data = data };
+        return .{ ._type = a.elem, .data = data };
     }
 
     /// INTERACT(port, value) sends `value` to the host on `port` and
     /// evaluates to the response. The port must evaluate to a Port value
     /// (its 256-bit token is dispatched through the registered IOHandler);
-    /// the value is posted to the store and passed as an AnyValue.
-    fn opInteract(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
+    /// the value is posted to the store and passed as an AnyValue. In a dead
+    /// arm (effects off) the host is not contacted.
+    fn opInteract(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const handler = self.io_handler orelse return error.NoIOHandler;
-        const port_val = try self.resolveNode(results, i, inst.arg0);
-        const value_val = try self.resolveNode(results, i, inst.arg1);
+        const port_val = try self.resolve(rf, i, inst.arg0, effects);
         if (port_val._type.type2.code != .PORT) return error.TypeMismatch;
+        if (!effects) {
+            // A dead arm: skip the host; a zero AnyValue placeholder keeps the
+            // cell structurally sized and UNITE will not select it.
+            return self.zeroValue(myc.AnyType.comptimeInit(myc.AnyValue));
+        }
         if (port_val.data.len < 32) return error.InvalidDataLength;
+        const value_val = try self.resolve(rf, i, inst.arg1, effects);
 
         var port: myc.Port(void, void) = undefined;
         @memcpy(std.mem.asBytes(&port), port_val.data[0..32]);
@@ -486,34 +578,34 @@ pub const VM = struct {
     }
 
     /// POST(x: T) posts x's bytes to the store and evaluates to a Ref[T].
-    fn opPost(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const x = try self.resolveNode(results, i, inst.arg0);
+    fn opPost(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const x = try self.resolve(rf, i, inst.arg0, effects);
         const cid = try self.mem.rw().post(self.io, x.data);
         const ty = try self.refType(x._type);
         const data = try self.aa().alloc(u8, 32);
         @memcpy(data[0..32], std.mem.asBytes(&cid));
-        return Value{ ._type = ty, .data = data };
+        return .{ ._type = ty, .data = data };
     }
 
     /// LOAD(ref: Ref[T]) evaluates to the value referenced by ref.
-    fn opLoad(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const ref = try self.resolveNode(results, i, inst.arg0);
+    fn opLoad(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const ref = try self.resolve(rf, i, inst.arg0, effects);
         if (ref._type.type2.code != .REF) return error.TypeMismatch;
         var ht = try self.heapType(ref._type);
         defer ht.deinit();
         const elem_ty = ht.x.ref.elem;
         const cid = readCID(ref.data[0..32]);
         const blob = try self.readBlob(cid);
-        return Value{ ._type = elem_ty, .data = blob };
+        return .{ ._type = elem_ty, .data = blob };
     }
 
     // ------------------------------------------------------------------
     // I3 helpers
 
-    fn opProc(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const inv = try self.resolveNode(results, i, inst.arg0);
-        const outv = try self.resolveNode(results, i, inst.arg1);
-        const pv = try self.resolveNode(results, i, inst.arg2);
+    fn opProc(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const inv = try self.resolve(rf, i, inst.arg0, effects);
+        const outv = try self.resolve(rf, i, inst.arg1, effects);
+        const pv = try self.resolve(rf, i, inst.arg2, effects);
         const in_ty = try self.craftType(inv);
         const out_ty = try self.craftType(outv);
 
@@ -522,13 +614,13 @@ pub const VM = struct {
         @memcpy(buf[AT_BYTES..], anyTypeBytes(out_ty));
         const ref = try self.mem.rw().post(self.io, buf);
         const proc_ty: myc.AnyType = .{ .ref = .{ .cid = ref }, .type2 = SELF_PROC };
-        return Value{ ._type = proc_ty, .data = pv.data };
+        return .{ ._type = proc_ty, .data = pv.data };
     }
 
-    fn opSection(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const arr = try self.resolveNode(results, i, inst.arg0);
-        const start = readU32((try self.resolveNode(results, i, inst.arg1)).data);
-        const n = readU32((try self.resolveNode(results, i, inst.arg2)).data);
+    fn opSection(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const arr = try self.resolve(rf, i, inst.arg0, effects);
+        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
+        const n = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
         var ht = try self.heapType(arr._type);
         defer ht.deinit();
         const a = ht.x.array;
@@ -536,13 +628,13 @@ pub const VM = struct {
         const e = try self.bitSizeType(a.elem);
         const data = try self.sliceBits(arr.data, start * e, n * e);
         const ty = try self.arrayType(a.elem, n);
-        return Value{ ._type = ty, .data = data };
+        return .{ ._type = ty, .data = data };
     }
 
-    fn opListSection(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const l = try self.resolveNode(results, i, inst.arg0);
-        const start = readU32((try self.resolveNode(results, i, inst.arg1)).data);
-        const n = readU32((try self.resolveNode(results, i, inst.arg2)).data);
+    fn opListSection(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const l = try self.resolve(rf, i, inst.arg0, effects);
+        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
+        const n = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
         const list = decodeList(l.data);
         if (start + n > list.len) return error.OutOfRange;
         var ht = try self.heapType(l._type);
@@ -555,13 +647,13 @@ pub const VM = struct {
         writeBits(buf, 0, n * e, blob, start * e);
         const new_ref = try self.mem.rw().post(self.io, buf);
         const data = try self.makeListData(new_ref, n);
-        return Value{ ._type = l._type, .data = data };
+        return .{ ._type = l._type, .data = data };
     }
 
-    fn opSetSlot(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const arr = try self.resolveNode(results, i, inst.arg0);
-        const idx = readU32((try self.resolveNode(results, i, inst.arg1)).data);
-        const x = try self.resolveNode(results, i, inst.arg2);
+    fn opSetSlot(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const arr = try self.resolve(rf, i, inst.arg0, effects);
+        const idx = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
+        const x = try self.resolve(rf, i, inst.arg2, effects);
         var ht = try self.heapType(arr._type);
         defer ht.deinit();
         const a = ht.x.array;
@@ -573,13 +665,13 @@ pub const VM = struct {
         @memset(buf, 0);
         writeBits(buf, 0, total, arr.data, 0);
         writeBits(buf, idx * e, e, x.data, 0);
-        return Value{ ._type = arr._type, .data = buf };
+        return .{ ._type = arr._type, .data = buf };
     }
 
     /// IMM evaluates to a constant bit array of `inst.arg0` bits whose value
     /// is the little-endian immediate held in (arg1, arg2), low `width` bits.
-    fn opImm(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        _ = results;
+    fn opImm(self: *VM, rf: *Frame, i: usize, inst: anytype) !Value {
+        _ = rf;
         _ = i;
         const width: usize = inst.arg0;
         const imm: u16 = (@as(u16, inst.arg1)) | (@as(u16, inst.arg2) << 8);
@@ -591,7 +683,7 @@ pub const VM = struct {
             const bit: u16 = (imm >> @intCast(k)) & 1;
             buf[k / 8] |= @as(u8, @intCast(bit)) << @intCast(k % 8);
         }
-        return Value{ ._type = ty, .data = buf };
+        return .{ ._type = ty, .data = buf };
     }
 
     /// bitArrayType builds the type of an Array(Bit, n) scalar value.
@@ -599,10 +691,10 @@ pub const VM = struct {
         return self.arrayType(try self.bitType(), @intCast(n));
     }
 
-    fn opSetField(self: *VM, results: []Value, i: usize, inst: anytype) !Value {
-        const prod = try self.resolveNode(results, i, inst.arg0);
-        const idx = readU32((try self.resolveNode(results, i, inst.arg1)).data);
-        const x = try self.resolveNode(results, i, inst.arg2);
+    fn opSetField(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const prod = try self.resolve(rf, i, inst.arg0, effects);
+        const idx = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
+        const x = try self.resolve(rf, i, inst.arg2, effects);
         var ht = try self.heapType(prod._type);
         defer ht.deinit();
         const fields = ht.x.product;
@@ -620,7 +712,7 @@ pub const VM = struct {
         @memset(buf, 0);
         writeBits(buf, 0, total, prod.data, 0);
         writeBits(buf, off, sizes[idx], x.data, 0);
-        return Value{ ._type = prod._type, .data = buf };
+        return .{ ._type = prod._type, .data = buf };
     }
 
     // ------------------------------------------------------------------
@@ -634,13 +726,25 @@ pub const VM = struct {
 
     /// cellCount returns the number of top-level cells in `v`. An Array is a
     /// container (one cell per element) unless it is a bare n-bit scalar,
-    /// i.e. Array(Bit, n) — which is how all integers/bytes are encoded.
+    /// i.e. Array(Bit, n) — which is how all integers/bytes are encoded. A
+    /// Product contributes the sum of its fields' cells, so the per-cell
+    /// condition bitmaps threaded through nested concat chains stay aligned
+    /// with the elements they describe.
     fn cellCount(self: *VM, v: Value) !usize {
-        var ht = try self.heapType(v._type);
+        return self.cellCountAt(v._type);
+    }
+
+    /// cellCountAt is cellCount for a raw type descriptor.
+    fn cellCountAt(self: *VM, at: myc.AnyType) !usize {
+        var ht = try self.heapType(at);
         defer ht.deinit();
         return switch (ht.x) {
             .array => |a| if (isBitLeaf(a.elem)) 1 else a.len,
-            .product => |p| p.len,
+            .product => |p| blk: {
+                var total: usize = 0;
+                for (p) |f| total += try self.cellCountAt(f);
+                break :blk total;
+            },
             else => 1,
         };
     }
@@ -799,7 +903,7 @@ pub const VM = struct {
     fn bitConst(self: *VM, b: u1) !Value {
         const buf = try self.aa().alloc(u8, 1);
         buf[0] = b;
-        return Value{ ._type = try self.bitType(), .data = buf };
+        return .{ ._type = try self.bitType(), .data = buf };
     }
 
     /// packFields packs the semantic bits of `fields` back-to-back, matching
@@ -892,13 +996,6 @@ pub const VM = struct {
         const buf = try self.arena.allocator().alloc(u8, 4096);
         const data = self.loadData(any_val.ref.cid, buf) orelse return error.UnknownRef;
         return Value{ ._type = any_val._type, .data = data };
-    }
-
-    fn resolveNode(self: *VM, results: []Value, i: usize, arg: usize) !Value {
-        _ = self;
-        if (arg >= i) return error.InvalidNodeReference;
-        const target = i - 1 - arg;
-        return results[target];
     }
 };
 
