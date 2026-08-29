@@ -490,14 +490,67 @@ test "macro definition must take exactly two arguments" {
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
-test "def with a Port-typed value compiles" {
+test "def with a Struct type value compiles" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // A def whose value is a `(Port M S)` type reference: M and S are
-    // structural (opaque void in the lowered mycelium type).
-    const output = try compileSource(&d.store, &d.diags, "(def InputStream (Port Empty Byte))\n" ++
-        "(def InputStream2 (Port AnyValue AnyValue))\n");
+    // A Struct type def is a structural type alias, so it compiles and enters
+    // the namespace like any other type reference.
+    const output = try compileSource(&d.store, &d.diags, "(def Point (Struct {x: B8, y: B16}))\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed struct literal compiles order-independently" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The value names the fields out of declaration order; the compiler must
+    // reorder them by the StructDesc name->index map.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(#typed (Struct {x: B8, y: B16}) {y: 300, x: 7})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed struct literal names an unknown field" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(#typed (Struct {x: B8, y: B16}) {z: 7, y: 8})})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("struct literal names an undeclared field", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed struct literal duplicates a field" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(#typed (Struct {x: B8, y: B16}) {x: 7, x: 8})})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("struct literal names a field more than once", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed struct literal omits a field" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(#typed (Struct {x: B8, y: B16}) {x: 7})})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("struct literal must name every field exactly once", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "struct type alias resolves in typed" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A named Struct type, referenced through an alias, still resolves to the
+    // struct layout so the typed literal is name-checked and reordered.
+    const output = try compileSource(&d.store, &d.diags, "(def Point (Struct {x: B8, y: B16}))\n" ++
+        "(def P Point)\n" ++
+        "(def f \\{} X {(#typed P {y: 300, x: 7})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }

@@ -344,7 +344,10 @@ pub const VM = struct {
         const idx = readU32(idxv.data);
         var ht = try self.heapType(prod._type);
         defer ht.deinit();
-        const fields = ht.x.product;
+        const at: myc.AnyType = if (prod._type.type2.code == .DISTINCT) ht.x.distinct.base else prod._type;
+        var base = try self.heapType(at);
+        defer base.deinit();
+        const fields = base.x.product;
         if (idx >= fields.len) return error.FieldOutOfRange;
         const sizes = try self.aa().alloc(usize, fields.len);
         for (fields, 0..) |f, k| sizes[k] = try self.bitSizeType(f);

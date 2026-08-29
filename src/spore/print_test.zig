@@ -16,6 +16,7 @@ test "parse/print roundtrip table" {
         "#add",
         "#closure",
         "#proc",
+        "#Struct",
         "[]",
         "{}",
         "{a b}",

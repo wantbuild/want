@@ -35,6 +35,7 @@
 (def Product #Product)
 (def Sum #Sum)
 (def Distinct #Distinct)
+(def Struct #Struct)
 (def Bit #Bit)
 
 /// Lazy defines a Lazy type
@@ -50,6 +51,14 @@
 (def String (List Byte))
 (def Unit (Product))
 (def Empty (Sum))
+
+/// StructField names one field of a Struct: its name and its index within the
+/// underlying Product.
+(def StructField (Product String Byte))
+
+/// StructDesc records, in field order, each field's name and its index in the
+/// Struct's base Product type.
+(def StructDesc (List StructField))
 
 (def Maybe (#macro {elem} (Sum elem Unit)))
 

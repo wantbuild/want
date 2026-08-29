@@ -60,6 +60,7 @@ pub const ListType = types.List;
 pub const LazyType = types.Lazy;
 pub const ProcType = types.Proc;
 pub const PortType = types.Port;
+pub const DistinctType = types.Distinct;
 
 pub const Bit = values.Bit;
 pub const Array = values.Array;

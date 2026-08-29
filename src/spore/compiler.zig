@@ -63,6 +63,21 @@ pub const CompileError = ParseError || error{
     /// ExpectedLambdaValue is raised when a `#proc`/`#closure` directive is
     /// applied to something other than a lambda expression.
     ExpectedLambdaValue,
+    /// StructExpectedTable is raised when a Struct typed literal's value is
+    /// not a name-keyed Table.
+    StructExpectedTable,
+    /// StructArityMismatch is raised when a Struct literal names a different
+    /// number of fields than the struct declares.
+    StructArityMismatch,
+    /// StructUnknownField is raised when a Struct literal names a field the
+    /// struct does not declare.
+    StructUnknownField,
+    /// StructDuplicateField is raised when a Struct literal names a declared
+    /// field more than once.
+    StructDuplicateField,
+    /// StructTooManyFields is raised when a Struct declares more than 255
+    /// fields (the StructDesc index is a single byte).
+    StructTooManyFields,
 };
 
 pub const preamble = @embedFile("preamble.sp");
@@ -497,7 +512,8 @@ fn portType() myc.dyn.Type {
 const InvalidTypeExpr = error.InvalidTypeExpr;
 
 /// TypeName is the head of a type application SExpr: `(Product ...)`,
-/// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`.
+/// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`,
+/// `(Struct {name: T, ...})`.
 const TypeName = union(enum) {
     product,
     sum,
@@ -505,6 +521,7 @@ const TypeName = union(enum) {
     array,
     port,
     proc,
+    @"struct",
 };
 
 /// resolveTypeName maps a symbol to the type constructor it names, or null.
@@ -515,6 +532,7 @@ fn resolveTypeName(sym: []const u8) ?TypeName {
     if (std.mem.eql(u8, sym, "Array")) return .array;
     if (std.mem.eql(u8, sym, "Port")) return .port;
     if (std.mem.eql(u8, sym, "Proc")) return .proc;
+    if (std.mem.eql(u8, sym, "Struct")) return .@"struct";
     return null;
 }
 
@@ -560,10 +578,48 @@ fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.dyn.Type) !myc.AnyType {
         .proc => |p| myc.AnyType.init(myc.ProcType, io, wo, p),
         .product => |fields| structAnyType(io, wo, .product, fields),
         .sum => |fields| structAnyType(io, wo, .sum, fields),
+        .distinct => |d| try distinctAnyType(io, wo, d),
         .any_value => myc.AnyType.comptimeInit(myc.AnyValue),
         .any_type => myc.AnyType.comptimeInit(myc.AnyType),
         else => error.CannotInfer,
     };
+}
+
+const distinctTypeBytes = @bitSizeOf(myc.DistinctType) / 8;
+
+/// distinctAnyType posts a Distinct descriptor (base type plus StructDesc
+/// mark) and returns the AnyType for it. The descriptor is a plain blob
+/// posted directly, since types.post does not recognize Distinct.
+fn distinctAnyType(io: std.Io, wo: stores.WO, d: myc.DistinctType) !myc.AnyType {
+    const buf = try std.heap.page_allocator.alloc(u8, distinctTypeBytes);
+    defer std.heap.page_allocator.free(buf);
+    @memcpy(buf, std.mem.asBytes(&d)[0..distinctTypeBytes]);
+    const cid = try wo.post(io, buf);
+    return .{ .ref = .{ .cid = cid }, .type2 = myc.Type2.Distinct };
+}
+
+/// StructDescEntry is one row of a StructDesc: a field name and its index in
+/// the underlying Product. It mirrors the preamble's `(Product String Byte)`.
+const StructDescEntry = struct {
+    name: myc.String,
+    index: myc.Byte,
+};
+
+const StructDescM = myc.List(zmyc.typeOfMarshal(StructDescEntry));
+
+/// buildStructDesc marshals a layout's field names (in declaration order,
+/// paired with their indices) into the StructDesc mark value of a Struct's
+/// Distinct type.
+fn buildStructDesc(io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!myc.AnyValue {
+    const n = layout.fields.len;
+    if (n > 255) return error.StructTooManyFields;
+    const entries = try std.heap.page_allocator.alloc(StructDescEntry, n);
+    defer std.heap.page_allocator.free(entries);
+    for (layout.fields, 0..) |f, i| {
+        entries[i] = .{ .name = try myc.String.init(io, wo, f.name), .index = @intCast(i) };
+    }
+    const desc_value = try zmyc.marshal([]StructDescEntry, io, wo, entries[0..n]);
+    return myc.AnyValue.init(StructDescM, io, wo, desc_value);
 }
 
 /// byteType returns the mycelium type of a Byte (Array[Bit, 8]).
@@ -647,6 +703,80 @@ fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_i
     return error.InvalidTypeExpr;
 }
 
+/// StructLayoutField is one field of a Struct: its name (borrowed from the
+/// defining source) and its resolved static type.
+const StructLayoutField = struct {
+    name: []const u8,
+    ty: myc.dyn.Type,
+};
+
+/// StructLayout is the compile-time description of a `(Struct {name: T, ...})`
+/// type: its fields in declaration order. The mark's name->index map and the
+/// base product both derive from it.
+const StructLayout = struct {
+    fields: []const StructLayoutField,
+};
+
+const max_type_alias_depth = 32;
+
+/// resolveStructLayout resolves `node` (transitively, through type aliases)
+/// to a `Struct {name: T, ...}` layout, or returns null when `node` does not
+/// denote a Struct. The returned layout's slice is owned by `alloc`.
+fn resolveStructLayout(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!?StructLayout {
+    return resolveStructLayoutDepth(alloc, io, wo, ast_index, node, 0);
+}
+
+fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST, depth: usize) anyerror!?StructLayout {
+    if (depth >= max_type_alias_depth) return null;
+    switch (node.parsed) {
+        // A Symbol is a defined type: follow its `def` value.
+        .Symbol => |s| {
+            if (ast_index.get(s)) |def| {
+                return resolveStructLayoutDepth(alloc, io, wo, ast_index, def, depth + 1);
+            }
+            return null;
+        },
+        .SExpr => |children| {
+            if (children.len != 2) return null;
+            const head = switch (children[0].parsed) {
+                .Prim => |p| p == .Struct,
+                .Symbol => |s| std.mem.eql(u8, s, "Struct"),
+                else => false,
+            };
+            if (!head) return null;
+            const table = switch (children[1].parsed) {
+                .Table => |t| t,
+                else => return error.InvalidTypeExpr,
+            };
+            const fields = try alloc.alloc(StructLayoutField, table.len);
+            var i: usize = 0;
+            for (table) |pair| {
+                const nm = switch (pair.left.parsed) {
+                    .Symbol => |s| s,
+                    else => return error.InvalidTypeExpr,
+                };
+                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ast_index, pair.right) };
+                i += 1;
+            }
+            return .{ .fields = fields };
+        },
+        else => return null,
+    }
+}
+
+/// buildStructType resolves a Struct layout into its Distinct value: base is
+/// the product of the fields' types (in declaration order), mark is the
+/// StructDesc. The returned AnyType is the posted Distinct descriptor.
+fn buildStructType(io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
+    var fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    for (layout.fields, 0..) |f, i| fields[i] = try anyTypeFor(io, wo, f.ty);
+    const base = try structAnyType(io, wo, .product, fields);
+    const mark = try buildStructDesc(io, wo, layout);
+    const d = myc.DistinctType{ .base = base, .mark = mark };
+    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+}
+
 fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.dyn.Type {
     if (children.len == 0) return error.InvalidTypeExpr;
     const head_sym: ?[]const u8 = switch (children[0].parsed) {
@@ -688,6 +818,28 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
         },
         .port => {
             return portType();
+        },
+        .@"struct" => {
+            // A Struct's type expression is `(Struct {name: T, ...})`. The
+            // resolved type is a Distinct whose base is the product of the
+            // field types (in declaration order) and whose mark is the
+            // StructDesc: field name -> index.
+            if (children.len != 2) return error.InvalidTypeExpr;
+            const table = switch (children[1].parsed) {
+                .Table => |t| t,
+                else => return error.InvalidTypeExpr,
+            };
+            var fields = try allocator.alloc(StructLayoutField, table.len);
+            defer allocator.free(fields);
+            for (table, 0..) |pair, k| {
+                const nm = switch (pair.left.parsed) {
+                    .Symbol => |s| s,
+                    else => return error.InvalidTypeExpr,
+                };
+                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ast_index, pair.right) };
+            }
+            const built = try buildStructType(io, wo, .{ .fields = fields });
+            return .{ .distinct = built.d };
         },
         .proc => {
             return error.InvalidTypeExpr;
@@ -1608,6 +1760,55 @@ pub const Compiler = struct {
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .product = fields } }, expected, node);
     }
 
+    /// compileStructLiteral compiles a Struct typed literal: `(#typed (Struct
+    /// {name: T, ...}) {name: value, ...})`. The value is a name-keyed Table
+    /// matched order-independently against the struct's layout; each field is
+    /// compiled against its declared type, concat in declaration order, and
+    /// crafted with the Distinct descriptor whose mark records the name->index
+    /// mapping.
+    fn compileStructLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: StructLayout, expected: ?myc.dyn.Type) anyerror!Code {
+        const pairs = switch (value.parsed) {
+            .Table => |t| t,
+            else => return error.StructExpectedTable,
+        };
+        if (pairs.len != layout.fields.len) return error.StructArityMismatch;
+        if (pairs.len > MaxParams) return error.TooManyParameters;
+        // A struct must have at least one field to lower a literal.
+        if (layout.fields.len == 0) return error.StructArityMismatch;
+
+        // Match each field name to its index in the layout, order-independently.
+        var slots: [MaxParams]ast_mod.AST = undefined;
+        var filled: [MaxParams]bool = undefined;
+        @memset(&filled, false);
+        for (pairs) |pair| {
+            const nm = switch (pair.left.parsed) {
+                .Symbol => |s| s,
+                else => return error.StructExpectedTable,
+            };
+            var matched = false;
+            for (layout.fields, 0..) |f, k| {
+                if (std.mem.eql(u8, nm, f.name)) {
+                    if (filled[k]) return error.StructDuplicateField;
+                    slots[k] = pair.right;
+                    filled[k] = true;
+                    matched = true;
+                }
+            }
+            if (!matched) return error.StructUnknownField;
+        }
+
+        var bits = (try self.compileAST(io, wo, gen, scope, diags, slots[0], layout.fields[0].ty)).node;
+        for (1..layout.fields.len) |k| {
+            const field = try self.compileAST(io, wo, gen, scope, diags, slots[k], layout.fields[k].ty);
+            bits = try gen.pb.concat(bits, field.node);
+        }
+
+        const built = try buildStructType(io, wo, layout);
+        const type_node = try gen.addConst(tightBytes(myc.AnyType, &built.at), myc.AnyType.comptimeInit(myc.AnyType));
+        const crafted = try gen.pb.craft(type_node, bits);
+        return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
+    }
+
     /// compileSExpr lowers an SExpr: a primitive form at the head (`let`
     /// bindings, `match`, `cond`, `condNot`, `concat`, `unite`, `xor`), or a
     /// function application. Primitives are only handled at the head of an
@@ -1727,6 +1928,12 @@ pub const Compiler = struct {
                 // a type expression known at compile time.
                 .typed => {
                     if (children.len != 3) return error.UnsupportedBody;
+                    // A Struct type compiles its value as a name-keyed literal
+                    // matched order-independently against the struct layout.
+                    if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.asts, children[1])) |layout| {
+                        defer std.heap.page_allocator.free(layout.fields);
+                        return self.compileStructLiteral(io, wo, gen, scope, diags, children[2], layout, expected);
+                    }
                     const ty = try resolveType(std.heap.page_allocator, io, wo, gen.asts, children[1]);
                     const result = try self.compileAST(io, wo, gen, scope, diags, children[2], ty);
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
@@ -2145,6 +2352,18 @@ pub const Compiler = struct {
             .Array => |children| try self.encodeList(zctx, io, wo, children),
             .Product => |children| try self.encodeList(zctx, io, wo, children),
             .Body => |children| try self.encodeList(zctx, io, wo, children),
+            // A Table appears inside type expressions (e.g. `(Struct {x: B8})`);
+            // as a value it has no runtime meaning, so it is encoded flat: the
+            // pairs' keys and values as one list.
+            .Table => |pairs| blk: {
+                var items: std.ArrayList(myc.AnyValue) = .empty;
+                defer items.deinit(self.allocator);
+                for (pairs) |pair| {
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.left));
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.right));
+                }
+                break :blk zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
+            },
             .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
             else => error.UnsupportedExpr,
         };
@@ -2191,6 +2410,11 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.ExpectedMacroParams => "macro parameters must be a tuple of symbols",
         error.CannotCloseOver => "variable cannot be closed over at compile time",
         error.ExpectedLambdaValue => "expected a lambda",
+        error.StructExpectedTable => "a struct value must be a name-keyed table",
+        error.StructArityMismatch => "struct literal must name every field exactly once",
+        error.StructUnknownField => "struct literal names an undeclared field",
+        error.StructDuplicateField => "struct literal names a field more than once",
+        error.StructTooManyFields => "a struct can have at most 255 fields",
         else => @errorName(e),
     };
 }

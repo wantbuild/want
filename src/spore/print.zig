@@ -74,6 +74,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             .Product => try writer.writeAll("#Product"),
             .List => try writer.writeAll("#List"),
             .Distinct => try writer.writeAll("#Distinct"),
+            .Struct => try writer.writeAll("#Struct"),
             .Bit => try writer.writeAll("#Bit"),
             .Lazy => try writer.writeAll("#Lazy"),
             .Proc => try writer.writeAll("#Proc"),
