@@ -616,3 +616,13 @@ test "typed tagged union alias resolves in typed" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }
+
+test "call syntax on a list rejects assignment" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{l: (List Byte)} AnyValue {(l 0 7)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("lists support only access; slot assignment is array-only", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}

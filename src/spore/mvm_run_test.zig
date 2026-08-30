@@ -667,3 +667,62 @@ test "an array literal of bits crafts into Array[Bit, 8]" {
 
     try expectValue(&r, result, u8, @as(u8, 0b01010101));
 }
+
+test "call syntax accesses an array slot" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (xs i) accesses the i-th element of an Array[Bit, 8] parameter.
+    const proc_value = try r.compileSymbol("(def f \\{xs: (Array Bit 8), i: B8} AnyValue {(xs i)})\n", "f");
+
+    const InputT = myc.Product(&.{ u8, u8 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b1010), .@"1" = 1 } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u1, 1);
+}
+
+test "call syntax assigns an array slot" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (xs 2 1) evaluates to a copy of xs with bit 2 set.
+    const proc_value = try r.compileSymbol("(def g \\{xs: (Array Bit 8)} AnyValue {(xs 2 1)})\n", "g");
+
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 0b000));
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u8, @as(u8, 0b100));
+}
+
+test "array call assignment with a dynamic index" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(def h \\{xs: (Array Bit 8), i: B8, v: B1} AnyValue {(xs i v)})\n", "h");
+
+    const InputT = myc.Product(&.{ u8, u8, u1 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b10000000), .@"1" = 3, .@"2" = 1 } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u8, @as(u8, 0b10001000));
+}
+
+test "list call syntax accesses an element" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (l i) accesses the i-th Byte of a List[Byte].
+    const proc_value = try r.compileSymbol("(def k \\{l: (List Byte), i: B8} AnyValue {(l i)})\n", "k");
+
+    const items = [_]u8{ 10, 20, 30 };
+    const list = try myc.List(u8).init(r.io(), r.wo(), items[0..]);
+    const InputT = myc.Product(&.{ myc.List(u8), u8 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = list, .@"1" = 1 } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u8, @as(u8, 20));
+}

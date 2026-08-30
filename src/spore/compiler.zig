@@ -93,6 +93,10 @@ pub const CompileError = ParseError || error{
     /// UnionTooManyCases is raised when a TaggedUnion declares more than 255
     /// cases (the SumInfo index is a single byte).
     UnionTooManyCases,
+    /// ListSetUnsupported is raised when call-syntax assignment `(l i v)` is
+    /// used on a List: lists are immutable refs with no set lowering, so
+    /// only arrays support slot assignment.
+    ListSetUnsupported,
 };
 
 pub const preamble = @embedFile("preamble.sp");
@@ -616,7 +620,6 @@ fn distinctAnyType(io: std.Io, wo: stores.WO, d: myc.DistinctType) !myc.AnyType 
 }
 /// StructDescEntry is one row of a StructDesc: a field name and its index in
 /// the underlying Product. It mirrors the preamble's `(Product String Byte)`.
-
 const StructDescEntry = struct {
     name: myc.String,
     index: myc.Byte,
@@ -1075,17 +1078,54 @@ fn paramWidth(annot: ast_mod.AST) ?u16 {
 }
 
 /// boundParam builds the scope Code for a lambda parameter bound to `node`:
-/// when the parameter's type annotation declares a static `B<n>` width, the
-/// binding carries that width (and the Array[Bit, n] type) so later uses —
-/// e.g. a `#add` size check — can reason about it. Any other annotation leaves
-/// the binding untyped.
-fn boundParam(node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
+/// when the parameter's type annotation declares a static type the binding
+/// carries it, so later uses — a `#add` size check, or container call syntax
+/// `(xs i)` — can reason about it. `B<n>` annotations carry a bit width;
+/// Array/List annotations resolve to their container type. Any other (or
+/// unresolvable) annotation leaves the binding untyped.
+fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
     const bits = paramWidth(annot);
-    return .{
-        .node = node,
-        .bits = bits,
-        .ty = if (bits) |w| bitWidthTy(w) else null,
+    if (bits) |w| {
+        return .{ .node = node, .bits = w, .ty = bitWidthTy(w) };
+    }
+    // An Array/List annotation gives the binding a statically-known
+    // container type, enabling call-syntax slot access.
+    const ty = resolveType(alloc, io, wo, asts, annot) catch return .{ .node = node, .bits = null, .ty = null };
+    return switch (ty) {
+        .array, .list => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
+        else => .{ .node = node, .bits = null, .ty = null },
     };
+}
+
+/// dynTypeBits returns the statically-known bit width of a mycelium type:
+/// 1 for Bit and n for Array[Bit, n]; every other type has a runtime size
+/// and yields null.
+fn dynTypeBits(ty: myc.dyn.Type) ?u16 {
+    return switch (ty) {
+        .bit => 1,
+        .array => |a| blk: {
+            if (a.elem.type2.code != .BIT) break :blk null;
+            break :blk @intCast(a.len);
+        },
+        else => null,
+    };
+}
+
+/// dupDynType deep-copies a dynamic type into `alloc`, so a type loaded
+/// from a HeapType's arena (whose product/sum field slices live there)
+/// outlives the loader.
+fn dupDynType(alloc: std.mem.Allocator, ty: myc.dyn.Type) !myc.dyn.Type {
+    return switch (ty) {
+        .sum => |fs| .{ .sum = try dupAnyTypeSlice(alloc, fs) },
+        .product => |fs| .{ .product = try dupAnyTypeSlice(alloc, fs) },
+        else => ty,
+    };
+}
+
+fn dupAnyTypeSlice(alloc: std.mem.Allocator, fs: []align(1) const myc.AnyType) ![]align(1) myc.AnyType {
+    const out = try alloc.allocWithOptions(myc.AnyType, fs.len, std.mem.Alignment.@"1", null);
+    @memcpy(out, fs);
+    return out;
 }
 
 /// Scope is a compile-time symbol table threaded through body compilation.
@@ -1656,7 +1696,7 @@ pub const Compiler = struct {
                             in_prod
                         else
                             try pb.field(in_prod, try pb.imm(8, @intCast(k)));
-                        try scope.put(nm, boundParam(nd, pair.right));
+                        try scope.put(nm, boundParam(alloc, io, wo, asts, nd, pair.right));
                     }
                 }
             } else {
@@ -1670,7 +1710,7 @@ pub const Compiler = struct {
                         input_node
                     else
                         try pb.field(input_node, try pb.imm(8, @intCast(k)));
-                    try scope.put(nm, boundParam(nd, pair.right));
+                    try scope.put(nm, boundParam(alloc, io, wo, asts, nd, pair.right));
                 }
             }
         }
@@ -1863,8 +1903,17 @@ pub const Compiler = struct {
 
     /// craftUnitWrap crafts a value of static type T into a unit Product[T]
     /// or Array[T, 1] expected type, returning null when the expected type is
-    /// not a unit wrapper or T does not match the wrapped element type.
+    /// not a unit wrapper or T does not match the wrapped element type. It
+    /// also recognizes the bit-level equivalence of Bit and Array[Bit, 1]:
+    /// both are a single bit, and slot assignment only checks bit counts.
     fn craftUnitWrap(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: myc.dyn.Type, exp: myc.dyn.Type) anyerror!?Code {
+        // Bit <-> Array[Bit, 1] equivalence: a width-1 bit string and a Bit
+        // hold the same bit, so they check against each other unchanged.
+        const got_is_one_bit = std.meta.activeTag(got) == .bit or
+            (got == .array and got.array.elem.type2.code == .BIT and got.array.len == 1);
+        const exp_is_one_bit = std.meta.activeTag(exp) == .bit or
+            (exp == .array and exp.array.elem.type2.code == .BIT and exp.array.len == 1);
+        if (got_is_one_bit and exp_is_one_bit) return result;
         _ = self;
         const inner: myc.AnyType = switch (exp) {
             .product => |fs| if (fs.len != 1) return null else fs[0],
@@ -2020,7 +2069,7 @@ pub const Compiler = struct {
             bits = try gen.pb.concat(bits, field.node);
         }
 
-const built = try buildStructType(io, wo, layout);
+        const built = try buildStructType(io, wo, layout);
         const type_node = try gen.craftExemplar(io, wo, built.at);
         const crafted = try gen.pb.craft(type_node, bits);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
@@ -2454,15 +2503,22 @@ const built = try buildStructType(io, wo, layout);
     }
 
     /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
-    /// an input crafted as Product[Ctx, In] with Ctx implicitly empty. The
-    /// result is dynamic, so only an `any` expected type is provable.
+    /// an input crafted as Product[Ctx, In] with Ctx implicitly empty. When
+    /// the head resolves to an Array or List binding, the call is a container
+    /// access/assignment instead (see compileContainerCall). The result of a
+    /// Proc apply is dynamic, so only an `any` expected type is provable.
     fn compileApply(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
-        _ = .{ self, io, wo, node };
         // A macro call in expression position expands to its body, which is
         // then compiled normally (so nested macro calls and prim forms expand).
         if (try expandMacro(gen.alloc, gen.macros, node)) |expanded| {
             defer freeAST(gen.alloc, expanded);
             return self.compileAST(io, wo, gen, scope, diags, expanded, expected);
+        }
+        if (children.len >= 2 and children[0].parsed == .Symbol) {
+            const head_sym = children[0].parsed.Symbol;
+            if (scope.get(head_sym)) |callee_code| {
+                if (try self.compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
+            }
         }
         if (expected) |exp| {
             if (classifyExpected(exp) != .any) {
@@ -2506,6 +2562,58 @@ const built = try buildStructType(io, wo, layout);
 
         const callee_node = try gen.refConst(callee_v);
         return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = null };
+    }
+
+    /// compileContainerCall lowers call syntax on an Array- or List-typed
+    /// symbol: `(xs i)` accesses the i-th element, and `(xs i v)` — arrays
+    /// only — evaluates to a copy of `xs` with slot i set to v (a functional
+    /// update). The callee's container kind comes from its statically-known
+    /// binding type; a non-container callee returns null so the caller falls
+    /// back to Proc application. Access and assignment check the element
+    /// type at compile time when it is statically known, and the VM enforces
+    /// index bounds and bit widths at runtime.
+    fn compileContainerCall(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.dyn.Type) anyerror!?Code {
+        const cont = callee.ty orelse return null;
+        const elem_at: myc.AnyType = switch (cont) {
+            .array => |a| a.elem,
+            .list => |l| l.elem,
+            else => return null,
+        };
+        if (children.len < 2 or children.len > 3) return error.UnsupportedBody;
+
+        // Load the element type's structure to type the access result and
+        // to type-check the assigned value.
+        _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+        var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, elem_at) catch return error.CannotInfer;
+        // The element's dynamic structure may reference the HeapType's
+        // arena (product/sum field slices); copy it out so the returned
+        // Code outlives the loader.
+        const elem = try dupDynType(gen.alloc, elem_ht.x);
+        elem_ht.deinit();
+
+        const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+        if (children.len == 2) {
+            // Access: (xs i) => T.
+            const slot_node = switch (cont) {
+                .array => try gen.pb.slot(callee.node, idx.node),
+                .list => try gen.pb.listSlot(callee.node, idx.node),
+                else => unreachable,
+            };
+            const code = Code{ .node = slot_node, .bits = dynTypeBits(elem), .ty = elem };
+            return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
+        }
+        // Assignment: (xs i v) evaluates to a copy of the container with
+        // slot i set. Lists are immutable refs with no set lowering, so
+        // only arrays support it.
+        switch (cont) {
+            .array => {},
+            .list => return error.ListSetUnsupported,
+            else => unreachable,
+        }
+        const value = try self.compileAST(io, wo, gen, scope, diags, children[2], elem);
+        const updated = try gen.pb.setSlot(callee.node, idx.node, value.node);
+        const code = Code{ .node = updated, .bits = callee.bits, .ty = cont };
+        return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
     }
 
     /// resolveMain resolves the `(main ...)` argument (if any) and turns it
@@ -2724,6 +2832,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnionUnknownCase => "a tagged union literal names an undeclared case",
         error.UnionWidthUnknown => "tagged union cases must have statically-known widths",
         error.UnionTooManyCases => "a tagged union can have at most 255 cases",
+        error.ListSetUnsupported => "lists support only access; slot assignment is array-only",
         else => @errorName(e),
     };
 }
