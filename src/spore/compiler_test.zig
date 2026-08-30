@@ -554,3 +554,65 @@ test "struct type alias resolves in typed" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }
+
+test "def with a TaggedUnion type value compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def Shape (TaggedUnion {circle: B16, square: B32}))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed tagged union literal names an undeclared case" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(#typed (TaggedUnion {a: B8, b: B16}) {z: 7})})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a tagged union literal names an undeclared case", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed tagged union literal must name exactly one case" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Two named cases in the value is an error: a union literal selects one.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} () {(#typed (TaggedUnion {a: B8, b: B16}) {a: 7, b: 8})})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a tagged union literal must name exactly one case", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed tagged union with a non-table value is rejected" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} () {(#typed (TaggedUnion {a: B8}) 7)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a tagged union value must be a name-keyed table", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed tagged union rejects a case with no static width" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // String has no statically-known width, so its alignment is out of scope.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} () {(#typed (TaggedUnion {s: String}) {s: \"hi\"})})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("tagged union cases must have statically-known widths", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed tagged union alias resolves in typed" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def Shape (TaggedUnion {c: B8, s: B32}))\n" ++
+        "(def S Shape)\n" ++
+        "(def f \\{} () {(#typed S {c: 7})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
+}

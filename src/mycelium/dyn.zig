@@ -254,7 +254,14 @@ pub const Value = union(enum) {
             .lazy, .proc, .any_prog => |ap| try ap.sync(io, src, dst),
             .any_type => |at| try at.sync(io, alloc, src, dst),
             .any_value => |av| try av.sync(io, alloc, src, dst),
-            .prog, .distinct, .tree => @panic("TODO: dyn.Value.sync for this kind"),
+            // A Distinct value is a raw blob over its base type; whether it
+            // carries nested references is decided by the base type, which
+            // syncs itself (and is not declared to containRefs). For now the
+            // blob copies through.
+            .distinct => |p| {
+                _ = p;
+            },
+            .prog, .tree => @panic("TODO: dyn.Value.sync for this kind"),
         }
     }
 };
@@ -296,7 +303,7 @@ pub const HeapValue = struct {
                 _ = try s.get(io, av.ref.cid, &buf);
                 break :blk .{ .port = {} };
             },
-            .distinct => @panic("TODO: dyn.Value.init for distinct"),
+            .distinct => .{ .distinct = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
             .tree => @panic("TODO: dyn.Value.init for tree"),
             .any_prog => .{ .any_prog = try loadCID(values.AnyProg, io, s, av.ref.cid) },
             .any_type => .{ .any_type = try loadCID(values.AnyType, io, s, av.ref.cid) },

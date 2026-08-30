@@ -78,6 +78,21 @@ pub const CompileError = ParseError || error{
     /// StructTooManyFields is raised when a Struct declares more than 255
     /// fields (the StructDesc index is a single byte).
     StructTooManyFields,
+    /// UnionExpectedTable is raised when a TaggedUnion typed literal's value
+    /// is not a name-keyed Table.
+    UnionExpectedTable,
+    /// UnionNotSingleCase is raised when a TaggedUnion literal does not name
+    /// exactly one case.
+    UnionNotSingleCase,
+    /// UnionUnknownCase is raised when a TaggedUnion literal names a case the
+    /// union does not declare.
+    UnionUnknownCase,
+    /// UnionWidthUnknown is raised when a TaggedUnion case type has no
+    /// statically-known width, so its literal cannot be lowered.
+    UnionWidthUnknown,
+    /// UnionTooManyCases is raised when a TaggedUnion declares more than 255
+    /// cases (the SumInfo index is a single byte).
+    UnionTooManyCases,
 };
 
 pub const preamble = @embedFile("preamble.sp");
@@ -513,7 +528,7 @@ const InvalidTypeExpr = error.InvalidTypeExpr;
 
 /// TypeName is the head of a type application SExpr: `(Product ...)`,
 /// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`,
-/// `(Struct {name: T, ...})`.
+/// `(Struct {name: T, ...})`, `(TaggedUnion {name: T, ...})`.
 const TypeName = union(enum) {
     product,
     sum,
@@ -522,6 +537,7 @@ const TypeName = union(enum) {
     port,
     proc,
     @"struct",
+    @"union",
 };
 
 /// resolveTypeName maps a symbol to the type constructor it names, or null.
@@ -533,6 +549,7 @@ fn resolveTypeName(sym: []const u8) ?TypeName {
     if (std.mem.eql(u8, sym, "Port")) return .port;
     if (std.mem.eql(u8, sym, "Proc")) return .proc;
     if (std.mem.eql(u8, sym, "Struct")) return .@"struct";
+    if (std.mem.eql(u8, sym, "TaggedUnion")) return .@"union";
     return null;
 }
 
@@ -597,9 +614,9 @@ fn distinctAnyType(io: std.Io, wo: stores.WO, d: myc.DistinctType) !myc.AnyType 
     const cid = try wo.post(io, buf);
     return .{ .ref = .{ .cid = cid }, .type2 = myc.Type2.Distinct };
 }
-
 /// StructDescEntry is one row of a StructDesc: a field name and its index in
 /// the underlying Product. It mirrors the preamble's `(Product String Byte)`.
+
 const StructDescEntry = struct {
     name: myc.String,
     index: myc.Byte,
@@ -611,17 +628,27 @@ const StructDescM = myc.List(zmyc.typeOfMarshal(StructDescEntry));
 /// paired with their indices) into the StructDesc mark value of a Struct's
 /// Distinct type.
 fn buildStructDesc(io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!myc.AnyValue {
-    const n = layout.fields.len;
-    if (n > 255) return error.StructTooManyFields;
+    return buildNameIndexDesc(io, wo, layout.fields, error.StructTooManyFields);
+}
+
+/// buildSumInfo marshals a union layout's case names (in declaration order,
+/// paired with their indices) into the SumInfo mark value of a TaggedUnion's
+/// Distinct type.
+fn buildSumInfo(io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!myc.AnyValue {
+    return buildNameIndexDesc(io, wo, layout.fields, error.UnionTooManyCases);
+}
+
+fn buildNameIndexDesc(io: std.Io, wo: stores.WO, fields: []const StructLayoutField, too_many: anyerror) anyerror!myc.AnyValue {
+    const n = fields.len;
+    if (n > 255) return too_many;
     const entries = try std.heap.page_allocator.alloc(StructDescEntry, n);
     defer std.heap.page_allocator.free(entries);
-    for (layout.fields, 0..) |f, i| {
+    for (fields, 0..) |f, i| {
         entries[i] = .{ .name = try myc.String.init(io, wo, f.name), .index = @intCast(i) };
     }
     const desc_value = try zmyc.marshal([]StructDescEntry, io, wo, entries[0..n]);
     return myc.AnyValue.init(StructDescM, io, wo, desc_value);
 }
-
 /// byteType returns the mycelium type of a Byte (Array[Bit, 8]).
 fn byteType() myc.dyn.Type {
     return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = 8 } };
@@ -777,6 +804,99 @@ fn buildStructType(io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!str
     return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
 }
 
+/// UnionLayout is the compile-time description of a `(TaggedUnion {name: T,
+/// ...})` type: its cases in declaration order. The mark's name->index map
+/// and the base Sum both derive from it.
+const UnionLayout = struct {
+    fields: []const StructLayoutField,
+};
+
+/// resolveUnionLayout resolves `node` (transitively, through type aliases)
+/// to a `TaggedUnion {name: T, ...}` layout, or returns null when `node`
+/// does not denote a TaggedUnion. The returned layout's slice is owned by
+/// `alloc`.
+fn resolveUnionLayout(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!?UnionLayout {
+    return resolveUnionLayoutDepth(alloc, io, wo, ast_index, node, 0);
+}
+
+fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST, depth: usize) anyerror!?UnionLayout {
+    if (depth >= max_type_alias_depth) return null;
+    switch (node.parsed) {
+        // A Symbol is a defined type: follow its `def` value.
+        .Symbol => |s| {
+            if (ast_index.get(s)) |def| {
+                return resolveUnionLayoutDepth(alloc, io, wo, ast_index, def, depth + 1);
+            }
+            return null;
+        },
+        .SExpr => |children| {
+            if (children.len != 2) return null;
+            const head = switch (children[0].parsed) {
+                .Prim => |p| p == .TaggedUnion,
+                .Symbol => |s| std.mem.eql(u8, s, "TaggedUnion"),
+                else => false,
+            };
+            if (!head) return null;
+            const table = switch (children[1].parsed) {
+                .Table => |t| t,
+                else => return error.InvalidTypeExpr,
+            };
+            const fields = try alloc.alloc(StructLayoutField, table.len);
+            var i: usize = 0;
+            for (table) |pair| {
+                const nm = switch (pair.left.parsed) {
+                    .Symbol => |s| s,
+                    else => return error.InvalidTypeExpr,
+                };
+                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ast_index, pair.right) };
+                i += 1;
+            }
+            return .{ .fields = fields };
+        },
+        else => return null,
+    }
+}
+
+/// tagBits returns the number of tag bits a Sum over `n` fields needs: 0
+/// for a single case, else ceil(log2(n)).
+fn tagBits(n: usize) usize {
+    if (n <= 1) return 0;
+    var bits: usize = 1;
+    while ((@as(usize, 1) << @intCast(bits)) < n) bits += 1;
+    return bits;
+}
+
+/// buildUnionType resolves a TaggedUnion layout into its Distinct value: base
+/// is the Sum of the cases' types (in declaration order), mark is the
+/// SumInfo. The returned AnyType is the posted Distinct descriptor.
+fn buildUnionType(io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
+    var fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    for (layout.fields, 0..) |f, i| fields[i] = try anyTypeFor(io, wo, f.ty);
+    const base = try structAnyType(io, wo, .sum, fields);
+    const mark = try buildSumInfo(io, wo, layout);
+    const d = myc.DistinctType{ .base = base, .mark = mark };
+    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+}
+
+/// unionCaseBits returns the statically-known bit width (or null when
+/// dynamic) of a TaggedUnion case type's Sum slot. Spore's static type
+/// model tracks bit and Array(Bit, n) widths, plus Unit (an empty
+/// product, width 0). Any other case type (String, AnyValue, a
+/// Struct, a nested non-Unit product, ...) has a runtime-dependent
+/// alignment, which is out of scope for now.
+fn unionCaseBits(ty: myc.dyn.Type) ?usize {
+    return switch (ty) {
+        .bit => 1,
+        .array => |a| blk: {
+            if (a.elem.type2.code != .BIT) break :blk null;
+            break :blk @as(usize, @intCast(a.len));
+        },
+        .product => |fields| if (fields.len == 0) 0 else null,
+        else => null,
+    };
+}
+
 fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.dyn.Type {
     if (children.len == 0) return error.InvalidTypeExpr;
     const head_sym: ?[]const u8 = switch (children[0].parsed) {
@@ -839,6 +959,28 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
                 fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ast_index, pair.right) };
             }
             const built = try buildStructType(io, wo, .{ .fields = fields });
+            return .{ .distinct = built.d };
+        },
+        .@"union" => {
+            // A TaggedUnion's type expression is `(TaggedUnion {name: T, ...})`.
+            // The resolved type is a Distinct whose base is the Sum of the case
+            // types (in declaration order) and whose mark is the SumInfo:
+            // case name -> index.
+            if (children.len != 2) return error.InvalidTypeExpr;
+            const table = switch (children[1].parsed) {
+                .Table => |t| t,
+                else => return error.InvalidTypeExpr,
+            };
+            var fields = try allocator.alloc(StructLayoutField, table.len);
+            defer allocator.free(fields);
+            for (table, 0..) |pair, k| {
+                const nm = switch (pair.left.parsed) {
+                    .Symbol => |s| s,
+                    else => return error.InvalidTypeExpr,
+                };
+                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ast_index, pair.right) };
+            }
+            const built = try buildUnionType(io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
         },
         .proc => {
@@ -1818,7 +1960,67 @@ pub const Compiler = struct {
             bits = try gen.pb.concat(bits, field.node);
         }
 
-        const built = try buildStructType(io, wo, layout);
+const built = try buildStructType(io, wo, layout);
+        const type_node = try gen.addConst(tightBytes(myc.AnyType, &built.at), myc.AnyType.comptimeInit(myc.AnyType));
+        const crafted = try gen.pb.craft(type_node, bits);
+        return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
+    }
+
+    /// compileUnionLiteral compiles a TaggedUnion typed literal: `(#typed
+    /// (TaggedUnion {name: T, ...}) {name: value})`. The value is a
+    /// single-case, name-keyed Table; the name selects the active case. The
+    /// payload is compiled against that case's declared type; then the sum is
+    /// assembled as [payload zero-padded to the widest case][tag], and crafted
+    /// with the Distinct descriptor. Cases whose type has no statically-known
+    /// width (and thus no static alignment) are rejected, since struct/union
+    /// alignment is out of scope for now.
+    fn compileUnionLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: UnionLayout, expected: ?myc.dyn.Type) anyerror!Code {
+        const pairs = switch (value.parsed) {
+            .Table => |t| t,
+            else => return error.UnionExpectedTable,
+        };
+        if (pairs.len != 1) return error.UnionNotSingleCase;
+        if (pairs.len > MaxParams) return error.TooManyParameters;
+
+        // The single table key names the active case.
+        const nm = switch (pairs[0].left.parsed) {
+            .Symbol => |s| s,
+            else => return error.UnionExpectedTable,
+        };
+        var sel: usize = undefined;
+        var matched = false;
+        for (layout.fields, 0..) |f, k| {
+            if (std.mem.eql(u8, nm, f.name)) {
+                sel = k;
+                matched = true;
+            }
+        }
+        if (!matched) return error.UnionUnknownCase;
+
+        // Every case's width must be statically known to lay out the sum slot.
+        var max_bits: usize = 0;
+        for (layout.fields) |f| {
+            const w = unionCaseBits(f.ty) orelse return error.UnionWidthUnknown;
+            max_bits = @max(max_bits, w);
+        }
+
+        // Compile the payload against its declared case type. The emitted code's
+        // static width gives its slot width; pad to the widest case's slot.
+
+        const payload = try self.compileAST(io, wo, gen, scope, diags, pairs[0].right, layout.fields[sel].ty);
+        const w = payload.bits orelse return error.UnionWidthUnknown;
+        if (w > max_bits) return error.UnionWidthUnknown;
+
+        var bits = payload.node;
+        if (max_bits > w) {
+            bits = try gen.pb.concat(bits, try gen.pb.imm(@intCast(max_bits - w), 0));
+        }
+        const tb = tagBits(layout.fields.len);
+        if (tb > 0) {
+            bits = try gen.pb.concat(bits, try gen.pb.imm(@intCast(tb), @intCast(sel)));
+        }
+
+        const built = try buildUnionType(io, wo, layout);
         const type_node = try gen.addConst(tightBytes(myc.AnyType, &built.at), myc.AnyType.comptimeInit(myc.AnyType));
         const crafted = try gen.pb.craft(type_node, bits);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
@@ -1948,6 +2150,12 @@ pub const Compiler = struct {
                     if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.asts, children[1])) |layout| {
                         defer std.heap.page_allocator.free(layout.fields);
                         return self.compileStructLiteral(io, wo, gen, scope, diags, children[2], layout, expected);
+                    }
+                    // A TaggedUnion compiles its value as a single-case, name-keyed
+                    // literal (the name selects the active case).
+                    if (try resolveUnionLayout(std.heap.page_allocator, io, wo, gen.asts, children[1])) |layout| {
+                        defer std.heap.page_allocator.free(layout.fields);
+                        return self.compileUnionLiteral(io, wo, gen, scope, diags, children[2], layout, expected);
                     }
                     const ty = try resolveType(std.heap.page_allocator, io, wo, gen.asts, children[1]);
                     const result = try self.compileAST(io, wo, gen, scope, diags, children[2], ty);
@@ -2444,6 +2652,11 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.StructUnknownField => "struct literal names an undeclared field",
         error.StructDuplicateField => "struct literal names a field more than once",
         error.StructTooManyFields => "a struct can have at most 255 fields",
+        error.UnionExpectedTable => "a tagged union value must be a name-keyed table",
+        error.UnionNotSingleCase => "a tagged union literal must name exactly one case",
+        error.UnionUnknownCase => "a tagged union literal names an undeclared case",
+        error.UnionWidthUnknown => "tagged union cases must have statically-known widths",
+        error.UnionTooManyCases => "a tagged union can have at most 255 cases",
         else => @errorName(e),
     };
 }

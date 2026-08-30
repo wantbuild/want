@@ -17,6 +17,7 @@ test "parse/print roundtrip table" {
         "#closure",
         "#proc",
         "#Struct",
+        "#TaggedUnion",
         "[]",
         "{}",
         "{a b}",

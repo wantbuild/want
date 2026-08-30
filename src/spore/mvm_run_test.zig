@@ -581,3 +581,43 @@ test "a recursive countdown from 3 to 0 terminates" {
         try expectValue(&r, result, u8, @as(u8, 250));
     }
 }
+
+test "#typed builds a tagged union value from a single-case literal" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Construct {hi: 300} of (TaggedUnion {lo: B8, hi: B16}): payload 16 bits,
+    // 1 tag bit set to 1 => a 17-bit value whose payload is 300.
+    const proc_value = try r.compileSymbol("(def f \\{} (TaggedUnion {lo: B8, hi: B16}) {(#typed (TaggedUnion {lo: B8, hi: B16}) {hi: 300})})\n", "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    // The result is a Distinct carrying the union (Sum) base and the SumInfo
+    // mark; it must decode to payload 300 with tag 1.
+    try std.testing.expectEqual(.DISTINCT, result._type.type2.code);
+    const dbits = comptime @bitSizeOf(myc.DistinctType);
+    var dbytes: [(dbits / 8)]u8 = undefined;
+    _ = try r.ro().get(r.io(), result._type.ref.cid, &dbytes);
+    var d: myc.DistinctType = undefined;
+    @memcpy(std.mem.asBytes(&d)[0 .. dbits / 8], &dbytes);
+
+    var ht = try myc.dyn.HeapType.init(r.io(), std.testing.allocator, r.ro(), d.base);
+    defer ht.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ht.x.sum.len);
+
+    const total_bits = try ht.sizeOf(r.io(), std.testing.allocator, r.ro());
+    try std.testing.expectEqual(@as(usize, 17), total_bits);
+
+    var buf: [8]u8 = undefined;
+    const got = try r.ro().get(r.io(), result.ref.cid, &buf);
+    try std.testing.expectEqual(@as(usize, (17 + 7) / 8), got);
+
+    // Low 16 bits hold the payload (little-endian); bit 16 is the tag.
+    var payload: u16 = 0;
+    for (0..2) |k| payload |= @as(u16, buf[k]) << @intCast(8 * k);
+    try std.testing.expectEqual(@as(u16, 300), payload);
+    try std.testing.expectEqual(@as(u8, 1), (buf[2] >> 0) & 1);
+}

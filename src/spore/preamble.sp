@@ -36,6 +36,7 @@
 (def Sum #Sum)
 (def Distinct #Distinct)
 (def Struct #Struct)
+(def TaggedUnion #TaggedUnion)
 (def Bit #Bit)
 
 /// Lazy defines a Lazy type
@@ -59,6 +60,14 @@
 /// StructDesc records, in field order, each field's name and its index in the
 /// Struct's base Product type.
 (def StructDesc (List StructField))
+
+/// SumCase names one case of a TaggedUnion: its name and its index within the
+/// underlying Sum.
+(def SumCase (Product String Byte))
+
+/// SumInfo records, in case order, each case's name and its index in the
+/// TaggedUnion's base Sum type.
+(def SumInfo (List SumCase))
 
 (def Maybe (#macro {elem} (Sum elem Unit)))
 
