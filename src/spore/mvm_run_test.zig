@@ -673,10 +673,10 @@ test "call syntax accesses an array slot" {
     defer r.deinit();
 
     // (xs i) accesses the i-th element of an Array[Bit, 8] parameter.
-    const proc_value = try r.compileSymbol("(def f \\{xs: (Array Bit 8), i: B8} AnyValue {(xs i)})\n", "f");
+    const proc_value = try r.compileSymbol("(def f \\{xs: (Array Bit 8), i: B32} AnyValue {(xs i)})\n", "f");
 
-    const InputT = myc.Product(&.{ u8, u8 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b1010), .@"1" = 1 } };
+    const InputT = myc.Product(&.{ u8, u32 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b1010), .@"1" = @as(u32, 1) } };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
     const result = try r.runProcSync(proc_value, args);
 
@@ -700,10 +700,10 @@ test "array call assignment with a dynamic index" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol("(def h \\{xs: (Array Bit 8), i: B8, v: B1} AnyValue {(xs i v)})\n", "h");
+    const proc_value = try r.compileSymbol("(def h \\{xs: (Array Bit 8), i: B32, v: B1} AnyValue {(xs i v)})\n", "h");
 
-    const InputT = myc.Product(&.{ u8, u8, u1 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b10000000), .@"1" = 3, .@"2" = 1 } };
+    const InputT = myc.Product(&.{ u8, u32, u1 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b10000000), .@"1" = @as(u32, 3), .@"2" = 1 } };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
     const result = try r.runProcSync(proc_value, args);
 
@@ -715,14 +715,115 @@ test "list call syntax accesses an element" {
     defer r.deinit();
 
     // (l i) accesses the i-th Byte of a List[Byte].
-    const proc_value = try r.compileSymbol("(def k \\{l: (List Byte), i: B8} AnyValue {(l i)})\n", "k");
+    const proc_value = try r.compileSymbol("(def k \\{l: (List Byte), i: B32} AnyValue {(l i)})\n", "k");
 
     const items = [_]u8{ 10, 20, 30 };
     const list = try myc.List(u8).init(r.io(), r.wo(), items[0..]);
-    const InputT = myc.Product(&.{ myc.List(u8), u8 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = list, .@"1" = 1 } };
+    const InputT = myc.Product(&.{ myc.List(u8), u32 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = list, .@"1" = @as(u32, 1) } };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
     const result = try r.runProcSync(proc_value, args);
 
     try expectValue(&r, result, u8, @as(u8, 20));
+}
+
+test "call syntax accesses product fields by index" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (p idx) reads the idx-th field of a Product.
+    const proc_value = try r.compileSymbol("(def f \\{p: (Product {a: B8, b: B32})} AnyValue {(p 1)})\n", "f");
+
+    const InputT = myc.Product(&.{ u8, u32 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u32, 42);
+}
+
+test "call syntax accesses a sum case and returns WHICH" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (x idx) reads the idx-th case of a Sum (the mvm faults if the case is
+    // not active); (x) is WHICH — the active case index as a B32.
+    const src = "(def S (Sum B1 B8))\n" ++
+        "(def f \\{x: S} AnyValue {(x 1)})\n" ++
+        "(def g \\{x: S} AnyValue {(x)})\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const which_value = try r.compileSymbol(src, "g");
+
+    const SumT = myc.Sum(&.{ u1, u8 });
+    const sum_val: SumT = .{ .tag = 1, .data = 7 };
+    const args = try myc.AnyValue.init(SumT, r.io(), r.wo(), sum_val);
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, 7);
+
+    const which = try r.runProcSync(which_value, args);
+    try expectValue(&r, which, u32, 1);
+}
+
+test "call syntax accesses struct fields by name" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (x b) reads field b of a Struct.
+    const proc_value = try r.compileSymbol("(def S (Struct {a: B8, b: B32}))\n(def f \\{x: S} AnyValue {(x b)})\n", "f");
+
+    const InputT = myc.Product(&.{ u8, u32 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u32, 42);
+}
+
+test "a let-bound struct is accessed by field name" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(def f \\{} AnyValue {(let {s: (#typed (Struct {a: B8, b: B32}) {a: 1, b: 42})} (s b))})\n", "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u32, 42);
+}
+
+test "a let-bound tagged union is accessed by case name and WHICH" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const src = "(def U (TaggedUnion {n: B8, u: Unit}))\n" ++
+        "(def f \\{} AnyValue {(let {t: (#typed U {n: 42})} (t n))})\n" ++
+        "(def g \\{} AnyValue {(let {t: (#typed U {n: 42})} (t))})\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const which_value = try r.compileSymbol(src, "g");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, 42);
+
+    const which = try r.runProcSync(which_value, args);
+    try expectValue(&r, which, u32, 0);
+}
+
+test "a dynamic product index has a dynamic result" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(def f \\{p: (Product {a: B8, b: B32}), i: B32} AnyValue {(p i)})\n", "f");
+
+    const P = myc.Product(&.{ u8, u32 });
+    const InputT = myc.Product(&.{ P, u32 });
+    const arg_val: InputT = .{ .data = .{ .@"0" = P{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } }, .@"1" = 0 } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u8, 3);
 }

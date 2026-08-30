@@ -58,8 +58,9 @@ pub const I2 = packed struct(u30) {
         /// FIELD (product, u32) => field
         /// FIELD (sum, u32) => field
         FIELD,
-        /// WHICH (x: Sum[...]) Array[Bit, taglen(typeOf(x))]
-        /// WHICH returns which field of a Sum is set at runtime.
+        /// WHICH (x: Sum[...]) => B32
+        /// WHICH returns the index of the active case of a Sum as a 32-bit
+        /// (Array[Bit, 32]) value.
         WHICH,
         /// apply (proc, input) => output
         APPLY,
@@ -407,6 +408,14 @@ pub fn Builder(comptime cap: usize) type {
             const lo: u8 = @truncate(v);
             const hi: u8 = @truncate(v >> 8);
             self.emit(I{ .i3 = I3{ .op = .IMM, .arg0 = width, .arg1 = lo, .arg2 = hi } });
+            return self.n - 1;
+        }
+
+        /// which returns the index of the active case of a Sum value: the
+        /// tag bits read as a B32 (Array[Bit, 32]) value.
+        pub fn which(self: *@This(), x: Node) !Node {
+            const r_x = try self.rel8(x);
+            self.emit(I{ .i2 = I2{ .op = .WHICH, .arg0 = r_x, .arg1 = 0 } });
             return self.n - 1;
         }
 

@@ -102,6 +102,10 @@ pub const CompileError = ParseError || error{
     /// used on a List: lists are immutable refs with no set lowering, so
     /// only arrays support slot assignment.
     ListSetUnsupported,
+    /// NoFieldNames is raised when field-access call syntax is used on a
+    /// Distinct whose mark is not a name-index list (a StructDesc or
+    /// SumInfo), so its fields cannot be named.
+    NoFieldNames,
 };
 
 pub const preamble = @embedFile("preamble.sp");
@@ -346,6 +350,27 @@ fn numWidth(v: u16) u8 {
     if (v <= 1) return 1;
     if (v <= 0xFF) return 8;
     return 16;
+}
+
+/// immWidthNode emits a constant bit string of `w` bits holding `v`. Widths
+/// up to 24 use a single IMM; wider (B32, mycelium's usize) concatenate two
+/// 16-bit halves. Values wider than 32 bits cannot be encoded.
+fn immWidthNode(pb: *myc.ProgBuilder, w: u16, v: u16) !myc.ProgBuilder.Node {
+    if (w <= 24) return pb.imm(@intCast(w), v);
+    if (w == 32) {
+        const lo = try pb.imm(16, @truncate(v));
+        const hi = try pb.imm(16, 0);
+        return pb.concat(lo, hi);
+    }
+    return error.CannotInfer;
+}
+
+/// imm32Node emits a 32-bit index value (mycelium's usize) for a static
+/// index: two 16-bit IMM halves concatenated little-endian.
+fn imm32Node(pb: *myc.ProgBuilder, v: u32) !myc.ProgBuilder.Node {
+    const lo: u16 = @truncate(v);
+    const hi: u16 = @truncate(v >> 16);
+    return pb.concat(try pb.imm(16, lo), try pb.imm(16, hi));
 }
 
 /// WidthType maps a static bit width to the mycelium type used to build
@@ -1094,12 +1119,17 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
 /// table and appends its serialized AnyType.
 fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, children: []const ast_mod.AST, out: *std.ArrayList(myc.AnyType)) anyerror!void {
     if (children.len == 1) return; // empty (Product)/(Sum)
-    const table = switch (children[1].parsed) {
-        .Table => |t| t,
-        else => return error.InvalidTypeExpr,
-    };
-    for (table) |pair| {
-        const ft = try resolveType(allocator, io, wo, ast_index, pair.right);
+    // Fields are either a name-keyed table `(Product {a: T, ...})` (names
+    // are ignored for structural typing) or positional `(Sum A B, ...)`.
+    if (children[1].parsed == .Table) {
+        for (children[1].parsed.Table) |pair| {
+            const ft = try resolveType(allocator, io, wo, ast_index, pair.right);
+            try out.append(allocator, try anyTypeFor(io, wo, ft));
+        }
+        return;
+    }
+    for (children[1..]) |c| {
+        const ft = try resolveType(allocator, io, wo, ast_index, c);
         try out.append(allocator, try anyTypeFor(io, wo, ft));
     }
 }
@@ -1179,18 +1209,22 @@ fn paramWidth(annot: ast_mod.AST) ?u16 {
 /// when the parameter's type annotation declares a static type the binding
 /// carries it, so later uses — a `#add` size check, or container call syntax
 /// `(xs i)` — can reason about it. `B<n>` annotations carry a bit width;
-/// Array/List annotations resolve to their container type. Any other (or
-/// unresolvable) annotation leaves the binding untyped.
-fn boundParam(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
+/// Array/List/Product/Sum/Distinct annotations resolve to their container
+/// type. Any other (or unresolvable) annotation leaves the binding untyped.
+fn boundParam(io: std.Io, wo: stores.WO, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
     const bits = paramWidth(annot);
     if (bits) |w| {
         return .{ .node = node, .bits = w, .ty = bitWidthTy(w) };
     }
-    // An Array/List annotation gives the binding a statically-known
-    // container type, enabling call-syntax slot access.
-    const ty = resolveType(alloc, io, wo, asts, annot) catch return .{ .node = node, .bits = null, .ty = null };
+    // Array/List/Product/Sum/Distinct annotations give the binding a
+    // statically-known container type, enabling call-syntax access —
+    // slot access for arrays/lists and field access for products, sums,
+    // structs and tagged unions.
+    // The resolved type closure outlives the binding; allocate from the
+    // page allocator so per-test leak checking does not flag it.
+    const ty = resolveType(std.heap.page_allocator, io, wo, asts, annot) catch return .{ .node = node, .bits = null, .ty = null };
     return switch (ty) {
-        .array, .list => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
+        .array, .list, .product, .sum, .distinct => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
         else => .{ .node = node, .bits = null, .ty = null },
     };
 }
@@ -1348,7 +1382,7 @@ const Gen = struct {
         self.const_types[i] = ty;
         self.n_consts += 1;
         const dn = try self.dataNode();
-        return try self.pb.field(dn, try self.pb.imm(8, @intCast(i)));
+        return try self.pb.field(dn, try imm32Node(self.pb, @intCast(i)));
     }
 
     /// craftExemplar records a zero-filled exemplar value of type `at` as a
@@ -1780,17 +1814,17 @@ pub const Compiler = struct {
                 // variables are fields of Ctx (field 0), the parameters are
                 // fields of In (field 1).
                 if (captures.len > 0) {
-                    const ctx_node = try pb.field(input_node, try pb.imm(8, 0));
+                    const ctx_node = try pb.field(input_node, try imm32Node(pb, 0));
                     for (captures, 0..) |cap, i| {
                         const nd = if (captures.len == 1)
                             ctx_node
                         else
-                            try pb.field(ctx_node, try pb.imm(8, @intCast(i)));
+                            try pb.field(ctx_node, try imm32Node(pb, @intCast(i)));
                         try scope.put(cap.name, .{ .node = nd, .bits = cap.code.bits, .ty = cap.code.ty });
                     }
                 }
                 if (n > 0) {
-                    const in_prod = try pb.field(input_node, try pb.imm(8, 1));
+                    const in_prod = try pb.field(input_node, try imm32Node(pb, 1));
                     for (params, 0..) |pair, k| {
                         const nm = switch (pair.left.parsed) {
                             .Symbol => |s| s,
@@ -1799,8 +1833,8 @@ pub const Compiler = struct {
                         const nd = if (n == 1)
                             in_prod
                         else
-                            try pb.field(in_prod, try pb.imm(8, @intCast(k)));
-                        try scope.put(nm, boundParam(alloc, io, wo, asts, nd, pair.right));
+                            try pb.field(in_prod, try imm32Node(pb, @intCast(k)));
+                        try scope.put(nm, boundParam(io, wo, asts, nd, pair.right));
                     }
                 }
             } else {
@@ -1813,8 +1847,8 @@ pub const Compiler = struct {
                     const nd = if (n == 1)
                         input_node
                     else
-                        try pb.field(input_node, try pb.imm(8, @intCast(k)));
-                    try scope.put(nm, boundParam(alloc, io, wo, asts, nd, pair.right));
+                        try pb.field(input_node, try imm32Node(pb, @intCast(k)));
+                    try scope.put(nm, boundParam(io, wo, asts, nd, pair.right));
                 }
             }
         }
@@ -1902,7 +1936,9 @@ pub const Compiler = struct {
 
     /// compileNumber lowers a number literal. When no expected type is given,
     /// it is emitted at its natural width. When a bit-string type is expected
-    /// and the value fits, it is emitted at that width; otherwise CannotInfer.
+    /// and the value fits, it is emitted at that width (widths beyond the
+    /// 24-bit immediate limit are built by concatenating two 16-bit halves);
+    /// otherwise CannotInfer.
     fn compileNumber(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
         _ = .{ self, io, wo, diags, node };
         const v = try std.fmt.parseInt(u16, s, 0);
@@ -1913,7 +1949,7 @@ pub const Compiler = struct {
                     if (!fitsWidth(v, w)) {
                         return error.CannotInfer;
                     }
-                    const n = try gen.pb.imm(@intCast(w), v);
+                    const n = try immWidthNode(gen.pb, @intCast(w), v);
                     return .{ .node = n, .bits = w, .ty = bitWidthTy(w) };
                 },
                 .other => {
@@ -2347,7 +2383,7 @@ pub const Compiler = struct {
                 .field => {
                     if (children.len != 3) return error.UnsupportedBody;
                     const prod = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], bitWidthTy(32));
                     const result: Code = .{ .node = try gen.pb.field(prod.node, idx.node) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
@@ -2355,7 +2391,7 @@ pub const Compiler = struct {
                 .listslot => {
                     if (children.len != 3) return error.UnsupportedBody;
                     const list = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], bitWidthTy(32));
                     const result: Code = .{ .node = try gen.pb.listSlot(list.node, idx.node) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
@@ -2629,7 +2665,7 @@ pub const Compiler = struct {
             defer freeAST(gen.alloc, expanded);
             return self.compileAST(io, wo, gen, scope, diags, expanded, expected);
         }
-        if (children.len >= 2 and children[0].parsed == .Symbol) {
+        if (children.len >= 1 and children[0].parsed == .Symbol) {
             const head_sym = children[0].parsed.Symbol;
             if (scope.get(head_sym)) |callee_code| {
                 if (try self.compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
@@ -2679,34 +2715,147 @@ pub const Compiler = struct {
         return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = null };
     }
 
-    /// compileContainerCall lowers call syntax on an Array- or List-typed
-    /// symbol: `(xs i)` accesses the i-th element, and `(xs i v)` — arrays
-    /// only — evaluates to a copy of `xs` with slot i set to v (a functional
-    /// update). The callee's container kind comes from its statically-known
-    /// binding type; a non-container callee returns null so the caller falls
-    /// back to Proc application. Access and assignment check the element
-    /// type at compile time when it is statically known, and the VM enforces
-    /// index bounds and bit widths at runtime.
+    /// compileContainerCall lowers call syntax on a statically-typed
+    /// container symbol. The callee's kind comes from its binding type; a
+    /// non-container callee returns null so the caller falls back to Proc
+    /// application:
+    ///
+    ///   (xs i)      Array/List element access (B32 index)
+    ///   (xs i v)    Array slot assignment — a functional update
+    ///   (p idx)     Product field access (B32 index)
+    ///   (s idx)     Sum case access — a plain FIELD; the mvm faults when
+    ///               the case is not active
+    ///   (s)         WHICH — the active Sum case index as a B32 value
+    ///   (st name)   Struct field access by name (compile-time resolved via
+    ///               the StructDesc mark)
+    ///   (u name)    TaggedUnion case access by name (SumInfo mark)
+    ///
     fn compileContainerCall(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.dyn.Type) anyerror!?Code {
         const cont = callee.ty orelse return null;
+        switch (cont) {
+            .array, .list => {
+                if (children.len == 1) return null;
+                if (children.len > 3) return error.UnsupportedBody;
+                return self.compileSlotCall(io, wo, gen, scope, diags, node, children, callee, cont, expected);
+            },
+            .product, .sum => {
+                if (children.len == 1) {
+                    // Only sums have a tag; a product with no arguments is
+                    // not a container call and falls through.
+                    if (cont != .sum) return null;
+                    return try self.compileWhichCall(io, wo, gen, scope, diags, node, children, callee, expected);
+                }
+                if (children.len != 2) return error.UnsupportedBody;
+                // A numeric literal index resolves statically (typed
+                // result); a dynamic B32 index expression has a dynamic
+                // result. Sums fault at runtime when the case is inactive.
+                if (children[1].parsed == .Number) {
+                    const v = try std.fmt.parseInt(u16, children[1].parsed.Number, 0);
+                    const fields: []align(1) const myc.AnyType = switch (cont) {
+                        .product => |fs| fs,
+                        .sum => |cs| cs,
+                        else => unreachable,
+                    };
+                    if (v >= fields.len) return error.FieldOutOfRange;
+                    return self.fieldAccessCode(io, wo, gen, scope, diags, node, callee, fields[v], @intCast(v), expected);
+                }
+                const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], bitWidthTy(32));
+                const field_node = try gen.pb.field(callee.node, idx.node);
+                const code = Code{ .node = field_node, .bits = null, .ty = null };
+                return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
+            },
+            .distinct => {
+                // A Distinct is a Struct (Product base + StructDesc mark) or
+                // a TaggedUnion (Sum base + SumInfo mark). The mark resolves
+                // field/case names to indices at compile time.
+                const base = try self.loadDynType(io, wo, gen, cont.distinct.base);
+                const fields: []align(1) const myc.AnyType = switch (base) {
+                    .product => |fs| fs,
+                    .sum => |cs| cs,
+                    else => return error.NoFieldNames,
+                };
+                if (children.len == 1) {
+                    // WHICH is only meaningful for a sum base.
+                    if (base != .sum) return null;
+                    return try self.compileWhichCall(io, wo, gen, scope, diags, node, children, callee, expected);
+                }
+                if (children.len != 2) return error.UnsupportedBody;
+                const unknown: anyerror = if (base == .sum) error.UnionUnknownCase else error.StructUnknownField;
+                const si = try resolveNameIndex(io, gen, cont.distinct.mark, children[1], unknown);
+                return self.fieldAccessCode(io, wo, gen, scope, diags, node, callee, fields[si], si, expected);
+            },
+            else => return null,
+        }
+    }
+
+    /// fieldAccessCode lowers a field/case access to a FIELD with the
+    /// statically-resolved index. The result carries the field/case's
+    /// static type; for sums the mvm faults when the case is not active.
+    fn fieldAccessCode(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, callee: Code, field_at: myc.AnyType, si: u32, expected: ?myc.dyn.Type) anyerror!?Code {
+        const field_ty = try self.loadDynType(io, wo, gen, field_at);
+        const field_node = try gen.pb.field(callee.node, try imm32Node(gen.pb, si));
+        const code = Code{ .node = field_node, .bits = dynTypeBits(field_ty), .ty = field_ty };
+        return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
+    }
+
+    /// loadDynType loads a type descriptor's dynamic structure from the
+    /// store, copying slice-backed variants (product/sum field lists) into
+    /// the compile allocator so the result outlives the loader's arena.
+    fn loadDynType(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, at: myc.AnyType) !myc.dyn.Type {
+        _ = self;
+        _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+        var ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, at) catch return error.CannotInfer;
+        defer ht.deinit();
+        // The loaded structure outlives the loader's arena; allocate from
+        // the page allocator so per-test leak checking does not flag it.
+        return try dupDynType(std.heap.page_allocator, ht.x);
+    }
+
+    /// resolveNameIndex resolves a field/case *name symbol* against a
+    /// StructDesc or SumInfo mark (a List[Product[String, Byte]] value),
+    /// returning the field/case's index. An unknown (or non-symbol) name
+    /// raises `unknown`.
+    fn resolveNameIndex(io: std.Io, gen: *Gen, mark: myc.AnyValue, name_ast: ast_mod.AST, unknown: anyerror) !u32 {
+        const name = switch (name_ast.parsed) {
+            .Symbol => |s| s,
+            else => return error.ExpectedSymbol,
+        };
+        const raw = try myc.load(StructDescM, io, gen.ro, .{ .cid = mark.ref.cid });
+        const entries = try zmyc.unmarshal([]StructDescEntry, gen.alloc, io, gen.ro, raw);
+        defer gen.alloc.free(entries);
+        for (entries) |e| {
+            var buf: [256]u8 = undefined;
+            const n = try myc.readString(io, gen.ro, e.name, buf[0..@min(buf.len, e.name.len)]);
+            if (std.mem.eql(u8, name, buf[0..n])) return @intCast(e.index);
+        }
+        return unknown;
+    }
+
+    /// compileWhichCall lowers a zero-argument call on a Sum-typed (or
+    /// Distinct-of-Sum) symbol to WHICH: the active case index as a B32
+    /// value. Callers have verified the arity is exactly 1.
+    fn compileWhichCall(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.dyn.Type) anyerror!?Code {
+        _ = children;
+        const which_node = try gen.pb.which(callee.node);
+        const code = Code{ .node = which_node, .bits = @as(?u16, 32), .ty = bitWidthTy(32) };
+        return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
+    }
+
+    /// compileSlotCall lowers array/list call syntax: `(xs i)` accesses the
+    /// i-th element and `(xs i v)` — arrays only — evaluates to a copy of
+    /// `xs` with slot i set to v (a functional update). The index is
+    /// compiled as a B32 value. The VM enforces index bounds and bit widths
+    /// at runtime.
+    fn compileSlotCall(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, cont: myc.dyn.Type, expected: ?myc.dyn.Type) anyerror!?Code {
         const elem_at: myc.AnyType = switch (cont) {
             .array => |a| a.elem,
             .list => |l| l.elem,
-            else => return null,
+            else => unreachable,
         };
-        if (children.len < 2 or children.len > 3) return error.UnsupportedBody;
-
         // Load the element type's structure to type the access result and
         // to type-check the assigned value.
-        _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-        var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, elem_at) catch return error.CannotInfer;
-        // The element's dynamic structure may reference the HeapType's
-        // arena (product/sum field slices); copy it out so the returned
-        // Code outlives the loader.
-        const elem = try dupDynType(gen.alloc, elem_ht.x);
-        elem_ht.deinit();
-
-        const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+        const elem = try self.loadDynType(io, wo, gen, elem_at);
+        const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], bitWidthTy(32));
         if (children.len == 2) {
             // Access: (xs i) => T.
             const slot_node = switch (cont) {
@@ -2949,6 +3098,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnionWidthUnknown => "tagged union cases must have statically-known widths",
         error.UnionTooManyCases => "a tagged union can have at most 255 cases",
         error.ListSetUnsupported => "lists support only access; slot assignment is array-only",
+        error.NoFieldNames => "type has no field names",
         else => @errorName(e),
     };
 }

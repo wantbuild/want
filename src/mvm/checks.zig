@@ -8,6 +8,9 @@ pub const Context = struct {
     data: ?Type = null,
 };
 
+/// bit_type backs static B32 element pointers in result types (see WHICH).
+const bit_type: Type = .Bit;
+
 pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeInfo {
     const infos = try allocator.alloc(NodeInfo, prog.nodes.len);
     errdefer allocator.free(infos);
@@ -68,9 +71,9 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 },
                 .FIELD => blk: {
                     // The field index is dynamic so the element type is not
-                    // statically known; still require a Product operand.
+                    // statically known; still require a Product or Sum operand.
                     const t = try resolveType(infos, i, inst.arg0);
-                    if (t == .Product) break :blk Type.Opaque;
+                    if (t == .Product or t == .Sum) break :blk Type.Opaque;
                     return error.TypeMismatch;
                 },
                 .APPLY => blk: {
@@ -82,7 +85,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     }
                     return error.TypeMismatch;
                 },
-                .WHICH => unreachable,
+                .WHICH => Type{ .Array = .{ .elem = &bit_type, .n = 32 } }, // which -> B32
                 .ASK => Type.Opaque, // TODO: port effects
                 .DO => try resolveType(infos, i, inst.arg1), // do(effect, b) evaluates to b
                 .INTERACT => Type.Opaque, // result is the host's response, not statically known

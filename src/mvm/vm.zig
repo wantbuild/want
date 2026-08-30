@@ -245,7 +245,7 @@ pub const VM = struct {
                 .CONCAT => try self.opConcat(rf, i, inst, effects),
                 .SLOT => try self.opSlot(rf, i, inst, effects),
                 .FIELD => try self.opField(rf, i, inst, effects),
-                .WHICH => unreachable,
+                .WHICH => try self.opWhich(rf, i, inst, effects),
                 .APPLY => try self.opApply(rf, i, inst, effects),
                 .ASK => error.NotImplemented, // TODO: port effects
                 .DO => error.NotImplemented, // TODO: port effects
@@ -401,18 +401,62 @@ pub const VM = struct {
         const at: myc.AnyType = if (prod._type.type2.code == .DISTINCT) ht.x.distinct.base else prod._type;
         var base = try self.heapType(at);
         defer base.deinit();
-        const fields = base.x.product;
-        if (idx >= fields.len) return error.FieldOutOfRange;
-        const sizes = try self.aa().alloc(usize, fields.len);
-        for (fields, 0..) |f, k| sizes[k] = try self.bitSizeType(f);
-        const off: usize = blk: {
-            var o: usize = 0;
-            for (0..idx) |k| o += sizes[k];
-            break :blk o;
+        switch (base.x) {
+            .product => |fields| {
+                if (idx >= fields.len) return error.FieldOutOfRange;
+                const sizes = try self.aa().alloc(usize, fields.len);
+                for (fields, 0..) |f, k| sizes[k] = try self.bitSizeType(f);
+                const off: usize = blk: {
+                    var o: usize = 0;
+                    for (0..idx) |k| o += sizes[k];
+                    break :blk o;
+                };
+                const data = try self.sliceBits(prod.data, off, sizes[idx]);
+                const defined = try self.cellDefinedSingle(prod, idx);
+                return Value{ ._type = fields[idx], .data = data, .defined = defined };
+            },
+            .sum => |cases| {
+                if (idx >= cases.len) return error.FieldOutOfRange;
+                // A sum stores its active case as a tag in the value's tail
+                // bits. Reading a case that is not active is a fault.
+                const tag_bits = tagBits(cases.len);
+                if (tag_bits > 0) {
+                    const total = try self.bitSize(prod);
+                    const tag_data = try self.sliceBits(prod.data, total - tag_bits, tag_bits);
+                    if (readU32(tag_data) != idx) @panic("FIELD: sum field is not the active case");
+                }
+                const case_bits = try self.bitSizeType(cases[idx]);
+                const data = try self.sliceBits(prod.data, 0, case_bits);
+                const defined = try self.cellDefinedSingle(prod, 0);
+                return Value{ ._type = cases[idx], .data = data, .defined = defined };
+            },
+            else => return error.TypeMismatch,
+        }
+    }
+
+    /// opWhich returns the index of a Sum's active case as a B32
+    /// (Array[Bit, 32]) value: the tag bits zero-extended to 32 bits. A
+    /// single-case sum has no tag and evaluates to 0.
+    fn opWhich(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const v = try self.resolve(rf, i, inst.arg0, effects);
+        var ht = try self.heapType(v._type);
+        defer ht.deinit();
+        const at: myc.AnyType = if (v._type.type2.code == .DISTINCT) ht.x.distinct.base else v._type;
+        var base = try self.heapType(at);
+        defer base.deinit();
+        const cases = switch (base.x) {
+            .sum => |s| s,
+            else => return error.TypeMismatch,
         };
-        const data = try self.sliceBits(prod.data, off, sizes[idx]);
-        const defined = try self.cellDefinedSingle(prod, idx);
-        return Value{ ._type = fields[idx], .data = data, .defined = defined };
+        const tag_bits = tagBits(cases.len);
+        const buf = try self.aa().alloc(u8, 4);
+        @memset(buf, 0);
+        if (tag_bits > 0) {
+            const total = try self.bitSize(v);
+            const tag_data = try self.sliceBits(v.data, total - tag_bits, tag_bits);
+            @memcpy(buf[0..tag_data.len], tag_data);
+        }
+        return Value{ ._type = try self.arrayType(try self.bitType(), 32), .data = buf };
     }
 
     /// COND(gate, x) evaluates to x, but only *defined* when gate is true.
@@ -1046,6 +1090,15 @@ fn readU32(data: []const u8) u32 {
     const n = @min(4, data.len);
     for (0..n) |k| v |= @as(u32, data[k]) << @intCast(8 * k);
     return v;
+}
+
+/// tagBits returns the number of tag bits a Sum over `n` cases needs: 0 for
+/// a single case, else ceil(log2(n)).
+fn tagBits(n: usize) usize {
+    if (n <= 1) return 0;
+    var bits: usize = 1;
+    while ((@as(usize, 1) << @intCast(bits)) < n) bits += 1;
+    return bits;
 }
 
 fn readCID(data: []const u8) stores.CID {

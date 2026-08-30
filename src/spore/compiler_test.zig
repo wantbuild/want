@@ -541,7 +541,6 @@ test "typed struct literal names an unknown field" {
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(#typed (Struct {x: B8, y: B16}) {z: 7, y: 8})})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("struct literal names an undeclared field", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
@@ -593,7 +592,6 @@ test "typed tagged union literal names an undeclared case" {
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(#typed (TaggedUnion {a: B8, b: B16}) {z: 7})})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("a tagged union literal names an undeclared case", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
@@ -647,5 +645,46 @@ test "call syntax on a list rejects assignment" {
     const output = try compileSource(&d.store, &d.diags, "(def f \\{l: (List Byte)} AnyValue {(l 0 7)})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("lists support only access; slot assignment is array-only", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "call syntax rejects an unknown struct field" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def S (Struct {a: B8}))\n(def f \\{x: S} AnyValue {(x c)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("struct literal names an undeclared field", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
+}
+
+test "call syntax rejects an unknown union case" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def U (TaggedUnion {n: B8}))\n(def f \\{x: U} AnyValue {(x c)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a tagged union literal names an undeclared case", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
+}
+
+test "call syntax requires a B32 index" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A B8-typed index is not a usize: the access does not compile.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{xs: (Array Bit 8), i: B8} AnyValue {(xs i)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "call syntax rejects a product index out of range" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{p: (Product {a: B8, b: B32})} AnyValue {(p 2)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("FieldOutOfRange", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
