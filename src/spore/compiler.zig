@@ -25,6 +25,11 @@ pub const CompileError = ParseError || error{
     UnsortedFileSlice,
     UnsupportedBody,
     UnsupportedExpr,
+    /// UnknownPrim is raised when an AST `#name` token (at the head of an
+    /// SExpr or in a value position) names something that is not one of the
+    /// compiler's primitives. It is a semantic error, unlike a syntax error:
+    /// the parse accepts any `#name` and the compiler rejects unknown ones.
+    UnknownPrim,
     ExpectedSymbol,
     TooManyParameters,
     TooManyReferences,
@@ -420,10 +425,103 @@ const MacroDef = struct {
 /// source text (the preamble or a package file), so they are not owned.
 const MacroIndex = std.StringHashMap(MacroDef);
 
+/// Prim is the compiler's notion of a primitive. It is the closed set of
+/// primitives the compiler knows how to lower; AST `#name` tokens are just the
+/// name string, resolved to a Prim here (or rejected with UnknownPrim when the
+/// name is not a primitive).
+const Prim = enum {
+    eval,
+    apply,
+    let,
+    _const,
+    interact,
+    post,
+    load,
+    _proc,
+    closure,
+
+    def,
+    import,
+    main,
+    match,
+    cond,
+    condNot,
+    concat,
+    unite,
+    xor,
+    add,
+    eq,
+    field,
+    listslot,
+    typed,
+
+    Array,
+    Sum,
+    Product,
+    List,
+    Distinct,
+    Struct,
+    TaggedUnion,
+    Bit,
+    Lazy,
+    Proc,
+    Port,
+
+    lazy,
+    macro,
+};
+
+/// primFromName resolves a primitive's name (from an AST `#name` token) to
+/// the compiler's Prim, or null when the name is not a primitive.
+fn primFromName(name: []const u8) ?Prim {
+    const prims = .{
+        .{ "eval", Prim.eval },
+        .{ "apply", Prim.apply },
+        .{ "let", Prim.let },
+        .{ "const", Prim._const },
+        .{ "interact", Prim.interact },
+        .{ "post", Prim.post },
+        .{ "load", Prim.load },
+        .{ "proc", Prim._proc },
+        .{ "closure", Prim.closure },
+        .{ "def", Prim.def },
+        .{ "import", Prim.import },
+        .{ "main", Prim.main },
+        .{ "match", Prim.match },
+        .{ "cond", Prim.cond },
+        .{ "condNot", Prim.condNot },
+        .{ "concat", Prim.concat },
+        .{ "unite", Prim.unite },
+        .{ "xor", Prim.xor },
+        .{ "add", Prim.add },
+        .{ "eq", Prim.eq },
+        .{ "field", Prim.field },
+        .{ "listslot", Prim.listslot },
+        .{ "typed", Prim.typed },
+        .{ "Array", Prim.Array },
+        .{ "Sum", Prim.Sum },
+        .{ "Product", Prim.Product },
+        .{ "List", Prim.List },
+        .{ "Distinct", Prim.Distinct },
+        .{ "Struct", Prim.Struct },
+        .{ "TaggedUnion", Prim.TaggedUnion },
+        .{ "Bit", Prim.Bit },
+        .{ "Lazy", Prim.Lazy },
+        .{ "Proc", Prim.Proc },
+        .{ "Port", Prim.Port },
+        .{ "lazy", Prim.lazy },
+        .{ "macro", Prim.macro },
+    };
+    inline for (prims) |p| {
+        if (std.mem.eql(u8, name, p[0])) return p[1];
+    }
+    return null;
+}
+
 /// PrimTable maps a symbol's name to the primitive it resolves to, as
 /// declared by the preamble's `(def X #prim)` directives. The compiler uses it
 /// to resolve Symbols to primitives at compile time.
-const PrimTable = std.StringHashMap(ast_mod.AST.Prim);
+const PrimTable = std.StringHashMap(Prim);
 
 // ImportMap holds the Modules a single file imports from, keyed by package
 // path. Imports only pollute the namespace of the file that declares them.
@@ -769,7 +867,7 @@ fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO,
         .SExpr => |children| {
             if (children.len != 2) return null;
             const head = switch (children[0].parsed) {
-                .Prim => |p| p == .Struct,
+                .Prim => |p| primFromName(p) == .Struct,
                 .Symbol => |s| std.mem.eql(u8, s, "Struct"),
                 else => false,
             };
@@ -835,7 +933,7 @@ fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, 
         .SExpr => |children| {
             if (children.len != 2) return null;
             const head = switch (children[0].parsed) {
-                .Prim => |p| p == .TaggedUnion,
+                .Prim => |p| primFromName(p) == .TaggedUnion,
                 .Symbol => |s| std.mem.eql(u8, s, "TaggedUnion"),
                 else => false,
             };
@@ -1029,7 +1127,7 @@ fn retExpected(ret: ast_mod.AST) ?myc.dyn.Type {
         const children = ret.parsed.SExpr;
         if (children.len > 0) {
             const head = switch (children[0].parsed) {
-                .Prim => |p| p == .Port,
+                .Prim => |p| primFromName(p) == .Port,
                 .Symbol => |s| std.mem.eql(u8, s, "Port"),
                 else => false,
             };
@@ -1445,7 +1543,13 @@ pub const Compiler = struct {
                 // the head may be written `#def` or resolve to the
                 // `def` primitive via the preamble. Any other head is
                 // not a directive.
-                const prim = resolveHeadPrim(prim_table, children) orelse return error.UnknownDirective;
+                const prim = resolveHeadPrim(prim_table, children) orelse {
+                    // A `#name` head that resolves to no primitive names an
+                    // unknown primitive: a semantic error, not a directive
+                    // error. Any other unrecognized head is not a directive.
+                    if (children.len > 0 and children[0].parsed == .Prim) return error.UnknownPrim;
+                    return error.UnknownDirective;
+                };
                 switch (prim) {
                     .import => try self.resolveImports(io, wo, ro, imports, scope, children),
                     .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, def_arity, builtins, prim_table, macro_index, scope, children),
@@ -1521,9 +1625,9 @@ pub const Compiler = struct {
             // Only `def`/`const` directives declare primitives. `def` is the
             // one directive the compiler recognizes directly so the preamble
             // can bootstrap itself.
-            const head_prim: ?ast_mod.AST.Prim = switch (children[0].parsed) {
-                .Prim => |p| p,
-                .Symbol => |s| ast_mod.AST.primFromName(s),
+            const head_prim: ?Prim = switch (children[0].parsed) {
+                .Prim => |p| primFromName(p),
+                .Symbol => |s| primFromName(s),
                 else => null,
             };
             const hp = head_prim orelse continue;
@@ -1533,7 +1637,7 @@ pub const Compiler = struct {
                 else => continue,
             };
             const prim = switch (children[2].parsed) {
-                .Prim => |p| p,
+                .Prim => |p| primFromName(p) orelse continue,
                 else => continue,
             };
             try table.put(name, prim);
@@ -1556,9 +1660,9 @@ pub const Compiler = struct {
             if (node.parsed != .SExpr) continue;
             const children = node.parsed.SExpr;
             if (children.len < 3) continue;
-            const head_prim: ?ast_mod.AST.Prim = switch (children[0].parsed) {
-                .Prim => |p| p,
-                .Symbol => |s| ast_mod.AST.primFromName(s),
+            const head_prim: ?Prim = switch (children[0].parsed) {
+                .Prim => |p| primFromName(p),
+                .Symbol => |s| primFromName(s),
                 else => null,
             };
             const hp = head_prim orelse continue;
@@ -1571,7 +1675,7 @@ pub const Compiler = struct {
             // Only `(#macro ...)` values are macro definitions.
             const is_macro = switch (value.parsed) {
                 .SExpr => |c| c.len > 0 and switch (c[0].parsed) {
-                    .Prim => |p| p == .macro,
+                    .Prim => |p| primFromName(p) == .macro,
                     else => false,
                 },
                 else => false,
@@ -1787,6 +1891,11 @@ pub const Compiler = struct {
             .Array => |items| self.compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
             .Product => |items| self.compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
             .Table => |pairs| self.compileTableLiteral(io, wo, gen, scope, diags, node, pairs, expected),
+            // A bare `#name` in value position has no lowering of its own
+            // (primitives are only meaningful at the head of an SExpr). It is
+            // an unknown primitive unless it resolved at the head of an SExpr,
+            // which compileSExpr handles.
+            .Prim => error.UnknownPrim,
             else => error.UnsupportedExpr,
         };
     }
@@ -2362,6 +2471,12 @@ pub const Compiler = struct {
                 },
                 else => return error.UnsupportedBody,
             }
+        } else if (children.len > 0 and children[0].parsed == .Prim) {
+            // A `#name` head that resolves to no primitive names an unknown
+            // primitive. This is a semantic error: the parse accepts any
+            // `#name` token, and satisfying the name at compile time is the
+            // compiler's job.
+            return error.UnknownPrim;
         }
         return self.compileApply(io, wo, gen, scope, diags, node, children, expected);
     }
@@ -2806,6 +2921,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnsupportedExpr => "unsupported expression",
         error.UnsupportedBody => "unsupported expression form",
         error.UndefinedSymbol => "undefined symbol",
+        error.UnknownPrim => "no such primitive",
         error.UnknownDirective => "unknown directive",
         error.ExpectedDirective => "expected a directive",
         error.InvalidDirective => "invalid directive",
@@ -2877,11 +2993,12 @@ fn isProcInput(v: myc.AnyValue) bool {
 /// table. A primitive is only meaningful at the head of an SExpr; any other
 /// position is rejected by the caller. Returns null when the head is not a
 /// primitive (e.g. a plain symbol or a literal), so the caller can fall back
-/// to function application.
-fn resolveHeadPrim(prim_table: *const PrimTable, children: []const ast_mod.AST) ?ast_mod.AST.Prim {
+/// to function application, or when a `#name` head names an unknown primitive,
+/// so the caller reports the semantic error.
+fn resolveHeadPrim(prim_table: *const PrimTable, children: []const ast_mod.AST) ?Prim {
     if (children.len == 0) return null;
     return switch (children[0].parsed) {
-        .Prim => |p| p,
+        .Prim => |p| primFromName(p),
         .Symbol => |s| prim_table.get(s),
         else => null,
     };
@@ -2890,7 +3007,7 @@ fn resolveHeadPrim(prim_table: *const PrimTable, children: []const ast_mod.AST) 
 fn isImport(nodes: []const ast_mod.AST) bool {
     if (nodes.len == 0) return false;
     return switch (nodes[0].parsed) {
-        .Prim => |p| p == .import,
+        .Prim => |p| primFromName(p) == .import,
         .Symbol => |s| std.mem.eql(u8, s, "import"),
         else => false,
     };

@@ -182,6 +182,29 @@ test "lambda let with an undefined symbol records a diag" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
+test "an unknown #prim at the head of an SExpr records a semantic diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(#bogus 42)})\n");
+
+    // `#bogus` parses fine; the compiler rejects it as a semantic error.
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("no such primitive", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "an unknown #prim directive records a semantic diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(#bogus 1 2)\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("no such primitive", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
 test "multi-error recovery collects independent failing defs" {
     var d = fresh();
     defer d.store.deinit();

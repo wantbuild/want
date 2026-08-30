@@ -65,96 +65,12 @@ pub const AST = struct {
     /// SExpr.
     pub const Lambda = []const AST;
 
-    pub const Prim = union(enum) {
-        eval,
-        apply,
-        let,
-        _const,
-        interact,
-        post,
-        load,
-        _proc,
-        closure,
-
-        def,
-        import,
-        main,
-        match,
-        cond,
-        condNot,
-        concat,
-        unite,
-        xor,
-        add,
-        eq,
-        field,
-        listslot,
-        typed,
-
-        Array,
-        Sum,
-        Product,
-        List,
-        Distinct,
-        Struct,
-        TaggedUnion,
-        Bit,
-        Lazy,
-        Proc,
-        Port,
-
-        lazy,
-        macro,
-    };
-
-    /// primFromName resolves a symbol's text to its primitive, or null when
-    /// the name is not a primitive. It is the single name->Prim mapping used
-    /// both by the parser (for `#name` tokens) and by the compiler (to resolve
-    /// Symbols to primitives at compile time).
-    pub fn primFromName(name: []const u8) ?Prim {
-        const prims = .{
-            .{ "eval", Prim.eval },
-            .{ "apply", Prim.apply },
-            .{ "let", Prim.let },
-            .{ "const", Prim._const },
-            .{ "interact", Prim.interact },
-            .{ "post", Prim.post },
-            .{ "load", Prim.load },
-            .{ "proc", Prim._proc },
-            .{ "closure", Prim.closure },
-            .{ "def", Prim.def },
-            .{ "import", Prim.import },
-            .{ "main", Prim.main },
-            .{ "match", Prim.match },
-            .{ "cond", Prim.cond },
-            .{ "condNot", Prim.condNot },
-            .{ "concat", Prim.concat },
-            .{ "unite", Prim.unite },
-            .{ "xor", Prim.xor },
-            .{ "add", Prim.add },
-            .{ "eq", Prim.eq },
-            .{ "field", Prim.field },
-            .{ "listslot", Prim.listslot },
-            .{ "typed", Prim.typed },
-            .{ "Array", Prim.Array },
-            .{ "Sum", Prim.Sum },
-            .{ "Product", Prim.Product },
-            .{ "List", Prim.List },
-            .{ "Distinct", Prim.Distinct },
-            .{ "Struct", Prim.Struct },
-            .{ "TaggedUnion", Prim.TaggedUnion },
-            .{ "Bit", Prim.Bit },
-            .{ "Lazy", Prim.Lazy },
-            .{ "Proc", Prim.Proc },
-            .{ "Port", Prim.Port },
-            .{ "lazy", Prim.lazy },
-            .{ "macro", Prim.macro },
-        };
-        inline for (prims) |p| {
-            if (std.mem.eql(u8, name, p[0])) return p[1];
-        }
-        return null;
-    }
+    /// Prim is a `#name` primitive token: a slice into source carrying the
+    /// primitive's name. The AST makes no judgement about whether the name
+    /// denotes a real primitive; that is a semantic concern (the compiler
+    /// resolves names to its own Prim enum), so an unknown `#name` parses
+    /// fine and fails only when it is compiled.
+    pub const Prim = []const u8;
 
     pub fn deinit(self: *AST, allocator: std.mem.Allocator) void {
         switch (self.parsed) {

@@ -9,7 +9,6 @@ pub const ParseError = std.mem.Allocator.Error || error{
     UnexpectedToken,
     ExpectedSymbol,
     InvalidSymbol,
-    UnknownPrim,
     ExpectedPrim,
     ExpectedString,
     ExpectedLambda,
@@ -435,7 +434,7 @@ pub const Parser = struct {
         return try consumeSymbol(source, index);
     }
 
-    fn parsePrim(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.Prim {
+    fn parsePrim(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError![]const u8 {
         _ = self;
         _ = diags;
         if (index.* >= source.len or source[index.*] != '#') return error.ExpectedPrim;
@@ -452,8 +451,10 @@ pub const Parser = struct {
             return error.InvalidSymbol;
         }
 
-        const prim_symbol = source[prim_start..index.*];
-        return ast.AST.primFromName(prim_symbol) orelse error.UnknownPrim;
+        // The primitive is stored by name only: whether it denotes a real
+        // primitive is a semantic concern of the compiler, not the parse, so
+        // any symbol name is accepted here.
+        return source[prim_start..index.*];
     }
 
     /// parseLambda reads a `\` token followed by three nodes: the arguments
@@ -623,7 +624,6 @@ pub const Parser = struct {
             error.UnexpectedToken => "unexpected token",
             error.ExpectedSymbol => "expected a symbol",
             error.InvalidSymbol => "invalid symbol",
-            error.UnknownPrim => "unknown primitive",
             error.ExpectedPrim => "expected a primitive",
             error.InvalidRefLength => "invalid ref: expected 64 hex digits",
             error.InvalidRef => "invalid ref",
