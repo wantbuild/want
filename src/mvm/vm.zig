@@ -359,13 +359,14 @@ pub const VM = struct {
     // I2 helpers
 
     fn opCraft(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        // arg0 is a node of the target type T itself (statically known);
+        // its value carries the type descriptor.
         const t = try self.resolve(rf, i, inst.arg0, effects);
         const v = try self.resolve(rf, i, inst.arg1, effects);
-        const ty = try self.craftType(t);
-        const want = try self.bitSizeType(ty);
+        const want = try self.bitSizeType(t._type);
         const have = try self.bitSize(v);
         if (want != have) return error.BitLengthMismatch;
-        return Value{ ._type = ty, .data = v.data, .defined = v.defined };
+        return Value{ ._type = t._type, .data = v.data, .defined = v.defined };
     }
 
     fn opConcat(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {

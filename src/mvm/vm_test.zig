@@ -401,7 +401,9 @@ fn testCraft() !void {
     const in = try b.input();
     const dt = try b.data();
     _ = try b.craft(dt, in);
-    const data = try typeValue(&r, u16);
+    // The craft type operand is a node of the target type itself: a zero
+    // u16 exemplar. The DATA node's type (u16) is the crafted type.
+    const data = try myc.AnyValue.init(u16, std.testing.io, r.mem.wo(), @as(u16, 0));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const args = try myc.AnyValue.init(u16, std.testing.io, r.mem.wo(), @as(u16, 0x1234));

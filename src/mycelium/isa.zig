@@ -40,8 +40,10 @@ pub const I1 = packed struct(u30) {
 
 pub const I2 = packed struct(u30) {
     op: enum(u14) {
-        /// craft (T: type, value) => T
-        /// craft takes a type and value.  value must be the right number of bits for the type.
+        /// craft (t: T, value) => T
+        /// craft takes a node of the target type T itself (typically a
+        /// compile-time constant) and a value. The type is known statically
+        /// from arg0's type; value must be the right number of bits for T.
         CRAFT = 0,
         /// eq(a: T, b: T) => Bit
         /// evaluates to 1 if a and b are equal, else 0.

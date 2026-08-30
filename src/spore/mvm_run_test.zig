@@ -621,3 +621,49 @@ test "#typed builds a tagged union value from a single-case literal" {
     try std.testing.expectEqual(@as(u16, 300), payload);
     try std.testing.expectEqual(@as(u8, 1), (buf[2] >> 0) & 1);
 }
+
+test "a value is crafted into a unit product" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // A B8 value checked against a one-field Product[B8] type is crafted
+    // into the product.
+    const proc_value = try r.compileSymbol("(def B8 (Array Bit 8))\n(def f \\{x: B8} AnyValue {(#typed (Product {v: B8}) x)})\n", "f");
+
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
+    const result = try r.runProcSync(proc_value, args);
+
+    const P = myc.Product(&.{u8});
+    const want_val: P = .{ .data = .{ .@"0" = @as(u8, 7) } };
+    try expectValue(&r, result, P, want_val);
+}
+
+test "a value is crafted into a unit array" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // A B8 value checked against an Array[B8, 1] type is crafted into the
+    // single-cell array.
+    const proc_value = try r.compileSymbol("(def B8 (Array Bit 8))\n(def g \\{x: B8} AnyValue {(#typed (Array B8 1) x)})\n", "g");
+
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
+    const result = try r.runProcSync(proc_value, args);
+
+    const A = myc.Array(myc.Array(u1, 8), 1);
+    const want_val: A = .{ .slots = 0b00000111 };
+    try expectValue(&r, result, A, want_val);
+}
+
+test "an array literal of bits crafts into Array[Bit, 8]" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(def h \\{} AnyValue {(#typed (Array Bit 8) [1, 0, 1, 0, 1, 0, 1, 0])})\n", "h");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, u8, @as(u8, 0b01010101));
+}

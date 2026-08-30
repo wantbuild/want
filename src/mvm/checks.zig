@@ -59,7 +59,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 },
             },
             .i2 => |inst| switch (inst.op) {
-                .CRAFT => Type.Opaque, // result type is the type value of arg0, not statically known
+                .CRAFT => try resolveType(infos, i, inst.arg0), // result type is arg0's static type
                 .CONCAT => Type.Opaque, // product of [arg0, arg1]; fields are dynamic
                 .SLOT => blk: {
                     const t = try resolveType(infos, i, inst.arg0);

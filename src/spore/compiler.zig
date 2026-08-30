@@ -1159,6 +1159,9 @@ const Gen = struct {
     /// data and read back via the DATA node.
     data: ?myc.AnyValue = null,
     data_node: ?myc.ProgBuilder.Node = null,
+    /// ro reads type descriptors (posted to the store during compilation)
+    /// when sizing craft exemplars.
+    ro: stores.RO,
     /// const_bytes/const_types hold the raw value bytes and types of the
     /// compile-time constants a body references (string literals, type
     /// descriptors). They are packed into the program's data product so the
@@ -1167,8 +1170,8 @@ const Gen = struct {
     const_bytes: [MaxParams][]u8 = undefined,
     const_types: [MaxParams]myc.AnyType = undefined,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex) Gen {
-        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .macros = macros, .zctx = zctx, .asts = asts };
+    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
     }
 
     fn deinit(self: *Gen) void {
@@ -1210,6 +1213,26 @@ const Gen = struct {
         return try self.pb.field(dn, try self.pb.imm(8, @intCast(i)));
     }
 
+    /// craftExemplar records a zero-filled exemplar value of type `at` as a
+    /// compile-time constant and returns its node. CRAFT's type operand is a
+    /// node of the target type itself (its static type is the crafted type),
+    /// so the exemplar's value bits are all zero; only its type matters. The
+    /// recorded byte length must equal the type's runtime bit size in bytes,
+    /// since the VM slices constants out of the data product at descriptor
+    /// sizes.
+    fn craftExemplar(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.ProgBuilder.Node {
+        // Bit's descriptor is empty; post the empty blob so type-closure
+        // reads succeed for comptime-derived descriptors.
+        _ = try wo.post(io, &.{});
+        var ht = try myc.dyn.HeapType.init(io, self.alloc, self.ro, at);
+        defer ht.deinit();
+        const bits = try ht.sizeOf(io, self.alloc, self.ro);
+        const buf = try self.alloc.alloc(u8, (bits + 7) / 8);
+        defer self.alloc.free(buf);
+        @memset(buf, 0);
+        return self.addConst(buf, at);
+    }
+
     /// finalData builds the program's data value: the product of any recorded
     /// constants, else the single refConst value, else the empty product.
     fn finalData(self: *Gen, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO) !myc.AnyValue {
@@ -1246,6 +1269,9 @@ pub const Compiler = struct {
     parser: Parser,
     preamble: []const u8,
     import_source: ModuleImporter,
+    /// ro is the current compilation's read side of the store; Gen uses it
+    /// to size craft exemplars. Set at the start of compile/compileSnippet.
+    ro: stores.RO = undefined,
 
     pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, import_source: ModuleImporter) Self {
         return .{
@@ -1266,6 +1292,7 @@ pub const Compiler = struct {
     // into `diags`; a failed definition or directive is recorded and the rest
     // of the module still compiles.
     pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
+        self.ro = ro;
         // The package files must be sorted by name and each name must be a single
         // path element (no slashes), so the source Root stays flat.
         for (package, 0..) |file, i| {
@@ -1596,7 +1623,7 @@ pub const Compiler = struct {
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
         defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx, asts);
+        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx, asts, self.ro);
         defer gen.deinit();
 
         var scope = Scope.init(alloc, null);
@@ -1777,6 +1804,7 @@ pub const Compiler = struct {
         if (expected) |exp| {
             if (b.ty) |got| {
                 if (!typesMatch(got, exp)) {
+                    if (try self.craftUnitWrap(io, wo, gen, b, got, exp)) |wrapped| return wrapped;
                     return error.CannotInfer;
                 }
                 return b;
@@ -1817,9 +1845,10 @@ pub const Compiler = struct {
 
     /// conform checks a compiled Code against an expected type, returning the
     /// Code unchanged when no expected type is given, the Code when its static
-    /// type matches, or CannotInfer.
+    /// type matches, a value crafted into a unit Product[T] or Array[T, 1]
+    /// when the result's static type is T, or CannotInfer.
     fn conform(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.dyn.Type, node: ast_mod.AST) anyerror!Code {
-        _ = .{ self, io, wo, gen, scope, diags, node };
+        _ = .{ self, scope, diags, node };
         const exp = expected orelse return result;
         // An `any` expected type (AnyValue, AnyType, opaque) accepts any
         // statically-typed result; a concrete expected type (e.g. Array[Bit,
@@ -1827,8 +1856,32 @@ pub const Compiler = struct {
         if (classifyExpected(exp) == .any) return result;
         if (result.ty) |got| {
             if (typesMatch(got, exp)) return result;
+            if (try self.craftUnitWrap(io, wo, gen, result, got, exp)) |wrapped| return wrapped;
         }
         return error.CannotInfer;
+    }
+
+    /// craftUnitWrap crafts a value of static type T into a unit Product[T]
+    /// or Array[T, 1] expected type, returning null when the expected type is
+    /// not a unit wrapper or T does not match the wrapped element type.
+    fn craftUnitWrap(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: myc.dyn.Type, exp: myc.dyn.Type) anyerror!?Code {
+        _ = self;
+        const inner: myc.AnyType = switch (exp) {
+            .product => |fs| if (fs.len != 1) return null else fs[0],
+            .array => |a| if (a.len != 1) return null else a.elem,
+            else => return null,
+        };
+        // Load the inner leaf's dynamic structure to compare with the
+        // result's static type.
+        _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+        var ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, inner) catch return null;
+        defer ht.deinit();
+        if (!typesMatch(got, ht.x)) return null;
+
+        const unit_at = try anyTypeFor(io, wo, exp);
+        const exemplar = try gen.craftExemplar(io, wo, unit_at);
+        const crafted = try gen.pb.craft(exemplar, result.node);
+        return Code{ .node = crafted, .bits = result.bits, .ty = exp };
     }
 
     /// recordErr appends a Diagnostic describing a CompileError to `diags`,
@@ -1855,26 +1908,33 @@ pub const Compiler = struct {
         return self.conform(io, wo, gen, scope, diags, result, expected, node);
     }
 
-    /// compileListLiteral compiles a list literal of string elements into a
-    /// constant List(String) value.
+    /// compileListLiteral compiles an array literal `[a, b, ...]` against an
+    /// expected Array[T, n] type: each element is compiled against T, the
+    /// element nodes are concatenated, and the bits are crafted with the
+    /// array's type — the same lowering products use.
     fn compileListLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         if (items.len > MaxParams) return error.TooManyParameters;
-        var strs: [MaxParams]myc.String = undefined;
-        for (items, 0..) |it, i| {
-            switch (it.parsed) {
-                .String => |s| strs[i] = try myc.String.init(io, wo, s),
-                else => return error.UnsupportedExpr,
-            }
-        }
-        const list = try myc.List(myc.String).init(io, wo, strs[0..items.len]);
-        const byte_ty = try anyTypeFor(io, wo, byteType());
-        const string_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
-        const list_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = string_ty } });
-        const result = Code{
-            .node = try gen.addConst(tightBytes(myc.List(myc.String), &list), list_ty),
-            .ty = .{ .list = .{ .elem = string_ty } },
+        const exp = expected orelse return error.CannotInfer;
+        const arr = switch (exp) {
+            .array => |a| a,
+            else => return error.CannotInfer,
         };
-        return self.conform(io, wo, gen, scope, diags, result, expected, node);
+        if (items.len != arr.len) return error.CannotInfer;
+        // Elements are compiled against the array's element type so their
+        // widths match the layout (e.g. Bits in Array[Bit, n]).
+        _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+        var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
+        defer elem_ht.deinit();
+        const elem_code = try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x);
+        var bits = elem_code.node;
+        for (1..items.len) |i| {
+            const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
+            bits = try gen.pb.concat(bits, e.node);
+        }
+        const arr_at = try anyTypeFor(io, wo, exp);
+        const type_node = try gen.craftExemplar(io, wo, arr_at);
+        const crafted = try gen.pb.craft(type_node, bits);
+        return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
     }
 
     /// compileProductLiteral compiles a positional `{a, b}` literal against an
@@ -1912,7 +1972,7 @@ pub const Compiler = struct {
             field_bits = try gen.pb.concat(field_bits, (try self.compileAST(io, wo, gen, scope, diags, exprs[i], null)).node);
         }
         const prod_type = try structAnyType(io, wo, .product, fields);
-        const type_node = try gen.addConst(tightBytes(myc.AnyType, &prod_type), myc.AnyType.comptimeInit(myc.AnyType));
+        const type_node = try gen.craftExemplar(io, wo, prod_type);
         const crafted = try gen.pb.craft(type_node, field_bits);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .product = fields } }, expected, node);
     }
@@ -1961,7 +2021,7 @@ pub const Compiler = struct {
         }
 
 const built = try buildStructType(io, wo, layout);
-        const type_node = try gen.addConst(tightBytes(myc.AnyType, &built.at), myc.AnyType.comptimeInit(myc.AnyType));
+        const type_node = try gen.craftExemplar(io, wo, built.at);
         const crafted = try gen.pb.craft(type_node, bits);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
     }
@@ -2021,7 +2081,7 @@ const built = try buildStructType(io, wo, layout);
         }
 
         const built = try buildUnionType(io, wo, layout);
-        const type_node = try gen.addConst(tightBytes(myc.AnyType, &built.at), myc.AnyType.comptimeInit(myc.AnyType));
+        const type_node = try gen.craftExemplar(io, wo, built.at);
         const crafted = try gen.pb.craft(type_node, bits);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
     }
@@ -2337,12 +2397,19 @@ const built = try buildStructType(io, wo, layout);
         // (T and its comptime descriptor cannot be chosen at runtime).
         inline for (matchWidths) |w| {
             if (bits == w.bits) {
+                // Build the Array[elem, n] descriptor at compile time, posting
+                // each nested descriptor to the store so the exemplar's type
+                // closure is readable.
+                const bit_at = try myc.AnyType.init(myc.BitType, io, wo, .{});
+                const elem_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{
+                    .elem = bit_at,
+                    .len = w.bits,
+                });
                 const at = try myc.AnyType.init(myc.ArrayType, io, wo, myc.ArrayType{
-                    .elem = myc.AnyType.comptimeInit(w.T),
+                    .elem = elem_at,
                     .len = @intCast(n),
                 });
-                const type_av = try myc.AnyValue.init(myc.AnyType, io, wo, at);
-                const type_node = try gen.refConst(type_av);
+                const type_node = try gen.craftExemplar(io, wo, at);
                 const crafted = try gen.pb.craft(type_node, packed_v);
                 const result = try gen.pb.unite(crafted);
                 return .{ .node = result, .bits = ref_bits };
