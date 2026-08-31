@@ -312,12 +312,39 @@ pub const VM = struct {
 
     /// UNCRAFT deconstructs a crafted value into its canonical form. For a
     /// Distinct type it returns the underlying base value (mark stripped).
+    /// For a List[T] it returns Product[Ref[Array[T, n]], B32] — a reference
+    /// to the list's backing blob and its current length.
     fn opUncraft(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const v = try self.resolve(rf, i, inst.arg0, effects);
-        if (v._type.type2.code != .DISTINCT) return v;
-        var ht = try self.heapType(v._type);
-        defer ht.deinit();
-        return Value{ ._type = ht.x.distinct.base, .data = v.data };
+        switch (v._type.type2.code) {
+            .DISTINCT => {
+                var ht = try self.heapType(v._type);
+                defer ht.deinit();
+                return Value{ ._type = ht.x.distinct.base, .data = v.data };
+            },
+            .LIST => {
+                var ht = try self.heapType(v._type);
+                defer ht.deinit();
+                const elem = ht.x.list.elem;
+                const list = decodeList(v.data);
+                const arr_ty = try self.arrayType(elem, list.len);
+                const ref_ty = try self.refType(arr_ty);
+                const ref_bytes = try self.aa().alloc(u8, 32);
+                @memcpy(ref_bytes[0..32], std.mem.asBytes(&list.ref));
+                const ref_val = Value{ ._type = ref_ty, .data = ref_bytes };
+
+                const len_ty = try self.arrayType(try self.bitType(), 32);
+                const len_bytes = try self.aa().alloc(u8, 4);
+                @memset(len_bytes, 0);
+                @memcpy(len_bytes[0..4], std.mem.asBytes(&list.len));
+                const len_val = Value{ ._type = len_ty, .data = len_bytes };
+
+                const prod_ty = try self.productType(&.{ ref_val, len_val });
+                const data = try self.packFields(&.{ ref_val, len_val });
+                return Value{ ._type = prod_ty, .data = data };
+            },
+            else => return v,
+        }
     }
 
     /// UNITE folds an Array[T, _] or Product into its single *defined* cell T,
@@ -362,6 +389,13 @@ pub const VM = struct {
         // arg0 is a node of the target type T itself (statically known);
         // its value carries the type descriptor.
         const t = try self.resolve(rf, i, inst.arg0, effects);
+        if (!effects) {
+            // In a dead arm the payload is never selected; shape the cell by
+            // the target type alone. This lets a recursion's unselected arm
+            // (whose apply produces a shaped placeholder) normalize to the
+            // declared return shape without running.
+            return self.zeroValue(t._type);
+        }
         const v = try self.resolve(rf, i, inst.arg1, effects);
         const want = try self.bitSizeType(t._type);
         const have = try self.bitSize(v);
@@ -418,19 +452,38 @@ pub const VM = struct {
             .sum => |cases| {
                 if (idx >= cases.len) return error.FieldOutOfRange;
                 // A sum stores its active case as a tag in the value's tail
-                // bits. Reading a case that is not active is a fault.
+                // bits. The requested field is the case's payload: the full
+                // sum data is never returned. Reading an inactive case yields
+                // a zero-filled value of that case's type (defined: it is the
+                // case's content, all zeros), so WHICH + match dispatch can
+                // FIELD the selected arm for either case.
                 const tag_bits = tagBits(cases.len);
+                var active = true;
                 if (tag_bits > 0) {
                     const total = try self.bitSize(prod);
                     const tag_data = try self.sliceBits(prod.data, total - tag_bits, tag_bits);
-                    if (readU32(tag_data) != idx) @panic("FIELD: sum field is not the active case");
+                    active = readU32(tag_data) == idx;
+                }
+                if (!active) {
+                    const empty = try self.zeroValue(cases[idx]);
+                    return Value{ ._type = cases[idx], .data = empty.data, .defined = empty.defined };
                 }
                 const case_bits = try self.bitSizeType(cases[idx]);
                 const data = try self.sliceBits(prod.data, 0, case_bits);
                 const defined = try self.cellDefinedSingle(prod, 0);
                 return Value{ ._type = cases[idx], .data = data, .defined = defined };
             },
-            else => return error.TypeMismatch,
+            // A dynamic operand (e.g. the zero-shaped AnyValue placeholder a
+            // dead-arm apply produces) has no statically-known product/sum
+            // shape. Return a zero-filled, undefined placeholder so the
+            // enclosing concat/unite still sizes the cell; it is never
+            // selected.
+            else => {
+                const empty = try self.zeroValue(prod._type);
+                const undef = try self.aa().alloc(u8, 1);
+                undef[0] = 0;
+                return Value{ ._type = prod._type, .data = empty.data, .defined = undef };
+            },
         }
     }
 
@@ -509,10 +562,17 @@ pub const VM = struct {
         const slotv = try self.resolve(rf, i, inst.arg1, effects);
         const slot = readU32(slotv.data);
         const list = decodeList(l.data);
-        if (slot >= list.len) return error.IndexOutOfRange;
         var ht = try self.heapType(l._type);
         defer ht.deinit();
         const elem_ty = ht.x.list.elem;
+        if (slot >= list.len) {
+            // In a dead arm the result is never selected, so an out-of-range
+            // index (e.g. a recursion's unselected base case) must not fault;
+            // a zero-filled placeholder of the element type keeps the cell
+            // shaped.
+            if (!effects) return self.zeroValue(elem_ty);
+            return error.IndexOutOfRange;
+        }
         const e = try self.bitSizeType(elem_ty);
         const blob = try self.readBlob(list.ref);
         const data = try self.sliceBits(blob, slot * e, e);
@@ -779,7 +839,12 @@ pub const VM = struct {
         return self.cellCountAt(v._type);
     }
 
-    /// cellCountAt is cellCount for a raw type descriptor.
+/// cellCountAt returns the number of leaf cells in a value of type `at`.
+    /// Products sum their fields' cell counts recursively, so a cell index
+    /// uniquely identifies a leaf cell across any nesting depth. This
+    /// recursive model is used by allDefined (COND marking), mergeDefined
+    /// (CONCAT), defMap, and cellDefined. elementAt uses the same recursive
+    /// indexing to return the leaf cell at a given index.
     fn cellCountAt(self: *VM, at: myc.AnyType) !usize {
         var ht = try self.heapType(at);
         defer ht.deinit();
@@ -814,13 +879,20 @@ pub const VM = struct {
 
     /// cellDefinedSingle builds a single-cell defined bitmap from the status
     /// of cell `k` of `v`, for a value produced by selecting that cell.
-    /// A bare bit-scalar (Array[Bit, n]) has a single cell, so every bit
-    /// inherits that cell's definition; `k` is then a bit index, not a cell.
+    /// For a bare bit-scalar (Array[Bit, n]) the cell index is always 0.
+    /// For a nested product, cell k is a flat field index; the recursive
+    /// cell offset is the sum of cell counts of fields before k, so the
+    /// defined check matches the first leaf cell of that field.
     fn cellDefinedSingle(self: *VM, v: Value, k: usize) ![]const u8 {
         var ht = try self.heapType(v._type);
         defer ht.deinit();
         const cell = switch (ht.x) {
             .array => |a| if (isBitLeaf(a.elem)) 0 else k,
+            .product => |p| blk: {
+                var off: usize = 0;
+                for (0..k) |j| off += try self.cellCountAt(p[j]);
+                break :blk off;
+            },
             else => k,
         };
         const on = try self.cellDefined(v, cell);
@@ -862,8 +934,10 @@ pub const VM = struct {
     }
 
     /// elementAt returns cell `k` of an Array or Product value as a leaf with
-    /// its conditions removed.
-    fn elementAt(self: *VM, v: Value, k: usize) !Value {
+/// its conditions removed. Products may nest (a concat chain creates a
+/// nested product), so the cell index is resolved recursively over each
+/// field's own cell count, mirroring cellCountAt.
+fn elementAt(self: *VM, v: Value, k: usize) !Value {
         var ht = try self.heapType(v._type);
         defer ht.deinit();
         return switch (ht.x) {
@@ -873,15 +947,26 @@ pub const VM = struct {
                 break :blk Value{ ._type = a.elem, .data = data };
             },
             .product => |p| blk: {
-                if (k >= p.len) return error.FieldOutOfRange;
+                var remaining = k;
                 const sizes = try self.aa().alloc(usize, p.len);
                 for (p, 0..) |f, j| sizes[j] = try self.bitSizeType(f);
                 var off: usize = 0;
-                for (0..k) |j| off += sizes[j];
-                const data = try self.sliceBits(v.data, off, sizes[k]);
-                break :blk Value{ ._type = p[k], .data = data };
+                for (p, 0..) |f, j| {
+                    const ncells = try self.cellCountAt(f);
+                    if (remaining < ncells) {
+                        const seed = try self.sliceBits(v.data, off, sizes[j]);
+                        if (ncells == 1) break :blk Value{ ._type = f, .data = seed };
+                        break :blk try self.elementAt(Value{ ._type = f, .data = seed }, remaining);
+                    }
+                    remaining -= ncells;
+                    off += sizes[j];
+                }
+                return error.FieldOutOfRange;
             },
-            else => error.TypeMismatch,
+            else => {
+                if (k != 0) return error.FieldOutOfRange;
+                return v;
+            },
         };
     }
 

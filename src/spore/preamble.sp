@@ -18,6 +18,8 @@
 (def field #field)
 (def listslot #listslot)
 (def typed #typed)
+(def uncraft #uncraft)
+(def which #which)
 
 // Core primitives
 (def eval #eval)

@@ -827,3 +827,86 @@ test "a dynamic product index has a dynamic result" {
 
     try expectValue(&r, result, u8, 3);
 }
+
+const ns_source =
+    \\(def Entry (Product String AnyValue))
+    \\(def NS (List Entry))
+    \\
+    \\/// getIdx scans the namespace from index i forward for a name match. When i
+    \\/// has reached the namespace's length, the entry is past the end and Nothing
+    \\/// is returned. Otherwise the entry at i is checked: a match yields Just, and
+    \\/// a miss recurses on i+1.
+    \\(def getIdx \{ns: NS, i: B32, name: String} (Maybe AnyValue) {
+    \\    (let {len: (field (uncraft ns) 1)}
+    \\        (match (eq i len) {
+    \\            0: (match (eq name (field (listslot ns i) 0)) {
+    \\                    0: (apply self (concat ns (concat (add i (typed B32 1)) name))),
+    \\                    1: (#typed (Maybe AnyValue) {0: (field (listslot ns i) 1)}),
+    \\                }),
+    \\            1: (#typed (Maybe AnyValue) {1: {}}),
+    \\        }))
+    \\})
+    \\
+    \\/// get returns the value stored at name in the namespace, or Nothing when no
+    \\/// entry matches.
+    \\(def get \{ns: NS, name: String} (Maybe AnyValue) {
+    \\    (getIdx ns (typed B32 0) name)
+    \\})
+;
+const ns_EntryT = myc.Product(&.{ myc.String, myc.AnyValue });
+const ns_NST = myc.List(ns_EntryT);
+const ns_MaybeT = myc.Sum(&.{ myc.AnyValue, myc.Unit });
+
+fn nsGet(r: *Runner, proc_value: myc.AnyValue, entries: []const ns_EntryT, name: []const u8) !myc.AnyValue {
+    const list = try myc.List(ns_EntryT).init(r.io(), r.wo(), entries);
+    const InputT = myc.Product(&.{ ns_NST, myc.String });
+    const arg_val: InputT = .{ .data = .{ .@"0" = list, .@"1" = try myc.String.init(r.io(), r.wo(), name) } };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    return r.runProcSync(proc_value, args);
+}
+
+fn nsEntry(r: *Runner, key: []const u8, x: u32) !ns_EntryT {
+    const av = try myc.AnyValue.init(u32, r.io(), r.wo(), x);
+    return .{ .data = .{ .@"0" = try myc.String.init(r.io(), r.wo(), key), .@"1" = av } };
+}
+
+test "ns.get returns the stored value as Just and misses as Nothing" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(ns_source, "get");
+
+    const entries = [_]ns_EntryT{
+        try nsEntry(&r, "stdin", 1),
+        try nsEntry(&r, "stdout", 2),
+        try nsEntry(&r, "stderr", 3),
+        try nsEntry(&r, "sys", 4),
+    };
+
+    // Found near the end of the list.
+    {
+        const result = try nsGet(&r, proc_value, &entries, "stderr");
+        try expectValue(&r, result, ns_MaybeT, ns_MaybeT.init(myc.AnyValue, 0, try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 3))));
+    }
+    // Found at the base entry (index 0).
+    {
+        const result = try nsGet(&r, proc_value, &entries, "stdin");
+        try expectValue(&r, result, ns_MaybeT, ns_MaybeT.init(myc.AnyValue, 0, try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 1))));
+    }
+    // Missing name: Nothing.
+    {
+        const result = try nsGet(&r, proc_value, &entries, "nope");
+        try expectValue(&r, result, ns_MaybeT, ns_MaybeT.init(myc.Unit, 1, myc.Unit{ .data = .{} }));
+    }
+}
+
+test "ns.get on an empty namespace returns Nothing" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(ns_source, "get");
+
+    const result = try nsGet(&r, proc_value, &.{}, "any");
+    try expectValue(&r, result, ns_MaybeT, ns_MaybeT.init(myc.Unit, 1, myc.Unit{ .data = .{} }));
+}
+

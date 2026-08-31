@@ -88,6 +88,22 @@ test "builder resolves imports and references alias definitions" {
     try std.testing.expectEqual(@as(usize, 4), bits_mod.ns.len);
 }
 
+test "builder compiles the ns stdlib package" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var builder = spore.Builder.init(allocator, &.{});
+    defer builder.deinit();
+
+    const module = try buildExpectClean(&builder, &store, "ns");
+    // Entry, NS, getIdx and get are all defined.
+    try std.testing.expectEqual(@as(usize, 4), module.ns.len);
+}
+
 test "builder rejects import cycles" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

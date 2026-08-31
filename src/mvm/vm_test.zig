@@ -18,6 +18,8 @@ test "vm eval apply" {
         .{ .name = "self", .testFn = testSelf },
         .{ .name = "recursion", .testFn = testRecursion },
         .{ .name = "uncraft", .testFn = testUncraft },
+        .{ .name = "uncraft_list", .testFn = testUncraftList },
+        .{ .name = "field_inactive_sum", .testFn = testFieldInactiveSum },
         .{ .name = "unite", .testFn = testUnite },
         .{ .name = "unite_other", .testFn = testUniteOther },
         .{ .name = "eq", .testFn = testEq },
@@ -279,6 +281,49 @@ fn testUncraft() !void {
     const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 9));
     const result = try r.apply(prog, args);
     try expectValue(&r, result, u8, @as(u8, 9));
+}
+
+fn testUncraftList() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+
+    // UNCRAFT of List[T] is Product[Ref[Array[T, n]], B32]; FIELD 1 is the
+    // list's current length.
+    var b = myc.ProgBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    const in = try b.input();
+    const un = try b.uncraft(in);
+    const dt = try b.data();
+    _ = try b.field(un, dt);
+    const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data);
+
+    const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 10, 20, 30 });
+    const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
+    const result = try r.apply(prog, args);
+    try expectValue(&r, result, u32, @as(u32, 3));
+}
+
+fn testFieldInactiveSum() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+
+    // FIELDing a Sum returns only the requested case's payload. Reading the
+    // inactive case yields a zero-filled value of that case's type (defined),
+    // never the whole sum.
+    var b = myc.ProgBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    const in = try b.input();
+    const dt = try b.data();
+    _ = try b.field(in, dt);
+    const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 0));
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data);
+
+    const S = myc.Sum(&.{ u8, u16 });
+    const inactive_active = S{ .tag = 0, .data = @as(u8, 0xAB) };
+    const args = try myc.AnyValue.init(S, std.testing.io, r.mem.wo(), inactive_active);
+    const result = try r.apply(prog, args);
+    try expectValue(&r, result, u8, @as(u8, 0xAB));
 }
 
 fn testUnite() !void {

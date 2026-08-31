@@ -30,6 +30,23 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .UNCRAFT => blk: {
                     const t = try resolveType(infos, i, inst.arg0);
                     if (t == .Distinct) break :blk t.Distinct.base.*;
+                    // List[T] UNCRAFTs to Product[Ref[Array[T, n]], B32].
+                    if (t == .List) {
+                        const arr_elem = try allocator.create(Type);
+                        arr_elem.* = t.List.elem.*;
+                        const subtree = try allocator.create(Type);
+                        subtree.* = Type{ .Array = .{ .elem = arr_elem, .n = std.math.maxInt(u32) } };
+                        const ref = try allocator.create(Type);
+                        ref.* = Type{ .Ref = .{ .elem = subtree } };
+                        const len_elem = try allocator.create(Type);
+                        len_elem.* = bit_type;
+                        const len_arr = try allocator.create(Type);
+                        len_arr.* = Type{ .Array = .{ .elem = len_elem, .n = 32 } };
+                        const fields = try allocator.alloc(Type, 2);
+                        fields[0] = ref.*;
+                        fields[1] = len_arr.*;
+                        break :blk Type{ .Product = fields };
+                    }
                     break :blk t;
                 },
                 .UNITE => blk: {

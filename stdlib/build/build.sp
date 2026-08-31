@@ -33,17 +33,29 @@
 
 /// stdin reads the build's stdin port out of ctx.
 (def stdin \{ctx : Ctx} InputStream {
-    (ns.get ctx "stdin")
+    (let {m: (ns.get ctx "stdin")}
+        (match (which m) {
+            0: (field m 0),
+            1: (field m 0),
+        }))
 })
 
 /// stdout reads the build's stdout port out of ctx.
 (def stdout \{ctx : Ctx} OutputStream {
-    (ns.get ctx "stdout")
+    (let {m: (ns.get ctx "stdout")}
+        (match (which m) {
+            0: (field m 0),
+            1: (field m 0),
+        }))
 })
 
 /// stderr reads the build's stderr port out of ctx.
 (def stderr \{ctx : Ctx} OutputStream {
-    (ns.get ctx "stderr")
+    (let {m: (ns.get ctx "stderr")}
+        (match (which m) {
+            0: (field m 0),
+            1: (field m 0),
+        }))
 })
 
 /// newCtx builds a build context from the four ports every task talks
