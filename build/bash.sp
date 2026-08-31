@@ -13,7 +13,7 @@
     (let image (docker.pull ctx imageURL))
     (let rootfs (docker.rootfs ctx image))
     (let ret (linux.run ctx {
-        binary: (docker.fileAtPath image "/usr/bin/fish"),
+        binary: (build.fileAt ctx rootfs "/usr/bin/bash"),
         args: ["/usr/bin/bash"],
         env: [
             "PATH=/usr/bin:/usr/local/sbin",
