@@ -437,16 +437,23 @@ test "add on an unsupported equal width records a diag" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "add on short literal operands records a diag" {
+test "add on short literal operands succeeds (widened to B32)" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // Literals compile at their natural width (1/8 bit), not Array[Bit, 32],
-    // so (add 1 2) is rejected like any other unequally-sized operands.
+    // Literal operands are widened to B32 by head-driven inference, so
+    // (add 1 2) compiles as adding two 32-bit values.
     const output = try compileSource(&d.store, &d.diags, "(def f \\{} B32 {(add 1 2)})\n");
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("add requires two equally-sized Array[Bit, n] arguments", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "typed product literal widens numbers to field widths" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: B8, b: B16}) {(#typed (Product {a: B8, b: B16}) {a: 7, b: 300})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
 test "macro definition is dropped from module output" {
@@ -469,6 +476,16 @@ test "def value expands a macro" {
     const output = try compileSource(&d.store, &d.diags, "(def Box (#macro {elem} (Product elem)))\n(def MyBox (Box 1))\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "proc call with B32 param infers literal width" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The literal 5 is widened to B32 to match the declared param type.
+    // This test verifies the compiler accepts the widened literal.
+    _ = try compileSource(&d.store, &d.diags, "(def id \\{x: B32} B32 {x})\n(def f \\{} B32 {(id 5)})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
 test "preamble macro is available globally" {

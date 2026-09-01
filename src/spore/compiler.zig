@@ -2134,6 +2134,20 @@ pub const Compiler = struct {
         return Code{ .node = crafted, .bits = result.bits, .ty = exp };
     }
 
+    /// compileArgSoft compiles an AST node with a *preferred* expected type:
+    /// literal nodes (Number, String, Product, Table, Array) are compiled
+    /// against that type so they get widened to match; non-literal expressions
+    /// (symbol references, SExpr calls) keep their natural behavior by
+    /// compiling with null expected. This lets call sites nudge literal widths
+    /// without breaking dynamic argument passing.
+    fn compileArgSoft(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, arg: ast_mod.AST, preferred: ?myc.dyn.Type) anyerror!Code {
+        if (preferred == null) return self.compileAST(io, wo, gen, scope, diags, arg, null);
+        return switch (arg.parsed) {
+            .Number, .String, .Array, .Product, .Table => self.compileAST(io, wo, gen, scope, diags, arg, preferred),
+            else => self.compileAST(io, wo, gen, scope, diags, arg, null),
+        };
+    }
+
     /// recordErr appends a Diagnostic describing a CompileError to `diags`,
     /// using a friendly message for the common errors and a fallback of the
     /// error name otherwise.
@@ -2214,8 +2228,10 @@ pub const Compiler = struct {
     }
 
     /// compileProductVals builds a Product value from `fields` types and `exprs`
-    /// field values: concat the fields, then craft with the product type.
-    fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+    /// field values: concat the fields, then craft with the product type. Each
+    /// field expression is compiled with its declared field type as the
+    /// preferred type, widening literals to match.
+fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         if (exprs.len == 0 or exprs.len != fields.len) return error.CannotInfer;
         var field_bits = (try self.compileAST(io, wo, gen, scope, diags, exprs[0], null)).node;
         for (1..exprs.len) |i| {
@@ -2446,13 +2462,13 @@ pub const Compiler = struct {
                 // mycelium instructions rather than to a call of some Proc.
                 .cond => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const gate = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const gate = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], bitWidthTy(1));
                     const x = try self.compileAST(io, wo, gen, scope, diags, children[2], expected);
                     return self.conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.cond(gate.node, x.node), .bits = x.bits, .ty = x.ty }, expected, node);
                 },
                 .condNot => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const gate = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const gate = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], bitWidthTy(1));
                     const x = try self.compileAST(io, wo, gen, scope, diags, children[2], expected);
                     return self.conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.condNot(gate.node, x.node), .bits = x.bits, .ty = x.ty }, expected, node);
                 },
@@ -2478,8 +2494,8 @@ pub const Compiler = struct {
                     // xor compiles inline (no secondary Proc), so it never needs a
                     // second Builder. a and b are 1-bit; concat to a 2-bit select
                     // and MUX over the [0,1,1,0] truth table.
-                    const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const a = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], bitWidthTy(1));
+                    const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], bitWidthTy(1));
                     const sel = try gen.pb.concat(a.node, b.node);
                     const table = try gen.pb.imm(4, 0b0110);
                     const result = try gen.pb.mux(table, sel);
@@ -2490,7 +2506,7 @@ pub const Compiler = struct {
                 .eq => {
                     if (children.len != 3) return error.UnsupportedBody;
                     const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], a.ty);
                     const code = Code{ .node = try gen.pb.eq(a.node, b.node), .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
                     return self.conform(io, wo, gen, scope, diags, code, expected, node);
                 },
@@ -2808,8 +2824,11 @@ pub const Compiler = struct {
     /// statically Array[Bit, 32].
     fn compileAdd(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         _ = .{ self, io, wo, gen, scope, diags, node };
-        const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-        const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+        // Literal operands are widened to B32 so `(add 1 2)` compiles;
+        // non-literals keep their natural width and are checked below.
+        const b32 = bitWidthTy(32);
+        const a = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], b32);
+        const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], b32);
         if (a.bits == null or b.bits == null or a.bits.? != b.bits.?) return error.AddTypeMismatch;
         const width = a.bits.?;
         if (width != 32) return error.AddWidthUnsupported;
@@ -2877,11 +2896,15 @@ pub const Compiler = struct {
         if (callee == null) return error.UndefinedSymbol;
         const callee_v = callee.?;
 
-        // Compile the arguments.
+        // Compile the arguments. When the head is a def'd lambda with known
+        // declared parameter types, use them as preferred types for literal
+        // arguments so numbers get widened to match.
+        const param_types = calleeParamTypes(gen.asts, io, wo, head);
         var args: [MaxParams]myc.ProgBuilder.Node = undefined;
         if (children.len - 1 > MaxParams) return error.TooManyParameters;
         for (children[1..], 0..) |arg, i| {
-            const a = try self.compileAST(io, wo, gen, scope, diags, arg, null);
+            const preferred: ?myc.dyn.Type = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
+            const a = try self.compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
             args[i] = a.node;
         }
 
@@ -2923,22 +2946,8 @@ pub const Compiler = struct {
     /// Product descriptor of its declared parameter types, or null.
     fn calleeFlatInput(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, head: []const u8) ?myc.AnyType {
         _ = self;
-        const def = gen.asts.get(head) orelse return null;
-        const lambda = switch (def.parsed) {
-            .Lambda => |l| l,
-            .SExpr => |children| blk: {
-                if (children.len >= 2) {
-                    switch (children[1].parsed) {
-                        .Lambda => |l| break :blk l,
-                        else => break :blk null,
-                    }
-                }
-                break :blk null;
-            },
-            else => null,
-        } orelse return null;
-        const params = lambda[0].parsed.Table;
-        return flatParamType(io, wo, gen.asts, params);
+        const lam = calleeLambda(gen.asts, head) orelse return null;
+        return flatParamType(io, wo, gen.asts, lam[0].parsed.Table);
     }
 
     /// compileContainerCall lowers call syntax on a statically-typed
@@ -3283,6 +3292,41 @@ const Pair = struct {
     name: []const u8,
     value: myc.AnyValue,
 };
+
+/// calleeLambda looks up a symbol's AST definition and returns the Lambda
+/// node when the value is a bare Lambda, `(#proc Lambda)`, or
+/// `(#closure Lambda)`. Returns null when the symbol is not defined,
+/// defined as something else, or the SExpr head is not #proc/#closure.
+fn calleeLambda(asts: *const AstIndex, head: []const u8) ?ast_mod.AST.Lambda {
+    const def = asts.get(head) orelse return null;
+    return switch (def.parsed) {
+        .Lambda => |l| l,
+        .SExpr => |children| blk: {
+            if (children.len >= 2) {
+                switch (children[1].parsed) {
+                    .Lambda => |l| break :blk l,
+                    else => break :blk null,
+                }
+            }
+            break :blk null;
+        },
+        else => null,
+    } orelse return null;
+}
+
+/// calleeParamTypes resolves the declared parameter types of a def'd
+/// lambda. Returns null when the head is not a def'd lambda. The returned
+/// slice is allocated from the page allocator (it outlives the gen).
+fn calleeParamTypes(asts: *const AstIndex, io: std.Io, wo: stores.WO, head: []const u8) ?[]const ?myc.dyn.Type {
+    const lam = calleeLambda(asts, head) orelse return null;
+    const params = lam[0].parsed.Table;
+    const page = std.heap.page_allocator;
+    const types = page.alloc(?myc.dyn.Type, params.len) catch return null;
+    for (params, types) |pair, *t| {
+        t.* = resolveType(page, io, wo, asts, pair.right) catch null;
+    }
+    return types;
+}
 
 fn lessThanPair(_: void, a: Pair, b: Pair) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;

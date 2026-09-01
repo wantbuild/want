@@ -840,7 +840,7 @@ const ns_source =
     \\    (let {len: (field (uncraft ns) 1)}
     \\        (match (eq i len) {
     \\            0: (match (eq name (field (listslot ns i) 0)) {
-    \\                    0: (apply self (concat ns (concat (add i (typed B32 1)) name))),
+    \\                    0: (apply self (concat ns (concat (add i 1) name))),
     \\                    1: (#typed (Maybe AnyValue) {0: (field (listslot ns i) 1)}),
     \\                }),
     \\            1: (#typed (Maybe AnyValue) {1: {}}),
