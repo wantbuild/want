@@ -1353,6 +1353,10 @@ const Gen = struct {
     pb: *myc.ProgBuilder,
     values: *const ValueIndex,
     builtins: *const ValueIndex,
+    /// file_scope holds the importing file's namespace: imported modules dump
+    /// `{pkg}.{symbol}` entries here (see dumpModule), so a lambda body may
+    /// reference and call them without a local alias.
+    file_scope: *const FileScope,
     /// prims resolves Symbols to primitives at compile time. It is only
     /// consulted for the head of an SExpr; a primitive is never a symbol.
     prims: *const PrimTable,
@@ -1385,8 +1389,8 @@ const Gen = struct {
     const_bytes: [MaxParams][]u8 = undefined,
     const_types: [MaxParams]myc.AnyType = undefined,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
-        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .prims = prims, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
+    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .file_scope = file_scope, .prims = prims, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
     }
 
     fn deinit(self: *Gen) void {
@@ -1802,7 +1806,7 @@ pub const Compiler = struct {
     /// selects the closure/proc shape (see LambdaKind); `parent` is the scope
     /// at the lambda's position, used to determine which enclosing-scope
     /// variables the lambda closes over.
-    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
+    fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
         const params = lambda[0].parsed.Table;
         const n = params.len;
         const expected = retExpected(lambda[1]);
@@ -1816,7 +1820,7 @@ pub const Compiler = struct {
             .auto => captures.len > 0,
         };
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, ret_ty, lambda[2], values, builtins, prims, macros, asts, closure, captures);
+            if (n == k) return try self.compileLambdaN(zctx, io, wo, alloc, diags, k, params, expected, ret_ty, lambda[2], values, builtins, file_scope, prims, macros, asts, closure, captures);
         }
         return error.TooManyParameters;
     }
@@ -1832,12 +1836,12 @@ pub const Compiler = struct {
     /// program's result. Each top-level body expression is compiled
     /// independently: a failed one is recorded in `diags` and skipped so
     /// later expressions still compile.
-    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, ret_ty: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
+    fn compileLambdaN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, ret_ty: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
         const pb = try alloc.create(myc.ProgBuilder);
         defer alloc.destroy(pb);
         pb.* = myc.ProgBuilder.init(alloc);
         defer pb.deinit();
-        var gen = Gen.init(alloc, pb, values, builtins, prims, macros, zctx, asts, self.ro);
+        var gen = Gen.init(alloc, pb, values, builtins, file_scope, prims, macros, zctx, asts, self.ro);
         gen.ret_ty = ret_ty;
         if (!closure and n >= 2) {
             gen.input_flat = flatParamType(io, wo, asts, params);
@@ -2024,6 +2028,18 @@ pub const Compiler = struct {
                 }
                 return .{ .node = try gen.pb.selfNode() };
             }
+            // An imported symbol (e.g. `ns.get`) dumped into the file's scope
+            // by dumpModule is a mycelium value; reference it directly. The
+            // result is dynamic (any expected type only).
+            if (gen.file_scope.get(s)) |v| {
+                if (expected) |exp| {
+                    switch (classifyExpected(exp)) {
+                        .any => {},
+                        else => return error.CannotInfer,
+                    }
+                }
+                return .{ .node = try gen.refConst(io, v), .bits = null, .ty = null };
+            }
             return error.UndefinedSymbol;
         };
         if (expected) |exp| {
@@ -2064,7 +2080,7 @@ pub const Compiler = struct {
                 },
             }
         }
-        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.prims, gen.macros, gen.asts, kind, scope);
+        const proc_value = try self.compileLambda(gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.prims, gen.macros, gen.asts, kind, scope);
         return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
     }
 
@@ -2847,7 +2863,17 @@ pub const Compiler = struct {
             .Symbol => |s| s,
             else => return error.UnsupportedBody,
         };
-        const callee: ?myc.AnyValue = gen.builtins.get(head) orelse gen.values.get(head);
+        // Resolve the callee as a plain function: a primitive/def'd Proc in
+        // the builtin or values indexes, or an imported symbol (`ns.get`)
+        // dumped into the file's scope by dumpModule. Container values (an
+        // imported array/list/product/sum) are not plain functions; those use
+        // compileContainerCall, so only a Proc-typed scope value qualifies.
+        var callee: ?myc.AnyValue = gen.builtins.get(head) orelse gen.values.get(head);
+        if (callee == null) {
+            if (gen.file_scope.get(head)) |v| {
+                if (v._type.type2.code == .PROC) callee = v;
+            }
+        }
         if (callee == null) return error.UndefinedSymbol;
         const callee_v = callee.?;
 
@@ -3192,7 +3218,7 @@ pub const Compiler = struct {
     // treated as a structural literal.
     fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
         if (try lambdaDirectiveValue(prims, node)) |dv| {
-            return try self.compileLambda(zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, prims, macro_index, asts, dv.kind, null);
+            return try self.compileLambda(zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, prims, macro_index, asts, dv.kind, null);
         }
         return switch (node.parsed) {
             .Symbol => |s| blk: {
@@ -3200,7 +3226,7 @@ pub const Compiler = struct {
                 if (values_index.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, prims, macro_index, asts, .auto, null),
+            .Lambda => |lambda| try self.compileLambda(zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, prims, macro_index, asts, .auto, null),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`

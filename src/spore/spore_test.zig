@@ -104,6 +104,32 @@ test "builder compiles the ns stdlib package" {
     try std.testing.expectEqual(@as(usize, 4), module.ns.len);
 }
 
+test "lambda body calls an imported ns.get without a local alias" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // main.sp imports the stdlib "ns" package and a lambda body calls
+    // (ns.get ...) and annotates its parameter with ns.NS directly — no
+    // top-level `(def ns_get ns.get)` alias. The call head resolves from the
+    // file scope's imported `ns.get` entry.
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("main.sp", 0o100644, "(import \"ns\")\n(def lookup \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n})\n");
+    const root = try w.flush();
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    defer builder.deinit();
+
+    // Compiles cleanly: zero diagnostics.
+    const module = try buildExpectClean(&builder, &store, "main.sp");
+    try std.testing.expectEqual(@as(usize, 1), module.ns.len);
+}
+
 test "builder rejects import cycles" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
