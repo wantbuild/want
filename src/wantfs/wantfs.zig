@@ -34,10 +34,11 @@ pub const Info = struct {
     mode: u32,
 };
 
-pub const Extent = struct {
-    ref: myc.Ref(anyopaque),
-    len: u32,
-};
+/// Extent is a run of file bytes referenced by a content-addressed blob. It
+/// is the same shape as myc.List(u8) (a blob ref plus a byte length), and is
+/// deliberately defined as such so its marshalled type descriptor is a plain
+/// List(Byte) — expressible from spore without exposing an opaque Ref.
+pub const Extent = myc.List(u8);
 
 // Entry is an entry in the filesystem.
 pub const Entry = struct {

@@ -29,6 +29,7 @@
 (def interact #interact)
 (def post #post)
 (def load #load)
+(def unwrapAnyValue #unwrapAnyValue)
 (def proc #proc)
 (def closure #closure)
 

@@ -8,7 +8,7 @@ pub const AST = struct {
         Product,
         Array,
         Table,
-        Ref,
+        CID,
         Prim,
         Symbol,
         String,
@@ -26,7 +26,7 @@ pub const AST = struct {
         Product: Tuple,
         Array: Array,
         Table: Table,
-        Ref: Ref,
+        CID: CID,
         Prim: Prim,
         Symbol: Symbol,
         String: String,
@@ -43,7 +43,10 @@ pub const AST = struct {
     pub const String = []const u8;
     pub const Number = []const u8;
 
-    pub const Ref = struct {
+    /// CID is a content address literal `@<64 hex digits>`: a raw 256-bit
+    /// hash. It is not itself a reference; in a `(Ref T)` position it coerces
+    /// to the typed reference (same 256 bits, tagged with T).
+    pub const CID = struct {
         cid: [32]u8,
     };
 
@@ -111,7 +114,7 @@ pub const AST = struct {
                 }
                 allocator.free(nodes);
             },
-            .Newline, .Comment, .Ref, .Prim, .Symbol, .String, .Number => {},
+            .Newline, .Comment, .CID, .Prim, .Symbol, .String, .Number => {},
         }
     }
 };

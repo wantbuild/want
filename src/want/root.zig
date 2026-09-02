@@ -128,9 +128,9 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
 pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm.NS {
     const known = [_]struct { key: []const u8, port: sys.Post }{
         .{ .key = "sys", .port = .sys },
-        .{ .key = "stdin", .port = .stdin },
-        .{ .key = "stdout", .port = .stdout },
-        .{ .key = "stderr", .port = .stderr },
+        .{ .key = "stdin", .port = .{ .stdin = std.Io.File.stdin() } },
+        .{ .key = "stdout", .port = .{ .stdout = std.Io.File.stdout() } },
+        .{ .key = "stderr", .port = .{ .stderr = std.Io.File.stderr() } },
     };
     var entries: [known.len]mvm.NSEntry = undefined;
     for (known, 0..) |k, i| {

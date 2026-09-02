@@ -39,9 +39,9 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             }
             try writer.writeByte('}');
         },
-        .Ref => |ref| {
+        .CID => |cid| {
             try writer.writeByte('@');
-            for (ref.cid) |byte| {
+            for (cid.cid) |byte| {
                 try writer.print("{x:0>2}", .{byte});
             }
         },

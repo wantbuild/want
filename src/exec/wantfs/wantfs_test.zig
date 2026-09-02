@@ -1,0 +1,190 @@
+const std = @import("std");
+const sys = @import("../../sys/root.zig");
+const stores = @import("stores");
+const myc = @import("mycelium");
+const zmyc = @import("zigcelium");
+const wantfs = @import("wantfs");
+const wantfs_exec = @import("wantfs.zig");
+
+test "wantfs executor advertises its ops" {
+    try std.testing.expectEqualStrings("wantfs.pick", wantfs_exec.Executor.op_names[0]);
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var ops = std.array_list.Managed(myc.String).init(alloc);
+    defer ops.deinit();
+    try wantfs_exec.Executor.ops(io, store.wo(), &ops);
+    try std.testing.expectEqual(@as(usize, 1), ops.items.len);
+}
+
+test "pick task round-trips" {
+    const alloc = std.testing.allocator;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var w = wantfs.Writer.init(alloc, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("a", 0o100644, "hello");
+    const root = try w.flush();
+
+    const task = wantfs_exec.PickTask{ .root = root, .path = "a" };
+    const av = try zmyc.makeAnyValue(wantfs_exec.PickTask, std.testing.io, store.wo(), task);
+    const got = try zmyc.unwrapAnyValue(wantfs_exec.PickTask, std.testing.io, aalloc, store.ro(), av);
+    try std.testing.expectEqualStrings("a", got.path);
+}
+
+// buildTree writes a small tree into `wo`: usr/bin/bash, usr/bin/foo, and
+// etc/passwd, returning its Root.
+fn buildTree(wo: stores.WO) !wantfs.Root {
+    var w = wantfs.Writer.init(std.heap.page_allocator, std.testing.io, wo);
+    defer w.deinit();
+    try w.putFile("etc/passwd", 0o100644, "root:x:0:0:\n");
+    try w.putFile("usr/bin/bash", 0o100755, "bash-content");
+    try w.putFile("usr/bin/foo", 0o100644, "foo-content");
+    return try w.flush();
+}
+
+// collectTree reads every file in `root` as an owned path/content pair, in
+// path order.
+const TestFile = struct {
+    path: []u8,
+    data: std.array_list.Managed(u8),
+};
+
+fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wantfs.Root) !std.array_list.Managed(TestFile) {
+    var files = std.array_list.Managed(TestFile).init(allocator);
+    errdefer {
+        for (files.items) |f| {
+            allocator.free(f.path);
+            f.data.deinit();
+        }
+        files.deinit();
+    }
+
+    var it = try wantfs.Iter.init(allocator, io, ro, root);
+    defer it.deinit();
+
+    var cur: ?*TestFile = null;
+    while (try it.next()) |entry| {
+        switch (entry.value) {
+            .info => {
+                const f = try files.addOne();
+                f.* = .{ .path = try allocator.dupe(u8, entry.key.path), .data = std.array_list.Managed(u8).init(allocator) };
+                cur = f;
+            },
+            .extent => |ext| {
+                const f = cur orelse return error.ExtentWithoutFile;
+                const start = f.data.items.len;
+                try f.data.resize(start + ext.len);
+                const got = try ro.get(io, ext.ref.cid, f.data.items[start..]);
+                if (got != ext.len) return error.ShortRead;
+            },
+        }
+    }
+    return files;
+}
+
+fn freeTree(files: *std.array_list.Managed(TestFile)) void {
+    for (files.items) |f| {
+        files.allocator.free(f.path);
+        f.data.deinit();
+    }
+    files.deinit();
+}
+
+// runPick spawns a wantfs.pick job through the System's combined executor and
+// returns the resulting Root.
+fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root, path: []const u8) !wantfs.Root {
+    const task = wantfs_exec.PickTask{ .root = root, .path = path };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "wantfs.pick");
+    const input = try zmyc.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
+
+    const stask = sys.Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const spawned = try system.spawn(ro, stask);
+    const job = spawned[1];
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    return try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, ro, got);
+}
+
+test "wantfs.pick shifts a file to the root" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // Build the input tree in the system store so the op can read it.
+    const root = try buildTree(wo);
+
+    const picked = try runPick(&system, rw.ro(), wo, root, "/usr/bin/bash");
+
+    var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), picked);
+    defer freeTree(&files);
+
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("", files.items[0].path);
+    try std.testing.expectEqualStrings("bash-content", files.items[0].data.items);
+}
+
+test "wantfs.pick shifts a directory subtree to the root" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildTree(wo);
+
+    const picked = try runPick(&system, rw.ro(), wo, root, "/usr/bin");
+
+    var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), picked);
+    defer freeTree(&files);
+
+    // Two files, now rooted at the top level.
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("bash", files.items[0].path);
+    try std.testing.expectEqualStrings("foo", files.items[1].path);
+}
+
+test "wantfs.pick reports FileNotFound for a missing path" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildTree(wo);
+
+    const task = wantfs_exec.PickTask{ .root = root, .path = "does/not/exist" };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "wantfs.pick");
+    const input = try zmyc.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
+    const stask = sys.Task{ .op_name = op_list, .input = input };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const job = spawned[1];
+    try std.testing.expectError(error.FileNotFound, job.await());
+}

@@ -739,3 +739,61 @@ test "typed product literal with nested list-of-product and empty list" {
         "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {mounts: []})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
+
+test "list literal accepts proc-call elements" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A (List T) literal whose elements are proc calls (dynamic results) must
+    // compile: before the fix, compileListLiteral compiled each element with
+    // the strict element type, and compileApply rejected the non-any expected
+    // type for a proc call.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def Mount (Product {dst: String, src: B8}))\n" ++
+        "(def mkMount \\{d : String} Mount { (#typed Mount {dst: d, src: 1}) })\n" ++
+        "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {mounts: [(mkMount \"/a\"), (mkMount \"/b\")]})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "zero-argument proc call" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A proc with no parameters is applied with no arguments: before the fix,
+    // compileApply rejected any call with fewer than one argument.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def zero \\{} B8 { 7 })\n" ++
+        "(def f \\{} AnyValue { (zero) })\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "cid literal compiles to an opaque ref" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A bare `@<64 hex>` is a content address with the opaque reference type.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def f \\{} AnyValue { @1111111111111111111111111111111111111111111111111111111111111111 })\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "cid literal coerces to a typed ref" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // In a (Ref T) position a CID literal coerces to the typed reference.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def f \\{} (Product {r: (Ref String)}) {(#typed (Product {r: (Ref String)}) {r: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "cid literal as a list element of typed refs" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A list of (Ref String) whose elements are CID literals, exercising the
+    // coercion through compileListLiteral's element typing.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def f \\{} (Product {rs: (List (Ref String))}) {(#typed (Product {rs: (List (Ref String))}) {rs: [@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222]})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}

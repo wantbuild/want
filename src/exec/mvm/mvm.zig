@@ -87,31 +87,59 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     return .{ .ok = result };
 }
 
-/// interactFn is the IOHandler callback built from a JobCtx + System. Only
-/// the sys port is supported for now: the value is a marshalled Task, which
-/// is spawned and awaited, and the result is written into the store. Any
-/// other port (stdin/stdout/etc.) is an error until the linux executor wires
-/// it up.
+/// interactFn is the IOHandler callback built from a JobCtx + System. The sys
+/// port spawns the marshalled Task as a child job and reads back its result.
+/// The stdin/stdout/stderr ports carry the host file they read from/write to
+/// (interning the port resolves it to the file): stdout/stderr write value's
+/// bytes to the file (returning Unit) and stdin reads a chunk from the file
+/// and returns it as a String. Any other port (a worktree/host-path port, &c)
+/// is an error until another executor wires it up.
 fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, store: stores.RW) anyerror!myc.AnyValue {
     const jc: *sys.JobCtx = @ptrCast(@alignCast(ctx));
+    const io = jc.io;
     const system = jc.job.system;
     const p = system.get_port(port) orelse return error.UnknownPort;
-    if (p != .sys) return error.UnsupportedPort;
-
-    const task = try zigcelium.unwrapAnyValue(sys.Task, jc.io, jc.allocator, store.ro(), value);
-    const id = try jc.spawn(task);
-    const child = try jc.job.getChild(id);
-    try child.start();
-    const result = try child.await();
-    return switch (result) {
-        .ok => |ok| blk: {
-            // The child's result lives in the shared system store; copy it
-            // into the VM's store so the response is readable from there.
-            try ok.sync(jc.io, jc.allocator, jc.store.ro(), store.wo());
-            break :blk ok;
+    return switch (p) {
+        .sys => sys_blk: {
+            const task = try zigcelium.unwrapAnyValue(sys.Task, io, jc.allocator, store.ro(), value);
+            const id = try jc.spawn(task);
+            const child = try jc.job.getChild(id);
+            try child.start();
+            const result = try child.await();
+            break :sys_blk switch (result) {
+                .ok => |ok| ok_blk: {
+                    // The child's result lives in the shared system store; copy it
+                    // into the VM's store so the response is readable from there.
+                    try ok.sync(io, jc.allocator, jc.store.ro(), store.wo());
+                    break :ok_blk ok;
+                },
+                .err => error.TaskFailed,
+            };
         },
-        .err => error.TaskFailed,
+        .stdout => |f| writeOutput(io, f, jc, store, value),
+        .stderr => |f| writeOutput(io, f, jc, store, value),
+        .stdin => |in_file| blk: {
+            var buf: [4096]u8 = undefined;
+            const n = in_file.readStreaming(io, &.{&buf}) catch 0;
+            break :blk try zigcelium.makeAnyValue([]const u8, io, store.wo(), buf[0..n]);
+        },
+        else => error.UnsupportedPort,
     };
+}
+
+/// writeOutput decodes `value` (a marshalled String/List[Byte]) and writes its
+/// bytes to `dst`, returning a marshalled Unit.
+fn writeOutput(io: std.Io, dst: std.Io.File, jc: *sys.JobCtx, store: stores.RW, value: myc.AnyValue) anyerror!myc.AnyValue {
+    if (value._type.type2.code != myc.TypeCode.LIST) return error.TypeMismatch;
+    // The String cell itself was posted into the VM's store, but its byte blob
+    // lives in the shared system store; JobCtx.get falls back to it (and to
+    // the job's input store), like the sys-port task path does.
+    const str = try myc.load(myc.String, io, store.ro(), .{ .cid = value.ref.cid });
+    var buf: [4096]u8 = undefined;
+    const n = try jc.get(str.ref.cid, &buf);
+    if (n != str.len) return error.InvalidLoadSize;
+    try dst.writeStreamingAll(io, buf[0..n]);
+    return try zigcelium.makeAnyValue(void, io, store.wo(), {});
 }
 
 /// spawn marshals an mvm.apply task into `wo` and schedules it as a root job.
@@ -213,4 +241,88 @@ test "mvm.apply interact spawns and awaits a sys task" {
     };
     const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 42), value);
+}
+
+test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.txt", .data = "hello\n" });
+    var in_file = try tmp.dir.openFile(std.testing.io, "in.txt", .{});
+    defer in_file.close(std.testing.io);
+    var out_file = try tmp.dir.createFile(std.testing.io, "out.txt", .{ .truncate = true });
+    defer out_file.close(std.testing.io);
+    var err_file = try tmp.dir.createFile(std.testing.io, "err.txt", .{ .truncate = true });
+    defer err_file.close(std.testing.io);
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // Intern the stdio ports with temp files instead of the process's fds
+    // 0/1/2, so the wiring is exercised without touching the host terminal
+    // (fd 1/2 in a test would corrupt the runner protocol).
+    const stdin_port = try system.add_port(.{ .stdin = in_file });
+    const stdout_port = try system.add_port(.{ .stdout = out_file });
+    const stderr_port = try system.add_port(.{ .stderr = err_file });
+
+    // Program data = Product[stdin, stdout, stderr, out, err, req]; body =
+    // interact(stdout, out), interact(stderr, err), interact(stdin, req), and
+    // the program returns the stdin result, threaded so every interact runs.
+    const OutStr = myc.String;
+    const data_v: myc.Product(&.{ myc.Port(void, void), myc.Port(void, void), myc.Port(void, void), OutStr, OutStr, OutStr }) = .{ .data = .{
+        .@"0" = stdin_port,
+        .@"1" = stdout_port,
+        .@"2" = stderr_port,
+        .@"3" = try OutStr.init(io, rw.wo(), "hi-out\n"),
+        .@"4" = try OutStr.init(io, rw.wo(), "hi-err\n"),
+        .@"5" = try OutStr.init(io, rw.wo(), ""),
+    } };
+    const data_av = try myc.AnyValue.init(@TypeOf(data_v), io, rw.wo(), data_v);
+
+    var b = myc.ProgBuilder.init(alloc);
+    defer b.deinit();
+    const data = try b.data();
+    const z = try b.imm(8, 0);
+    const o = try b.imm(8, 1);
+    const t = try b.imm(8, 2);
+    const three = try b.imm(8, 3);
+    const four = try b.imm(8, 4);
+    const five = try b.imm(8, 5);
+    const r_out = try b.interact(try b.field(data, o), try b.field(data, three));
+    const r_err = try b.interact(try b.field(data, t), try b.field(data, four));
+    const r_in = try b.interact(try b.field(data, z), try b.field(data, five));
+    // concat(r_out, concat(r_err, r_in)); field(...,1) => concat(r_err, r_in);
+    // field(...,1) => r_in. Naming every interact makes each one evaluate.
+    const chain = try b.concat(r_err, r_in);
+    const chained = try b.concat(r_out, chain);
+    const inner = try b.field(chained, o);
+    _ = try b.field(inner, o);
+    const prog = try b.flush(io, rw.wo(), data_av);
+
+    const ns = try zigcelium.marshal([]NSEntry, io, rw.wo(), &.{});
+    const apply_task = ApplyTask{ .main = myc.Proc(anyopaque, anyopaque){ .prog = prog }, .ns = ns };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.apply"),
+        .input = try zigcelium.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
+    };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const value = try zigcelium.unwrapAnyValue([]const u8, io, alloc, rw.ro(), got);
+    defer alloc.free(value);
+    try std.testing.expectEqualStrings("hello\n", value);
+
+    var buf: [64]u8 = undefined;
+    const out_written = try tmp.dir.readFile(io, "out.txt", &buf);
+    try std.testing.expectEqualStrings("hi-out\n", out_written);
+    const err_written = try tmp.dir.readFile(io, "err.txt", &buf);
+    try std.testing.expectEqualStrings("hi-err\n", err_written);
 }

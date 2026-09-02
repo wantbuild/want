@@ -249,6 +249,7 @@ pub const VM = struct {
                 .ASK => error.NotImplemented, // TODO: port effects
                 .DO => error.NotImplemented, // TODO: port effects
                 .INTERACT => try self.opInteract(rf, i, inst, effects),
+                .ANYVALUE_UNWRAP => try self.opAnyValueUnwrap(rf, i, inst, effects),
                 .COND => try self.opCond(rf, i, inst, false, effects),
                 .COND_NOT => try self.opCond(rf, i, inst, true, effects),
                 .UNITE => try self.opUnite(rf, i, inst, effects),
@@ -705,6 +706,27 @@ pub const VM = struct {
         const cid = readCID(ref.data[0..32]);
         const blob = try self.readBlob(cid);
         return .{ ._type = elem_ty, .data = blob };
+    }
+
+    /// ANYVALUE_UNWRAP(av: AnyValue, ty: AnyType) evaluates to the value
+    /// referenced by the AnyValue cell, typed by the expected type descriptor
+    /// `ty`, which must match the descriptor the AnyValue carries. It panics
+    /// on mismatch. This is how a spore program derefs a context value (e.g.
+    /// the build context's stdin/stdout/stderr ports, which the host marshals
+    /// as AnyValue-wrapped Port tokens) back into its concrete form, so it can
+    /// be forwarded to INTERACT or packed into an Input/Output sum case. Like
+    /// LOAD, it reads regardless of effects mode: the operand is expected to be
+    /// a real cell.
+    fn opAnyValueUnwrap(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const av_val = try self.resolve(rf, i, inst.arg0, effects);
+        if (av_val._type.type2.code != .ANY_VALUE) return error.TypeMismatch;
+        const expected = try self.craftType(try self.resolve(rf, i, inst.arg1, effects));
+        const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
+        if (av_val.data.len < av_bytes) return error.InvalidDataLength;
+        var av: myc.AnyValue = undefined;
+        @memcpy(std.mem.asBytes(&av)[0..av_bytes], av_val.data[0..av_bytes]);
+        if (!anyTypeEqual(av._type, expected)) @panic("ANYVALUE_UNWRAP: type mismatch");
+        return try self.loadAnyValue(av);
     }
 
     // ------------------------------------------------------------------
@@ -1165,6 +1187,12 @@ fn isBitLeaf(at: myc.AnyType) bool {
 fn anyTypeBytes(at: myc.AnyType) []const u8 {
     const s = std.mem.asBytes(&at);
     return s[0..AT_BYTES];
+}
+
+/// anyTypeEqual reports whether two AnyType descriptors name the same type:
+/// the same type-code/payload and the same content-addressed descriptor ref.
+fn anyTypeEqual(a: myc.AnyType, b: myc.AnyType) bool {
+    return a.ref.cid == b.ref.cid and a.type2.code == b.type2.code and a.type2.data == b.type2.data;
 }
 
 fn readType2(data: []const u8) myc.Type2 {

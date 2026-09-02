@@ -32,7 +32,7 @@ test "parser table" {
         .{ .source = "\"hello\"", .expected = .{ .string = "hello" } },
         .{ .source = "\"space ok\"", .expected = .{ .string = "space ok" } },
         .{ .source = "#", .expected = .{ .err = error.ExpectedSymbol } },
-        .{ .source = "@00", .expected = .{ .err = error.InvalidRefLength } },
+        .{ .source = "@00", .expected = .{ .err = error.InvalidCidLength } },
         .{ .source = "alpha.", .expected = .{ .err = error.InvalidSymbol } },
 
         .{ .source = "()", .expected = .{ .tag = .SExpr } },
@@ -45,7 +45,7 @@ test "parser table" {
         .{ .source = "[]", .expected = .{ .tag = .Array } },
         .{ .source = "\\{a: B32, b: B32} B32 {(bits.addB32 a b)}", .expected = .{ .tag = .Lambda } },
         .{ .source = "\\{} Unit {}", .expected = .{ .tag = .Lambda } },
-        .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .Ref } },
+        .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .CID } },
         .{ .source = "42", .expected = .{ .tag = .Number } },
         .{ .source = "alpha.beta", .expected = .{ .tag = .Symbol } },
         .{ .source = "alpha_1", .expected = .{ .tag = .Symbol } },
@@ -131,7 +131,7 @@ test "parser recovers a bad value between two valid ones" {
     defer ast.deinit(allocator);
 
     try std.testing.expectEqual(@as(usize, 1), diags.count());
-    try std.testing.expectEqualStrings("invalid ref: expected 64 hex digits", diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("invalid cid: expected 64 hex digits", diags.items.items[0].msg);
 
     // Both valid siblings must still have been parsed.
     switch (ast.parsed) {

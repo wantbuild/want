@@ -302,9 +302,12 @@ pub const System = struct {
 /// myc.Ports can be included arbitrarily in task data.
 pub const Port = union(enum) {
     sys,
-    stdin,
-    stdout,
-    stderr,
+    /// stdin is the process's standard input stream.
+    stdin: std.Io.File,
+    /// stdout is the process's standard output stream.
+    stdout: std.Io.File,
+    /// stderr is the process's standard error stream.
+    stderr: std.Io.File,
     /// wtro is a read-only WorkTree
     wt_ro: *WorkTree,
     // wtrw is a read-write WorkTree

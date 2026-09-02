@@ -17,6 +17,7 @@ test "download executor advertises its ops" {
     try std.testing.expectEqualStrings("download.file", download.Executor.op_names[0]);
     try std.testing.expectEqualStrings("download.tree", download.Executor.op_names[1]);
     try std.testing.expectEqualStrings("download.oci_image", download.Executor.op_names[2]);
+    try std.testing.expectEqualStrings("download.oci_image_ref", download.Executor.op_names[3]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -26,7 +27,26 @@ test "download executor advertises its ops" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try download.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 3), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ops.items.len);
+}
+
+test "parseImageRef resolves a docker.io reference to a registry url" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const image = try download.parseImageRef(alloc, "docker.io/debian:bookworm-slim@sha256:eb37f58646a901dc7727cf448cae36daaefaba79de33b5058dab79aa4c04aefb");
+    defer alloc.free(image.url);
+    defer alloc.free(image.algo);
+
+    try std.testing.expectEqualStrings("https://registry-1.docker.io/v2/library/debian", image.url);
+    try std.testing.expectEqualStrings("sha256", image.algo);
+
+    // The bare hex digest should also parse, defaulting to sha256.
+    const image2 = try download.parseImageRef(alloc, "docker.io/debian@eb37f58646a901dc7727cf448cae36daaefaba79de33b5058dab79aa4c04aefb");
+    defer alloc.free(image2.url);
+    defer alloc.free(image2.algo);
+    try std.testing.expectEqualStrings("sha256", image2.algo);
 }
 
 test "oci image task round-trips" {
@@ -131,7 +151,7 @@ test "system spawns download.file root job" {
     var urls = [_][]const u8{ "http://127.0.0.1:9/" };
     const file_task = download.FileTask{
         .urls = urls[0..],
-        .hash = @as(stores.CID, 0),
+        .hash = .{ .cid = 0 },
         .algo = "blake3",
     };
 
@@ -180,7 +200,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     var urls = [_][]const u8{ url };
     const file_task = download.FileTask{
         .urls = urls[0..],
-        .hash = expected_cid,
+        .hash = .{ .cid = expected_cid },
         .algo = "blake3",
     };
 

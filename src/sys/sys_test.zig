@@ -259,8 +259,8 @@ test "linux.cspawn binds port-backed stdin/stdout" {
 
     const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
 
-    const stdin_port = try system.add_port(.stdin);
-    const stdout_port = try system.add_port(.stdin);
+    const stdin_port = try system.add_port(.{ .stdin = std.Io.File.stdin() });
+    const stdout_port = try system.add_port(.{ .stdout = std.Io.File.stdout() });
 
     var mounts = [_]linux.CSpawnTask.Mount{
         .{ .dst = "/dev", .src = .empty_dir },

@@ -12,9 +12,9 @@ pub const ParseError = std.mem.Allocator.Error || error{
     ExpectedPrim,
     ExpectedString,
     ExpectedLambda,
-    InvalidRefLength,
-    InvalidRef,
-    ExpectedRef,
+    InvalidCidLength,
+    InvalidCid,
+    ExpectedCid,
     UnterminatedString,
     ExpectedNumber,
     UnexpectedCommaInBody,
@@ -131,11 +131,11 @@ pub const Parser = struct {
             };
         }
         if (ch == '@') {
-            const ref = try self.parseRef(source, index, diags);
+            const cid = try self.parseCid(source, index, diags);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .parsed = .{ .Ref = ref },
+                .parsed = .{ .CID = cid },
             };
         }
         if (ch == '#') {
@@ -503,10 +503,10 @@ pub const Parser = struct {
         return source[start + 1 .. index.* - 1];
     }
 
-    fn parseRef(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.Ref {
+    fn parseCid(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.CID {
         _ = self;
         _ = diags;
-        if (index.* >= source.len or source[index.*] != '@') return error.ExpectedRef;
+        if (index.* >= source.len or source[index.*] != '@') return error.ExpectedCid;
         index.* += 1;
 
         const hex_start = index.*;
@@ -515,16 +515,16 @@ pub const Parser = struct {
         }
 
         const hex = source[hex_start..index.*];
-        if (hex.len != 64) return error.InvalidRefLength;
+        if (hex.len != 64) return error.InvalidCidLength;
         if (index.* < source.len and !isDelimiter(source[index.*])) {
-            return error.InvalidRef;
+            return error.InvalidCid;
         }
 
         var cid: [32]u8 = undefined;
         var out_i: usize = 0;
         while (out_i < cid.len) : (out_i += 1) {
-            const hi = hexNibble(hex[out_i * 2]) orelse return error.InvalidRef;
-            const lo = hexNibble(hex[out_i * 2 + 1]) orelse return error.InvalidRef;
+            const hi = hexNibble(hex[out_i * 2]) orelse return error.InvalidCid;
+            const lo = hexNibble(hex[out_i * 2 + 1]) orelse return error.InvalidCid;
             cid[out_i] = (hi << 4) | lo;
         }
 
@@ -625,9 +625,9 @@ pub const Parser = struct {
             error.ExpectedSymbol => "expected a symbol",
             error.InvalidSymbol => "invalid symbol",
             error.ExpectedPrim => "expected a primitive",
-            error.InvalidRefLength => "invalid ref: expected 64 hex digits",
-            error.InvalidRef => "invalid ref",
-            error.ExpectedRef => "expected a ref",
+            error.InvalidCidLength => "invalid cid: expected 64 hex digits",
+            error.InvalidCid => "invalid cid",
+            error.ExpectedCid => "expected a cid",
             error.ExpectedString => "expected a string",
             error.UnterminatedString => "unterminated string",
             error.ExpectedNumber => "expected a number",

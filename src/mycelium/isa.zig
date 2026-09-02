@@ -84,6 +84,11 @@ pub const I2 = packed struct(u30) {
         /// unite(a: T, b: T) => T , with conditions removed.
         /// panics unless exactly one of a, b is defined.
         UNITE,
+        /// anyvalue_unwrap (av: AnyValue, ty: AnyType) => T
+        /// loads the value referenced by an AnyValue cell, checking that the
+        /// descriptor the AnyValue carries matches the expected type `ty`.
+        /// Panics on mismatch; otherwise yields the value typed by `ty`.
+        ANYVALUE_UNWRAP,
     },
     arg0: u8,
     arg1: u8,
@@ -272,6 +277,16 @@ pub fn Builder(comptime cap: usize) type {
         pub fn loadRef(self: *@This(), ref: Node) !Node {
             const r_ref = try self.rel24(ref);
             self.emit(I{ .i1 = I1{ .op = .LOAD, .arg0 = r_ref } });
+            return self.n - 1;
+        }
+
+        /// anyValueUnwrap(av, ty) derefs an AnyValue cell: it evaluates to the
+        /// value the AnyValue references, checking its descriptor matches the
+        /// expected type `ty` (panicking on mismatch).
+        pub fn anyValueUnwrap(self: *@This(), av: Node, ty: Node) !Node {
+            const r_av = try self.rel8(av);
+            const r_ty = try self.rel8(ty);
+            self.emit(I{ .i2 = I2{ .op = .ANYVALUE_UNWRAP, .arg0 = r_av, .arg1 = r_ty } });
             return self.n - 1;
         }
 

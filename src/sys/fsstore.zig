@@ -35,6 +35,9 @@ pub const FSStore = struct {
 
     fn get(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
         const self: *FSStore = @ptrCast(@alignCast(ptr));
+        // A zero-length request (e.g. an empty descriptor blob like Bit's)
+        // cannot read anyway; readStreaming asserts on an empty read buffer.
+        if (buf.len == 0) return 0;
         const name = fileName(cid);
         const file = self.dir.openFile(io, name[0..], .{}) catch |err| {
             if (err == error.FileNotFound) return error.NotFound;

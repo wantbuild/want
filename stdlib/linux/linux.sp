@@ -1,18 +1,18 @@
 (import "build")
-(import "bits")
-(import "fs")
+(import "ns")
 
-/// Bytes is a byte string (a list of bytes).
-(def Bytes (List Byte))
-
-/// CSpec is everything needed to spawn one process inside a new container:
-/// the executable to run, its argv and env, its mounts and its fds.
-(def CSpec (List {
-    binary : Bytes,
-    args   : (List String),
-    env    : (List String),
-    mounts : (List Mount),
-    fds    : (List FilePort),
+/// MountSrc is the tagged union of mount sources, matching CSpawnTask's
+/// Mount.Src: a snapshot of an existing FS, a writable output capture, or a
+/// fresh empty_dir/procfs/sysfs/cgroup2fs/devpts.
+(def MountSrc (Sum {
+    snapshot  : build.FS,
+    output    : Unit,
+    port      : (Port Empty Empty),
+    empty_dir : Unit,
+    procfs    : Unit,
+    sysfs     : Unit,
+    cgroup2fs : Unit,
+    devpts    : Unit,
 }))
 
 /// Mount pins a container path to a source.
@@ -21,53 +21,129 @@
     src : MountSrc,
 }))
 
-/// MountSrc is the tagged union of mount sources: a fresh procfs/sysfs/
-/// cgroup2fs/emptyDir, or an existing FS.
-(def MountSrc (Sum {
-    procfs   : Unit,
-    sysfs    : Unit,
-    cgroup2fs : Unit,
-    emptyDir : Unit,
-    fs       : FS,
+/// Input is how a process's stdin is wired, matching CSpawnTask.Input: closed,
+/// attached to a port, or connected to a port.
+(def Input (Sum {
+    closed : Unit,
+    attach : (Port Empty Empty),
+    port   : (Port Empty Empty),
 }))
 
-/// FilePort is the port of one of a process's fds.
-(def FilePort (Product {
-    port : AnyValue,
+/// Output is how a process's stdout/stderr is captured, matching
+/// CSpawnTask.Output: closed, the job log, or a port.
+(def Output (Sum {
+    closed : Unit,
+    log    : Unit,
+    port   : (Port Empty Empty),
 }))
 
-/// procfs mounts a fresh procfs.
-(def procfs \{} MountSrc {
-    {procfs : Unit}
+/// CSpec is everything needed to spawn one process inside a new container. It
+/// marshals directly onto the host's CSpawnTask: the executable (a wantfs.Root
+/// with the binary at its root), its argv/env/working directory, its mounts,
+/// and its stdin/stdout/stderr plumbing.
+(def CSpec (Product {
+    init   : build.FS,
+    args   : (List String),
+    env    : (List String),
+    wd     : String,
+    mounts : (List Mount),
+    stdin  : Input,
+    stderr : Output,
+    stdout : Output,
+}))
+
+/// CSpawnResult is what a cspawn returns: the payload's exit code plus the
+/// wantfs trees captured from any output mounts.
+(def CSpawnResult (Product {
+    exit_code : B8,
+    outputs   : (List build.FS),
+}))
+
+/// snapshot mounts an existing FS, materialized into the container.
+(def snapshot \{root : build.FS} MountSrc {
+    (#typed MountSrc {0 : root})
 })
 
-/// sysfs mounts a fresh sysfs.
-(def sysfs \{} MountSrc {
-    {sysfs : Unit}
-})
-
-/// cgroup2fs mounts a trimmed cgroup2 filesystem.
-(def cgroup2fs \{} MountSrc {
-    {cgroup2fs : Unit}
+/// output mounts a fresh writable directory whose contents are captured back
+/// into wantfs after the process exits.
+(def output \{} MountSrc {
+    (#typed MountSrc {1 : {}})
 })
 
 /// emptyDir mounts a fresh empty directory.
 (def emptyDir \{} MountSrc {
-    {emptyDir : Unit}
+    (#typed MountSrc {3 : {}})
 })
 
-/// fs mounts an existing FS rooted at the mount point.
-(def fs \{root : FS} MountSrc {
-    {fs : root}
+/// procfs mounts a fresh procfs.
+(def procfs \{} MountSrc {
+    (#typed MountSrc {4 : {}})
+})
+
+/// sysfs mounts a fresh sysfs.
+(def sysfs \{} MountSrc {
+    (#typed MountSrc {5 : {}})
+})
+
+/// cgroup2fs mounts a trimmed cgroup2 filesystem.
+(def cgroup2fs \{} MountSrc {
+    (#typed MountSrc {6 : {}})
+})
+
+/// devpts mounts a fresh devpts.
+(def devpts \{} MountSrc {
+    (#typed MountSrc {7 : {}})
+})
+
+/// mount pins a source onto a container path.
+(def mount \{dst : String, src : MountSrc} Mount {
+    (#typed Mount {dst : dst, src : src})
+})
+
+/// stdinClosed closes the process's stdin.
+(def stdinClosed \{} Input {
+    (#typed Input {0 : {}})
+})
+
+/// outputClosed closes a process output stream.
+(def outputClosed \{} Output {
+    (#typed Output {0 : {}})
+})
+
+/// outputLog captures a process output stream to the job log.
+(def outputLog \{} Output {
+    (#typed Output {1 : {}})
+})
+
+/// stdinAttach attaches a process's stdin to the build context's stdin port,
+/// so the container inherits the host terminal's stdin.
+(def stdinAttach \{ctx : build.Ctx} Input {
+    (#typed Input {1 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdin") 0))})
+})
+
+/// stdinConnect connects a process's stdin to the build context's stdin port.
+(def stdinConnect \{ctx : build.Ctx} Input {
+    (#typed Input {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdin") 0))})
+})
+
+/// stdoutPort connects a process's stdout to the build context's stdout port.
+(def stdoutPort \{ctx : build.Ctx} Output {
+    (#typed Output {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdout") 0))})
+})
+
+/// stderrPort connects a process's stderr to the build context's stderr port.
+(def stderrPort \{ctx : build.Ctx} Output {
+    (#typed Output {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stderr") 0))})
 })
 
 /// run spawns the container described by cspec through the linux executor,
-/// returning the process's exit code.
-(def run \{ctx : build.Ctx, cspec : CSpec} B32 {
-    (build.spawn ctx "linux.spawn" cspec)
+/// returning the CSpawnResult (exit code plus captured outputs).
+(def run \{ctx : build.Ctx, cspec : CSpec} CSpawnResult {
+    (build.spawn ctx "linux.cspawn" cspec)
 })
 
-/// fileAtPath pulls a single file out of a container FS/rootfs.
-(def fileAtPath \{root : FS, path : String} FS {
-    (fs.pick root path)
+/// fileAtPath pulls a single file out of a container FS/rootfs as a flat
+/// single-file FS.
+(def fileAtPath \{ctx : build.Ctx, root : build.FS, path : String} build.FS {
+    (build.fileAt ctx root path)
 })

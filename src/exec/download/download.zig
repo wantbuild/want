@@ -16,9 +16,11 @@ pub const FileTask = struct {
     /// http
     /// https
     urls: [][]const u8,
-    /// hash is the hash of url
-    hash: stores.CID,
-    /// algo is the hash algorithm, sha256 and blake3 are supported
+    /// hash is the content-address of the file, verified against the
+    /// downloaded bytes. It is an opaque reference (Ref(Opaque)); a spore
+    /// program expresses it as a `@<64 hex>` CID literal.
+    hash: myc.Ref(anyopaque),
+    /// algo is the hash algorithm, sha256 and blake3 are supported.
     algo: []const u8,
 };
 
@@ -59,11 +61,19 @@ pub const OciImageTask = struct {
     hash: stores.CID,
 };
 
+/// OciRefTask pulls a container image from a canonical reference string (e.g.
+/// "docker.io/debian:bookworm-slim@sha256:<hex>"). The reference is parsed
+/// server-side into an OciImageTask.
+pub const OciRefTask = struct {
+    ref: []const u8,
+};
+
 pub const Executor = struct {
     pub const op_names = [_][]const u8{
         "download.file",
         "download.tree",
         "download.oci_image",
+        "download.oci_image_ref",
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -83,6 +93,7 @@ pub const Executor = struct {
                 .{ "file", "download.file", FileTask },
                 .{ "tree", "download.tree", TreeTask },
                 .{ "oci_image", "download.oci_image", OciImageTask },
+                .{ "oci_image_ref", "download.oci_image_ref", OciRefTask },
             },
             alloc,
             jc.io,
@@ -93,6 +104,7 @@ pub const Executor = struct {
             .file => |t| try execFile(jc, t),
             .tree => |t| try execTree(jc, t),
             .oci_image => |t| try execOciImage(jc, t),
+            .oci_image_ref => |t| try execOciImageRef(jc, t),
         };
     }
 
@@ -101,7 +113,7 @@ pub const Executor = struct {
     /// returned marshalled as an AnyValue. If no URL matches, an error is
     /// returned.
     pub fn execFile(jc: *sys.JobCtx, task: FileTask) !sys.Result {
-        const root = try downloadMatching(jc, task.urls, task.hash, task.algo);
+        const root = try downloadMatching(jc, task.urls, task.hash.cid, task.algo);
         return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
 
@@ -215,7 +227,72 @@ pub const Executor = struct {
         const root = try w.flush();
         return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
+
+    /// execOciImageRef parses a canonical image reference into an OciImageTask
+    /// and delegates to execOciImage.
+    pub fn execOciImageRef(jc: *sys.JobCtx, task: OciRefTask) !sys.Result {
+        const image = try parseImageRef(jc.allocator, task.ref);
+        defer jc.allocator.free(image.url);
+        defer jc.allocator.free(image.algo);
+        const t = OciImageTask{
+            .url = image.url,
+            .algo = image.algo,
+            .hash = image.hash,
+        };
+        return execOciImage(jc, t);
+    }
 };
+
+// parseImageRef resolves a canonical "path:tag@digest" image reference (the
+// string the docker stdlib's imageURL builds) into an OciImageTask: the
+// registry repository base URL, the digest algorithm, and the pinned manifest
+// hash. Docker Hub official images (a single path component) are expanded into
+// the library/ namespace. Loopback hosts use http so a hermetic registry mock
+// can be addressed by reference.
+pub fn parseImageRef(allocator: std.mem.Allocator, ref: []const u8) !OciImageTask {
+    const at = std.mem.lastIndexOfScalar(u8, ref, '@') orelse return error.InvalidImageRef;
+    const digest = ref[at + 1 ..];
+    const path_tag = ref[0..at];
+    const path = if (std.mem.lastIndexOfScalar(u8, path_tag, ':')) |c| path_tag[0..c] else path_tag;
+    if (path.len == 0) return error.InvalidImageRef;
+
+    // "sha256:<hex>" or bare hex; default to sha256.
+    const algo = if (std.mem.indexOfScalar(u8, digest, ':')) |c| digest[0..c] else "sha256";
+    const hex = if (std.mem.indexOfScalar(u8, digest, ':')) |c| digest[c + 1 ..] else digest;
+    if (hex.len != 64) return error.InvalidImageRef;
+
+    var digest_buf: [128]u8 = undefined;
+    const digest_for_cid: []const u8 = if (std.mem.indexOfScalar(u8, digest, ':') != null)
+        digest
+    else blk: {
+        break :blk std.fmt.bufPrint(&digest_buf, "{s}:{s}", .{ algo, hex }) catch return error.InvalidImageRef;
+    };
+
+    const slash = std.mem.indexOfScalar(u8, path, '/');
+    const host = if (slash) |i| path[0..i] else path;
+    const repo = if (slash) |i| path[i + 1 ..] else path;
+
+    const is_docker_hub = std.mem.eql(u8, host, "docker.io");
+    const registry_host = if (is_docker_hub) "registry-1.docker.io" else host;
+    const repo_path = if (is_docker_hub and std.mem.indexOfScalar(u8, repo, '/') == null)
+        try std.fmt.allocPrint(allocator, "library/{s}", .{repo})
+    else
+        try allocator.dupe(u8, repo);
+    defer allocator.free(repo_path);
+
+    const scheme: []const u8 =
+        if (is_docker_hub) "https"
+        else if (std.mem.startsWith(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "localhost")) "http"
+        else "https";
+
+    const url = try std.fmt.allocPrint(allocator, "{s}://{s}/v2/{s}", .{ scheme, registry_host, repo_path });
+    const hash = try oci.digestToCid(algo, digest_for_cid);
+    return .{
+        .url = url,
+        .algo = try allocator.dupe(u8, algo),
+        .hash = hash,
+    };
+}
 
 // Blob is a piece of image content together with its content-address hex, for
 // emitting an OCI image layout's blobs/sha256/<hex> files in sorted order.

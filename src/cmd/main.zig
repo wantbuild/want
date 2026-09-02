@@ -159,7 +159,7 @@ pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTre
         .env = env,
         .wd = "/root",
         .mounts = &mounts,
-        .stdin = .{ .attach = try bsys.add_port(.stdin) },
+        .stdin = .{ .attach = try bsys.add_port(.{ .stdin = std.Io.File.stdin() }) },
         .stderr = .{ .log = {} },
         .stdout = .{ .log = {} },
     };

@@ -67,4 +67,9 @@ test "layoutIndex renders a v1.0.0 OCI image index naming one manifest" {
     try std.testing.expectEqualStrings("application/vnd.oci.image.manifest.v1+json", descriptor.get("mediaType").?.string);
     try std.testing.expectEqualStrings(digest, descriptor.get("digest").?.string);
     try std.testing.expectEqual(@as(i64, 1234), descriptor.get("size").?.integer);
+    const annotations = switch (descriptor.get("annotations").?) {
+        .object => |o| o,
+        else => return error.DescriptorAnnotationsNotAnObject,
+    };
+    try std.testing.expectEqualStrings("latest", annotations.get("org.opencontainers.image.ref.name").?.string);
 }

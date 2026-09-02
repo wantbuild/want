@@ -384,7 +384,8 @@ pub fn layoutIndex(allocator: std.mem.Allocator, manifest_digest: []const u8, ma
         allocator,
         "{{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\"," ++
             "\"manifests\":[{{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\"," ++
-            "\"digest\":\"{s}\",\"size\":{d}}}]}}",
+            "\"digest\":\"{s}\",\"size\":{d}," ++
+            "\"annotations\":{{\"org.opencontainers.image.ref.name\":\"latest\"}}}}]}}",
         .{ manifest_digest, manifest_size },
     );
 }

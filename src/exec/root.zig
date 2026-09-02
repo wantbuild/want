@@ -9,14 +9,16 @@ pub const wasm = @import("wasm/wasm.zig");
 pub const mvm = @import("mvm/mvm.zig");
 pub const download = @import("download/download.zig");
 pub const spore = @import("spore/spore.zig");
+pub const wantfs = @import("wantfs/wantfs.zig");
 
 const Linux = linux;
 const Wasm = wasm;
 const Mvm = mvm;
 const Download = download;
 const Spore = spore;
+const Wantfs = wantfs;
 
-const ExecutorKind = enum { linux, wasm, mvm, download, spore };
+const ExecutorKind = enum { linux, wasm, mvm, download, spore, wantfs };
 
 const sub_executors = .{
     .{ .kind = .linux, .Exec = Linux.Executor },
@@ -24,6 +26,7 @@ const sub_executors = .{
     .{ .kind = .mvm, .Exec = Mvm.Executor },
     .{ .kind = .download, .Exec = Download.Executor },
     .{ .kind = .spore, .Exec = Spore.Executor },
+    .{ .kind = .wantfs, .Exec = Wantfs.Executor },
 };
 
 const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
@@ -166,6 +169,7 @@ pub const Executor = struct {
     mvm: Mvm.Executor = .{},
     download: Download.Executor = .{},
     spore: Spore.Executor = .{},
+    wantfs: Wantfs.Executor = .{},
 
     pub fn init() Executor {
         return .{};
@@ -181,6 +185,7 @@ pub const Executor = struct {
                     .mvm => self.mvm.exec(jc, task),
                     .download => self.download.exec(jc, task),
                     .spore => self.spore.exec(jc, task),
+                    .wantfs => self.wantfs.exec(jc, task),
                 };
                 return catchSystemError(jc, result);
             }
@@ -196,4 +201,5 @@ test {
     _ = @import("download/download.zig");
     _ = @import("download/download_test.zig");
     _ = @import("spore/spore.zig");
+    _ = @import("wantfs/wantfs.zig");
 }

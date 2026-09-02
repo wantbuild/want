@@ -299,7 +299,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     const root = try w.flush();
 
     // A populated namespace: one well-known key bound to a non-sys port token.
-    const port = try system.add_port(.stdout);
+    const port = try system.add_port(.{ .stdout = std.Io.File.stdout() });
     const entry = mvm.NSEntry{
         .key = try myc.String.init(io, rw.wo(), "stdout"),
         .value = try zigcelium.makeAnyValue(myc.Port(void, void), io, rw.wo(), port),

@@ -448,6 +448,7 @@ const Prim = enum {
     interact,
     post,
     load,
+    unwrapAnyValue,
     _proc,
     closure,
 
@@ -497,6 +498,7 @@ fn primFromName(name: []const u8) ?Prim {
         .{ "interact", Prim.interact },
         .{ "post", Prim.post },
         .{ "load", Prim.load },
+        .{ "unwrapAnyValue", Prim.unwrapAnyValue },
         .{ "proc", Prim._proc },
         .{ "closure", Prim.closure },
         .{ "def", Prim.def },
@@ -631,6 +633,20 @@ fn typesMatch(got: myc.dyn.Type, want: myc.dyn.Type) bool {
     }
 }
 
+/// listCatType returns the common static type of two List-typed operands
+/// (their element types must match), or null when either operand is not a
+/// statically-known List. It drives the `concat` lowering: two Strings
+/// concatenate to a flat List rather than a nested Product.
+fn listCatType(a: ?myc.dyn.Type, b: ?myc.dyn.Type) ?myc.dyn.Type {
+    if (a == null or b == null) return null;
+    const at = a.?;
+    const bt = b.?;
+    if (at != .list or bt != .list) return null;
+    if (at.list.elem.type2.code != bt.list.elem.type2.code) return null;
+    if (at.list.elem.ref.cid != bt.list.elem.ref.cid) return null;
+    return at;
+}
+
 /// bitWidthTy returns the mycelium type of a width-n bit string: Array[Bit, n].
 fn bitWidthTy(width: u32) myc.dyn.Type {
     return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = width } };
@@ -642,6 +658,14 @@ fn bitWidthTy(width: u32) myc.dyn.Type {
 /// reference collapses to the same opaque structural type.
 fn portType() myc.dyn.Type {
     return .{ .port = .{ .motor = myc.AnyType.comptimeInit(void), .sensor = myc.AnyType.comptimeInit(void) } };
+}
+
+/// opaqueRefType is the natural type of a bare CID literal: a reference to an
+/// opaque pointee (`Ref(Opaque)`), i.e. a 256-bit content address with no
+/// statically-known pointee type. In a `(Ref T)` position a CID coerces to the
+/// typed reference instead.
+fn opaqueRefType() myc.dyn.Type {
+    return .{ .ref = .{ .elem = myc.AnyType.comptimeInit(anyopaque) } };
 }
 
 /// InvalidTypeExpr is raised when a type expression cannot be resolved to a
@@ -658,6 +682,7 @@ const TypeName = union(enum) {
     array,
     port,
     proc,
+    ref,
     @"struct",
     @"union",
 };
@@ -670,6 +695,7 @@ fn resolveTypeName(sym: []const u8) ?TypeName {
     if (std.mem.eql(u8, sym, "Array")) return .array;
     if (std.mem.eql(u8, sym, "Port")) return .port;
     if (std.mem.eql(u8, sym, "Proc")) return .proc;
+    if (std.mem.eql(u8, sym, "Ref")) return .ref;
     if (std.mem.eql(u8, sym, "Struct")) return .@"struct";
     if (std.mem.eql(u8, sym, "TaggedUnion")) return .@"union";
     return null;
@@ -715,11 +741,13 @@ fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.dyn.Type) !myc.AnyType {
         .list => |l| myc.AnyType.init(myc.ListType, io, wo, l),
         .port => |p| myc.AnyType.init(myc.PortType, io, wo, p),
         .proc => |p| myc.AnyType.init(myc.ProcType, io, wo, p),
+        .ref => |r| myc.AnyType.init(myc.RefType, io, wo, r),
         .product => |fields| structAnyType(io, wo, .product, fields),
         .sum => |fields| structAnyType(io, wo, .sum, fields),
         .distinct => |d| try distinctAnyType(io, wo, d),
         .any_value => myc.AnyType.comptimeInit(myc.AnyValue),
         .any_type => myc.AnyType.comptimeInit(myc.AnyType),
+        .opaque_kind => myc.AnyType.comptimeInit(anyopaque),
         else => error.CannotInfer,
     };
 }
@@ -846,6 +874,7 @@ fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
     if (std.mem.eql(u8, s, "Bit")) return .{ .bit = .{} };
     if (std.mem.eql(u8, s, "Unit")) return .{ .product = &.{} };
     if (std.mem.eql(u8, s, "Empty")) return .{ .sum = &.{} };
+    if (std.mem.eql(u8, s, "Opaque")) return .{ .opaque_kind = {} };
     if (std.mem.eql(u8, s, "Byte")) return byteType();
     if (std.mem.eql(u8, s, "String")) return .{ .list = .{ .elem = try anyTypeFor(io, wo, byteType()) } };
     if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) {
@@ -1085,6 +1114,11 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro:
         },
         .port => {
             return portType();
+        },
+        .ref => {
+            if (children.len != 2) return error.InvalidTypeExpr;
+            const elem = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[1]);
+            return .{ .ref = .{ .elem = try anyTypeFor(io, wo, elem) } };
         },
         .@"struct" => {
             // A Struct's type expression is `(Struct {name: T, ...})`. The
@@ -1993,6 +2027,7 @@ pub const Compiler = struct {
             .Array => |items| self.compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
             .Product => |items| self.compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
             .Table => |pairs| self.compileTableLiteral(io, wo, gen, scope, diags, node, pairs, expected),
+            .CID => |cid| self.compileCidLiteral(io, wo, gen, scope, diags, node, cid.cid, expected),
             // A bare `#name` in value position has no lowering of its own
             // (primitives are only meaningful at the head of an SExpr). It is
             // an unknown primitive unless it resolved at the head of an SExpr,
@@ -2167,7 +2202,7 @@ pub const Compiler = struct {
     fn compileArgSoft(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, arg: ast_mod.AST, preferred: ?myc.dyn.Type) anyerror!Code {
         if (preferred == null) return self.compileAST(io, wo, gen, scope, diags, arg, null);
         return switch (arg.parsed) {
-            .Number, .String, .Array, .Product, .Table => self.compileAST(io, wo, gen, scope, diags, arg, preferred),
+            .Number, .String, .Array, .Product, .Table, .CID => self.compileAST(io, wo, gen, scope, diags, arg, preferred),
             else => self.compileAST(io, wo, gen, scope, diags, arg, null),
         };
     }
@@ -2192,6 +2227,24 @@ pub const Compiler = struct {
         const result = Code{
             .node = try gen.addConst(tightBytes(myc.String, &str_val), string_ty),
             .ty = .{ .list = .{ .elem = byte_ty } },
+        };
+        return self.conform(io, wo, gen, scope, diags, result, expected, node);
+    }
+
+    /// compileCidLiteral compiles a CID literal (`@<64 hex>`) to a 256-bit
+    /// content-address constant. In a `(Ref T)` position it coerces to the
+    /// typed reference (the same 256 bits tagged with T); otherwise it has the
+    /// opaque reference type `Ref(Opaque)`.
+    fn compileCidLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, cid: [32]u8, expected: ?myc.dyn.Type) anyerror!Code {
+        const ref_ty: myc.dyn.Type = if (expected) |e| blk: {
+            if (std.meta.activeTag(e) == .ref) break :blk e;
+            break :blk opaqueRefType();
+        } else opaqueRefType();
+        const at = try anyTypeFor(io, wo, ref_ty);
+        const result = Code{
+            .node = try gen.addConst(cid[0..], at),
+            .bits = myc.REF_BITS,
+            .ty = ref_ty,
         };
         return self.conform(io, wo, gen, scope, diags, result, expected, node);
     }
@@ -2228,10 +2281,10 @@ pub const Compiler = struct {
                 _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
                 var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
                 defer elem_ht.deinit();
-                var bits = if (items.len == 0) try gen.pb.imm(0, 0) else (try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
+                var bits = if (items.len == 0) try gen.pb.imm(0, 0) else (try self.compileArgSoft(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
                 for (0..items.len) |i| {
                     if (i == 0) continue;
-                    const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
+                    const e = try self.compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ht.x);
                     bits = try gen.pb.concat(bits, e.node);
                 }
                 const crafted = try buildListValue(gen, io, wo, bits, items.len, l.elem);
@@ -2439,14 +2492,15 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         };
         if (sel >= fields.len) return error.SumCaseOutOfRange;
 
-        // Load each case's dynamic type; its width must be statically known
-        // to lay out the sum slot.
+        // Load each case's dynamic type and its packed bit width, so the sum
+        // slot can be laid out even when a case is a runtime-sized value
+        // (String, Port, a nested product like FS, ...).
         var case_tys: [MaxParams]myc.dyn.Type = undefined;
         var widths: [MaxParams]usize = undefined;
         var max_bits: usize = 0;
         for (fields, 0..) |f, k| {
             const ct = try self.loadDynType(io, wo, gen, f);
-            const w = unionCaseBits(ct) orelse return error.SumWidthUnknown;
+            const w = try self.atSize(io, gen, f);
             case_tys[k] = ct;
             widths[k] = w;
             max_bits = @max(max_bits, w);
@@ -2531,6 +2585,19 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     if (children.len != 3) return error.UnsupportedBody;
                     const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    // Concatenating two values of the same List element type
+                    // (e.g. two Strings) lowers to a real list concat — the two
+                    // list cells packed into an Array[List[T], 2] and merged by
+                    // LIST_CONCAT — rather than a bit-wise Product merge, which
+                    // would nest the cells instead of flattening the bytes.
+                    if (listCatType(a.ty, b.ty)) |list_ty| {
+                        const list_at = try anyTypeFor(io, wo, list_ty);
+                        const arr_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = list_at, .len = 2 });
+                        const type_node = try gen.craftExemplar(io, wo, arr_at);
+                        const cells = try gen.pb.craft(type_node, try gen.pb.concat(a.node, b.node));
+                        const result: Code = .{ .node = try gen.pb.listConcat(cells), .ty = list_ty };
+                        return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                    }
                     const bits = if (a.bits != null and b.bits != null) a.bits.? + b.bits.? else null;
                     const ty = if (bits) |bw| bitWidthTy(bw) else null;
                     const result: Code = .{ .node = try gen.pb.concat(a.node, b.node), .bits = bits, .ty = ty };
@@ -2692,6 +2759,25 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     if (children.len != 2) return error.UnsupportedBody;
                     const ref = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const result: Code = .{ .node = try gen.pb.loadRef(ref.node) };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // unwrapAnyValue(T, av) => T: derefs an AnyValue, checking its
+                // runtime descriptor matches the compile-time type T. The
+                // context marshals its ports as AnyValue-wrapped Port tokens;
+                // unwrapAnyValue loads the token (typed by T) so it can be used
+                // as interact's port argument or an Input/Output sum payload.
+                // A mismatch panics at runtime.
+                .unwrapAnyValue => {
+                    if (children.len != 3) return error.UnsupportedBody;
+                    const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, children[1]);
+                    const at = try anyTypeFor(io, wo, ty);
+                    // Compile the AnyValue operand first so the type descriptor
+                    // constant (emitted by addConst) lands immediately before
+                    // the ANYVALUE_UNWRAP, within its 8-bit relative operand
+                    // range.
+                    const av = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), myc.AnyType.comptimeInit(myc.AnyType));
+                    const result: Code = .{ .node = try gen.pb.anyValueUnwrap(av.node, type_node), .bits = dynTypeBits(ty), .ty = ty };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 // apply(proc, input) => output. When the callee is the self
@@ -2943,7 +3029,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                 return error.CannotInfer;
             }
         }
-        if (children.len < 2) return error.UnsupportedBody;
+        if (children.len < 1) return error.UnsupportedBody;
         const head = switch (children[0].parsed) {
             .Symbol => |s| s,
             else => return error.UnsupportedBody,
@@ -2967,11 +3053,13 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         // arguments so numbers get widened to match.
         const param_types = calleeParamTypes(io, wo, gen.ro, gen.file_scope, gen.asts, head);
         var args: [MaxParams]myc.ProgBuilder.Node = undefined;
+        var arg_codes: [MaxParams]Code = undefined;
         if (children.len - 1 > MaxParams) return error.TooManyParameters;
         for (children[1..], 0..) |arg, i| {
             const preferred: ?myc.dyn.Type = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
             const a = try self.compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
             args[i] = a.node;
+            arg_codes[i] = a;
         }
 
         // Build In = product of the args, then the full input. A
@@ -2983,6 +3071,8 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         // FIELD-binds its parameters.
         const in_node = if (children.len - 1 == 1)
             args[0]
+        else if (children.len - 1 == 0)
+            try gen.pb.imm(0, 0)
         else blk: {
             var acc = try gen.pb.concat(args[0], args[1]);
             for (2..(children.len - 1)) |i| acc = try gen.pb.concat(acc, args[i]);
@@ -3002,6 +3092,15 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                 const exemplar = try gen.craftExemplar(io, wo, flat);
                 return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = null };
             }
+            // The callee's declaration (an imported probe: no parameter table
+            // in this file) is unavailable, so shape the flat product from the
+            // compiled arguments' static types. Their natural widths match the
+            // callee's declared parameter types, so its FIELD bindings slice
+            // the right cells.
+            if (self.argsFlatType(io, wo, arg_codes[0 .. children.len - 1])) |flat| {
+                const exemplar = try gen.craftExemplar(io, wo, flat);
+                return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = null };
+            }
         }
 
         const callee_node = try gen.refConst(io, callee_v);
@@ -3014,6 +3113,25 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         _ = self;
         const lam = calleeLambda(gen.asts, head) orelse return null;
         return flatParamType(io, wo, gen.ro, gen.file_scope, gen.asts, lam[0].parsed.Table);
+    }
+
+    /// argsFlatType builds the flat Product descriptor from the compiled
+    /// argument types of a 3+ argument call, or null when any argument's
+    /// static type is unknown (the concat input then stays nested). It is the
+    /// fallback for an imported callee whose declaration is not in this file:
+    /// the arguments' natural widths match the callee's declared parameter
+    /// types, so crafting the input to this shape lets the callee's FIELD
+    /// bindings slice the right cells.
+    fn argsFlatType(self: *Self, io: std.Io, wo: stores.WO, codes: []const Code) ?myc.AnyType {
+        _ = self;
+        if (codes.len < 3) return null;
+        for (codes) |c| if (c.ty == null) return null;
+        const fields = std.heap.page_allocator.allocWithOptions(myc.AnyType, codes.len, std.mem.Alignment.@"1", null) catch return null;
+        defer std.heap.page_allocator.free(fields);
+        for (codes, 0..) |c, i| {
+            fields[i] = anyTypeFor(io, wo, c.ty.?) catch return null;
+        }
+        return structAnyType(io, wo, .product, fields) catch null;
     }
 
     /// compileContainerCall lowers call syntax on a statically-typed
@@ -3110,6 +3228,18 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         // The loaded structure outlives the loader's arena; allocate from
         // the page allocator so per-test leak checking does not flag it.
         return try dupDynType(std.heap.page_allocator, ht.x);
+    }
+
+    /// atSize computes the packed bit width of a type descriptor, recursively
+    /// resolving nested product/sum/list/ref/port cases. Unlike unionCaseBits,
+    /// it handles arbitrary runtime-sized types (String, Port, nested
+    /// products), so a Sum case whose payload is an FS or a Port can be laid
+    /// out when constructing a Sum value.
+    fn atSize(self: *Self, io: std.Io, gen: *Gen, at: myc.AnyType) !usize {
+        _ = self;
+        var ht = try myc.dyn.HeapType.init(io, gen.alloc, gen.ro, at);
+        defer ht.deinit();
+        return try ht.sizeOf(io, gen.alloc, gen.ro);
     }
 
     /// resolveNameIndex resolves a field/case *name symbol* against a
@@ -3344,6 +3474,10 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                 break :blk zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
             },
             .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
+            .CID => |cid| blk: {
+                const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
+                break :blk zmyc.makeAnyValueCtx(zctx, myc.Ref(anyopaque), io, myc.Ref(anyopaque){ .cid = c });
+            },
             else => error.UnsupportedExpr,
         };
     }

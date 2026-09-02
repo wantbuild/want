@@ -517,6 +517,54 @@ test "compiled interact dispatches through the registered handler" {
     try expectValue(&r, result, u8, @as(u8, 8));
 }
 
+test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // f(p) = interact(unwrapAnyValue((Port Empty Empty), field(p, 0)), 7). The
+    // build context marshals each of its ports as an AnyValue wrapping a Port
+    // token (assembleCtx does AnyValue.init(Port, ...)), so unwrapAnyValue is
+    // the expression that recovers the raw 256-bit token: it loads the
+    // AnyValue cell's ref, checked against the (Port Empty Empty) type. The
+    // product field keeps the AnyValue cell intact (the apply input is dereffed
+    // by the VM, so a bare AnyValue param would arrive as a Port).
+    const proc_value = try r.compileSymbol("(def f \\{p: (Product {av : AnyValue})} AnyValue {(interact (unwrapAnyValue (Port Empty Empty) (field p 0)) 7)})\n", "f");
+
+    const port_tok = myc.Port(void, void){ .token = 0xDEADBEEF };
+    const PT = myc.Product(&.{ myc.AnyValue });
+    const av = try myc.AnyValue.init(myc.Port(void, void), r.io(), r.wo(), port_tok);
+    const pv: PT = .{ .data = .{ .@"0" = av } };
+    const args = try myc.AnyValue.init(PT, r.io(), r.wo(), pv);
+
+    var handler = TestHandler{ .port = .{ .token = 0 }, .value = undefined };
+    const result = try r.runProcWith(proc_value, args, .{ .ctx = &handler, .interact = testInteractFn });
+    try std.testing.expectEqual(@as(u256, 0xDEADBEEF), handler.port.token);
+    try expectValue(&r, result, u8, @as(u8, 8));
+}
+
+test "unwrapAnyValue packs a deref'd port into a Sum case payload" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // g(p) = field((Sum (Port Empty Empty) B8){0: unwrapAnyValue((Port Empty
+    // Empty), field(p, 0))}, 0). A linux.Input/Output case payload is exactly
+    // a (Port Empty Empty), so proving the deref'd port rounds-trips through a
+    // Sum literal shows the stdinAttach/stdoutPort/stderrPort helpers build
+    // their sums correctly. The result is dynamic (field's result type is not
+    // tracked), so the def returns AnyValue and the test checks the resulting
+    // Port value directly.
+    const proc_value = try r.compileSymbol("(def g \\{p: (Product {av : AnyValue})} AnyValue {(field (#typed (Sum (Port Empty Empty) B8) {0 : (unwrapAnyValue (Port Empty Empty) (field p 0))}) 0)})\n", "g");
+
+    const port_tok = myc.Port(void, void){ .token = 0xCAFEBABE };
+    const PT = myc.Product(&.{ myc.AnyValue });
+    const av = try myc.AnyValue.init(myc.Port(void, void), r.io(), r.wo(), port_tok);
+    const pv: PT = .{ .data = .{ .@"0" = av } };
+    const args = try myc.AnyValue.init(PT, r.io(), r.wo(), pv);
+
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, myc.Port(void, void), port_tok);
+}
+
 test "string literal compiles to a String value" {
     var r = Runner.init();
     defer r.deinit();
@@ -531,6 +579,23 @@ test "string literal compiles to a String value" {
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
     const result = try r.runProcSync(proc_value, args);
     const want = try myc.String.init(r.io(), r.wo(), "hello");
+    try expectValue(&r, result, myc.String, want);
+}
+
+test "concat of two Strings builds one flat String" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // A concat of two (List Byte) operands lowers to a real list concat — a
+    // flat String — rather than a nested Product, which is what docker.imageURL
+    // needs to build "path:tag@digest" at runtime.
+    const proc_value = try r.compileSymbol("(def f \\{} String {(concat \"ab\" \"cd\")})\n", "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    const want = try myc.String.init(r.io(), r.wo(), "abcd");
     try expectValue(&r, result, myc.String, want);
 }
 

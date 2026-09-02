@@ -101,6 +101,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .ASK => Type.Opaque, // TODO: port effects
                 .DO => try resolveType(infos, i, inst.arg1), // do(effect, b) evaluates to b
                 .INTERACT => Type.Opaque, // result is the host's response, not statically known
+                .ANYVALUE_UNWRAP => Type.Opaque, // result is the runtime type named by arg1
                 .LIST_SLOT => blk: {
                     const t = try resolveType(infos, i, inst.arg0);
                     if (t == .List) break :blk t.List.elem.*;
