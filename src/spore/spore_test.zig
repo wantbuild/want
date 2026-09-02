@@ -151,6 +151,41 @@ test "builder rejects import cycles" {
     try std.testing.expectError(error.ImportCycle, buildExpectClean(&builder, &store, "a.sp"));
 }
 
+test "imported type alias resolves in a type position" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // a defines a type alias; b imports it and references it (without a local
+    // alias) in several type positions: as a List element, as a Sum case, and
+    // as a lambda parameter annotation. The latter is the discriminator: x's
+    // annotation only types it as a Product (so `(x 0)` compiles as a field
+    // access) when a.SomeType actually resolves across the boundary — a broken
+    // resolve leaves x untyped and records an "undefined symbol" diag.
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("a/a.sp", 0o100644, "(def SomeType (Product B32))\n");
+    try w.putFile("b/b.sp", 0o100644,
+        "(import \"a\")\n" ++
+        "(def Use (List a.SomeType))\n" ++
+        "(def MountSrc (Sum { snapshot: a.SomeType, output: Unit }))\n" ++
+        "(def f \\{x: a.SomeType} B32 {(x 0)})\n");
+    const root = try w.flush();
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    defer builder.deinit();
+
+    // Compiles cleanly: zero diagnostics, and every def defined by b. Use and
+    // MountSrc are exported as values whose dynamic type is an AnyType (see
+    // addDef), so a.SomeType resolved across the package boundary.
+    const module = try buildExpectClean(&builder, &store, "b");
+    try std.testing.expectEqual(@as(usize, 3), module.ns.len);
+}
+
 /// buildExpectClean builds `path` via `builder`, requiring that no diagnostics
 /// were produced. It owns the diagnostics buffer and returns the Module.
 fn buildExpectClean(builder: *spore.Builder, store: *stores.Mem, path: []const u8) !spore.Module {

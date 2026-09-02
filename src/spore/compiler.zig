@@ -558,8 +558,10 @@ const PrimTable = std.StringHashMap(Prim);
 const ImportMap = std.StringHashMap(Module);
 
 // FileScope maps the aliases visible in a single file's namespace to values.
-// Imported modules dump `{path}.{symbol}` entries here. Keys are duplicated and
-// owned by the scope, freed on deinit.
+// Imported modules dump `{path}.{symbol}` entries here. A type alias is
+// exported as a value whose dynamic type is an AnyType — "a value that is a
+// type" — so resolveTypeSym recovers it by unwrapping that value. Keys are
+// duplicated and owned by the scope, freed on deinit.
 const FileScope = struct {
     allocator: std.mem.Allocator,
     map: std.StringHashMap(myc.AnyValue),
@@ -827,19 +829,30 @@ fn capType(io: std.Io, wo: stores.WO, cap: Capture) !myc.AnyType {
     return anyTypeFor(io, wo, ty);
 }
 
+/// typeFromAnyType recovers a mycelium dyn.Type from its posted descriptor.
+/// The descriptor's composite product/sum field slices are read out of the
+/// store and deep-copied into `alloc`, so the returned type outlives the
+/// short-lived HeapType used to decode it.
+fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: myc.AnyType) !myc.dyn.Type {
+    var ht = try myc.dyn.HeapType.init(io, alloc, ro, at);
+    defer ht.deinit();
+    return dupDynType(alloc, ht.x);
+}
+
 /// resolveType resolves a spore type expression (a `def` value) to a mycelium
 /// dyn.Type. It understands the built-in type constructors and the prelude
 /// aliases; named types are resolved by re-evaluating their `def` AST from
-/// `ast_index`.
-fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!myc.dyn.Type {
+/// `ast_index`, or, for a compound `{pkg}.{symbol}` name, from the imported
+/// module's type alias dumped into `file_scope`.
+fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!myc.dyn.Type {
     return switch (node.parsed) {
-        .Symbol => |s| try resolveTypeSym(allocator, io, wo, ast_index, s),
-        .SExpr => |children| try resolveTypeSExpr(allocator, io, wo, ast_index, children),
+        .Symbol => |s| try resolveTypeSym(allocator, io, wo, ro, file_scope, ast_index, s),
+        .SExpr => |children| try resolveTypeSExpr(allocator, io, wo, ro, file_scope, ast_index, children),
         else => error.InvalidTypeExpr,
     };
 }
 
-fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, s: []const u8) anyerror!myc.dyn.Type {
+fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, s: []const u8) anyerror!myc.dyn.Type {
     if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
     if (std.mem.eql(u8, s, "AnyType")) return .{ .any_type = .{} };
     if (std.mem.eql(u8, s, "Bit")) return .{ .bit = .{} };
@@ -856,7 +869,21 @@ fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_i
     }
     // A defined type alias: re-evaluate its `def` value as a type expression.
     if (ast_index.get(s)) |type_ast| {
-        return resolveType(allocator, io, wo, ast_index, type_ast);
+        return resolveType(allocator, io, wo, ro, file_scope, ast_index, type_ast);
+    }
+    // A cross-package type alias (`{pkg}.{symbol}`, dumped by dumpModule): the
+    // imported module exports it as a value whose dynamic type is an AnyType,
+    // wrapping the resolved descriptor. Unwrap that value to recover the type.
+    if (file_scope.get(s)) |v| {
+        if (v._type.type2.code == .ANY_TYPE and v.ref.cid != 0) {
+            var buf: [anyTypeBytes]u8 = undefined;
+            const n = try ro.get(io, v.ref.cid, &buf);
+            if (n == anyTypeBytes) {
+                var at: myc.AnyType = undefined;
+                @memcpy(std.mem.asBytes(&at)[0..anyTypeBytes], &buf);
+                return typeFromAnyType(allocator, io, ro, at);
+            }
+        }
     }
     return error.InvalidTypeExpr;
 }
@@ -880,17 +907,17 @@ const max_type_alias_depth = 32;
 /// resolveStructLayout resolves `node` (transitively, through type aliases)
 /// to a `Struct {name: T, ...}` layout, or returns null when `node` does not
 /// denote a Struct. The returned layout's slice is owned by `alloc`.
-fn resolveStructLayout(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!?StructLayout {
-    return resolveStructLayoutDepth(alloc, io, wo, ast_index, node, 0);
+fn resolveStructLayout(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!?StructLayout {
+    return resolveStructLayoutDepth(alloc, io, wo, ro, file_scope, ast_index, node, 0);
 }
 
-fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST, depth: usize) anyerror!?StructLayout {
+fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST, depth: usize) anyerror!?StructLayout {
     if (depth >= max_type_alias_depth) return null;
     switch (node.parsed) {
         // A Symbol is a defined type: follow its `def` value.
         .Symbol => |s| {
             if (ast_index.get(s)) |def| {
-                return resolveStructLayoutDepth(alloc, io, wo, ast_index, def, depth + 1);
+                return resolveStructLayoutDepth(alloc, io, wo, ro, file_scope, ast_index, def, depth + 1);
             }
             return null;
         },
@@ -913,7 +940,7 @@ fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO,
                     .Symbol => |s| s,
                     else => return error.InvalidTypeExpr,
                 };
-                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ast_index, pair.right) };
+                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ro, file_scope, ast_index, pair.right) };
                 i += 1;
             }
             return .{ .fields = fields };
@@ -946,17 +973,17 @@ const UnionLayout = struct {
 /// to a `TaggedUnion {name: T, ...}` layout, or returns null when `node`
 /// does not denote a TaggedUnion. The returned layout's slice is owned by
 /// `alloc`.
-fn resolveUnionLayout(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!?UnionLayout {
-    return resolveUnionLayoutDepth(alloc, io, wo, ast_index, node, 0);
+fn resolveUnionLayout(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!?UnionLayout {
+    return resolveUnionLayoutDepth(alloc, io, wo, ro, file_scope, ast_index, node, 0);
 }
 
-fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, node: ast_mod.AST, depth: usize) anyerror!?UnionLayout {
+fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST, depth: usize) anyerror!?UnionLayout {
     if (depth >= max_type_alias_depth) return null;
     switch (node.parsed) {
         // A Symbol is a defined type: follow its `def` value.
         .Symbol => |s| {
             if (ast_index.get(s)) |def| {
-                return resolveUnionLayoutDepth(alloc, io, wo, ast_index, def, depth + 1);
+                return resolveUnionLayoutDepth(alloc, io, wo, ro, file_scope, ast_index, def, depth + 1);
             }
             return null;
         },
@@ -979,7 +1006,7 @@ fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, 
                     .Symbol => |s| s,
                     else => return error.InvalidTypeExpr,
                 };
-                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ast_index, pair.right) };
+                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ro, file_scope, ast_index, pair.right) };
                 i += 1;
             }
             return .{ .fields = fields };
@@ -1029,7 +1056,7 @@ fn unionCaseBits(ty: myc.dyn.Type) ?usize {
     };
 }
 
-fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.dyn.Type {
+fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.dyn.Type {
     if (children.len == 0) return error.InvalidTypeExpr;
     const head_sym: ?[]const u8 = switch (children[0].parsed) {
         .Symbol => |s| s,
@@ -1042,7 +1069,7 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
         .product => {
             var fields: std.ArrayList(myc.AnyType) = .empty;
             defer fields.deinit(allocator);
-            try collectFields(allocator, io, wo, ast_index, children, &fields);
+            try collectFields(allocator, io, wo, ro, file_scope, ast_index, children, &fields);
             const slice = try allocator.allocWithOptions(myc.AnyType, fields.items.len, std.mem.Alignment.@"1", null);
             @memcpy(slice, fields.items);
             return .{ .product = slice };
@@ -1050,18 +1077,18 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
         .sum => {
             var fields: std.ArrayList(myc.AnyType) = .empty;
             defer fields.deinit(allocator);
-            try collectFields(allocator, io, wo, ast_index, children, &fields);
+            try collectFields(allocator, io, wo, ro, file_scope, ast_index, children, &fields);
             const slice = try allocator.allocWithOptions(myc.AnyType, fields.items.len, std.mem.Alignment.@"1", null);
             @memcpy(slice, fields.items);
             return .{ .sum = slice };
         },
         .list => {
             if (children.len != 2) return error.InvalidTypeExpr;
-            return .{ .list = .{ .elem = try anyTypeFor(io, wo, try resolveType(allocator, io, wo, ast_index, children[1])) } };
+            return .{ .list = .{ .elem = try anyTypeFor(io, wo, try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[1])) } };
         },
         .array => {
             if (children.len != 3) return error.InvalidTypeExpr;
-            const elem = try resolveType(allocator, io, wo, ast_index, children[1]);
+            const elem = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[1]);
             const len: u32 = switch (children[2].parsed) {
                 .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
                 else => return error.InvalidTypeExpr,
@@ -1088,7 +1115,7 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
                     .Symbol => |s| s,
                     else => return error.InvalidTypeExpr,
                 };
-                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ast_index, pair.right) };
+                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right) };
             }
             const built = try buildStructType(io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
@@ -1110,7 +1137,7 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
                     .Symbol => |s| s,
                     else => return error.InvalidTypeExpr,
                 };
-                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ast_index, pair.right) };
+                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right) };
             }
             const built = try buildUnionType(io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
@@ -1123,19 +1150,19 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast
 
 /// collectFields resolves each field type in a `(Product {...})`/`(Sum ...)`
 /// table and appends its serialized AnyType.
-fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, children: []const ast_mod.AST, out: *std.ArrayList(myc.AnyType)) anyerror!void {
+fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, children: []const ast_mod.AST, out: *std.ArrayList(myc.AnyType)) anyerror!void {
     if (children.len == 1) return; // empty (Product)/(Sum)
     // Fields are either a name-keyed table `(Product {a: T, ...})` (names
     // are ignored for structural typing) or positional `(Sum A B, ...)`.
     if (children[1].parsed == .Table) {
         for (children[1].parsed.Table) |pair| {
-            const ft = try resolveType(allocator, io, wo, ast_index, pair.right);
+            const ft = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right);
             try out.append(allocator, try anyTypeFor(io, wo, ft));
         }
         return;
     }
     for (children[1..]) |c| {
-        const ft = try resolveType(allocator, io, wo, ast_index, c);
+        const ft = try resolveType(allocator, io, wo, ro, file_scope, ast_index, c);
         try out.append(allocator, try anyTypeFor(io, wo, ft));
     }
 }
@@ -1145,7 +1172,7 @@ fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_in
 /// unresolved is expanded (macro heads) and resolved to its full mycelium
 /// type. This gives a recursion a concrete return shape to normalize against.
 /// Symbol returns keep retExpected's behavior exactly (AnyValue/Unit/B<n>).
-fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index: *const AstIndex, macros: *const MacroIndex, ret: ast_mod.AST) anyerror!?myc.dyn.Type {
+fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, macros: *const MacroIndex, ret: ast_mod.AST) anyerror!?myc.dyn.Type {
     if (ret.parsed != .SExpr) return null;
     var expanded: ?ast_mod.AST = null;
     defer if (expanded) |e| freeAST(alloc, e);
@@ -1154,19 +1181,19 @@ fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ast_index
         break :blk e;
     } else ret;
     if (ty_ast.parsed != .SExpr and ty_ast.parsed != .Symbol) return null;
-    return resolveType(std.heap.page_allocator, io, wo, ast_index, ty_ast) catch null;
+    return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, ty_ast) catch null;
 }
 
 /// flatParamType builds a flat Product descriptor of a lambda's declared
 /// parameter types, or null when any annotation is unresolvable. Call sites of
 /// 3+ parameter procs craft their concat-built input into this shape so the
 /// callee's FIELD parameter bindings (flat indices) resolve correctly.
-fn flatParamType(io: std.Io, wo: stores.WO, ast_index: *const AstIndex, params: []const ast_mod.AST.Pair) ?myc.AnyType {
+fn flatParamType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, params: []const ast_mod.AST.Pair) ?myc.AnyType {
     if (params.len < 2) return null;
     const fields = std.heap.page_allocator.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null) catch return null;
     defer std.heap.page_allocator.free(fields);
     for (params, 0..) |pair, k| {
-        const ty = resolveType(std.heap.page_allocator, io, wo, ast_index, pair.right) catch return null;
+        const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, pair.right) catch return null;
         fields[k] = anyTypeFor(io, wo, ty) catch return null;
     }
     return structAnyType(io, wo, .product, fields) catch null;
@@ -1249,7 +1276,7 @@ fn paramWidth(annot: ast_mod.AST) ?u16 {
 /// `(xs i)` — can reason about it. `B<n>` annotations carry a bit width;
 /// Array/List/Product/Sum/Distinct annotations resolve to their container
 /// type. Any other (or unresolvable) annotation leaves the binding untyped.
-fn boundParam(io: std.Io, wo: stores.WO, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
+fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
     const bits = paramWidth(annot);
     if (bits) |w| {
         return .{ .node = node, .bits = w, .ty = bitWidthTy(w) };
@@ -1260,7 +1287,7 @@ fn boundParam(io: std.Io, wo: stores.WO, asts: *const AstIndex, node: myc.ProgBu
     // structs and tagged unions.
     // The resolved type closure outlives the binding; allocate from the
     // page allocator so per-test leak checking does not flag it.
-    const ty = resolveType(std.heap.page_allocator, io, wo, asts, annot) catch return .{ .node = node, .bits = null, .ty = null };
+    const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, annot) catch return .{ .node = node, .bits = null, .ty = null };
     return switch (ty) {
         .array, .list, .product, .sum, .distinct => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
         else => .{ .node = node, .bits = null, .ty = null },
@@ -1797,7 +1824,16 @@ pub const Compiler = struct {
             try def_arity.put(key, n);
         }
 
-        const any_val = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
+        const any_val = if (resolveType(std.heap.page_allocator, io, wo, self.ro, scope, ast_index, value)) |ty| blk: {
+            // A type alias: export the symbol as a value whose dynamic type is an
+            // AnyType wrapping the resolved descriptor, so a package that imports
+            // this one can reference `{pkg}.{name}` in a type position (see
+            // resolveTypeSym). The descriptor is resolved from the page allocator:
+            // only the posted descriptor kept inside the value survives.
+            const at = try anyTypeFor(io, wo, ty);
+            break :blk try zmyc.makeAnyValueCtx(zctx, myc.AnyType, io, at);
+        } else |_|
+            try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
         try values_index.put(alloc, name, any_val);
     }
 
@@ -1810,7 +1846,7 @@ pub const Compiler = struct {
         const params = lambda[0].parsed.Table;
         const n = params.len;
         const expected = retExpected(lambda[1]);
-        const ret_ty = try resolveRetType(alloc, io, wo, asts, macros, lambda[1]);
+        const ret_ty = try resolveRetType(alloc, io, wo, self.ro, file_scope, asts, macros, lambda[1]);
         const captures = try collectCaptures(alloc, prims, lambda, parent);
         defer alloc.free(captures);
         if (captures.len > MaxParams) return error.TooManyParameters;
@@ -1844,7 +1880,7 @@ pub const Compiler = struct {
         var gen = Gen.init(alloc, pb, values, builtins, file_scope, prims, macros, zctx, asts, self.ro);
         gen.ret_ty = ret_ty;
         if (!closure and n >= 2) {
-            gen.input_flat = flatParamType(io, wo, asts, params);
+            gen.input_flat = flatParamType(io, wo, gen.ro, gen.file_scope, asts, params);
         }
         defer gen.deinit();
 
@@ -1878,7 +1914,7 @@ pub const Compiler = struct {
                             in_prod
                         else
                             try pb.field(in_prod, try imm32Node(pb, @intCast(k)));
-                        try scope.put(nm, boundParam(io, wo, asts, nd, pair.right));
+                        try scope.put(nm, boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
                     }
                 }
             } else {
@@ -1892,7 +1928,7 @@ pub const Compiler = struct {
                         input_node
                     else
                         try pb.field(input_node, try imm32Node(pb, @intCast(k)));
-                    try scope.put(nm, boundParam(io, wo, asts, nd, pair.right));
+                    try scope.put(nm, boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
                 }
             }
         }
@@ -2550,17 +2586,17 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     } else children[1];
                     // A Struct type compiles its value as a name-keyed literal
                     // matched order-independently against the struct layout.
-                    if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.asts, type_expr)) |layout| {
+                    if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
                         defer std.heap.page_allocator.free(layout.fields);
                         return self.compileStructLiteral(io, wo, gen, scope, diags, children[2], layout, expected);
                     }
                     // A TaggedUnion compiles its value as a single-case, name-keyed
                     // literal (the name selects the active case).
-                    if (try resolveUnionLayout(std.heap.page_allocator, io, wo, gen.asts, type_expr)) |layout| {
+                    if (try resolveUnionLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
                         defer std.heap.page_allocator.free(layout.fields);
                         return self.compileUnionLiteral(io, wo, gen, scope, diags, children[2], layout, expected);
                     }
-                    const ty = try resolveType(std.heap.page_allocator, io, wo, gen.asts, type_expr);
+                    const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr);
                     // A bare Sum compiles its value as a single-case, index-keyed
                     // literal (the numeric key selects the active case).
                     if (ty == .sum) {
@@ -2899,7 +2935,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         // Compile the arguments. When the head is a def'd lambda with known
         // declared parameter types, use them as preferred types for literal
         // arguments so numbers get widened to match.
-        const param_types = calleeParamTypes(gen.asts, io, wo, head);
+        const param_types = calleeParamTypes(io, wo, gen.ro, gen.file_scope, gen.asts, head);
         var args: [MaxParams]myc.ProgBuilder.Node = undefined;
         if (children.len - 1 > MaxParams) return error.TooManyParameters;
         for (children[1..], 0..) |arg, i| {
@@ -2947,7 +2983,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
     fn calleeFlatInput(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, head: []const u8) ?myc.AnyType {
         _ = self;
         const lam = calleeLambda(gen.asts, head) orelse return null;
-        return flatParamType(io, wo, gen.asts, lam[0].parsed.Table);
+        return flatParamType(io, wo, gen.ro, gen.file_scope, gen.asts, lam[0].parsed.Table);
     }
 
     /// compileContainerCall lowers call syntax on a statically-typed
@@ -3202,7 +3238,9 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
 
     // dumpModule unmarshals `mod`'s namespace and aliases every symbol into
     // `scope` as `{pkgname}.{symbol}` -> value, where `pkgname` is the last
-    // path element of the package path.
+    // path element of the package path. A type alias crosses the boundary as a
+    // value whose dynamic type is an AnyType (see addDef), so it is dumped here
+    // like any other symbol; resolveTypeSym unwraps it back into a type.
     fn dumpModule(self: *Self, io: std.Io, ro: stores.RO, scope: *FileScope, pkgpath: []const u8, mod: Module) !void {
         if (mod.ns.len == 0) return;
         const pkgname = if (std.mem.lastIndexOfScalar(u8, pkgpath, '/')) |i|
@@ -3317,13 +3355,13 @@ fn calleeLambda(asts: *const AstIndex, head: []const u8) ?ast_mod.AST.Lambda {
 /// calleeParamTypes resolves the declared parameter types of a def'd
 /// lambda. Returns null when the head is not a def'd lambda. The returned
 /// slice is allocated from the page allocator (it outlives the gen).
-fn calleeParamTypes(asts: *const AstIndex, io: std.Io, wo: stores.WO, head: []const u8) ?[]const ?myc.dyn.Type {
+fn calleeParamTypes(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, head: []const u8) ?[]const ?myc.dyn.Type {
     const lam = calleeLambda(asts, head) orelse return null;
     const params = lam[0].parsed.Table;
     const page = std.heap.page_allocator;
     const types = page.alloc(?myc.dyn.Type, params.len) catch return null;
     for (params, types) |pair, *t| {
-        t.* = resolveType(page, io, wo, asts, pair.right) catch null;
+        t.* = resolveType(page, io, wo, ro, file_scope, asts, pair.right) catch null;
     }
     return types;
 }
