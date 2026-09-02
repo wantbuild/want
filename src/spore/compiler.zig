@@ -373,20 +373,6 @@ fn imm32Node(pb: *myc.ProgBuilder, v: u32) !myc.ProgBuilder.Node {
     return pb.concat(try pb.imm(16, lo), try pb.imm(16, hi));
 }
 
-/// WidthType maps a static bit width to the mycelium type used to build
-/// Array[T, n] descriptors for multi-arm match.
-const WidthType = struct {
-    bits: u8,
-    T: type,
-};
-
-/// matchWidths are the statically-supported arm widths for multi-arm match.
-const matchWidths = [_]WidthType{
-    .{ .bits = 1, .T = u1 },
-    .{ .bits = 8, .T = u8 },
-    .{ .bits = 16, .T = u16 },
-};
-
 pub const File = struct {
     name: []const u8,
     contents: []const u8,
@@ -2527,7 +2513,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     return self.compileMatch(io, wo, gen, scope, diags, node, children, expected);
                 },
                 // Primitive op forms: (cond gate x), (condNot gate x),
-                // (concat a b), (unite x), (xor a b). These lower to
+                // (concat a b), (unite a b), (xor a b). These lower to
                 // mycelium instructions rather than to a call of some Proc.
                 .cond => {
                     if (children.len != 3) return error.UnsupportedBody;
@@ -2551,11 +2537,20 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 .unite => {
-                    if (children.len != 2) return error.UnsupportedBody;
-                    const x = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    // unite's result type depends on a runtime descriptor, not
-                    // tracked here; only an `any` expected type is provable.
-                    const result: Code = .{ .node = try gen.pb.unite(x.node), .bits = null };
+                    if (children.len !=  3) return error.UnsupportedBody;
+                    const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
+                    const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                    // unite result type is the selected operand, so it is known
+                    // when both operands share a statically-known width/type.
+                    const bits = if (a.bits) |ab| if (b.bits) |bb| blk: {
+                        if (ab != bb) break :blk null;
+                        break :blk ab;
+                    } else null else null;
+                    const ty = if (a.ty) |t| if (b.ty) |u| blk: {
+                        if (!typesMatch(t, u)) break :blk null;
+                        break :blk t;
+                    } else null else null;
+                    const result: Code = .{ .node = try gen.pb.unite(a.node, b.node), .bits = bits,.ty = ty };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 .xor => {
@@ -2859,52 +2854,32 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         }
 
         const n = table.len;
-        // For two arms a single concat is already a flat 2-cell product, so
-        // unite works without a type descriptor.
+        // For two arms unite(a0, rest) selects a0 when gate 0 holds, else
+        // rest (defined iff gate 1 holds).
         if (n == 2) {
             const a0 = try gen.pb.cond(gates[0], arms[0].node);
             const a1 = try gen.pb.cond(gates[1], arms[1].node);
             const rest = try gen.pb.condNot(gates[0], a1);
-            const pair = try gen.pb.concat(a0, rest);
-            const result = try gen.pb.unite(pair);
+            const result = try gen.pb.unite(a0, rest);
             return .{ .node = result, .bits = ref_bits };
         }
-        // More than two arms: pack the arms into an Array[T, n] (concat of n
-        // cells would nest products and break unite's cell count). The arm
-        // width must be statically known to build the Array type descriptor.
-        const bits = ref_bits orelse return error.MatchTypeUnknown;
+        // More than two arms: fold them into a condNot chain. Each arm
+        // cell_i is defined iff its gate g_i holds,no earlier gate holds;
+        // at each unite exactly one operand is defined, so earlier arms
+        // win in order.
         var cells: [MaxParams]myc.ProgBuilder.Node = undefined;
         for (0..n) |i| {
             // cell_i is defined iff g_i holds. The gates are mutually exclusive
             // when the constants are distinct, so at most one cell is defined.
             cells[i] = try gen.pb.cond(gates[i], arms[i].node);
         }
-        var packed_v = cells[0];
-        for (1..n) |i| packed_v = try gen.pb.concat(packed_v, cells[i]);
-
-        // Dispatch on the static width to build an Array[T, n] type descriptor
-        // (T and its comptime descriptor cannot be chosen at runtime).
-        inline for (matchWidths) |w| {
-            if (bits == w.bits) {
-                // Build the Array[elem, n] descriptor at compile time, posting
-                // each nested descriptor to the store so the exemplar's type
-                // closure is readable.
-                const bit_at = try myc.AnyType.init(myc.BitType, io, wo, .{});
-                const elem_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{
-                    .elem = bit_at,
-                    .len = w.bits,
-                });
-                const at = try myc.AnyType.init(myc.ArrayType, io, wo, myc.ArrayType{
-                    .elem = elem_at,
-                    .len = @intCast(n),
-                });
-                const type_node = try gen.craftExemplar(io, wo, at);
-                const crafted = try gen.pb.craft(type_node, packed_v);
-                const result = try gen.pb.unite(crafted);
-                return .{ .node = result, .bits = ref_bits };
-            }
+        var acc = cells[n -  1];
+        var k: usize = n -  1;
+        while (k >  0) {
+            k -=  1;
+            acc = try gen.pb.unite(cells[k], try gen.pb.condNot(gates[k], acc));
         }
-        return error.MatchTypeUnknown;
+        return .{ .node = acc, .bits = ref_bits };
     }
 
     /// compileAdd lowers `(add a b)` to an apply of the add32 accelerator

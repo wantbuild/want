@@ -255,8 +255,7 @@ fn testRecursion() !void {
     const rec = try b.apply(s, rec_in); // apply(self, 0) — runs unless dead
     const c0 = try b.cond(g, base);
     const c1 = try b.condNot(g, rec);
-    const pair = try b.concat(c0, c1);
-    _ = try b.unite(pair);
+    _ = try b.unite(c0, c1);
     const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
@@ -330,16 +329,16 @@ fn testUnite() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    // Build a oneof: `c0` is defined iff gate=1, `c1` iff gate=0. Concatenate
-    // into a Product and UNITE should yield the single defined cell.
+    // Build a oneof: `c0` is defined iff gate=1, `c1` iff gate=0.
+    // UNITE should yield the single defined operand. UNITE takes two
+    // operands directly, no concat into a Product is involved.
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input(); // u16 value
     const gate = try b.data(); // u1 gate
     const c0 = try b.cond(gate, in);
     const c1 = try b.condNot(gate, in);
-    const prod = try b.concat(c0, c1);
-    _ = try b.unite(prod);
+    _ = try b.unite(c0, c1);
     const data = try myc.AnyValue.init(u1, std.testing.io, r.mem.wo(), @as(u1, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
@@ -358,8 +357,7 @@ fn testUniteOther() !void {
     const gate = try b.data();
     const c0 = try b.cond(gate, in);
     const c1 = try b.condNot(gate, in);
-    const prod = try b.concat(c0, c1);
-    _ = try b.unite(prod);
+    _ = try b.unite(c0, c1);
     const data = try myc.AnyValue.init(u1, std.testing.io, r.mem.wo(), @as(u1, 0));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 

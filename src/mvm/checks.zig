@@ -49,11 +49,6 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     }
                     break :blk t;
                 },
-                .UNITE => blk: {
-                    const t = try resolveType(infos, i, inst.arg0);
-                    if (t == .Array) break :blk t.Array.elem.*;
-                    break :blk Type.Opaque;
-                },
                 .POST => blk: {
                     const t = try resolveType(infos, i, inst.arg0);
                     const p = try allocator.create(Type);
@@ -114,6 +109,13 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .LIST_APPEND => try resolveType(infos, i, inst.arg0), // List[T] -> List[T]
                 .COND => try resolveType(infos, i, inst.arg1), // cond(gate, x) -> x
                 .COND_NOT => try resolveType(infos, i, inst.arg1), // condNot(gate, x) -> x
+                .UNITE => blk: {
+                    const a = try resolveType(infos, i, inst.arg0);
+                    const b = try resolveType(infos, i, inst.arg1);
+                    // UNITE's result is the selected operand, so its type is
+                    // known when both operands share a kind.
+                    break :blk if (std.meta.activeTag(a) == std.meta.activeTag(b)) a else Type.Opaque;
+                },
                 .EQ => Type.Bit, // eq(a, b) -> Bit
                 .MUX => blk: {
                     const t = try resolveType(infos, i, inst.arg0);

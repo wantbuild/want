@@ -234,7 +234,6 @@ pub const VM = struct {
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try self.resolve(rf, i, inst.arg0, effects),
                 .UNCRAFT => try self.opUncraft(rf, i, inst, effects),
-                .UNITE => try self.opUnite(rf, i, inst, effects),
                 .POST => try self.opPost(rf, i, inst, effects),
                 .LOAD => try self.opLoad(rf, i, inst, effects),
                 .LIST_CONCAT => try self.opListConcat(rf, i, inst, effects),
@@ -252,6 +251,7 @@ pub const VM = struct {
                 .INTERACT => try self.opInteract(rf, i, inst, effects),
                 .COND => try self.opCond(rf, i, inst, false, effects),
                 .COND_NOT => try self.opCond(rf, i, inst, true, effects),
+                .UNITE => try self.opUnite(rf, i, inst, effects),
                 .LIST_SLOT => try self.opListSlot(rf, i, inst, effects),
                 .LIST_APPEND => try self.opListAppend(rf, i, inst, effects),
                 .EQ => try self.opEq(rf, i, inst, effects),
@@ -347,22 +347,25 @@ pub const VM = struct {
         }
     }
 
-    /// UNITE folds an Array[T, _] or Product into its single *defined* cell T,
-    /// with conditions removed. Panics unless exactly one cell is defined.
+    /// UNITE(a: T, b: T) evaluates to the one of a or b that is *defined*,
+    /// with conditions removed. An operand is defined iff every one of its
+    /// cells is defined. Panics unless exactly one of the two is defined.
     fn opUnite(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const arr = try self.resolve(rf, i, inst.arg0, effects);
-        const n = try self.cellCount(arr);
-        var defined_count: usize = 0;
-        var cell: usize = 0;
+        const a = try self.resolve(rf, i, inst.arg0, effects);
+        const b = try self.resolve(rf, i, inst.arg1, effects);
+        const a_def = try self.isAllDefined(a);
+        const b_def = try self.isAllDefined(b);
+        if (a_def == b_def) @panic("UNITE: exactly one of the two values must be defined");
+        return if (a_def) a else b;
+    }
+
+    /// isAllDefined reports whether every cell of `v` is defined.
+    fn isAllDefined(self: *VM, v: Value) !bool {
+        const n = try self.cellCount(v);
         for (0..n) |k| {
-            if (try self.cellDefined(arr, k)) {
-                defined_count += 1;
-                cell = k;
-            }
+            if (!try self.cellDefined(v, k)) return false;
         }
-        if (defined_count == 0) @panic("UNITE: no value defined");
-        if (defined_count > 1) @panic("UNITE: more than one value defined");
-        return self.elementAt(arr, cell);
+        return true;
     }
 
     /// EVAL(lazy: Lazy[T]) evaluates to T. In a dead arm (effects off) the

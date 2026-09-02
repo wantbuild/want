@@ -21,9 +21,6 @@ pub const I1 = packed struct(u30) {
         IDENTITY = 0,
         /// uncraft returns a product or array, deconstructing a crafted value into a canonical form.
         UNCRAFT = 1,
-        /// unite(oneof: Array[T, _]) -> T , with conditions removed.
-        /// panics unless only a single value is defined.
-        UNITE = 2,
         /// eval (l: Lazy[T]) => T
         EVAL = 3,
         /// post(x: T) => Ref[T]
@@ -84,6 +81,9 @@ pub const I2 = packed struct(u30) {
         /// interact (port: Port, value: AnyValue) => AnyValue
         /// sends `value` to the host on `port` and evaluates to the response.
         INTERACT,
+        /// unite(a: T, b: T) => T , with conditions removed.
+        /// panics unless exactly one of a, b is defined.
+        UNITE,
     },
     arg0: u8,
     arg1: u8,
@@ -291,9 +291,10 @@ pub fn Builder(comptime cap: usize) type {
             return self.n - 1;
         }
 
-        pub fn unite(self: *@This(), x: Node) !Node {
-            const r_x = try self.rel24(x);
-            self.emit(I{ .i1 = I1{ .op = .UNITE, .arg0 = r_x } });
+        pub fn unite(self: *@This(), a: Node, b: Node) !Node {
+            const r_a = try self.rel8(a);
+            const r_b = try self.rel8(b);
+            self.emit(I{ .i2 = I2{ .op = .UNITE, .arg0 = r_a, .arg1 = r_b } });
             return self.n - 1;
         }
 

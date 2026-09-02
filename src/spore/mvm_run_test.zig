@@ -352,7 +352,7 @@ test "compiled select proc uses cond/condNot/unite to pick one of two B32s" {
     defer r.deinit();
 
     const source =
-        \\(def select \{which: B1, ifzero: B32, ifone: B32} B32 {(#unite (concat (#cond which ifzero) (#condNot which ifone)))})
+        \\(def select \{which: B1, ifzero: B32, ifone: B32} B32 {(#unite (#cond which ifzero) (#condNot which ifone))})
         \\
     ;
     const proc_value = try r.compileSymbol(source, "select");
