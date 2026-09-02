@@ -186,6 +186,45 @@ test "imported type alias resolves in a type position" {
     try std.testing.expectEqual(@as(usize, 3), module.ns.len);
 }
 
+test "cross-package typed product compiles cleanly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // Package "a" defines types; package "b" imports them and uses (#typed
+    // a.CSpec {...}) with List/Sum/nested-Product fields — the cross-package
+    // type resolution path must not integer-overflow.
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("a/a.sp", 0o100644,
+        "(def FS (Product))\n" ++
+        "(def MountSrc (Sum {procfs: Unit, sysfs: Unit, fs: FS}))\n" ++
+        "(def Mount (Product {dst: String, src: MountSrc}))\n" ++
+        "(def CSpec (Product {init: FS, args: (List String), env: (List String), wd: String, mounts: (List Mount)}))\n");
+    try w.putFile("b/b.sp", 0o100644,
+        "(import \"a\")\n" ++
+        "(def rootfs \\{img: a.FS} a.FS {\n" ++
+        "    (#typed a.CSpec {\n" ++
+        "        init   : img,\n" ++
+        "        args   : [\"umoci\"],\n" ++
+        "        env    : [\"PATH=/usr/bin\"],\n" ++
+        "        wd     : \"/\",\n" ++
+        "        mounts : [],\n" ++
+        "    })\n" ++
+        "})\n");
+    const root = try w.flush();
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    defer builder.deinit();
+
+    const module = try buildExpectClean(&builder, &store, "b");
+    try std.testing.expectEqual(@as(usize, 1), module.ns.len);
+}
+
 /// buildExpectClean builds `path` via `builder`, requiring that no diagnostics
 /// were produced. It owns the diagnostics buffer and returns the Module.
 fn buildExpectClean(builder: *spore.Builder, store: *stores.Mem, path: []const u8) !spore.Module {

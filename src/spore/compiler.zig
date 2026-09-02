@@ -2220,16 +2220,16 @@ pub const Compiler = struct {
         if (items.len > MaxParams) return error.TooManyParameters;
         const exp = expected orelse return error.CannotInfer;
         switch (exp) {
-            .array => |arr| {
+.array => |arr| {
                 if (items.len != arr.len) return error.CannotInfer;
                 // Elements are compiled against the array's element type so
                 // their widths match the layout (e.g. Bits in Array[Bit, n]).
                 _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
                 var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
                 defer elem_ht.deinit();
-                const elem_code = try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x);
-                var bits = elem_code.node;
-                for (1..items.len) |i| {
+                var bits = if (items.len == 0) try gen.pb.imm(0, 0) else (try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
+                for (0..items.len) |i| {
+                    if (i == 0) continue;
                     const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
                     bits = try gen.pb.concat(bits, e.node);
                 }
@@ -2243,7 +2243,8 @@ pub const Compiler = struct {
                 var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
                 defer elem_ht.deinit();
                 var bits = if (items.len == 0) try gen.pb.imm(0, 0) else (try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
-                for (1..items.len) |i| {
+                for (0..items.len) |i| {
+                    if (i == 0) continue;
                     const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
                     bits = try gen.pb.concat(bits, e.node);
                 }
@@ -2299,9 +2300,11 @@ pub const Compiler = struct {
     /// preferred type, widening literals to match.
 fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         if (exprs.len == 0 or exprs.len != fields.len) return error.CannotInfer;
-        var field_bits = (try self.compileAST(io, wo, gen, scope, diags, exprs[0], null)).node;
+        var field_ty = try self.loadDynType(io, wo, gen, fields[0]);
+        var field_bits = (try self.compileArgSoft(io, wo, gen, scope, diags, exprs[0], field_ty)).node;
         for (1..exprs.len) |i| {
-            field_bits = try gen.pb.concat(field_bits, (try self.compileAST(io, wo, gen, scope, diags, exprs[i], null)).node);
+            field_ty = try self.loadDynType(io, wo, gen, fields[i]);
+            field_bits = try gen.pb.concat(field_bits, (try self.compileArgSoft(io, wo, gen, scope, diags, exprs[i], field_ty)).node);
         }
         const prod_type = try structAnyType(io, wo, .product, fields);
         const type_node = try gen.craftExemplar(io, wo, prod_type);

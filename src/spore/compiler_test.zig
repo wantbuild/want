@@ -705,3 +705,37 @@ test "call syntax rejects a product index out of range" {
     try std.testing.expectEqualStrings("FieldOutOfRange", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
+
+test "typed product literal infers list and numeric field types" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A Product field with type (List String) must compile `[...}` into a List;
+    // a B8 field must accept a small integer. This exercises Bug 1: before
+    // the fix, compileProductVals passed null as the expected type, so list
+    // literals in product fields could not be inferred.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def f \\{} (Product {a: (List String), b: B8}) {(#typed (Product {a: (List String), b: B8}) {a: [\"hi\", \"yo\"], b: 42})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "typed product literal with empty list field" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Empty list in a product field: for(1..0) overflowed usize with -1 in
+    // compileListLiteral before Bug 2 fix.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def f \\{} (Product {a: (List String)}) {(#typed (Product {a: (List String)}) {a: []})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "typed product literal with nested list-of-product and empty list" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags,
+        "(def Mount (Product {dst: String, src: B8}))\n" ++
+        "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {mounts: []})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
