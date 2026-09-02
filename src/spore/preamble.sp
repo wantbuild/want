@@ -17,6 +17,7 @@
 (def add #add)
 (def field #field)
 (def listslot #listslot)
+(def list #list)
 (def typed #typed)
 (def uncraft #uncraft)
 (def which #which)

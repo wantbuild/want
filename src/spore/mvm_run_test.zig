@@ -668,6 +668,45 @@ test "an array literal of bits crafts into Array[Bit, 8]" {
     try expectValue(&r, result, u8, @as(u8, 0b01010101));
 }
 
+test "list literal primitive builds a List" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // (#list [...] ) builds a mycelium List; the element type comes from the
+    // literal itself (here, a list of Strings).
+    const proc_value = try r.compileSymbol("(def m \\{} AnyValue {(#list [\"ab\", \"cd\"])})\n", "m");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    const items = [_]myc.String{
+        try myc.String.init(r.io(), r.wo(), "ab"),
+        try myc.String.init(r.io(), r.wo(), "cd"),
+    };
+    const list = try myc.List(myc.String).init(r.io(), r.wo(), items[0..]);
+    try expectValue(&r, result, myc.List(myc.String), list);
+}
+
+test "an array literal with a List expected type compiles into a List" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // An [a, b, c] literal compiles into a List(T) when the inferred/expected
+    // type is (List T): here (List Byte).
+    const proc_value = try r.compileSymbol("(def n \\{} AnyValue {(#typed (List Byte) [1, 2, 3])})\n", "n");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    const items = [_]u8{ 1, 2, 3 };
+    const list = try myc.List(u8).init(r.io(), r.wo(), items[0..]);
+    try expectValue(&r, result, myc.List(u8), list);
+}
+
 test "call syntax accesses an array slot" {
     var r = Runner.init();
     defer r.deinit();

@@ -478,6 +478,7 @@ const Prim = enum {
     eq,
     field,
     listslot,
+    list,
     typed,
 
     uncraft,
@@ -525,6 +526,7 @@ fn primFromName(name: []const u8) ?Prim {
         .{ "eq", Prim.eq },
         .{ "field", Prim.field },
         .{ "listslot", Prim.listslot },
+        .{ "list", Prim.list },
         .{ "typed", Prim.typed },
         .{ "uncraft", Prim.uncraft },
         .{ "which", Prim.which },
@@ -2211,30 +2213,58 @@ pub const Compiler = struct {
     /// compileListLiteral compiles an array literal `[a, b, ...]` against an
     /// expected Array[T, n] type: each element is compiled against T, the
     /// element nodes are concatenated, and the bits are crafted with the
-    /// array's type — the same lowering products use.
+    /// array's type. Against an expected List[T] it instead posts the
+    /// concatenated element bits as one blob and crafts a {ref, len} List — the
+    /// same lowering products use.
     fn compileListLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         if (items.len > MaxParams) return error.TooManyParameters;
         const exp = expected orelse return error.CannotInfer;
-        const arr = switch (exp) {
-            .array => |a| a,
+        switch (exp) {
+            .array => |arr| {
+                if (items.len != arr.len) return error.CannotInfer;
+                // Elements are compiled against the array's element type so
+                // their widths match the layout (e.g. Bits in Array[Bit, n]).
+                _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+                var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
+                defer elem_ht.deinit();
+                const elem_code = try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x);
+                var bits = elem_code.node;
+                for (1..items.len) |i| {
+                    const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
+                    bits = try gen.pb.concat(bits, e.node);
+                }
+                const arr_at = try anyTypeFor(io, wo, exp);
+                const type_node = try gen.craftExemplar(io, wo, arr_at);
+                const crafted = try gen.pb.craft(type_node, bits);
+                return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
+            },
+            .list => |l| {
+                _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+                var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
+                defer elem_ht.deinit();
+                var bits = if (items.len == 0) try gen.pb.imm(0, 0) else (try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
+                for (1..items.len) |i| {
+                    const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
+                    bits = try gen.pb.concat(bits, e.node);
+                }
+                const crafted = try buildListValue(gen, io, wo, bits, items.len, l.elem);
+                return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
+            },
             else => return error.CannotInfer,
-        };
-        if (items.len != arr.len) return error.CannotInfer;
-        // Elements are compiled against the array's element type so their
-        // widths match the layout (e.g. Bits in Array[Bit, n]).
-        _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-        var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
-        defer elem_ht.deinit();
-        const elem_code = try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x);
-        var bits = elem_code.node;
-        for (1..items.len) |i| {
-            const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
-            bits = try gen.pb.concat(bits, e.node);
         }
-        const arr_at = try anyTypeFor(io, wo, exp);
-        const type_node = try gen.craftExemplar(io, wo, arr_at);
-        const crafted = try gen.pb.craft(type_node, bits);
-        return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
+    }
+
+    /// buildListValue assembles a mycelium List from concatenated element
+    /// bits: post the bits as one blob (a Ref to the packed element array),
+    /// then craft a {ref, len} List value naming that blob.
+    fn buildListValue(gen: *Gen, io: std.Io, wo: stores.WO, bits: myc.ProgBuilder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+        const ref = try gen.pb.postRef(bits);
+        const len_node = try imm32Node(gen.pb, @intCast(len));
+        const list_bits = try gen.pb.concat(ref, len_node);
+        const list_ty: myc.dyn.Type = .{ .list = .{ .elem = elem_at } };
+        const list_at = try anyTypeFor(io, wo, list_ty);
+        const exemplar = try gen.craftExemplar(io, wo, list_at);
+        return gen.pb.craft(exemplar, list_bits);
     }
 
     /// compileProductLiteral compiles a positional `{a, b}` literal against an
@@ -2570,6 +2600,28 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], bitWidthTy(32));
                     const result: Code = .{ .node = try gen.pb.listSlot(list.node, idx.node) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                },
+                // list([a, b, ...]) builds a mycelium List from an array
+                // literal. The element type is taken from the first element
+                // (the elements must agree on a uniform type/layout).
+                .list => {
+                    if (children.len != 2) return error.UnsupportedBody;
+                    const items = switch (children[1].parsed) {
+                        .Array => |a| a,
+                        else => return error.ListExpectedArray,
+                    };
+                    if (items.len > MaxParams) return error.TooManyParameters;
+                    if (items.len == 0) return error.CannotInfer;
+                    const first = try self.compileAST(io, wo, gen, scope, diags, items[0], null);
+                    const elem_ty = first.ty orelse return error.CannotInfer;
+                    const elem_at = anyTypeFor(io, wo, elem_ty) catch return error.CannotInfer;
+                    var bits = first.node;
+                    for (1..items.len) |i| {
+                        const e = try self.compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ty);
+                        bits = try gen.pb.concat(bits, e.node);
+                    }
+                    const crafted = try buildListValue(gen, io, wo, bits, items.len, elem_at);
+                    return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .list = .{ .elem = elem_at } } }, expected, node);
                 },
                 // typed(T, expr) compiles `expr` with expected type T, where T is
                 // a type expression known at compile time.
@@ -3406,6 +3458,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnionWidthUnknown => "tagged union cases must have statically-known widths",
         error.UnionTooManyCases => "a tagged union can have at most 255 cases",
         error.ListSetUnsupported => "lists support only access; slot assignment is array-only",
+        error.ListExpectedArray => "list expects an array literal",
         error.NoFieldNames => "type has no field names",
         else => @errorName(e),
     };
