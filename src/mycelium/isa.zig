@@ -107,9 +107,9 @@ pub const I3 = packed struct(u30) {
     op: enum(u6) {
         /// proc (input_type, output_type, anyprog)
         PROC = 0,
-        /// section (array, start, len) returns a section from an Array.
+        /// SECTION (a: Array[T, n], static beg: Size, static end: Size) -> Array[T, end-beg]
         SECTION = 1,
-        /// evaluates to the section of a list.
+        /// LIST_SECTION (l: List[T], static beg: Size, static end: Size) -> Array[T, end - beg]
         LIST_SECTION = 2,
         // SET_SLOT(x: Array[T, _], i: u32, val: T) Array[T, _]
         SET_SLOT = 3,
