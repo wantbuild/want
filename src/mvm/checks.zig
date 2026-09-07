@@ -24,6 +24,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .DATA => ctx.data orelse return error.MissingDataContext,
                 .ZERO => Type.Bit,
                 .ONE => Type.Bit,
+                .SIZE => unreachable,
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try resolveType(infos, i, inst.arg0),
@@ -123,6 +124,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     if (t == .Array) break :blk t.Array.elem.*;
                     break :blk Type.Opaque;
                 },
+                .ANYTYPE_UNWRAP => unreachable,
             },
             .i3 => |inst| switch (inst.op) {
                 .PROC => blk: {

@@ -230,6 +230,7 @@ pub const VM = struct {
                 .DATA => try self.loadAnyValue(rf.prog.data),
                 .ZERO => try self.bitConst(0),
                 .ONE => try self.bitConst(1),
+                .SIZE => unreachable,
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try self.resolve(rf, i, inst.arg0, effects),
@@ -257,6 +258,7 @@ pub const VM = struct {
                 .LIST_APPEND => try self.opListAppend(rf, i, inst, effects),
                 .EQ => try self.opEq(rf, i, inst, effects),
                 .MUX => try self.opMux(rf, i, inst, effects),
+                .ANYTYPE_UNWRAP => unreachable,
             },
             .i3 => |inst| switch (inst.op) {
                 .PROC => try self.opProc(rf, i, inst, effects),
@@ -864,7 +866,7 @@ pub const VM = struct {
         return self.cellCountAt(v._type);
     }
 
-/// cellCountAt returns the number of leaf cells in a value of type `at`.
+    /// cellCountAt returns the number of leaf cells in a value of type `at`.
     /// Products sum their fields' cell counts recursively, so a cell index
     /// uniquely identifies a leaf cell across any nesting depth. This
     /// recursive model is used by allDefined (COND marking), mergeDefined
@@ -959,10 +961,10 @@ pub const VM = struct {
     }
 
     /// elementAt returns cell `k` of an Array or Product value as a leaf with
-/// its conditions removed. Products may nest (a concat chain creates a
-/// nested product), so the cell index is resolved recursively over each
-/// field's own cell count, mirroring cellCountAt.
-fn elementAt(self: *VM, v: Value, k: usize) !Value {
+    /// its conditions removed. Products may nest (a concat chain creates a
+    /// nested product), so the cell index is resolved recursively over each
+    /// field's own cell count, mirroring cellCountAt.
+    fn elementAt(self: *VM, v: Value, k: usize) !Value {
         var ht = try self.heapType(v._type);
         defer ht.deinit();
         return switch (ht.x) {

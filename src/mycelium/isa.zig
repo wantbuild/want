@@ -2,31 +2,33 @@ pub const I0 = packed struct(u30) {
     op: enum(u30) {
         /// ROOT is the fixed point of typeOf.
         ROOT = 0,
-        /// SELF evaluates to the current Proc, Lazy, or Fractal
-        SELF = 1,
+        /// DATA evalutes to the program data.
+        DATA = 1,
         /// INPUT is the input to the procedure, invaid in a lazy context.
         INPUT = 2,
-        /// DATA evalutes to the program data.
-        DATA = 3,
+        /// SELF evaluates to the current Proc or Lazy
+        SELF = 3,
         /// ZERO evaluates to the Bit 0.
         ZERO = 4,
         /// ONE evaluates to the Bit 1.
         ONE = 5,
+        /// SIZE evaluates to the type of a Size, which is Array[Bit, 32]
+        SIZE = 6,
     },
 };
 
 pub const I1 = packed struct(u30) {
     op: enum(u6) {
-        /// identity evaluates to the argument unchanged
+        /// IDENTITY evaluates to the argument unchanged
         IDENTITY = 0,
-        /// uncraft returns a product or array, deconstructing a crafted value into a canonical form.
+        /// UNCRAFT returns a product or array, deconstructing a crafted value into a canonical form.
         UNCRAFT = 1,
-        /// eval (l: Lazy[T]) => T
-        EVAL = 3,
-        /// post(x: T) => Ref[T]
+        /// EVAL (l: Lazy[T]) => T
+        EVAL = 2,
+        /// POST(x: T) => Ref[T]
         /// posts x to the store and returns a reference to it.
         POST = 5,
-        /// load(ref: Ref[T]) => T
+        /// LOAD(ref: Ref[T]) => T
         /// loads and evaluates the value referenced by ref.
         LOAD = 6,
         /// (ls: Array[List[T], _]) => List[T]
@@ -37,20 +39,23 @@ pub const I1 = packed struct(u30) {
 
 pub const I2 = packed struct(u30) {
     op: enum(u14) {
-        /// craft (t: T, value) => T
+        /// CRAFT (t: T, value) => T
         /// craft takes a node of the target type T itself (typically a
         /// compile-time constant) and a value. The type is known statically
         /// from arg0's type; value must be the right number of bits for T.
         CRAFT = 0,
-        /// eq(a: T, b: T) => Bit
+        /// EQ(a: T, b: T) => Bit
         /// evaluates to 1 if a and b are equal, else 0.
         EQ,
-        /// mux(table: Array[T, 2^n], sel: Array[Bit, n]) => T
+        /// MUX (table: Array[T, 2^n], sel: Array[Bit, n]) => T
         /// evaluates to table[sel]. The table is already evaluated.
         MUX,
-        /// concat merges two values, the result is always the bitwise concatenation.
+        /// CONCAT merges two values, the result is always the bitwise concatenation.
+        /// CONCAT only operates on Products, and Arrays of the same type.
+        /// to get a unit product or array, use CRAFT.
         CONCAT,
-        /// SLOT (array, ) =>
+        /// SLOT (array: Array[T, n], idx: Size) => T
+        /// SLOT does not work on lists, see LIST_SLOT
         SLOT,
         /// FIELD (product, u32) => field
         /// FIELD (sum, u32) => field
@@ -84,11 +89,15 @@ pub const I2 = packed struct(u30) {
         /// unite(a: T, b: T) => T , with conditions removed.
         /// panics unless exactly one of a, b is defined.
         UNITE,
-        /// anyvalue_unwrap (av: AnyValue, ty: AnyType) => T
+        /// ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => T
         /// loads the value referenced by an AnyValue cell, checking that the
-        /// descriptor the AnyValue carries matches the expected type `ty`.
-        /// Panics on mismatch; otherwise yields the value typed by `ty`.
+        /// descriptor the AnyValue carries matches the expected type `T`.
+        /// Panics on mismatch; otherwise yields the value typed by `T`.
         ANYVALUE_UNWRAP,
+        /// ANYTYPE_UNWRAP (static T: Type2, x: AnyType) => T
+        /// loads the runtime value in x, which must have type T.
+        /// all the possible values stored in an AnyType have a type, which is a Type2.
+        ANYTYPE_UNWRAP,
     },
     arg0: u8,
     arg1: u8,
