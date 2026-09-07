@@ -188,10 +188,35 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 },
                 .SECTION => blk: {
                     const t = try resolveType(infos, i, inst.arg0);
-                    // Length is dynamic; preserve kind, unknowable length.
-                    break :blk if (t == .Array) t.Array.elem.* else Type.Opaque;
+                    if (t != .Array) return error.StaticType;
+
+                    const beg = staticImmValue(prog, i - 1 - inst.arg1) orelse return error.StaticType;
+                    const end = staticImmValue(prog, i - 1 - inst.arg2) orelse return error.StaticType;
+
+                    if (beg > end or end > t.Array.n) return error.OutOfRange;
+                    break :blk Type{ .Array = .{ .elem = t.Array.elem, .n = end - beg } };
                 },
-                .LIST_SECTION => try resolveType(infos, i, inst.arg0), // List[T] -> List[T]
+                .LIST_SECTION => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t != .List) return error.StaticType;
+
+                    const beg = staticImmValue(prog, i - 1 - inst.arg1) orelse return error.StaticType;
+                    const end = staticImmValue(prog, i - 1 - inst.arg2) orelse return error.StaticType;
+
+                    if (beg > end) return error.OutOfRange;
+                    break :blk Type{ .Array = .{ .elem = t.List.elem, .n = end - beg } };
+                },
+                .ARRAY_SLICE => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t != .Array) return error.StaticType;
+
+                    break :blk Type{ .List = .{ .elem = t.Array.elem } };
+                },
+                .LIST_SLICE => blk: {
+                    const t = try resolveType(infos, i, inst.arg0);
+                    if (t != .List) return error.StaticType;
+                    break :blk t;
+                },
                 .SET_SLOT => try resolveType(infos, i, inst.arg0), // Array -> Array
                 .SET_FIELD => try resolveType(infos, i, inst.arg0), // Product -> Product
                 .IMM => blk: {

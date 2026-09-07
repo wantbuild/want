@@ -108,8 +108,12 @@ pub const I3 = packed struct(u30) {
         /// proc (input_type, output_type, anyprog)
         PROC = 0,
         /// SECTION (a: Array[T, n], static beg: Size, static end: Size) -> Array[T, end-beg]
+        /// beg and end must be statically-known (IMM) constants, since the
+        /// result type's length is fixed at static-analysis time.
         SECTION = 1,
         /// LIST_SECTION (l: List[T], static beg: Size, static end: Size) -> Array[T, end - beg]
+        /// beg and end must be statically-known (IMM) constants, since the
+        /// result type's length is fixed at static-analysis time.
         LIST_SECTION = 2,
         // SET_SLOT(x: Array[T, _], i: u32, val: T) Array[T, _]
         SET_SLOT = 3,
@@ -127,6 +131,14 @@ pub const I3 = packed struct(u30) {
         /// the payload at bit offset 0 and the tag in the tail bits, matching
         /// a Sum's value layout.
         MAKE_SUM = 6,
+        /// ARRAY_SLICE (a: Array[T, n], beg: Size, end: Size) -> List[T]
+        /// beg and end are dynamic (runtime) values, since the result is a
+        /// List[T], whose length is a runtime B32.
+        ARRAY_SLICE = 7,
+        /// LIST_SLICE (l: List[T], beg: Size, end: Size) -> List[T]
+        /// beg and end are dynamic (runtime) values, since the result is a
+        /// List[T], whose length is a runtime B32.
+        LIST_SLICE = 8,
     },
     arg0: u8,
     arg1: u8,
@@ -399,19 +411,39 @@ pub fn Builder(comptime cap: usize) type {
             return self.n - 1;
         }
 
-        pub fn section(self: *@This(), arr: Node, start: Node, len: Node) !Node {
+        pub fn section(self: *@This(), arr: Node, start: Node, end: Node) !Node {
             const r_arr = try self.rel8(arr);
             const r_start = try self.rel8(start);
-            const r_len = try self.rel8(len);
-            self.emit(I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_len } });
+            const r_end = try self.rel8(end);
+            self.emit(I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_end } });
             return self.n - 1;
         }
 
-        pub fn listSection(self: *@This(), l: Node, start: Node, len: Node) !Node {
+        pub fn listSection(self: *@This(), l: Node, start: Node, end: Node) !Node {
             const r_l = try self.rel8(l);
             const r_start = try self.rel8(start);
-            const r_len = try self.rel8(len);
-            self.emit(I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_len } });
+            const r_end = try self.rel8(end);
+            self.emit(I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_end } });
+            return self.n - 1;
+        }
+
+        /// arraySlice returns a List containing elements a[beg..end] of an
+        /// Array. beg and end are dynamic runtime values.
+        pub fn arraySlice(self: *@This(), a: Node, beg: Node, end: Node) !Node {
+            const r_a = try self.rel8(a);
+            const r_beg = try self.rel8(beg);
+            const r_end = try self.rel8(end);
+            self.emit(I{ .i3 = I3{ .op = .ARRAY_SLICE, .arg0 = r_a, .arg1 = r_beg, .arg2 = r_end } });
+            return self.n - 1;
+        }
+
+        /// listSlice returns a List containing elements l[beg..end] of a List.
+        /// beg and end are dynamic runtime values.
+        pub fn listSlice(self: *@This(), l: Node, beg: Node, end: Node) !Node {
+            const r_l = try self.rel8(l);
+            const r_beg = try self.rel8(beg);
+            const r_end = try self.rel8(end);
+            self.emit(I{ .i3 = I3{ .op = .LIST_SLICE, .arg0 = r_l, .arg1 = r_beg, .arg2 = r_end } });
             return self.n - 1;
         }
 

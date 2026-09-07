@@ -292,3 +292,130 @@ test "analyze resolves ANYVALUE_UNWRAP's static type from the DATA constant" {
     try std.testing.expectEqual(.Port, std.meta.activeTag(infos[unwrapped]._type));
 }
 
+test "analyze rejects SECTION with a non-static bound" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const in = try pb.input(); // ctx.input: Array[Bit,3]
+    const dt = try pb.data(); // dynamic bound (ctx..data
+    const end = try pb.imm(8, 2);
+    _ = try pb.section(in, dt, end);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    var elem: Type = .Bit;
+    const arr_ty: Type = .{ .Array = .{ .elem = &elem, .n = 3 } };
+    const ctx = checks.Context{ .input = arr_ty, .data = .Bit };
+    try std.testing.expectError(error.StaticType, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze rejects LIST_SECTION with a non-static bound" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const in = try pb.input(); // ctx.input: List[Bit]
+    const dt = try pb.data();
+    const end = try pb.imm(8, 2);
+    _ = try pb.listSection(in, dt, end);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    var elem: Type = .Bit;
+    const list_ty: Type = .{ .List = .{ .elem = &elem } };
+    const ctx = checks.Context{ .input = list_ty, .data = .Bit };
+    try std.testing.expectError(error.StaticType, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze infers SECTION result type from static bounds" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const in = try pb.input(); // ctx.input: Array[Bit,3]
+    const beg = try pb.imm(8, 0);
+    const end = try pb.imm(8, 2);
+    const sec = try pb.section(in, beg, end);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    var elem: Type = .Bit;
+    const arr_ty: Type = .{ .Array = .{ .elem = &elem, .n = 3 } };
+    const ctx = checks.Context{ .input = arr_ty };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    defer allocator.free(infos);
+    const sec_ty = infos[sec]._type;
+    try std.testing.expect(sec_ty == .Array);
+    try std.testing.expectEqual(@as(u32, 2), sec_ty.Array.n);
+    try std.testing.expectEqual(Type.Bit, sec_ty.Array.elem.*);
+}
+
+test "analyze infers LIST_SECTION result type from static bounds" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const in = try pb.input(); // ctx.input: List[Bit]
+    const beg = try pb.imm(8, 0);
+    const end = try pb.imm(8, 2);
+    const sec = try pb.listSection(in, beg, end);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    var elem: Type = .Bit;
+    const list_ty: Type = .{ .List = .{ .elem = &elem } };
+    const ctx = checks.Context{ .input = list_ty };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    defer allocator.free(infos);
+    const sec_ty = infos[sec]._type;
+    try std.testing.expect(sec_ty == .Array);
+    try std.testing.expectEqual(@as(u32, 2), sec_ty.Array.n);
+    try std.testing.expectEqual(Type.Bit, sec_ty.Array.elem.*);
+}
+
+test "analyze rejects SECTION bounds that exceed the array" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const in = try pb.input(); // ctx.input: Array[Bit,2]
+    const beg = try pb.imm(8, 1);
+    const end = try pb.imm(8, 3);
+    _ = try pb.section(in, beg, end);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    var elem: Type = .Bit;
+    const arr_ty: Type = .{ .Array = .{ .elem = &elem, .n = 2 } };
+    const ctx = checks.Context{ .input = arr_ty };
+    try std.testing.expectError(error.OutOfRange, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze infers ARRAY_SLICE list type from array operand" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const in = try pb.input(); // ctx.input: Array[Bit,3]
+    const beg = try pb.data(); // dynamic bound
+    const end = try pb.imm(8, 2);
+    const sl = try pb.arraySlice(in, beg, end);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    var elem: Type = .Bit;
+    const arr_ty: Type = .{ .Array = .{ .elem = &elem, .n = 3 } };
+    const ctx = checks.Context{ .input = arr_ty, .data = .Bit };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    defer allocator.free(infos);
+    const sl_ty = infos[sl]._type;
+    try std.testing.expect(sl_ty == .List);
+    try std.testing.expectEqual(Type.Bit, sl_ty.List.elem.*);
+}
+
+test "analyze infers LIST_SLICE list type from list operand" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const in = try pb.input(); // ctx.input: List[Bit]
+    const beg = try pb.data();
+    const end = try pb.imm(8, 2);
+    const sl = try pb.listSlice(in, beg, end);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    var elem: Type = .Bit;
+    const list_ty: Type = .{ .List = .{ .elem = &elem } };
+    const ctx = checks.Context{ .input = list_ty, .data = .Bit };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    defer allocator.free(infos);
+    try std.testing.expectEqual(list_ty, infos[sl]._type);
+}

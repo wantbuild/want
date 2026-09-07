@@ -264,6 +264,8 @@ pub const VM = struct {
                 .PROC => try self.opProc(rf, i, inst, effects),
                 .SECTION => try self.opSection(rf, i, inst, effects),
                 .LIST_SECTION => try self.opListSection(rf, i, inst, effects),
+                .ARRAY_SLICE => try self.opArraySlice(rf, i, inst, effects),
+                .LIST_SLICE => try self.opListSlice(rf, i, inst, effects),
                 .SET_SLOT => try self.opSetSlot(rf, i, inst, effects),
                 .SET_FIELD => try self.opSetField(rf, i, inst, effects),
                 .IMM => try self.opImm(rf, i, inst),
@@ -794,11 +796,12 @@ pub const VM = struct {
     fn opSection(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const arr = try self.resolve(rf, i, inst.arg0, effects);
         const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const n = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
+        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
         var ht = try self.heapType(arr._type);
         defer ht.deinit();
         const a = ht.x.array;
-        if (start + n > a.len) return error.OutOfRange;
+        if (end < start or end > a.len) return error.OutOfRange;
+        const n = end - start;
         const e = try self.bitSizeType(a.elem);
         const data = try self.sliceBits(arr.data, start * e, n * e);
         const ty = try self.arrayType(a.elem, n);
@@ -808,22 +811,57 @@ pub const VM = struct {
     fn opListSection(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const l = try self.resolve(rf, i, inst.arg0, effects);
         const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const n = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
+        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
         const list = decodeList(l.data);
-        if (start + n > list.len) return error.OutOfRange;
         var ht = try self.heapType(l._type);
         defer ht.deinit();
         const elem_ty = ht.x.list.elem;
+
+        if (end < start or end > list.len) return error.OutOfRange;
+        const n = end - start;
         const e = try self.bitSizeType(elem_ty);
         const blob = try self.readBlob(list.ref);
-        const buf = try self.aa().alloc(u8, (n * e + 7) / 8);
-        @memset(buf, 0);
-        writeBits(buf, 0, n * e, blob, start * e);
-        const new_ref = try self.mem.rw().post(self.io, buf);
+        const data = try self.sliceBits(blob, start * e, n * e);
+        const ty = try self.arrayType(elem_ty, n);
+        return .{ ._type = ty, .data = data };
+    }
+
+    fn opArraySlice(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const arr = try self.resolve(rf, i, inst.arg0, effects);
+        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
+        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
+        var ht = try self.heapType(arr._type);
+        defer ht.deinit();
+        const a = ht.x.array;
+
+        if (end < start or end > a.len) return error.OutOfRange;
+        const n = end - start;
+        const e = try self.bitSizeType(a.elem);
+        const bits = try self.sliceBits(arr.data, start * e, n * e);
+        const new_ref = try self.mem.rw().post(self.io, bits);
+        const data = try self.makeListData(new_ref, n);
+        const ty = try self.listType(a.elem);
+        return .{ ._type = ty, .data = data };
+    }
+
+    fn opListSlice(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const l = try self.resolve(rf, i, inst.arg0, effects);
+        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
+        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
+        const list = decodeList(l.data);
+        var ht = try self.heapType(l._type);
+        defer ht.deinit();
+        const elem_ty = ht.x.list.elem;
+
+        if (end < start or end > list.len) return error.OutOfRange;
+        const n = end - start;
+        const e = try self.bitSizeType(elem_ty);
+        const blob = try self.readBlob(list.ref);
+        const bits = try self.sliceBits(blob, start * e, n * e);
+        const new_ref = try self.mem.rw().post(self.io, bits);
         const data = try self.makeListData(new_ref, n);
         return .{ ._type = l._type, .data = data };
     }
-
     fn opSetSlot(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const arr = try self.resolve(rf, i, inst.arg0, effects);
         const idx = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
@@ -1082,6 +1120,14 @@ pub const VM = struct {
         @memcpy(buf[AT_BYTES..], std.mem.asBytes(&n));
         const ref = try self.mem.rw().post(self.io, buf);
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Array };
+    }
+
+    /// listType builds a List descriptor of elements of type `elem`.
+    fn listType(self: *VM, elem: myc.AnyType) !myc.AnyType {
+        const buf = try self.aa().alloc(u8, AT_BYTES);
+        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
+        const ref = try self.mem.rw().post(self.io, buf);
+        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.List };
     }
 
     /// refType builds a Ref-of-elem descriptor.

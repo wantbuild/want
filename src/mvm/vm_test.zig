@@ -37,6 +37,8 @@ test "vm eval apply" {
         .{ .name = "list_concat", .testFn = testListConcat },
         .{ .name = "section", .testFn = testSection },
         .{ .name = "list_section", .testFn = testListSection },
+        .{ .name = "array_slice", .testFn = testArraySlice },
+        .{ .name = "list_slice", .testFn = testListSlice },
         .{ .name = "set_slot", .testFn = testSetSlot },
         .{ .name = "set_field", .testFn = testSetField },
         .{ .name = "proc", .testFn = testProc },
@@ -607,8 +609,9 @@ fn testSection() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
-    const dt = try b.data();
-    _ = try b.section(in, dt, dt);
+    const beg = try b.imm(16, 1);
+    const end = try b.imm(16, 2);
+    _ = try b.section(in, beg, end);
     const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
@@ -626,17 +629,56 @@ fn testListSection() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
-    const dt = try b.data();
-    _ = try b.listSection(in, dt, dt);
+    const beg = try b.imm(16, 1);
+    const end = try b.imm(16, 2);
+    _ = try b.listSection(in, beg, end);
     const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 1, 2, 3 });
     const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
     const result = try r.apply(prog, args);
+    const S = myc.Array(u32, 1);
+    try expectValue(&r, result, S, S.init(.{2}));
+}
+
+fn testArraySlice() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+
+    var b = myc.ProgBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    const in = try b.input();
+    const dt = try b.data();
+    const end = try b.imm(16, 2);
+    _ = try b.arraySlice(in, dt, end);
+    const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data);
+
+    const A = myc.Array(u32, 3);
+    const args = try myc.AnyValue.init(A, std.testing.io, r.mem.wo(), A.init(.{ 1, 2, 3 }));
+    const result = try r.apply(prog, args);
     try expectList(&r, result, u32, &.{2});
 }
 
+fn testListSlice() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+
+    var b = myc.ProgBuilder.init(std.testing.allocator);
+    defer b.deinit();
+    const in = try b.input();
+    const dt = try b.data();
+    const end = try b.imm(16, 2);
+    _ = try b.listSlice(in, dt, end);
+    const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
+
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data);
+    const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 1, 2, 3 });
+    const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
+    const result = try r.apply(prog, args);
+    try expectList(&r, result, u32, &.{2});
+}
 fn testSetSlot() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
