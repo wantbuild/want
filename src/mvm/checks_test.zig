@@ -1,5 +1,6 @@
 const std = @import("std");
 const checks = @import("checks.zig");
+const stores = @import("stores");
 const Prog = @import("vm.zig").Prog;
 const myc = @import("mycelium");
 
@@ -77,5 +78,217 @@ test "analyze rejects apply on non-proc operand" {
     const prog = Prog{ .data = undefined, .nodes = &nodes };
     const ctx = checks.Context{ .input = .Bit, .data = .Bit };
     try std.testing.expectError(error.TypeMismatch, checks.analyze(allocator, prog, ctx));
+}
+
+/// buildProgNodes decodes a builder's emitted slots into a []myc.I owned by
+/// `allocator`.
+fn buildProgNodes(allocator: std.mem.Allocator, pb: *myc.ProgBuilder) ![]myc.I {
+    const nodes = try allocator.alloc(myc.I, pb.n);
+    errdefer allocator.free(nodes);
+    for (0..pb.n) |k| nodes[k] = myc.ProgBuilder.decode(pb.buf[k]);
+    return nodes;
+}
+
+/// buildProg decodes a builder's slots into a []myc.I owned by `allocator`.
+fn buildProg(allocator: std.mem.Allocator, pb: *myc.ProgBuilder) !Prog {
+    return Prog{ .data = undefined, .nodes = try buildProgNodes(allocator, pb) };
+}
+
+test "checkProg accepts a matching-size CRAFT" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const ty = try pb.zero(); // type operand: Bit
+    const val = try pb.one(); // value operand: Bit
+    _ = try pb.craft(ty, val);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    try checks.checkProg(allocator, prog, .{});
+}
+
+test "checkProg rejects a mismatched-size CRAFT" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    _ = try pb.data(); // type operand: ctx.data (B16)
+    _ = try pb.one(); // value operand: Bit
+    _ = try pb.craft(0, 1);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const b16: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 16 } };
+    const ctx = checks.Context{ .data = b16 };
+    try std.testing.expectError(error.CraftSizeMismatch, checks.checkProg(allocator, prog, ctx));
+}
+
+test "analyze rejects FIELD on an AnyValue operand" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const av = try pb.input(); // ctx.input: AnyValue
+    const idx = try pb.imm(8, 0); // static index 0
+    _ = try pb.field(av, idx);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const ctx = checks.Context{ .input = .AnyValue };
+    try std.testing.expectError(error.StaticTypeError, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze rejects SLOT on a non-array operand" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const x = try pb.input(); // ctx.input: Bit
+    const idx = try pb.imm(8, 0);
+    _ = try pb.slot(x, idx);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const ctx = checks.Context{ .input = .Bit };
+    try std.testing.expectError(error.StaticType, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze rejects CONCAT with an opaque operand" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const a = try pb.input(); // ctx.input: Opaque
+    const b = try pb.one(); // Bit
+    _ = try pb.concat(a, b);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const ctx = checks.Context{ .input = .Opaque };
+    try std.testing.expectError(error.StaticType, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze resolves a static-index FIELD on a DATA product" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const data_node = try pb.data(); // ctx.data: Product[Bit, B8]
+    const idx = try pb.imm(8, 1);
+    const field = try pb.field(data_node, idx);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const b8: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 8 } };
+    const fields = [_]Type{ .Bit, b8 };
+    const ctx = checks.Context{ .data = Type{ .Product = &fields } };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    defer allocator.free(infos);
+    try std.testing.expectEqual(b8, infos[field]._type);
+}
+
+test "sizeOf computes structural bit widths" {
+    var bit: Type = .Bit;
+    const b8: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 8 } };
+    const list_ty: Type = .{ .List = .{ .elem = &bit } };
+    const proc_ty: Type = .{ .Proc = .{ .in = &bit, .out = &bit } };
+    const port_ty: Type = .{ .Port = .{ .req = &bit, .resp = &bit } };
+
+    try std.testing.expectEqual(@as(myc.Size, 1), checks.sizeOf(.Bit).?);
+    try std.testing.expectEqual(@as(myc.Size, 32), checks.sizeOf(Type{ .Type2 = myc.Type2._Type2 }).?);
+    try std.testing.expectEqual(@as(myc.Size, 256), checks.sizeOf(port_ty).?);
+    try std.testing.expectEqual(@as(myc.Size, 288), checks.sizeOf(list_ty).?);
+    try std.testing.expectEqual(@as(myc.Size, 288), checks.sizeOf(proc_ty).?);
+    try std.testing.expectEqual(@as(myc.Size, 288), checks.sizeOf(.AnyType).?);
+    try std.testing.expectEqual(@as(myc.Size, 544), checks.sizeOf(.AnyValue).?);
+    try std.testing.expect(checks.sizeOf(.Opaque) == null);
+    try std.testing.expect(checks.sizeOf(.Unknown) == null);
+
+    try std.testing.expectEqual(@as(myc.Size, 8), checks.sizeOf(b8).?);
+
+    const fields = [_]Type{ .Bit, b8 };
+    try std.testing.expectEqual(@as(myc.Size, 9), checks.sizeOf(Type{ .Product = &fields }).?);
+
+    const cases = [_]Type{ b8, b8, b8 };
+    // max(8,8,8)=8 bits + ceil(log2(3))=2 tag bits.
+    try std.testing.expectEqual(@as(myc.Size, 10), checks.sizeOf(Type{ .Sum = &cases }).?);
+
+    // A product containing an opaque field has no static size.
+    const bad_fields = [_]Type{ .Bit, .Opaque };
+    try std.testing.expect(checks.sizeOf(Type{ .Product = &bad_fields }) == null);
+}
+
+test "analyze rejects CONCAT with an AnyValue operand" {
+    const allocator = std.testing.allocator;
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const a = try pb.input(); // ctx.input: AnyValue
+    const b = try pb.one(); // Bit
+    _ = try pb.concat(a, b);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const ctx = checks.Context{ .input = .AnyValue };
+    try std.testing.expectError(error.StaticType, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze types a MAKE_SUM result and resolves its payload sizes" {
+    const allocator = std.testing.allocator;
+    const b8: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 8 } };
+    const sum_ty: Type = .{ .Sum = &[_]Type{ b8, b8 } };
+
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const ty = try pb.input(); // node0: the Sum type (ctx.input)
+    const payload = try pb.data(); // node1: B8 payload (ctx.data)
+    const idx = try pb.imm(8, 0); // node2: case index 0
+    const built = try pb.makeSum(ty, idx, payload); // node3
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const ctx = checks.Context{ .input = sum_ty, .data = b8 };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    defer allocator.free(infos);
+    try std.testing.expectEqual(sum_ty, infos[built]._type);
+}
+
+test "analyze rejects a MAKE_SUM payload size mismatch" {
+    const allocator = std.testing.allocator;
+    const sum_ty: Type = .{ .Sum = &[_]Type{ .{ .Array = .{ .elem = &checks.bit_elem, .n = 16 } }, .Bit } };
+
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const ty = try pb.input(); // Sum (case 0 is B16)
+    const payload = try pb.one(); // Bit = 1, but case 0 needs 16 bits
+    const idx = try pb.imm(8, 0);
+    _ = try pb.makeSum(ty, idx, payload);
+    const prog = try buildProg(allocator, &pb);
+    defer allocator.free(prog.nodes);
+    const ctx = checks.Context{ .input = sum_ty };
+    try std.testing.expectError(error.CraftSizeMismatch, checks.analyze(allocator, prog, ctx));
+}
+
+test "analyze resolves ANYVALUE_UNWRAP's static type from the DATA constant" {
+    // The analyzer's secondary type-graph allocations are owned by the arena
+    // (spore passes a per-lambda arena); mirror that here.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var mem = stores.Mem.init(std.testing.allocator);
+    defer mem.deinit();
+    const io = std.testing.io;
+    const wo = mem.wo();
+    const ro = mem.ro();
+
+    // A (Port Empty Empty) descriptor, packed as the DATA product's field 0.
+    const port_ty = try myc.AnyType.init(myc.Port(void, void), io, wo, myc.Port(void, void){ .token = 0xCAFE });
+    const tight = comptime (@bitSizeOf(myc.AnyType) + 7) / 8;
+    const blob = try std.testing.allocator.alloc(u8, tight);
+    defer std.testing.allocator.free(blob);
+    @memset(blob, 0);
+    @memcpy(blob[0..tight], std.mem.asBytes(&port_ty)[0..tight]);
+    const cid = try wo.post(io, blob);
+    const data = myc.AnyValue{ ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Product(1) }, .ref = .{ .cid = cid } };
+
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(std.testing.allocator);
+    defer pb.deinit();
+    const data_node = try pb.data(); // node0: Product[AnyType] (ctx.data)
+    const idx = try pb.imm(8, 0); // node1: field index 0
+    const ty_node = try pb.field(data_node, idx); // node2: the AnyType constant
+    const av = try pb.input(); // node3: ctx.input (AnyValue)
+    const unwrapped = try pb.anyValueUnwrap(av, ty_node); // node4 -> Port
+    const prog = Prog{ .data = data, .nodes = try buildProgNodes(std.testing.allocator, &pb) };
+    defer std.testing.allocator.free(prog.nodes);
+    const ctx = checks.Context{ .input = .AnyValue, .data = .{ .Product = &.{checks.Type.AnyType} }, .io = io, .ro = ro };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    try std.testing.expectEqual(.Port, std.meta.activeTag(infos[unwrapped]._type));
 }
 

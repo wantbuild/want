@@ -120,6 +120,13 @@ pub const I3 = packed struct(u30) {
         /// `arg1` (low byte) and `arg2` (high byte) are its little-endian
         /// value. Used to synthesize field indices, literals, and MUX tables.
         IMM = 5,
+        /// make_sum (ty: T, idx: B32, payload: elem(T, idx)) => T
+        /// T is a statically-known Sum type carried by arg0; idx (a
+        /// statically-known B32 index) names the case, and payload is a value
+        /// of that case's type. The result is a T whose active case is idx:
+        /// the payload at bit offset 0 and the tag in the tail bits, matching
+        /// a Sum's value layout.
+        MAKE_SUM = 6,
     },
     arg0: u8,
     arg1: u8,
@@ -441,6 +448,18 @@ pub fn Builder(comptime cap: usize) type {
         pub fn which(self: *@This(), x: Node) !Node {
             const r_x = try self.rel8(x);
             self.emit(I{ .i2 = I2{ .op = .WHICH, .arg0 = r_x, .arg1 = 0 } });
+            return self.n - 1;
+        }
+
+        /// makeSum builds a Sum value: `ty` is a node of the target (statically
+        /// known) Sum type, `idx` is a statically-known B32 case index, and
+        /// `payload` is a value of that case's type. The result is a value of
+        /// ty's type with idx as the active case.
+        pub fn makeSum(self: *@This(), ty: Node, idx: Node, payload: Node) !Node {
+            const r_ty = try self.rel8(ty);
+            const r_idx = try self.rel8(idx);
+            const r_payload = try self.rel8(payload);
+            self.emit(I{ .i3 = I3{ .op = .MAKE_SUM, .arg0 = r_ty, .arg1 = r_idx, .arg2 = r_payload } });
             return self.n - 1;
         }
 

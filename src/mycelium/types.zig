@@ -4,6 +4,10 @@ const I = @import("isa.zig").I;
 const values = @import("values.zig");
 const dyn = @import("dyn.zig");
 
+/// Size is the bit width of a typed value, measured in bits (not bytes).
+/// It is a 32-bit unsigned integer: no mycelium value or composite is wider.
+pub const Size = u32;
+
 pub const BIT_TYPE_BITS = 0;
 pub const ARRAY_TYPE_BITES = values.ANY_VALUE_BITS + values.SIZE_BITS;
 

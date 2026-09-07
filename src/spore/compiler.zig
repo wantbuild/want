@@ -144,14 +144,6 @@ fn mainInputType(comptime n: usize) type {
 /// comptime dispatch below is bounded by it.
 const MaxParams = 32;
 
-fn procClosureType(comptime n: usize) type {
-    return myc.Proc(closureInputType(n), myc.AnyValue);
-}
-
-fn procMainType(comptime n: usize) type {
-    return myc.Proc(mainInputType(n), myc.AnyValue);
-}
-
 /// proc_input_flag is recorded in a Proc value's type2.data to mark a proc
 /// whose input is In-only, i.e. compiled without the closure-context first
 /// parameter (a plain lambda). Closures keep data at 0: their input is
@@ -811,7 +803,7 @@ fn byteType() myc.dyn.Type {
 /// because the captured types are runtime type descriptors, not comptime
 /// types. The Proc value's bits are just the AnyProg, identical for every
 /// Proc type.
-fn makeCapturedProcValue(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, comptime n: usize, captures: []const Capture, anyprog: myc.AnyProg) !myc.AnyValue {
+fn makeCapturedProcValue(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, comptime n: usize, captures: []const Capture, anyprog: myc.AnyProg, out_at: myc.AnyType) !myc.AnyValue {
     const page = std.heap.page_allocator;
     const k = captures.len;
 
@@ -823,19 +815,39 @@ fn makeCapturedProcValue(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, comptime n:
     }
     const ctx_at = try structAnyType(io, wo, .product, ctx_fields);
 
-    // In: the params product; Input: Product[Ctx, In]; Out: AnyValue.
+    // In: the params product; Input: Product[Ctx, In]; Out: the resolved
+    // return type.
     const in_at = try zctx.anyTypeOf(paramsType(n), io);
     const input_fields = try page.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
     defer page.free(input_fields);
     input_fields[0] = ctx_at;
     input_fields[1] = in_at;
     const input_at = try structAnyType(io, wo, .product, input_fields);
-    const out_at = try zctx.anyTypeOf(myc.AnyValue, io);
 
+    return makeProcValue(io, wo, input_at, out_at, anyprog, 0);
+}
+
+/// makeProcValue posts a Proc value whose descriptor names `input_at` as its
+/// input type and `out_at` as its output type, recursive in the pattern of
+/// makeCapturedProcValue. `flag` is the In-only probe flag recorded in the
+/// type's type2.data for proc-shaped lambdas (0 for closures, whose input is
+/// Product[Ctx, In]). Call sites and the static analyzer read the descriptor,
+/// so a real return type propagates to callers.
+fn makeProcValue(io: std.Io, wo: stores.WO, input_at: myc.AnyType, out_at: myc.AnyType, anyprog: myc.AnyProg, flag: u24) !myc.AnyValue {
     const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{ .in = input_at, .out = out_at });
     const PT = myc.Proc(anyopaque, anyopaque);
     const ref = try myc.post(PT, io, wo, PT{ .prog = anyprog });
-    return .{ .ref = .{ .cid = ref.cid }, ._type = proc_at };
+    var v = myc.AnyValue{ .ref = .{ .cid = ref.cid }, ._type = proc_at };
+    v._type.type2.data = flag;
+    return v;
+}
+
+/// lambdaOutType is the resolved return AnyType of a lambda: the full return
+/// type when it resolves, else the simpler expected type, else AnyValue.
+fn lambdaOutType(io: std.Io, wo: stores.WO, ret_ty: ?myc.dyn.Type, expected: ?myc.dyn.Type) !myc.AnyType {
+    if (ret_ty) |rt| return try anyTypeFor(io, wo, rt);
+    if (expected) |et| return try anyTypeFor(io, wo, et);
+    return try anyTypeFor(io, wo, .{ .any_value = .{} });
 }
 
 /// capType returns the declared type of a captured variable's Ctx slot: the
@@ -1032,15 +1044,6 @@ fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, 
     }
 }
 
-/// tagBits returns the number of tag bits a Sum over `n` fields needs: 0
-/// for a single case, else ceil(log2(n)).
-fn tagBits(n: usize) usize {
-    if (n <= 1) return 0;
-    var bits: usize = 1;
-    while ((@as(usize, 1) << @intCast(bits)) < n) bits += 1;
-    return bits;
-}
-
 /// buildUnionType resolves a TaggedUnion layout into its Distinct value: base
 /// is the Sum of the cases' types (in declaration order), mark is the
 /// SumInfo. The returned AnyType is the posted Distinct descriptor.
@@ -1193,8 +1196,18 @@ fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: st
 /// `(Maybe AnyValue)`, `(Product ...)`, `(Sum B8 B16)`) that retExpected leaves
 /// unresolved is expanded (macro heads) and resolved to its full mycelium
 /// type. This gives a recursion a concrete return shape to normalize against.
-/// Symbol returns keep retExpected's behavior exactly (AnyValue/Unit/B<n>).
+/// The special return symbols (AnyValue/Unit/B<n>) keep retExpected's exact
+/// behavior; a named type alias (e.g. a def'd `Mount`) resolves to its full
+/// type, so a lambda-valued def's Proc carries a real return descriptor.
 fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, macros: *const MacroIndex, ret: ast_mod.AST) anyerror!?myc.dyn.Type {
+    if (ret.parsed == .Symbol) {
+        const s = ret.parsed.Symbol;
+        if (std.mem.eql(u8, s, "AnyValue")) return null;
+        if (std.mem.eql(u8, s, "Unit")) return null;
+        if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) return null;
+        if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) return null;
+        return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, ret) catch null;
+    }
     if (ret.parsed != .SExpr) return null;
     var expanded: ?ast_mod.AST = null;
     defer if (expanded) |e| freeAST(alloc, e);
@@ -1522,6 +1535,134 @@ const Gen = struct {
         return .{ .ref = .{ .cid = cid }, ._type = prod_type };
     }
 };
+
+// ----------------------------------------------------------------------
+// mvm static-analysis wiring
+//
+// These helpers reconstruct the static shapes a compiled lambda's program is
+// checked against (mvm/checks.zig): the program-data product (the recorded
+// constants), the declared input shape (matching compileLambdaN's FIELD
+// parameter binds), and the lambda's own Proc type for recursion. All check
+// Types live in `check_alloc`, a per-lambda arena.
+
+/// checksParamType converts a lambda parameter's static type into a
+/// checks.Type: a `B<n>` annotation becomes Array[Bit, n], a resolvable
+/// container type (Array/List/Product/Sum/Distinct) converts structurally,
+/// and anything else is an untyped AnyValue slot.
+fn checksParamType(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *const FileScope, asts: *const AstIndex, pair: ast_mod.AST.Pair, check_alloc: std.mem.Allocator) !vm.Checks.Type {
+    if (paramWidth(pair.right)) |w| {
+        return .{ .Array = .{ .elem = &vm.Checks.bit_elem, .n = w } };
+    }
+    const ty = resolveType(check_alloc, io, wo, gen.ro, file_scope, asts, pair.right) catch return .AnyValue;
+    return vm.Checks.typeFromDyn(check_alloc, io, gen.ro, ty) catch .AnyValue;
+}
+
+/// checksCodeType converts a scope binding's statically-known type (a
+/// Capture or parameter Code) into a checks.Type.
+fn checksCodeType(io: std.Io, wo: stores.WO, gen: *Gen, check_alloc: std.mem.Allocator, code: Code) vm.Checks.Type {
+    _ = wo;
+    if (code.bits) |w| {
+        return .{ .Array = .{ .elem = &vm.Checks.bit_elem, .n = w } };
+    }
+    if (code.ty) |ty| {
+        return vm.Checks.typeFromDyn(check_alloc, io, gen.ro, ty) catch .AnyValue;
+    }
+    return .AnyValue;
+}
+
+/// checksParamsProduct is the user-visible In product of a lambda's declared
+/// parameter types.
+fn checksParamsProduct(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *const FileScope, asts: *const AstIndex, params: []const ast_mod.AST.Pair, check_alloc: std.mem.Allocator) !vm.Checks.Type {
+    const fields = try check_alloc.alloc(vm.Checks.Type, params.len);
+    for (params, 0..) |pair, k| {
+        fields[k] = try checksParamType(io, wo, gen, file_scope, asts, pair, check_alloc);
+    }
+    return .{ .Product = fields };
+}
+
+/// buildLambdaCheckContext reconstructs the static shapes a compiled lambda's
+/// program walks against, matching how compileLambdaN FIELD-binds params. The
+/// `self` field is left null; callers set it only when the body recurses.
+fn buildLambdaCheckContext(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *const FileScope, asts: *const AstIndex, comptime n: usize, params: []const ast_mod.AST.Pair, closure: bool, captures: []const Capture, check_alloc: std.mem.Allocator) !vm.Checks.Context {
+    var ctx: vm.Checks.Context = .{
+        .io = io,
+        .ro = gen.ro,
+    };
+
+    // data: the program's constants product (empty product when none).
+    ctx.data = .{ .Product = &.{} };
+    if (gen.n_consts > 0) {
+        const fields = try check_alloc.alloc(vm.Checks.Type, gen.n_consts);
+        for (0..gen.n_consts) |k| {
+            fields[k] = try vm.Checks.typeFromAnyType(check_alloc, io, gen.ro, gen.const_types[k]);
+        }
+        ctx.data = .{ .Product = fields };
+    }
+
+    // input: the declared input shape.
+    const in_ty = try checksParamsProduct(io, wo, gen, file_scope, asts, params, check_alloc);
+    if (!closure) {
+        // A proc's input is In itself. With a single parameter no FIELD bind
+        // is emitted: the input node IS the parameter.
+        if (n == 1) {
+            ctx.input = try checksParamType(io, wo, gen, file_scope, asts, params[0], check_alloc);
+        } else {
+            ctx.input = in_ty;
+        }
+    } else {
+        // A closure's input is Product[Ctx, In]: the captures product is
+        // field 0, the parameters product is field 1.
+        const in_ctx = try check_alloc.alloc(vm.Checks.Type, 2);
+        in_ctx[0] = .{ .Product = &.{} };
+        if (captures.len > 0) {
+            const ctx_fields = try check_alloc.alloc(vm.Checks.Type, captures.len);
+            for (captures, 0..) |cap, k| ctx_fields[k] = checksCodeType(io, wo, gen, check_alloc, cap.code);
+            in_ctx[0] = .{ .Product = ctx_fields };
+        }
+        in_ctx[1] = in_ty;
+        ctx.input = .{ .Product = in_ctx };
+    }
+
+    ctx.self = null;
+    return ctx;
+}
+
+/// lambdaSelfType is a recursion's SELF cell type: the lambda's own
+/// Proc{in, out}, with out from the declared return type. It mirrors the
+/// recursion codegen exactly — `gen.ret_ty orelse expected` — so a bare
+/// `B<n>` symbol return (which resolveRetType does not resolve) still shapes
+/// the recursion's output.
+fn lambdaSelfType(io: std.Io, wo: stores.WO, gen: *Gen, in_ty: vm.Checks.Type, ret_ty: ?myc.dyn.Type, expected: ?myc.dyn.Type, check_alloc: std.mem.Allocator) !vm.Checks.Type {
+    _ = wo;
+    const in = try check_alloc.create(vm.Checks.Type);
+    in.* = in_ty;
+    const out = try check_alloc.create(vm.Checks.Type);
+    const out_ty = ret_ty orelse expected;
+    out.* = if (out_ty) |ot| vm.Checks.typeFromDyn(check_alloc, io, gen.ro, ot) catch .AnyValue else .AnyValue;
+    return .{ .Proc = .{ .in = in, .out = out } };
+}
+
+/// decodeProgram decodes a builder's emitted slots back into a []myc.I,
+/// mirroring VM.loadProg (src/mvm/vm.zig). `data` is the program's constants
+/// AnyValue, so the analyzer can read store-backed constants out of it.
+fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, data: myc.AnyValue) !vm.Prog {
+    const nodes = try alloc.alloc(myc.I, pb.n);
+    errdefer alloc.free(nodes);
+    for (0..pb.n) |k| nodes[k] = myc.ProgBuilder.decode(pb.buf[k]);
+    return vm.Prog{ .data = data, .nodes = nodes };
+}
+
+/// bodyEmitsSelf reports whether the emitted program references SELF, i.e. a
+/// recursion whose apply context the analyzer must supply.
+fn bodyEmitsSelf(prog: vm.Prog) bool {
+    for (prog.nodes) |node| {
+        switch (node) {
+            .i0 => |inst| if (inst.op == .SELF) return true,
+            else => {},
+        }
+    }
+    return false;
+}
 
 pub const Compiler = struct {
     const Self = @This();
@@ -1983,23 +2124,47 @@ pub const Compiler = struct {
         }
 
         const data = try gen.finalData(zctx, io, wo);
+
+        // Static analysis: every compiled function is validated by mvm's
+        // analyzer (see mvm/checks.zig). A rejection means the codegen
+        // produced a program the analyzer cannot walk — an internal compiler
+        // error — so it is diagnosed and this def's compile fails.
+        var check_arena = std.heap.ArenaAllocator.init(gen.alloc);
+        defer check_arena.deinit();
+        const check_alloc = check_arena.allocator();
+        var ctx = try buildLambdaCheckContext(io, wo, &gen, file_scope, asts, n, params, closure, captures, check_alloc);
+        const check_prog = try decodeProgram(gen.alloc, pb, data);
+        defer gen.alloc.free(check_prog.nodes);
+        if (bodyEmitsSelf(check_prog)) {
+            ctx.self = try lambdaSelfType(io, wo, &gen, ctx.input orelse .{ .Product = &.{} }, ret_ty, expected, check_alloc);
+        }
+        var fail: vm.Checks.CheckFail = undefined;
+        vm.Checks.checkProgReport(check_alloc, check_prog, ctx, &fail) catch |e| {
+            if (e == error.OutOfMemory) return error.OutOfMemory;
+            const msg = try std.fmt.allocPrint(gen.alloc, "internal compiler error: {s}: {s}", .{ fail.op, @errorName(fail.err) });
+            defer gen.alloc.free(msg);
+            try diags.append(msg, body.beg, body.end);
+            return fail.err;
+        };
+
         const anyprog = try pb.flush(io, wo, data);
         if (!closure) {
             // A proc: input is In-only. The type2.data flag lets call sites
             // recognize the In-only input shape.
-            const ProcT = procMainType(n);
-            var proc_val = try zmyc.makeAnyValueCtx(zctx, ProcT, io, ProcT{ .prog = anyprog });
-            proc_val._type.type2.data = proc_input_flag;
-            return proc_val;
+            const in_at = try zctx.anyTypeOf(paramsType(n), io);
+            const out_at = try lambdaOutType(io, wo, ret_ty, expected);
+            return makeProcValue(io, wo, in_at, out_at, anyprog, proc_input_flag);
         }
         if (captures.len == 0) {
             // A closure over a Unit context: Product[Unit, In] input.
-            const ProcT = procClosureType(n);
-            return zmyc.makeAnyValueCtx(zctx, ProcT, io, ProcT{ .prog = anyprog });
+            const in_at = try zctx.anyTypeOf(closureInputType(n), io);
+            const out_at = try lambdaOutType(io, wo, ret_ty, expected);
+            return makeProcValue(io, wo, in_at, out_at, anyprog, 0);
         }
         // A closure capturing variables: Product[Ctx, In] with Ctx the
         // product of the captured variables' types.
-        return try makeCapturedProcValue(zctx, io, wo, n, captures, anyprog);
+
+        return try makeCapturedProcValue(zctx, io, wo, n, captures, anyprog, try lambdaOutType(io, wo, ret_ty, expected));
     }
 
     /// compileAST lowers an expression AST to a program node. `expected` is an
@@ -2281,13 +2446,16 @@ pub const Compiler = struct {
                 _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
                 var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
                 defer elem_ht.deinit();
-                var bits = if (items.len == 0) try gen.pb.imm(0, 0) else (try self.compileArgSoft(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
+                var bits: ?myc.ProgBuilder.Node = null;
                 for (0..items.len) |i| {
-                    if (i == 0) continue;
-                    const e = try self.compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ht.x);
-                    bits = try gen.pb.concat(bits, e.node);
+                    var elem_node = (try self.compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ht.x)).node;
+                    if (concatCellNeedsWrap(elem_ht.x)) {
+                        elem_node = try self.wrapCellAsUnit(io, wo, gen, elem_node, elem_ht.x);
+                    }
+                    bits = if (bits) |b| try gen.pb.concat(b, elem_node) else elem_node;
                 }
-                const crafted = try buildListValue(gen, io, wo, bits, items.len, l.elem);
+                if (items.len == 0) bits = try gen.pb.imm(0, 0);
+                const crafted = try buildListValue(gen, io, wo, bits.?, items.len, l.elem);
                 return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
             },
             else => return error.CannotInfer,
@@ -2305,6 +2473,47 @@ pub const Compiler = struct {
         const list_at = try anyTypeFor(io, wo, list_ty);
         const exemplar = try gen.craftExemplar(io, wo, list_at);
         return gen.pb.craft(exemplar, list_bits);
+    }
+
+/// concatCellNeedsWrap reports whether a cell whose declared type is `declared`
+    /// must be CRAFTed into a unit Product[T] before being CONCAT'd into a
+    /// composite. CONCAT is a strict bit-join of statically-known cells; an
+    /// erased cell (an AnyValue, an opaque) has no statically-known layout the
+    /// analyzer certifies, so it is wrapped (size unchanged — a one-field
+    /// product is exactly the cell's own size) and the enclosing product's
+    /// CRAFT re-types the packed bits.
+    fn concatCellNeedsWrap(declared: myc.dyn.Type) bool {
+        return switch (declared) {
+            .any_value, .opaque_kind => true,
+            else => false,
+        };
+    }
+
+    /// wrapCellAsUnit CRAFTs a value into a unit Product[declared], making it a
+    /// strict CONCAT cell. The wrapper is flattened away by the enclosing
+    /// product's CRAFT.
+    fn wrapCellAsUnit(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilder.Node, declared: myc.dyn.Type) anyerror!myc.ProgBuilder.Node {
+        _ = self;
+        const unit_at = try anyTypeFor(io, wo, .{ .product = &.{try anyTypeFor(io, wo, declared)} });
+        const exemplar = try gen.craftExemplar(io, wo, unit_at);
+        return gen.pb.craft(exemplar, node);
+    }
+
+    /// eraseToAnyValue posts `code`'s value and tags it with its static type,
+    /// producing a real 544-bit AnyValue cell (Ref ∥ AnyType ∥ type code). A
+    /// value passed into an AnyValue-typed parameter slot is erased this way so
+    /// the caller's input packing keeps the declared 544-bit width and the
+    /// callee's AnyValue binding reads a true cell. The result is returned
+    /// wrapped in a unit Product[AnyValue], so it is a strict CONCAT operand.
+    fn eraseToAnyValue(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!myc.ProgBuilder.Node {
+        const at = try anyTypeFor(io, wo, code.ty.?);
+        const ref_node = try gen.pb.postRef(code.node);
+        const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), myc.AnyType.comptimeInit(myc.AnyType));
+        const av_bits = try gen.pb.concat(ref_node, type_node);
+        const av_at = try anyTypeFor(io, wo, .{ .any_value = .{} });
+        const exemplar = try gen.craftExemplar(io, wo, av_at);
+        const cell = try gen.pb.craft(exemplar, av_bits);
+        return self.wrapCellAsUnit(io, wo, gen, cell, .{ .any_value = .{} });
     }
 
     /// compileProductLiteral compiles a positional `{a, b}` literal against an
@@ -2339,15 +2548,18 @@ pub const Compiler = struct {
     /// preferred type, widening literals to match.
 fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         if (exprs.len == 0 or exprs.len != fields.len) return error.CannotInfer;
-        var field_ty = try self.loadDynType(io, wo, gen, fields[0]);
-        var field_bits = (try self.compileArgSoft(io, wo, gen, scope, diags, exprs[0], field_ty)).node;
-        for (1..exprs.len) |i| {
-            field_ty = try self.loadDynType(io, wo, gen, fields[i]);
-            field_bits = try gen.pb.concat(field_bits, (try self.compileArgSoft(io, wo, gen, scope, diags, exprs[i], field_ty)).node);
+        var field_bits: ?myc.ProgBuilder.Node = null;
+        for (0..exprs.len) |i| {
+            const field_ty = try self.loadDynType(io, wo, gen, fields[i]);
+            var field_node = (try self.compileArgSoft(io, wo, gen, scope, diags, exprs[i], field_ty)).node;
+            if (concatCellNeedsWrap(field_ty)) {
+                field_node = try self.wrapCellAsUnit(io, wo, gen, field_node, field_ty);
+            }
+            field_bits = if (field_bits) |b| try gen.pb.concat(b, field_node) else field_node;
         }
         const prod_type = try structAnyType(io, wo, .product, fields);
         const type_node = try gen.craftExemplar(io, wo, prod_type);
-        const crafted = try gen.pb.craft(type_node, field_bits);
+        const crafted = try gen.pb.craft(type_node, field_bits.?);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .product = fields } }, expected, node);
     }
 
@@ -2388,15 +2600,19 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
             if (!matched) return error.StructUnknownField;
         }
 
-        var bits = (try self.compileAST(io, wo, gen, scope, diags, slots[0], layout.fields[0].ty)).node;
-        for (1..layout.fields.len) |k| {
-            const field = try self.compileAST(io, wo, gen, scope, diags, slots[k], layout.fields[k].ty);
-            bits = try gen.pb.concat(bits, field.node);
+        var bits: ?myc.ProgBuilder.Node = null;
+        for (0..layout.fields.len) |k| {
+            const field_ty = layout.fields[k].ty;
+            var node = (try self.compileAST(io, wo, gen, scope, diags, slots[k], field_ty)).node;
+            if (concatCellNeedsWrap(field_ty)) {
+                node = try self.wrapCellAsUnit(io, wo, gen, node, field_ty);
+            }
+            bits = if (bits) |b| try gen.pb.concat(b, node) else node;
         }
 
         const built = try buildStructType(io, wo, layout);
         const type_node = try gen.craftExemplar(io, wo, built.at);
-        const crafted = try gen.pb.craft(type_node, bits);
+        const crafted = try gen.pb.craft(type_node, bits.?);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
     }
 
@@ -2438,48 +2654,29 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
             max_bits = @max(max_bits, w);
         }
 
-        // Compile the payload against its declared case type. The emitted code's
-        // static width gives its slot width; pad to the widest case's slot.
-
+        // Compile the payload against its declared case type. The emitted
+        // code's static width gives its slot width.
         const payload = try self.compileAST(io, wo, gen, scope, diags, pairs[0].right, layout.fields[sel].ty);
         const w = payload.bits orelse return error.UnionWidthUnknown;
         if (w > max_bits) return error.UnionWidthUnknown;
 
-        var bits = payload.node;
-        if (max_bits > w) {
-            bits = try gen.pb.concat(bits, try gen.pb.imm(@intCast(max_bits - w), 0));
-        }
-        const tb = tagBits(layout.fields.len);
-        if (tb > 0) {
-            bits = try gen.pb.concat(bits, try gen.pb.imm(@intCast(tb), @intCast(sel)));
-        }
-
+        // MAKE_SUM assembles the sum's payload+tag; the result is typed as the
+        // union's base Sum, then crafted into the Distinct so the value carries
+        // the union's descriptor.
         const built = try buildUnionType(io, wo, layout);
+        const sum_exemplar = try gen.craftExemplar(io, wo, built.d.base);
+        const sum_node = try gen.pb.makeSum(sum_exemplar, try imm32Node(gen.pb, @intCast(sel)), payload.node);
         const type_node = try gen.craftExemplar(io, wo, built.at);
-        const crafted = try gen.pb.craft(type_node, bits);
+        const crafted = try gen.pb.craft(type_node, sum_node);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
-    }
-
-    /// padZeros emits a node of `n` zero bits. A wide pad is registered as a
-    /// compile-time data constant (a single FIELD node), since IMM supports at
-    /// most 24-bit immediates and a concat chain over them would overflow the
-    /// ISA's 8-bit relative operands.
-    fn padZeros(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, n: usize) anyerror!myc.ProgBuilder.Node {
-        _ = self;
-        if (n == 0) return gen.pb.imm(0, 0);
-        if (n <= 24) return gen.pb.imm(@intCast(n), 0);
-        const at = try anyTypeFor(io, wo, .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = @intCast(n) } });
-        const buf = try std.heap.page_allocator.alloc(u8, (n + 7) / 8);
-        defer std.heap.page_allocator.free(buf);
-        @memset(buf, 0);
-        return gen.addConst(buf, at);
     }
 
     /// compileSumLiteral compiles a bare Sum typed literal: `(#typed (Sum
     /// T0 T1 ...) {k: value})`. The single pair's key is a numeric case
-    /// index selecting the active case. The slot is the widest case's width,
-    /// zero-padded, with the tag bits appended. A zero-width case (Unit)
-    /// contributes no payload bits, so `{k: {}}` builds the empty case.
+    /// index selecting the active case. It lowers to a single MAKE_SUM: the
+    /// sum's descriptor is the (statically known) type operand, the index is
+    /// the case's B32 value, and the payload is compiled against the case's
+    /// declared type. A zero-width case (Unit) contributes no payload.
     fn compileSumLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, fields: []align(1) const myc.AnyType, expected: ?myc.dyn.Type) anyerror!Code {
         const pairs = switch (value.parsed) {
             .Table => |t| t,
@@ -2492,41 +2689,19 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         };
         if (sel >= fields.len) return error.SumCaseOutOfRange;
 
-        // Load each case's dynamic type and its packed bit width, so the sum
-        // slot can be laid out even when a case is a runtime-sized value
-        // (String, Port, a nested product like FS, ...).
-        var case_tys: [MaxParams]myc.dyn.Type = undefined;
-        var widths: [MaxParams]usize = undefined;
-        var max_bits: usize = 0;
-        for (fields, 0..) |f, k| {
-            const ct = try self.loadDynType(io, wo, gen, f);
-            const w = try self.atSize(io, gen, f);
-            case_tys[k] = ct;
-            widths[k] = w;
-            max_bits = @max(max_bits, w);
-        }
-
-        var bits: ?myc.ProgBuilder.Node = null;
-        const w = widths[sel];
-        if (w > 0) {
-            const payload = try self.compileAST(io, wo, gen, scope, diags, pairs[0].right, case_tys[sel]);
-            bits = payload.node;
-        }
-        if (max_bits > w) {
-            const pad = try self.padZeros(io, wo, gen, max_bits - w);
-            bits = if (bits) |b| try gen.pb.concat(b, pad) else pad;
-        }
-        const tb = tagBits(fields.len);
-        if (tb > 0) {
-            const tag = try gen.pb.imm(@intCast(tb), @intCast(sel));
-            bits = if (bits) |b| try gen.pb.concat(b, tag) else tag;
-        }
-        const final_bits = bits orelse try gen.pb.imm(0, 0);
+        // Load the selected case's dynamic type to type the payload. A
+        // zero-width case (Unit) contributes no payload bits.
+        const ct = try self.loadDynType(io, wo, gen, fields[sel]);
+        const w = try self.atSize(io, gen, fields[sel]);
+        const payload = if (w > 0)
+            (try self.compileAST(io, wo, gen, scope, diags, pairs[0].right, ct)).node
+        else
+            try gen.pb.imm(0, 0);
 
         const sum_at = try structAnyType(io, wo, .sum, fields);
         const type_node = try gen.craftExemplar(io, wo, sum_at);
-        const crafted = try gen.pb.craft(type_node, final_bits);
-        return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .sum = fields } }, expected, value);
+        const built = try gen.pb.makeSum(type_node, try imm32Node(gen.pb, @intCast(sel)), payload);
+        return self.conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, value);
     }
 
     /// compileSExpr lowers an SExpr: a primitive form at the head (`let`
@@ -2655,7 +2830,11 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     if (children.len != 3) return error.UnsupportedBody;
                     const prod = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], bitWidthTy(32));
-                    const result: Code = .{ .node = try gen.pb.field(prod.node, idx.node) };
+                    // A Distinct operand (a Struct/TaggedUnion spelled through
+                    // a primitive field form) is UNCRAFTed to its base first,
+                    // so FIELD sees a statically-known container.
+                    const prod_node = if (prod.ty) |t| (if (t == .distinct) try gen.pb.uncraft(prod.node) else prod.node) else prod.node;
+                    const result: Code = .{ .node = try gen.pb.field(prod_node, idx.node) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 // listslot(list, idx) evaluates to the idx-th element of a List.
@@ -3048,6 +3227,15 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         if (callee == null) return error.UndefinedSymbol;
         const callee_v = callee.?;
 
+        // The callee's declared return type (a real Proc descriptor out),
+        // so the apply's result carries a static type.
+        var out_ty: ?myc.dyn.Type = null;
+        const callee_dyn = try self.loadDynType(io, wo, gen, callee_v._type);
+        if (callee_dyn == .proc) {
+            out_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, callee_dyn.proc.out);
+        }
+        const out_bits = if (out_ty) |t| dynTypeBits(t) else null;
+
         // Compile the arguments. When the head is a def'd lambda with known
         // declared parameter types, use them as preferred types for literal
         // arguments so numbers get widened to match.
@@ -3057,7 +3245,22 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         if (children.len - 1 > MaxParams) return error.TooManyParameters;
         for (children[1..], 0..) |arg, i| {
             const preferred: ?myc.dyn.Type = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
-            const a = try self.compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
+            var a = try self.compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
+            // A value passed into an AnyValue-typed parameter slot is erased
+            // into a real AnyValue cell (post + type tag) when its static type
+            // is a statically-known non-AnyValue cell. Without the erasure the
+            // caller's input packing (and the callee's AnyValue binding) would
+            // disagree with the declared 544-bit slot.
+            if (param_types) |pts| {
+                if (i < pts.len and (pts[i] orelse null) != null and std.meta.activeTag(pts[i].?) == .any_value) {
+                    const at = a.ty;
+                    const eraseable = at != null and switch (at.?) {
+                        .any_value, .opaque_kind => false,
+                        else => true,
+                    };
+                    if (eraseable) a.node = try self.eraseToAnyValue(io, wo, gen, a);
+                }
+            }
             args[i] = a.node;
             arg_codes[i] = a;
         }
@@ -3090,7 +3293,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         if (children.len - 1 >= 3) {
             if (self.calleeFlatInput(io, wo, gen, head)) |flat| {
                 const exemplar = try gen.craftExemplar(io, wo, flat);
-                return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = null };
+                return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty };
             }
             // The callee's declaration (an imported probe: no parameter table
             // in this file) is unavailable, so shape the flat product from the
@@ -3099,12 +3302,12 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
             // the right cells.
             if (self.argsFlatType(io, wo, arg_codes[0 .. children.len - 1])) |flat| {
                 const exemplar = try gen.craftExemplar(io, wo, flat);
-                return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = null };
+                return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty };
             }
         }
 
         const callee_node = try gen.refConst(io, callee_v);
-        return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = null };
+        return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = out_bits, .ty = out_ty };
     }
 
     /// calleeFlatInput resolves a def'd callee's parameter table to the flat
@@ -3201,7 +3404,12 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                 if (children.len != 2) return error.UnsupportedBody;
                 const unknown: anyerror = if (base == .sum) error.UnionUnknownCase else error.StructUnknownField;
                 const si = try resolveNameIndex(io, gen, cont.distinct.mark, children[1], unknown);
-                return self.fieldAccessCode(io, wo, gen, scope, diags, node, callee, fields[si], si, expected);
+                // The operand's static type is the Distinct; UNCRAFT it to its
+                // base Product/Sum first (mirroring opField), so FIELD sees a
+                // statically-known container.
+                const base_node = try gen.pb.uncraft(callee.node);
+                const base_callee = Code{ .node = base_node, .ty = base };
+                return self.fieldAccessCode(io, wo, gen, scope, diags, node, base_callee, fields[si], si, expected);
             },
             else => return null,
         }
@@ -3235,7 +3443,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
     /// it handles arbitrary runtime-sized types (String, Port, nested
     /// products), so a Sum case whose payload is an FS or a Port can be laid
     /// out when constructing a Sum value.
-    fn atSize(self: *Self, io: std.Io, gen: *Gen, at: myc.AnyType) !usize {
+    fn atSize(self: *Self, io: std.Io, gen: *Gen, at: myc.AnyType) !myc.Size {
         _ = self;
         var ht = try myc.dyn.HeapType.init(io, gen.alloc, gen.ro, at);
         defer ht.deinit();
@@ -3343,26 +3551,34 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
             }
         else
             0;
-        return @as(?myc.AnyValue, try self.mainProc(zctx, io, ro, n, value));
+        return @as(?myc.AnyValue, try self.mainProc(zctx, io, wo, ro, n, value));
     }
 
     /// mainProc reapplies an In-only input type to a def's Proc, converting
     /// Proc[Product[Ctx, In], Out] into the entrypoint's Proc[In, Out].
-    fn mainProc(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
+    fn mainProc(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.mainProcN(zctx, io, ro, k, proc_value);
+            if (n == k) return try self.mainProcN(zctx, io, wo, ro, k, proc_value);
         }
         return error.TooManyParameters;
     }
 
-    fn mainProcN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, ro: stores.RO, comptime n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
+    fn mainProcN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, comptime n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
         _ = self;
         // Re-read the def's program (its data is the packed Proc value, i.e.
-        // just the AnyProg) and re-post it under the In-only entrypoint type.
+        // just the AnyProg) and re-post it under the In-only entrypoint type,
+        // preserving the def's declared return type.
         const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = proc_value.ref.cid });
-        const MainT = procMainType(n);
-        const proc = MainT{ .prog = loaded.prog };
-        return zmyc.makeAnyValueCtx(zctx, MainT, io, proc);
+        var ht = try myc.dyn.HeapType.init(io, std.heap.page_allocator, ro, proc_value._type);
+        defer ht.deinit();
+        const out_at = switch (ht.x) {
+            .proc => |p| p.out,
+            // Not a Proc descriptor (shouldn't happen: mainProc is only called
+            // on PROC-typed values); fall back to the value's own type.
+            else => proc_value._type,
+        };
+        const in_at = try zctx.anyTypeOf(mainInputType(n), io);
+        return makeProcValue(io, wo, in_at, out_at, loaded.prog, proc_input_flag);
     }
 
     // constantInit wraps a non-Procc compile-time value in a Proc[In, Out]
@@ -3375,9 +3591,8 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         const data_node = try pb.data();
         _ = data_node;
         const anyprog = try pb.flush(io, wo, value);
-        const MainT = procMainType(0);
-        const proc = MainT{ .prog = anyprog };
-        return zmyc.makeAnyValueCtx(zctx, MainT, io, proc);
+        const in_at = try zctx.anyTypeOf(mainInputType(0), io);
+        return makeProcValue(io, wo, in_at, value._type, anyprog, proc_input_flag);
     }
 
     // resolveImports fetches each module referenced in an import directive and

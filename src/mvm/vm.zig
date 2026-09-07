@@ -267,6 +267,7 @@ pub const VM = struct {
                 .SET_SLOT => try self.opSetSlot(rf, i, inst, effects),
                 .SET_FIELD => try self.opSetField(rf, i, inst, effects),
                 .IMM => try self.opImm(rf, i, inst),
+                .MAKE_SUM => try self.opMakeSum(rf, i, inst, effects),
             },
         };
 
@@ -350,7 +351,48 @@ pub const VM = struct {
         }
     }
 
-    /// UNITE(a: T, b: T) evaluates to the one of a or b that is *defined*,
+    /// opMakeSum builds a Sum value with `idx` as its active case. arg0
+    /// carries the statically-known Sum type, arg1 the B32 case index, arg2
+    /// the payload (a value of the case's type). The payload is laid out at
+    /// bit offset 0 and the tag in the tail bits, matching a Sum's value
+    /// layout (see myc.types.syncSumValue): a max_case_width payload followed
+    /// by ceil(log2(n)) tag bits.
+    fn opMakeSum(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) anyerror!Value {
+        const t = try self.resolve(rf, i, inst.arg0, effects);
+        const idxv = try self.resolve(rf, i, inst.arg1, effects);
+        const idx = readU32(idxv.data);
+        var ht = try self.heapType(t._type);
+        defer ht.deinit();
+        const cases = ht.x.sum;
+        if (idx >= cases.len) return error.FieldOutOfRange;
+
+        const payload = try self.resolve(rf, i, inst.arg2, effects);
+        var max_bits: myc.Size = 0;
+        const sizes = try self.aa().alloc(myc.Size, cases.len);
+        for (cases, 0..) |c, k| {
+            sizes[k] = try self.bitSizeType(c);
+            max_bits = @max(max_bits, sizes[k]);
+        }
+        const tag_b = tagBits(cases.len);
+        const total = max_bits + tag_b;
+        const buf = try self.aa().alloc(u8, (total + 7) / 8);
+        @memset(buf, 0);
+        // The payload occupies the case slot (its own width, zero-extended to
+        // the sum's max case width).
+        const payload_bits = try self.bitSize(payload);
+        const count = @min(payload_bits, sizes[idx]);
+        if (count > 0) writeBits(buf, 0, count, payload.data, 0);
+        if (tag_b > 0) {
+            var tag_bytes: [4]u8 = undefined;
+            @memset(&tag_bytes, 0);
+            tag_bytes[0] = @truncate(idx);
+            tag_bytes[1] = @truncate(idx >> 8);
+            writeBits(buf, max_bits, tag_b, &tag_bytes, 0);
+        }
+        return Value{ ._type = t._type, .data = buf };
+    }
+
+    /// opUnite evaluates to the one of a or b that is *defined*,
     /// with conditions removed. An operand is defined iff every one of its
     /// cells is defined. Panics unless exactly one of the two is defined.
     fn opUnite(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
@@ -1105,13 +1147,13 @@ pub const VM = struct {
         return myc.dyn.HeapType.init(self.io, self.arena.allocator(), self.reader(), at);
     }
 
-    fn bitSizeType(self: *VM, at: myc.AnyType) !usize {
+    fn bitSizeType(self: *VM, at: myc.AnyType) !myc.Size {
         var ht = try self.heapType(at);
         defer ht.deinit();
         return ht.sizeOf(self.io, self.arena.allocator(), self.reader());
     }
 
-    fn bitSize(self: *VM, v: Value) !usize {
+    fn bitSize(self: *VM, v: Value) !myc.Size {
         return self.bitSizeType(v._type);
     }
 

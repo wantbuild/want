@@ -49,6 +49,7 @@ pub const WO = stores.WO;
 
 pub const Type2 = types.Type2;
 pub const TypeCode = types.TypeCode;
+pub const Size = types.Size;
 
 pub const BitType = types.Bit;
 pub const ArrayType = types.Array;

@@ -2,11 +2,11 @@
 (import "linux")
 (import "docker")
 
-(def bashArgs \{} AnyValue {
+(def bashArgs \{} (List String) {
     (#typed (List String) ["/usr/bin/bash"])
 })
 
-(def bashEnv \{} AnyValue {
+(def bashEnv \{} (List String) {
     (#typed (List String) [
         "PATH=/usr/bin:/usr/local/sbin",
         "SHELL=/usr/bin/bash",
@@ -19,7 +19,7 @@
     ])
 })
 
-(def bashMounts \{rootfs : build.FS} AnyValue {
+(def bashMounts \{rootfs : build.FS} (List linux.Mount) {
     (#typed (List linux.Mount) [
         (linux.mount "/" (linux.snapshot rootfs)),
         (linux.mount "/proc" (linux.procfs)),

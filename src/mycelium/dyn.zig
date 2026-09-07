@@ -160,8 +160,8 @@ pub const HeapType = struct {
         }
     }
 
-    /// sizeOf returns the size of an instance of the type.
-    pub fn sizeOf(self: HeapType, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!usize {
+    /// sizeOf returns the size of an instance of the type, in bits.
+    pub fn sizeOf(self: HeapType, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!types.Size {
         return switch (self.x) {
             .type2 => 32,
             .bit => 1,
@@ -174,22 +174,22 @@ pub const HeapType = struct {
             .prog => |p| 544 + (p.len * 32),
             .ref => 256,
             .sum => |elems| blk: {
-                var max_bits: usize = 0;
+                var max_bits: types.Size = 0;
                 for (elems) |e| {
                     if (e.ref.cid == 0) continue;
                     var e_ty = try HeapType.init(io, alloc, s, e);
                     defer e_ty.deinit();
                     max_bits = @max(max_bits, try e_ty.sizeOf(io, alloc, s));
                 }
-                const tag_bits = if (elems.len <= 1) 0 else blk2: {
+                const tag_bits: types.Size = if (elems.len <= 1) 0 else blk2: {
                     var bits: usize = 1;
                     while ((@as(usize, 1) << @intCast(bits)) < elems.len) bits += 1;
-                    break :blk2 bits;
+                    break :blk2 @intCast(bits);
                 };
                 break :blk max_bits + tag_bits;
             },
             .product => |elems| blk: {
-                var total: usize = 0;
+                var total: types.Size = 0;
                 for (elems) |e| {
                     if (e.ref.cid == 0) continue;
                     var e_ty = try HeapType.init(io, alloc, s, e);

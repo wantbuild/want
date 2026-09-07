@@ -221,7 +221,7 @@ pub const Printer = struct {
         for (0..depth) |_| try self.w.writeAll("  ");
     }
 
-    fn bitSize(self: *Printer, at: values.AnyType) anyerror!usize {
+    fn bitSize(self: *Printer, at: values.AnyType) anyerror!types.Size {
         var ht = try dyn.HeapType.init(self.io, self.alloc, self.s, at);
         defer ht.deinit();
         return ht.sizeOf(self.io, self.alloc, self.s);

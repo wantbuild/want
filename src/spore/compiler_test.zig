@@ -767,6 +767,27 @@ test "zero-argument proc call" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
+test "an emit-time CRAFT size mismatch fails with the internal-compiler-error diagnostic" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // g declares a 3-parameter input Product[B8, B8, B16] (8+8+16 = 32 bits),
+    // but f's call passes three B8 cells (8+8+8 = 24 bits). The 3+ argument
+    // flat-input CRAFT at the call site then cannot size the payload against
+    // the target: the analyzer rejects it as a compile-time CRAFT mismatch.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def g \\{a: B8, b: B8, c: B16} B8 {a})\n" ++
+        "(def f \\{} AnyValue {(g (typed B8 1) (typed B8 2) (typed B8 3))})\n");
+    try std.testing.expect(d.diags.count() > 0);
+    var found = false;
+    for (d.diags.items.items) |dd| {
+        if (std.mem.indexOf(u8, dd.msg, "internal compiler error: CRAFT: CraftSizeMismatch") != null) {
+            found = true;
+        }
+    }
+    try std.testing.expect(found);
+}
+
 test "cid literal compiles to an opaque ref" {
     var d = fresh();
     defer d.store.deinit();
