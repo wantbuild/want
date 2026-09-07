@@ -117,7 +117,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
     const stores_mod = b.addModule("stores", .{
-        .root_source_file = b.path("src/stores.zig"),
+        .root_source_file = b.path("src/stores/stores.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "hasher", .module = hasher_mod },

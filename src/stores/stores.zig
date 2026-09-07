@@ -18,6 +18,7 @@ pub const HashFn = *const fn (data: []const u8) CID;
 pub const GetFn = *const fn (ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32;
 pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool;
 pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, buf: []const u8) anyerror!CID;
+pub const DeleteFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!void;
 
 pub const RO = struct {
     ptr: *anyopaque,
@@ -99,6 +100,54 @@ pub const WO = struct {
     }
 };
 
+// RWD is RW with delete support.
+pub const RWD = struct {
+    ptr: *anyopaque,
+    getFn: GetFn,
+    postFn: PostFn,
+    hashFn: HashFn,
+    existsFn: ExistsFn,
+    deleteFn: DeleteFn,
+
+    pub fn get(self: RWD, io: std.Io, cid: CID, buf: []u8) !u32 {
+        return self.getFn(self.ptr, io, cid, buf);
+    }
+
+    pub fn post(self: RWD, io: std.Io, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, data);
+    }
+
+    pub fn hash(self: RWD, data: []const u8) CID {
+        return self.hashFn(data);
+    }
+
+    pub fn exists(self: RWD, io: std.Io, cids: []CID) !bool {
+        return self.existsFn(self.ptr, io, cids);
+    }
+
+    pub fn delete(self: RWD, io: std.Io, cids: []const CID) !void {
+        return self.deleteFn(self.ptr, io, cids);
+    }
+
+    pub fn ro(self: RWD) RO {
+        return RO{
+            .ptr = self.ptr,
+            .getFn = self.getFn,
+            .hashFn = self.hashFn,
+            .existsFn = self.existsFn,
+        };
+    }
+
+    pub fn wo(self: RWD) WO {
+        return WO{
+            .ptr = self.ptr,
+            .postFn = self.postFn,
+            .hashFn = self.hashFn,
+            .existsFn = self.existsFn,
+        };
+    }
+};
+
 // copy copies a single blob from ro to wo.
 pub fn copy(io: std.Io, ro: RO, wo: WO, cid: CID) anyerror!void {
     var cids = [_]CID{cid};
@@ -109,96 +158,9 @@ pub fn copy(io: std.Io, ro: RO, wo: WO, cid: CID) anyerror!void {
     }
 }
 
-pub const Mem = struct {
-    blobs: std.AutoHashMap(CID, []u8),
-    allocator: std.mem.Allocator,
-    hasher: ?*hasher.Hasher,
-
-    pub fn init(allocator: std.mem.Allocator) Mem {
-        return .{
-            .blobs = std.AutoHashMap(CID, []u8).init(allocator),
-            .allocator = allocator,
-            .hasher = null,
-        };
-    }
-
-    pub fn initHasher(allocator: std.mem.Allocator, hasher_: *hasher.Hasher) Mem {
-        return .{
-            .blobs = std.AutoHashMap(CID, []u8).init(allocator),
-            .allocator = allocator,
-            .hasher = hasher_,
-        };
-    }
-
-    pub fn deinit(self: *Mem) void {
-        var it = self.blobs.valueIterator();
-        while (it.next()) |blob| {
-            self.allocator.free(blob.*);
-        }
-        self.blobs.deinit();
-    }
-
-    pub fn rw(self: *Mem) RW {
-        return RW{
-            .ptr = self,
-            .getFn = get,
-            .postFn = post,
-            .hashFn = hash,
-            .existsFn = exists,
-        };
-    }
-
-    pub fn ro(self: *Mem) RO {
-        return RO{
-            .ptr = self,
-            .getFn = get,
-            .hashFn = hash,
-            .existsFn = exists,
-        };
-    }
-
-    pub fn wo(self: *Mem) WO {
-        return WO{
-            .ptr = self,
-            .postFn = post,
-            .hashFn = hash,
-            .existsFn = exists,
-        };
-    }
-
-    fn get(ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32 {
-        _ = io;
-        const self: *Mem = @ptrCast(@alignCast(ptr));
-        if (self.blobs.get(cid)) |blob| {
-            const n = @min(buf.len, blob.len);
-            @memcpy(buf[0..n], blob[0..n]);
-            return @intCast(n);
-        }
-        return error.NotFound;
-    }
-
-    fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!CID {
-        const self: *Mem = @ptrCast(@alignCast(ptr));
-        const cid = if (self.hasher) |h| blk: {
-            var f = h.hash(io, data);
-            break :blk f.await(io);
-        } else hash(data);
-        const gop = try self.blobs.getOrPut(cid);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = try self.allocator.dupe(u8, data);
-        }
-        return cid;
-    }
-
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool {
-        _ = io;
-        const self: *Mem = @ptrCast(@alignCast(ptr));
-        for (cids) |cid| {
-            if (!self.blobs.contains(cid)) return false;
-        }
-        return true;
-    }
-};
+pub const Mem = @import("mem.zig").Mem;
+pub const CachedRO = @import("cached.zig").CachedRO;
+pub const CachedRW = @import("cached.zig").CachedRW;
 
 // Null is a stateless, comptime-usable write-only store. `post` only computes
 // the content hash (discarding the data) and `exists` always reports the blob
@@ -226,6 +188,12 @@ pub const Null = struct {
         return true;
     }
 };
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("mem.zig");
+    _ = @import("cached.zig");
+}
 
 test "Null wo is comptime-usable: post computes hash, exists is always true" {
     const wo = Null.wo();

@@ -10,7 +10,7 @@ const Job = @import("job.zig").Job;
 const Task = @import("job.zig").Task;
 const JobLimits = @import("job.zig").JobLimits;
 const WorkTree = @import("worktree.zig").WorkTree;
-const FSStore = @import("fsstore.zig").FSStore;
+const CachedFS = @import("cachedfs.zig").CachedFS;
 const Hasher = @import("hasher").Hasher;
 const MemFS = wantfs.MemFS;
 
@@ -23,7 +23,7 @@ pub const System = struct {
     runtime_dir: std.Io.Dir,
     execs: exec.Executor = exec.Executor.init(),
     lock: std.Io.RwLock = .init,
-    fsstore: FSStore,
+    fsstore: *CachedFS,
     hasher: *Hasher,
 
     root_job_cache: RootJobMap,
@@ -44,12 +44,17 @@ pub const System = struct {
         errdefer allocator.destroy(hasher);
         hasher.* = try Hasher.init(allocator, io, null);
 
+        const fsstore = try allocator.create(CachedFS);
+        errdefer allocator.destroy(fsstore);
+        fsstore.* = CachedFS.initHasher(allocator, blob_dir, hasher);
+        fsstore.link();
+
         var self = System{
             .execs = .{},
             .alloc = allocator,
             .io = io,
             .runtime_dir = runtime_dir,
-            .fsstore = FSStore.initHasher(blob_dir, hasher),
+            .fsstore = fsstore,
             .hasher = hasher,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
@@ -91,7 +96,8 @@ pub const System = struct {
         }
         self.watched_dirs.deinit(self.alloc);
         self.ports.deinit();
-        self.fsstore.dir.close(self.io);
+        self.fsstore.deinit(self.io);
+        self.alloc.destroy(self.fsstore);
     }
 
     pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {
