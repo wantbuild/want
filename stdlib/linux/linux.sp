@@ -115,24 +115,19 @@
     (#typed Output {1 : {}})
 })
 
-/// stdinAttach attaches a process's stdin to the build context's stdin port,
+/// stdin attaches a process's stdin to the build context's stdin port,
 /// so the container inherits the host terminal's stdin.
-(def stdinAttach \{ctx : build.Ctx} Input {
+(def stdin \{ctx : build.Ctx} Input {
     (#typed Input {1 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdin") 0))})
 })
 
-/// stdinConnect connects a process's stdin to the build context's stdin port.
-(def stdinConnect \{ctx : build.Ctx} Input {
-    (#typed Input {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdin") 0))})
-})
-
-/// stdoutPort connects a process's stdout to the build context's stdout port.
-(def stdoutPort \{ctx : build.Ctx} Output {
+/// stdout connects a process's stdout to the build context's stdout port.
+(def stdout \{ctx : build.Ctx} Output {
     (#typed Output {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdout") 0))})
 })
 
-/// stderrPort connects a process's stderr to the build context's stderr port.
-(def stderrPort \{ctx : build.Ctx} Output {
+/// stderr connects a process's stderr to the build context's stderr port.
+(def stderr \{ctx : build.Ctx} Output {
     (#typed Output {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stderr") 0))})
 })
 

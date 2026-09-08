@@ -236,9 +236,24 @@ pub fn Builder(comptime cap: usize) type {
             return std.math.cast(u24, diff) orelse error.OffsetTooLarge;
         }
 
+        /// ensureNear returns the node that should be referenced by a rel8
+        /// operand to evaluate `abs`: `abs` itself when it is still within
+        /// rel8 range (255 nodes back) of the end of the program, otherwise a
+        /// fresh IDENTITY node (rel24, effectively unbounded) copying `abs`
+        /// close to the end. Every rel8 operand should be routed through it so
+        /// a large flat body never fails with OffsetTooLarge; IDENTITY is
+        /// type-transparent (checked and eval'd through its argument), so
+        /// bridging is semantics-preserving.
+        fn ensureNear(self: *@This(), abs: Node) !Node {
+            if (self.n - 1 - abs <= 255) return abs;
+            return self.identity(abs);
+        }
+
         pub fn craft(self: *@This(), ty: u32, val: u32) !Node {
-            const r_ty = try self.rel8(ty);
-            const r_val = try self.rel8(val);
+            const e_ty = try self.ensureNear(ty);
+            const e_val = try self.ensureNear(val);
+            const r_ty = try self.rel8(e_ty);
+            const r_val = try self.rel8(e_val);
             self.emit(I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
             return self.n - 1;
         }
@@ -270,8 +285,10 @@ pub fn Builder(comptime cap: usize) type {
         }
 
         pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
-            const r_proc = try self.rel8(proc);
-            const r_input = try self.rel8(input_arg);
+            const e_proc = try self.ensureNear(proc);
+            const e_input = try self.ensureNear(input_arg);
+            const r_proc = try self.rel8(e_proc);
+            const r_input = try self.rel8(e_input);
             self.emit(I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
             return self.n - 1;
         }
@@ -283,15 +300,19 @@ pub fn Builder(comptime cap: usize) type {
         }
 
         pub fn eq(self: *@This(), a: Node, b: Node) !Node {
-            const r_a = try self.rel8(a);
-            const r_b = try self.rel8(b);
+            const e_a = try self.ensureNear(a);
+            const e_b = try self.ensureNear(b);
+            const r_a = try self.rel8(e_a);
+            const r_b = try self.rel8(e_b);
             self.emit(I{ .i2 = I2{ .op = .EQ, .arg0 = r_a, .arg1 = r_b } });
             return self.n - 1;
         }
 
         pub fn mux(self: *@This(), table: Node, sel: Node) !Node {
-            const r_table = try self.rel8(table);
-            const r_sel = try self.rel8(sel);
+            const e_table = try self.ensureNear(table);
+            const e_sel = try self.ensureNear(sel);
+            const r_table = try self.rel8(e_table);
+            const r_sel = try self.rel8(e_sel);
             self.emit(I{ .i2 = I2{ .op = .MUX, .arg0 = r_table, .arg1 = r_sel } });
             return self.n - 1;
         }
@@ -312,8 +333,10 @@ pub fn Builder(comptime cap: usize) type {
         /// value the AnyValue references, checking its descriptor matches the
         /// expected type `ty` (panicking on mismatch).
         pub fn anyValueUnwrap(self: *@This(), av: Node, ty: Node) !Node {
-            const r_av = try self.rel8(av);
-            const r_ty = try self.rel8(ty);
+            const e_av = try self.ensureNear(av);
+            const e_ty = try self.ensureNear(ty);
+            const r_av = try self.rel8(e_av);
+            const r_ty = try self.rel8(e_ty);
             self.emit(I{ .i2 = I2{ .op = .ANYVALUE_UNWRAP, .arg0 = r_av, .arg1 = r_ty } });
             return self.n - 1;
         }
@@ -335,94 +358,122 @@ pub fn Builder(comptime cap: usize) type {
         }
 
         pub fn unite(self: *@This(), a: Node, b: Node) !Node {
-            const r_a = try self.rel8(a);
-            const r_b = try self.rel8(b);
+            const e_a = try self.ensureNear(a);
+            const e_b = try self.ensureNear(b);
+            const r_a = try self.rel8(e_a);
+            const r_b = try self.rel8(e_b);
             self.emit(I{ .i2 = I2{ .op = .UNITE, .arg0 = r_a, .arg1 = r_b } });
             return self.n - 1;
         }
 
         pub fn concat(self: *@This(), a: Node, b: Node) !Node {
-            const r_a = try self.rel8(a);
-            const r_b = try self.rel8(b);
+            const e_a = try self.ensureNear(a);
+            const e_b = try self.ensureNear(b);
+            const r_a = try self.rel8(e_a);
+            const r_b = try self.rel8(e_b);
             self.emit(I{ .i2 = I2{ .op = .CONCAT, .arg0 = r_a, .arg1 = r_b } });
             return self.n - 1;
         }
 
         pub fn slot(self: *@This(), arr: Node, idx: Node) !Node {
-            const r_arr = try self.rel8(arr);
-            const r_idx = try self.rel8(idx);
+            const e_arr = try self.ensureNear(arr);
+            const e_idx = try self.ensureNear(idx);
+            const r_arr = try self.rel8(e_arr);
+            const r_idx = try self.rel8(e_idx);
             self.emit(I{ .i2 = I2{ .op = .SLOT, .arg0 = r_arr, .arg1 = r_idx } });
             return self.n - 1;
         }
 
         pub fn field(self: *@This(), prod: Node, idx: Node) !Node {
-            const r_prod = try self.rel8(prod);
-            const r_idx = try self.rel8(idx);
+            const e_prod = try self.ensureNear(prod);
+            const e_idx = try self.ensureNear(idx);
+            const r_prod = try self.rel8(e_prod);
+            const r_idx = try self.rel8(e_idx);
             self.emit(I{ .i2 = I2{ .op = .FIELD, .arg0 = r_prod, .arg1 = r_idx } });
             return self.n - 1;
         }
 
         pub fn cond(self: *@This(), gate: Node, x: Node) !Node {
-            const r_gate = try self.rel8(gate);
-            const r_x = try self.rel8(x);
+            const e_gate = try self.ensureNear(gate);
+            const e_x = try self.ensureNear(x);
+            const r_gate = try self.rel8(e_gate);
+            const r_x = try self.rel8(e_x);
             self.emit(I{ .i2 = I2{ .op = .COND, .arg0 = r_gate, .arg1 = r_x } });
             return self.n - 1;
         }
 
         pub fn condNot(self: *@This(), gate: Node, x: Node) !Node {
-            const r_gate = try self.rel8(gate);
-            const r_x = try self.rel8(x);
+            const e_gate = try self.ensureNear(gate);
+            const e_x = try self.ensureNear(x);
+            const r_gate = try self.rel8(e_gate);
+            const r_x = try self.rel8(e_x);
             self.emit(I{ .i2 = I2{ .op = .COND_NOT, .arg0 = r_gate, .arg1 = r_x } });
             return self.n - 1;
         }
 
         pub fn listSlot(self: *@This(), l: Node, idx: Node) !Node {
-            const r_l = try self.rel8(l);
-            const r_idx = try self.rel8(idx);
+            const e_l = try self.ensureNear(l);
+            const e_idx = try self.ensureNear(idx);
+            const r_l = try self.rel8(e_l);
+            const r_idx = try self.rel8(e_idx);
             self.emit(I{ .i2 = I2{ .op = .LIST_SLOT, .arg0 = r_l, .arg1 = r_idx } });
             return self.n - 1;
         }
 
         pub fn listAppend(self: *@This(), l: Node, x: Node) !Node {
-            const r_l = try self.rel8(l);
-            const r_x = try self.rel8(x);
+            const e_l = try self.ensureNear(l);
+            const e_x = try self.ensureNear(x);
+            const r_l = try self.rel8(e_l);
+            const r_x = try self.rel8(e_x);
             self.emit(I{ .i2 = I2{ .op = .LIST_APPEND, .arg0 = r_l, .arg1 = r_x } });
             return self.n - 1;
         }
 
         pub fn listConcat(self: *@This(), ls: Node) !Node {
-            const r_ls = try self.rel8(ls);
+            const e_ls = try self.ensureNear(ls);
+            const r_ls = try self.rel8(e_ls);
             self.emit(I{ .i1 = I1{ .op = .LIST_CONCAT, .arg0 = r_ls } });
             return self.n - 1;
         }
 
         pub fn interact(self: *@This(), port: Node, value: Node) !Node {
-            const r_port = try self.rel8(port);
-            const r_value = try self.rel8(value);
+            const e_port = try self.ensureNear(port);
+            const e_value = try self.ensureNear(value);
+            const r_port = try self.rel8(e_port);
+            const r_value = try self.rel8(e_value);
             self.emit(I{ .i2 = I2{ .op = .INTERACT, .arg0 = r_port, .arg1 = r_value } });
             return self.n - 1;
         }
 
         pub fn procSep(self: *@This(), in_ty: Node, out_ty: Node, anyprog: Node) !Node {
-            const r_in = try self.rel8(in_ty);
-            const r_out = try self.rel8(out_ty);
-            const r_prog = try self.rel8(anyprog);
+            const e_in = try self.ensureNear(in_ty);
+            const e_out = try self.ensureNear(out_ty);
+            const e_prog = try self.ensureNear(anyprog);
+            const r_in = try self.rel8(e_in);
+            const r_out = try self.rel8(e_out);
+            const r_prog = try self.rel8(e_prog);
             self.emit(I{ .i3 = I3{ .op = .PROC, .arg0 = r_in, .arg1 = r_out, .arg2 = r_prog } });
             return self.n - 1;
         }
 
         pub fn section(self: *@This(), arr: Node, start: Node, end: Node) !Node {
-            const r_arr = try self.rel8(arr);
-            const r_start = try self.rel8(start);
-            const r_end = try self.rel8(end);
+            const e_arr = try self.ensureNear(arr);
+            const e_start = try self.ensureNear(start);
+            const e_end = try self.ensureNear(end);
+            const r_arr = try self.rel8(e_arr);
+            const r_start = try self.rel8(e_start);
+            const r_end = try self.rel8(e_end);
             self.emit(I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_end } });
             return self.n - 1;
         }
 
         pub fn listSection(self: *@This(), l: Node, start: Node, end: Node) !Node {
-            const r_l = try self.rel8(l);
-            const r_start = try self.rel8(start);
-            const r_end = try self.rel8(end);
+            const e_l = try self.ensureNear(l);
+            const e_start = try self.ensureNear(start);
+            const e_end = try self.ensureNear(end);
+            const r_l = try self.rel8(e_l);
+            const r_start = try self.rel8(e_start);
+            const r_end = try self.rel8(e_end);
             self.emit(I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_end } });
             return self.n - 1;
         }
@@ -430,9 +481,12 @@ pub fn Builder(comptime cap: usize) type {
         /// arraySlice returns a List containing elements a[beg..end] of an
         /// Array. beg and end are dynamic runtime values.
         pub fn arraySlice(self: *@This(), a: Node, beg: Node, end: Node) !Node {
-            const r_a = try self.rel8(a);
-            const r_beg = try self.rel8(beg);
-            const r_end = try self.rel8(end);
+            const e_a = try self.ensureNear(a);
+            const e_beg = try self.ensureNear(beg);
+            const e_end = try self.ensureNear(end);
+            const r_a = try self.rel8(e_a);
+            const r_beg = try self.rel8(e_beg);
+            const r_end = try self.rel8(e_end);
             self.emit(I{ .i3 = I3{ .op = .ARRAY_SLICE, .arg0 = r_a, .arg1 = r_beg, .arg2 = r_end } });
             return self.n - 1;
         }
@@ -440,25 +494,34 @@ pub fn Builder(comptime cap: usize) type {
         /// listSlice returns a List containing elements l[beg..end] of a List.
         /// beg and end are dynamic runtime values.
         pub fn listSlice(self: *@This(), l: Node, beg: Node, end: Node) !Node {
-            const r_l = try self.rel8(l);
-            const r_beg = try self.rel8(beg);
-            const r_end = try self.rel8(end);
+            const e_l = try self.ensureNear(l);
+            const e_beg = try self.ensureNear(beg);
+            const e_end = try self.ensureNear(end);
+            const r_l = try self.rel8(e_l);
+            const r_beg = try self.rel8(e_beg);
+            const r_end = try self.rel8(e_end);
             self.emit(I{ .i3 = I3{ .op = .LIST_SLICE, .arg0 = r_l, .arg1 = r_beg, .arg2 = r_end } });
             return self.n - 1;
         }
 
         pub fn setSlot(self: *@This(), arr: Node, idx: Node, x: Node) !Node {
-            const r_arr = try self.rel8(arr);
-            const r_idx = try self.rel8(idx);
-            const r_x = try self.rel8(x);
+            const e_arr = try self.ensureNear(arr);
+            const e_idx = try self.ensureNear(idx);
+            const e_x = try self.ensureNear(x);
+            const r_arr = try self.rel8(e_arr);
+            const r_idx = try self.rel8(e_idx);
+            const r_x = try self.rel8(e_x);
             self.emit(I{ .i3 = I3{ .op = .SET_SLOT, .arg0 = r_arr, .arg1 = r_idx, .arg2 = r_x } });
             return self.n - 1;
         }
 
         pub fn setField(self: *@This(), prod: Node, idx: Node, x: Node) !Node {
-            const r_prod = try self.rel8(prod);
-            const r_idx = try self.rel8(idx);
-            const r_x = try self.rel8(x);
+            const e_prod = try self.ensureNear(prod);
+            const e_idx = try self.ensureNear(idx);
+            const e_x = try self.ensureNear(x);
+            const r_prod = try self.rel8(e_prod);
+            const r_idx = try self.rel8(e_idx);
+            const r_x = try self.rel8(e_x);
             self.emit(I{ .i3 = I3{ .op = .SET_FIELD, .arg0 = r_prod, .arg1 = r_idx, .arg2 = r_x } });
             return self.n - 1;
         }
@@ -478,7 +541,8 @@ pub fn Builder(comptime cap: usize) type {
         /// which returns the index of the active case of a Sum value: the
         /// tag bits read as a B32 (Array[Bit, 32]) value.
         pub fn which(self: *@This(), x: Node) !Node {
-            const r_x = try self.rel8(x);
+            const e_x = try self.ensureNear(x);
+            const r_x = try self.rel8(e_x);
             self.emit(I{ .i2 = I2{ .op = .WHICH, .arg0 = r_x, .arg1 = 0 } });
             return self.n - 1;
         }
@@ -488,9 +552,12 @@ pub fn Builder(comptime cap: usize) type {
         /// `payload` is a value of that case's type. The result is a value of
         /// ty's type with idx as the active case.
         pub fn makeSum(self: *@This(), ty: Node, idx: Node, payload: Node) !Node {
-            const r_ty = try self.rel8(ty);
-            const r_idx = try self.rel8(idx);
-            const r_payload = try self.rel8(payload);
+            const e_ty = try self.ensureNear(ty);
+            const e_idx = try self.ensureNear(idx);
+            const e_payload = try self.ensureNear(payload);
+            const r_ty = try self.rel8(e_ty);
+            const r_idx = try self.rel8(e_idx);
+            const r_payload = try self.rel8(e_payload);
             self.emit(I{ .i3 = I3{ .op = .MAKE_SUM, .arg0 = r_ty, .arg1 = r_idx, .arg2 = r_payload } });
             return self.n - 1;
         }

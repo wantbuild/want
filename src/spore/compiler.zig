@@ -32,7 +32,6 @@ pub const CompileError = ParseError || error{
     UnknownPrim,
     ExpectedSymbol,
     TooManyParameters,
-    TooManyReferences,
     ExpectedMatchTable,
     EmptyMatch,
     MatchValueNotConstant,
@@ -1451,6 +1450,15 @@ const CompileCtx = struct {
     }
 };
 
+/// Const is one compile-time constant a body references: its raw value bytes
+/// (owned by the page allocator) and its AnyType. The bytes are never freed —
+/// the page allocator owns them for the life of the compiler process, matching
+/// how the constants product was recorded before.
+const Const = struct {
+    bytes: []u8,
+    ty: myc.AnyType,
+};
+
 /// Gen is the state used to lower a single lambda body into a program. It owns
 /// the ProgBuilder and the constants the body references (Procs, string
 /// literals, type descriptors), packed into the program's data product.
@@ -1486,21 +1494,21 @@ const Gen = struct {
     /// into this flat product so the callee's FIELD parameter bindings (which
     /// index the input flat) resolve correctly for 3+ parameters.
     input_flat: ?myc.AnyType = null,
-    /// const_bytes/const_types hold the raw value bytes and types of the
-    /// compile-time constants a body references (referenced Proc values,
-    /// string literals, type descriptors). They are packed into the program's
-    /// data product so a DATA node's `field` picks each one out. Up to
-    /// MaxParams constants.
-    n_consts: usize = 0,
-    const_bytes: [MaxParams][]u8 = undefined,
-    const_types: [MaxParams]myc.AnyType = undefined,
+    /// consts holds the raw value bytes and types of the compile-time
+    /// constants a body references (referenced Proc values, string literals,
+    /// type descriptors). They are packed into the program's data product so a
+    /// DATA node's `field` picks each one out. The list is growable: nothing
+    /// downstream needs a fixed cap — the constants product is bounded only by
+    /// the store's max blob size (stores.MAX_BLOB_SIZE) and the u32 field
+    /// index that addConst emits per constant.
+    consts: std.ArrayList(Const) = .empty,
 
     fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
         return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .file_scope = file_scope, .prims = prims, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
     }
 
     fn deinit(self: *Gen) void {
-        _ = self;
+        self.consts.deinit(self.alloc);
     }
 
     /// refConst records a referenced value (e.g. a Proc) as a compile-time
@@ -1520,15 +1528,14 @@ const Gen = struct {
     /// DATA is the program's constants product. Each constant emits a fresh
     /// DATA opcode node rather than sharing one: bodies larger than 255 nodes
     /// would otherwise reference a shared DATA node from beyond the ISA's
-    /// 8-bit relative operand range.
+    /// 8-bit relative operand range. The constant list is growable; the field
+    /// index is a u32 (imm32Node already builds a B32 index), so any index
+    /// fits.
     fn addConst(self: *Gen, bytes: []const u8, ty: myc.AnyType) !myc.ProgBuilder.Node {
-        const i = self.n_consts;
-        if (i >= MaxParams) return error.TooManyReferences;
         const owned = try std.heap.page_allocator.alloc(u8, bytes.len);
         @memcpy(owned, bytes);
-        self.const_bytes[i] = owned;
-        self.const_types[i] = ty;
-        self.n_consts += 1;
+        const i = self.consts.items.len;
+        try self.consts.append(self.alloc, .{ .bytes = owned, .ty = ty });
         const dn = try self.pb.data();
         return try self.pb.field(dn, try imm32Node(self.pb, @intCast(i)));
     }
@@ -1554,7 +1561,7 @@ const Gen = struct {
     /// finalData builds the program's data value: the product of any recorded
     /// constants, else the empty product.
     fn finalData(self: *Gen, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO) !myc.AnyValue {
-        if (self.n_consts > 0) return try self.buildConstProduct(io, wo);
+        if (self.consts.items.len > 0) return try self.buildConstProduct(io, wo);
         const P = myc.Product(&.{});
         return zmyc.makeAnyValueCtx(zctx, P, io, P{ .data = .{} });
     }
@@ -1562,18 +1569,18 @@ const Gen = struct {
     /// buildConstProduct packs the recorded constants (value bytes and types)
     /// into a single Product data value and returns it.
     fn buildConstProduct(self: *Gen, io: std.Io, wo: stores.WO) !myc.AnyValue {
-        const n = self.n_consts;
+        const n = self.consts.items.len;
         const tys = try std.heap.page_allocator.allocWithOptions(myc.AnyType, n, std.mem.Alignment.@"1", null);
-        for (0..n) |i| tys[i] = self.const_types[i];
+        for (0..n) |i| tys[i] = self.consts.items[i].ty;
         const prod_type = try structAnyType(io, wo, .product, tys);
 
         var total: usize = 0;
-        for (0..n) |i| total += self.const_bytes[i].len;
+        for (0..n) |i| total += self.consts.items[i].bytes.len;
         const value = try std.heap.page_allocator.alloc(u8, total);
         var off: usize = 0;
         for (0..n) |i| {
-            @memcpy(value[off..][0..self.const_bytes[i].len], self.const_bytes[i]);
-            off += self.const_bytes[i].len;
+            @memcpy(value[off..][0..self.consts.items[i].bytes.len], self.consts.items[i].bytes);
+            off += self.consts.items[i].bytes.len;
         }
         const cid = try wo.post(io, value);
         return .{ .ref = .{ .cid = cid }, ._type = prod_type };
@@ -1635,10 +1642,10 @@ fn buildLambdaCheckContext(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *co
 
     // data: the program's constants product (empty product when none).
     ctx.data = .{ .Product = &.{} };
-    if (gen.n_consts > 0) {
-        const fields = try check_alloc.alloc(vm.Checks.Type, gen.n_consts);
-        for (0..gen.n_consts) |k| {
-            fields[k] = try vm.Checks.typeFromAnyType(check_alloc, io, gen.ro, gen.const_types[k]);
+    if (gen.consts.items.len > 0) {
+        const fields = try check_alloc.alloc(vm.Checks.Type, gen.consts.items.len);
+        for (gen.consts.items, 0..) |c, k| {
+            fields[k] = try vm.Checks.typeFromAnyType(check_alloc, io, gen.ro, c.ty);
         }
         ctx.data = .{ .Product = fields };
     }
