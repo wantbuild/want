@@ -388,27 +388,6 @@ fn numWidth(v: u16) u8 {
     return 16;
 }
 
-/// immWidthNode emits a constant bit string of `w` bits holding `v`. Widths
-/// up to 24 use a single IMM; wider (B32, mycelium's usize) concatenate two
-/// 16-bit halves. Values wider than 32 bits cannot be encoded.
-fn immWidthNode(pb: *myc.ProgBuilder, w: u16, v: u16) !myc.ProgBuilder.Node {
-    if (w <= 24) return pb.imm(@intCast(w), v);
-    if (w == 32) {
-        const lo = try pb.imm(16, @truncate(v));
-        const hi = try pb.imm(16, 0);
-        return pb.concat(lo, hi);
-    }
-    return error.CannotInfer;
-}
-
-/// imm32Node emits a 32-bit index value (mycelium's usize) for a static
-/// index: two 16-bit IMM halves concatenated little-endian.
-fn imm32Node(pb: *myc.ProgBuilder, v: u32) !myc.ProgBuilder.Node {
-    const lo: u16 = @truncate(v);
-    const hi: u16 = @truncate(v >> 16);
-    return pb.concat(try pb.imm(16, lo), try pb.imm(16, hi));
-}
-
 pub const File = struct {
     name: []const u8,
     contents: []const u8,
@@ -1534,7 +1513,7 @@ const Gen = struct {
     /// DATA opcode node rather than sharing one: bodies larger than 255 nodes
     /// would otherwise reference a shared DATA node from beyond the ISA's
     /// 8-bit relative operand range. The constant list is growable; the field
-    /// index is a u32 (imm32Node already builds a B32 index), so any index
+    /// index is a u32 (indexConst builds it from B4 nibbles), so any index
     /// fits.
     fn addConst(self: *Gen, bytes: []const u8, ty: myc.AnyType) !myc.ProgBuilder.Node {
         const owned = try std.heap.page_allocator.alloc(u8, bytes.len);
@@ -1542,7 +1521,26 @@ const Gen = struct {
         const i = self.consts.items.len;
         try self.consts.append(self.alloc, .{ .bytes = owned, .ty = ty });
         const dn = try self.pb.data();
-        return try self.pb.field(dn, try imm32Node(self.pb, @intCast(i)));
+        return try self.pb.field(dn, try self.pb.indexConst(@intCast(i)));
+    }
+
+    /// imm emits a constant of `bits` bits holding `v` as a data-section
+    /// constant: the value bytes are packed into the program's data product
+    /// and the node is a field(DATA, i) read of it. The Bit element cell is
+    /// recorded structurally rather than posted, so small values add no
+    /// descriptors to the store. `bits` may be 0, yielding an empty (0-bit)
+    /// Array used as a Ctx placeholder.
+    fn imm(self: *Gen, io: std.Io, wo: stores.WO, bits: u32, v: u32) !myc.ProgBuilder.Node {
+        if (bits > 32) return error.InvalidImmediate;
+        const at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = bits });
+        var buf: [4]u8 = undefined;
+        @memset(&buf, 0);
+        // Copy `bits` low bits of `v`, little-endian.
+        for (0..bits) |k| {
+            const b: u32 = (v >> @intCast(k)) & 1;
+            buf[k / 8] |= @as(u8, @intCast(b)) << @intCast(k % 8);
+        }
+        return self.addConst(buf[0..(bits + 7) / 8], at);
     }
     /// compile-time constant and returns its node. CRAFT's type operand is a
     /// node of the target type itself (its static type is the crafted type),
@@ -1579,18 +1577,43 @@ const Gen = struct {
         for (0..n) |i| tys[i] = self.consts.items[i].ty;
         const prod_type = try structAnyType(io, wo, .product, tys);
 
-        var total: usize = 0;
-        for (0..n) |i| total += self.consts.items[i].bytes.len;
-        const value = try std.heap.page_allocator.alloc(u8, total);
-        var off: usize = 0;
+        // Constant fields are bit-packed into the data product, matching the
+        // VM's bit-sliced FIELD reads (opField/sliceBits slice a Product at
+        // bit offsets). Byte-aligned constants coincide with bit-packing; a
+        // non-byte-aligned constant (a B4 nibble or single-bit literal) does
+        // not, so pack by bit size.
+        const sizes = try std.heap.page_allocator.alloc(myc.Size, n);
+        var total_bits: myc.Size = 0;
         for (0..n) |i| {
-            @memcpy(value[off..][0..self.consts.items[i].bytes.len], self.consts.items[i].bytes);
-            off += self.consts.items[i].bytes.len;
+            var ht = try myc.dyn.HeapType.init(io, self.alloc, self.ro, self.consts.items[i].ty);
+            defer ht.deinit();
+            sizes[i] = try ht.sizeOf(io, self.alloc, self.ro);
+            total_bits += sizes[i];
+        }
+        const value = try std.heap.page_allocator.alloc(u8, (total_bits + 7) / 8);
+        @memset(value, 0);
+        var bit_off: myc.Size = 0;
+        for (0..n) |i| {
+            writeBitsConcat(value, bit_off, sizes[i], self.consts.items[i].bytes);
+            bit_off += sizes[i];
         }
         const cid = try wo.post(io, value);
         return .{ .ref = .{ .cid = cid }, ._type = prod_type };
     }
 };
+
+/// writeBitsConcat copies `count` bits from the little-endian `src` into
+/// `out` at bit offset `bit_off`, matching the VM's Product bit layout.
+fn writeBitsConcat(out: []u8, bit_off: myc.Size, count: myc.Size, src: []const u8) void {
+    for (0..count) |k| {
+        const d = bit_off + k;
+        const mask: u8 = @as(u8, 1) << @intCast(d % 8);
+        out[d / 8] &= ~mask;
+        if ((src[k / 8] >> @intCast(k % 8)) & 1 == 1) {
+            out[d / 8] |= mask;
+        }
+    }
+}
 
 // ----------------------------------------------------------------------
 // mvm static-analysis wiring
@@ -2115,17 +2138,17 @@ pub const Compiler = struct {
                 // variables are fields of Ctx (field 0), the parameters are
                 // fields of In (field 1).
                 if (captures.len > 0) {
-                    const ctx_node = try pb.field(input_node, try imm32Node(pb, 0));
+                    const ctx_node = try pb.field(input_node, try pb.indexConst(0));
                     for (captures, 0..) |cap, i| {
                         const nd = if (captures.len == 1)
                             ctx_node
                         else
-                            try pb.field(ctx_node, try imm32Node(pb, @intCast(i)));
+                            try pb.field(ctx_node, try pb.indexConst(@intCast(i)));
                         try scope.put(cap.name, .{ .node = nd, .bits = cap.code.bits, .ty = cap.code.ty });
                     }
                 }
                 if (n > 0) {
-                    const in_prod = try pb.field(input_node, try imm32Node(pb, 1));
+                    const in_prod = try pb.field(input_node, try pb.indexConst(1));
                     for (params, 0..) |pair, k| {
                         const nm = switch (pair.left.parsed) {
                             .Symbol => |s| s,
@@ -2134,7 +2157,7 @@ pub const Compiler = struct {
                         const nd = if (n == 1)
                             in_prod
                         else
-                            try pb.field(in_prod, try imm32Node(pb, @intCast(k)));
+                            try pb.field(in_prod, try pb.indexConst(@intCast(k)));
                         try scope.put(nm, boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
                     }
                 }
@@ -2148,7 +2171,7 @@ pub const Compiler = struct {
                     const nd = if (n == 1)
                         input_node
                     else
-                        try pb.field(input_node, try imm32Node(pb, @intCast(k)));
+                        try pb.field(input_node, try pb.indexConst(@intCast(k)));
                     try scope.put(nm, boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
                 }
             }
@@ -2265,7 +2288,7 @@ pub const Compiler = struct {
                     if (!fitsWidth(v, w)) {
                         return error.CannotInfer;
                     }
-                    const n = try immWidthNode(gen.pb, @intCast(w), v);
+                    const n = try gen.imm(io, wo, @intCast(w), v);
                     return .{ .node = n, .bits = w, .ty = bitWidthTy(w) };
                 },
                 .other => {
@@ -2274,7 +2297,7 @@ pub const Compiler = struct {
             }
         }
         const width: u8 = numWidth(v);
-        const n = try gen.pb.imm(width, v);
+        const n = try gen.imm(io, wo, width, v);
         return .{ .node = n, .bits = width, .ty = bitWidthTy(width) };
     }
 
@@ -2497,7 +2520,7 @@ pub const Compiler = struct {
                 _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
                 var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
                 defer elem_ht.deinit();
-                var bits = if (items.len == 0) try gen.pb.imm(0, 0) else (try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
+                var bits = if (items.len == 0) try gen.imm(io, wo, 0, 0) else (try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
                 for (0..items.len) |i| {
                     if (i == 0) continue;
                     const e = try self.compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
@@ -2520,7 +2543,7 @@ pub const Compiler = struct {
                     }
                     bits = if (bits) |b| try gen.pb.concat(b, elem_node) else elem_node;
                 }
-                if (items.len == 0) bits = try gen.pb.imm(0, 0);
+                if (items.len == 0) bits = try gen.imm(io, wo, 0, 0);
                 const crafted = try buildListValue(gen, io, wo, bits.?, items.len, l.elem);
                 return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
             },
@@ -2533,7 +2556,7 @@ pub const Compiler = struct {
     /// then craft a {ref, len} List value naming that blob.
     fn buildListValue(gen: *Gen, io: std.Io, wo: stores.WO, bits: myc.ProgBuilder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
         const ref = try gen.pb.postRef(bits);
-        const len_node = try imm32Node(gen.pb, @intCast(len));
+        const len_node = try gen.imm(io, wo, 32, @intCast(len));
         const list_bits = try gen.pb.concat(ref, len_node);
         const list_ty: myc.dyn.Type = .{ .list = .{ .elem = elem_at } };
         const list_at = try anyTypeFor(io, wo, list_ty);
@@ -2731,7 +2754,7 @@ pub const Compiler = struct {
         // the union's descriptor.
         const built = try buildUnionType(io, wo, layout);
         const sum_exemplar = try gen.craftExemplar(io, wo, built.d.base);
-        const sum_node = try gen.pb.makeSum(sum_exemplar, try imm32Node(gen.pb, @intCast(sel)), payload.node);
+        const sum_node = try gen.pb.makeSum(sum_exemplar, try gen.pb.indexConst(@intCast(sel)), payload.node);
         const type_node = try gen.craftExemplar(io, wo, built.at);
         const crafted = try gen.pb.craft(type_node, sum_node);
         return self.conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
@@ -2762,11 +2785,11 @@ pub const Compiler = struct {
         const payload = if (w > 0)
             (try self.compileAST(io, wo, gen, scope, diags, pairs[0].right, ct)).node
         else
-            try gen.pb.imm(0, 0);
+            try gen.imm(io, wo, 0, 0);
 
         const sum_at = try structAnyType(io, wo, .sum, fields);
         const type_node = try gen.craftExemplar(io, wo, sum_at);
-        const built = try gen.pb.makeSum(type_node, try imm32Node(gen.pb, @intCast(sel)), payload);
+        const built = try gen.pb.makeSum(type_node, try gen.pb.indexConst(@intCast(sel)), payload);
         return self.conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, value);
     }
 
@@ -2809,7 +2832,7 @@ pub const Compiler = struct {
                             // form's binding expressions.
                             const v = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
                             try scope.put(nm, v);
-                            const unit: Code = .{ .node = try gen.pb.imm(0, 0), .ty = .{ .product = &.{} } };
+                            const unit: Code = .{ .node = try gen.imm(io, wo, 0, 0), .ty = .{ .product = &.{} } };
                             return self.conform(io, wo, gen, scope, diags, unit, expected, node);
                         },
                         else => return error.UnsupportedBody,
@@ -2882,7 +2905,7 @@ pub const Compiler = struct {
                     const a = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], bitWidthTy(1));
                     const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], bitWidthTy(1));
                     const sel = try gen.pb.concat(a.node, b.node);
-                    const table = try gen.pb.imm(4, 0b0110);
+                    const table = try gen.imm(io, wo, 4, 0b0110);
                     const result = try gen.pb.mux(table, sel);
                     const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
                     return self.conform(io, wo, gen, scope, diags, code, expected, node);
@@ -3193,7 +3216,7 @@ pub const Compiler = struct {
                 if (ib <= 24) @intCast(ib) else 32
             else
                 numWidth(v);
-            const c = try immWidthNode(gen.pb, cwidth, v);
+            const c = try gen.imm(io, wo, cwidth, v);
             gates[i] = try gen.pb.eq(input.node, c);
         }
 
@@ -3358,13 +3381,13 @@ fn erasureParam(ty: myc.dyn.Type) bool {
         const in_node = if (nargs == 1)
             args[0]
         else if (nargs == 0)
-            try gen.pb.imm(0, 0)
+            try gen.imm(io, wo, 0, 0)
         else blk: {
             var acc = try gen.pb.concat(args[0], args[1]);
             for (2..nargs) |i| acc = try gen.pb.concat(acc, args[i]);
             break :blk acc;
         };
-        const input_node = try gen.pb.concat(try gen.pb.imm(0, 0), in_node);
+        const input_node = try gen.pb.concat(try gen.imm(io, wo, 0, 0), in_node);
         // 3+ arguments: the concat chain nests, but the callee FIELD-binds its
         // parameters flat. Craft the bits into a flat product of the callee's
         // declared parameter types so the binding resolves.
@@ -3429,7 +3452,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
         const in_node = if (nargs == 1)
             nodes[0]
         else if (nargs == 0)
-            try gen.pb.imm(0, 0)
+            try gen.imm(io, wo, 0, 0)
         else blk: {
             var acc = try gen.pb.concat(nodes[0], nodes[1]);
             for (2..nargs) |i| acc = try gen.pb.concat(acc, nodes[i]);
@@ -3553,7 +3576,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
     /// static type; for sums the mvm faults when the case is not active.
     fn fieldAccessCode(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, callee: Code, field_at: myc.AnyType, si: u32, expected: ?myc.dyn.Type) anyerror!?Code {
         const field_ty = try self.loadDynType(io, wo, gen, field_at);
-        const field_node = try gen.pb.field(callee.node, try imm32Node(gen.pb, si));
+        const field_node = try gen.pb.field(callee.node, try gen.pb.indexConst(si));
         const code = Code{ .node = field_node, .bits = dynTypeBits(field_ty), .ty = field_ty };
         return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
     }

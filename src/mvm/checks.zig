@@ -32,6 +32,9 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .ZERO => Type.Bit,
                 .ONE => Type.Bit,
                 .SIZE => unreachable,
+                .B4_0, .B4_1, .B4_2, .B4_3, .B4_4, .B4_5, .B4_6, .B4_7,
+                .B4_8, .B4_9, .B4_10, .B4_11, .B4_12, .B4_13, .B4_14, .B4_15,
+                => Type{ .Array = .{ .elem = &bit_elem, .n = 4 } },
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try resolveType(infos, i, inst.arg0),
@@ -115,9 +118,9 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     // unknowable in advance.
                     const t = try resolveType(infos, i, inst.arg0);
                     if (t != .Product and t != .Sum) return error.StaticTypeError;
-                    // A static IMM index resolves the field/case type; a
+                    // A static (B4-built) index resolves the field/case type; a
                     // dynamic index (any other node) leaves the result Opaque.
-                    if (staticImmValue(prog, i - 1 - inst.arg1)) |idx| {
+                    if (staticIndexValue(prog, i - 1 - inst.arg1)) |idx| {
                         const fields: []const Type = switch (t) {
                             .Product => |fs| fs,
                             .Sum => |cs| cs,
@@ -206,8 +209,8 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     const t = try resolveType(infos, i, inst.arg0);
                     if (t != .Array) return error.StaticType;
 
-                    const beg = staticImmValue(prog, i - 1 - inst.arg1) orelse return error.StaticType;
-                    const end = staticImmValue(prog, i - 1 - inst.arg2) orelse return error.StaticType;
+                    const beg = staticIndexValue(prog, i - 1 - inst.arg1) orelse return error.StaticType;
+                    const end = staticIndexValue(prog, i - 1 - inst.arg2) orelse return error.StaticType;
 
                     if (beg > end or end > t.Array.n) return error.OutOfRange;
                     break :blk Type{ .Array = .{ .elem = t.Array.elem, .n = end - beg } };
@@ -216,8 +219,8 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     const t = try resolveType(infos, i, inst.arg0);
                     if (t != .List) return error.StaticType;
 
-                    const beg = staticImmValue(prog, i - 1 - inst.arg1) orelse return error.StaticType;
-                    const end = staticImmValue(prog, i - 1 - inst.arg2) orelse return error.StaticType;
+                    const beg = staticIndexValue(prog, i - 1 - inst.arg1) orelse return error.StaticType;
+                    const end = staticIndexValue(prog, i - 1 - inst.arg2) orelse return error.StaticType;
 
                     if (beg > end) return error.OutOfRange;
                     break :blk Type{ .Array = .{ .elem = t.List.elem, .n = end - beg } };
@@ -235,16 +238,12 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 },
                 .SET_SLOT => try resolveType(infos, i, inst.arg0), // Array -> Array
                 .SET_FIELD => try resolveType(infos, i, inst.arg0), // Product -> Product
-                .IMM => blk: {
-                    const w: u32 = inst.arg0;
-                    break :blk (Type{ .Array = .{ .elem = &bit_elem, .n = w } });
-                },
                 .MAKE_SUM => blk: {
                     // make_sum(ty, idx, payload) evaluates to a value of the
                     // statically-known Sum type ty with idx as the active case.
                     const ty = try resolveType(infos, i, inst.arg0);
                     if (ty != .Sum) return error.TypeMismatch;
-                    if (staticImmValue(prog, i - 1 - inst.arg1)) |idx| {
+                    if (staticIndexValue(prog, i - 1 - inst.arg1)) |idx| {
                         const cases: []const Type = ty.Sum;
                         if (idx < cases.len) {
                             // The payload must be the case's size, exactly as
@@ -280,32 +279,50 @@ fn resolveType(infos: []NodeInfo, current_i: usize, arg: usize) !Type {
     return infos[target]._type;
 }
 
-/// staticImmValue returns the integer value of a node that is a constant
-/// index built from IMM instructions, or null when the node is not a static
-/// constant. A static index is a plain IMM (arg1 = the IMM's relative
-/// reference), or the CONCAT of two 16-bit IMM halves that spore's imm32Node
-/// emits for a 32-bit index (the low half is arg0's IMM, the high half is
-/// arg1's).
-fn staticImmValue(prog: Prog, abs: usize) ?u32 {
+/// StaticIndex is a statically-known constant index: its numeric value and
+/// the number of bits it occupies.
+const StaticIndex = struct {
+    value: u32,
+    bits: u8,
+};
+
+/// staticIndexValue returns the integer value of a node that is a static
+/// constant index, or null when the node is not a static constant. A static
+/// index is a single B4_* opcode (an I0 zero-arg opcode carrying its own
+/// nibble value), or the least-significant-first CONCAT chain of B4 nibbles
+/// that Builder.indexConst emits for wider constants. ZERO/ONE leaves and
+/// IDENTITY aliases are followed too, so a chain survives the builder's
+/// rel8 ensureNear bridging.
+fn staticIndexValue(prog: Prog, abs: usize) ?u32 {
+    const idx = staticIndexBits(prog, abs) orelse return null;
+    return idx.value;
+}
+
+fn staticIndexBits(prog: Prog, abs: usize) ?StaticIndex {
     const node = prog.nodes[abs];
     return switch (node) {
-        .i3 => |inst| switch (inst.op) {
-            .IMM => {
-                const w: u8 = inst.arg0;
-                const imm: u16 = @as(u16, inst.arg1) | (@as(u16, inst.arg2) << 8);
-                // Only the low `w` bits are significant; the value fits in a
-                // u32 for any width <= 24.
-                return imm & ((@as(u32, 1) << @intCast(w)) - 1);
-            },
+        .i0 => |inst| switch (inst.op) {
+            .B4_0, .B4_1, .B4_2, .B4_3, .B4_4, .B4_5, .B4_6, .B4_7,
+            .B4_8, .B4_9, .B4_10, .B4_11, .B4_12, .B4_13, .B4_14, .B4_15,
+            => .{ .value = myc.b4OpValue(inst.op), .bits = 4 },
+            .ZERO => .{ .value = 0, .bits = 1 },
+            .ONE => .{ .value = 1, .bits = 1 },
+            else => null,
+        },
+        .i1 => |inst| switch (inst.op) {
+            .IDENTITY => staticIndexBits(prog, abs - 1 - inst.arg0),
             else => null,
         },
         .i2 => |inst| switch (inst.op) {
             .CONCAT => blk: {
-                const lo = staticImmValue(prog, abs - 1 - inst.arg0);
-                const hi = staticImmValue(prog, abs - 1 - inst.arg1);
+                const lo = staticIndexBits(prog, abs - 1 - inst.arg0);
+                const hi = staticIndexBits(prog, abs - 1 - inst.arg1);
                 if (lo == null or hi == null) break :blk null;
-                break :blk (@as(u32, @as(u16, @truncate(lo.?))) & 0xFFFF) |
-                    (@as(u32, @as(u16, @truncate(hi.?))) << 16);
+                if (lo.?.bits + hi.?.bits > 32) break :blk null;
+                break :blk .{
+                    .value = lo.?.value | (hi.?.value << @intCast(lo.?.bits)),
+                    .bits = lo.?.bits + hi.?.bits,
+                };
             },
             else => null,
         },
@@ -328,7 +345,7 @@ fn descriptorConstant(prog: Prog, ctx: Context, abs: usize) ?myc.AnyType {
     const data_i = abs - 1 - inst.arg0;
     const data_node = prog.nodes[data_i];
     if (data_node != .i0 or data_node.i0.op != .DATA) return null;
-    const idx = staticImmValue(prog, abs - 1 - inst.arg1) orelse return null;
+    const idx = staticIndexValue(prog, abs - 1 - inst.arg1) orelse return null;
     const data_ty = ctx.data orelse return null;
     const fields = switch (data_ty) {
         .Product => |fs| fs,
@@ -338,26 +355,39 @@ fn descriptorConstant(prog: Prog, ctx: Context, abs: usize) ?myc.AnyType {
     const field_ty = fields[@intCast(idx)];
     if (field_ty != .AnyType) return null;
 
-    // The constants product packs each constant's bytes back-to-back at byte
-    // granularity (spore Gen.buildConstProduct), so field i starts at the sum
-    // of the previous fields' byte lengths.
-    var byte_off: usize = 0;
+    // The constants product bit-packs each constant's value bits back-to-back
+    // (spore Gen.buildConstProduct, matching the VM's bit-sliced FIELD
+    // reads), so field i starts at the bit sum of the previous fields' sizes.
+    var bit_off: usize = 0;
     for (0..idx) |k| {
         const s = sizeOf(fields[@intCast(k)]) orelse return null;
-        byte_off += (@as(usize, s) + 7) / 8;
+        bit_off += s;
     }
     const fsize = sizeOf(field_ty) orelse return null;
     const io = ctx.io orelse return null;
     const ro = ctx.ro orelse return null;
     var stack: [stores.MAX_BLOB_SIZE]u8 = undefined;
     const n = ro.get(io, prog.data.ref.cid, &stack) catch return null;
-    const need = byte_off + (@as(usize, fsize) + 7) / 8;
+    const need = (bit_off + fsize + 7) / 8;
     if (need > n) return null;
     const tight = comptime (@bitSizeOf(myc.AnyType) + 7) / 8;
     var at: myc.AnyType = undefined;
     @memset(std.mem.asBytes(&at), 0);
-    @memcpy(std.mem.asBytes(&at)[0..tight], stack[byte_off..][0..tight]);
+    // A preceding non-byte-aligned constant can leave the descriptor's start
+    // at a sub-byte bit offset; copy `tight` bytes bit-wise to be safe.
+    readBitsInto(std.mem.asBytes(&at)[0..tight], stack[0..n], bit_off, tight * 8);
     return at;
+}
+
+/// readBitsInto copies `count` bits from `src` (starting at bit `bit_off`)
+/// into `out`, little-endian, mirroring the VM's sliceBits.
+fn readBitsInto(out: []u8, src: []const u8, bit_off: usize, count: usize) void {
+    @memset(out, 0);
+    for (0..count) |i| {
+        const s = bit_off + i;
+        const b = (src[s / 8] >> @intCast(s % 8)) & 1;
+        if (b == 1) out[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+    }
 }
 
 /// isStaticallyKnown reports whether a type has a statically-known layout:

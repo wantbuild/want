@@ -88,6 +88,8 @@ pub const Unit = values.Unit;
 pub const ProgBuilder = isa.ProgBuilder;
 pub const Builder = isa.Builder;
 pub const I = isa.I;
+pub const I0 = isa.I0;
+pub const b4OpValue = isa.b4OpValue;
 
 pub const dyn = @import("dyn.zig");
 pub const print = @import("print.zig");

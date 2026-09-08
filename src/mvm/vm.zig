@@ -231,6 +231,9 @@ pub const VM = struct {
                 .ZERO => try self.bitConst(0),
                 .ONE => try self.bitConst(1),
                 .SIZE => unreachable,
+                .B4_0, .B4_1, .B4_2, .B4_3, .B4_4, .B4_5, .B4_6, .B4_7,
+                .B4_8, .B4_9, .B4_10, .B4_11, .B4_12, .B4_13, .B4_14, .B4_15,
+                => try self.opB4(inst),
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try self.resolve(rf, i, inst.arg0, effects),
@@ -268,7 +271,6 @@ pub const VM = struct {
                 .LIST_SLICE => try self.opListSlice(rf, i, inst, effects),
                 .SET_SLOT => try self.opSetSlot(rf, i, inst, effects),
                 .SET_FIELD => try self.opSetField(rf, i, inst, effects),
-                .IMM => try self.opImm(rf, i, inst),
                 .MAKE_SUM => try self.opMakeSum(rf, i, inst, effects),
             },
         };
@@ -880,27 +882,12 @@ pub const VM = struct {
         return .{ ._type = arr._type, .data = buf };
     }
 
-    /// IMM evaluates to a constant bit array of `inst.arg0` bits whose value
-    /// is the little-endian immediate held in (arg1, arg2), low `width` bits.
-    fn opImm(self: *VM, rf: *Frame, i: usize, inst: anytype) !Value {
-        _ = rf;
-        _ = i;
-        const width: usize = inst.arg0;
-        const imm: u16 = (@as(u16, inst.arg1)) | (@as(u16, inst.arg2) << 8);
-        const ty = try self.bitArrayType(@intCast(width));
-        const buf = try self.aa().alloc(u8, (width + 7) / 8);
-        @memset(buf, 0);
-        // Copy `width` low bits of `imm`, little-endian.
-        for (0..width) |k| {
-            const bit: u16 = (imm >> @intCast(k)) & 1;
-            buf[k / 8] |= @as(u8, @intCast(bit)) << @intCast(k % 8);
-        }
+    fn opB4(self: *VM, inst: anytype) !Value {
+        const v = myc.b4OpValue(inst.op);
+        const ty = try self.arrayType(try self.bitType(), 4);
+        const buf = try self.aa().alloc(u8, 1);
+        buf[0] = v;
         return .{ ._type = ty, .data = buf };
-    }
-
-    /// bitArrayType builds the type of an Array(Bit, n) scalar value.
-    fn bitArrayType(self: *VM, n: usize) !myc.AnyType {
-        return self.arrayType(try self.bitType(), @intCast(n));
     }
 
     fn opSetField(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {

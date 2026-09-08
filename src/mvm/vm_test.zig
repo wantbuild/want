@@ -42,7 +42,7 @@ test "vm eval apply" {
         .{ .name = "set_slot", .testFn = testSetSlot },
         .{ .name = "set_field", .testFn = testSetField },
         .{ .name = "proc", .testFn = testProc },
-        .{ .name = "imm", .testFn = testImm },
+        .{ .name = "index_const", .testFn = testIndexConst },
         .{ .name = "interact", .testFn = testInteract },
     };
 
@@ -246,20 +246,25 @@ fn testRecursion() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
+    // The u8 zero constants live in the program data product, read back via
+    // field(data, 0).
+    const data_v: myc.Product(&.{ myc.Array(myc.Bit, 8) }) = .{ .data = .{ .@"0" = 0 } };
+    const data_av = try myc.AnyValue.init(@TypeOf(data_v), std.testing.io, r.mem.wo(), data_v);
+
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input(); // u8 n
-    const z = try b.imm(8, 0);
-    const g = try b.eq(in, z); // gate: n == 0
-    const base = try b.imm(8, 0); // 0 when n==0
+    const data = try b.data();
+    const zero = try b.field(data, try b.indexConst(0)); // u8 0
+    const g = try b.eq(in, zero); // gate: n == 0
+    const base = try b.field(data, try b.indexConst(0)); // 0 when n==0
     const s = try b.selfNode();
-    const rec_in = try b.imm(8, 0);
+    const rec_in = try b.field(data, try b.indexConst(0));
     const rec = try b.apply(s, rec_in); // apply(self, 0) — runs unless dead
     const c0 = try b.cond(g, base);
     const c1 = try b.condNot(g, rec);
     _ = try b.unite(c0, c1);
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
-    const prog = try b.flush(std.testing.io, r.mem.wo(), data);
+    const prog = try b.flush(std.testing.io, r.mem.wo(), data_av);
 
     for ([_]u8{ 0, 1, 2, 3 }) |n| {
         const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), n);
@@ -609,8 +614,8 @@ fn testSection() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
-    const beg = try b.imm(16, 1);
-    const end = try b.imm(16, 2);
+    const beg = try b.indexConst(1);
+    const end = try b.indexConst(2);
     _ = try b.section(in, beg, end);
     const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
@@ -629,8 +634,8 @@ fn testListSection() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
-    const beg = try b.imm(16, 1);
-    const end = try b.imm(16, 2);
+    const beg = try b.indexConst(1);
+    const end = try b.indexConst(2);
     _ = try b.listSection(in, beg, end);
     const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
@@ -650,7 +655,7 @@ fn testArraySlice() !void {
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
-    const end = try b.imm(16, 2);
+    const end = try b.indexConst(2);
     _ = try b.arraySlice(in, dt, end);
     const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
@@ -669,7 +674,7 @@ fn testListSlice() !void {
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
-    const end = try b.imm(16, 2);
+    const end = try b.indexConst(2);
     _ = try b.listSlice(in, dt, end);
     const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
 
@@ -718,19 +723,32 @@ fn testSetField() !void {
     try expectValue(&r, result, P, want);
 }
 
-fn testImm() !void {
+fn testIndexConst() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
+    // A single B4_* opcode evaluates to an Array[Bit, 4] holding the nibble.
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
-    _ = try b.imm(8, 0xAB);
+    _ = try b.indexConst(7);
     const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
     try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
-    try expectValue(&r, result, u8, @as(u8, 0xAB));
+    const v = try myc.load(u8, std.testing.io, r.v.store(), myc.Ref(u8){ .cid = result.ref.cid });
+    try std.testing.expectEqual(@as(u8, 7), v);
+
+    // A wider constant concatenates B4 nibbles least-significant-first:
+    // 0xAB = concat(B4_11, B4_10), packing to the little-endian byte 0xAB.
+    var b2 = myc.ProgBuilder.init(std.testing.allocator);
+    defer b2.deinit();
+    _ = try b2.indexConst(0xAB);
+    const prog2 = try b2.flush(std.testing.io, r.mem.wo(), data);
+
+    const result2 = try r.apply(prog2, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    const v2 = try myc.load(u8, std.testing.io, r.v.store(), myc.Ref(u8){ .cid = result2.ref.cid });
+    try std.testing.expectEqual(@as(u8, 0xAB), v2);
 }
 
 const TestHandler = struct {
@@ -757,8 +775,8 @@ fn testInteract() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     const data = try b.data();
-    const z = try b.imm(8, 0);
-    const o = try b.imm(8, 1);
+    const z = try b.indexConst(0);
+    const o = try b.indexConst(1);
     const port = try b.field(data, z);
     const value = try b.field(data, o);
     _ = try b.interact(port, value);

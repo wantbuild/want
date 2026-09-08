@@ -1,5 +1,5 @@
 pub const I0 = packed struct(u30) {
-    op: enum(u30) {
+    pub const Op = enum(u30) {
         /// ROOT is the fixed point of typeOf.
         ROOT = 0,
         /// DATA evalutes to the program data.
@@ -14,8 +14,36 @@ pub const I0 = packed struct(u30) {
         ONE = 5,
         /// SIZE evaluates to the type of a Size, which is Array[Bit, 32]
         SIZE = 6,
-    },
+        /// B4_k (0 <= k <= 15) evaluates to an Array[Bit, 4] holding the
+        /// 4-bit constant k. B4 opcodes carry the constant in their own
+        /// opcode value, so every instruction arg stays a uniform relative
+        /// node reference — no instruction embeds a raw value immediate.
+        /// Larger integers are built by concatenating B4 nibbles
+        /// least-significant-first with CONCAT (see Builder.indexConst).
+        B4_0 = 7,
+        B4_1 = 8,
+        B4_2 = 9,
+        B4_3 = 10,
+        B4_4 = 11,
+        B4_5 = 12,
+        B4_6 = 13,
+        B4_7 = 14,
+        B4_8 = 15,
+        B4_9 = 16,
+        B4_10 = 17,
+        B4_11 = 18,
+        B4_12 = 19,
+        B4_13 = 20,
+        B4_14 = 21,
+        B4_15 = 22,
+    };
+    op: Op,
 };
+
+/// b4OpValue returns the integer constant a B4_* I0 opcode carries: B4_k = k.
+pub fn b4OpValue(op: I0.Op) u8 {
+    return @intCast(@as(u30, @intFromEnum(op)) - @as(u30, @intFromEnum(I0.Op.B4_0)));
+}
 
 pub const I1 = packed struct(u30) {
     op: enum(u6) {
@@ -108,37 +136,32 @@ pub const I3 = packed struct(u30) {
         /// proc (input_type, output_type, anyprog)
         PROC = 0,
         /// SECTION (a: Array[T, n], static beg: Size, static end: Size) -> Array[T, end-beg]
-        /// beg and end must be statically-known (IMM) constants, since the
+        /// beg and end must be statically-known constants, since the
         /// result type's length is fixed at static-analysis time.
         SECTION = 1,
         /// LIST_SECTION (l: List[T], static beg: Size, static end: Size) -> Array[T, end - beg]
-        /// beg and end must be statically-known (IMM) constants, since the
+        /// beg and end must be statically-known constants, since the
         /// result type's length is fixed at static-analysis time.
         LIST_SECTION = 2,
         // SET_SLOT(x: Array[T, _], i: u32, val: T) Array[T, _]
         SET_SLOT = 3,
         // SET_SLOT(x: Product[... T ...], i: u32, val: T) => Product[... T ...]
         SET_FIELD = 4,
-        /// IMM constructs a constant value: `arg0` is the width in bits
-        /// (1..=24), and the low `arg0` bits of the 16-bit immediate held in
-        /// `arg1` (low byte) and `arg2` (high byte) are its little-endian
-        /// value. Used to synthesize field indices, literals, and MUX tables.
-        IMM = 5,
         /// make_sum (ty: T, idx: B32, payload: elem(T, idx)) => T
         /// T is a statically-known Sum type carried by arg0; idx (a
         /// statically-known B32 index) names the case, and payload is a value
         /// of that case's type. The result is a T whose active case is idx:
         /// the payload at bit offset 0 and the tag in the tail bits, matching
         /// a Sum's value layout.
-        MAKE_SUM = 6,
+        MAKE_SUM = 5,
         /// ARRAY_SLICE (a: Array[T, n], beg: Size, end: Size) -> List[T]
         /// beg and end are dynamic (runtime) values, since the result is a
         /// List[T], whose length is a runtime B32.
-        ARRAY_SLICE = 7,
+        ARRAY_SLICE = 6,
         /// LIST_SLICE (l: List[T], beg: Size, end: Size) -> List[T]
         /// beg and end are dynamic (runtime) values, since the result is a
         /// List[T], whose length is a runtime B32.
-        LIST_SLICE = 8,
+        LIST_SLICE = 7,
     },
     arg0: u8,
     arg1: u8,
@@ -526,16 +549,31 @@ pub fn Builder(comptime cap: usize) type {
             return self.n - 1;
         }
 
-        /// imm appends an IMM node that evaluates to a constant bit array of
-        /// `width` bits whose value is `v` (only the low `width` bits are
-        /// significant). `width` may be 0, yielding an empty (0-bit) product
-        /// used as a Ctx placeholder.
-        pub fn imm(self: *@This(), width: u8, v: u16) !Node {
-            if (width > 24) return error.InvalidImmediate;
-            const lo: u8 = @truncate(v);
-            const hi: u8 = @truncate(v >> 8);
-            self.emit(I{ .i3 = I3{ .op = .IMM, .arg0 = width, .arg1 = lo, .arg2 = hi } });
-            return self.n - 1;
+        /// indexConst emits a node evaluating to the constant integer `v` as
+        /// an Array[Bit, 32]-style index (mycelium's usize). A value below 16
+        /// is a single B4_* opcode; any value below 2^32 is the
+        /// least-significant-first CONCAT chain of its B4 nibbles (up to
+        /// eight concats). The constant rides in the opcodes themselves, so
+        /// no instruction embeds a raw value immediate: every arg is a
+        /// uniform relative node reference.
+        pub fn indexConst(self: *@This(), v: u32) !Node {
+            if (v < 16) {
+                const base: u30 = @intFromEnum(I0.Op.B4_0);
+                self.emit(I{ .i0 = I0{ .op = @enumFromInt(base + @as(u30, @intCast(v))) } });
+                return self.n - 1;
+            }
+            var nibs: [8]u4 = undefined;
+            var n: usize = 0;
+            var rest = v;
+            while (rest != 0) : (n += 1) {
+                nibs[n] = @truncate(rest);
+                rest >>= 4;
+            }
+            var acc = try self.indexConst(nibs[0]);
+            for (1..n) |k| {
+                acc = try self.concat(acc, try self.indexConst(nibs[k]));
+            }
+            return acc;
         }
 
         /// which returns the index of the active case of a Sum value: the
@@ -590,3 +628,27 @@ pub const maxLen: usize = (stores.MAX_BLOB_SIZE - (@bitSizeOf(myc.AnyValue) / 8)
 
 /// ProgBuilder is the max-size builder for runtime program construction.
 pub const ProgBuilder = Builder(maxLen);
+
+test "b4OpValue maps B4 opcodes to their carried nibble" {
+    try std.testing.expectEqual(@as(u8, 0), b4OpValue(I0.Op.B4_0));
+    try std.testing.expectEqual(@as(u8, 15), b4OpValue(I0.Op.B4_15));
+}
+
+test "indexConst emits a single B4 opcode for values below 16" {
+    var b: Builder(16) = Builder(16).init(std.testing.allocator);
+    defer b.deinit();
+    const n = try b.indexConst(0);
+    const ins = try b.at(n);
+    try std.testing.expect(ins == .i0);
+    try std.testing.expectEqual(I0.Op.B4_0, ins.i0.op);
+}
+
+test "indexConst concats B4 nibbles least-significant-first for wider values" {
+    var b: Builder(16) = Builder(16).init(std.testing.allocator);
+    defer b.deinit();
+    const n = try b.indexConst(0x1234);
+    const ins = try b.at(n);
+    // concat(B4_4, B4_3, B4_2, B4_1): 0x1234 = little-endian nibbles 4,3,2,1.
+    try std.testing.expect(ins == .i2);
+    try std.testing.expect(ins.i2.op == .CONCAT);
+}

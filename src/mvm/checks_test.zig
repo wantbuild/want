@@ -171,7 +171,7 @@ test "analyze rejects FIELD on an AnyValue operand" {
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
     defer pb.deinit();
     const av = try pb.input(); // ctx.input: AnyValue
-    const idx = try pb.imm(8, 0); // static index 0
+    const idx = try pb.indexConst(0); // static index 0
     _ = try pb.field(av, idx);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -184,7 +184,7 @@ test "analyze rejects SLOT on a non-array operand" {
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
     defer pb.deinit();
     const x = try pb.input(); // ctx.input: Bit
-    const idx = try pb.imm(8, 0);
+    const idx = try pb.indexConst(0);
     _ = try pb.slot(x, idx);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -210,7 +210,7 @@ test "analyze resolves a static-index FIELD on a DATA product" {
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
     defer pb.deinit();
     const data_node = try pb.data(); // ctx.data: Product[Bit, B8]
-    const idx = try pb.imm(8, 1);
+    const idx = try pb.indexConst(1);
     const field = try pb.field(data_node, idx);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -220,6 +220,30 @@ test "analyze resolves a static-index FIELD on a DATA product" {
     const infos = try checks.analyze(allocator, prog, ctx);
     defer allocator.free(infos);
     try std.testing.expectEqual(b8, infos[field]._type);
+}
+
+test "analyze recovers a multi-nibble index built by indexConst" {
+    // The analyzer's secondary type-graph allocations are owned by the arena
+    // (spore passes a per-lambda arena); mirror that here.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    // indexConst(16) = concat(B4_0, B4_1) — the analyzer must sum the nibbles
+    // little-endian to recover the 16-bit value and resolve the DATA field.
+    var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
+    defer pb.deinit();
+    const data_node = try pb.data(); // ctx.data: 17-bit product
+    const idx = try pb.indexConst(16);
+    const field = try pb.field(data_node, idx);
+    const prog = try buildProg(allocator, &pb);
+    const fields = try allocator.alloc(Type, 17);
+    @memset(fields, .Bit);
+    fields[16] = .{ .Array = .{ .elem = &checks.bit_elem, .n = 8 } };
+    const ctx = checks.Context{ .data = Type{ .Product = fields } };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    const want: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 8 } };
+    try std.testing.expectEqual(want, infos[field]._type);
 }
 
 test "sizeOf computes structural bit widths" {
@@ -275,7 +299,7 @@ test "analyze types a MAKE_SUM result and resolves its payload sizes" {
     defer pb.deinit();
     const ty = try pb.input(); // node0: the Sum type (ctx.input)
     const payload = try pb.data(); // node1: B8 payload (ctx.data)
-    const idx = try pb.imm(8, 0); // node2: case index 0
+    const idx = try pb.indexConst(0); // node2: case index 0
     const built = try pb.makeSum(ty, idx, payload); // node3
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -293,7 +317,7 @@ test "analyze rejects a MAKE_SUM payload size mismatch" {
     defer pb.deinit();
     const ty = try pb.input(); // Sum (case 0 is B16)
     const payload = try pb.one(); // Bit = 1, but case 0 needs 16 bits
-    const idx = try pb.imm(8, 0);
+    const idx = try pb.indexConst(0);
     _ = try pb.makeSum(ty, idx, payload);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -327,7 +351,7 @@ test "analyze resolves ANYVALUE_UNWRAP's static type from the DATA constant" {
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(std.testing.allocator);
     defer pb.deinit();
     const data_node = try pb.data(); // node0: Product[AnyType] (ctx.data)
-    const idx = try pb.imm(8, 0); // node1: field index 0
+    const idx = try pb.indexConst(0); // node1: field index 0
     const ty_node = try pb.field(data_node, idx); // node2: the AnyType constant
     const av = try pb.input(); // node3: ctx.input (AnyValue)
     const unwrapped = try pb.anyValueUnwrap(av, ty_node); // node4 -> Port
@@ -344,7 +368,7 @@ test "analyze rejects SECTION with a non-static bound" {
     defer pb.deinit();
     const in = try pb.input(); // ctx.input: Array[Bit,3]
     const dt = try pb.data(); // dynamic bound (ctx..data
-    const end = try pb.imm(8, 2);
+    const end = try pb.indexConst(2);
     _ = try pb.section(in, dt, end);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -360,7 +384,7 @@ test "analyze rejects LIST_SECTION with a non-static bound" {
     defer pb.deinit();
     const in = try pb.input(); // ctx.input: List[Bit]
     const dt = try pb.data();
-    const end = try pb.imm(8, 2);
+    const end = try pb.indexConst(2);
     _ = try pb.listSection(in, dt, end);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -375,8 +399,8 @@ test "analyze infers SECTION result type from static bounds" {
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
     defer pb.deinit();
     const in = try pb.input(); // ctx.input: Array[Bit,3]
-    const beg = try pb.imm(8, 0);
-    const end = try pb.imm(8, 2);
+    const beg = try pb.indexConst(0);
+    const end = try pb.indexConst(2);
     const sec = try pb.section(in, beg, end);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -396,8 +420,8 @@ test "analyze infers LIST_SECTION result type from static bounds" {
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
     defer pb.deinit();
     const in = try pb.input(); // ctx.input: List[Bit]
-    const beg = try pb.imm(8, 0);
-    const end = try pb.imm(8, 2);
+    const beg = try pb.indexConst(0);
+    const end = try pb.indexConst(2);
     const sec = try pb.listSection(in, beg, end);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -417,8 +441,8 @@ test "analyze rejects SECTION bounds that exceed the array" {
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
     defer pb.deinit();
     const in = try pb.input(); // ctx.input: Array[Bit,2]
-    const beg = try pb.imm(8, 1);
-    const end = try pb.imm(8, 3);
+    const beg = try pb.indexConst(1);
+    const end = try pb.indexConst(3);
     _ = try pb.section(in, beg, end);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -434,7 +458,7 @@ test "analyze infers ARRAY_SLICE list type from array operand" {
     defer pb.deinit();
     const in = try pb.input(); // ctx.input: Array[Bit,3]
     const beg = try pb.data(); // dynamic bound
-    const end = try pb.imm(8, 2);
+    const end = try pb.indexConst(2);
     const sl = try pb.arraySlice(in, beg, end);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
@@ -454,7 +478,7 @@ test "analyze infers LIST_SLICE list type from list operand" {
     defer pb.deinit();
     const in = try pb.input(); // ctx.input: List[Bit]
     const beg = try pb.data();
-    const end = try pb.imm(8, 2);
+    const end = try pb.indexConst(2);
     const sl = try pb.listSlice(in, beg, end);
     const prog = try buildProg(allocator, &pb);
     defer allocator.free(prog.nodes);
