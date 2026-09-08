@@ -276,30 +276,44 @@ const CaptureWalker = struct {
         if (children.len == 0) return;
         const prim = resolveHeadPrim(self.prims, children);
         if (prim) |p| {
-            // A `#let` binds its table keys within its body only: the binding
+            // A `#let` table binds its keys within its body only: the binding
             // values are walked first (they see the outer names), then the
-            // keys shadow for the body, then the shadowing is reverted.
-            if (p == .let and children.len == 3 and children[1].parsed == .Table) {
-                const table = children[1].parsed.Table;
-                for (table) |pair| try self.walkNode(pair.right);
-                var added: [MaxParams][]const u8 = undefined;
-                var n_added: usize = 0;
-                for (table) |pair| {
-                    const nm = switch (pair.left.parsed) {
-                        .Symbol => |s| s,
-                        else => continue,
-                    };
-                    if (self.bound.contains(nm)) continue;
-                    if (n_added >= added.len) break;
-                    try self.bound.put(nm, {});
-                    added[n_added] = nm;
-                    n_added += 1;
+            // keys shadow for the body, then the shadowing is reverted. A
+            // side-effectful `#let x e` binds x into the current scope for the
+            // rest of the enclosing lambda body: its value is walked first,
+            // then x is marked bound and NOT reverted.
+            if (p == .let and children.len == 3) {
+                switch (children[1].parsed) {
+                    .Table => |table| {
+                        for (table) |pair| try self.walkNode(pair.right);
+                        var added: [MaxParams][]const u8 = undefined;
+                        var n_added: usize = 0;
+                        for (table) |pair| {
+                            const nm = switch (pair.left.parsed) {
+                                .Symbol => |s| s,
+                                else => continue,
+                            };
+                            if (self.bound.contains(nm)) continue;
+                            if (n_added >= added.len) break;
+                            try self.bound.put(nm, {});
+                            added[n_added] = nm;
+                            n_added += 1;
+                        }
+                        try self.walkNode(children[2]);
+                        for (added[0..n_added]) |nm| {
+                            _ = self.bound.remove(nm);
+                        }
+                        return;
+                    },
+                    .Symbol => |nm| {
+                        try self.walkNode(children[2]);
+                        if (!self.bound.contains(nm)) {
+                            try self.bound.put(nm, {});
+                        }
+                        return;
+                    },
+                    else => {},
                 }
-                try self.walkNode(children[2]);
-                for (added[0..n_added]) |nm| {
-                    _ = self.bound.remove(nm);
-                }
-                return;
             }
             // A `#typed` type expression is not value-compiled; only the
             // value argument is walked.
@@ -1385,9 +1399,15 @@ const Scope = struct {
         return null;
     }
     fn put(self: *Scope, key: []const u8, c: Code) !void {
+        const gop = try self.map.getOrPut(key);
+        if (gop.found_existing) {
+            gop.value_ptr.* = c;
+            return;
+        }
         const owned = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned);
-        try self.map.put(owned, c);
+        gop.key_ptr.* = owned;
+        gop.value_ptr.* = c;
     }
 };
 
@@ -1995,8 +2015,7 @@ pub const Compiler = struct {
             // only the posted descriptor kept inside the value survives.
             const at = try anyTypeFor(io, wo, ty);
             break :blk try zmyc.makeAnyValueCtx(zctx, myc.AnyType, io, at);
-        } else |_|
-            try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
+        } else |_| try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
         try values_index.put(alloc, name, any_val);
     }
 
@@ -2424,7 +2443,7 @@ pub const Compiler = struct {
         if (items.len > MaxParams) return error.TooManyParameters;
         const exp = expected orelse return error.CannotInfer;
         switch (exp) {
-.array => |arr| {
+            .array => |arr| {
                 if (items.len != arr.len) return error.CannotInfer;
                 // Elements are compiled against the array's element type so
                 // their widths match the layout (e.g. Bits in Array[Bit, n]).
@@ -2475,7 +2494,7 @@ pub const Compiler = struct {
         return gen.pb.craft(exemplar, list_bits);
     }
 
-/// concatCellNeedsWrap reports whether a cell whose declared type is `declared`
+    /// concatCellNeedsWrap reports whether a cell whose declared type is `declared`
     /// must be CRAFTed into a unit Product[T] before being CONCAT'd into a
     /// composite. CONCAT is a strict bit-join of statically-known cells; an
     /// erased cell (an AnyValue, an opaque) has no statically-known layout the
@@ -2546,7 +2565,7 @@ pub const Compiler = struct {
     /// field values: concat the fields, then craft with the product type. Each
     /// field expression is compiled with its declared field type as the
     /// preferred type, widening literals to match.
-fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+    fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
         if (exprs.len == 0 or exprs.len != fields.len) return error.CannotInfer;
         var field_bits: ?myc.ProgBuilder.Node = null;
         for (0..exprs.len) |i| {
@@ -2714,27 +2733,40 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
         const prim = resolveHeadPrim(gen.prims, children);
         if (prim) |p| {
             switch (p) {
-                // let {k: e, ...} body...
+                // let {k: e, ...} body..., or the side-effectful statement
+                // form: let x e binds x into the current scope for the rest of
+                // the lambda body, evaluating to Unit.
                 .let => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const table = switch (children[1].parsed) {
-                        .Table => |t| t,
+                    switch (children[1].parsed) {
+                        .Table => |table| {
+                            var child = Scope.init(gen.alloc, scope);
+                            defer child.deinit();
+                            for (table) |pair| {
+                                const nm = switch (pair.left.parsed) {
+                                    .Symbol => |s| s,
+                                    else => return error.ExpectedSymbol,
+                                };
+                                // Binding expressions are type-checked against
+                                // the value they will feed when reachable; for
+                                // now they are compiled without an expected
+                                // type.
+                                const v = try self.compileAST(io, wo, gen, scope, diags, pair.right, null);
+                                try child.put(nm, v);
+                            }
+                            return self.compileAST(io, wo, gen, &child, diags, children[2], expected);
+                        },
+                        .Symbol => |nm| {
+                            // The binding value sees the outer names; it is
+                            // compiled without an expected type like the table
+                            // form's binding expressions.
+                            const v = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
+                            try scope.put(nm, v);
+                            const unit: Code = .{ .node = try gen.pb.imm(0, 0), .ty = .{ .product = &.{} } };
+                            return self.conform(io, wo, gen, scope, diags, unit, expected, node);
+                        },
                         else => return error.UnsupportedBody,
-                    };
-                    var child = Scope.init(gen.alloc, scope);
-                    defer child.deinit();
-                    for (table) |pair| {
-                        const nm = switch (pair.left.parsed) {
-                            .Symbol => |s| s,
-                            else => return error.ExpectedSymbol,
-                        };
-                        // Binding expressions are type-checked against the
-                        // value they will feed when reachable; for now they are
-                        // compiled without an expected type.
-                        const v = try self.compileAST(io, wo, gen, scope, diags, pair.right, null);
-                        try child.put(nm, v);
                     }
-                    return self.compileAST(io, wo, gen, &child, diags, children[2], expected);
                 },
                 // match: (match <input> { value : <expr>, ... })
                 .match => {
@@ -2779,7 +2811,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 .unite => {
-                    if (children.len !=  3) return error.UnsupportedBody;
+                    if (children.len != 3) return error.UnsupportedBody;
                     const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const b = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
                     // unite result type is the selected operand, so it is known
@@ -2792,7 +2824,7 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
                         if (!typesMatch(t, u)) break :blk null;
                         break :blk t;
                     } else null else null;
-                    const result: Code = .{ .node = try gen.pb.unite(a.node, b.node), .bits = bits,.ty = ty };
+                    const result: Code = .{ .node = try gen.pb.unite(a.node, b.node), .bits = bits, .ty = ty };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 .xor => {
@@ -3138,10 +3170,10 @@ fn compileProductVals(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: 
             // when the constants are distinct, so at most one cell is defined.
             cells[i] = try gen.pb.cond(gates[i], arms[i].node);
         }
-        var acc = cells[n -  1];
-        var k: usize = n -  1;
-        while (k >  0) {
-            k -=  1;
+        var acc = cells[n - 1];
+        var k: usize = n - 1;
+        while (k > 0) {
+            k -= 1;
             acc = try gen.pb.unite(cells[k], try gen.pb.condNot(gates[k], acc));
         }
         return .{ .node = acc, .bits = ref_bits };

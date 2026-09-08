@@ -182,6 +182,78 @@ test "lambda let with an undefined symbol records a diag" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
+test "a side-effectful let binds into the lambda body's scope" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(let x 42) x})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a side-effectful let shadows a parameter" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{a: B8} B8 {(let a 7) a})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a side-effectful let can rebind a name" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(let x 1) (let x 2) x})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a side-effectful let's value is a unit, so a tail let in a non-unit lambda records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(let x 42)})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a side-effectful let as the tail of a Unit lambda compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} Unit {(let x 42)})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a side-effectful let with a non-symbol binding records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(let 5 6)})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("unsupported expression form", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "a side-effectful let with an undefined symbol in the value records diags" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(let x missing) x})\n");
+
+    // The value `missing` is undefined, and because the binding never
+    // succeeded the later reference to `x` is undefined too.
+    try std.testing.expectEqual(@as(usize, 2), d.diags.count());
+    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[1].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
 test "an unknown #prim at the head of an SExpr records a semantic diag" {
     var d = fresh();
     defer d.store.deinit();
@@ -714,8 +786,7 @@ test "typed product literal infers list and numeric field types" {
     // a B8 field must accept a small integer. This exercises Bug 1: before
     // the fix, compileProductVals passed null as the expected type, so list
     // literals in product fields could not be inferred.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def f \\{} (Product {a: (List String), b: B8}) {(#typed (Product {a: (List String), b: B8}) {a: [\"hi\", \"yo\"], b: 42})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: (List String), b: B8}) {(#typed (Product {a: (List String), b: B8}) {a: [\"hi\", \"yo\"], b: 42})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -725,8 +796,7 @@ test "typed product literal with empty list field" {
     defer d.diags.deinit();
     // Empty list in a product field: for(1..0) overflowed usize with -1 in
     // compileListLiteral before Bug 2 fix.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def f \\{} (Product {a: (List String)}) {(#typed (Product {a: (List String)}) {a: []})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: (List String)}) {(#typed (Product {a: (List String)}) {a: []})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -734,8 +804,7 @@ test "typed product literal with nested list-of-product and empty list" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags,
-        "(def Mount (Product {dst: String, src: B8}))\n" ++
+    _ = try compileSource(&d.store, &d.diags, "(def Mount (Product {dst: String, src: B8}))\n" ++
         "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {mounts: []})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
@@ -748,8 +817,7 @@ test "list literal accepts proc-call elements" {
     // compile: before the fix, compileListLiteral compiled each element with
     // the strict element type, and compileApply rejected the non-any expected
     // type for a proc call.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def Mount (Product {dst: String, src: B8}))\n" ++
+    _ = try compileSource(&d.store, &d.diags, "(def Mount (Product {dst: String, src: B8}))\n" ++
         "(def mkMount \\{d : String} Mount { (#typed Mount {dst: d, src: 1}) })\n" ++
         "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {mounts: [(mkMount \"/a\"), (mkMount \"/b\")]})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
@@ -761,8 +829,7 @@ test "zero-argument proc call" {
     defer d.diags.deinit();
     // A proc with no parameters is applied with no arguments: before the fix,
     // compileApply rejected any call with fewer than one argument.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def zero \\{} B8 { 7 })\n" ++
+    _ = try compileSource(&d.store, &d.diags, "(def zero \\{} B8 { 7 })\n" ++
         "(def f \\{} AnyValue { (zero) })\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
@@ -775,8 +842,7 @@ test "an emit-time CRAFT size mismatch fails with the internal-compiler-error di
     // but f's call passes three B8 cells (8+8+8 = 24 bits). The 3+ argument
     // flat-input CRAFT at the call site then cannot size the payload against
     // the target: the analyzer rejects it as a compile-time CRAFT mismatch.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def g \\{a: B8, b: B8, c: B16} B8 {a})\n" ++
+    _ = try compileSource(&d.store, &d.diags, "(def g \\{a: B8, b: B8, c: B16} B8 {a})\n" ++
         "(def f \\{} AnyValue {(g (typed B8 1) (typed B8 2) (typed B8 3))})\n");
     try std.testing.expect(d.diags.count() > 0);
     var found = false;
@@ -793,8 +859,7 @@ test "cid literal compiles to an opaque ref" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // A bare `@<64 hex>` is a content address with the opaque reference type.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def f \\{} AnyValue { @1111111111111111111111111111111111111111111111111111111111111111 })\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} AnyValue { @1111111111111111111111111111111111111111111111111111111111111111 })\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -803,8 +868,7 @@ test "cid literal coerces to a typed ref" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // In a (Ref T) position a CID literal coerces to the typed reference.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def f \\{} (Product {r: (Ref String)}) {(#typed (Product {r: (Ref String)}) {r: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {r: (Ref String)}) {(#typed (Product {r: (Ref String)}) {r: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -814,7 +878,6 @@ test "cid literal as a list element of typed refs" {
     defer d.diags.deinit();
     // A list of (Ref String) whose elements are CID literals, exercising the
     // coercion through compileListLiteral's element typing.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def f \\{} (Product {rs: (List (Ref String))}) {(#typed (Product {rs: (List (Ref String))}) {rs: [@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222]})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {rs: (List (Ref String))}) {(#typed (Product {rs: (List (Ref String))}) {rs: [@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222]})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
