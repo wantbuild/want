@@ -50,6 +50,52 @@ test "analyze infers apply output from proc type" {
     try std.testing.expectEqual(Type.Bit, infos[2]._type);
 }
 
+test "analyze accepts apply input matching the proc's in and infers out" {
+    const allocator = std.testing.allocator;
+    var in_ty: Type = b8ty();
+    var out_ty: Type = .Bit;
+    const proc_ty: Type = .{ .Proc = .{ .in = &in_ty, .out = &out_ty } };
+
+    // apply(self, input) with the input a B8 matching the proc's declared
+    // B8 in: passes and infers the proc's out.
+    const nodes = [_]myc.I{
+        .{ .i0 = .{ .op = .SELF } },
+        .{ .i0 = .{ .op = .INPUT } },
+        .{ .i2 = .{ .op = .APPLY, .arg0 = 1, .arg1 = 0 } },
+    };
+    const prog = Prog{ .data = undefined, .nodes = &nodes };
+    const ctx = checks.Context{ .self = proc_ty, .input = b8ty() };
+    const infos = try checks.analyze(allocator, prog, ctx);
+    defer allocator.free(infos);
+    try std.testing.expectEqual(Type.Bit, infos[2]._type);
+}
+
+test "analyze rejects apply input that disagrees with the proc's in" {
+    const allocator = std.testing.allocator;
+    var in_ty: Type = b8ty();
+    var out_ty: Type = .Bit;
+    const proc_ty: Type = .{ .Proc = .{ .in = &in_ty, .out = &out_ty } };
+
+    // apply(self, input) with input a B16 but the proc's declared in a B8:
+    // a static ApplyInputMismatch.
+    const nodes = [_]myc.I{
+        .{ .i0 = .{ .op = .SELF } },
+        .{ .i0 = .{ .op = .INPUT } },
+        .{ .i2 = .{ .op = .APPLY, .arg0 = 1, .arg1 = 0 } },
+    };
+    const prog = Prog{ .data = undefined, .nodes = &nodes };
+    const ctx = checks.Context{ .self = proc_ty, .input = b16ty() };
+    try std.testing.expectError(error.ApplyInputMismatch, checks.analyze(allocator, prog, ctx));
+}
+
+fn b8ty() Type {
+    return .{ .Array = .{ .elem = &checks.bit_elem, .n = 8 } };
+}
+
+fn b16ty() Type {
+    return .{ .Array = .{ .elem = &checks.bit_elem, .n = 16 } };
+}
+
 test "analyze infers slot element from array type" {
     const allocator = std.testing.allocator;
     var elem: Type = .Bit;

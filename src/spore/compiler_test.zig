@@ -3,6 +3,7 @@ const spore = @import("root.zig");
 const stores = @import("stores");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
+const myc = @import("mycelium");
 
 var noop_data: u8 = 0;
 
@@ -139,14 +140,36 @@ test "main on an undefined symbol records a diag" {
     try std.testing.expect(output.init == null);
 }
 
-test "main on a parameterized closure-shaped lambda def sets init to a Proc" {
+test "a single-argument main's in is the argument's type, not a Product" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // mvm.apply hands main its marshalled argument as the whole input, so a
+    // one-parameter lambda's entrypoint input is the parameter cell itself.
+    const output = try compileSource(&d.store, &d.diags, "(main f)\n(def f \\{x: B32} B32 {x})\n");
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
+
+    var ht = try myc.dyn.HeapType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
+    defer ht.deinit();
+    const in_at = ht.x.proc.in;
+    var in_ht = try myc.dyn.HeapType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
+    defer in_ht.deinit();
+    // The in must be B32 (Array[Bit, 32]) directly — not Product[B32].
+    try std.testing.expect(in_ht.x == .array);
+    try std.testing.expectEqual(@as(u32, 32), in_ht.x.array.len);
+}
+
+test "main on a multi-parameter lambda def records a MainArity diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(main add)\n(def add (#closure \\{a: B32, b: B32} B32 {42}))\n");
-    const init = output.init orelse return error.ExpectedInit;
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
+    try std.testing.expect(output.init == null);
 }
 
 test "duplicate main directive records a diag" {
@@ -426,14 +449,15 @@ test "main on a lambda-defined def sets init to a Proc" {
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "main on a parameterized lambda-defined def sets init to a Proc" {
+test "main on a multi-parameter lambda-defined def records a MainArity diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(main add)\n(def add \\{a: B32, b: B32} B32 {(concat a b)})\n");
-    const init = output.init orelse return error.ExpectedInit;
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
+    try std.testing.expect(output.init == null);
 }
 
 test "lambda return type constrains the body's expected type" {
@@ -834,20 +858,20 @@ test "zero-argument proc call" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
-test "an emit-time CRAFT size mismatch fails with the internal-compiler-error diagnostic" {
+test "a call argument whose static type disagrees with the callee's declared parameter type is rejected" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // g declares a 3-parameter input Product[B8, B8, B16] (8+8+16 = 32 bits),
-    // but f's call passes three B8 cells (8+8+8 = 24 bits). The 3+ argument
-    // flat-input CRAFT at the call site then cannot size the payload against
-    // the target: the analyzer rejects it as a compile-time CRAFT mismatch.
-    _ = try compileSource(&d.store, &d.diags, "(def g \\{a: B8, b: B8, c: B16} B8 {a})\n" ++
+// g declares a 3-parameter input Product[B8, B8, B16], but f's call passes
+    // three B8 cells: the strict descriptor-driven matching rejects the last
+    // argument's static type (B8 vs the declared B16) at compile time.
+    _ = try compileSource(&d.store, &d.diags,
+        "(def g \\{a: B8, b: B8, c: B16} B8 {a})\n" ++
         "(def f \\{} AnyValue {(g (typed B8 1) (typed B8 2) (typed B8 3))})\n");
     try std.testing.expect(d.diags.count() > 0);
     var found = false;
     for (d.diags.items.items) |dd| {
-        if (std.mem.indexOf(u8, dd.msg, "internal compiler error: CRAFT: CraftSizeMismatch") != null) {
+        if (std.mem.indexOf(u8, dd.msg, "argument type does not match the proc's declared parameter type") != null) {
             found = true;
         }
     }

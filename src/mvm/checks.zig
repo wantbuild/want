@@ -130,11 +130,27 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .APPLY => blk: {
                     const proc_type = try resolveType(infos, i, inst.arg0);
                     const input_type = try resolveType(infos, i, inst.arg1);
-                    _ = input_type; // we might want to check it against proc_type.in
-                    if (proc_type == .Proc) {
-                        break :blk proc_type.Proc.out.*;
+                    if (proc_type != .Proc) {
+                        // A statically-known non-proc callee is an error; an
+                        // unknown (dynamic) callee leaves the result
+                        // unconstrained rather than rejecting it.
+                        if (isStaticallyKnown(proc_type)) return error.TypeMismatch;
+                        break :blk Type.Opaque;
                     }
-                    return error.TypeMismatch;
+                    // Static input check: when both the argument and the
+                    // callee's declared input have known widths, an apply that
+                    // packs an input disagreeing with the proc's `in` descriptor
+                    // is a compile-time error. The spore codegen crafts the
+                    // input product from that descriptor, so a mismatch is a
+                    // genuine apply-input error. An unknown width on either side
+                    // keeps the inference-only fallback to avoid false positives
+                    // on dynamic callees.
+                    const isz = sizeOf(input_type);
+                    const psz = sizeOf(proc_type.Proc.in.*);
+                    if (isz != null and psz != null and isz.? != psz.?) {
+                        return error.ApplyInputMismatch;
+                    }
+                    break :blk proc_type.Proc.out.*;
                 },
                 .WHICH => Type{ .Array = .{ .elem = &bit_type, .n = 32 } }, // which -> B32
                 .ASK => Type.Opaque, // TODO: port effects

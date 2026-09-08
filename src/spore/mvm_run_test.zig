@@ -1046,3 +1046,59 @@ test "ns.get on an empty namespace returns Nothing" {
     const result = try nsGet(&r, proc_value, &.{}, "any");
     try expectValue(&r, result, ns_MaybeT, ns_MaybeT.init(myc.Unit, 1, myc.Unit{ .data = .{} }));
 }
+
+
+test "cross-package String into an AnyValue parameter erases without BitLengthMismatch" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // Package "a" exports a proc with an AnyValue param (mirroring build.spawn);
+    // package "b" imports it and passes a concrete String through the AnyValue
+    // slot. The descriptor-driven call site erases the String into a real
+    // AnyValue cell, so the apply must not BitLengthMismatch.
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("a/a.sp", 0o100644,
+        "(def process \\{ctx: String, op: String, input: AnyValue} String { op })\n");
+    try w.putFile("b/b.sp", 0o100644,
+        "(import \"a\")\n" ++
+        "(def go \\{} String {(a.process \"ctx\" \"op.name\" \"hello\")})\n");
+    const root = try w.flush();
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    defer builder.deinit();
+
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+    const mod = try builder.build(std.testing.io, store.ro(), store.wo(), "b", &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const go_value = blk: {
+        const entries = try zmyc.unmarshal([]spore.NSEntry, allocator, std.testing.io, store.ro(), mod.ns);
+        defer allocator.free(entries);
+        for (entries) |e| {
+            const key = try zmyc.unmarshal([]u8, allocator, std.testing.io, store.ro(), e.key);
+            defer allocator.free(key);
+            if (std.mem.eql(u8, key, "go")) break :blk e.value;
+        }
+        return error.SymbolNotFound;
+    };
+
+    const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), std.testing.io, store.ro(), .{ .cid = go_value.ref.cid });
+    var vm_state = mvm.VM.init(allocator, std.testing.io, store.ro());
+    defer vm_state.deinit();
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, std.testing.io, store.wo(), arg_val);
+    const result = try vm_state.apply(store.ro(), loaded, args);
+
+    const want_str = try myc.String.init(std.testing.io, store.wo(), "op.name");
+    const want = try myc.AnyValue.init(myc.String, std.testing.io, store.wo(), want_str);
+    try std.testing.expectEqual(want._type.type2.code, result._type.type2.code);
+    try std.testing.expectEqual(want.ref.cid, result.ref.cid);
+}

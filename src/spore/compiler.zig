@@ -106,38 +106,69 @@ pub const CompileError = ParseError || error{
     /// Distinct whose mark is not a name-index list (a StructDesc or
     /// SumInfo), so its fields cannot be named.
     NoFieldNames,
+    /// MainArity is raised when the `(main ...)` directive's argument is a
+    /// lambda-valued def declaring more than one parameter: main is a function
+    /// of exactly one argument (or zero, for a constant entrypoint).
+    MainArity,
+    /// NotAProc is raised when a call site's head resolves to a value that is
+    /// not a Proc (its descriptor is not a `.proc`), so it cannot be applied.
+    NotAProc,
+    /// ApplyArgTypeMismatch is raised when a call argument's static type
+    /// disagrees with the callee's declared parameter type (the `.in` field of
+    /// the callee's Proc descriptor).
+    ApplyArgTypeMismatch,
 };
 
 pub const preamble = @embedFile("preamble.sp");
 
-/// In the new model a closure-shaped spore Proc has a Product[Ctx, In] input:
-/// `Ctx` is a product of the captured outer-scope variables, `In` is the
-/// input as the user sees it. When nothing is captured Ctx is the empty
-/// product.
-const CtxType = myc.Product(&.{});
-
-/// paramsType builds the user-visible input product for a proc taking `n`
-/// parameters. Each parameter is an `AnyValue` slot (v1 has no parameter
-/// types, so a parameter is "an arbitrary value").
-fn paramsType(comptime n: usize) type {
-    const FieldArr = blk: {
-        var fields: [n]type = undefined;
-        inline for (0..n) |i| fields[i] = myc.AnyValue;
-        break :blk fields;
-    };
-    return myc.Product(&FieldArr);
+/// declaredParamsAt builds the declared parameter product of a lambda: each
+/// parameter resolves via resolveType to its real type (String, FS, Port,
+/// ...), and a parameter whose annotation fails to resolve (or is AnyValue)
+/// becomes an opaque 544-bit AnyValue cell. It is the user-visible In of a
+/// multi-parameter proc (and of a closure's In field).
+fn declaredParamsAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, params: []const ast_mod.AST.Pair) !myc.AnyType {
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    for (params, 0..) |pair, k| {
+        const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, pair.right) catch myc.dyn.Type{ .any_value = .{} };
+        fields[k] = try anyTypeFor(io, wo, ty);
+    }
+    return structAnyType(io, wo, .product, fields);
 }
 
-/// closureInputType is the full Product[Ctx, In] input of a closure with `n`
-/// params.
-fn closureInputType(comptime n: usize) type {
-    return myc.Product(&.{ CtxType, paramsType(n) });
+/// paramCellAt resolves a single parameter's declared type to its AnyType
+/// descriptor. A one-parameter proc's input is the parameter cell itself (the
+/// mvm apply hands the marshalled argument as the proc's whole input), so the
+/// "product" is not nested for a single parameter. A parameter whose annotation
+/// fails to resolve (or is AnyValue) becomes an opaque AnyValue cell.
+fn paramCellAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, pair: ast_mod.AST.Pair) !myc.AnyType {
+    const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, pair.right) catch myc.dyn.Type{ .any_value = .{} };
+    return anyTypeFor(io, wo, ty);
 }
 
-/// mainInputType is the In-only input type of a module entrypoint (Ctx is
-/// stripped when a closure-shaped proc is promoted to main).
-fn mainInputType(comptime n: usize) type {
-    return paramsType(n);
+/// declaredInputAt is the full input descriptor of a proc/closure lambda: the
+/// declared parameter cell for a one-parameter proc, the declared parameter
+/// product for a multi-parameter proc, the empty product for a zero-parameter
+/// proc, and Product[Ctx, In] for closures where Ctx is the product of the
+/// captured variables' types (the empty product when nothing is captured).
+/// A parameter whose annotation fails to resolve (or is AnyValue) becomes an
+/// opaque AnyValue cell.
+fn declaredInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, params: []const ast_mod.AST.Pair, closure: bool, captures: []const Capture) !myc.AnyType {
+    const in_at = if (params.len == 1)
+        try paramCellAt(io, wo, ro, file_scope, asts, params[0])
+    else
+        try declaredParamsAt(io, wo, ro, file_scope, asts, params);
+    if (!closure) return in_at;
+    const k = captures.len;
+    const ctx_fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, k, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(ctx_fields);
+    for (captures, 0..) |cap, i| ctx_fields[i] = capType(io, wo, cap) catch myc.AnyType.comptimeInit(myc.AnyValue);
+    const ctx_at = try structAnyType(io, wo, .product, ctx_fields);
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    fields[0] = ctx_at;
+    fields[1] = in_at;
+    return structAnyType(io, wo, .product, fields);
 }
 
 /// MaxParams bounds the number of parameters a lambda may declare; the
@@ -809,44 +840,11 @@ fn byteType() myc.dyn.Type {
     return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = 8 } };
 }
 
-/// makeCapturedProcValue builds the Proc value of a closure that captures
-/// variables: Proc[Product[Ctx, In], u8] where Ctx is the product of the
-/// captured variables' types (each an AnyValue slot when its static type is
-/// unknown) and In is the params product. The descriptors are derived while
-/// compiling — content-addressed, so byte-identical to comptime-derived ones —
-/// because the captured types are runtime type descriptors, not comptime
-/// types. The Proc value's bits are just the AnyProg, identical for every
-/// Proc type.
-fn makeCapturedProcValue(zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, comptime n: usize, captures: []const Capture, anyprog: myc.AnyProg, out_at: myc.AnyType) !myc.AnyValue {
-    const page = std.heap.page_allocator;
-    const k = captures.len;
-
-    // Ctx: one field per captured variable, at its statically-known type.
-    const ctx_fields = try page.allocWithOptions(myc.AnyType, k, std.mem.Alignment.@"1", null);
-    defer page.free(ctx_fields);
-    for (captures, 0..) |cap, i| {
-        ctx_fields[i] = capType(io, wo, cap) catch myc.AnyType.comptimeInit(myc.AnyValue);
-    }
-    const ctx_at = try structAnyType(io, wo, .product, ctx_fields);
-
-    // In: the params product; Input: Product[Ctx, In]; Out: the resolved
-    // return type.
-    const in_at = try zctx.anyTypeOf(paramsType(n), io);
-    const input_fields = try page.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
-    defer page.free(input_fields);
-    input_fields[0] = ctx_at;
-    input_fields[1] = in_at;
-    const input_at = try structAnyType(io, wo, .product, input_fields);
-
-    return makeProcValue(io, wo, input_at, out_at, anyprog, 0);
-}
-
 /// makeProcValue posts a Proc value whose descriptor names `input_at` as its
-/// input type and `out_at` as its output type, recursive in the pattern of
-/// makeCapturedProcValue. `flag` is the In-only probe flag recorded in the
-/// type's type2.data for proc-shaped lambdas (0 for closures, whose input is
-/// Product[Ctx, In]). Call sites and the static analyzer read the descriptor,
-/// so a real return type propagates to callers.
+/// input type and `out_at` as its output type. `flag` is the In-only probe
+/// flag recorded in the type's type2.data for proc-shaped lambdas (0 for
+/// closures, whose input is Product[Ctx, In]). Call sites and the static
+/// analyzer read the descriptor, so a real return type propagates to callers.
 fn makeProcValue(io: std.Io, wo: stores.WO, input_at: myc.AnyType, out_at: myc.AnyType, anyprog: myc.AnyProg, flag: u24) !myc.AnyValue {
     const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{ .in = input_at, .out = out_at });
     const PT = myc.Proc(anyopaque, anyopaque);
@@ -854,6 +852,32 @@ fn makeProcValue(io: std.Io, wo: stores.WO, input_at: myc.AnyType, out_at: myc.A
     var v = myc.AnyValue{ .ref = .{ .cid = ref.cid }, ._type = proc_at };
     v._type.type2.data = flag;
     return v;
+}
+
+/// mainInputAt is main's input AnyType: a proc-shaped lambda's input (the
+/// single parameter cell of a one-argument main, or the empty product) is
+/// reused as-is, since it is already the user-visible In; a closure-shaped
+/// lambda's input has its closure-context first field stripped, so the
+/// lambda's In (the second field) becomes the entrypoint input.
+fn mainInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, proc_value: myc.AnyValue) !myc.AnyType {
+    _ = wo;
+    var ht = try myc.dyn.HeapType.init(io, std.heap.page_allocator, ro, proc_value._type);
+    defer ht.deinit();
+    const pd = switch (ht.x) {
+        .proc => |p| p,
+        else => return error.WrongMainType,
+    };
+    if (proc_value._type.type2.data == proc_input_flag) return pd.in;
+    // Closure-shaped: strip the closure-context first field. In is the second
+    // field: the single parameter cell, or the empty product.
+    const in_ty = try typeFromAnyType(std.heap.page_allocator, io, ro, pd.in);
+    switch (in_ty) {
+        .product => |fs| {
+            if (fs.len >= 2) return fs[1];
+            return pd.in;
+        },
+        else => return pd.in,
+    }
 }
 
 /// lambdaOutType is the resolved return AnyType of a lambda: the full return
@@ -1639,7 +1663,10 @@ fn buildLambdaCheckContext(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *co
             for (captures, 0..) |cap, k| ctx_fields[k] = checksCodeType(io, wo, gen, check_alloc, cap.code);
             in_ctx[0] = .{ .Product = ctx_fields };
         }
-        in_ctx[1] = in_ty;
+        in_ctx[1] = if (n == 1)
+            try checksParamType(io, wo, gen, file_scope, asts, params[0], check_alloc)
+        else
+            in_ty;
         ctx.input = .{ .Product = in_ctx };
     }
 
@@ -2167,23 +2194,13 @@ pub const Compiler = struct {
         };
 
         const anyprog = try pb.flush(io, wo, data);
-        if (!closure) {
-            // A proc: input is In-only. The type2.data flag lets call sites
-            // recognize the In-only input shape.
-            const in_at = try zctx.anyTypeOf(paramsType(n), io);
-            const out_at = try lambdaOutType(io, wo, ret_ty, expected);
-            return makeProcValue(io, wo, in_at, out_at, anyprog, proc_input_flag);
-        }
-        if (captures.len == 0) {
-            // A closure over a Unit context: Product[Unit, In] input.
-            const in_at = try zctx.anyTypeOf(closureInputType(n), io);
-            const out_at = try lambdaOutType(io, wo, ret_ty, expected);
-            return makeProcValue(io, wo, in_at, out_at, anyprog, 0);
-        }
-        // A closure capturing variables: Product[Ctx, In] with Ctx the
-        // product of the captured variables' types.
-
-        return try makeCapturedProcValue(zctx, io, wo, n, captures, anyprog, try lambdaOutType(io, wo, ret_ty, expected));
+        // The input descriptor is built from the lambda's *declared* parameter
+        // types (each a real type, an opaque AnyValue cell when unresolvable),
+        // wrapped in Product[Ctx, In] for closures. Callers craft their inputs
+        // against this exact descriptor.
+        const in_at = try declaredInputAt(io, wo, gen.ro, gen.file_scope, asts, params, closure, captures);
+        const out_at = try lambdaOutType(io, wo, ret_ty, expected);
+        return makeProcValue(io, wo, in_at, out_at, anyprog, if (closure) 0 else proc_input_flag);
     }
 
     /// compileAST lowers an expression AST to a program node. `expected` is an
@@ -3217,7 +3234,19 @@ pub const Compiler = struct {
         return self.conform(io, wo, gen, scope, diags, result, expected, node);
     }
 
-    /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
+    /// erasureParam reports whether a declared parameter type erases a passing
+/// value into a real AnyValue cell: an AnyValue slot (or an unresolvable/
+/// opaque one, whose descriptor falls back to opaque_kind) has a fixed
+/// 544-bit cell layout instead of a native width, so a concrete argument must
+/// be erased (post + type tag) to match it.
+fn erasureParam(ty: myc.dyn.Type) bool {
+    return switch (ty) {
+        .any_value, .opaque_kind => true,
+        else => false,
+    };
+}
+
+/// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
     /// an input crafted as Product[Ctx, In] with Ctx implicitly empty. When
     /// the head resolves to an Array or List binding, the call is a container
     /// access/assignment instead (see compileContainerCall). The result of a
@@ -3259,80 +3288,65 @@ pub const Compiler = struct {
         if (callee == null) return error.UndefinedSymbol;
         const callee_v = callee.?;
 
-        // The callee's declared return type (a real Proc descriptor out),
-        // so the apply's result carries a static type.
-        var out_ty: ?myc.dyn.Type = null;
+        // Resolve the callee's Proc descriptor: the descriptor's in/out are
+        // the source of truth for argument types. A def'd lambda in another
+        // package (whose AST is unavailable here) carries the same descriptor,
+        // so cross-package call sites pack arguments against it too.
         const callee_dyn = try self.loadDynType(io, wo, gen, callee_v._type);
-        if (callee_dyn == .proc) {
-            out_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, callee_dyn.proc.out);
-        }
+        if (callee_dyn != .proc) return error.NotAProc;
+        const pd = callee_dyn.proc;
+        const out_ty: ?myc.dyn.Type = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pd.out);
         const out_bits = if (out_ty) |t| dynTypeBits(t) else null;
 
-        // Compile the arguments. When the head is a def'd lambda with known
-        // declared parameter types, use them as preferred types for literal
-        // arguments so numbers get widened to match.
+        const nargs = children.len - 1;
+        if (nargs > MaxParams) return error.TooManyParameters;
+
+        if (isProcInput(callee_v)) {
+            return self.compileProcApply(io, wo, gen, scope, diags, callee_v, pd.in, nargs, children, out_bits, out_ty);
+        }
+
+        // A closure-shaped callee: the input is Product[Ctx, In] with Ctx the
+        // closure context (empty at a call site). The user-visible arguments
+        // are passed as In, exactly as before; a def'd lambda in this file
+        // supplies declared parameter types to nudge literal widths.
         const param_types = calleeParamTypes(io, wo, gen.ro, gen.file_scope, gen.asts, head);
         var args: [MaxParams]myc.ProgBuilder.Node = undefined;
         var arg_codes: [MaxParams]Code = undefined;
-        if (children.len - 1 > MaxParams) return error.TooManyParameters;
         for (children[1..], 0..) |arg, i| {
             const preferred: ?myc.dyn.Type = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
             var a = try self.compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
-            // A value passed into an AnyValue-typed parameter slot is erased
-            // into a real AnyValue cell (post + type tag) when its static type
-            // is a statically-known non-AnyValue cell. Without the erasure the
-            // caller's input packing (and the callee's AnyValue binding) would
-            // disagree with the declared 544-bit slot.
             if (param_types) |pts| {
-                if (i < pts.len and (pts[i] orelse null) != null and std.meta.activeTag(pts[i].?) == .any_value) {
-                    const at = a.ty;
-                    const eraseable = at != null and switch (at.?) {
-                        .any_value, .opaque_kind => false,
-                        else => true,
-                    };
-                    if (eraseable) a.node = try self.eraseToAnyValue(io, wo, gen, a);
+                if (i < pts.len and (pts[i] orelse null) != null and erasureParam(pts[i].?)) {
+                    if (a.ty) |at| {
+                        if (!erasureParam(at)) a.node = try self.eraseToAnyValue(io, wo, gen, a);
+                    }
                 }
             }
             args[i] = a.node;
             arg_codes[i] = a;
         }
-
-        // Build In = product of the args, then the full input. A
-        // closure-shaped callee (a lambda forced to #closure)
-        // takes Product[Ctx, In] with Ctx the empty product; a proc-shaped
-        // lambda (flagged in its type) takes In directly. For 3+ args the
-        // concat chain nests, so the input is re-crafted into a flat product
-        // of the callee's declared parameter types, matching how the callee
-        // FIELD-binds its parameters.
-        const in_node = if (children.len - 1 == 1)
+        const in_node = if (nargs == 1)
             args[0]
-        else if (children.len - 1 == 0)
+        else if (nargs == 0)
             try gen.pb.imm(0, 0)
         else blk: {
             var acc = try gen.pb.concat(args[0], args[1]);
-            for (2..(children.len - 1)) |i| acc = try gen.pb.concat(acc, args[i]);
+            for (2..nargs) |i| acc = try gen.pb.concat(acc, args[i]);
             break :blk acc;
         };
-        const input_node = if (isProcInput(callee_v))
-            in_node
-        else blk: {
-            const empty_ctx = try gen.pb.imm(0, 0);
-            break :blk try gen.pb.concat(empty_ctx, in_node);
-        };
+        const input_node = try gen.pb.concat(try gen.pb.imm(0, 0), in_node);
         // 3+ arguments: the concat chain nests, but the callee FIELD-binds its
         // parameters flat. Craft the bits into a flat product of the callee's
         // declared parameter types so the binding resolves.
-        if (children.len - 1 >= 3) {
+        if (nargs >= 3) {
             if (self.calleeFlatInput(io, wo, gen, head)) |flat| {
                 const exemplar = try gen.craftExemplar(io, wo, flat);
                 return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty };
             }
-            // The callee's declaration (an imported probe: no parameter table
+            // The callee's declaration (an imported closure: no parameter table
             // in this file) is unavailable, so shape the flat product from the
-            // compiled arguments' static types. Their natural widths match the
-            // callee's declared parameter types, so its FIELD bindings slice
-            // the right cells.
-            if (self.argsFlatType(io, wo, arg_codes[0 .. children.len - 1])) |flat| {
+            // compiled arguments' static types.
+            if (self.argsFlatType(io, wo, arg_codes[0..nargs])) |flat| {
                 const exemplar = try gen.craftExemplar(io, wo, flat);
                 return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty };
             }
@@ -3340,6 +3354,63 @@ pub const Compiler = struct {
 
         const callee_node = try gen.refConst(io, callee_v);
         return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = out_bits, .ty = out_ty };
+    }
+
+    /// compileProcApply compiles the descriptor-driven apply of a proc-shaped
+    /// callee: each argument is compiled against the callee's declared
+    /// parameter type (the `in` product's field, or the single parameter cell
+    /// of a one-argument proc). A statically-known argument type that
+    /// disagrees with the declared field type is an error (ApplyArgTypeMismatch);
+    /// a concrete value passed into an AnyValue (or opaque) slot is erased into
+    /// a real 544-bit AnyValue cell so the callee's input packing keeps the
+    /// declared width. The nested concat-built input of a 3+ argument call is
+    /// crafted into the callee's flat `in` product, matching how the callee
+    /// FIELD-binds its parameters.
+    fn compileProcApply(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, children: []const ast_mod.AST, out_bits: ?u16, out_ty: ?myc.dyn.Type) anyerror!Code {
+        const in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, in_descriptor);
+        const fields: []align(1) const myc.AnyType = switch (in_ty) {
+            .product => |fs| fs,
+            // A one-parameter proc's input is the parameter cell itself; a
+            // zero-parameter proc's input is the empty product.
+            else => blk: {
+                var single: [1]myc.AnyType align(1) = undefined;
+                single[0] = in_descriptor;
+                break :blk single[0..];
+            },
+        };
+        if (fields.len != nargs) return error.TooManyParameters;
+
+        var nodes: [MaxParams]myc.ProgBuilder.Node = undefined;
+        for (children[1..], 0..) |arg, i| {
+            const field_ty = try self.loadDynType(io, wo, gen, fields[i]);
+            var a = try self.compileArgSoft(io, wo, gen, scope, diags, arg, field_ty);
+            if (erasureParam(field_ty)) {
+                // AnyValue/opaque slot: a statically-known concrete value is
+                // erased into a real AnyValue cell (post + type tag).
+                if (a.ty) |at| {
+                    if (!erasureParam(at)) a.node = try self.eraseToAnyValue(io, wo, gen, a);
+                }
+            } else if (a.ty) |at| {
+                if (!typesMatch(at, field_ty)) return error.ApplyArgTypeMismatch;
+            }
+            nodes[i] = a.node;
+        }
+
+        const in_node = if (nargs == 1)
+            nodes[0]
+        else if (nargs == 0)
+            try gen.pb.imm(0, 0)
+        else blk: {
+            var acc = try gen.pb.concat(nodes[0], nodes[1]);
+            for (2..nargs) |i| acc = try gen.pb.concat(acc, nodes[i]);
+            break :blk acc;
+        };
+        if (nargs >= 3) {
+            const exemplar = try gen.craftExemplar(io, wo, in_descriptor);
+            const input_node = try gen.pb.craft(exemplar, in_node);
+            return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), input_node), .bits = out_bits, .ty = out_ty };
+        }
+        return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), in_node), .bits = out_bits, .ty = out_ty };
     }
 
     /// calleeFlatInput resolves a def'd callee's parameter table to the flat
@@ -3552,11 +3623,15 @@ pub const Compiler = struct {
     }
 
     /// resolveMain resolves the `(main ...)` argument (if any) and turns it
-    // into the module's entrypoint Proc. A closure-shaped Proc is
-    // Product[Ctx, In]; promoting one to main "converts it back" to a
-    // Proc[In, Out] by stripping the context. A proc-shaped Proc already has
-    // an In-only input and is re-typed identically. Any other compile-time
-    // value is wrapped in a Proc[In, Out] whose single DATA node returns it.
+    /// into the module's entrypoint Proc. Main is a function of exactly one
+    /// argument whose input is that argument's type as provided — NOT wrapped
+    /// in a Product — because mvm.apply hands the marshalled namespace (e.g.
+    /// `build.Ctx`) to main as its whole input. A lambda declaring more than
+    /// one parameter is a compile error (MainArity). A closure-shaped Proc is
+    /// Product[Ctx, In]; promoting one to main "converts it back" to a
+    /// Proc[In, Out] by stripping the context. A proc-shaped Proc's input is
+    /// already In-only and is reused. Any other compile-time value is wrapped
+    /// in a Proc[In, Out] whose single DATA node returns it.
     fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, def_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) anyerror!?myc.AnyValue {
         const node = main_node orelse return null;
         const name: ?[]const u8 = switch (node.parsed) {
@@ -3575,7 +3650,8 @@ pub const Compiler = struct {
             return try self.constantInit(zctx, io, wo, value);
         }
         // Already a Proc: promote it to main by re-typing as Proc[In, Out].
-        // The arity tells us the shape of In.
+        // The arity tells us the shape of In; a lambda may declare zero or one
+        // parameter only.
         const n = if (name) |s|
             def_arity.get(s) orelse {
                 try self.recordErr(diags, error.WrongMainType, node.beg, node.end);
@@ -3583,22 +3659,27 @@ pub const Compiler = struct {
             }
         else
             0;
-        return @as(?myc.AnyValue, try self.mainProc(zctx, io, wo, ro, n, value));
+        if (n > 1) {
+            try self.recordErr(diags, error.MainArity, node.beg, node.end);
+            return null;
+        }
+        return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, n, value));
     }
 
-    /// mainProc reapplies an In-only input type to a def's Proc, converting
-    /// Proc[Product[Ctx, In], Out] into the entrypoint's Proc[In, Out].
-    fn mainProc(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
+    /// mainProc reapplies the entrypoint's In type to a def's Proc, converting
+    /// Proc[Product[Ctx, In], Out] (a closure) or Proc[In, Out] (a proc) into
+    /// the entrypoint's Proc[In, Out].
+    fn mainProc(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.mainProcN(zctx, io, wo, ro, k, proc_value);
+            if (n == k) return try self.mainProcN(io, wo, ro, k, proc_value);
         }
         return error.TooManyParameters;
     }
 
-    fn mainProcN(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, comptime n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
-        _ = self;
+    fn mainProcN(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, comptime n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
+        _ = .{ self, n };
         // Re-read the def's program (its data is the packed Proc value, i.e.
-        // just the AnyProg) and re-post it under the In-only entrypoint type,
+        // just the AnyProg) and re-post it under the entrypoint type,
         // preserving the def's declared return type.
         const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = proc_value.ref.cid });
         var ht = try myc.dyn.HeapType.init(io, std.heap.page_allocator, ro, proc_value._type);
@@ -3609,13 +3690,14 @@ pub const Compiler = struct {
             // on PROC-typed values); fall back to the value's own type.
             else => proc_value._type,
         };
-        const in_at = try zctx.anyTypeOf(mainInputType(n), io);
+        const in_at = try mainInputAt(io, wo, ro, proc_value);
         return makeProcValue(io, wo, in_at, out_at, loaded.prog, proc_input_flag);
     }
 
     // constantInit wraps a non-Procc compile-time value in a Proc[In, Out]
     // (In empty) that returns it via a single DATA node.
     fn constantInit(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, value: myc.AnyValue) !myc.AnyValue {
+        _ = zctx;
         const pb = try self.allocator.create(myc.ProgBuilder);
         defer self.allocator.destroy(pb);
         pb.* = myc.ProgBuilder.init(self.allocator);
@@ -3623,7 +3705,7 @@ pub const Compiler = struct {
         const data_node = try pb.data();
         _ = data_node;
         const anyprog = try pb.flush(io, wo, value);
-        const in_at = try zctx.anyTypeOf(mainInputType(0), io);
+        const in_at = try anyTypeFor(io, wo, .{ .product = &.{} });
         return makeProcValue(io, wo, in_at, value._type, anyprog, proc_input_flag);
     }
 
@@ -3819,6 +3901,9 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.ListSetUnsupported => "lists support only access; slot assignment is array-only",
         error.ListExpectedArray => "list expects an array literal",
         error.NoFieldNames => "type has no field names",
+        error.MainArity => "main accepts at most one parameter",
+        error.NotAProc => "not a proc",
+        error.ApplyArgTypeMismatch => "argument type does not match the proc's declared parameter type",
         else => @errorName(e),
     };
 }
