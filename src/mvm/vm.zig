@@ -713,14 +713,14 @@ pub const VM = struct {
     /// the value is posted to the store and passed as an AnyValue. In a dead
     /// arm (effects off) the host is not contacted.
     fn opInteract(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const handler = self.io_handler orelse return error.NoIOHandler;
-        const port_val = try self.resolve(rf, i, inst.arg0, effects);
-        if (port_val._type.type2.code != .PORT) return error.TypeMismatch;
         if (!effects) {
             // A dead arm: skip the host; a zero AnyValue placeholder keeps the
             // cell structurally sized and UNITE will not select it.
             return self.zeroValue(myc.AnyType.comptimeInit(myc.AnyValue));
         }
+        const handler = self.io_handler orelse return error.NoIOHandler;
+        const port_val = try self.resolve(rf, i, inst.arg0, effects);
+        if (port_val._type.type2.code != .PORT) return error.TypeMismatch;
         if (port_val.data.len < 32) return error.InvalidDataLength;
         const value_val = try self.resolve(rf, i, inst.arg1, effects);
 
