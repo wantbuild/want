@@ -1,26 +1,15 @@
 const std = @import("std");
 const stores = @import("stores.zig");
-const hasher = @import("hasher");
 
 // Mem is an in-memory store backed by a hash map.
 pub const Mem = struct {
     blobs: std.AutoHashMap(stores.CID, []u8),
     allocator: std.mem.Allocator,
-    hasher: ?*hasher.Hasher,
 
     pub fn init(allocator: std.mem.Allocator) Mem {
         return .{
             .blobs = std.AutoHashMap(stores.CID, []u8).init(allocator),
             .allocator = allocator,
-            .hasher = null,
-        };
-    }
-
-    pub fn initHasher(allocator: std.mem.Allocator, hasher_: *hasher.Hasher) Mem {
-        return .{
-            .blobs = std.AutoHashMap(stores.CID, []u8).init(allocator),
-            .allocator = allocator,
-            .hasher = hasher_,
         };
     }
 
@@ -83,11 +72,9 @@ pub const Mem = struct {
     }
 
     fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
+        _ = io;
         const self: *Mem = @ptrCast(@alignCast(ptr));
-        const cid = if (self.hasher) |h| blk: {
-            var f = h.hash(io, data);
-            break :blk f.await(io);
-        } else stores.hash(data);
+        const cid = stores.hash(data);
         const gop = try self.blobs.getOrPut(cid);
         if (!gop.found_existing) {
             gop.value_ptr.* = try self.allocator.dupe(u8, data);

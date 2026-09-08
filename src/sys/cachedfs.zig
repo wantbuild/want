@@ -1,6 +1,5 @@
 const std = @import("std");
 const stores = @import("stores");
-const hasher = @import("hasher");
 const FSStore = @import("fsstore.zig").FSStore;
 
 // CachedFS composes an on-disk FSStore with an in-memory read cache. Reads
@@ -17,14 +16,6 @@ pub const CachedFS = struct {
     pub fn init(allocator: std.mem.Allocator, dir: std.Io.Dir) CachedFS {
         return .{
             .fsstore = FSStore.init(dir),
-            .cache = stores.Mem.init(allocator),
-            .cached = undefined,
-        };
-    }
-
-    pub fn initHasher(allocator: std.mem.Allocator, dir: std.Io.Dir, hasher_: *hasher.Hasher) CachedFS {
-        return .{
-            .fsstore = FSStore.initHasher(dir, hasher_),
             .cache = stores.Mem.init(allocator),
             .cached = undefined,
         };

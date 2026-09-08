@@ -11,7 +11,6 @@ const Task = @import("job.zig").Task;
 const JobLimits = @import("job.zig").JobLimits;
 const WorkTree = @import("worktree.zig").WorkTree;
 const CachedFS = @import("cachedfs.zig").CachedFS;
-const Hasher = @import("hasher").Hasher;
 const MemFS = wantfs.MemFS;
 
 const btree_branching_factor = 8;
@@ -24,7 +23,6 @@ pub const System = struct {
     execs: exec.Executor = exec.Executor.init(),
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,
-    hasher: *Hasher,
 
     root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
@@ -40,13 +38,9 @@ pub const System = struct {
         try runtime_dir.createDirPath(io, "blob");
         const blob_dir = try runtime_dir.openDir(io, "blob", .{});
 
-        const hasher = try allocator.create(Hasher);
-        errdefer allocator.destroy(hasher);
-        hasher.* = try Hasher.init(allocator, io, null);
-
         const fsstore = try allocator.create(CachedFS);
         errdefer allocator.destroy(fsstore);
-        fsstore.* = CachedFS.initHasher(allocator, blob_dir, hasher);
+        fsstore.* = CachedFS.init(allocator, blob_dir);
         fsstore.link();
 
         var self = System{
@@ -55,7 +49,6 @@ pub const System = struct {
             .io = io,
             .runtime_dir = runtime_dir,
             .fsstore = fsstore,
-            .hasher = hasher,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
@@ -66,9 +59,6 @@ pub const System = struct {
     }
 
     pub fn deinit(self: *System) void {
-        // Tear down the hasher pool first so workers stop before stores free.
-        self.hasher.deinit();
-        self.alloc.destroy(self.hasher);
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 

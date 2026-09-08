@@ -1,5 +1,4 @@
 const std = @import("std");
-const hasher = @import("hasher");
 
 // CID is a content identifier.
 pub const CID = u256;

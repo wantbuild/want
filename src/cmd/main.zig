@@ -7,13 +7,23 @@ const want = @import("want");
 pub fn main(init: std.process.Init) !void {
     const alloc: std.mem.Allocator = init.gpa;
 
-    var evented: std.Io.Evented = undefined;
-    try evented.init(init.gpa, .{
-        .backing_allocator_needs_mutex = true,
-        .log2_ring_entries = 8,
-    });
-    defer evented.deinit();
-    const io = evented.io();
+    // Io.Evented (io_uring) has no networking yet (netLookup/netConnectIp/
+    // net_send/net_write are stubs returning error.NetworkDown / panicking in
+    // lib/std/Io/Uring.zig), so we run on Io.Threaded until Evented gains real
+    // DNS + TCP/UDP support. When it does, switch back by uncommenting the
+    // evented.init(...) block below and deleting the threaded block.
+    //var evented: std.Io.Evented = undefined;
+    //try evented.init(init.gpa, .{
+    //    .backing_allocator_needs_mutex = true,
+    //    .log2_ring_entries = 8,
+    //});
+    //defer evented.deinit();
+    //const io = evented.io();
+
+    var threaded: std.Io.Threaded = undefined;
+    threaded = std.Io.Threaded.init(init.gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
 
     const args = try init.minimal.args.toSlice(alloc);
     defer alloc.free(args);

@@ -68,10 +68,10 @@ pub const LiveFS = struct {
         }
 
         // The inotify watcher is a blocking poll/read loop, so it must run on a
-        // real OS thread, not as an `Io` fiber (which would block the single
-        // io_uring issuer thread). It hands events back to the loop via the
-        // cross-thread-safe `Io.Queue`; `poll()` drains that queue on the loop
-        // side asynchronously.
+        // real OS thread (not as an `Io` fiber). This is the single intentional
+        // raw thread — it is backend-independent and used under both Evented and
+        // Threaded. It hands events back to the loop via the cross-thread-safe
+        // `Io.Queue`; `poll()` drains that queue on the loop side asynchronously.
         const thread = std.Thread.spawn(.{}, workerMain, .{ctx}) catch |err| {
             // The errdefer above deinits and frees `ctx`.
             return err;

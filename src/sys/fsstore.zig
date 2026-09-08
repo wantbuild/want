@@ -1,17 +1,11 @@
 const std = @import("std");
 const stores = @import("stores");
-const hasher = @import("hasher");
 
 pub const FSStore = struct {
     dir: std.Io.Dir,
-    hasher: ?*hasher.Hasher,
 
     pub fn init(dir: std.Io.Dir) FSStore {
-        return .{ .dir = dir, .hasher = null };
-    }
-
-    pub fn initHasher(dir: std.Io.Dir, hasher_: *hasher.Hasher) FSStore {
-        return .{ .dir = dir, .hasher = hasher_ };
+        return .{ .dir = dir };
     }
 
     pub fn rw(self: *FSStore) stores.RW {
@@ -50,10 +44,7 @@ pub const FSStore = struct {
 
     fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
         const self: *FSStore = @ptrCast(@alignCast(ptr));
-        const cid = if (self.hasher) |h| blk: {
-            var f = h.hash(io, data);
-            break :blk f.await(io);
-        } else stores.hash(data);
+        const cid = stores.hash(data);
         const name = fileName(cid);
         self.dir.writeFile(io, .{ .sub_path = name[0..], .data = data }) catch |err| {
             if (err == error.PathAlreadyExists) return cid;
