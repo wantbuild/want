@@ -21,7 +21,13 @@ pub fn main(init: std.process.Init) !void {
     //const io = evented.io();
 
     var threaded: std.Io.Threaded = undefined;
-    threaded = std.Io.Threaded.init(init.gpa, .{});
+    // A generous async_limit keeps outbound connects from falling into
+    // Threaded's eager/inline fallback (threaded.zig groupAsync) when the
+    // worker pool saturates. With the default (CPU-count - 1) and a hostname
+    // that resolves to many addresses (e.g. 8 A + 8 AAAA), the concurrent
+    // happy-eyeballs connects in HostName.connectMany can exhaust the pool and
+    // run one address inline, blocking the loop on a dead address family.
+    threaded = std.Io.Threaded.init(init.gpa, .{ .async_limit = .limited(256) });
     defer threaded.deinit();
     const io = threaded.io();
 

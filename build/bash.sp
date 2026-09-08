@@ -11,7 +11,7 @@
         "https://registry-1.docker.io/v2/"
         "library/debian"
         "sha256"
-        @eb37f58646a901dc7727cf448cae36daaefaba79de33b5058dab79aa4c04aefb)
+        @5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867)
     )
     (let rootfs (docker.rootfs ctx img))
     (let res (linux.run ctx (#typed linux.CSpec {

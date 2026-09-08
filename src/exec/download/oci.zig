@@ -79,7 +79,7 @@ pub const Registry = struct {
     pub fn manifest(self: *Registry, hash: stores.CID) ![]u8 {
         var hex_ref: [64]u8 = undefined;
         const ref = cidToHex(hash, &hex_ref);
-        const path = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}", .{ self.base, ref });
+        const path = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}:{s}", .{ self.base, self.algo, ref });
         defer self.allocator.free(path);
         return try self.get(path, manifest_accept, hash);
     }
