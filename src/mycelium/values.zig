@@ -162,7 +162,7 @@ pub fn Sum(comptime _fields: []const type) type {
             }
         }
 
-        fn isValue() isValuePrivate {}
+        pub fn isValue() isValuePrivate {}
     };
 }
 
