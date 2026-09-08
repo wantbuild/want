@@ -102,6 +102,14 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
     return switch (p) {
         .sys => sys_blk: {
             const task = try zigcelium.unwrapAnyValue(sys.Task, io, jc.allocator, store.ro(), value);
+            // The marshalled task's value blobs live in the VM's writable
+            // store, while the type descriptors it references were posted at
+            // compile time into the shared system store. Overlay the two and
+            // copy the task into the shared store before spawning, so the
+            // child job can unmarshal its input (content-addressed and
+            // idempotent).
+            var overlay = stores.OverlayRO{ .a = store.ro(), .b = jc.store.ro() };
+            try value.sync(io, jc.allocator, overlay.ro(), jc.store.wo());
             const id = try jc.spawn(task);
             const child = try jc.job.getChild(id);
             try child.start();
@@ -210,10 +218,12 @@ test "mvm.apply interact spawns and awaits a sys task" {
     // Program data = Product[Port, MarshalTask]; body =
     // INTERACT(field(data, 0), field(data, 1)) on the sys port.
     const DataT = myc.Product(&.{ myc.Port(void, void), MarshalTask });
-    const data_v: DataT = .{ .data = .{
-        .@"0" = myc.Port(void, void){ .token = 0 }, // the sys port
-        .@"1" = mt,
-    } };
+    const data_v: DataT = .{
+        .data = .{
+            .@"0" = myc.Port(void, void){ .token = 0 }, // the sys port
+            .@"1" = mt,
+        },
+    };
     const data_av = try myc.AnyValue.init(DataT, io, rw.wo(), data_v);
 
     var b = myc.ProgBuilder.init(alloc);

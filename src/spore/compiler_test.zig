@@ -905,3 +905,23 @@ test "cid literal as a list element of typed refs" {
     _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {rs: (List (Ref String))}) {(#typed (Product {rs: (List (Ref String))}) {rs: [@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222]})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
+
+test "cid literal coerces to a 256-bit Array[Bit]" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // In a (Array Bit 256) position (a B256 hash field) a CID literal types
+    // the constant directly as that bit array.
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {hash: (Array Bit 256)}) {(#typed (Product {hash: (Array Bit 256)}) {hash: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "cid literal coerces to a B256 parameter" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A CID literal passed into a B256-typed parameter (the preamble alias for
+    // Array[Bit, 256]) coerces to the 256-bit array.
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{h: B256} AnyValue {(#typed (Product {h: B256}) {h: h})})\n(def g \\{} AnyValue {(f @1111111111111111111111111111111111111111111111111111111111111111)})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}

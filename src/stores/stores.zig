@@ -189,6 +189,35 @@ pub const Null = struct {
     }
 };
 
+/// OverlayRO is a read-only store that tries `a` first and falls back to `b`,
+/// letting the mvm interact handler read value blobs from the VM's writable
+/// store and their type descriptors from the shared system store as one view.
+pub const OverlayRO = struct {
+    a: RO,
+    b: RO,
+
+    pub fn ro(self: *OverlayRO) RO {
+        return .{
+            .ptr = self,
+            .getFn = get,
+            .hashFn = self.a.hashFn,
+            .existsFn = exists,
+        };
+    }
+
+    pub fn get(ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32 {
+        const self: *OverlayRO = @ptrCast(@alignCast(ptr));
+        if (self.a.get(io, cid, buf)) |n| return n else |_| {}
+        return self.b.get(io, cid, buf);
+    }
+
+    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool {
+        const self: *OverlayRO = @ptrCast(@alignCast(ptr));
+        if (try self.a.exists(io, cids)) return true;
+        return self.b.exists(io, cids);
+    }
+};
+
 test {
     std.testing.refAllDecls(@This());
     _ = @import("mem.zig");

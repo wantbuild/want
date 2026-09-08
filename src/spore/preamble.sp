@@ -53,6 +53,7 @@
 (def Port #Port)
 
 (def Byte (Array #Bit 8))
+(def B256 (Array #Bit 256))
 (def String (List Byte))
 (def Unit (Product))
 (def Empty (Sum))

@@ -620,8 +620,8 @@ test "concat of two Strings builds one flat String" {
     defer r.deinit();
 
     // A concat of two (List Byte) operands lowers to a real list concat — a
-    // flat String — rather than a nested Product, which is what docker.imageURL
-    // needs to build "path:tag@digest" at runtime.
+    // flat String — rather than a nested Product, so path/ref strings built at
+    // runtime concatenate into a single String.
     const proc_value = try r.compileSymbol("(def f \\{} String {(concat \"ab\" \"cd\")})\n", "f");
 
     const InputT = myc.Product(&.{});

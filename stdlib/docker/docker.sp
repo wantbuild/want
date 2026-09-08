@@ -1,17 +1,14 @@
 (import "build")
 (import "linux")
 
-/// imageURL builds a canonical image reference "path:tag@digest" from a
-/// registry path, the release tag and the pinned digest.
-(def imageURL \{path : String, tag : String, digest : String} String {
-    (concat (concat (concat (concat path ":") tag) "@") digest)
-})
-
-/// pull downloads the OCI image at ref (a canonical "path:tag@digest" string
-/// from imageURL) through the download executor, returning the image as a
-/// read-only OCI layout FS.
-(def pull \{ctx : build.Ctx, ref : String} build.FS {
-    (build.spawn ctx "download.oci_image_ref" ref)
+/// pull downloads the OCI image at url (the registry base including its /v2/
+/// API path, e.g. "https://registry-1.docker.io/v2/"), repo (the repository
+/// path, e.g. "library/debian"), verified by its manifest digest hash, through
+/// the download executor, returning the image as a read-only OCI layout FS.
+(def pull \{ctx : build.Ctx, url : String, repo : String, algo : String, hash : B256} build.FS {
+    (build.spawn ctx "download.oci_image"
+        (#typed (Product {url : String, repo : String, algo : String, hash : B256})
+            {url : url, repo : repo, algo : algo, hash : hash}))
 })
 
 /// umoci downloads the pinned umoci release binary through the download
@@ -19,7 +16,7 @@
 /// root, the shape linux.cspawn's init wants).
 (def umoci \{ctx : build.Ctx} build.FS {
     (build.spawn ctx "download.file"
-        (#typed (Product {urls : (List String), hash : (Ref Opaque), algo : String}) {
+        (#typed (Product {urls : (List String), hash : B256, algo : String}) {
             urls : ["https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.amd64"],
             hash : @b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71,
             algo : "sha256",

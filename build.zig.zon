@@ -55,7 +55,6 @@
         "vendor",
         "build",
         "stdlib",
-        "build",
         // For example...
         //"LICENSE",
         //"README.md",

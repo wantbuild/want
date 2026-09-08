@@ -30,6 +30,8 @@ pub const MockRegistry = struct {
     server: net.Server,
     /// base_host is "http://127.0.0.1:<port>".
     base_host: []const u8,
+    /// v2_base is the registry API root, "http://127.0.0.1:<port>/v2/".
+    v2_base: []const u8,
     /// base is the repository base URL, e.g. ".../v2/library/test".
     base: []const u8,
     /// manifest is the OCI image manifest served for the image id.
@@ -51,7 +53,9 @@ pub const MockRegistry = struct {
         const port = server.socket.address.getPort();
         const base_host = try std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ host, port });
         errdefer allocator.free(base_host);
-        const base = try std.fmt.allocPrint(allocator, "{s}/v2/library/test", .{ base_host });
+        const v2_base = try std.fmt.allocPrint(allocator, "{s}/v2/", .{ base_host });
+        errdefer allocator.free(v2_base);
+        const base = try std.fmt.allocPrint(allocator, "{s}library/test", .{ v2_base });
         errdefer allocator.free(base);
 
         const config_hex = try hexAlloc(allocator, digestOf(config_bytes));
@@ -75,6 +79,7 @@ pub const MockRegistry = struct {
             .io = io,
             .server = server,
             .base_host = base_host,
+            .v2_base = v2_base,
             .base = base,
             .manifest = manifest,
             .manifest_digest = manifest_hex,
@@ -91,6 +96,7 @@ pub const MockRegistry = struct {
         self.server.socket.close(self.io);
 
         self.allocator.free(self.base_host);
+        self.allocator.free(self.v2_base);
         self.allocator.free(self.base);
         self.allocator.free(self.manifest);
         self.allocator.free(self.manifest_digest);

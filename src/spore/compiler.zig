@@ -926,11 +926,8 @@ fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
     if (std.mem.eql(u8, s, "Opaque")) return .{ .opaque_kind = {} };
     if (std.mem.eql(u8, s, "Byte")) return byteType();
     if (std.mem.eql(u8, s, "String")) return .{ .list = .{ .elem = try anyTypeFor(io, wo, byteType()) } };
-    if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) {
-        return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = s[1] - '0' } };
-    }
-    if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) {
-        const n = tryParseTwoDigits(s[1], s[2]) orelse return error.InvalidTypeExpr;
+    if (s.len >= 2 and s[0] == 'B' and isAllDigits(s[1..])) {
+        const n = std.fmt.parseInt(u16, s[1..], 10) catch return error.InvalidTypeExpr;
         return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = n } };
     }
     // A defined type alias: re-evaluate its `def` value as a type expression.
@@ -1322,6 +1319,14 @@ fn retExpected(ret: ast_mod.AST) ?myc.dyn.Type {
 fn tryParseTwoDigits(hi: u8, lo: u8) ?u8 {
     if (!std.ascii.isDigit(hi) or !std.ascii.isDigit(lo)) return null;
     return (hi - '0') * 10 + (lo - '0');
+}
+
+// isAllDigits reports whether every byte of `s` is an ASCII digit.
+fn isAllDigits(s: []const u8) bool {
+    for (s) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return s.len > 0;
 }
 
 /// paramWidth returns the static bit width declared by a parameter's type
@@ -2441,9 +2446,27 @@ pub const Compiler = struct {
 
     /// compileCidLiteral compiles a CID literal (`@<64 hex>`) to a 256-bit
     /// content-address constant. In a `(Ref T)` position it coerces to the
-    /// typed reference (the same 256 bits tagged with T); otherwise it has the
-    /// opaque reference type `Ref(Opaque)`.
+    /// typed reference (the same 256 bits tagged with T); in a 256-bit
+    /// `Array[Bit]` position (a B256 hash field) it is typed directly as that
+    /// bit array — the bits are identical, only the static type tag differs.
+    /// Otherwise it has the opaque reference type `Ref(Opaque)`.
     fn compileCidLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, cid: [32]u8, expected: ?myc.dyn.Type) anyerror!Code {
+        // A 256-bit Array[Bit] expected type (a B256 content-address field)
+        // types the constant as that bit array rather than a Ref.
+        if (expected) |e| {
+            if (std.meta.activeTag(e) == .array) {
+                const a = e.array;
+                if (a.len == 256 and a.elem.type2.code == .BIT) {
+                    const arr_at = try anyTypeFor(io, wo, e);
+                    const result = Code{
+                        .node = try gen.addConst(cid[0..], arr_at),
+                        .bits = 256,
+                        .ty = e,
+                    };
+                    return self.conform(io, wo, gen, scope, diags, result, expected, node);
+                }
+            }
+        }
         const ref_ty: myc.dyn.Type = if (expected) |e| blk: {
             if (std.meta.activeTag(e) == .ref) break :blk e;
             break :blk opaqueRefType();
