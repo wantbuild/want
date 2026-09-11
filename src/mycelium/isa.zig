@@ -1,48 +1,65 @@
 pub const I0 = packed struct(u30) {
-    pub const Op = enum(u30) {
-        /// ROOT is the fixed point of typeOf.
-        ROOT = 0,
-        /// DATA evalutes to the program data.
-        DATA = 1,
-        /// INPUT is the input to the procedure, invaid in a lazy context.
-        INPUT = 2,
-        /// SELF evaluates to the current Proc or Lazy
-        SELF = 3,
-        /// ZERO evaluates to the Bit 0.
-        ZERO = 4,
-        /// ONE evaluates to the Bit 1.
-        ONE = 5,
-        /// SIZE evaluates to the type of a Size, which is Array[Bit, 32]
-        SIZE = 6,
-        /// B4_k (0 <= k <= 15) evaluates to an Array[Bit, 4] holding the
-        /// 4-bit constant k. B4 opcodes carry the constant in their own
-        /// opcode value, so every instruction arg stays a uniform relative
-        /// node reference — no instruction embeds a raw value immediate.
-        /// Larger integers are built by concatenating B4 nibbles
-        /// least-significant-first with CONCAT (see Builder.indexConst).
-        B4_0 = 7,
-        B4_1 = 8,
-        B4_2 = 9,
-        B4_3 = 10,
-        B4_4 = 11,
-        B4_5 = 12,
-        B4_6 = 13,
-        B4_7 = 14,
-        B4_8 = 15,
-        B4_9 = 16,
-        B4_10 = 17,
-        B4_11 = 18,
-        B4_12 = 19,
-        B4_13 = 20,
-        B4_14 = 21,
-        B4_15 = 22,
+    /// Class discriminates the payload union. The enum is non-exhaustive so a
+    /// corrupt or hostile program blob (class 3) reads back as an unnamed
+    /// value instead of tripping an enum safety check; consumers must reject
+    /// unnamed values.
+    pub const Class = enum(u2) {
+        SPECIAL = 0,
+        BITARRAY_LITERAL = 1,
+        SIZE_LITERAL = 2,
+        _,
     };
-    op: Op,
+
+    /// Special enumerates the zero-operand SPECIAL ops. Non-exhaustive for
+    /// the same reason as Class.
+    pub const Special = enum(u28) {
+        /// ZERO evaluates to the Bit 0.
+        ZERO = 0,
+        /// ONE evaluates to the Bit 1.
+        ONE = 1,
+        /// ROOT is the fixed point of typeOf.
+        ROOT = 2,
+
+        /// DATA evalutes to the program data.
+        DATA = 3,
+        /// INPUT is the input to the procedure, invaid in a lazy context.
+        INPUT = 4,
+        /// SELF evaluates to the current Proc or Lazy
+        SELF = 5,
+        /// SIZE_TYPE evaluates to the type of a Size, which is Array[Bit, 32]
+        SIZE_TYPE = 6,
+        _,
+    };
+
+    /// class discriminates the payload union
+    class: Class,
+    payload: packed union(u28) {
+        special: Special,
+        bitarray: u28,
+        // size_literals are zero extended to a full 32 bits.
+        // size_literal has the low number bits.
+        size_literal: u28,
+    },
 };
 
-/// b4OpValue returns the integer constant a B4_* I0 opcode carries: B4_k = k.
-pub fn b4OpValue(op: I0.Op) u8 {
-    return @intCast(@as(u30, @intFromEnum(op)) - @as(u30, @intFromEnum(I0.Op.B4_0)));
+/// bitArrayLen returns the length n of the Array[Bit, n] encoded by a
+/// BITARRAY_LITERAL payload: the payload packs a sentinel 1 bit at position n
+/// above the n data bits, so n is the position of the first (most
+/// significant) 1 bit. The all-zero payload — the one value the sentinel
+/// cannot represent, since 1 << 28 does not fit — encodes Array[Bit, 28]
+/// holding 0.
+pub fn bitArrayLen(payload: u28) u5 {
+    if (payload == 0) return 28;
+    return @intCast(27 - @clz(payload));
+}
+
+/// bitArrayData returns the Array[Bit, n] value encoded by a
+/// BITARRAY_LITERAL payload: the low bitArrayLen(payload) bits, with element
+/// i at payload bit i.
+pub fn bitArrayData(payload: u28) u28 {
+    const n = bitArrayLen(payload);
+    const mask: u32 = (@as(u32, 1) << n) - 1;
+    return @truncate(@as(u32, payload) & mask);
 }
 
 pub const I1 = packed struct(u30) {
@@ -290,23 +307,27 @@ pub fn Builder(comptime cap: usize) type {
             return self.n - 1;
         }
 
+        fn emitSpecial(self: *@This(), s: I0.Special) void {
+            self.emit(I{ .i0 = I0{ .class = .SPECIAL, .payload = .{ .special = s } } });
+        }
+
         pub fn input(self: *@This()) !Node {
-            self.emit(I{ .i0 = I0{ .op = .INPUT } });
+            self.emitSpecial(.INPUT);
             return self.n - 1;
         }
 
         pub fn data(self: *@This()) !Node {
-            self.emit(I{ .i0 = I0{ .op = .DATA } });
+            self.emitSpecial(.DATA);
             return self.n - 1;
         }
 
         pub fn zero(self: *@This()) !Node {
-            self.emit(I{ .i0 = I0{ .op = .ZERO } });
+            self.emitSpecial(.ZERO);
             return self.n - 1;
         }
 
         pub fn one(self: *@This()) !Node {
-            self.emit(I{ .i0 = I0{ .op = .ONE } });
+            self.emitSpecial(.ONE);
             return self.n - 1;
         }
 
@@ -374,12 +395,19 @@ pub fn Builder(comptime cap: usize) type {
         }
 
         pub fn root(self: *@This()) !Node {
-            self.emit(I{ .i0 = I0{ .op = .ROOT } });
+            self.emitSpecial(.ROOT);
             return self.n - 1;
         }
 
         pub fn selfNode(self: *@This()) !Node {
-            self.emit(I{ .i0 = I0{ .op = .SELF } });
+            self.emitSpecial(.SELF);
+            return self.n - 1;
+        }
+
+        /// sizeType emits a SIZE_TYPE node evaluating to the type of a Size:
+        /// the ArrayType Array[Bit, 32] descriptor.
+        pub fn sizeType(self: *@This()) !Node {
+            self.emitSpecial(.SIZE_TYPE);
             return self.n - 1;
         }
 
@@ -558,18 +586,42 @@ pub fn Builder(comptime cap: usize) type {
             return self.n - 1;
         }
 
-        /// indexConst emits a node evaluating to the constant integer `v` as
-        /// an Array[Bit, 32]-style index (mycelium's usize). A value below 16
-        /// is a single B4_* opcode; any value below 2^32 is the
-        /// least-significant-first CONCAT chain of its B4 nibbles (up to
-        /// eight concats). The constant rides in the opcodes themselves, so
-        /// no instruction embeds a raw value immediate: every arg is a
-        /// uniform relative node reference.
-        pub fn indexConst(self: *@This(), v: u32) !Node {
-            if (v < 16) {
-                const base: u30 = @intFromEnum(I0.Op.B4_0);
-                self.emit(I{ .i0 = I0{ .op = @enumFromInt(base + @as(u30, @intCast(v))) } });
+        /// bitArray emits a BITARRAY_LITERAL node evaluating to an
+        /// Array[Bit, n] whose element i is bit i of `bits`. The payload packs
+        /// the data under a sentinel 1 bit at position n, so n = 28 is
+        /// representable only for the value 0 (the all-zero payload). Returns
+        /// error.ValueTooWide when `bits` does not fit in n bits.
+        pub fn bitArray(self: *@This(), n: u5, bits: u28) !Node {
+            if (n > 28) return error.ValueTooWide;
+            if (n == 28) {
+                if (bits != 0) return error.ValueTooWide;
+                self.emit(I{ .i0 = I0{ .class = .BITARRAY_LITERAL, .payload = .{ .bitarray = 0 } } });
                 return self.n - 1;
+            }
+            if (bits >> n != 0) return error.ValueTooWide;
+            const payload: u28 = (@as(u28, 1) << n) | bits;
+            self.emit(I{ .i0 = I0{ .class = .BITARRAY_LITERAL, .payload = .{ .bitarray = payload } } });
+            return self.n - 1;
+        }
+
+        /// sizeConst emits a SIZE_LITERAL node evaluating to `v` as a Size
+        /// (Array[Bit, 32]): the payload zero-extends to 32 bits, low bits
+        /// first.
+        pub fn sizeConst(self: *@This(), v: u28) !Node {
+            self.emit(I{ .i0 = I0{ .class = .SIZE_LITERAL, .payload = .{ .size_literal = v } } });
+            return self.n - 1;
+        }
+
+        /// indexConst emits a node evaluating to the constant integer `v` as
+        /// an Array[Bit, 32]-style index (mycelium's usize). A value below
+        /// 2^28 is a single SIZE_LITERAL; any value below 2^32 is the
+        /// least-significant-first CONCAT chain of its 4-bit literals (up to
+        /// eight concats). The constant rides in the literal payloads, so no
+        /// instruction embeds a raw value immediate: every arg is a uniform
+        /// relative node reference.
+        pub fn indexConst(self: *@This(), v: u32) !Node {
+            if (v < (1 << 28)) {
+                return self.sizeConst(@intCast(v));
             }
             var nibs: [8]u4 = undefined;
             var n: usize = 0;
@@ -578,9 +630,9 @@ pub fn Builder(comptime cap: usize) type {
                 nibs[n] = @truncate(rest);
                 rest >>= 4;
             }
-            var acc = try self.indexConst(nibs[0]);
+            var acc = try self.bitArray(4, nibs[0]);
             for (1..n) |k| {
-                acc = try self.concat(acc, try self.indexConst(nibs[k]));
+                acc = try self.concat(acc, try self.bitArray(4, nibs[k]));
             }
             return acc;
         }
@@ -638,26 +690,62 @@ pub const maxLen: usize = (stores.MAX_BLOB_SIZE - (@bitSizeOf(myc.AnyValue) / 8)
 /// ProgBuilder is the max-size builder for runtime program construction.
 pub const ProgBuilder = Builder(maxLen);
 
-test "b4OpValue maps B4 opcodes to their carried nibble" {
-    try std.testing.expectEqual(@as(u8, 0), b4OpValue(I0.Op.B4_0));
-    try std.testing.expectEqual(@as(u8, 15), b4OpValue(I0.Op.B4_15));
+test "bitArrayLen and bitArrayData decode sentinel-packed literals" {
+    // payload = (1 << n) | data: the first (most significant) 1 bit gives n.
+    try std.testing.expectEqual(@as(u5, 4), bitArrayLen(1 << 4 | 0b1011));
+    try std.testing.expectEqual(@as(u28, 0b1011), bitArrayData(1 << 4 | 0b1011));
+    // the all-zero payload encodes Array[Bit, 28] holding 0
+    try std.testing.expectEqual(@as(u5, 28), bitArrayLen(0));
+    try std.testing.expectEqual(@as(u28, 0), bitArrayData(0));
+    // only the sentinel bit: an empty Array[Bit, 0]
+    try std.testing.expectEqual(@as(u5, 0), bitArrayLen(1));
+    try std.testing.expectEqual(@as(u28, 0), bitArrayData(1));
 }
 
-test "indexConst emits a single B4 opcode for values below 16" {
-    var b: Builder(16) = Builder(16).init(std.testing.allocator);
+test "bitArray builder rejects values wider than n" {
+    var b: Builder(4) = Builder(4).init(std.testing.allocator);
     defer b.deinit();
-    const n = try b.indexConst(0);
+    try std.testing.expectError(error.ValueTooWide, b.bitArray(2, 0b100));
+    _ = try b.bitArray(4, 0b1011);
+    // n = 28 is representable only for the value 0.
+    try std.testing.expectError(error.ValueTooWide, b.bitArray(28, 1));
+    _ = try b.bitArray(28, 0);
+    const ins28 = try b.at(1);
+    try std.testing.expectEqual(@as(u28, 0), ins28.i0.payload.bitarray);
+    try std.testing.expectEqual(@as(u5, 28), bitArrayLen(ins28.i0.payload.bitarray));
+}
+
+test "sizeConst encodes the payload verbatim" {
+    var b: Builder(4) = Builder(4).init(std.testing.allocator);
+    defer b.deinit();
+    const n = try b.sizeConst(0xABCDEF);
     const ins = try b.at(n);
     try std.testing.expect(ins == .i0);
-    try std.testing.expectEqual(I0.Op.B4_0, ins.i0.op);
+    try std.testing.expectEqual(I0.Class.SIZE_LITERAL, ins.i0.class);
+    try std.testing.expectEqual(@as(u28, 0xABCDEF), ins.i0.payload.size_literal);
 }
 
-test "indexConst concats B4 nibbles least-significant-first for wider values" {
+test "indexConst emits a single size literal below 2^28" {
     var b: Builder(16) = Builder(16).init(std.testing.allocator);
     defer b.deinit();
     const n = try b.indexConst(0x1234);
     const ins = try b.at(n);
-    // concat(B4_4, B4_3, B4_2, B4_1): 0x1234 = little-endian nibbles 4,3,2,1.
+    try std.testing.expect(ins == .i0);
+    try std.testing.expectEqual(I0.Class.SIZE_LITERAL, ins.i0.class);
+    try std.testing.expectEqual(@as(u28, 0x1234), ins.i0.payload.size_literal);
+}
+
+test "indexConst concats 4-bit literals least-significant-first for 28-bit+ values" {
+    var b: Builder(16) = Builder(16).init(std.testing.allocator);
+    defer b.deinit();
+    const n = try b.indexConst(0x12345678);
+    const ins = try b.at(n);
+    // concat chain of the nibbles 8,7,6,5,4,3,2,1, least-significant-first.
     try std.testing.expect(ins == .i2);
     try std.testing.expect(ins.i2.op == .CONCAT);
+    // arg0 is the accumulated chain (still a CONCAT); arg1 is the top nibble.
+    const hi = try b.at(n - 1 - ins.i2.arg1);
+    try std.testing.expect(hi == .i0);
+    try std.testing.expectEqual(I0.Class.BITARRAY_LITERAL, hi.i0.class);
+    try std.testing.expectEqual(@as(u28, 1), bitArrayData(hi.i0.payload.bitarray));
 }

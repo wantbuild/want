@@ -91,7 +91,8 @@ pub const ProgBuilder = isa.ProgBuilder;
 pub const Builder = isa.Builder;
 pub const I = isa.I;
 pub const I0 = isa.I0;
-pub const b4OpValue = isa.b4OpValue;
+pub const bitArrayLen = isa.bitArrayLen;
+pub const bitArrayData = isa.bitArrayData;
 
 /// Size is the bit width of a typed value, measured in bits (not bytes).
 /// It is a 32-bit unsigned integer: no mycelium value or composite is wider.

@@ -43,6 +43,7 @@ test "vm eval apply" {
         .{ .name = "set_field", .testFn = testSetField },
         .{ .name = "proc", .testFn = testProc },
         .{ .name = "index_const", .testFn = testIndexConst },
+        .{ .name = "literals", .testFn = testLiterals },
         .{ .name = "interact", .testFn = testInteract },
     };
 
@@ -727,7 +728,8 @@ fn testIndexConst() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    // A single B4_* opcode evaluates to an Array[Bit, 4] holding the nibble.
+    // A size literal evaluates to a Size (Array[Bit, 32]): the payload
+    // zero-extended to 32 bits, low bits first.
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     _ = try b.indexConst(7);
@@ -736,19 +738,100 @@ fn testIndexConst() !void {
 
     const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
     try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
-    const v = try myc.load(u8, std.testing.io, r.v.store(), myc.Ref(u8){ .cid = result.ref.cid });
-    try std.testing.expectEqual(@as(u8, 7), v);
+    const v = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result.ref.cid });
+    try std.testing.expectEqual(@as(u32, 7), v);
 
-    // A wider constant concatenates B4 nibbles least-significant-first:
-    // 0xAB = concat(B4_11, B4_10), packing to the little-endian byte 0xAB.
+    // A 28-bit+ constant falls back to the least-significant-first CONCAT
+    // chain of 4-bit literals: 0x12345678 loads back as a u32.
     var b2 = myc.ProgBuilder.init(std.testing.allocator);
     defer b2.deinit();
-    _ = try b2.indexConst(0xAB);
+    _ = try b2.indexConst(0x12345678);
     const prog2 = try b2.flush(std.testing.io, r.mem.wo(), data);
 
     const result2 = try r.apply(prog2, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
-    const v2 = try myc.load(u8, std.testing.io, r.v.store(), myc.Ref(u8){ .cid = result2.ref.cid });
-    try std.testing.expectEqual(@as(u8, 0xAB), v2);
+    const v2 = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result2.ref.cid });
+    try std.testing.expectEqual(@as(u32, 0x12345678), v2);
+}
+
+/// testLiterals exercises the I0 literal classes at runtime: BITARRAY_LITERAL
+/// (including the all-zero payload) and SIZE_TYPE.
+fn testLiterals() !void {
+    var r = try Runner.init(std.testing.allocator);
+    defer r.deinit();
+    const empty_av = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+
+    // A BITARRAY_LITERAL evaluates to an Array[Bit, n] holding its low n
+    // bits, element i at payload bit i (little-endian).
+    {
+        var b = myc.ProgBuilder.init(std.testing.allocator);
+        defer b.deinit();
+        _ = try b.bitArray(4, 0b0110);
+        const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
+        const result = try r.apply(prog, empty_av);
+        try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
+        const v = try myc.load(u8, std.testing.io, r.v.store(), myc.Ref(u8){ .cid = result.ref.cid });
+        try std.testing.expectEqual(@as(u8, 0b0110), v);
+    }
+
+    // Only the sentinel bit: an empty Array[Bit, 0].
+    {
+        var b = myc.ProgBuilder.init(std.testing.allocator);
+        defer b.deinit();
+        _ = try b.bitArray(0, 0);
+        const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
+        const result = try r.apply(prog, empty_av);
+        try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
+        // result._type is the Array descriptor arrayType() posted.
+        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.v.store(), result._type);
+        defer ht.deinit();
+        try std.testing.expect(ht.x == .array);
+        try std.testing.expectEqual(@as(u32, 0), ht.x.array.len);
+    }
+
+    // The all-zero payload encodes Array[Bit, 28] holding 0.
+    {
+        var b = myc.ProgBuilder.init(std.testing.allocator);
+        defer b.deinit();
+        _ = try b.bitArray(28, 0);
+        const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
+        const result = try r.apply(prog, empty_av);
+        const v = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result.ref.cid });
+        try std.testing.expectEqual(@as(u32, 0), v);
+        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.v.store(), result._type);
+        defer ht.deinit();
+        try std.testing.expect(ht.x == .array);
+        try std.testing.expectEqual(@as(u32, 28), ht.x.array.len);
+        try std.testing.expectEqual(myc.TypeCode.BIT, ht.x.array.elem.type2.code);
+    }
+
+    // A SIZE_LITERAL evaluates to a 32-bit Size holding the payload
+    // zero-extended.
+    {
+        var b = myc.ProgBuilder.init(std.testing.allocator);
+        defer b.deinit();
+        _ = try b.sizeConst(0xABC);
+        const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
+        const result = try r.apply(prog, empty_av);
+        const v = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result.ref.cid });
+        try std.testing.expectEqual(@as(u32, 0xABC), v);
+    }
+
+    // SIZE_TYPE evaluates to the type of a Size: the ArrayType Array[Bit,
+    // 32] descriptor, typed by Type2.Array.
+    {
+        var b = myc.ProgBuilder.init(std.testing.allocator);
+        defer b.deinit();
+        _ = try b.sizeType();
+        const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
+        const result = try r.apply(prog, empty_av);
+        try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
+        const at = myc.AnyType{ .ref = .{ .cid = result.ref.cid }, .type2 = myc.Type2.Array };
+        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.v.store(), at);
+        defer ht.deinit();
+        try std.testing.expect(ht.x == .array);
+        try std.testing.expectEqual(@as(u32, 32), ht.x.array.len);
+        try std.testing.expectEqual(myc.TypeCode.BIT, ht.x.array.elem.type2.code);
+    }
 }
 
 const TestHandler = struct {

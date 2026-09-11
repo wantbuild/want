@@ -9,7 +9,7 @@ const Type = checks.Type;
 test "analyze infers identity" {
     const allocator = std.testing.allocator;
     const nodes = [_]myc.I{
-        .{ .i0 = .{ .op = .DATA } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .DATA } } },
         .{ .i1 = .{ .op = .IDENTITY, .arg0 = 0 } },
     };
     const prog = Prog{ .data = undefined, .nodes = &nodes };
@@ -22,14 +22,53 @@ test "analyze infers identity" {
 test "analyze infers zero and one as Bit" {
     const allocator = std.testing.allocator;
     const nodes = [_]myc.I{
-        .{ .i0 = .{ .op = .ZERO } },
-        .{ .i0 = .{ .op = .ONE } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .ZERO } } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .ONE } } },
     };
     const prog = Prog{ .data = undefined, .nodes = &nodes };
     const infos = try checks.analyze(allocator, prog, checks.Context{});
     defer allocator.free(infos);
     try std.testing.expectEqual(Type.Bit, infos[0]._type);
     try std.testing.expectEqual(Type.Bit, infos[1]._type);
+}
+
+test "analyze infers I0 literal classes" {
+    const allocator = std.testing.allocator;
+    const nodes = [_]myc.I{
+        // bitarray payload = (1 << 4) | 0b0110: Array[Bit, 4] = 0b0110.
+        .{ .i0 = .{ .class = .BITARRAY_LITERAL, .payload = .{ .bitarray = (1 << 4) | 0b0110 } } },
+        // size literal: the payload zero-extends to a 32-bit Size.
+        .{ .i0 = .{ .class = .SIZE_LITERAL, .payload = .{ .size_literal = 7 } } },
+        // SIZE_TYPE: the ArrayType descriptor of a Size, typed Type2[Array].
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .SIZE_TYPE } } },
+        // the all-zero bitarray payload encodes Array[Bit, 28] holding 0.
+        .{ .i0 = .{ .class = .BITARRAY_LITERAL, .payload = .{ .bitarray = 0 } } },
+    };
+    const prog = Prog{ .data = undefined, .nodes = &nodes };
+    const infos = try checks.analyze(allocator, prog, checks.Context{});
+    defer allocator.free(infos);
+    const b4: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 4 } };
+    try std.testing.expectEqual(b4, infos[0]._type);
+    const b32: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 32 } };
+    try std.testing.expectEqual(b32, infos[1]._type);
+    try std.testing.expectEqual(Type{ .Type2 = myc.Type2.Array }, infos[2]._type);
+    const b28: Type = .{ .Array = .{ .elem = &checks.bit_elem, .n = 28 } };
+    try std.testing.expectEqual(b28, infos[3]._type);
+}
+
+test "analyze rejects an invalid I0 class or special selector" {
+    const allocator = std.testing.allocator;
+    const bad_class = [_]myc.I{
+        .{ .i0 = .{ .class = @enumFromInt(3), .payload = .{ .special = .DATA } } },
+    };
+    const prog = Prog{ .data = undefined, .nodes = &bad_class };
+    try std.testing.expectError(error.InvalidI0Class, checks.analyze(allocator, prog, checks.Context{}));
+
+    const bad_special = [_]myc.I{
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = @enumFromInt(42) } } },
+    };
+    const prog2 = Prog{ .data = undefined, .nodes = &bad_special };
+    try std.testing.expectError(error.InvalidI0Special, checks.analyze(allocator, prog2, checks.Context{}));
 }
 
 test "analyze infers apply output from proc type" {
@@ -39,8 +78,8 @@ test "analyze infers apply output from proc type" {
     const proc_ty: Type = .{ .Proc = .{ .in = &in_ty, .out = &out_ty } };
 
     const nodes = [_]myc.I{
-        .{ .i0 = .{ .op = .SELF } },
-        .{ .i0 = .{ .op = .INPUT } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .SELF } } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .INPUT } } },
         .{ .i2 = .{ .op = .APPLY, .arg0 = 1, .arg1 = 0 } },
     };
     const prog = Prog{ .data = undefined, .nodes = &nodes };
@@ -59,8 +98,8 @@ test "analyze accepts apply input matching the proc's in and infers out" {
     // apply(self, input) with the input a B8 matching the proc's declared
     // B8 in: passes and infers the proc's out.
     const nodes = [_]myc.I{
-        .{ .i0 = .{ .op = .SELF } },
-        .{ .i0 = .{ .op = .INPUT } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .SELF } } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .INPUT } } },
         .{ .i2 = .{ .op = .APPLY, .arg0 = 1, .arg1 = 0 } },
     };
     const prog = Prog{ .data = undefined, .nodes = &nodes };
@@ -79,8 +118,8 @@ test "analyze rejects apply input that disagrees with the proc's in" {
     // apply(self, input) with input a B16 but the proc's declared in a B8:
     // a static ApplyInputMismatch.
     const nodes = [_]myc.I{
-        .{ .i0 = .{ .op = .SELF } },
-        .{ .i0 = .{ .op = .INPUT } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .SELF } } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .INPUT } } },
         .{ .i2 = .{ .op = .APPLY, .arg0 = 1, .arg1 = 0 } },
     };
     const prog = Prog{ .data = undefined, .nodes = &nodes };
@@ -103,8 +142,8 @@ test "analyze infers slot element from array type" {
 
     // nodes: [DATA(index), DATA(array), SLOT(array-orig, index)]
     const nodes = [_]myc.I{
-        .{ .i0 = .{ .op = .DATA } }, // node0: index, type set by ctx.data
-        .{ .i0 = .{ .op = .INPUT } }, // node1: array
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .DATA } } }, // node0: index, type set by ctx.data
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .INPUT } } }, // node1: array
         .{ .i2 = .{ .op = .SLOT, .arg0 = 0, .arg1 = 1 } }, // slot(node1, node0)
     };
     const prog = Prog{ .data = undefined, .nodes = &nodes };
@@ -117,8 +156,8 @@ test "analyze infers slot element from array type" {
 test "analyze rejects apply on non-proc operand" {
     const allocator = std.testing.allocator;
     const nodes = [_]myc.I{
-        .{ .i0 = .{ .op = .INPUT } },
-        .{ .i0 = .{ .op = .DATA } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .INPUT } } },
+        .{ .i0 = .{ .class = .SPECIAL, .payload = .{ .special = .DATA } } },
         .{ .i2 = .{ .op = .APPLY, .arg0 = 1, .arg1 = 0 } },
     };
     const prog = Prog{ .data = undefined, .nodes = &nodes };
@@ -229,12 +268,16 @@ test "analyze recovers a multi-nibble index built by indexConst" {
     defer arena.deinit();
     const allocator = arena.allocator();
 
-    // indexConst(16) = concat(B4_0, B4_1) — the analyzer must sum the nibbles
-    // little-endian to recover the 16-bit value and resolve the DATA field.
+    // Wider constants concatenate 4-bit literals least-significant-first:
+    // concat(bitArray(4, 0), bitArray(4, 1)) = 0 | (1 << 4) = 16. The
+    // analyzer must sum the little-endian nibbles to recover the value and
+    // resolve the DATA field.
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(allocator);
     defer pb.deinit();
-    const data_node = try pb.data(); // ctx.data: 17-bit product
-    const idx = try pb.indexConst(16);
+    const data_node = try pb.data(); // ctx.data: 17-field product
+    const lo = try pb.bitArray(4, 0);
+    const hi = try pb.bitArray(4, 1);
+    const idx = try pb.concat(lo, hi);
     const field = try pb.field(data_node, idx);
     const prog = try buildProg(allocator, &pb);
     const fields = try allocator.alloc(Type, 17);
@@ -255,6 +298,8 @@ test "sizeOf computes structural bit widths" {
 
     try std.testing.expectEqual(@as(myc.Size, 1), checks.sizeOf(.Bit).?);
     try std.testing.expectEqual(@as(myc.Size, 32), checks.sizeOf(Type{ .Type2 = myc.Type2._Type2 }).?);
+    // A Type2[Array]-typed node's value is a full ArrayType descriptor.
+    try std.testing.expectEqual(@as(myc.Size, 320), checks.sizeOf(Type{ .Type2 = myc.Type2.Array }).?);
     try std.testing.expectEqual(@as(myc.Size, 256), checks.sizeOf(port_ty).?);
     try std.testing.expectEqual(@as(myc.Size, 288), checks.sizeOf(list_ty).?);
     try std.testing.expectEqual(@as(myc.Size, 288), checks.sizeOf(proc_ty).?);

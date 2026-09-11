@@ -24,31 +24,22 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
 
     for (prog.nodes, 0..) |node, i| {
         const node_type: Type = switch (node) {
-            .i0 => |inst| switch (inst.op) {
-                .ROOT => Type{ .Type2 = myc.Type2._Type2 }, // ROOT evaluates to Type2
-                .SELF => ctx.self orelse return error.MissingSelfContext,
-                .INPUT => ctx.input orelse return error.MissingInputContext,
-                .DATA => ctx.data orelse return error.MissingDataContext,
-                .ZERO => Type.Bit,
-                .ONE => Type.Bit,
-                .SIZE => unreachable,
-                .B4_0,
-                .B4_1,
-                .B4_2,
-                .B4_3,
-                .B4_4,
-                .B4_5,
-                .B4_6,
-                .B4_7,
-                .B4_8,
-                .B4_9,
-                .B4_10,
-                .B4_11,
-                .B4_12,
-                .B4_13,
-                .B4_14,
-                .B4_15,
-                => Type{ .Array = .{ .elem = &bit_elem, .n = 4 } },
+            .i0 => |inst| switch (inst.class) {
+                .SPECIAL => switch (inst.payload.special) {
+                    // ROOT evaluates to Type2 and SIZE_TYPE to the ArrayType
+                    // of a Size; both are type-descriptor values, typed by
+                    // their Type2 code.
+                    .ROOT => Type{ .Type2 = myc.Type2._Type2 },
+                    .SIZE_TYPE => Type{ .Type2 = myc.Type2.Array },
+                    .SELF => ctx.self orelse return error.MissingSelfContext,
+                    .INPUT => ctx.input orelse return error.MissingInputContext,
+                    .DATA => ctx.data orelse return error.MissingDataContext,
+                    .ZERO, .ONE => Type.Bit,
+                    _ => return error.InvalidI0Special,
+                },
+                .BITARRAY_LITERAL => Type{ .Array = .{ .elem = &bit_elem, .n = myc.bitArrayLen(inst.payload.bitarray) } },
+                .SIZE_LITERAL => Type{ .Array = .{ .elem = &bit_elem, .n = 32 } },
+                _ => return error.InvalidI0Class,
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try resolveType(infos, i, inst.arg0),
@@ -132,8 +123,9 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     // unknowable in advance.
                     const t = try resolveType(infos, i, inst.arg0);
                     if (t != .Product and t != .Sum) return error.StaticTypeError;
-                    // A static (B4-built) index resolves the field/case type; a
-                    // dynamic index (any other node) leaves the result Opaque.
+                    // A static (literal-built) index resolves the field/case
+                    // type; a dynamic index (any other node) leaves the
+                    // result Opaque.
                     if (staticIndexValue(prog, i - 1 - inst.arg1)) |idx| {
                         const fields: []const Type = switch (t) {
                             .Product => |fs| fs,
@@ -302,11 +294,11 @@ const StaticIndex = struct {
 
 /// staticIndexValue returns the integer value of a node that is a static
 /// constant index, or null when the node is not a static constant. A static
-/// index is a single B4_* opcode (an I0 zero-arg opcode carrying its own
-/// nibble value), or the least-significant-first CONCAT chain of B4 nibbles
-/// that Builder.indexConst emits for wider constants. ZERO/ONE leaves and
-/// IDENTITY aliases are followed too, so a chain survives the builder's
-/// rel8 ensureNear bridging.
+/// index is a single I0 literal (a 4-bit BITARRAY_LITERAL, a 32-bit
+/// SIZE_LITERAL, or ZERO/ONE), or the least-significant-first CONCAT chain of
+/// 4-bit literals that Builder.indexConst emits for wider constants.
+/// IDENTITY aliases are followed too, so a chain survives the builder's rel8
+/// ensureNear bridging.
 fn staticIndexValue(prog: Prog, abs: usize) ?u32 {
     const idx = staticIndexBits(prog, abs) orelse return null;
     return idx.value;
@@ -315,27 +307,19 @@ fn staticIndexValue(prog: Prog, abs: usize) ?u32 {
 fn staticIndexBits(prog: Prog, abs: usize) ?StaticIndex {
     const node = prog.nodes[abs];
     return switch (node) {
-        .i0 => |inst| switch (inst.op) {
-            .B4_0,
-            .B4_1,
-            .B4_2,
-            .B4_3,
-            .B4_4,
-            .B4_5,
-            .B4_6,
-            .B4_7,
-            .B4_8,
-            .B4_9,
-            .B4_10,
-            .B4_11,
-            .B4_12,
-            .B4_13,
-            .B4_14,
-            .B4_15,
-            => .{ .value = myc.b4OpValue(inst.op), .bits = 4 },
-            .ZERO => .{ .value = 0, .bits = 1 },
-            .ONE => .{ .value = 1, .bits = 1 },
-            else => null,
+        .i0 => |inst| switch (inst.class) {
+            .SPECIAL => switch (inst.payload.special) {
+                .ZERO => .{ .value = 0, .bits = 1 },
+                .ONE => .{ .value = 1, .bits = 1 },
+                .ROOT, .DATA, .INPUT, .SELF, .SIZE_TYPE => null,
+                _ => null,
+            },
+            .BITARRAY_LITERAL => .{
+                .value = myc.bitArrayData(inst.payload.bitarray),
+                .bits = myc.bitArrayLen(inst.payload.bitarray),
+            },
+            .SIZE_LITERAL => .{ .value = inst.payload.size_literal, .bits = 32 },
+            _ => null,
         },
         .i1 => |inst| switch (inst.op) {
             .IDENTITY => staticIndexBits(prog, abs - 1 - inst.arg0),
@@ -372,7 +356,8 @@ fn descriptorConstant(prog: Prog, ctx: Context, abs: usize) ?myc.AnyType {
     if (inst.op != .FIELD) return null;
     const data_i = abs - 1 - inst.arg0;
     const data_node = prog.nodes[data_i];
-    if (data_node != .i0 or data_node.i0.op != .DATA) return null;
+    if (data_node != .i0) return null;
+    if (data_node.i0.class != .SPECIAL or data_node.i0.payload.special != .DATA) return null;
     const idx = staticIndexValue(prog, abs - 1 - inst.arg1) orelse return null;
     const data_ty = ctx.data orelse return null;
     const fields = switch (data_ty) {
@@ -444,7 +429,10 @@ pub fn sizeOf(ty: Type) ?myc.Size {
     return switch (ty) {
         .Opaque, .Unknown, .Fractal => null,
         .Bit => 1,
-        .Type2 => 32,
+        // A Type2-typed node's value is the type descriptor its code names:
+        // Type2._Type2 (ROOT) is a 32-bit Type2, Type2.Array (SIZE_TYPE) is a
+        // full ArrayType descriptor. Mirrors myc.dyn's sizeOf.
+        .Type2 => |t2| t2.sizeOf(),
         .Array => |a| blk: {
             const elem_size = sizeOf(a.elem.*) orelse return null;
             break :blk elem_size * a.n;
@@ -541,7 +529,15 @@ fn failingNode(allocator: std.mem.Allocator, prog: Prog, ctx: Context, e: anyerr
 
 fn opName(node: myc.I) []const u8 {
     return switch (node) {
-        .i0 => |x| @tagName(x.op),
+        .i0 => |x| switch (x.class) {
+            .SPECIAL => switch (x.payload.special) {
+                .ZERO, .ONE, .ROOT, .DATA, .INPUT, .SELF, .SIZE_TYPE => @tagName(x.payload.special),
+                _ => "I0?",
+            },
+            .BITARRAY_LITERAL => "BITARRAY_LITERAL",
+            .SIZE_LITERAL => "SIZE_LITERAL",
+            _ => "I0?",
+        },
         .i1 => |x| @tagName(x.op),
         .i2 => |x| @tagName(x.op),
         .i3 => |x| @tagName(x.op),

@@ -228,34 +228,23 @@ pub const VM = struct {
         const node = rf.prog.nodes[i];
 
         const v: anyerror!Value = switch (node) {
-            .i0 => |inst| switch (inst.op) {
-                .ROOT => try self.immRoot(),
-                .SELF => if (self.cur_self) |s| s else error.NoSelfContext,
-                .INPUT => blk: {
-                    const arg_val = rf.args orelse return error.InvalidInputForLazy;
-                    break :blk try self.loadAnyValue(arg_val);
+            .i0 => |inst| switch (inst.class) {
+                .SPECIAL => switch (inst.payload.special) {
+                    .ROOT => try self.immRoot(),
+                    .SIZE_TYPE => try self.sizeTypeValue(),
+                    .SELF => if (self.cur_self) |s| s else error.NoSelfContext,
+                    .INPUT => blk: {
+                        const arg_val = rf.args orelse return error.InvalidInputForLazy;
+                        break :blk try self.loadAnyValue(arg_val);
+                    },
+                    .DATA => try self.loadAnyValue(rf.prog.data),
+                    .ZERO => try self.bitConst(0),
+                    .ONE => try self.bitConst(1),
+                    _ => error.InvalidI0Special,
                 },
-                .DATA => try self.loadAnyValue(rf.prog.data),
-                .ZERO => try self.bitConst(0),
-                .ONE => try self.bitConst(1),
-                .SIZE => unreachable,
-                .B4_0,
-                .B4_1,
-                .B4_2,
-                .B4_3,
-                .B4_4,
-                .B4_5,
-                .B4_6,
-                .B4_7,
-                .B4_8,
-                .B4_9,
-                .B4_10,
-                .B4_11,
-                .B4_12,
-                .B4_13,
-                .B4_14,
-                .B4_15,
-                => try self.opB4(inst),
+                .BITARRAY_LITERAL => try self.opBitArrayLiteral(inst.payload.bitarray),
+                .SIZE_LITERAL => try self.opSizeLiteral(inst.payload.size_literal),
+                _ => error.InvalidI0Class,
             },
             .i1 => |inst| switch (inst.op) {
                 .IDENTITY => try self.resolve(rf, i, inst.arg0, effects),
@@ -912,12 +901,47 @@ pub const VM = struct {
         return .{ ._type = arr._type, .data = buf };
     }
 
-    fn opB4(self: *VM, inst: anytype) !Value {
-        const v = myc.b4OpValue(inst.op);
-        const ty = try self.arrayType(try self.bitType(), 4);
-        const buf = try self.aa().alloc(u8, 1);
-        buf[0] = v;
+    /// opBitArrayLiteral evaluates a BITARRAY_LITERAL: an Array[Bit, n] whose
+    /// element i is payload bit i, n the position of the payload's first
+    /// (most significant) 1 bit. The all-zero payload encodes Array[Bit, 28]
+    /// holding 0.
+    fn opBitArrayLiteral(self: *VM, payload: u28) !Value {
+        const n: u32 = myc.bitArrayLen(payload);
+        const ty = try self.arrayType(try self.bitType(), @intCast(n));
+        const buf = try self.aa().alloc(u8, (n + 7) / 8);
+        @memset(buf, 0);
+        const data: u28 = myc.bitArrayData(payload);
+        for (0..n) |i| {
+            if ((data >> @intCast(i)) & 1 == 1) {
+                buf[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+            }
+        }
         return .{ ._type = try self.dyn(ty), .data = buf };
+    }
+
+    /// opSizeLiteral evaluates a SIZE_LITERAL: the payload zero-extended to a
+    /// 32-bit Size (Array[Bit, 32]), low bits first.
+    fn opSizeLiteral(self: *VM, payload: u28) !Value {
+        const ty = try self.arrayType(try self.bitType(), 32);
+        const buf = try self.aa().alloc(u8, 4);
+        const v: u32 = payload;
+        @memcpy(buf[0..4], std.mem.asBytes(&v));
+        return .{ ._type = try self.dyn(ty), .data = buf };
+    }
+
+    /// sizeTypeValue evaluates the SIZE_TYPE literal: the type of a Size,
+    /// which is Array[Bit, 32]. The value is the type descriptor itself — the
+    /// packed types.Array blob ({ elem: AnyType, len: u32 }), the same layout
+    /// arrayType() posts — and its own type is Type2.Array, the type of an
+    /// ArrayType. Mirrors ROOT, which evaluates to Type2 typed by
+    /// Type2._Type2.
+    fn sizeTypeValue(self: *VM) !Value {
+        const elem = try self.bitType();
+        const buf = try self.aa().alloc(u8, AT_BYTES + 4);
+        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
+        const len: u32 = 32;
+        @memcpy(buf[AT_BYTES..][0..4], std.mem.asBytes(&len));
+        return Value{ ._type = .{ .type2 = myc.Type2.Array }, .data = buf };
     }
 
     fn opSetField(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {

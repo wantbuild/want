@@ -1507,8 +1507,8 @@ const Gen = struct {
     /// DATA opcode node rather than sharing one: bodies larger than 255 nodes
     /// would otherwise reference a shared DATA node from beyond the ISA's
     /// 8-bit relative operand range. The constant list is growable; the field
-    /// index is a u32 (indexConst builds it from B4 nibbles), so any index
-    /// fits.
+    /// index is a u32 (indexConst emits it as a size literal, or a concat
+    /// chain of 4-bit literals), so any index fits.
     fn addConst(self: *Gen, bytes: []const u8, ty: myc.AnyType) !myc.ProgBuilder.Node {
         const owned = try std.heap.page_allocator.alloc(u8, bytes.len);
         @memcpy(owned, bytes);
@@ -1574,7 +1574,7 @@ const Gen = struct {
         // Constant fields are bit-packed into the data product, matching the
         // VM's bit-sliced FIELD reads (opField/sliceBits slice a Product at
         // bit offsets). Byte-aligned constants coincide with bit-packing; a
-        // non-byte-aligned constant (a B4 nibble or single-bit literal) does
+        // non-byte-aligned constant (a narrow 4-bit or single-bit value) does
         // not, so pack by bit size.
         const sizes = try std.heap.page_allocator.alloc(myc.Size, n);
         var total_bits: myc.Size = 0;
@@ -1733,7 +1733,7 @@ fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, data: myc.AnyVa
 fn bodyEmitsSelf(prog: vm.Prog) bool {
     for (prog.nodes) |node| {
         switch (node) {
-            .i0 => |inst| if (inst.op == .SELF) return true,
+            .i0 => |inst| if (inst.class == .SPECIAL and inst.payload.special == .SELF) return true,
             else => {},
         }
     }
