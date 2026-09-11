@@ -131,7 +131,10 @@ fn writeAbsoluteFile(io: std.Io, path: []const u8, contents: []const u8) !void {
 }
 
 fn mountTmpfsRoot(root: []const u8) !void {
-    try mountRaw("tmpfs", root, "tmpfs", 0, "size=10m");
+    // The root tmpfs also serves as the destination for a "/" snapshot mount
+    // (a container whose root filesystem is seeded directly), so it must be
+    // large enough for an unpacked rootfs, not just ephemeral state.
+    try mountRaw("tmpfs", root, "tmpfs", 0, "size=256m");
     try mountRaw(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, null);
 }
 
@@ -260,9 +263,16 @@ fn seedSeededMounts(io: std.Io, mounts: []const config.MountConfig) !void {
     for (mounts) |mc| {
         switch (mc.src) {
             .seeded => |fd| {
-                try std.Io.Dir.cwd().createDirPath(io, mc.dst);
-                try mountRaw("tmpfs", mc.dst, "tmpfs", 0, "size=100m,mode=755");
-                try copyTreeFromFd(@intCast(fd), mc.dst);
+                if (std.mem.eql(u8, mc.dst, "/")) {
+                    // A "/" snapshot seeds the container root itself, which is
+                    // already a tmpfs (mountTmpfsRoot); copy straight into it
+                    // rather than stacking a second tmpfs over the root.
+                    try copyTreeFromFd(@intCast(fd), "/");
+                } else {
+                    try std.Io.Dir.cwd().createDirPath(io, mc.dst);
+                    try mountRaw("tmpfs", mc.dst, "tmpfs", 0, "size=100m,mode=755");
+                    try copyTreeFromFd(@intCast(fd), mc.dst);
+                }
                 // The donor directory's contents have been copied; close it so
                 // the payload never inherits a handle into the host staging dir.
                 closeFd(@intCast(fd));
@@ -306,9 +316,34 @@ fn copyDirContentsFromFd(fd: i32, dst: []const u8) !void {
                 const mode = try fstatMode(src_fd);
                 try checkSyscall(linux.fchmod(out_fd, mode & 0o7777));
             },
-            else => {}, // symlinks and other special files are skipped.
+            linux.DT.LNK => {
+                // Recreate symlinks so the seeded root (e.g. /bin -> usr/bin,
+                // /lib64 -> usr/lib64) resolves, otherwise the payload's ELF
+                // interpreter and shared libraries are unreachable.
+                const target = try readLinkAtFd(fd, name);
+                defer std.heap.page_allocator.free(target);
+                try symlinkAtRaw(target, dst_path);
+            },
+            else => {}, // other special files are skipped.
         }
     }
+}
+
+fn readLinkAtFd(fd: i32, name: []const u8) ![]u8 {
+    const z = try std.heap.page_allocator.dupeSentinel(u8, name, 0);
+    defer std.heap.page_allocator.free(z);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = linux.readlinkat(fd, z.ptr, &buf, buf.len);
+    try checkSyscall(n);
+    return std.heap.page_allocator.dupe(u8, buf[0..@intCast(n)]);
+}
+
+fn symlinkAtRaw(target: []const u8, dst_path: []const u8) !void {
+    const target_z = try std.heap.page_allocator.dupeSentinel(u8, target, 0);
+    defer std.heap.page_allocator.free(target_z);
+    const dst_z = try std.heap.page_allocator.dupeSentinel(u8, dst_path, 0);
+    defer std.heap.page_allocator.free(dst_z);
+    try checkSyscall(linux.symlinkat(target_z.ptr, linux.AT.FDCWD, dst_z.ptr));
 }
 
 const DirIter = struct {
@@ -382,7 +417,7 @@ fn fstatMode(fd: i32) !u16 {
 }
 
 fn mkdirPathRaw(path: []const u8) !void {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var buf: [std.fs.max_path_bytes]u8 = @splat(0);
     var len: usize = 0;
     var it = std.mem.splitScalar(u8, path, '/');
     while (it.next()) |part| {

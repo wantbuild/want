@@ -22,11 +22,12 @@
 }))
 
 /// Input is how a process's stdin is wired, matching CSpawnTask.Input: closed,
-/// attached to a port, or connected to a port.
+/// attached to a port, connected to a port, or an open empty (/dev/null) stream.
 (def Input (Sum {
     closed : Unit,
     attach : (Port Empty Empty),
     port   : (Port Empty Empty),
+    null   : Unit,
 }))
 
 /// Output is how a process's stdout/stderr is captured, matching
@@ -103,6 +104,12 @@
 /// stdinClosed closes the process's stdin.
 (def stdinClosed \{} Input {
     (#typed Input {0 : {}})
+})
+
+/// stdinNull gives the process an open, empty (/dev/null) stdin, for runtimes
+/// that require standard descriptors to be open rather than closed.
+(def stdinNull \{} Input {
+    (#typed Input {3 : {}})
 })
 
 /// outputClosed closes a process output stream.

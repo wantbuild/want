@@ -14,6 +14,9 @@ pub const FDConfig = union(enum) {
     host: i32,
     closed,
     file: std.Io.File,
+    /// empty is an open, empty stream (/dev/null), for runtimes that require
+    /// standard descriptors to be open rather than closed.
+    empty,
 };
 
 pub const SpawnConfig = struct {
@@ -91,6 +94,9 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         const slot: i32 = @intCast(i);
         const keep: i32 = switch (fd_cfg) {
             .closed => continue,
+            // std.process.spawn has already placed /dev/null at the stdio
+            // slot (0/1/2) for a null stream; keep that fd.
+            .empty => slot,
             // Slots 0/1/2: std.process.spawn places the value at fileno `slot`.
             // Slots >=3: no remap; the fd survives at its host number.
             .host => |n| if (i < 3) slot else n,
@@ -168,6 +174,7 @@ fn fdConfigToStdIo(fds: []const FDConfig, slot: usize) std.process.SpawnOptions.
         else
             .{ .file = .{ .handle = n, .flags = .{ .nonblocking = false } } },
         .closed => .close,
+        .empty => .ignore,
         .file => |f| .{ .file = f },
     };
 }

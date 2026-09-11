@@ -125,6 +125,7 @@ pub const Executor = struct {
         // fds[0]/[1]/[2] of the positional fd table handed to spawn().
         const stdin_fd: spawn_mod.FDConfig = switch (task.stdin) {
             .closed => .closed,
+            .empty => .empty,
             .attach => |p| blk: {
                 const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
@@ -146,11 +147,11 @@ pub const Executor = struct {
             .closed => .closed,
             .log => .{ .file = jc.job.openLog("stdout").file_writer.file },
             .port => |p| blk: {
-                // For now, stdout ports map to the job stdout log until real
-                // stdout port plumbing exists.
                 const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
-                _ = port;
-                break :blk .{ .file = jc.job.openLog("stdout").file_writer.file };
+                break :blk switch (port) {
+                    .stdout => |f| .{ .file = f },
+                    else => .{ .file = jc.job.openLog("stdout").file_writer.file },
+                };
             },
         };
         try fds.append(alloc, stdout_fd);
@@ -159,11 +160,11 @@ pub const Executor = struct {
             .closed => .closed,
             .log => .{ .file = jc.job.openLog("stderr").file_writer.file },
             .port => |p| blk: {
-                // For now, stderr ports map to the job stderr log until real
-                // stderr port plumbing exists.
                 const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
-                _ = port;
-                break :blk .{ .file = jc.job.openLog("stderr").file_writer.file };
+                break :blk switch (port) {
+                    .stderr => |f| .{ .file = f },
+                    else => .{ .file = jc.job.openLog("stderr").file_writer.file },
+                };
             },
         };
         try fds.append(alloc, stderr_fd);
@@ -250,6 +251,8 @@ pub const CSpawnTask = struct {
         closed,
         attach: sys.System.MycPort,
         port: sys.System.MycPort,
+        /// empty is an open empty stream like /dev/null
+        empty,
     };
     pub const Output = union(enum) {
         closed,

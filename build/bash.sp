@@ -16,7 +16,7 @@
     (let rootfs (docker.rootfs ctx img))
     (let res (linux.run ctx (#typed linux.CSpec {
         init   : (build.fileAt ctx rootfs "/usr/bin/bash"),
-        args   : ["/usr/bin/bash"],
+        args   : ["/usr/bin/bash", "-c", "echo hello from the debian container"],
         env    : [
             "PATH=/usr/bin:/usr/local/sbin",
             "SHELL=/usr/bin/bash",

@@ -24,6 +24,10 @@ fn generateSporeStdLib(b: *std.Build) ![]const u8 {
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
+        // The embedded JSON depends on these files' contents; register them so
+        // the configure phase re-runs (and the embedded stdlib regenerates)
+        // when a .sp file changes, without a manual cache wipe.
+        b.dependOnFileContents(b.path(b.pathJoin(&.{ "src/spore/stdlib", entry.path })));
         const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
         const path = try b.allocator.dupe(u8, entry.path);
         try list.append(b.allocator, .{ .path = path, .data = data });
@@ -64,6 +68,8 @@ fn generateWantStdLib(b: *std.Build) ![]const u8 {
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
+        // See generateSporeStdLib for why this dependency is registered.
+        b.dependOnFileContents(b.path(b.pathJoin(&.{ "stdlib", entry.path })));
         const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
         const path = try b.allocator.dupe(u8, entry.path);
         try list.append(b.allocator, .{ .path = path, .data = data });

@@ -204,6 +204,12 @@ pub const Executor = struct {
         var w = wantfs.Writer.init(jc.allocator, jc.io, jc.store.wo());
         defer w.deinit();
 
+        // Emit the layout directory entries first so materialize creates the
+        // parent directories before the blobs below (paths are in strictly
+        // increasing byte order: blobs < blobs/sha256 < blobs/sha256/<hex>).
+        try w.startFile("blobs", 0o040000 | 0o755);
+        try w.startFile("blobs/sha256", 0o040000 | 0o755);
+
         var path_buf: [128]u8 = undefined;
         for (blobs.items) |blob| {
             const path = try std.fmt.bufPrint(&path_buf, "blobs/sha256/{s}", .{blob.hex[0..]});

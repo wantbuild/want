@@ -377,8 +377,9 @@ test "download.oci_image pulls a container image from a mock registry" {
     const manifest_size = descriptor.get("size").?.integer;
 
     // Exactly the manifest, config, and one layer blob, plus both metadata
-    // files: five entries in the layout tree.
-    try std.testing.expectEqual(@as(usize, 5), files.items.len);
+    // files and the two layout directories (blobs, blobs/sha256): seven
+    // entries in the layout tree.
+    try std.testing.expectEqual(@as(usize, 7), files.items.len);
 
     // Every blob lives at blobs/sha256/<hex> and its content hashes to that
     // path, and the descriptor's manifest blob matches what was served.

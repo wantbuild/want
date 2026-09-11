@@ -133,11 +133,63 @@ pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void
 pub fn importDir(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir) !Root {
     var writer = Writer.init(alloc, io, wo);
     defer writer.deinit();
-    try importDirInto(io, alloc, &writer, dir, "");
+
+    // Collect every entry (full path, kind, mode) with a recursive walk, then
+    // emit in byte-sorted order. A depth-first walk cannot be reused directly:
+    // it emits a directory's descendants immediately after the directory, which
+    // is not byte order when one sibling name is a prefix of another (e.g.
+    // "bash" vs "bash-completion", since "-" < "/"), while the wire format
+    // requires strictly increasing byte order.
+    var entries = std.ArrayList(PathEntry).empty;
+    defer entries.deinit(alloc);
+    try collectPathEntries(io, alloc, dir, "", &entries);
+
+    std.mem.sort(PathEntry, entries.items, {}, lessPathEntry);
+
+    for (entries.items) |e| {
+        defer alloc.free(e.path);
+        switch (e.kind) {
+            .directory => {
+                try writer.startFile(e.path, 0o040000 | (e.mode & 0o7777));
+            },
+            .file => {
+                try writer.startFile(e.path, 0o100000 | (e.mode & 0o7777));
+                var f = try dir.openFile(io, e.path, .{});
+                defer f.close(io);
+                const buf = try std.heap.page_allocator.alloc(u8, stores.MAX_BLOB_SIZE);
+                defer std.heap.page_allocator.free(buf);
+                var offset: u64 = 0;
+                while (true) {
+                    const n = try f.readPositionalAll(io, buf, offset);
+                    if (n == 0) break;
+                    try writer.appendData(buf[0..n]);
+                    offset += n;
+                }
+            },
+            .sym_link => {
+                try writer.startFile(e.path, 0o120000 | (e.mode & 0o7777));
+                var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const n = try dir.readLink(io, e.path, &buf);
+                try writer.appendData(buf[0..n]);
+            },
+            else => {},
+        }
+    }
+
     return try writer.flush();
 }
 
-fn importDirInto(io: std.Io, alloc: std.mem.Allocator, writer: *Writer, dir: std.Io.Dir, prefix: []const u8) !void {
+const PathEntry = struct {
+    path: []const u8,
+    kind: std.Io.File.Kind,
+    mode: std.posix.mode_t,
+};
+
+fn lessPathEntry(_: void, a: PathEntry, b: PathEntry) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+fn collectPathEntries(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, prefix: []const u8, out: *std.ArrayList(PathEntry)) !void {
     var names = std.ArrayList([]const u8).empty;
     defer names.deinit(alloc);
 
@@ -148,45 +200,23 @@ fn importDirInto(io: std.Io, alloc: std.mem.Allocator, writer: *Writer, dir: std
         try names.append(alloc, name);
     }
 
-    std.mem.sort([]const u8, names.items, {}, lessThanPath);
-
     for (names.items) |name| {
         defer alloc.free(name);
-        const sub_path = try std.fs.path.join(alloc, &.{ prefix, name });
-        defer alloc.free(sub_path);
+        const path = try std.fs.path.join(alloc, &.{ prefix, name });
+        errdefer alloc.free(path);
 
         const st = try dir.statFile(io, name, .{ .follow_symlinks = false });
         switch (st.kind) {
             .directory => {
-                try writer.startFile(sub_path, 0o040000 | (st.permissions.toMode() & 0o7777));
+                try out.append(alloc, .{ .path = path, .kind = st.kind, .mode = st.permissions.toMode() });
                 var sub_dir = try dir.openDir(io, name, .{ .iterate = true });
                 defer sub_dir.close(io);
-                try importDirInto(io, alloc, writer, sub_dir, sub_path);
+                try collectPathEntries(io, alloc, sub_dir, path, out);
             },
-            .file => {
-                try writer.startFile(sub_path, 0o100000 | (st.permissions.toMode() & 0o7777));
-                var f = try dir.openFile(io, name, .{});
-                defer f.close(io);
-                var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-                var offset: u64 = 0;
-                while (true) {
-                    const n = try f.readPositionalAll(io, &buf, offset);
-                    if (n == 0) break;
-                    try writer.appendData(buf[0..n]);
-                    offset += n;
-                }
+            .file, .sym_link => {
+                try out.append(alloc, .{ .path = path, .kind = st.kind, .mode = st.permissions.toMode() });
             },
-            .sym_link => {
-                try writer.startFile(sub_path, 0o120000 | (st.permissions.toMode() & 0o7777));
-                var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                const n = try dir.readLink(io, name, &buf);
-                try writer.appendData(buf[0..n]);
-            },
-            else => {},
+            else => alloc.free(path),
         }
     }
-}
-
-fn lessThanPath(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }

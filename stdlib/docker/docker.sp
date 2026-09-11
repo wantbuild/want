@@ -24,19 +24,20 @@
 })
 
 /// rootfs materializes the root filesystem of a pulled image by unpacking its
-/// OCI layout inside a fresh container: umoci unpacks /image:latest into the
-/// writable /out mount, which is captured back as a wantfs tree.
+/// OCI layout inside a fresh container: umoci raw-unpacks /image:latest into
+/// the writable /out mount, which is captured back as a wantfs tree.
 (def rootfs \{ctx : build.Ctx, img : build.FS} build.FS {
     (let {umi : (umoci ctx)}
         (let {res : (linux.run ctx (#typed linux.CSpec {
             init   : umi,
-            args   : ["umoci", "unpack", "--rootless", "--image", "/image:latest", "/out"],
+            args   : ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"],
             env    : ["PATH=/usr/bin"],
             wd     : "/",
             mounts : [(linux.mount "/image" (linux.snapshot img)),
                       (linux.mount "/out" (linux.output)),
-                      (linux.mount "/proc" (linux.procfs))],
-            stdin  : (linux.stdinClosed),
+                      (linux.mount "/proc" (linux.procfs)),
+                      (linux.mount "/dev" (linux.emptyDir))],
+            stdin  : (linux.stdinNull),
             stdout : (linux.outputLog),
             stderr : (linux.outputLog),
         }))}
