@@ -140,7 +140,7 @@ pub const System = struct {
 
     // spawn spawns a root job and immediately returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
-        try zigcelium.sync(Task, self.io, ro, self.fsstore.rw().wo(), task);
+        try zigcelium.sync(Task, self.io, self.alloc, ro, self.fsstore.rw().wo(), task);
         return _spawn(self, null, self.fsstore.rw().ro(), task);
     }
 

@@ -151,6 +151,23 @@ pub fn marshal(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshal(
     };
 }
 
+/// sliceElem extracts the `i`th element from a bit-packed list blob: `bits`
+/// bits starting at `i * bits`, LSB-first, matching values.List(T).init.
+fn sliceElem(comptime MT: type, blob: []const u8, i: usize) MT {
+    const bits = @bitSizeOf(MT);
+    const n_bytes = (bits + 7) / 8;
+    var elem: MT = undefined;
+    const eb: *[n_bytes]u8 = @ptrCast(&elem);
+    @memset(eb, 0);
+    for (0..bits) |j| {
+        const g = i * bits + j;
+        if ((blob[g / 8] >> @intCast(g % 8)) & 1 == 1) {
+            eb[j / 8] |= @as(u8, 1) << @intCast(j % 8);
+        }
+    }
+    return elem;
+}
+
 /// unmarshal converts a Mycelium value `x` of type `typeOfMarshal(T)` back
 /// into a Zig value of type `T`. Heap-allocated results (strings, lists,
 /// referenced values) are allocated from `allocator`.
@@ -202,18 +219,16 @@ pub fn unmarshal(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro:
             }
             const Child = ptr_info.child;
             const MT = comptime typeOfMarshal(Child);
-            const bit_size = @bitSizeOf(MT);
-            const byte_size = (bit_size + 7) / 8;
-            const blob = try allocator.alloc(u8, x.len * byte_size);
+            const bits = @bitSizeOf(MT);
+            const blob_len = (x.len * bits + 7) / 8;
+            const blob = try allocator.alloc(u8, blob_len);
             defer allocator.free(blob);
             const n = try ro.get(io, x.ref.cid, blob);
-            if (n != x.len * byte_size) return error.InvalidLoadSize;
+            if (n != blob_len) return error.InvalidLoadSize;
             const out = try allocator.alloc(Child, x.len);
             errdefer allocator.free(out);
             for (0..x.len) |i| {
-                var elem: MT = undefined;
-                @memcpy(std.mem.asBytes(&elem)[0..byte_size], blob[i * byte_size ..][0..byte_size]);
-                out[i] = try unmarshal(Child, allocator, io, ro, elem);
+                out[i] = try unmarshal(Child, allocator, io, ro, sliceElem(MT, blob, i));
             }
             break :blk out;
         },
@@ -240,22 +255,19 @@ fn marshalString(io: std.Io, wo: stores.WO, str: []const u8) !values.String {
     return .{ .ref = .{ .cid = cid }, .len = @intCast(str.len) };
 }
 
-/// marshalList marshals each element of `xs` via `marshal` and appends the
-/// results to a contiguous byte blob, returning a `List` referring to it.
+/// marshalList marshals each element of `xs` via `marshal` and builds the
+/// list with mycelium's own `List(T).init`, so the blob layout (elements
+/// bit-packed back-to-back) is the canonical mycelium layout rather than a
+/// zigcelium-specific one.
 fn marshalList(comptime T: type, io: std.Io, wo: stores.WO, xs: []const T) !values.List(typeOfMarshal(T)) {
     const MT = comptime typeOfMarshal(T);
     if (xs.len > std.math.maxInt(u32)) return error.ListTooLong;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(std.heap.page_allocator);
-    const bit_size = @bitSizeOf(MT);
-    const byte_size = (bit_size + 7) / 8;
-    try buf.ensureTotalCapacity(std.heap.page_allocator, xs.len * byte_size);
-    for (xs) |x| {
-        var m = try marshal(T, io, wo, x);
-        buf.appendSliceAssumeCapacity(std.mem.asBytes(&m)[0..byte_size]);
+    const ms = try std.heap.page_allocator.alloc(MT, xs.len);
+    defer std.heap.page_allocator.free(ms);
+    for (xs, 0..) |x, i| {
+        ms[i] = try marshal(T, io, wo, x);
     }
-    const cid = try wo.post(io, buf.items);
-    return .{ .ref = .{ .cid = cid }, .len = @intCast(xs.len) };
+    return try values.List(MT).init(io, wo, ms);
 }
 
 // ---------------------------------------------------------------------------
@@ -357,9 +369,14 @@ fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.Any
         return myc.AnyType.init(myc.ProcType, io, wo, .{ .in = in_at, .out = out_at });
     }
     // Leaf kinds (AnyValue, AnyType, AnyProg, Prog, Port, ...): their mtype
-    // chains have no recursive comptime descriptor computation, so the
-    // comptime fallback is fast and identical by construction.
-    return myc.AnyType.comptimeInit(T);
+    // (method or constant) gives the canonical dyn.Type, which we post via
+    // initDyn.
+    if (comptime !@hasDecl(T, "mtype")) return error.UnknownType;
+    const dt: myc.dyn.Type = if (comptime @typeInfo(@TypeOf(T.mtype)) == .@"fn")
+        try T.mtype(io, wo)
+    else
+        @as(myc.dyn.Type, T.mtype);
+    return myc.AnyType.initDyn(io, wo, dt);
 }
 
 /// deriveSumProduct posts a Sum(n)/Product(n) descriptor whose fields are the
@@ -428,12 +445,15 @@ pub fn assertType(x: type) type {
     return x;
 }
 
-/// sync marshals `value` into `dst` and then copies every blob it depends
-/// on from `src` into `dst`, so that the marshaled value can be posted to
-/// `dst` without dangling references.
-pub fn sync(comptime T: type, io: std.Io, src: stores.RO, dst: stores.WO, value: T) !void {
-    const mx = try marshal(T, io, dst, value);
-    try myc.sync(typeOfMarshal(T), io, src, dst, mx);
+/// sync marshals `value` into a temporary store so the value's blob
+/// references are findable alongside those already in `src`, then copies
+/// every referenced blob from either source into `dst`.
+pub fn sync(comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: T) !void {
+    var tmp = stores.Mem.init(alloc);
+    defer tmp.deinit();
+    const mx = try marshal(T, io, tmp.wo(), value);
+    const chain = [_]stores.RO{ src, tmp.ro() };
+    try myc.sync(typeOfMarshal(T), io, alloc, stores.unionRO(&chain[0..]), dst, mx);
 }
 
 /// makeAnyValue marshals `value` into a Mycelium value and wraps it in an

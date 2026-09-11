@@ -18,6 +18,8 @@ pub const ANY_PROG_BITS = REF_BITS + SIZE_BITS;
 pub const ANY_TYPE_BITS = REF_BITS + SIZE_BITS;
 pub const ANY_VALUE_BITS = REF_BITS + ANY_TYPE_BITS;
 
+pub const ANY_VALUE_BYTES = ANY_VALUE_BITS / 8;
+
 pub const BIT_TYPE_BITS = 0;
 pub const ARRAY_TYPE_BITS = ANY_TYPE_BITS + SIZE_BITS;
 pub const REF_TYPE_BITS = ANY_TYPE_BITS;
@@ -31,30 +33,30 @@ pub const LIST_TYPE_BITS = ANY_TYPE_BITS;
 pub const LAZY_TYPE_BITS = ANY_TYPE_BITS;
 pub const PROC_TYPE_BITS = 2 * ANY_TYPE_BITS;
 pub const PORT_TYPE_BITS = 2 * ANY_TYPE_BITS;
-pub const FRACTAL_TYPE_BITS = ANY_TYPE_BITS;
+pub const TREE_TYPE_BITS = ANY_TYPE_BITS;
+pub const DISTINCT_TYPE_BITS = ANY_VALUE_BITS + ANY_TYPE_BITS;
+pub const ANY_PROG_TYPE_BITS = 0;
 pub const ANY_TYPE_TYPE_BITS = 0;
 pub const ANY_VALUE_TYPE_BITS = 0;
-pub const ANY_PROG_TYPE_BITS = 0;
 
 const std = @import("std");
 const stores = @import("stores");
 const types = @import("types.zig");
 const values = @import("values.zig");
 const isa = @import("isa.zig");
+const type2 = @import("type2.zig");
 
 pub const CID = stores.CID;
 pub const RO = stores.RO;
 pub const RW = stores.RW;
 pub const WO = stores.WO;
 
-pub const Type2 = types.Type2;
-pub const TypeCode = types.TypeCode;
-pub const Size = types.Size;
+pub const Type2 = type2.Type2;
+pub const TypeCode = type2.TypeCode;
 
 pub const BitType = types.Bit;
 pub const ArrayType = types.Array;
 pub const RefType = types.Ref;
-pub const ProgType = types.Prog;
 pub const SumType = types.Sum;
 pub const ProductType = types.Product;
 pub const ListType = types.List;
@@ -67,7 +69,6 @@ pub const Bit = values.Bit;
 pub const Array = values.Array;
 pub const Ref = values.Ref;
 pub const Sum = values.Sum;
-pub const Productd = values.Product;
 pub const List = values.List;
 pub const Lazy = values.Lazy;
 pub const Proc = values.Proc;
@@ -85,17 +86,27 @@ pub const sync = values.sync_value;
 pub const String = values.String;
 pub const Byte = values.Byte;
 pub const Unit = values.Unit;
+pub const Opaque = values.Opaque;
 pub const ProgBuilder = isa.ProgBuilder;
 pub const Builder = isa.Builder;
 pub const I = isa.I;
 pub const I0 = isa.I0;
 pub const b4OpValue = isa.b4OpValue;
 
+/// Size is the bit width of a typed value, measured in bits (not bytes).
+/// It is a 32-bit unsigned integer: no mycelium value or composite is wider.
+pub const Size = u32;
+
 pub const dyn = @import("dyn.zig");
+pub const DynValue = dyn.Value;
+pub const DynType = dyn.Type;
+pub const ManagedType = dyn.ManType;
+pub const ManagedValue = dyn.ManValue;
+
 pub const print = @import("print.zig");
 
 pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
-    const av_size = @bitSizeOf(AnyValue) / 8;
+    const av_size = ANY_VALUE_BYTES;
     const total = av_size + nodes.len * @sizeOf(u32);
     var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
     @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
@@ -128,6 +139,6 @@ test {
     // Force semantic analysis of dyn.Type / dyn.Value method bodies
     // (functions are otherwise analyzed lazily only when called).
     const dyn_mod = @import("dyn.zig");
-    std.testing.refAllDecls(dyn_mod.HeapType);
-    std.testing.refAllDecls(dyn_mod.HeapValue);
+    std.testing.refAllDecls(dyn_mod.ManType);
+    std.testing.refAllDecls(dyn_mod.ManValue);
 }

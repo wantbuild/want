@@ -260,7 +260,7 @@ test "spore.compile Task syncs across stores" {
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
 
-    try zigcelium.sync(sys.Task, std.testing.io, src.ro(), dst.wo(), stask);
+    try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
     var cids = [_]stores.CID{root.idx.entries.ref.cid};
     try std.testing.expect(try dst.ro().exists(std.testing.io, &cids));
@@ -434,7 +434,7 @@ test "spore.eval Task syncs a directory tree across stores" {
     const av = try zigcelium.makeAnyValue(Task, std.testing.io, src.wo(), task);
     const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
 
-    try zigcelium.sync(sys.Task, std.testing.io, src.ro(), dst.wo(), stask);
+    try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
     const mentries = try zigcelium.unmarshal([]wantfs.MEntry, alloc, std.testing.io, src.ro(), root.idx.entries);
     defer alloc.free(mentries);
@@ -660,4 +660,76 @@ test "spore.run reads a regular input parameter" {
     defer tmp.cleanup();
     // id(a) returns its B8 parameter, so run's call id(5) yields 5 as u8.
     try runSnippet.run(tmp, "(main f)\n(def id \\{a: B8} B8 {a})\n(def f \\{} AnyValue {(id 5)})\n", u8, @as(u8, 5));
+}
+
+// failingImport is a ModuleImporter that rejects every import: the tests
+// using it compile single-file programs with no imports, so an import
+// reaching the importer is a bug.
+fn failingImport(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!spore.Module {
+    _ = data;
+    _ = io;
+    _ = wo;
+    _ = pkgpath;
+    return error.UnexpectedImport;
+}
+
+const failing_importer = spore.ModuleImporter{ .data = undefined, .func = failingImport };
+
+test "mvm.apply runs a proc synced from a foreign store" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+    const rw = system.fsstore.rw();
+
+    // Compile a proc that returns a list of strings into a foreign store: the
+    // prog blob and its data section (the string constants) exist only there.
+    // If sync fails to carry them over, the job cannot build the list.
+    var src = stores.Mem.init(alloc);
+    defer src.deinit();
+
+    var diags = spore.Diagnostics.init(alloc);
+    defer diags.deinit();
+    var compiler = spore.Compiler.init(alloc, spore.preamble, failing_importer);
+    defer compiler.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents = "(def m \\{} AnyValue {(#list [\"ab\", \"cd\"])})\n" }};
+    const mod = try compiler.compile(std.testing.io, src.wo(), src.ro(), files[0..], &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const entries = try zigcelium.unmarshal([]spore.NSEntry, alloc, std.testing.io, src.ro(), mod.ns);
+    defer alloc.free(entries);
+    var found: ?myc.AnyValue = null;
+    for (entries) |e| {
+        const key = try zigcelium.unmarshal([]u8, alloc, std.testing.io, src.ro(), e.key);
+        defer alloc.free(key);
+        if (std.mem.eql(u8, key, "m")) found = e.value;
+    }
+    const proc_value = found orelse return error.SymbolNotFound;
+    const proc = try myc.load(myc.Proc(anyopaque, anyopaque), std.testing.io, src.ro(), .{ .cid = proc_value.ref.cid });
+
+    const apply_task = mvm.ApplyTask{
+        .main = proc,
+        .ns = try zigcelium.marshal([]mvm.NSEntry, std.testing.io, src.wo(), &.{}),
+    };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "mvm.apply"),
+        .input = try zigcelium.makeAnyValue(mvm.ApplyTask, std.testing.io, src.wo(), apply_task),
+    };
+
+    const spawned = try system.spawn(src.ro(), stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const strs = try zigcelium.unwrapAnyValue([]const []const u8, std.testing.io, alloc, rw.ro(), got);
+    defer alloc.free(strs);
+    try std.testing.expectEqual(@as(usize, 2), strs.len);
+    try std.testing.expectEqualStrings("ab", strs[0]);
+    try std.testing.expectEqualStrings("cd", strs[1]);
 }

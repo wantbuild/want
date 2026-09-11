@@ -47,7 +47,7 @@ pub fn Cached(comptime Slow: type) type {
             return n;
         }
 
-        pub fn exists(self: *Self, io: std.Io, cids: []stores.CID) anyerror!bool {
+        pub fn exists(self: *Self, io: std.Io, cids: []const stores.CID) anyerror!bool {
             {
                 self.lock.lockUncancelable(io);
                 defer self.lock.unlock(io);
@@ -82,7 +82,7 @@ pub fn Cached(comptime Slow: type) type {
             return self.post(io, data);
         }
 
-        fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []stores.CID) anyerror!bool {
+        fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
             const self: *Self = @ptrCast(@alignCast(ptr));
             return self.exists(io, cids);
         }

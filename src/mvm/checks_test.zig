@@ -339,7 +339,8 @@ test "analyze resolves ANYVALUE_UNWRAP's static type from the DATA constant" {
     const ro = mem.ro();
 
     // A (Port Empty Empty) descriptor, packed as the DATA product's field 0.
-    const port_ty = try myc.AnyType.init(myc.Port(void, void), io, wo, myc.Port(void, void){ .token = 0xCAFE });
+    const port_mtype = try myc.Port(void, void).mtype(io, wo);
+    const port_ty = try myc.AnyType.initDyn(io, wo, port_mtype);
     const tight = comptime (@bitSizeOf(myc.AnyType) + 7) / 8;
     const blob = try std.testing.allocator.alloc(u8, tight);
     defer std.testing.allocator.free(blob);

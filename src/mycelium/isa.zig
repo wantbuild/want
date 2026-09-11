@@ -126,6 +126,12 @@ pub const I2 = packed struct(u30) {
         /// loads the runtime value in x, which must have type T.
         /// all the possible values stored in an AnyType have a type, which is a Type2.
         ANYTYPE_UNWRAP,
+
+        // TODO: Add Lazy
+        // LAZY (Out: Type, prog: AnyProg) -> Lazy[Out]
+        // Lazy analyzes the prog to make sure it is valid to be used
+        // in a Lazy that computes Outs.
+        // If it is valid, then a Lazy value is returned.
     },
     arg0: u8,
     arg1: u8,
@@ -133,7 +139,10 @@ pub const I2 = packed struct(u30) {
 
 pub const I3 = packed struct(u30) {
     op: enum(u6) {
-        /// proc (input_type, output_type, anyprog)
+        /// PROC (In: Type, Out: Type, x: AnyProg) -> Proc[In, Out]
+        /// PROC returns a new procedure after checking that x is valid
+        /// for In and Out.
+        /// In and Out must be compile time known.  They are not passed as AnyTypes
         PROC = 0,
         /// SECTION (a: Array[T, n], static beg: Size, static end: Size) -> Array[T, end-beg]
         /// beg and end must be statically-known constants, since the
@@ -606,7 +615,7 @@ pub fn Builder(comptime cap: usize) type {
         /// this works at comptime when `s` is a comptime-capable store such as
         /// `stores.Null`.
         pub fn flush(self: *@This(), io: std.Io, s: myc.WO, prog_data: myc.AnyValue) !myc.AnyProg {
-            const av_size = @bitSizeOf(myc.AnyValue) / 8;
+            const av_size = myc.ANY_VALUE_BYTES;
             const n: usize = self.n;
             const total = av_size + n * @sizeOf(u32);
             var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;

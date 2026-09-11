@@ -151,10 +151,10 @@ test "a single-argument main's in is the argument's type, not a Product" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 
-    var ht = try myc.dyn.HeapType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
+    var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
     defer ht.deinit();
     const in_at = ht.x.proc.in;
-    var in_ht = try myc.dyn.HeapType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
+    var in_ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
     defer in_ht.deinit();
     // The in must be B32 (Array[Bit, 32]) directly — not Product[B32].
     try std.testing.expect(in_ht.x == .array);
@@ -862,11 +862,10 @@ test "a call argument whose static type disagrees with the callee's declared par
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-// g declares a 3-parameter input Product[B8, B8, B16], but f's call passes
+    // g declares a 3-parameter input Product[B8, B8, B16], but f's call passes
     // three B8 cells: the strict descriptor-driven matching rejects the last
     // argument's static type (B8 vs the declared B16) at compile time.
-    _ = try compileSource(&d.store, &d.diags,
-        "(def g \\{a: B8, b: B8, c: B16} B8 {a})\n" ++
+    _ = try compileSource(&d.store, &d.diags, "(def g \\{a: B8, b: B8, c: B16} B8 {a})\n" ++
         "(def f \\{} AnyValue {(g (typed B8 1) (typed B8 2) (typed B8 3))})\n");
     try std.testing.expect(d.diags.count() > 0);
     var found = false;

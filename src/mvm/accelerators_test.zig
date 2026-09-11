@@ -25,32 +25,32 @@ fn applyAccel(comptime T: type, acc: accels.Accel, a: T, b: T, expected: T) !voi
 }
 
 test "xor accelerator" {
-    try applyAccel(myc.Bit, accels.Accels.xor, 0, 0, 0);
-    try applyAccel(myc.Bit, accels.Accels.xor, 1, 0, 1);
-    try applyAccel(myc.Bit, accels.Accels.xor, 0, 1, 1);
-    try applyAccel(myc.Bit, accels.Accels.xor, 1, 1, 0);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), 0, 0, 0);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), 1, 0, 1);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), 0, 1, 1);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), 1, 1, 0);
 }
 
 test "or accelerator" {
-    try applyAccel(myc.Bit, accels.Accels.orr, 0, 0, 0);
-    try applyAccel(myc.Bit, accels.Accels.orr, 1, 0, 1);
-    try applyAccel(myc.Bit, accels.Accels.orr, 0, 1, 1);
-    try applyAccel(myc.Bit, accels.Accels.orr, 1, 1, 1);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), 0, 0, 0);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), 1, 0, 1);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), 0, 1, 1);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), 1, 1, 1);
 }
 
 test "and accelerator" {
-    try applyAccel(myc.Bit, accels.Accels.aand, 0, 0, 0);
-    try applyAccel(myc.Bit, accels.Accels.aand, 1, 0, 0);
-    try applyAccel(myc.Bit, accels.Accels.aand, 0, 1, 0);
-    try applyAccel(myc.Bit, accels.Accels.aand, 1, 1, 1);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), 0, 0, 0);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), 1, 0, 0);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), 0, 1, 0);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), 1, 1, 1);
 }
 
 test "add32 accelerator" {
-    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 0, 0, 0);
-    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 1, 1, 2);
-    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 0xFFFF_FFFF, 1, 0);
-    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 0x8000_0000, 0x8000_0000, 0);
-    try applyAccel(myc.Array(myc.Bit, 32), accels.Accels.add32, 123456789, 987654321, 1111111110);
+    try applyAccel(myc.Array(myc.Bit, 32), try accels.Accels.add32(), 0, 0, 0);
+    try applyAccel(myc.Array(myc.Bit, 32), try accels.Accels.add32(), 1, 1, 2);
+    try applyAccel(myc.Array(myc.Bit, 32), try accels.Accels.add32(), 0xFFFF_FFFF, 1, 0);
+    try applyAccel(myc.Array(myc.Bit, 32), try accels.Accels.add32(), 0x8000_0000, 0x8000_0000, 0);
+    try applyAccel(myc.Array(myc.Bit, 32), try accels.Accels.add32(), 123456789, 987654321, 1111111110);
 }
 
 test "zero and one ops" {
@@ -195,10 +195,10 @@ fn buildByte(b: *myc.ProgBuilder, z: myc.ProgBuilder.Node, o: myc.ProgBuilder.No
 
 // lookup finds an accel by AnyProg bit equality.
 test "lookup by AnyProg" {
-    try std.testing.expect(accels.Accels.lookup(accels.Accels.xor.prog) != null);
-    try std.testing.expect(accels.Accels.lookup(accels.Accels.orr.prog) != null);
-    try std.testing.expect(accels.Accels.lookup(accels.Accels.aand.prog) != null);
-    try std.testing.expect(accels.Accels.lookup(.{ .ref = .{ .cid = 42 }, .len = 0, .has_data = true }) == null);
+    try std.testing.expect(try accels.Accels.lookup((try accels.Accels.xor()).prog) != null);
+    try std.testing.expect(try accels.Accels.lookup((try accels.Accels.orr()).prog) != null);
+    try std.testing.expect(try accels.Accels.lookup((try accels.Accels.aand()).prog) != null);
+    try std.testing.expect(try accels.Accels.lookup(.{ .ref = .{ .cid = 42 }, .len = 0, .has_data = true }) == null);
 }
 
 // buildFullAdder against a real store writes the program blob (and its data
@@ -210,9 +210,9 @@ test "buildFullAdder writes the adder program to a real store" {
 
     const prog = try accels.buildFullAdder(std.testing.io, mem.wo());
 
-    // The runtime build is byte-identical to the comptime accelerator program,
+    // The runtime build is byte-identical to the lazy accelerator program,
     // so the VM's accelerator lookup still matches first.
-    try std.testing.expectEqual(accels.Accels.add32.prog, prog);
+    try std.testing.expectEqual((try accels.Accels.add32()).prog, prog);
 
     // The program blob (packed AnyValue data + instruction slots) is present
     // in the store, so a non-accelerating VM could load and run the full-adder.
@@ -225,4 +225,4 @@ test "buildFullAdder writes the adder program to a real store" {
     try std.testing.expectEqual(total_bytes, n);
 }
 
-const AV_BYTES = @bitSizeOf(myc.AnyValue) / 8;
+const AV_BYTES = myc.ANY_VALUE_BYTES;

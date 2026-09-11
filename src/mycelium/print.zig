@@ -52,7 +52,7 @@ pub const Printer = struct {
     fn printValue(self: *Printer, at: values.AnyType, data: []const u8, depth: usize) anyerror!void {
         if (depth > max_depth) return self.w.writeAll("<...>");
 
-        var ht = try dyn.HeapType.init(self.io, self.alloc, self.s, at);
+        var ht = try dyn.ManType.init(self.io, self.alloc, self.s, at);
         defer ht.deinit();
         switch (ht.x) {
             .bit => try self.w.print("{d}", .{@as(u32, if (data.len == 0) 0 else data[0] & 1)}),
@@ -68,10 +68,9 @@ pub const Printer = struct {
             .proc => try self.w.writeAll("<proc>"),
             .lazy => try self.w.writeAll("<lazy>"),
             .any_prog => try self.w.writeAll("<any-prog>"),
-            .prog => try self.w.writeAll("<prog>"),
             .port => try self.w.writeAll("<port>"),
             .tree => try self.w.writeAll("<tree>"),
-            .opaque_kind => try self.printHex(data),
+            .opaque_ => try self.printHex(data),
         }
     }
 
@@ -221,17 +220,17 @@ pub const Printer = struct {
         for (0..depth) |_| try self.w.writeAll("  ");
     }
 
-    fn bitSize(self: *Printer, at: values.AnyType) anyerror!types.Size {
-        var ht = try dyn.HeapType.init(self.io, self.alloc, self.s, at);
+    fn bitSize(self: *Printer, at: values.AnyType) anyerror!u32 {
+        var ht = try dyn.ManType.init(self.io, self.alloc, self.s, at);
         defer ht.deinit();
-        return ht.sizeOf(self.io, self.alloc, self.s);
+        return ht.x.sizeOf(self.io, self.alloc, self.s);
     }
 
     /// isByteType reports whether `at` is an 8-bit unsigned integer type
     /// (Array[Bit, 8]), i.e. the element type of a String.
     fn isByteType(self: *Printer, at: values.AnyType) anyerror!bool {
         if (at.type2.code != .ARRAY) return false;
-        var ht = try dyn.HeapType.init(self.io, self.alloc, self.s, at);
+        var ht = try dyn.ManType.init(self.io, self.alloc, self.s, at);
         defer ht.deinit();
         const a = ht.x.array;
         return a.len == 8 and a.elem.type2.code == .BIT;

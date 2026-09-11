@@ -5,6 +5,11 @@ pub const CID = u256;
 
 pub const MAX_BLOB_SIZE = 1 << 22;
 
+/// BlobNotFound is the error a store's `get` returns when the blob is
+/// absent. Multi-store views (unionRO, OverlayRO) fall through to the next
+/// store on this error only; any other error is surfaced to the caller.
+pub const BlobNotFound = error.BlobNotFound;
+
 pub fn hash(data: []const u8) CID {
     @setEvalBranchQuota(1_000_000);
     const salt: [32]u8 = @splat(0);
@@ -15,7 +20,7 @@ pub fn hash(data: []const u8) CID {
 
 pub const HashFn = *const fn (data: []const u8) CID;
 pub const GetFn = *const fn (ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32;
-pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool;
+pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool;
 pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, buf: []const u8) anyerror!CID;
 pub const DeleteFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!void;
 
@@ -25,6 +30,9 @@ pub const RO = struct {
     hashFn: HashFn,
     existsFn: ExistsFn,
 
+    /// get returns the blob's bytes into `buf`, returning the number of
+    /// bytes read. Implementations must return BlobNotFound when the blob
+    /// is absent (see stores.BlobNotFound).
     pub fn get(self: RO, io: std.Io, cid: CID, buf: []u8) !u32 {
         return self.getFn(self.ptr, io, cid, buf);
     }
@@ -33,7 +41,7 @@ pub const RO = struct {
         return self.hashFn(data);
     }
 
-    pub fn exists(self: RO, io: std.Io, cids: []CID) !bool {
+    pub fn exists(self: RO, io: std.Io, cids: []const CID) !bool {
         return self.existsFn(self.ptr, io, cids);
     }
 };
@@ -57,7 +65,7 @@ pub const RW = struct {
         return self.hashFn(data);
     }
 
-    pub fn exists(self: RW, io: std.Io, cids: []CID) !bool {
+    pub fn exists(self: RW, io: std.Io, cids: []const CID) !bool {
         return self.existsFn(self.ptr, io, cids);
     }
 
@@ -94,8 +102,13 @@ pub const WO = struct {
         return self.hashFn(data);
     }
 
-    pub fn exists(self: WO, io: std.Io, cids: []CID) anyerror!bool {
+    pub fn exists(self: WO, io: std.Io, cids: []const CID) anyerror!bool {
         return self.existsFn(self.ptr, io, cids);
+    }
+
+    pub fn existsUnit(self: WO, io: std.Io, cid: CID) anyerror!bool {
+        const cids = [_]CID{cid};
+        return self.existsFn(self.ptr, io, &cids);
     }
 };
 
@@ -120,7 +133,7 @@ pub const RWD = struct {
         return self.hashFn(data);
     }
 
-    pub fn exists(self: RWD, io: std.Io, cids: []CID) !bool {
+    pub fn exists(self: RWD, io: std.Io, cids: []const CID) !bool {
         return self.existsFn(self.ptr, io, cids);
     }
 
@@ -180,13 +193,46 @@ pub const Null = struct {
         return hash(data);
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
         _ = ptr;
         _ = io;
         _ = cids;
         return true;
     }
 };
+
+pub fn unionRO(chain: *const []const RO) RO {
+    const Union = struct {
+        fn exists(self: *anyopaque, io: std.Io, cids: []const CID) !bool {
+            const ros: *const []const RO = @ptrCast(@alignCast(self));
+            for (ros.*) |ro| {
+                const yes = try ro.exists(io, cids);
+                if (yes) return true;
+            }
+            return false;
+        }
+
+        fn get(self: *anyopaque, io: std.Io, cid: CID, buf: []u8) !u32 {
+            const ros: *const []const RO = @ptrCast(@alignCast(self));
+            for (ros.*) |ro| {
+                // if the blob is missing, continue to the next store;
+                // otherwise surface the error.
+                return ro.get(io, cid, buf) catch |err| switch (err) {
+                    error.BlobNotFound => continue,
+                    else => return err,
+                };
+            }
+            return error.BlobNotFound;
+        }
+    };
+
+    return .{
+        .ptr = @constCast(@as(*const anyopaque, @ptrCast(chain))),
+        .getFn = Union.get,
+        .existsFn = Union.exists,
+        .hashFn = hash,
+    };
+}
 
 /// OverlayRO is a read-only store that tries `a` first and falls back to `b`,
 /// letting the mvm interact handler read value blobs from the VM's writable
@@ -206,11 +252,14 @@ pub const OverlayRO = struct {
 
     pub fn get(ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32 {
         const self: *OverlayRO = @ptrCast(@alignCast(ptr));
-        if (self.a.get(io, cid, buf)) |n| return n else |_| {}
+        if (self.a.get(io, cid, buf)) |n| return n else |err| switch (err) {
+            error.BlobNotFound => {},
+            else => return err,
+        }
         return self.b.get(io, cid, buf);
     }
 
-    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []CID) anyerror!bool {
+    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
         const self: *OverlayRO = @ptrCast(@alignCast(ptr));
         if (try self.a.exists(io, cids)) return true;
         return self.b.exists(io, cids);
@@ -244,4 +293,62 @@ test "Null wo is comptime-usable: post computes hash, exists is always true" {
     };
     try std.testing.expectEqual(expected, ct[0]);
     try std.testing.expect(ct[1]);
+}
+
+// Test stubs whose get always fails with a specific error.
+const MissStore = struct {
+    fn get(_: *anyopaque, _: std.Io, _: CID, _: []u8) anyerror!u32 {
+        return error.BlobNotFound;
+    }
+    fn exists(_: *anyopaque, _: std.Io, _: []const CID) anyerror!bool {
+        return false;
+    }
+    fn ro() RO {
+        return .{ .ptr = undefined, .getFn = get, .hashFn = hash, .existsFn = exists };
+    }
+};
+
+const BoomStore = struct {
+    fn get(_: *anyopaque, _: std.Io, _: CID, _: []u8) anyerror!u32 {
+        return error.Boom;
+    }
+    fn exists(_: *anyopaque, _: std.Io, _: []const CID) anyerror!bool {
+        return false;
+    }
+    fn ro() RO {
+        return .{ .ptr = undefined, .getFn = get, .hashFn = hash, .existsFn = exists };
+    }
+};
+
+test "get returns BlobNotFound for an absent blob" {
+    var mem = Mem.init(std.testing.allocator);
+    defer mem.deinit();
+    var buf: [8]u8 = undefined;
+    try std.testing.expectError(BlobNotFound, mem.ro().get(std.testing.io, 0xDEAD, &buf));
+}
+
+test "multi-store views fall through on BlobNotFound and surface other errors" {
+    const io = std.testing.io;
+    var mem = Mem.init(std.testing.allocator);
+    defer mem.deinit();
+    const cid = try mem.rw().post(io, "hello");
+    var buf: [8]u8 = undefined;
+
+    // A miss in the first store falls through to the second.
+    const miss_chain = [_]RO{ MissStore.ro(), mem.ro() };
+    const union_miss = unionRO(&miss_chain[0..]);
+    const n = try union_miss.get(io, cid, &buf);
+    try std.testing.expectEqualStrings("hello", buf[0..n]);
+
+    // Any other error surfaces immediately.
+    const boom_chain = [_]RO{ BoomStore.ro(), mem.ro() };
+    const union_boom = unionRO(&boom_chain[0..]);
+    try std.testing.expectError(error.Boom, union_boom.get(io, cid, &buf));
+
+    var overlay_miss = OverlayRO{ .a = MissStore.ro(), .b = mem.ro() };
+    const n2 = try overlay_miss.ro().get(io, cid, &buf);
+    try std.testing.expectEqualStrings("hello", buf[0..n2]);
+
+    var overlay_boom = OverlayRO{ .a = BoomStore.ro(), .b = mem.ro() };
+    try std.testing.expectError(error.Boom, overlay_boom.ro().get(io, cid, &buf));
 }

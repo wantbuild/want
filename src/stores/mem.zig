@@ -68,7 +68,7 @@ pub const Mem = struct {
             @memcpy(buf[0..n], blob[0..n]);
             return @intCast(n);
         }
-        return error.NotFound;
+        return error.BlobNotFound;
     }
 
     fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
@@ -82,7 +82,7 @@ pub const Mem = struct {
         return cid;
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []stores.CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
         _ = io;
         const self: *Mem = @ptrCast(@alignCast(ptr));
         for (cids) |cid| {

@@ -2,17 +2,19 @@ const std = @import("std");
 const stores = @import("stores");
 const values = @import("values.zig");
 const types = @import("types.zig");
+const myc = @import("mycelium.zig");
+
+const Type2 = types.Type2;
 
 /// Type is the tagged union discriminating the concrete mycelium type
 /// representations loaded by `Type.init`.
 pub const Type = union(enum) {
-    type2: types.Type2,
+    type2: Type2,
     bit: types.Bit,
     array: types.Array,
-    prog: types.Prog,
     ref: types.Ref,
-    sum: []align(1) const values.AnyType,
-    product: []align(1) const values.AnyType,
+    sum: Sum,
+    product: Product,
     list: types.List,
     lazy: types.Lazy,
     proc: types.Proc,
@@ -22,77 +24,375 @@ pub const Type = union(enum) {
     any_prog: types.AnyProg,
     any_type: types.AnyType,
     any_value: types.AnyValue,
-    opaque_kind: void,
+    opaque_: types.Opaque,
+
+    pub const Sum = []align(1) const values.AnyType;
+    pub const Product = []align(1) const values.AnyType;
+
+    // mtype returns the mycelium type of this mycelium value (mycelium Types are Values)
+    // the type of a mycelium type is always a Type2
+    pub fn mtype(self: Type) Type2 {
+        return switch (self) {
+            .type2 => Type2._Type2,
+            .bit => Type2.Bit,
+            .array => Type2.Array,
+            .ref => Type2.Ref,
+            .sum => |x| Type2.Sum(@intCast(x.len)),
+            .product => |x| Type2.Product(@intCast(x.len)),
+            .list => Type2.List,
+            .lazy => Type2.Lazy,
+            .proc => Type2.Proc,
+            .tree => Type2.Tree,
+            .distinct => Type2.Distinct,
+            .port => Type2.Port,
+            .any_prog => Type2.AnyProg,
+            .any_type => Type2.AnyType,
+            .any_value => Type2.AnyValue,
+            .opaque_ => Type2.Opaque,
+        };
+    }
+
+    /// posts this Type's descriptor payload to the provided store.
+    pub fn post(self: Type, io: std.Io, dst: stores.WO) !stores.CID {
+        switch (self) {
+            .sum, .product => |x| {
+                // AnyType carries alignment padding in memory, so the blob must
+                // be built from each element's bit-packed representation.
+                const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
+                var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+                const total = x.len * tight;
+                if (total > buf.len) return error.BlobTooLarge;
+                for (x, 0..) |at, i| {
+                    var a = at;
+                    @memcpy(buf[i * tight ..][0..tight], values.asBytes(values.AnyType, &a));
+                }
+                return try dst.post(io, buf[0..total]);
+            },
+            .type2 => |x| {
+                var x2 = x;
+                return try dst.post(io, values.asBytes(types.Type2, &x2));
+            },
+            .opaque_ => {
+                // the opaque type descriptor carries no bits.
+                return try dst.post(io, &[_]u8{});
+            },
+            inline else => |x| {
+                const ref = try values.post(@TypeOf(x), io, dst, x);
+                return ref.cid;
+            },
+        }
+    }
+
+    /// toAnyType posts the Type's payload data to the store
+    /// then wraps the returned ref in an AnyType.
+    pub fn toAnyType(self: Type, io: std.Io, dst: stores.WO) !values.AnyType {
+        const cid = try self.post(io, dst);
+        return .{ .ref = .{ .cid = cid }, .type2 = self.mtype() };
+    }
+
+    pub fn asValue(self: Type) Value {
+        return .{ .type_ = self };
+    }
 
     /// sync copies this type descriptor's child types into `dst`.
     pub fn sync(self: Type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         switch (self) {
-            .type2, .bit, .prog, .any_prog, .any_type, .any_value, .opaque_kind => {},
+            .sum, .product => |x| for (x) |at| try at.sync(io, alloc, src, dst),
             .array => |a| try a.sync(io, alloc, src, dst),
             .ref => |r| try r.sync(io, alloc, src, dst),
-            .sum => |s| try types.syncSum(s, io, alloc, src, dst),
-            .product => |p| try types.syncProduct(p, io, alloc, src, dst),
             .list => |l| try l.sync(io, alloc, src, dst),
             .lazy => |l| try l.sync(io, alloc, src, dst),
             .proc => |p| try p.sync(io, alloc, src, dst),
             .tree => |t| try t.sync(io, alloc, src, dst),
             .port => |p| try p.sync(io, alloc, src, dst),
             .distinct => |d| try d.sync(io, alloc, src, dst),
-        }
-    }
-
-    /// syncValue copies every blob referenced by `value` (a raw payload of
-    /// this type) into `dst`.
-    pub fn syncValue(self: Type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: []const u8) anyerror!void {
-        switch (self) {
-            .ref => |r| try r.syncValue(io, alloc, src, dst, std.mem.bytesToValue(stores.CID, value[0..32])),
-            .list => |l| try l.syncValue(io, alloc, src, dst, .{
-                .ref = .{ .cid = std.mem.bytesToValue(stores.CID, value[0..32]) },
-                .len = std.mem.bytesToValue(u32, value[32..36]),
-            }),
-            .array => |a| try a.syncValue(io, alloc, src, dst, value),
-            .sum => |s| try types.syncSumValue(s, io, alloc, src, dst, value),
-            .product => |p| try types.syncProductValue(p, io, alloc, src, dst, value),
-            .any_value => {
-                const tight = comptime (@bitSizeOf(values.AnyValue) + 7) / 8;
-                var av: values.AnyValue = std.mem.zeroes(values.AnyValue);
-                @memcpy(std.mem.asBytes(&av)[0..tight], value[0..tight]);
-                try av.sync(io, alloc, src, dst);
-            },
-            .any_type => {
-                const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
-                var at: values.AnyType = std.mem.zeroes(values.AnyType);
-                @memcpy(std.mem.asBytes(&at)[0..tight], value[0..tight]);
-                try at.sync(io, alloc, src, dst);
-            },
+            // leaf kinds have no child types
             else => {},
         }
     }
 
     /// containsRefs reports whether a value of this type can reference blobs
-    /// outside its own inline representation. Types whose syncValue is a no-op
-    /// (bits, type2, opaque, prog, ports, &c) and arrays of such scalars cannot,
-    /// so list/array element-wise syncing can skip them entirely.
+    /// outside its own inline representation. Types whose payload sync is a
+    /// no-op (bits, type2, opaque, prog, ports, &c) and arrays of such scalars
+    /// cannot, so list/array element-wise syncing can skip them entirely.
     pub fn containsRefs(self: Type, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!bool {
         return switch (self) {
             .ref, .list, .sum, .product, .any_value => true,
             .array => |a| blk: {
-                var elem_ty = try HeapType.init(io, alloc, s, a.elem);
+                var elem_ty = try ManType.init(io, alloc, s, a.elem);
                 defer elem_ty.deinit();
                 break :blk try elem_ty.x.containsRefs(io, alloc, s);
             },
             else => false,
         };
     }
+
+    /// sizeOf returns the size of an instance of the type, in bits.
+    pub fn sizeOf(self: Type, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!myc.Size {
+        return switch (self) {
+            .type2 => |t2| t2.sizeOf(),
+            .bit => myc.BIT_BITS,
+            .array => |a| blk: {
+                var elem_ty = try ManType.init(io, alloc, s, a.elem);
+                defer elem_ty.deinit();
+                break :blk a.len * (try elem_ty.x.sizeOf(io, alloc, s));
+            },
+            .ref => myc.REF_BITS,
+            .sum => |elems| blk: {
+                var max_bits: myc.Size = 0;
+                for (elems) |e| {
+                    if (e.ref.cid == 0) continue;
+                    var e_ty = try ManType.init(io, alloc, s, e);
+                    defer e_ty.deinit();
+                    max_bits = @max(max_bits, try e_ty.x.sizeOf(io, alloc, s));
+                }
+                const tag_bits: myc.Size = if (elems.len <= 1) 0 else blk2: {
+                    var bits: usize = 1;
+                    while ((@as(usize, 1) << @intCast(bits)) < elems.len) bits += 1;
+                    break :blk2 @intCast(bits);
+                };
+                break :blk max_bits + tag_bits;
+            },
+            .product => |elems| blk: {
+                var total: myc.Size = 0;
+                for (elems) |e| {
+                    if (e.ref.cid == 0) continue;
+                    var e_ty = try ManType.init(io, alloc, s, e);
+                    defer e_ty.deinit();
+                    total += try e_ty.x.sizeOf(io, alloc, s);
+                }
+                break :blk total;
+            },
+            .list => myc.LIST_BITS,
+            .lazy => myc.LAZY_BITS,
+            .proc => myc.PROC_BITS,
+            .port => myc.PORT_BITS,
+            .tree => |t| blk: {
+                var base_ty = try ManType.init(io, alloc, s, t.node);
+                defer base_ty.deinit();
+                break :blk try base_ty.x.sizeOf(io, alloc, s);
+            },
+            .distinct => |d| blk: {
+                var base_ty = try ManType.init(io, alloc, s, d.base);
+                defer base_ty.deinit();
+                break :blk try base_ty.x.sizeOf(io, alloc, s);
+            },
+            .any_prog => myc.ANY_PROG_BITS,
+            .any_type => myc.ANY_TYPE_BITS,
+            .any_value => myc.ANY_VALUE_BITS,
+            .opaque_ => 0,
+        };
+    }
 };
 
-/// HeapType is capable of representing any mycelium Type at runtime.
-pub const HeapType = struct {
+/// Value is capable of representing any mycelium value at runtime.
+pub const Value = struct {
+    /// mtype is the mycelium Type, known at runtime.
+    mtype: Type,
+    /// payload is the data representing the Value
+    payload: union(enum) {
+        bit: values.Bit,
+        array: Array,
+        ref: stores.CID,
+        sum: Sum,
+        product: Product,
+        list: List,
+        lazy: Lazy,
+        proc: Proc,
+        port: Port,
+        distinct: *const Value,
+        tree: *const Value,
+        any_prog: values.AnyProg,
+        any_type: values.AnyType,
+        any_value: values.AnyValue,
+        opaque_: void,
+
+        type_: Type,
+        type2: types.Type2,
+    },
+
+    pub const Array = []u8;
+    pub const Product = []u8;
+    pub const Sum = []u8;
+    pub const List = values.List(values.Opaque);
+    pub const Lazy = values.AnyProg;
+    pub const Proc = values.AnyProg;
+    pub const Port = [myc.PORT_BITS / 8]u8;
+
+    /// sync copies every blob this value depends on into `dst`. `mtype` is the
+    /// concrete type of this value (needed to interpret the erased
+    /// array/sum/product/ref/list payloads).
+    pub fn sync(self: Value, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+        switch (self.payload) {
+            .ref => |x| try syncRef(io, alloc, src, dst, self.mtype.ref, x),
+            .list => |x| try syncList(io, alloc, src, dst, self.mtype.list, x),
+            .array => |x| try syncArray(io, alloc, src, dst, self.mtype.array, x),
+            .sum => |x| try syncSum(io, alloc, src, dst, self.mtype.sum, x),
+            .product => |x| try syncProduct(io, alloc, src, dst, self.mtype.product, x),
+            .lazy, .proc, .any_prog => |x| try x.sync(io, alloc, src, dst),
+            .distinct, .tree => |inner| try inner.sync(io, alloc, src, dst),
+            .any_type => |x| try x.sync(io, alloc, src, dst),
+            .any_value => |x| try x.sync(io, alloc, src, dst),
+            .type_ => |x| try x.sync(io, alloc, src, dst),
+            .bit, .port, .type2, .opaque_ => {},
+        }
+    }
+
+    fn syncRef(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, ty: types.Ref, cid: stores.CID) !void {
+        const pointee = values.AnyValue{ .ref = .{ .cid = cid }, ._type = ty.elem };
+        try pointee.sync(io, alloc, src, dst);
+    }
+
+    fn syncList(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, lt: types.List, list: List) anyerror!void {
+        if (list.ref.cid == 0) return;
+        var cids = [_]stores.CID{list.ref.cid};
+        if (try dst.exists(io, &cids)) return;
+        const arrType = Type{ .array = .{ .elem = lt.elem, .len = list.len } };
+        const n_bits = try arrType.sizeOf(io, alloc, src);
+        const buf = try alloc.alloc(u8, (n_bits + 7) / 8);
+        defer alloc.free(buf);
+        const n = try src.get(io, list.ref.cid, buf);
+        try syncArray(io, alloc, src, dst, arrType.array, buf[0..n]);
+        try stores.copy(io, src, dst, list.ref.cid);
+    }
+
+    fn syncArray(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, a: types.Array, value: []const u8) anyerror!void {
+        var elem_ty = try ManType.init(io, alloc, src, a.elem);
+        defer elem_ty.deinit();
+        const elem_bits = try elem_ty.x.sizeOf(io, alloc, src);
+        if (elem_bits == 0) return;
+        if (!(try elem_ty.x.containsRefs(io, alloc, src))) return;
+        for (0..a.len) |i| {
+            const elem = try sliceBits(alloc, value, @as(usize, i) * elem_bits, elem_bits);
+            defer alloc.free(elem);
+            try syncPayload(io, alloc, src, dst, elem_ty.x, elem);
+        }
+    }
+
+    fn syncSum(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, elems: Type.Sum, value: []const u8) anyerror!void {
+        var max_bits: usize = 0;
+        for (elems) |e| {
+            if (e.ref.cid == 0) continue;
+            var e_ty = try ManType.init(io, alloc, src, e);
+            defer e_ty.deinit();
+            max_bits = @max(max_bits, try e_ty.x.sizeOf(io, alloc, src));
+        }
+        const tag_bits = tagBits(elems.len);
+        const tag: usize = if (tag_bits == 0) 0 else @intCast(readBits(value, max_bits, tag_bits));
+        if (tag >= elems.len) return;
+        var active_ty = try ManType.init(io, alloc, src, elems[tag]);
+        defer active_ty.deinit();
+        const bits = try active_ty.x.sizeOf(io, alloc, src);
+        const elem = try sliceBits(alloc, value, 0, bits);
+        defer alloc.free(elem);
+        try syncPayload(io, alloc, src, dst, active_ty.x, elem);
+    }
+
+    fn syncProduct(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, elems: Type.Product, value: []const u8) anyerror!void {
+        var off: usize = 0;
+        for (elems) |e| {
+            if (e.ref.cid == 0) continue;
+            var e_ty = try ManType.init(io, alloc, src, e);
+            defer e_ty.deinit();
+            const b = try e_ty.x.sizeOf(io, alloc, src);
+            const elem = try sliceBits(alloc, value, off, b);
+            defer alloc.free(elem);
+            try syncPayload(io, alloc, src, dst, e_ty.x, elem);
+            off += b;
+        }
+    }
+
+    fn syncAnyValue(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: []const u8) anyerror!void {
+        const tight = comptime (@bitSizeOf(values.AnyValue) + 7) / 8;
+        var av: values.AnyValue = std.mem.zeroes(values.AnyValue);
+        @memcpy(std.mem.asBytes(&av)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+        try av.sync(io, alloc, src, dst);
+    }
+
+    fn syncAnyType(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, value: []const u8) anyerror!void {
+        const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
+        var at: values.AnyType = std.mem.zeroes(values.AnyType);
+        @memcpy(std.mem.asBytes(&at)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+        try at.sync(io, alloc, src, dst);
+    }
+
+    /// syncPayload copies every blob referenced by a raw value payload of
+    /// this type into `dst`. Used for erased payloads — array elements, sum
+    /// actives, product fields — whose concrete type is only known at
+    /// runtime. The per-kind logic lives in Value.syncRef, Value.syncList,
+    /// Value.syncArray, Value.syncSum, Value.syncProduct, Value.syncAnyValue
+    /// and Value.syncAnyType.
+    fn syncPayload(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, ty: Type, value: []const u8) anyerror!void {
+        switch (ty) {
+            .ref => |r| {
+                const cid: stores.CID = readBits(value, 0, 256);
+                if (cid != 0) try Value.syncRef(io, alloc, src, dst, r, cid);
+            },
+            .list => |l| {
+                const cid: stores.CID = readBits(value, 0, 256);
+                if (cid == 0) return;
+                const len: u32 = @intCast(readBits(value, 256, 32));
+                try Value.syncList(io, alloc, src, dst, l, .{ .ref = .{ .cid = cid }, .len = len });
+            },
+            .array => |a| try Value.syncArray(io, alloc, src, dst, a, value),
+            .sum => |elems| try Value.syncSum(io, alloc, src, dst, elems, value),
+            .product => |elems| try Value.syncProduct(io, alloc, src, dst, elems, value),
+            .any_value => try Value.syncAnyValue(io, alloc, src, dst, value),
+            .any_type => try Value.syncAnyType(io, alloc, src, dst, value),
+            .lazy, .proc, .any_prog => {
+                const tight = comptime (@bitSizeOf(values.AnyProg) + 7) / 8;
+                var x: values.AnyProg = std.mem.zeroes(values.AnyProg);
+                @memcpy(std.mem.asBytes(&x)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+                try x.sync(io, alloc, src, dst);
+            },
+            else => {},
+        }
+    }
+
+    /// post posts this Value to the store and returns a stores.CID,
+    /// which will have the same bits as the Ref would.
+    pub fn post(self: Value, io: std.Io, dst: stores.WO) !stores.CID {
+        switch (self.payload) {
+            .sum, .product, .array => |x| return try dst.post(io, x),
+            .list => |x| {
+                const ref = try values.post(values.List(values.Opaque), io, dst, x);
+                return ref.cid;
+            },
+            .lazy, .proc, .any_prog => |x| {
+                const ref = try values.post(values.AnyProg, io, dst, x);
+                return ref.cid;
+            },
+            .bit => |x| {
+                const ref = try values.post(values.Bit, io, dst, x);
+                return ref.cid;
+            },
+            .any_type => |x| {
+                const ref = try values.post(values.AnyType, io, dst, x);
+                return ref.cid;
+            },
+            .any_value => |x| {
+                const ref = try values.post(values.AnyValue, io, dst, x);
+                return ref.cid;
+            },
+            .type_ => |x| return try x.post(io, dst),
+            else => @panic("TODO: dyn.Value.post for this kind"),
+        }
+    }
+
+    pub fn toAnyValue(self: Value, io: std.Io, dst: stores.WO) !values.AnyValue {
+        const cid = try self.post(io, dst);
+        const at = self.mtype.toAnyType(io, dst);
+        return .{ .ref = .{ .cid = cid }, ._type = at };
+    }
+};
+
+/// ManType is a managed Type
+pub const ManType = struct {
     alloc: std.heap.ArenaAllocator,
-    at: values.AnyType,
+    /// x is the loaded Type payload
     x: Type,
 
-    pub fn init(io: std.Io, alloc: std.mem.Allocator, s: stores.RO, at: values.AnyType) !HeapType {
+    pub fn init(io: std.Io, alloc: std.mem.Allocator, s: stores.RO, at: values.AnyType) !ManType {
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
 
@@ -100,7 +400,6 @@ pub const HeapType = struct {
             .TYPE2 => .{ .type2 = try loadCID(types.Type2, io, s, at.ref.cid) },
             .BIT => .{ .bit = try loadCID(types.Bit, io, s, at.ref.cid) },
             .ARRAY => .{ .array = try loadCID(types.Array, io, s, at.ref.cid) },
-            .PROG => .{ .prog = try loadCID(types.Prog, io, s, at.ref.cid) },
             .REF => .{ .ref = try loadCID(types.Ref, io, s, at.ref.cid) },
             .SUM => blk: {
                 const n = at.type2.data;
@@ -123,12 +422,11 @@ pub const HeapType = struct {
             .ANY_PROG => .{ .any_prog = .{} },
             .ANY_TYPE => .{ .any_type = .{} },
             .ANY_VALUE => .{ .any_value = .{} },
-            .OPAQUE => .{ .opaque_kind = {} },
+            .OPAQUE => .{ .opaque_ = .{} },
         };
 
         return .{
             .alloc = arena,
-            .at = at,
             .x = x,
         };
     }
@@ -150,185 +448,95 @@ pub const HeapType = struct {
         return buf;
     }
 
-    pub fn deinit(self: *HeapType) void {
+    pub fn deinit(self: *ManType) void {
         self.alloc.deinit();
     }
 
-    pub fn as(self: HeapType, comptime T: type) T {
+    pub fn as(self: ManType, comptime T: type) T {
         switch (self.x) {
             .type2 => self.x.type2,
         }
     }
 
-    /// sizeOf returns the size of an instance of the type, in bits.
-    pub fn sizeOf(self: HeapType, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!types.Size {
-        return switch (self.x) {
-            .type2 => 32,
-            .bit => 1,
-            .array => |a| blk: {
-                if (a.elem.ref.cid == 0) break :blk 0;
-                var elem_ty = try HeapType.init(io, alloc, s, a.elem);
-                defer elem_ty.deinit();
-                break :blk a.len * (try elem_ty.sizeOf(io, alloc, s));
-            },
-            .prog => |p| 544 + (p.len * 32),
-            .ref => 256,
-            .sum => |elems| blk: {
-                var max_bits: types.Size = 0;
-                for (elems) |e| {
-                    if (e.ref.cid == 0) continue;
-                    var e_ty = try HeapType.init(io, alloc, s, e);
-                    defer e_ty.deinit();
-                    max_bits = @max(max_bits, try e_ty.sizeOf(io, alloc, s));
-                }
-                const tag_bits: types.Size = if (elems.len <= 1) 0 else blk2: {
-                    var bits: usize = 1;
-                    while ((@as(usize, 1) << @intCast(bits)) < elems.len) bits += 1;
-                    break :blk2 @intCast(bits);
-                };
-                break :blk max_bits + tag_bits;
-            },
-            .product => |elems| blk: {
-                var total: types.Size = 0;
-                for (elems) |e| {
-                    if (e.ref.cid == 0) continue;
-                    var e_ty = try HeapType.init(io, alloc, s, e);
-                    defer e_ty.deinit();
-                    total += try e_ty.sizeOf(io, alloc, s);
-                }
-                break :blk total;
-            },
-            .list => 288,
-            .lazy => 288,
-            .proc => 288,
-            .tree => 288,
-            .port => 256,
-            .distinct => |d| blk: {
-                var base_ty = try HeapType.init(io, alloc, s, d.base);
-                defer base_ty.deinit();
-                break :blk try base_ty.sizeOf(io, alloc, s);
-            },
-            .any_prog => 288,
-            .any_type => 288,
-            .any_value => 544,
-            .opaque_kind => 0,
-        };
-    }
-
-    pub fn sync(self: HeapType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-        if (self.at.ref.cid != 0) try stores.copy(io, src, dst, self.at.ref.cid);
+    pub fn sync(self: ManType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
         try self.x.sync(io, alloc, src, dst);
     }
 };
 
-pub const Value = union(enum) {
-    bit: values.Bit,
-    array: []const u8,
-    ref: values.Ref(values.Opaque),
-    sum: []const u8,
-    product: []const u8,
-    list: values.List(values.Opaque),
-    lazy: values.AnyProg,
-    proc: values.AnyProg,
-    prog: void,
-    port: void,
-    distinct: []const u8,
-    tree: []const u8,
-    any_prog: values.AnyProg,
-    any_type: values.AnyType,
-    any_value: values.AnyValue,
-    type2: types.Type2,
-    opaque_kind: []const u8,
-
-    /// sync copies every blob this value depends on into `dst`. `ty` is the
-    /// concrete type of this value (needed to interpret the erased
-    /// array/sum/product/ref/list payloads).
-    pub fn sync(self: Value, ty: Type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-        switch (self) {
-            .bit, .type2, .opaque_kind, .port => {},
-            .ref => |r| try ty.ref.syncValue(io, alloc, src, dst, r.cid),
-            .list => |l| try ty.list.syncValue(io, alloc, src, dst, l),
-            .array => |p| try ty.array.syncValue(io, alloc, src, dst, p),
-            .sum => |p| try types.syncSumValue(ty.sum, io, alloc, src, dst, p),
-            .product => |p| try types.syncProductValue(ty.product, io, alloc, src, dst, p),
-            .lazy, .proc, .any_prog => |ap| try ap.sync(io, src, dst),
-            .any_type => |at| try at.sync(io, alloc, src, dst),
-            .any_value => |av| try av.sync(io, alloc, src, dst),
-            // A Distinct value is a raw blob over its base type; whether it
-            // carries nested references is decided by the base type, which
-            // syncs itself (and is not declared to containRefs). For now the
-            // blob copies through.
-            .distinct => |p| {
-                _ = p;
-            },
-            .prog, .tree => @panic("TODO: dyn.Value.sync for this kind"),
-        }
-    }
-};
-
-pub const HeapValue = struct {
+/// ManValue is a managed Value
+pub const ManValue = struct {
     arena: std.heap.ArenaAllocator,
-    av: values.AnyValue,
-    ty: HeapType,
     x: Value,
 
-    pub fn init(io: std.Io, alloc: std.mem.Allocator, s: stores.RO, av: values.AnyValue) !HeapValue {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        errdefer arena.deinit();
+    pub fn init(io: std.Io, alloc: std.mem.Allocator, s: stores.RO, av: values.AnyValue) !ManValue {
+        var self: ManValue = .{ .arena = std.heap.ArenaAllocator.init(alloc), .x = undefined };
+        errdefer self.arena.deinit();
+        const a = self.arena.allocator();
+        // ty's memory comes out of the ManValue arena, so it stays valid for
+        // as long as self.x (whose mtype may hold ty's slices).
+        const ty = try ManType.init(io, a, s, av._type);
+        self.x = try self.makeValue(io, s, ty.x, av.ref.cid);
+        return self;
+    }
 
-        var ty = try HeapType.init(io, alloc, s, av._type);
-        errdefer ty.deinit();
+    /// initLoad initializes from a Type and CID
+    pub fn initLoad(io: std.Io, alloc: std.mem.Allocator, s: stores.RO, ty: Type, cid: stores.CID) !ManValue {
+        var self: ManValue = .{ .arena = std.heap.ArenaAllocator.init(alloc), .x = undefined };
+        errdefer self.arena.deinit();
+        self.x = try self.makeValue(io, s, ty, cid);
+        return self;
+    }
 
-        const x: Value = switch (ty.x) {
-            .bit => blk: {
-                var b: [1]u8 = .{0};
-                _ = try s.get(io, av.ref.cid, &b);
-                break :blk .{ .bit = @as(u1, @truncate(b[0])) };
-            },
-            .array => .{ .array = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-            .ref => blk: {
-                const r = try loadCID(values.Ref(values.Opaque), io, s, av.ref.cid);
-                break :blk .{ .ref = r };
-            },
-            .sum => .{ .sum = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-            .product => .{ .product = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-            .list => .{ .list = try loadCID(values.List(values.Opaque), io, s, av.ref.cid) },
-            .lazy => .{ .lazy = try loadCID(values.AnyProg, io, s, av.ref.cid) },
-            .proc => .{ .proc = try loadCID(values.AnyProg, io, s, av.ref.cid) },
-            .prog => @panic("TODO: dyn.Value.init for prog"),
-            .port => blk: {
-                // A port is a self-contained token; load (and discard) it so
-                // the value is materializable for sync/print.
-                var buf: [32]u8 = undefined;
-                _ = try s.get(io, av.ref.cid, &buf);
-                break :blk .{ .port = {} };
-            },
-            .distinct => .{ .distinct = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-            .tree => @panic("TODO: dyn.Value.init for tree"),
-            .any_prog => .{ .any_prog = try loadCID(values.AnyProg, io, s, av.ref.cid) },
-            .any_type => .{ .any_type = try loadCID(values.AnyType, io, s, av.ref.cid) },
-            .any_value => .{ .any_value = try loadCID(values.AnyValue, io, s, av.ref.cid) },
-            .type2 => .{ .type2 = try loadCID(types.Type2, io, s, av.ref.cid) },
-            .opaque_kind => .{ .opaque_kind = try loadBlob(io, s, arena.allocator(), av.ref.cid) },
-        };
-
+    fn makeValue(self: *ManValue, io: std.Io, s: stores.RO, ty: Type, cid: stores.CID) anyerror!Value {
+        const alloc = self.arena.allocator();
         return .{
-            .arena = arena,
-            .av = av,
-            .ty = ty,
-            .x = x,
+            .mtype = ty,
+            .payload = switch (ty) {
+                .bit => blk: {
+                    var b: [1]u8 = .{0};
+                    _ = try s.get(io, cid, &b);
+                    break :blk .{ .bit = @as(u1, @truncate(b[0])) };
+                },
+                .array => .{ .array = try loadAlloc(io, s, alloc, cid) },
+                .ref => blk: {
+                    const r = try loadCID(values.Ref(values.Opaque), io, s, cid);
+                    break :blk .{ .ref = r.cid };
+                },
+                .sum => .{ .sum = try loadAlloc(io, s, alloc, cid) },
+                .product => .{ .product = try loadAlloc(io, s, alloc, cid) },
+                .list => .{ .list = try loadCID(values.List(values.Opaque), io, s, cid) },
+                .lazy => .{ .lazy = try loadCID(values.AnyProg, io, s, cid) },
+                .proc => .{ .proc = try loadCID(values.AnyProg, io, s, cid) },
+                .port => blk: {
+                    // A port is a self-contained token; load (and discard) it so
+                    // the value is materializable for sync/print.
+                    var buf: [32]u8 = undefined;
+                    _ = try s.get(io, cid, &buf);
+                    break :blk .{ .port = buf };
+                },
+                .distinct => blk: {
+                    var base_ty = try ManType.init(io, alloc, s, ty.distinct.base);
+                    defer base_ty.deinit();
+                    const inner = try alloc.create(Value);
+                    inner.* = try self.makeValue(io, s, base_ty.x, cid);
+                    break :blk .{ .distinct = inner };
+                },
+                .tree => @panic("TODO: dyn.Value.init for tree"),
+                .any_prog => .{ .any_prog = try loadCID(values.AnyProg, io, s, cid) },
+                .any_type => .{ .any_type = try loadCID(values.AnyType, io, s, cid) },
+                .any_value => .{ .any_value = try loadCID(values.AnyValue, io, s, cid) },
+                .type2 => .{ .type2 = try loadCID(types.Type2, io, s, cid) },
+                .opaque_ => .{ .opaque_ = {} },
+            },
         };
     }
 
-    pub fn deinit(self: *HeapValue) void {
-        self.ty.deinit();
-        self.arena.deinit();
+    pub fn sync(self: ManValue, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+        try self.x.sync(io, alloc, src, dst);
     }
 
-    pub fn sync(self: HeapValue, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-        if (self.av.ref.cid != 0) try stores.copy(io, src, dst, self.av.ref.cid);
-        try self.ty.sync(io, alloc, src, dst);
-        try self.x.sync(self.ty.x, io, alloc, src, dst);
+    pub fn deinit(self: *ManValue) void {
+        self.arena.deinit();
     }
 };
 
@@ -341,10 +549,44 @@ fn loadCID(comptime T: type, io: std.Io, s: stores.RO, cid: stores.CID) !T {
     return x;
 }
 
-fn loadBlob(io: std.Io, s: stores.RO, arena_alloc: std.mem.Allocator, cid: stores.CID) ![]u8 {
+/// loadAlloc loads bytes with an allocator
+fn loadAlloc(io: std.Io, s: stores.RO, alloc: std.mem.Allocator, cid: stores.CID) ![]u8 {
     var stack: [stores.MAX_BLOB_SIZE]u8 = undefined;
     const n = try s.get(io, cid, &stack);
-    const buf = try arena_alloc.alloc(u8, n);
+    const buf = try alloc.alloc(u8, n);
     @memcpy(buf, stack[0..n]);
     return buf;
+}
+
+// tagBits returns the number of tag bits needed to distinguish `n` sum cases.
+fn tagBits(n: usize) usize {
+    if (n <= 1) return 0;
+    var bits: usize = 1;
+    while ((@as(usize, 1) << @intCast(bits)) < n) bits += 1;
+    return bits;
+}
+
+// readBits extracts `bit_count` bits starting at `bit_offset` from `value`
+// as a little-endian unsigned integer.
+fn readBits(value: []const u8, bit_offset: usize, bit_count: usize) u256 {
+    var out: u256 = 0;
+    for (0..bit_count) |i| {
+        const si = bit_offset + i;
+        const bit: u256 = (value[si / 8] >> @intCast(si % 8)) & 1;
+        out |= bit << @intCast(i);
+    }
+    return out;
+}
+
+// sliceBits copies `bit_count` bits starting at `bit_offset` from `value`
+// into a freshly allocated byte buffer (little-endian, zero-padded).
+fn sliceBits(alloc: std.mem.Allocator, value: []const u8, bit_offset: usize, bit_count: usize) ![]u8 {
+    const out = try alloc.alloc(u8, (bit_count + 7) / 8);
+    @memset(out, 0);
+    for (0..bit_count) |i| {
+        const si = bit_offset + i;
+        const bit: u8 = (value[si / 8] >> @intCast(si % 8)) & 1;
+        out[i / 8] |= bit << @intCast(i % 8);
+    }
+    return out;
 }

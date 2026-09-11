@@ -5,16 +5,11 @@ const vm = @import("vm.zig");
 
 const Node = myc.ProgBuilder.Node;
 
-/// comptimeBuilder is the fixed-size builder used to construct accelerator
-/// programs at comptime. A large comptime array is expensive to mutate, so
-/// this is far smaller than the runtime max-size ProgBuilder.
+/// Builder is the fixed-size builder used to construct accelerator programs.
+/// A large comptime array is expensive to mutate, so this is far smaller than
+/// the runtime max-size ProgBuilder.
 const Builder = myc.Builder(4096);
 const CNode = Builder.Node;
-
-// io is never used: accelerator programs are built at comptime against
-// `stores.Null`, which ignores the io. (undefined matches the established
-// comptimeInit pattern; std.testing.io is unavailable outside test builds.)
-const io: std.Io = undefined;
 
 /// AccelFn is the native Zig implementation backing an accelerator. It takes
 /// the caller's argument as the VM's internal Value representation and
@@ -31,14 +26,11 @@ pub const Accel = struct {
     f: AccelFn,
 };
 
-const BIT_TY = myc.AnyType.comptimeInit(myc.Bit);
-const B32_TY = myc.AnyType.comptimeInit(myc.Array(myc.Bit, 32));
-
 /// buildBitOp builds the Proc[Product[Bit,Bit], Bit] program for a single-bit
 /// truth table. The DATA is exactly the table, an Array[Bit, 4]; the body is
 /// just MUX(DATA, INPUT) — the input Product[Bit,Bit] is equivalent to
 /// Array[Bit,2], the MUX selector.
-fn buildBitOp(comptime table: u4) myc.AnyProg {
+fn buildBitOp(io: std.Io, wo: stores.WO, table: u4) !myc.AnyProg {
     var b = Builder.init(undefined);
     defer b.deinit();
     const in = try b.input();
@@ -46,26 +38,32 @@ fn buildBitOp(comptime table: u4) myc.AnyProg {
     _ = try b.mux(data, in);
 
     const DataT = myc.Array(myc.Bit, 4);
-    const data_av = myc.AnyValue.init(DataT, io, stores.Null.wo(), table) catch unreachable;
-    return b.flush(io, stores.Null.wo(), data_av) catch unreachable;
+    const data_av = try myc.AnyValue.init(DataT, io, wo, table);
+    return b.flush(io, wo, data_av);
 }
 
-fn binBit(f: *const fn (u1, u1) u1) AccelFn {
+fn binBit(comptime f: *const fn (u1, u1) u1) AccelFn {
     return struct {
         fn run(v: *vm.VM, arg: vm.Value) anyerror!vm.Value {
             const a: u1 = @truncate(arg.data[0] & 1);
             const b: u1 = @truncate((arg.data[0] >> 1) & 1);
             const buf = try v.alloc().alloc(u8, 1);
             buf[0] = f(a, b);
-            return vm.Value{ ._type = BIT_TY, .data = buf };
+            return vm.Value{ ._type = .{ .bit = .{} }, .data = buf };
         }
     }.run;
 }
 
-/// arbitraryBit builds a node for an n-bit constant `v` (at least `bits` bits)
-/// as a single bit value, used as a SLOT/FIELD index. The lowest bit is the
-/// LSB of the value; higher bits are CONCATed on, so the node's bytes are the
-/// little-endian representation of `v`.
+fn xorFn(a: u1, b: u1) u1 {
+    return a ^ b;
+}
+fn orrFn(a: u1, b: u1) u1 {
+    return a | b;
+}
+fn aandFn(a: u1, b: u1) u1 {
+    return a & b;
+}
+
 /// buildBytes builds a node for the value `v` as `bits` constant bits, used as
 /// a SLOT/FIELD index. The lowest bit is the LSB of `v`; higher bits are
 /// CONCATed on, so the node's bytes are the little-endian representation of
@@ -87,7 +85,6 @@ fn buildBytes(b: *Builder, z: CNode, o: CNode, v: u64, bits: u6) !CNode {
 /// MUX-selecting sum/carry from the tables. It writes the program blob (and its
 /// data blob) to `wo`, so a caller can materialize the adder in a real store at
 /// runtime; comptime callers pass `stores.Null.wo()`, which hashes but discards.
-
 pub fn buildFullAdder(io_arg: std.Io, wo: stores.WO) !myc.AnyProg {
     @setEvalBranchQuota(10_000_000);
     var b = Builder.init(undefined);
@@ -139,10 +136,12 @@ const FullAdderData = myc.Product(&.{ myc.Array(myc.Bit, 8), myc.Array(myc.Bit, 
 
 // sum[ai + 2bi + 4cin] = ai xor bi xor cin ; carry[ai+2bi+4cin] = majority.
 fn fullAdderData(io_arg: std.Io, wo: stores.WO) !myc.AnyValue {
-    const v: FullAdderData = .{ .data = .{
-        .@"0" = 0b1001_0110, // sum table
-        .@"1" = 0b1110_1000, // carry table
-    } };
+    const v: FullAdderData = .{
+        .data = .{
+            .@"0" = 0b1001_0110, // sum table
+            .@"1" = 0b1110_1000, // carry table
+        },
+    };
     return myc.AnyValue.init(FullAdderData, io_arg, wo, v);
 }
 
@@ -153,31 +152,75 @@ fn nativeAdd32(v: *vm.VM, arg: vm.Value) anyerror!vm.Value {
     const bgo = std.mem.readInt(u32, arg.data[4..8], .little);
     const buf = try v.alloc().alloc(u8, 4);
     std.mem.writeInt(u32, buf[0..4], a +% bgo, .little);
-    return vm.Value{ ._type = B32_TY, .data = buf };
+    return vm.Value{ ._type = try Accels.b32Type(), .data = buf };
 }
 
 /// Accels is a namespace of all accelerators, keyed by nothing other than
 /// each accelerator's program (`myc.AnyProg`).
+///
+/// The accelerator fingerprints are built lazily at runtime on first use,
+/// rather than at comptime: the post-refactor mycelium type model is runtime
+/// (dyn.Type), so the `AnyProg` blobs cannot be constructed with comptime-only
+/// stores. Building against `stores.Null` (which hashes content but discards
+/// it) at runtime yields the exact same content-addressed `AnyProg` a real
+/// store would. The cached state below is not thread-safe; the VM is used
+/// single-threaded today.
 pub const Accels = struct {
-    pub const xor = Accel{ .prog = buildBitOp(0b0110), .f = binBit(xorFn) };
-    pub const orr = Accel{ .prog = buildBitOp(0b1110), .f = binBit(orrFn) };
-    pub const aand = Accel{ .prog = buildBitOp(0b1000), .f = binBit(aandFn) };
-    pub const add32 = Accel{ .prog = buildFullAdder(undefined, stores.Null.wo()) catch unreachable, .f = nativeAdd32 };
+    var built: bool = false;
+    var xor_prog: myc.AnyProg = undefined;
+    var orr_prog: myc.AnyProg = undefined;
+    var aand_prog: myc.AnyProg = undefined;
+    var add32_prog: myc.AnyProg = undefined;
+    var b32_ty: myc.DynType = undefined;
 
-    fn xorFn(a: u1, b: u1) u1 {
-        return a ^ b;
+    fn ensureBuilt() !void {
+        if (built) return;
+        const wo = stores.Null.wo();
+        xor_prog = try buildBitOp(undefined, wo, 0b0110);
+        orr_prog = try buildBitOp(undefined, wo, 0b1110);
+        aand_prog = try buildBitOp(undefined, wo, 0b1000);
+        add32_prog = try buildFullAdder(undefined, wo);
+
+        // The Array[Bit, 32] result type: element is the Bit type descriptor,
+        // content-identical to what `AnyValue.init(Array(Bit, 32), ...)`
+        // produces, so accelerated results compare equal to interpreted ones.
+        const bit_at = try myc.AnyType.init(myc.BitType, undefined, wo, .{});
+        b32_ty = .{ .array = .{ .elem = bit_at, .len = 32 } };
+        built = true;
     }
-    fn orrFn(a: u1, b: u1) u1 {
-        return a | b;
+
+    pub fn xor() !Accel {
+        try ensureBuilt();
+        return .{ .prog = xor_prog, .f = binBit(xorFn) };
     }
-    fn aandFn(a: u1, b: u1) u1 {
-        return a & b;
+    pub fn orr() !Accel {
+        try ensureBuilt();
+        return .{ .prog = orr_prog, .f = binBit(orrFn) };
+    }
+    pub fn aand() !Accel {
+        try ensureBuilt();
+        return .{ .prog = aand_prog, .f = binBit(aandFn) };
+    }
+    pub fn add32() !Accel {
+        try ensureBuilt();
+        return .{ .prog = add32_prog, .f = nativeAdd32 };
+    }
+    pub fn b32Type() !myc.DynType {
+        try ensureBuilt();
+        return b32_ty;
     }
 
     /// lookup returns the accelerator for `prog`, if any, by comparing the
-    /// whole AnyProg for bit equality.
-    pub fn lookup(prog: myc.AnyProg) ?Accel {
-        const all = [_]Accel{ xor, orr, aand, add32 };
+    /// whole AnyProg for bit equality. The fingerprints are built on first
+    /// call.
+    pub fn lookup(prog: myc.AnyProg) !?Accel {
+        try ensureBuilt();
+        const all = [_]Accel{
+            .{ .prog = xor_prog, .f = binBit(xorFn) },
+            .{ .prog = orr_prog, .f = binBit(orrFn) },
+            .{ .prog = aand_prog, .f = binBit(aandFn) },
+            .{ .prog = add32_prog, .f = nativeAdd32 },
+        };
         for (all) |acc| {
             if (acc.prog == prog) return acc;
         }

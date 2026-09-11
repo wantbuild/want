@@ -32,8 +32,22 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                 .ZERO => Type.Bit,
                 .ONE => Type.Bit,
                 .SIZE => unreachable,
-                .B4_0, .B4_1, .B4_2, .B4_3, .B4_4, .B4_5, .B4_6, .B4_7,
-                .B4_8, .B4_9, .B4_10, .B4_11, .B4_12, .B4_13, .B4_14, .B4_15,
+                .B4_0,
+                .B4_1,
+                .B4_2,
+                .B4_3,
+                .B4_4,
+                .B4_5,
+                .B4_6,
+                .B4_7,
+                .B4_8,
+                .B4_9,
+                .B4_10,
+                .B4_11,
+                .B4_12,
+                .B4_13,
+                .B4_14,
+                .B4_15,
                 => Type{ .Array = .{ .elem = &bit_elem, .n = 4 } },
             },
             .i1 => |inst| switch (inst.op) {
@@ -302,8 +316,22 @@ fn staticIndexBits(prog: Prog, abs: usize) ?StaticIndex {
     const node = prog.nodes[abs];
     return switch (node) {
         .i0 => |inst| switch (inst.op) {
-            .B4_0, .B4_1, .B4_2, .B4_3, .B4_4, .B4_5, .B4_6, .B4_7,
-            .B4_8, .B4_9, .B4_10, .B4_11, .B4_12, .B4_13, .B4_14, .B4_15,
+            .B4_0,
+            .B4_1,
+            .B4_2,
+            .B4_3,
+            .B4_4,
+            .B4_5,
+            .B4_6,
+            .B4_7,
+            .B4_8,
+            .B4_9,
+            .B4_10,
+            .B4_11,
+            .B4_12,
+            .B4_13,
+            .B4_14,
+            .B4_15,
             => .{ .value = myc.b4OpValue(inst.op), .bits = 4 },
             .ZERO => .{ .value = 0, .bits = 1 },
             .ONE => .{ .value = 1, .bits = 1 },
@@ -530,7 +558,7 @@ pub fn typeFromAnyType(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, 
     if (at.ref.cid == 0) {
         return typeFromCode(allocator, at.type2);
     }
-    var ht = myc.dyn.HeapType.init(io, allocator, ro, at) catch return typeFromCode(allocator, at.type2);
+    var ht = myc.dyn.ManType.init(io, allocator, ro, at) catch return typeFromCode(allocator, at.type2);
     defer ht.deinit();
     return typeFromDyn(allocator, io, ro, ht.x) catch typeFromCode(allocator, at.type2);
 }
@@ -555,7 +583,7 @@ fn typeFromCode(allocator: std.mem.Allocator, t2: myc.Type2) Type {
             break :blk Type{ .Port = .{ .req = req, .resp = resp } };
         },
         .OPAQUE => .Opaque,
-        .SUM, .PRODUCT, .ARRAY, .LIST, .REF, .LAZY, .PROC, .TREE, .DISTINCT, .PROG => .Opaque,
+        .SUM, .PRODUCT, .ARRAY, .LIST, .REF, .LAZY, .PROC, .TREE, .DISTINCT => .Opaque,
     };
 }
 
@@ -565,7 +593,7 @@ pub fn typeFromDyn(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: m
     return switch (x) {
         .type2 => |t2| Type{ .Type2 = t2 },
         .bit => .Bit,
-        .prog, .tree, .opaque_kind => .Opaque,
+        .tree, .opaque_ => .Opaque,
         .array => |a| blk: {
             const elem = try allocator.create(Type);
             elem.* = try typeFromAnyType(allocator, io, ro, a.elem);

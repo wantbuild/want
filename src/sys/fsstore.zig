@@ -34,7 +34,7 @@ pub const FSStore = struct {
         if (buf.len == 0) return 0;
         const name = fileName(cid);
         const file = self.dir.openFile(io, name[0..], .{}) catch |err| {
-            if (err == error.FileNotFound) return error.NotFound;
+            if (err == error.FileNotFound) return stores.BlobNotFound;
             return err;
         };
         defer file.close(io);
@@ -53,7 +53,7 @@ pub const FSStore = struct {
         return cid;
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []stores.CID) anyerror!bool {
+    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
         const self: *FSStore = @ptrCast(@alignCast(ptr));
         for (cids) |cid| {
             const name = fileName(cid);

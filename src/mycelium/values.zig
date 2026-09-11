@@ -4,16 +4,22 @@ const std = @import("std");
 
 pub const CID = @import("stores").CID;
 
-pub const Opaque = anyopaque;
+pub const Opaque = packed struct {
+    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+        return dyn.Type{ .opaque_ = .{} };
+    }
+    pub fn isValue() isValuePrivate {}
+    pub fn sync(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO, _: stores.WO) !void {
+        return error.CannotSyncOpaque;
+    }
+};
 
 // Bit is the atomic mycelium Value.
 pub const Bit = u1;
 
 // Array produces a type capable of holding a mycelium Array.
 pub fn Array(comptime T: type, n: comptime_int) type {
-    if (!isValue(T)) {
-        @compileError(std.fmt.comptimePrint("cannot have array of non-value {}", .{T}));
-    }
+    checkIsValue(T);
     if (T == u1) {
         return @Int(.unsigned, n);
     }
@@ -23,7 +29,11 @@ pub fn Array(comptime T: type, n: comptime_int) type {
         pub const elem = T;
         pub const len: u32 = n;
 
-        pub const mtype: dyn.Type = .{ .array = types.Array{ .elem = AnyType.comptimeInit(T), .len = @intCast(n) } };
+        /// mtype computes the mycelium type
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            const at = try anyTypeOf(T, io, s);
+            return .{ .array = types.Array{ .elem = at, .len = @intCast(n) } };
+        }
 
         pub fn init(slots: [n]T) @This() {
             const Raw = @Int(.unsigned, @bitSizeOf(T));
@@ -35,13 +45,13 @@ pub fn Array(comptime T: type, n: comptime_int) type {
             return .{ .slots = acc };
         }
 
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
             if (T == u1) return;
             const bs = comptime @bitSizeOf(T);
             inline for (0..n) |i| {
                 const Raw = @Int(.unsigned, bs);
                 const bits: Raw = @truncate(self.slots >> @intCast(i * bs));
-                try sync_value(T, io, src, dst, @bitCast(bits));
+                try sync_value(T, io, alloc, src, dst, @bitCast(bits));
             }
         }
 
@@ -59,54 +69,37 @@ comptime {
     assertBitSize(Array(Byte, 1), 8);
 }
 
-// Prog is the type of a program
-pub fn Prog(comptime n: u32) type {
-    return struct {
-        /// data is data available to the function.
-        data: AnyValue,
-        code: Array(isa.I, n),
-
-        pub const len: u32 = n;
-        pub const mtype: dyn.Type = .{ .prog = types.Prog{ .len = n, .has_data = true } };
-
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
-            try self.data.sync(io, src, dst);
-        }
-
-        // asBytes is needed because this is not a packed struct
-        // will be able to remove once "no arrays in packed structs is fixed"
-        pub fn asBytes(self: *const Prog) []const u8 {
-            return std.mem.asBytes(self);
-        }
-
-        pub fn isValue() isValuePrivate {
-            return .{};
-        }
-    };
-}
-
 pub fn Ref(comptime T: type) type {
-    if (T != Opaque and !isValue(T)) {
-        @compileError(std.fmt.comptimePrint("cannot have ref to non-value {any}", .{T}));
-    }
+    checkIsValue(T);
     return packed struct(u256) {
         cid: u256,
 
         pub const elem = T;
-        pub const mtype: dyn.Type = .{ .ref = types.Ref{ .elem = AnyType.comptimeInit(T) } };
+
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .ref = types.Ref{ .elem = try anyTypeOf(T, io, s) } };
+        }
 
         pub fn init(io: std.Io, dst: stores.WO, x: T) !@This() {
             return post(T, io, dst, x);
         }
 
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
             const val = try load(elem, io, src, self);
-            try sync_value(elem, io, src, dst, val);
+            try sync_value(elem, io, alloc, src, dst, val);
             try stores.copy(io, src, dst, self.cid);
         }
 
         pub fn isValue() isValuePrivate {
             return .{};
+        }
+
+        pub fn castOpaque(self: @This()) Ref(Opaque) {
+            return self.cast(Opaque);
+        }
+
+        pub fn cast(self: @This(), comptime U: type) Ref(U) {
+            return .{ .cid = self.cid };
         }
     };
 }
@@ -131,7 +124,10 @@ pub fn Sum(comptime _fields: []const type) type {
         tag: tagType,
 
         pub const fields = _fields;
-        pub const mtype: dyn.Type = .{ .sum = childAnyTypes(_fields) };
+
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .sum = try childAnyTypes(_fields, io, s) };
+        }
 
         pub fn init(comptime T: type, comptime idx: tagType, x: T) @This() {
             inline for (_fields, 0..) |f, i| {
@@ -151,13 +147,13 @@ pub fn Sum(comptime _fields: []const type) type {
             return @as(ty, self.data);
         }
 
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
             inline for (_fields, 0..) |T, i| {
                 if (self.tag == i) {
                     if (comptime @bitSizeOf(T) == 0) continue;
                     const Raw = @Int(.unsigned, @bitSizeOf(T));
                     const val: T = @bitCast(@as(Raw, @truncate(self.data)));
-                    try sync_value(T, io, src, dst, val);
+                    try sync_value(T, io, alloc, src, dst, val);
                 }
             }
         }
@@ -192,12 +188,15 @@ pub fn Product(comptime _fields: []const type) type {
         data: Inner,
 
         pub const fields = _fields;
-        pub const mtype: dyn.Type = .{ .product = childAnyTypes(_fields) };
 
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .product = try childAnyTypes(_fields, io, s) };
+        }
+
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
             inline for (_fields, 0..) |T, i| {
                 const fname = comptime std.fmt.comptimePrint("{d}", .{i});
-                try sync_value(T, io, src, dst, @field(self.data, fname));
+                try sync_value(T, io, alloc, src, dst, @field(self.data, fname));
             }
         }
 
@@ -208,14 +207,32 @@ pub fn Product(comptime _fields: []const type) type {
 }
 
 pub fn List(comptime T: type) type {
-    assertIsValue(T);
+    checkIsValue(T);
     return packed struct {
         ref: Ref(Opaque),
         len: u32,
 
         pub const elem = T;
 
-        pub const mtype: dyn.Type = .{ .list = types.List{ .elem = AnyType.comptimeInit(T) } };
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .list = types.List{ .elem = try anyTypeOf(T, io, s) } };
+        }
+
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+            var scratch = stores.Mem.init(alloc);
+            defer scratch.deinit();
+            const mt = try mtype(io, scratch.wo());
+            const arrTy = types.Array{ .elem = mt.list.elem, .len = self.len };
+            const refTy = types.Ref{
+                .elem = try AnyType.init(types.Array, io, scratch.wo(), arrTy),
+            };
+            const dval = dyn.Value{
+                .mtype = .{ .ref = refTy },
+                .payload = .{ .ref = self.ref.cid },
+            };
+            const chain = [_]stores.RO{ src, scratch.ro() };
+            try dval.sync(io, alloc, stores.unionRO(&chain[0..]), dst);
+        }
 
         pub fn init(io: std.Io, wo: stores.WO, items: []const T) !@This() {
             if (items.len > std.math.maxInt(u32)) return error.ListTooLong;
@@ -242,10 +259,6 @@ pub fn List(comptime T: type) type {
             return .{ .ref = .{ .cid = cid }, .len = @intCast(items.len) };
         }
 
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
-            if (self.ref.cid != 0) try stores.copy(io, src, dst, self.ref.cid);
-        }
-
         pub fn isValue() isValuePrivate {
             return .{};
         }
@@ -264,8 +277,12 @@ pub fn Lazy(comptime T: type) type {
 
         pub const elem = T;
 
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
-            try self.prog.sync(io, src, dst);
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .lazy = types.Lazy{ .out = try anyTypeOf(T, io, s) } };
+        }
+
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+            try self.prog.sync(io, alloc, src, dst);
         }
 
         pub fn isValue() isValuePrivate {
@@ -281,13 +298,15 @@ pub fn Proc(comptime _in: type, comptime _out: type) type {
         pub const in = _in;
         pub const out = _out;
 
-        pub const mtype: dyn.Type = .{ .proc = types.Proc{
-            .in = AnyType.comptimeInit(_in),
-            .out = AnyType.comptimeInit(_out),
-        } };
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .proc = types.Proc{
+                .in = try anyTypeOf(_in, io, s),
+                .out = try anyTypeOf(_out, io, s),
+            } };
+        }
 
-        pub fn sync(self: @This(), io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
-            try self.prog.sync(io, src, dst);
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+            try self.prog.sync(io, alloc, src, dst);
         }
 
         pub fn isValue() isValuePrivate {
@@ -303,12 +322,14 @@ pub fn Port(comptime _motor: type, comptime _sensor: type) type {
         const motor = _motor;
         const sensor = _sensor;
 
-        pub const mtype: dyn.Type = .{ .port = types.Port{
-            .motor = AnyType.comptimeInit(_motor),
-            .sensor = AnyType.comptimeInit(_sensor),
-        } };
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .port = types.Port{
+                .motor = try anyTypeOf(_motor, io, s),
+                .sensor = try anyTypeOf(_sensor, io, s),
+            } };
+        }
 
-        pub fn sync(_: @This(), _: std.Io, _: stores.RO, _: stores.WO) anyerror!void {}
+        pub fn sync(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO, _: stores.WO) anyerror!void {}
 
         pub fn isValue() isValuePrivate {
             return .{};
@@ -321,10 +342,25 @@ pub const AnyProg = packed struct {
     len: u31,
     has_data: bool,
 
-    pub const mtype: dyn.Type = .{ .any_prog = types.AnyProg{} };
+    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+        return .{ .any_prog = types.AnyProg{} };
+    }
 
-    pub fn sync(self: AnyProg, io: std.Io, src: stores.RO, dst: stores.WO) anyerror!void {
-        if (self.ref.cid != 0) try stores.copy(io, src, dst, self.ref.cid);
+    pub fn sync(self: AnyProg, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+        if (try dst.existsUnit(io, self.ref.cid)) return;
+        if (self.has_data) {
+            // The blob begins with the prog's data AnyValue; sync its
+            // dependencies (type descriptor closure + data blobs) before
+            // copying the prog blob itself. The instruction slots that follow
+            // reference only nearby nodes, so they carry no blob refs of
+            // their own.
+            var av_bytes: [@import("mycelium.zig").ANY_VALUE_BYTES]u8 = undefined;
+            if (try src.get(io, self.ref.cid, &av_bytes) != av_bytes.len) return error.ShortRead;
+            var av: AnyValue = undefined;
+            @memcpy(asBytes(AnyValue, &av), &av_bytes);
+            try av.sync(io, alloc, src, dst);
+        }
+        try stores.copy(io, src, dst, self.ref.cid);
     }
 
     pub fn isValue() isValuePrivate {
@@ -344,26 +380,29 @@ pub const AnyType = packed struct {
     type2: types.Type2,
 
     pub fn init(comptime T: type, io: std.Io, s: stores.WO, x: T) !AnyType {
-        const ref = try types.post(T, io, s, x);
-        return .{ .ref = ref, .type2 = type2Of(T) };
+        types.checkIsType(T);
+        const ref = try post(T, io, s, x);
+        return .{ .ref = ref.castOpaque(), .type2 = type2Of(T) };
     }
 
-    /// comptimeInit computes the canonical AnyType descriptor for the comptime
-    /// type `T` using a comptime Null store, so the returned AnyType carries a
-    /// real content-addressed ref without runtime IO.
-    pub fn comptimeInit(comptime T: type) AnyType {
-        return anyTypeOf(T, undefined, stores.Null.wo()) catch unreachable;
+    // initDyn builds the AnyType for an already-computed dyn.Type, posting
+    // its descriptor payload to `s` and tagging it with the dyn.Type's Type2.
+    pub fn initDyn(io: std.Io, s: stores.WO, dt: dyn.Type) !AnyType {
+        const cid = try dt.post(io, s);
+        return .{ .ref = .{ .cid = cid }, .type2 = dt.mtype() };
     }
 
-    pub const mtype: dyn.Type = .{ .any_type = types.AnyType{} };
+    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+        return .{ .any_type = types.AnyType{} };
+    }
 
     pub fn sync(self: AnyType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-        if (self.ref.cid == 0) return;
-        var cids = [_]stores.CID{self.ref.cid};
-        if (try dst.exists(io, &cids)) return;
-        var x = try dyn.HeapType.init(io, alloc, src, self);
+        if (self.ref.cid == 0) return; // check for the Self sentinel.
+        if (try dst.existsUnit(io, self.ref.cid)) return;
+        var x = try dyn.ManType.init(io, alloc, src, self);
         defer x.deinit();
         try x.sync(io, alloc, src, dst);
+        try stores.copy(io, src, dst, self.ref.cid);
     }
 
     // isSelf returns true if this type is a self reference.
@@ -380,21 +419,26 @@ pub const AnyValue = packed struct {
     ref: Ref(Opaque),
     _type: AnyType,
 
-    pub const mtype: dyn.Type = .{ .any_value = types.AnyValue{} };
+    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+        return .{ .any_value = types.AnyValue{} };
+    }
 
     pub fn init(comptime T: type, io: std.Io, s: stores.WO, x: T) !AnyValue {
+        checkIsValue(T);
         const at = try anyTypeOf(T, io, s);
         const ref = try post(T, io, s, x);
-        return .{ .ref = .{ .cid = ref.cid }, ._type = at };
+        return .{ .ref = ref.castOpaque(), ._type = at };
     }
 
     pub fn sync(self: AnyValue, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-        if (self.ref.cid == 0) return;
+        try self._type.sync(io, alloc, src, dst);
+
         var cids = [_]stores.CID{self.ref.cid};
         if (try dst.exists(io, &cids)) return;
-        var val = try dyn.HeapValue.init(io, alloc, src, self);
+        var val = try dyn.ManValue.init(io, alloc, src, self);
         defer val.deinit();
         try val.sync(io, alloc, src, dst);
+        try stores.copy(io, src, dst, self.ref.cid);
     }
 
     pub fn isValue() isValuePrivate {
@@ -417,14 +461,13 @@ fn assertBitSize(comptime T: type, comptime bits: comptime_int) void {
 
 // isValuePrivate is the return type of the isValue method
 // used for structs and unions which are already mycelium values.
-const isValuePrivate = struct {};
+pub const isValuePrivate = struct {};
 
 /// isValue returns true if this zig type was created by
 /// one of the functions in this file.
 pub inline fn isValue(T: type) bool {
-    if (T == anyopaque) return true;
-    const type_info = @typeInfo(T);
-    return switch (type_info) {
+    if (T == anyopaque or T == Opaque) return true;
+    return switch (@typeInfo(T)) {
         .int => true,
         .array => |arr| isValue(arr.child),
         .void => true,
@@ -435,8 +478,11 @@ pub inline fn isValue(T: type) bool {
     };
 }
 
-inline fn assertIsValue(comptime T: type) void {
-    if (!isValue(T)) @compileError(std.fmt.comptimePrint("{} is not a mycelium value", .{T}));
+/// checkIsValue asserts that T is a mycelium Value at compile time.
+pub inline fn checkIsValue(comptime T: type) void {
+    comptime {
+        if (!isValue(T)) @compileError(std.fmt.comptimePrint("{} is not a mycelium value", .{T}));
+    }
 }
 
 /// Returns true if `T` has a function declaration named `name`
@@ -501,8 +547,8 @@ fn divCeil(x: comptime_int, q: comptime_int) comptime_int {
 // is deterministic because mycelium value types are packed (no padding)
 // and the high bits of the final byte are masked off by asBytes.
 pub fn post(T: type, io: std.Io, s: stores.WO, x: T) !Ref(T) {
-    var x2 = x;
     if (!isValue(T)) return error.NotAMyceliumValue;
+    var x2 = x;
     const cid = try s.post(io, @as([]u8, asBytes(T, &x2)));
     return Ref(T){ .cid = cid };
 }
@@ -517,12 +563,12 @@ pub fn load(T: type, io: std.Io, s: stores.RO, ref: Ref(T)) !T {
     return ret;
 }
 
-pub fn sync_value(comptime T: type, io: std.Io, src: stores.RO, dst: stores.WO, x: T) anyerror!void {
+/// handles special cases like ints and void, which are no-ops when syncing.
+/// mostly calls into x.sync at compile time.
+pub fn sync_value(comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, x: T) anyerror!void {
     if (!isValue(T)) @compileError("sync called on non-value");
-    if (T == AnyType) return x.sync(io, std.heap.page_allocator, src, dst);
-    if (T == AnyValue) return x.sync(io, std.heap.page_allocator, src, dst);
     if (hasSync(T)) {
-        return try x.sync(io, src, dst);
+        return try x.sync(io, alloc, src, dst);
     }
     switch (@typeInfo(T)) {
         .int, .void => {},
@@ -545,12 +591,13 @@ const dyn = @import("dyn.zig");
 fn type2Of(comptime T: type) types.Type2 {
     if (T == anyopaque) return types.Type2.Opaque;
     if (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") {
-        if (@hasDecl(T, "mtype")) {
+        // mtype must be a constant (a method mtype needs io/s and is
+        // handled by dynTypeOf instead).
+        if (@hasDecl(T, "mtype") and @typeInfo(@TypeOf(T.mtype)) != .@"fn") {
             return switch (T.mtype) {
                 .type2 => |t2| t2,
                 .bit => types.Type2.Bit,
                 .array => types.Type2.Array,
-                .prog => types.Type2.Prog,
                 .ref => types.Type2.Ref,
                 .sum => |s| types.Type2.Sum(@intCast(s.len)),
                 .product => |p| types.Type2.Product(@intCast(p.len)),
@@ -563,7 +610,7 @@ fn type2Of(comptime T: type) types.Type2 {
                 .any_prog => types.Type2.AnyProg,
                 .any_type => types.Type2.AnyType,
                 .any_value => types.Type2.AnyValue,
-                .opaque_kind => types.Type2.Opaque,
+                .opaque_ => types.Type2.Opaque,
             };
         }
     }
@@ -579,14 +626,35 @@ fn type2Of(comptime T: type) types.Type2 {
     };
 }
 
-// childAnyTypes maps a comptime list of field types to structural AnyTypes.
-fn childAnyTypes(comptime fields: []const type) []align(1) const AnyType {
-    const array: [fields.len]AnyType = comptime blk: {
-        var a: [fields.len]AnyType = undefined;
-        for (fields, 0..) |f, i| a[i] = AnyType.comptimeInit(f);
-        break :blk a;
+// anyTypeOf builds and posts the AnyType descriptor for a comptime value
+// type T, recursively posting the descriptors of every child type.
+fn anyTypeOf(comptime T: type, io: std.Io, s: stores.WO) !AnyType {
+    return AnyType.initDyn(io, s, try dynTypeOf(T, io, s));
+}
+
+// childAnyTypes builds the AnyType descriptors for a comptime list of field
+// types, posting each child's descriptor (and its children, recursively) to
+// `s`. At comptime the backing array is a comptime constant (static
+// lifetime); at runtime it is a per-instantiation buffer, valid until the
+// next call with the same field types.
+fn childAnyTypes(comptime fields: []const type, io: std.Io, s: stores.WO) ![]align(1) const AnyType {
+    if (@inComptime()) {
+        const array: [fields.len]AnyType = comptime blk: {
+            var a: [fields.len]AnyType = undefined;
+            for (fields, 0..) |f, i| {
+                a[i] = try anyTypeOf(f, io, s);
+            }
+            break :blk a;
+        };
+        return @alignCast(array[0..]);
+    }
+    const S = struct {
+        var buf: [fields.len]AnyType = undefined;
     };
-    return @alignCast(array[0..]);
+    inline for (fields, 0..) |f, i| {
+        S.buf[i] = try anyTypeOf(f, io, s);
+    }
+    return @alignCast(S.buf[0..]);
 }
 
 // packAnyTypes packs a comptime list of AnyTypes into an Array(AnyType, n).
@@ -600,23 +668,28 @@ fn packAnyTypes(comptime n: u32, comptime fields: []align(1) const AnyType) Arra
     return .{ .slots = slots };
 }
 
-// typeOf returns the dyn.Type for a comptime type T.
-fn typeOf(comptime T: type) dyn.Type {
+/// dynTypeOf returns the dyn.Type for a comptime type T.
+fn dynTypeOf(comptime T: type, io: std.Io, s: stores.WO) !dyn.Type {
     if (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") {
-        if (@hasDecl(T, "mtype")) return T.mtype;
+        if (@hasDecl(T, "mtype")) {
+            // method mtypes compute (and post) their type
+            if (@typeInfo(@TypeOf(T.mtype)) == .@"fn") return T.mtype(io, s);
+            // constant mtypes describe a mycelium type (a types.zig descriptor)
+            return T.mtype;
+        }
     }
     return switch (@typeInfo(T)) {
         .int => |i| blk: {
             if (i.bits == 1) break :blk .{ .bit = types.Bit{} };
-            break :blk .{ .array = .{ .elem = AnyType.comptimeInit(u1), .len = @intCast(i.bits) } };
+            const elem = try AnyType.init(types.Bit, io, s, .{});
+            break :blk .{ .array = .{ .elem = elem, .len = @intCast(i.bits) } };
+        },
+        .array => |a| blk: {
+            const elem = try anyTypeOf(a.child, io, s);
+            break :blk .{ .array = .{ .elem = elem, .len = @intCast(a.len) } };
         },
         .void => .{ .product = &.{} },
-        .pointer => |p| if (p.size == .slice)
-            .{ .list = .{ .elem = AnyType.comptimeInit(p.child) } }
-        else
-            .{ .ref = .{ .elem = AnyType.comptimeInit(p.child) } },
-        .array => |a| .{ .array = types.Array{ .elem = AnyType.comptimeInit(a.child), .len = @intCast(a.len) } },
-        .@"opaque" => .{ .opaque_kind = {} },
+        .@"opaque" => .{ .opaque_ = .{} },
         else => @compileError("typeOf: unsupported type " ++ @typeName(T)),
     };
 }
@@ -661,41 +734,4 @@ fn childTypesOf(comptime T: type) []const type {
         },
         else => &.{},
     };
-}
-
-// anyTypeOf builds and posts the AnyType descriptor for a comptime type T,
-// recursively posting the descriptors of every child type in its structure.
-fn anyTypeOf(comptime T: type, io: std.Io, s: stores.WO) !AnyType {
-    @setEvalBranchQuota(1_000_000);
-    const mt = comptime typeOf(T);
-    const at: AnyType = switch (mt) {
-        .bit => |b| try AnyType.init(types.Bit, io, s, b),
-        .array => |a| try AnyType.init(types.Array, io, s, a),
-        .prog => |p| try AnyType.init(types.Prog, io, s, p),
-        .ref => |r| try AnyType.init(types.Ref, io, s, r),
-        .list => |l| try AnyType.init(types.List, io, s, l),
-        .port => |p| try AnyType.init(types.Port, io, s, p),
-        .proc => |p| try AnyType.init(types.Proc, io, s, p),
-        .sum => |su| blk: {
-            const n: u32 = @intCast(su.len);
-            const ref = try types.post(types.Sum(n), io, s, types.Sum(n){ .fields = packAnyTypes(n, su) });
-            break :blk AnyType{ .ref = ref, .type2 = types.Type2.Sum(n) };
-        },
-        .product => |pr| blk: {
-            const n: u32 = @intCast(pr.len);
-            const ref = try types.post(types.Product(n), io, s, types.Product(n){ .fields = packAnyTypes(n, pr) });
-            break :blk AnyType{ .ref = ref, .type2 = types.Type2.Product(n) };
-        },
-        .any_prog => try AnyType.init(types.AnyProg, io, s, .{}),
-        .any_type => try AnyType.init(types.AnyType, io, s, .{}),
-        .any_value => try AnyType.init(types.AnyValue, io, s, .{}),
-        .opaque_kind => .{ .ref = .{ .cid = 0 }, .type2 = types.Type2.Opaque },
-        else => @compileError("anyTypeOf: unsupported type kind"),
-    };
-
-    inline for (comptime childTypesOf(T)) |child| {
-        _ = try anyTypeOf(child, io, s);
-    }
-
-    return at;
 }

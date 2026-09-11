@@ -249,7 +249,7 @@ fn storePost(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID 
     return self.post(data);
 }
 
-fn storeExists(ptr: *anyopaque, io: std.Io, cids: []stores.CID) anyerror!bool {
+fn storeExists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
     _ = io;
     const self: *Harness = @ptrCast(@alignCast(ptr));
     for (cids) |cid| {

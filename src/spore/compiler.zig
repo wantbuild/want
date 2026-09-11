@@ -161,7 +161,7 @@ fn declaredInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const 
     const k = captures.len;
     const ctx_fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, k, std.mem.Alignment.@"1", null);
     defer std.heap.page_allocator.free(ctx_fields);
-    for (captures, 0..) |cap, i| ctx_fields[i] = capType(io, wo, cap) catch myc.AnyType.comptimeInit(myc.AnyValue);
+    for (captures, 0..) |cap, i| ctx_fields[i] = capType(io, wo, cap) catch try anyTypeFor(io, wo, .{ .any_value = .{} });
     const ctx_at = try structAnyType(io, wo, .product, ctx_fields);
     const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
     defer std.heap.page_allocator.free(fields);
@@ -627,7 +627,7 @@ fn classifyExpected(exp: myc.dyn.Type) Expect {
             if (a.elem.type2.code != .BIT) break :blk .other;
             break :blk .{ .bitwidth = @intCast(a.len) };
         },
-        .any_value, .any_type, .opaque_kind => .any,
+        .any_value, .any_type, .opaque_ => .any,
         .port => .other,
         else => .other,
     };
@@ -663,24 +663,26 @@ fn listCatType(a: ?myc.dyn.Type, b: ?myc.dyn.Type) ?myc.dyn.Type {
 }
 
 /// bitWidthTy returns the mycelium type of a width-n bit string: Array[Bit, n].
-fn bitWidthTy(width: u32) myc.dyn.Type {
-    return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = width } };
+/// The Bit element descriptor is posted (rather than a zero-ref placeholder),
+/// since the runtime type model loads descriptors out of the store.
+fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.dyn.Type {
+    return .{ .array = .{ .elem = try anyTypeFor(io, wo, .{ .bit = .{} }), .len = width } };
 }
 
 /// portType returns the structural spore Port type: both motor and sensor are
 /// opaque AnyTypes (void), matching what `myc.Port(void, void)` produces.
 /// Spore has no first-class motor/sensor types yet, so every `(Port M S)`
 /// reference collapses to the same opaque structural type.
-fn portType() myc.dyn.Type {
-    return .{ .port = .{ .motor = myc.AnyType.comptimeInit(void), .sensor = myc.AnyType.comptimeInit(void) } };
+fn portType(io: std.Io, wo: stores.WO) !myc.dyn.Type {
+    return .{ .port = .{ .motor = try anyTypeFor(io, wo, .{ .product = &.{} }), .sensor = try anyTypeFor(io, wo, .{ .product = &.{} }) } };
 }
 
 /// opaqueRefType is the natural type of a bare CID literal: a reference to an
 /// opaque pointee (`Ref(Opaque)`), i.e. a 256-bit content address with no
 /// statically-known pointee type. In a `(Ref T)` position a CID coerces to the
 /// typed reference instead.
-fn opaqueRefType() myc.dyn.Type {
-    return .{ .ref = .{ .elem = myc.AnyType.comptimeInit(anyopaque) } };
+fn opaqueRefType(io: std.Io, wo: stores.WO) !myc.dyn.Type {
+    return .{ .ref = .{ .elem = try anyTypeFor(io, wo, .{ .opaque_ = .{} }) } };
 }
 
 /// InvalidTypeExpr is raised when a type expression cannot be resolved to a
@@ -749,22 +751,9 @@ fn structAnyType(io: std.Io, wo: stores.WO, comptime kind: enum { product, sum }
 
 /// anyTypeFor serializes a resolved dyn.Type into its AnyType descriptor,
 /// posting any composite descriptors it needs.
+/// TODO: remove this and call postAnyType directly.
 fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.dyn.Type) !myc.AnyType {
-    return switch (ty) {
-        .bit => myc.AnyType.comptimeInit(myc.Bit),
-        .array => |a| myc.AnyType.init(myc.ArrayType, io, wo, a),
-        .list => |l| myc.AnyType.init(myc.ListType, io, wo, l),
-        .port => |p| myc.AnyType.init(myc.PortType, io, wo, p),
-        .proc => |p| myc.AnyType.init(myc.ProcType, io, wo, p),
-        .ref => |r| myc.AnyType.init(myc.RefType, io, wo, r),
-        .product => |fields| structAnyType(io, wo, .product, fields),
-        .sum => |fields| structAnyType(io, wo, .sum, fields),
-        .distinct => |d| try distinctAnyType(io, wo, d),
-        .any_value => myc.AnyType.comptimeInit(myc.AnyValue),
-        .any_type => myc.AnyType.comptimeInit(myc.AnyType),
-        .opaque_kind => myc.AnyType.comptimeInit(anyopaque),
-        else => error.CannotInfer,
-    };
+    return ty.toAnyType(io, wo);
 }
 
 const distinctTypeBytes = @bitSizeOf(myc.DistinctType) / 8;
@@ -813,9 +802,14 @@ fn buildNameIndexDesc(io: std.Io, wo: stores.WO, fields: []const StructLayoutFie
     const desc_value = try zmyc.marshal([]StructDescEntry, io, wo, entries[0..n]);
     return myc.AnyValue.init(StructDescM, io, wo, desc_value);
 }
+
 /// byteType returns the mycelium type of a Byte (Array[Bit, 8]).
-fn byteType() myc.dyn.Type {
-    return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = 8 } };
+fn byteType(io: std.Io, dst: stores.WO) !myc.DynType {
+    const at = try myc.AnyType.init(myc.BitType, io, dst, myc.BitType{});
+    return .{ .array = .{
+        .elem = at,
+        .len = 8,
+    } };
 }
 
 /// makeProcValue posts a Proc value whose descriptor names `input_at` as its
@@ -839,7 +833,7 @@ fn makeProcValue(io: std.Io, wo: stores.WO, input_at: myc.AnyType, out_at: myc.A
 /// lambda's In (the second field) becomes the entrypoint input.
 fn mainInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, proc_value: myc.AnyValue) !myc.AnyType {
     _ = wo;
-    var ht = try myc.dyn.HeapType.init(io, std.heap.page_allocator, ro, proc_value._type);
+    var ht = try myc.dyn.ManType.init(io, std.heap.page_allocator, ro, proc_value._type);
     defer ht.deinit();
     const pd = switch (ht.x) {
         .proc => |p| p,
@@ -869,16 +863,16 @@ fn lambdaOutType(io: std.Io, wo: stores.WO, ret_ty: ?myc.dyn.Type, expected: ?my
 /// capType returns the declared type of a captured variable's Ctx slot: the
 /// binding's statically-known mycelium type when tracked, else an AnyValue.
 fn capType(io: std.Io, wo: stores.WO, cap: Capture) !myc.AnyType {
-    const ty = cap.code.ty orelse return myc.AnyType.comptimeInit(myc.AnyValue);
+    const ty = cap.code.ty orelse return anyTypeFor(io, wo, .{ .any_value = .{} });
     return anyTypeFor(io, wo, ty);
 }
 
 /// typeFromAnyType recovers a mycelium dyn.Type from its posted descriptor.
 /// The descriptor's composite product/sum field slices are read out of the
 /// store and deep-copied into `alloc`, so the returned type outlives the
-/// short-lived HeapType used to decode it.
+/// short-lived ManType used to decode it.
 fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: myc.AnyType) !myc.dyn.Type {
-    var ht = try myc.dyn.HeapType.init(io, alloc, ro, at);
+    var ht = try myc.dyn.ManType.init(io, alloc, ro, at);
     defer ht.deinit();
     return dupDynType(alloc, ht.x);
 }
@@ -902,12 +896,12 @@ fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
     if (std.mem.eql(u8, s, "Bit")) return .{ .bit = .{} };
     if (std.mem.eql(u8, s, "Unit")) return .{ .product = &.{} };
     if (std.mem.eql(u8, s, "Empty")) return .{ .sum = &.{} };
-    if (std.mem.eql(u8, s, "Opaque")) return .{ .opaque_kind = {} };
-    if (std.mem.eql(u8, s, "Byte")) return byteType();
-    if (std.mem.eql(u8, s, "String")) return .{ .list = .{ .elem = try anyTypeFor(io, wo, byteType()) } };
+    if (std.mem.eql(u8, s, "Opaque")) return .{ .opaque_ = .{} };
+    if (std.mem.eql(u8, s, "Byte")) return byteType(io, wo);
+    if (std.mem.eql(u8, s, "String")) return .{ .list = .{ .elem = try anyTypeFor(io, wo, try byteType(io, wo)) } };
     if (s.len >= 2 and s[0] == 'B' and isAllDigits(s[1..])) {
         const n = std.fmt.parseInt(u16, s[1..], 10) catch return error.InvalidTypeExpr;
-        return .{ .array = .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = n } };
+        return try bitWidthTy(io, wo, n);
     }
     // A defined type alias: re-evaluate its `def` value as a type expression.
     if (ast_index.get(s)) |type_ast| {
@@ -1129,7 +1123,7 @@ fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro:
             return .{ .array = .{ .elem = try anyTypeFor(io, wo, elem), .len = len } };
         },
         .port => {
-            return portType();
+            return try portType(io, wo);
         },
         .ref => {
             if (children.len != 2) return error.InvalidTypeExpr;
@@ -1262,7 +1256,7 @@ fn fitsWidth(v: u16, w: u16) bool {
 /// `B<n>` symbol constrains the body to a bit string of that width. Unknown
 /// or unsupported widths yield null (no constraint), falling back to the
 /// normal translation rules.
-fn retExpected(ret: ast_mod.AST) ?myc.dyn.Type {
+fn retExpected(io: std.Io, wo: stores.WO, ret: ast_mod.AST) !?myc.dyn.Type {
     // A `(Port M S)` return type resolves to the structural Port type; the
     // motor/sensor arguments are not yet first-class spore types, so they are
     // structurally void.
@@ -1274,7 +1268,7 @@ fn retExpected(ret: ast_mod.AST) ?myc.dyn.Type {
                 .Symbol => |s| std.mem.eql(u8, s, "Port"),
                 else => false,
             };
-            if (head) return portType();
+            if (head) return try portType(io, wo);
         }
         return null;
     }
@@ -1286,11 +1280,11 @@ fn retExpected(ret: ast_mod.AST) ?myc.dyn.Type {
     if (std.mem.eql(u8, s, "Unit")) return null;
     if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) {
         const n = s[1] - '0';
-        if (n == 1 or n == 8) return bitWidthTy(n);
+        if (n == 1 or n == 8) return try bitWidthTy(io, wo, n);
     }
     if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) {
         const n: u8 = tryParseTwoDigits(s[1], s[2]) orelse return null;
-        if (n == 16) return bitWidthTy(n);
+        if (n == 16) return try bitWidthTy(io, wo, n);
     }
     return null;
 }
@@ -1332,10 +1326,10 @@ fn paramWidth(annot: ast_mod.AST) ?u16 {
 /// `(xs i)` — can reason about it. `B<n>` annotations carry a bit width;
 /// Array/List/Product/Sum/Distinct annotations resolve to their container
 /// type. Any other (or unresolvable) annotation leaves the binding untyped.
-fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) Code {
+fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) !Code {
     const bits = paramWidth(annot);
     if (bits) |w| {
-        return .{ .node = node, .bits = w, .ty = bitWidthTy(w) };
+        return .{ .node = node, .bits = w, .ty = try bitWidthTy(io, wo, w) };
     }
     // Array/List/Product/Sum/Distinct annotations give the binding a
     // statically-known container type, enabling call-syntax access —
@@ -1365,7 +1359,7 @@ fn dynTypeBits(ty: myc.dyn.Type) ?u16 {
 }
 
 /// dupDynType deep-copies a dynamic type into `alloc`, so a type loaded
-/// from a HeapType's arena (whose product/sum field slices live there)
+/// from a ManType's arena (whose product/sum field slices live there)
 /// outlives the loader.
 fn dupDynType(alloc: std.mem.Allocator, ty: myc.dyn.Type) !myc.dyn.Type {
     return switch (ty) {
@@ -1532,7 +1526,7 @@ const Gen = struct {
     /// Array used as a Ctx placeholder.
     fn imm(self: *Gen, io: std.Io, wo: stores.WO, bits: u32, v: u32) !myc.ProgBuilder.Node {
         if (bits > 32) return error.InvalidImmediate;
-        const at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = myc.AnyType.comptimeInit(myc.Bit), .len = bits });
+        const at = try anyTypeFor(io, wo, try bitWidthTy(io, wo, bits));
         var buf: [4]u8 = undefined;
         @memset(&buf, 0);
         // Copy `bits` low bits of `v`, little-endian.
@@ -1540,7 +1534,7 @@ const Gen = struct {
             const b: u32 = (v >> @intCast(k)) & 1;
             buf[k / 8] |= @as(u8, @intCast(b)) << @intCast(k % 8);
         }
-        return self.addConst(buf[0..(bits + 7) / 8], at);
+        return self.addConst(buf[0 .. (bits + 7) / 8], at);
     }
     /// compile-time constant and returns its node. CRAFT's type operand is a
     /// node of the target type itself (its static type is the crafted type),
@@ -1552,9 +1546,9 @@ const Gen = struct {
         // Bit's descriptor is empty; post the empty blob so type-closure
         // reads succeed for comptime-derived descriptors.
         _ = try wo.post(io, &.{});
-        var ht = try myc.dyn.HeapType.init(io, self.alloc, self.ro, at);
+        var ht = try myc.dyn.ManType.init(io, self.alloc, self.ro, at);
         defer ht.deinit();
-        const bits = try ht.sizeOf(io, self.alloc, self.ro);
+        const bits = try ht.x.sizeOf(io, self.alloc, self.ro);
         const buf = try self.alloc.alloc(u8, (bits + 7) / 8);
         defer self.alloc.free(buf);
         @memset(buf, 0);
@@ -1585,9 +1579,9 @@ const Gen = struct {
         const sizes = try std.heap.page_allocator.alloc(myc.Size, n);
         var total_bits: myc.Size = 0;
         for (0..n) |i| {
-            var ht = try myc.dyn.HeapType.init(io, self.alloc, self.ro, self.consts.items[i].ty);
+            var ht = try myc.dyn.ManType.init(io, self.alloc, self.ro, self.consts.items[i].ty);
             defer ht.deinit();
-            sizes[i] = try ht.sizeOf(io, self.alloc, self.ro);
+            sizes[i] = try ht.x.sizeOf(io, self.alloc, self.ro);
             total_bits += sizes[i];
         }
         const value = try std.heap.page_allocator.alloc(u8, (total_bits + 7) / 8);
@@ -2089,7 +2083,7 @@ pub const Compiler = struct {
     fn compileLambda(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
         const params = lambda[0].parsed.Table;
         const n = params.len;
-        const expected = retExpected(lambda[1]);
+        const expected = try retExpected(io, wo, lambda[1]);
         const ret_ty = try resolveRetType(alloc, io, wo, self.ro, file_scope, asts, macros, lambda[1]);
         const captures = try collectCaptures(alloc, prims, lambda, parent);
         defer alloc.free(captures);
@@ -2158,7 +2152,7 @@ pub const Compiler = struct {
                             in_prod
                         else
                             try pb.field(in_prod, try pb.indexConst(@intCast(k)));
-                        try scope.put(nm, boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
+                        try scope.put(nm, try boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
                     }
                 }
             } else {
@@ -2172,7 +2166,7 @@ pub const Compiler = struct {
                         input_node
                     else
                         try pb.field(input_node, try pb.indexConst(@intCast(k)));
-                    try scope.put(nm, boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
+                    try scope.put(nm, try boundParam(io, wo, gen.ro, gen.file_scope, asts, nd, pair.right));
                 }
             }
         }
@@ -2289,7 +2283,7 @@ pub const Compiler = struct {
                         return error.CannotInfer;
                     }
                     const n = try gen.imm(io, wo, @intCast(w), v);
-                    return .{ .node = n, .bits = w, .ty = bitWidthTy(w) };
+                    return .{ .node = n, .bits = w, .ty = try bitWidthTy(io, wo, w) };
                 },
                 .other => {
                     return error.CannotInfer;
@@ -2298,7 +2292,7 @@ pub const Compiler = struct {
         }
         const width: u8 = numWidth(v);
         const n = try gen.imm(io, wo, width, v);
-        return .{ .node = n, .bits = width, .ty = bitWidthTy(width) };
+        return .{ .node = n, .bits = width, .ty = try bitWidthTy(io, wo, width) };
     }
 
     /// compileSymbolRef resolves a symbol to a previously-bound Code. When a
@@ -2419,7 +2413,7 @@ pub const Compiler = struct {
         // Load the inner leaf's dynamic structure to compare with the
         // result's static type.
         _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-        var ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, inner) catch return null;
+        var ht = myc.dyn.ManType.init(io, gen.alloc, gen.ro, inner) catch return null;
         defer ht.deinit();
         if (!typesMatch(got, ht.x)) return null;
 
@@ -2458,7 +2452,7 @@ pub const Compiler = struct {
     /// as a compile-time constant in the program data.
     fn compileStringLiteral(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
         const str_val = try myc.String.init(io, wo, s);
-        const byte_ty = try anyTypeFor(io, wo, byteType());
+        const byte_ty = try anyTypeFor(io, wo, try byteType(io, wo));
         const string_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
         const result = Code{
             .node = try gen.addConst(tightBytes(myc.String, &str_val), string_ty),
@@ -2492,8 +2486,8 @@ pub const Compiler = struct {
         }
         const ref_ty: myc.dyn.Type = if (expected) |e| blk: {
             if (std.meta.activeTag(e) == .ref) break :blk e;
-            break :blk opaqueRefType();
-        } else opaqueRefType();
+            break :blk try opaqueRefType(io, wo);
+        } else try opaqueRefType(io, wo);
         const at = try anyTypeFor(io, wo, ref_ty);
         const result = Code{
             .node = try gen.addConst(cid[0..], at),
@@ -2518,7 +2512,7 @@ pub const Compiler = struct {
                 // Elements are compiled against the array's element type so
                 // their widths match the layout (e.g. Bits in Array[Bit, n]).
                 _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-                var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
+                var elem_ht = myc.dyn.ManType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
                 defer elem_ht.deinit();
                 var bits = if (items.len == 0) try gen.imm(io, wo, 0, 0) else (try self.compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
                 for (0..items.len) |i| {
@@ -2533,7 +2527,7 @@ pub const Compiler = struct {
             },
             .list => |l| {
                 _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-                var elem_ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
+                var elem_ht = myc.dyn.ManType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
                 defer elem_ht.deinit();
                 var bits: ?myc.ProgBuilder.Node = null;
                 for (0..items.len) |i| {
@@ -2573,7 +2567,7 @@ pub const Compiler = struct {
     /// CRAFT re-types the packed bits.
     fn concatCellNeedsWrap(declared: myc.dyn.Type) bool {
         return switch (declared) {
-            .any_value, .opaque_kind => true,
+            .any_value, .opaque_ => true,
             else => false,
         };
     }
@@ -2597,7 +2591,7 @@ pub const Compiler = struct {
     fn eraseToAnyValue(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!myc.ProgBuilder.Node {
         const at = try anyTypeFor(io, wo, code.ty.?);
         const ref_node = try gen.pb.postRef(code.node);
-        const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), myc.AnyType.comptimeInit(myc.AnyType));
+                    const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, .{ .any_type = .{} }));
         const av_bits = try gen.pb.concat(ref_node, type_node);
         const av_at = try anyTypeFor(io, wo, .{ .any_value = .{} });
         const exemplar = try gen.craftExemplar(io, wo, av_at);
@@ -2848,13 +2842,13 @@ pub const Compiler = struct {
                 // mycelium instructions rather than to a call of some Proc.
                 .cond => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const gate = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], bitWidthTy(1));
+                    const gate = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 1));
                     const x = try self.compileAST(io, wo, gen, scope, diags, children[2], expected);
                     return self.conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.cond(gate.node, x.node), .bits = x.bits, .ty = x.ty }, expected, node);
                 },
                 .condNot => {
                     if (children.len != 3) return error.UnsupportedBody;
-                    const gate = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], bitWidthTy(1));
+                    const gate = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 1));
                     const x = try self.compileAST(io, wo, gen, scope, diags, children[2], expected);
                     return self.conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.condNot(gate.node, x.node), .bits = x.bits, .ty = x.ty }, expected, node);
                 },
@@ -2876,7 +2870,7 @@ pub const Compiler = struct {
                         return self.conform(io, wo, gen, scope, diags, result, expected, node);
                     }
                     const bits = if (a.bits != null and b.bits != null) a.bits.? + b.bits.? else null;
-                    const ty = if (bits) |bw| bitWidthTy(bw) else null;
+                    const ty = if (bits) |bw| try bitWidthTy(io, wo, bw) else null;
                     const result: Code = .{ .node = try gen.pb.concat(a.node, b.node), .bits = bits, .ty = ty };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
@@ -2902,12 +2896,12 @@ pub const Compiler = struct {
                     // xor compiles inline (no secondary Proc), so it never needs a
                     // second Builder. a and b are 1-bit; concat to a 2-bit select
                     // and MUX over the [0,1,1,0] truth table.
-                    const a = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], bitWidthTy(1));
-                    const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], bitWidthTy(1));
+                    const a = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 1));
+                    const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 1));
                     const sel = try gen.pb.concat(a.node, b.node);
                     const table = try gen.imm(io, wo, 4, 0b0110);
                     const result = try gen.pb.mux(table, sel);
-                    const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
+                    const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = try bitWidthTy(io, wo, 1) };
                     return self.conform(io, wo, gen, scope, diags, code, expected, node);
                 },
                 // eq(a, b) => Bit: content equality of two runtime values.
@@ -2915,7 +2909,7 @@ pub const Compiler = struct {
                     if (children.len != 3) return error.UnsupportedBody;
                     const a = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
                     const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], a.ty);
-                    const code = Code{ .node = try gen.pb.eq(a.node, b.node), .bits = @as(?u16, 1), .ty = bitWidthTy(1) };
+                    const code = Code{ .node = try gen.pb.eq(a.node, b.node), .bits = @as(?u16, 1), .ty = try bitWidthTy(io, wo, 1) };
                     return self.conform(io, wo, gen, scope, diags, code, expected, node);
                 },
                 // add(a, b) => Array[Bit, 32]: modular 32-bit addition. Both
@@ -2931,7 +2925,7 @@ pub const Compiler = struct {
                 .field => {
                     if (children.len != 3) return error.UnsupportedBody;
                     const prod = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], bitWidthTy(32));
+                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 32));
                     // A Distinct operand (a Struct/TaggedUnion spelled through
                     // a primitive field form) is UNCRAFTed to its base first,
                     // so FIELD sees a statically-known container.
@@ -2943,7 +2937,7 @@ pub const Compiler = struct {
                 .listslot => {
                     if (children.len != 3) return error.UnsupportedBody;
                     const list = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], bitWidthTy(32));
+                    const idx = try self.compileAST(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 32));
                     const result: Code = .{ .node = try gen.pb.listSlot(list.node, idx.node) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
@@ -3016,7 +3010,7 @@ pub const Compiler = struct {
                 .which => {
                     if (children.len != 2) return error.UnsupportedBody;
                     const x = try self.compileAST(io, wo, gen, scope, diags, children[1], null);
-                    const result: Code = .{ .node = try gen.pb.which(x.node), .bits = @as(?u16, 32), .ty = bitWidthTy(32) };
+                    const result: Code = .{ .node = try gen.pb.which(x.node), .bits = @as(?u16, 32), .ty = try bitWidthTy(io, wo, 32) };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
                 // interact(port, value) sends `value` to the host on `port`
@@ -3057,7 +3051,7 @@ pub const Compiler = struct {
                     // the ANYVALUE_UNWRAP, within its 8-bit relative operand
                     // range.
                     const av = try self.compileAST(io, wo, gen, scope, diags, children[2], null);
-                    const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), myc.AnyType.comptimeInit(myc.AnyType));
+        const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, .{ .any_type = .{} }));
                     const result: Code = .{ .node = try gen.pb.anyValueUnwrap(av.node, type_node), .bits = dynTypeBits(ty), .ty = ty };
                     return self.conform(io, wo, gen, scope, diags, result, expected, node);
                 },
@@ -3259,7 +3253,7 @@ pub const Compiler = struct {
         _ = .{ self, io, wo, gen, scope, diags, node };
         // Literal operands are widened to B32 so `(add 1 2)` compiles;
         // non-literals keep their natural width and are checked below.
-        const b32 = bitWidthTy(32);
+        const b32 = try bitWidthTy(io, wo, 32);
         const a = try self.compileArgSoft(io, wo, gen, scope, diags, children[1], b32);
         const b = try self.compileArgSoft(io, wo, gen, scope, diags, children[2], b32);
         if (a.bits == null or b.bits == null or a.bits.? != b.bits.?) return error.AddTypeMismatch;
@@ -3273,7 +3267,7 @@ pub const Compiler = struct {
         // wrapping add; the same blob is now in the store, so a VM without the
         // accelerator can still load and interpret the full-adder program.
         const adder_prog = try vm.accelerators.buildFullAdder(io, wo);
-        std.debug.assert(adder_prog == vm.accelerators.Accels.add32.prog);
+        std.debug.assert(adder_prog == (try vm.accelerators.Accels.add32()).prog);
         const PT = myc.Proc(myc.Product(&.{ u32, u32 }), u32);
         const proc_ty = try zmyc.deriveAnyType(PT, io, wo);
         const proc_node = try gen.addConst(tightBytes(PT, &PT{ .prog = adder_prog }), proc_ty);
@@ -3282,24 +3276,24 @@ pub const Compiler = struct {
         const result: Code = .{
             .node = try gen.pb.apply(proc_node, both),
             .bits = @as(?u16, 32),
-            .ty = bitWidthTy(32),
+            .ty = try bitWidthTy(io, wo, 32),
         };
         return self.conform(io, wo, gen, scope, diags, result, expected, node);
     }
 
     /// erasureParam reports whether a declared parameter type erases a passing
-/// value into a real AnyValue cell: an AnyValue slot (or an unresolvable/
-/// opaque one, whose descriptor falls back to opaque_kind) has a fixed
-/// 544-bit cell layout instead of a native width, so a concrete argument must
-/// be erased (post + type tag) to match it.
-fn erasureParam(ty: myc.dyn.Type) bool {
-    return switch (ty) {
-        .any_value, .opaque_kind => true,
-        else => false,
-    };
-}
+    /// value into a real AnyValue cell: an AnyValue slot (or an unresolvable/
+    /// opaque one, whose descriptor falls back to opaque_) has a fixed
+    /// 544-bit cell layout instead of a native width, so a concrete argument must
+    /// be erased (post + type tag) to match it.
+    fn erasureParam(ty: myc.dyn.Type) bool {
+        return switch (ty) {
+            .any_value, .opaque_ => true,
+            else => false,
+        };
+    }
 
-/// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
+    /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc to
     /// an input crafted as Product[Ctx, In] with Ctx implicitly empty. When
     /// the head resolves to an Array or List binding, the call is a container
     /// access/assignment instead (see compileContainerCall). The result of a
@@ -3537,7 +3531,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
                     if (v >= fields.len) return error.FieldOutOfRange;
                     return self.fieldAccessCode(io, wo, gen, scope, diags, node, callee, fields[v], @intCast(v), expected);
                 }
-                const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], bitWidthTy(32));
+                const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 32));
                 const field_node = try gen.pb.field(callee.node, idx.node);
                 const code = Code{ .node = field_node, .bits = null, .ty = null };
                 return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
@@ -3587,7 +3581,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
     fn loadDynType(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, at: myc.AnyType) !myc.dyn.Type {
         _ = self;
         _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-        var ht = myc.dyn.HeapType.init(io, gen.alloc, gen.ro, at) catch return error.CannotInfer;
+        var ht = myc.dyn.ManType.init(io, gen.alloc, gen.ro, at) catch return error.CannotInfer;
         defer ht.deinit();
         // The loaded structure outlives the loader's arena; allocate from
         // the page allocator so per-test leak checking does not flag it.
@@ -3601,9 +3595,9 @@ fn erasureParam(ty: myc.dyn.Type) bool {
     /// out when constructing a Sum value.
     fn atSize(self: *Self, io: std.Io, gen: *Gen, at: myc.AnyType) !myc.Size {
         _ = self;
-        var ht = try myc.dyn.HeapType.init(io, gen.alloc, gen.ro, at);
+        var ht = try myc.dyn.ManType.init(io, gen.alloc, gen.ro, at);
         defer ht.deinit();
-        return try ht.sizeOf(io, gen.alloc, gen.ro);
+        return try ht.x.sizeOf(io, gen.alloc, gen.ro);
     }
 
     /// resolveNameIndex resolves a field/case *name symbol* against a
@@ -3632,7 +3626,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
     fn compileWhichCall(self: *Self, io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.dyn.Type) anyerror!?Code {
         _ = children;
         const which_node = try gen.pb.which(callee.node);
-        const code = Code{ .node = which_node, .bits = @as(?u16, 32), .ty = bitWidthTy(32) };
+        const code = Code{ .node = which_node, .bits = @as(?u16, 32), .ty = try bitWidthTy(io, wo, 32) };
         return (try self.conform(io, wo, gen, scope, diags, code, expected, node));
     }
 
@@ -3650,7 +3644,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
         // Load the element type's structure to type the access result and
         // to type-check the assigned value.
         const elem = try self.loadDynType(io, wo, gen, elem_at);
-        const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], bitWidthTy(32));
+        const idx = try self.compileAST(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 32));
         if (children.len == 2) {
             // Access: (xs i) => T.
             const slot_node = switch (cont) {
@@ -3735,7 +3729,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
         // just the AnyProg) and re-post it under the entrypoint type,
         // preserving the def's declared return type.
         const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = proc_value.ref.cid });
-        var ht = try myc.dyn.HeapType.init(io, std.heap.page_allocator, ro, proc_value._type);
+        var ht = try myc.dyn.ManType.init(io, std.heap.page_allocator, ro, proc_value._type);
         defer ht.deinit();
         const out_at = switch (ht.x) {
             .proc => |p| p.out,

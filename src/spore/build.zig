@@ -26,11 +26,11 @@ pub const Source = struct {
     data: *anyopaque,
     func: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice,
 
-    // import returns NotFound unless `path` starts with `prefix`; when it
-    // does, it strips the prefix and dispatches the remainder to `func`.
+    // import returns ImportNotFound unless `path` starts with `prefix`; when
+    // it does, it strips the prefix and dispatches the remainder to `func`.
     pub fn import(self: Source, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !FileSlice {
         if (!std.mem.startsWith(u8, path, self.prefix)) {
-            return error.NotFound;
+            return error.ImportNotFound;
         }
         return self.func(self.data, io, alloc, path[self.prefix.len..]);
     }
@@ -62,7 +62,7 @@ pub const WantFSSource = struct {
         }
 
         // Only regular spore source files are imported.
-        if (!std.mem.endsWith(u8, path, ".sp")) return error.NotFound;
+        if (!std.mem.endsWith(u8, path, ".sp")) return error.ImportNotFound;
 
         const contents = try readFile(alloc, io, self.ro, entries, path);
         errdefer alloc.free(contents);
@@ -121,7 +121,7 @@ pub const JSONSource = struct {
         // A single file whose key is exactly `path`. Only spore source files are
         // imported.
         if (entries.get(path)) |v| {
-            if (!std.mem.endsWith(u8, path, ".sp")) return error.NotFound;
+            if (!std.mem.endsWith(u8, path, ".sp")) return error.ImportNotFound;
             const contents = try alloc.dupe(u8, v.string);
             errdefer alloc.free(contents);
             try files.append(alloc, .{ .name = try alloc.dupe(u8, basename(path)), .contents = contents });
@@ -146,7 +146,7 @@ pub const JSONSource = struct {
             if (std.mem.indexOfScalar(u8, rest.?, '/') != null) continue;
             try files.append(alloc, .{ .name = try alloc.dupe(u8, rest.?), .contents = try alloc.dupe(u8, content.string) });
         }
-        if (files.items.len == 0) return error.NotFound;
+        if (files.items.len == 0) return error.ImportNotFound;
         std.mem.sort(File, files.items, {}, lessThanFile);
         return files.toOwnedSlice(alloc);
     }
@@ -218,7 +218,7 @@ pub const Builder = struct {
         if (self.stdlib.import(io, self.allocator, path)) |fs| {
             return fs;
         } else |_| {}
-        return error.NotFound;
+        return error.ImportNotFound;
     }
 
     // buildPath builds (or returns the cached) Module for `path`, recursively
@@ -274,7 +274,7 @@ fn dirImportFn(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8)
     _ = io;
     _ = wo;
     const b: *Builder = @ptrCast(@alignCast(data));
-    return b.modules.get(pkgpath) orelse error.NotFound;
+    return b.modules.get(pkgpath) orelse error.ImportNotFound;
 }
 
 fn freeImportSlice(alloc: std.mem.Allocator, imports: [][]const u8) void {

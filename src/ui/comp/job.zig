@@ -990,7 +990,7 @@ fn ioLineCount(forrest: *const JobForrest, key: IOKey, has_value: bool, default_
     return n;
 }
 
-fn formatRef(buf: []u8, ref: myc.Ref(anyopaque)) []const u8 {
+fn formatRef(buf: []u8, ref: myc.Ref(myc.Opaque)) []const u8 {
     return std.fmt.bufPrint(buf, "@{x:0>64}", .{ref.cid}) catch "@<invalid-ref>";
 }
 

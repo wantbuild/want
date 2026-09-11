@@ -15,30 +15,30 @@
     )
     (let rootfs (docker.rootfs ctx img))
     (let res (linux.run ctx (#typed linux.CSpec {
-                init   : (build.fileAt ctx rootfs "/usr/bin/bash"),
-                args   : ["/usr/bin/bash"],
-                env    : [
-                    "PATH=/usr/bin:/usr/local/sbin",
-                    "SHELL=/usr/bin/bash",
-                    "HOME=/root",
-                    "USER=root",
-                    "XDG_RUNTIME_DIR=/run/user/0",
-                    "WAYLAND_DISPLAY=wayland-1",
-                    "XDG_SESSION_TYPE=wayland",
-                    "TERM=xterm-256color",
-                ],
-                wd     : "/",
-                mounts : [
-                    (linux.mount "/" (linux.snapshot rootfs)),
-                    (linux.mount "/proc" (linux.procfs)),
-                    (linux.mount "/sys" (linux.sysfs)),
-                    (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
-                    (linux.mount "/dev/pts" (linux.devpts)),
-                    (linux.mount "/tmp" (linux.emptyDir)),
-                ],
-                stdin  : (linux.stdin ctx),
-                stderr : (linux.stderr ctx),
-                stdout : (linux.stdout ctx),
+        init   : (build.fileAt ctx rootfs "/usr/bin/bash"),
+        args   : ["/usr/bin/bash"],
+        env    : [
+            "PATH=/usr/bin:/usr/local/sbin",
+            "SHELL=/usr/bin/bash",
+            "HOME=/root",
+            "USER=root",
+            "XDG_RUNTIME_DIR=/run/user/0",
+            "WAYLAND_DISPLAY=wayland-1",
+            "XDG_SESSION_TYPE=wayland",
+            "TERM=xterm-256color",
+        ],
+        wd     : "/",
+        mounts : [
+            (linux.mount "/" (linux.snapshot rootfs)),
+            (linux.mount "/proc" (linux.procfs)),
+            (linux.mount "/sys" (linux.sysfs)),
+            (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
+            (linux.mount "/dev/pts" (linux.devpts)),
+            (linux.mount "/tmp" (linux.emptyDir)),
+        ],
+        stdin  : (linux.stdin ctx),
+        stderr : (linux.stderr ctx),
+        stdout : (linux.stdout ctx),
     })))
     (field res 0)
 })
