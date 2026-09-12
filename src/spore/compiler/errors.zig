@@ -123,6 +123,14 @@ pub const CompileError = ParseError || error{
     /// StructExpectedTable is raised when a Struct typed literal's value is
     /// not a name-keyed Table.
     StructExpectedTable,
+    /// NamedTableOnlyStruct is raised when a symbol-keyed table literal is
+    /// compiled against a type that has no field names to match the keys
+    /// against: a plain Product or Sum. Symbol keys name fields of a Struct
+    /// or cases of a TaggedUnion only.
+    NamedTableOnlyStruct,
+    /// TableIndexInvalid is raised when a numeric-keyed table literal's keys
+    /// are not the ascending indices 0..n-1 the positional form requires.
+    TableIndexInvalid,
     /// StructArityMismatch is raised when a Struct literal names a different
     /// number of fields than the struct declares.
     StructArityMismatch,
@@ -205,6 +213,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.CannotCloseOver => "variable cannot be closed over at compile time",
         error.ExpectedLambdaValue => "expected a lambda",
         error.StructExpectedTable => "a struct value must be a name-keyed table",
+        error.NamedTableOnlyStruct => "named table literals are only valid for struct and tagged union values",
+        error.TableIndexInvalid => "numeric table keys must be the ascending indices 0..n-1",
         error.StructArityMismatch => "struct literal must name every field exactly once",
         error.StructUnknownField => "struct literal names an undeclared field",
         error.StructDuplicateField => "struct literal names a field more than once",

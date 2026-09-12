@@ -15,7 +15,11 @@
     devpts    : Unit,
 }))
 
-/// Mount pins a container path to a source.
+/// Mount pins a container path to a source. It is a plain Product (not a
+/// Struct) so CSpec's base Product descriptor cid-matches linux.cspawn's
+/// CSpawnTask at the host's unwrapAnyValue: nested fields' types must match
+/// the host exactly, and a Struct field would tag the mounts List cells as a
+/// Distinct.
 (def Mount (Product {
     dst : String,
     src : MountSrc,
@@ -41,8 +45,9 @@
 /// CSpec is everything needed to spawn one process inside a new container. It
 /// marshals directly onto the host's CSpawnTask: the executable (a wantfs.Root
 /// with the binary at its root), its argv/env/working directory, its mounts,
-/// and its stdin/stdout/stderr plumbing.
-(def CSpec (Product {
+/// and its stdin/stdout/stderr plumbing. The field order mirrors
+/// linux.cspawn's input struct.
+(def CSpec (Struct {
     init   : build.FS,
     args   : (List String),
     env    : (List String),
@@ -62,86 +67,88 @@
 
 /// snapshot mounts an existing FS, materialized into the container.
 (def snapshot \{root : build.FS} MountSrc {
-    (#typed MountSrc {0 : root})
+    {0 : root}
 })
 
 /// output mounts a fresh writable directory whose contents are captured back
 /// into wantfs after the process exits.
 (def output \{} MountSrc {
-    (#typed MountSrc {1 : {}})
+    {1 : {}}
 })
 
 /// emptyDir mounts a fresh empty directory.
 (def emptyDir \{} MountSrc {
-    (#typed MountSrc {3 : {}})
+    {3 : {}}
 })
 
 /// procfs mounts a fresh procfs.
 (def procfs \{} MountSrc {
-    (#typed MountSrc {4 : {}})
+    {4 : {}}
 })
 
 /// sysfs mounts a fresh sysfs.
 (def sysfs \{} MountSrc {
-    (#typed MountSrc {5 : {}})
+    {5 : {}}
 })
 
 /// cgroup2fs mounts a trimmed cgroup2 filesystem.
 (def cgroup2fs \{} MountSrc {
-    (#typed MountSrc {6 : {}})
+    {6 : {}}
 })
 
 /// devpts mounts a fresh devpts.
 (def devpts \{} MountSrc {
-    (#typed MountSrc {7 : {}})
+    {7 : {}}
 })
 
 /// mount pins a source onto a container path.
 (def mount \{dst : String, src : MountSrc} Mount {
-    (#typed Mount {dst : dst, src : src})
+    {dst, src}
 })
 
 /// stdinClosed closes the process's stdin.
 (def stdinClosed \{} Input {
-    (#typed Input {0 : {}})
+    {0 : {}}
 })
 
 /// stdinNull gives the process an open, empty (/dev/null) stdin, for runtimes
 /// that require standard descriptors to be open rather than closed.
 (def stdinNull \{} Input {
-    (#typed Input {3 : {}})
+    {3 : {}}
 })
 
 /// outputClosed closes a process output stream.
 (def outputClosed \{} Output {
-    (#typed Output {0 : {}})
+    {0 : {}}
 })
 
 /// outputLog captures a process output stream to the job log.
 (def outputLog \{} Output {
-    (#typed Output {1 : {}})
+    {1 : {}}
 })
 
 /// stdin attaches a process's stdin to the build context's stdin port,
 /// so the container inherits the host terminal's stdin.
 (def stdin \{ctx : build.Ctx} Input {
-    (#typed Input {1 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdin") 0))})
+    {1 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdin") 0))}
 })
 
 /// stdout connects a process's stdout to the build context's stdout port.
 (def stdout \{ctx : build.Ctx} Output {
-    (#typed Output {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdout") 0))})
+    {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stdout") 0))}
 })
 
 /// stderr connects a process's stderr to the build context's stderr port.
 (def stderr \{ctx : build.Ctx} Output {
-    (#typed Output {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stderr") 0))})
+    {2 : (unwrapAnyValue (Port Empty Empty) (field (ns.get ctx "stderr") 0))}
 })
 
 /// run spawns the container described by cspec through the linux executor,
-/// returning the CSpawnResult (exit code plus captured outputs).
+/// returning the CSpawnResult (exit code plus captured outputs). The spec is
+/// UNCRAFTed to its base Product before the port operation: the host
+/// unmarshals the plain CSpawnTask shape.
 (def run \{ctx : build.Ctx, cspec : CSpec} CSpawnResult {
-    (build.spawn ctx "linux.cspawn" cspec)
+    (build.spawn ctx "linux.cspawn" (uncraft cspec))
 })
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

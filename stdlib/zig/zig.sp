@@ -6,12 +6,12 @@
 /// so `download.tree` detects the container by magic bytes and decompresses it
 /// before unpacking the tar.
 (def download \{ctx : build.Ctx} build.FS {
-    (build.downloadTree ctx (#typed build.TreeTask {
+    (build.downloadTree ctx {
         urls   : ["https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz"],
         hash   : @24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c,
         algo   : "sha256",
         format : (typed Bit 1),
-    }))
+    })
 })
 
 /// rootfs re-roots the downloaded distribution so its top-level directory
@@ -29,7 +29,7 @@
 (def run \{ctx : build.Ctx, args : (List String)} AnyValue {
     (let dist (download ctx))
     (let root (rootfs ctx dist))
-    (let res (linux.run ctx (#typed linux.CSpec {
+    (let res (linux.run ctx {
         init   : (build.fileAt ctx root "/zig"),
         args   : (concat (typed (List String) ["/zig"]) args),
         env    : ["PATH=/usr/bin", "HOME=/root"],
@@ -43,6 +43,6 @@
         stdin  : (linux.stdin ctx),
         stderr : (linux.stderr ctx),
         stdout : (linux.stdout ctx),
-    })))
+    }))
     (field res 0)
 })

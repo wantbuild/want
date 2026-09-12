@@ -735,7 +735,14 @@ pub const VM = struct {
                 self.data_stack.shrinkRetainingCapacity(frame.frame_base);
                 self.result_value = ia;
             } else {
-                const out_type = frame.last_out_type orelse frame.bytecode.out_type;
+                // The result's type: the last callee's declared out type only
+                // when the program ends with that apply; otherwise the
+                // program's static out type, which accounts for any ops that
+                // follow the last apply (UNCRAFT, FIELD, LIST_SLOT, ...).
+                const out_type = if (frame.bytecode.out_from_callee)
+                    (frame.last_out_type orelse frame.bytecode.out_type)
+                else
+                    frame.bytecode.out_type;
                 if (out_type.ref.cid != 0) {
                     _ = stores.copy(self.io, self.reader(), self.mem.rw().wo(), out_type.ref.cid) catch {};
                     out_type.sync(self.io, self.allocator, self.reader(), self.mem.rw().wo()) catch {};

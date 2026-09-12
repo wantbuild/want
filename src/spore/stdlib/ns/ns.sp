@@ -10,14 +10,14 @@
         (match (eq i len) {
             0: (match (eq name (field (listslot ns i) 0)) {
                     0: (apply self (concat ns (concat (add i 1) name))),
-                    1: (#typed (Maybe AnyValue) {0: (field (listslot ns i) 1)}),
+                    1: {0: (field (listslot ns i) 1)},
                 }),
-            1: (#typed (Maybe AnyValue) {1: {}}),
+            1: {1: {}},
         }))
 })
 
 /// get returns the value stored at name in the namespace, or Nothing when no
 /// entry matches.
 (def get \{ns: NS, name: String} (Maybe AnyValue) {
-    (getIdx ns (typed B32 0) name)
+    (getIdx ns 0 name)
 })

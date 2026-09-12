@@ -74,6 +74,12 @@ pub const BytecodeProg = struct {
     out_loc: Loc,
     out_byte_len: usize,
     out_type: myc.AnyType,
+    /// out_from_callee is true when the program's final node is an APPLY, so
+    /// the result register was last written by a callee frame's return. Only
+    /// then does the live callee's declared out type describe the result;
+    /// otherwise the static out_type (which accounts for any ops that follow
+    /// the last apply, e.g. UNCRAFT, FIELD, LIST_SLOT) is authoritative.
+    out_from_callee: bool,
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *BytecodeProg) void {
@@ -164,6 +170,7 @@ pub fn compile(
             .out_loc = .inl,
             .out_byte_len = 0,
             .out_type = prog.data._type,
+            .out_from_callee = false,
             .allocator = allocator,
         };
     }
@@ -222,6 +229,7 @@ pub fn compile(
             sizes[i] = 32;
             continue;
         };
+        types[i] = v._type;
         types[i] = v._type;
         sizes[i] = v._type.sizeOf(type_checker.io, type_checker.arena.allocator(), type_checker.reader()) catch 32;
     }
@@ -657,6 +665,10 @@ pub fn compile(
         .out_loc = out_loc,
         .out_byte_len = out_byte_len,
         .out_type = out_type,
+        .out_from_callee = switch (prog.nodes[N - 1]) {
+            .i2 => |inst| inst.op == .APPLY,
+            else => false,
+        },
         .allocator = allocator,
     };
 }

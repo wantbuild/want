@@ -22,7 +22,7 @@ test "builder builds a simple multi-file module" {
 
     // Set up the Builder backed by that Root.
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     const module = try buildExpectClean(&builder, &store, "");
@@ -74,7 +74,7 @@ test "builder resolves imports and references alias definitions" {
     const root = try w.flush();
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // The main module defines B8 and Alias, referencing symbols from the
@@ -122,7 +122,7 @@ test "lambda body calls an imported ns.get without a local alias" {
     const root = try w.flush();
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // Compiles cleanly: zero diagnostics.
@@ -145,7 +145,7 @@ test "builder rejects import cycles" {
     const root = try w.flush();
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     try std.testing.expectError(error.ImportCycle, buildExpectClean(&builder, &store, "a.sp"));
@@ -168,15 +168,14 @@ test "imported type alias resolves in a type position" {
     var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
     defer w.deinit();
     try w.putFile("a/a.sp", 0o100644, "(def SomeType (Product B32))\n");
-    try w.putFile("b/b.sp", 0o100644,
-        "(import \"a\")\n" ++
+    try w.putFile("b/b.sp", 0o100644, "(import \"a\")\n" ++
         "(def Use (List a.SomeType))\n" ++
         "(def MountSrc (Sum { snapshot: a.SomeType, output: Unit }))\n" ++
         "(def f \\{x: a.SomeType} B32 {(x 0)})\n");
     const root = try w.flush();
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // Compiles cleanly: zero diagnostics, and every def defined by b. Use and
@@ -194,31 +193,30 @@ test "cross-package typed product compiles cleanly" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    // Package "a" defines types; package "b" imports them and uses (#typed
-    // a.CSpec {...}) with List/Sum/nested-Product fields — the cross-package
-    // type resolution path must not integer-overflow.
+    // Package "a" defines types; package "b" imports them and uses a bare
+    // name-keyed table against the imported Struct-typed return — the
+    // cross-package type resolution path (layout rebuilt from the
+    // descriptor's base + mark) must not integer-overflow.
     var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
     defer w.deinit();
-    try w.putFile("a/a.sp", 0o100644,
-        "(def FS (Product))\n" ++
+    try w.putFile("a/a.sp", 0o100644, "(def FS (Product))\n" ++
         "(def MountSrc (Sum {procfs: Unit, sysfs: Unit, fs: FS}))\n" ++
-        "(def Mount (Product {dst: String, src: MountSrc}))\n" ++
-        "(def CSpec (Product {init: FS, args: (List String), env: (List String), wd: String, mounts: (List Mount)}))\n");
-    try w.putFile("b/b.sp", 0o100644,
-        "(import \"a\")\n" ++
-        "(def rootfs \\{img: a.FS} a.FS {\n" ++
-        "    (#typed a.CSpec {\n" ++
+        "(def Mount (Struct {dst: String, src: MountSrc}))\n" ++
+        "(def CSpec (Struct {init: FS, args: (List String), env: (List String), wd: String, mounts: (List Mount)}))\n");
+    try w.putFile("b/b.sp", 0o100644, "(import \"a\")\n" ++
+        "(def rootfs \\{img: a.FS} a.CSpec {\n" ++
+        "    {\n" ++
         "        init   : img,\n" ++
         "        args   : [\"umoci\"],\n" ++
         "        env    : [\"PATH=/usr/bin\"],\n" ++
         "        wd     : \"/\",\n" ++
         "        mounts : [],\n" ++
-        "    })\n" ++
+        "    }\n" ++
         "})\n");
     const root = try w.flush();
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     const module = try buildExpectClean(&builder, &store, "b");

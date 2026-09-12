@@ -192,6 +192,69 @@ test "duplicate main directive records a diag" {
     try std.testing.expect(output.init != null);
 }
 
+test "main on an inline lambda sets init to a Proc" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The lambda is compiled in place: init is a Proc whose input is the
+    // single parameter's type directly (mvm.apply hands main its marshalled
+    // argument as the whole input).
+    const output = try compileSource(&d.store, &d.diags, "(main \\{x: B32} B32 {x})\n");
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
+
+    var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
+    defer ht.deinit();
+    const in_at = ht.x.proc.in;
+    var in_ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
+    defer in_ht.deinit();
+    try std.testing.expect(in_ht.x == .array);
+    try std.testing.expectEqual(@as(u32, 32), in_ht.x.array.len);
+}
+
+test "main on an inline zero-parameter lambda sets init" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main \\{} Unit {42})\n");
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
+}
+
+test "main on an inline proc directive lambda sets init" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main (#proc \\{} B8 {42}))\n");
+    const init = output.init orelse return error.ExpectedInit;
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
+}
+
+test "main on an inline two-parameter lambda records a MainArity diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main \\{a: B8, b: B8} B8 {a})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
+    try std.testing.expect(output.init == null);
+}
+
+test "an inline main body referencing an undefined symbol records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(main \\{} Unit {missing})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
+    _ = output;
+}
+
 test "def with a let body compiles to a Proc" {
     var d = fresh();
     defer d.store.deinit();
@@ -557,7 +620,9 @@ test "typed product literal widens numbers to field widths" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: B8, b: B16}) {(#typed (Product {a: B8, b: B16}) {a: 7, b: 300})})\n");
+    // A Product value is a positional tuple (or a numeric-keyed table); the
+    // fields widen to their declared widths.
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: B8, b: B16}) {(#typed (Product {a: B8, b: B16}) {7, 300})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -819,7 +884,7 @@ test "typed product literal infers list and numeric field types" {
     // a B8 field must accept a small integer. This exercises Bug 1: before
     // the fix, compileProductVals passed null as the expected type, so list
     // literals in product fields could not be inferred.
-    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: (List String), b: B8}) {(#typed (Product {a: (List String), b: B8}) {a: [\"hi\", \"yo\"], b: 42})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: (List String), b: B8}) {(#typed (Product {a: (List String), b: B8}) {0: [\"hi\", \"yo\"], 1: 42})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -829,7 +894,7 @@ test "typed product literal with empty list field" {
     defer d.diags.deinit();
     // Empty list in a product field: for(1..0) overflowed usize with -1 in
     // compileListLiteral before Bug 2 fix.
-    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: (List String)}) {(#typed (Product {a: (List String)}) {a: []})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: (List String)}) {(#typed (Product {a: (List String)}) {0: []})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -837,8 +902,8 @@ test "typed product literal with nested list-of-product and empty list" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, "(def Mount (Product {dst: String, src: B8}))\n" ++
-        "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {mounts: []})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def Mount (Struct {dst: String, src: B8}))\n" ++
+        "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {0: []})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -850,9 +915,9 @@ test "list literal accepts proc-call elements" {
     // compile: before the fix, compileListLiteral compiled each element with
     // the strict element type, and compileApply rejected the non-any expected
     // type for a proc call.
-    _ = try compileSource(&d.store, &d.diags, "(def Mount (Product {dst: String, src: B8}))\n" ++
-        "(def mkMount \\{d : String} Mount { (#typed Mount {dst: d, src: 1}) })\n" ++
-        "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {mounts: [(mkMount \"/a\"), (mkMount \"/b\")]})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def Mount (Struct {dst: String, src: B8}))\n" ++
+        "(def mkMount \\{d : String} Mount { {dst: d, src: 1} })\n" ++
+        "(def f \\{} (Product {mounts: (List Mount)}) {(#typed (Product {mounts: (List Mount)}) {0: [(mkMount \"/a\"), (mkMount \"/b\")]})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -900,7 +965,7 @@ test "cid literal coerces to a typed ref" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // In a (Ref T) position a CID literal coerces to the typed reference.
-    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {r: (Ref String)}) {(#typed (Product {r: (Ref String)}) {r: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {r: (Ref String)}) {(#typed (Product {r: (Ref String)}) {0: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -910,7 +975,7 @@ test "cid literal as a list element of typed refs" {
     defer d.diags.deinit();
     // A list of (Ref String) whose elements are CID literals, exercising the
     // coercion through compileListLiteral's element typing.
-    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {rs: (List (Ref String))}) {(#typed (Product {rs: (List (Ref String))}) {rs: [@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222]})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {rs: (List (Ref String))}) {(#typed (Product {rs: (List (Ref String))}) {0: [@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222]})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -920,7 +985,7 @@ test "cid literal coerces to a 256-bit Array[Bit]" {
     defer d.diags.deinit();
     // In a (Array Bit 256) position (a B256 hash field) a CID literal types
     // the constant directly as that bit array.
-    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {hash: (Array Bit 256)}) {(#typed (Product {hash: (Array Bit 256)}) {hash: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {hash: (Array Bit 256)}) {(#typed (Product {hash: (Array Bit 256)}) {0: @0000000000000000000000000000000000000000000000000000000000000000})})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -930,7 +995,7 @@ test "cid literal coerces to a B256 parameter" {
     defer d.diags.deinit();
     // A CID literal passed into a B256-typed parameter (the preamble alias for
     // Array[Bit, 256]) coerces to the 256-bit array.
-    _ = try compileSource(&d.store, &d.diags, "(def f \\{h: B256} AnyValue {(#typed (Product {h: B256}) {h: h})})\n(def g \\{} AnyValue {(f @1111111111111111111111111111111111111111111111111111111111111111)})\n");
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{h: B256} AnyValue {(#typed (Product B256) {0: h})})\n(def g \\{} AnyValue {(f @1111111111111111111111111111111111111111111111111111111111111111)})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1558,7 +1623,7 @@ test "#typed builds a product value from field literals" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol("(def f \\{} (Product {a: String, b: String}) {(#typed (Product {a: String, b: String}) {a: \"hi\", b: \"yo\"})})\n", "f");
+    const proc_value = try r.compileSymbol("(def f \\{} (Product {a: String, b: String}) {(#typed (Product {a: String, b: String}) {0: \"hi\", 1: \"yo\"})})\n", "f");
 
     // A zero-parameter proc takes the empty product as its input.
     const InputT = myc.Product(&.{});
@@ -1648,7 +1713,7 @@ test "a value is crafted into a unit product" {
 
     // A B8 value checked against a one-field Product[B8] type is crafted
     // into the product.
-    const proc_value = try r.compileSymbol("(def B8 (Array Bit 8))\n(def f \\{x: B8} AnyValue {(#typed (Product {v: B8}) x)})\n", "f");
+    const proc_value = try r.compileSymbol("(def B8 (Array Bit 8))\n(def f \\{x: B8} AnyValue {(#typed (Product B8) {0: x})})\n", "f");
 
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
     const result = try r.runProcSync(proc_value, args);
@@ -1900,16 +1965,16 @@ const ns_source =
     \\        (match (eq i len) {
     \\            0: (match (eq name (field (listslot ns i) 0)) {
     \\                    0: (apply self (concat ns (concat (add i 1) name))),
-    \\                    1: (#typed (Maybe AnyValue) {0: (field (listslot ns i) 1)}),
+    \\                    1: {0: (field (listslot ns i) 1)},
     \\                }),
-    \\            1: (#typed (Maybe AnyValue) {1: {}}),
+    \\            1: {1: {}},
     \\        }))
     \\})
     \\
     \\/// get returns the value stored at name in the namespace, or Nothing when no
     \\/// entry matches.
     \\(def get \{ns: NS, name: String} (Maybe AnyValue) {
-    \\    (getIdx ns (typed B32 0) name)
+    \\    (getIdx ns 0 name)
     \\})
 ;
 const ns_EntryT = myc.Product(&.{ myc.String, myc.AnyValue });
@@ -2072,4 +2137,205 @@ test "a function call with a B8 return type compiles" {
         std.debug.print("DIAGS:\n{s}\n", .{rendered});
     }
     try std.testing.expectEqual(@as(usize, 0), diags.count());
+}
+
+test "an inline main runs through the vm" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The inline lambda is promoted to the entrypoint Proc and executes like
+    // a symbol-defined main would.
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    const mod = try r.compileModule("(def B8 (Array Bit 8))\n(main \\{x: B8} B8 {x})\n", &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    const init = mod.init orelse return error.ExpectedInit;
+
+    const input = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
+    const result = try r.runProcSync(init, input);
+    try expectValue(&r, result, u8, @as(u8, 7));
+}
+
+test "an inline main closure runs through the vm" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // An inline lambda that references a def closes over nothing at top
+    // level; its promotion to main strips the (empty) context.
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    const mod = try r.compileModule("(def f \\{x: B8} B8 {x})\n(main \\{x: B8} B8 {(f x)})\n", &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    const init = mod.init orelse return error.ExpectedInit;
+
+    const input = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 9));
+    const result = try r.runProcSync(init, input);
+    try expectValue(&r, result, u8, @as(u8, 9));
+}
+
+test "a symbol-keyed table against a product records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Named table literals are reserved for structs and tagged unions; a
+    // product takes a positional tuple or a numeric-keyed table.
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: B8, b: B16}) {(#typed (Product {a: B8, b: B16}) {a: 7, b: 300})})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("named table literals are only valid for struct and tagged union values", d.diags.items.items[0].msg);
+    _ = output;
+}
+
+test "a numeric-keyed table against a product compiles positionally" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Numeric keys are the ascending field indices 0..n-1: the values pack
+    // in declaration order.
+    _ = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: B8, b: B16}) {(#typed (Product {a: B8, b: B16}) {0: 7, 1: 300})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "a numeric-keyed table with out-of-order keys records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} (Product {a: B8, b: B16}) {(#typed (Product {a: B8, b: B16}) {1: 300, 0: 7})})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("numeric table keys must be the ascending indices 0..n-1", d.diags.items.items[0].msg);
+    _ = output;
+}
+
+test "a symbol-keyed table against a sum records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} (Sum B8 Unit) {(#typed (Sum B8 Unit) {x: 7})})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("named table literals are only valid for struct and tagged union values", d.diags.items.items[0].msg);
+    _ = output;
+}
+
+test "a numeric-keyed table against a struct records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def S (Struct {x: B8, y: B16}))\n(def f \\{} S {(#typed S {0: 1, 1: 2})})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a struct value must be a name-keyed table", d.diags.items.items[0].msg);
+    _ = output;
+}
+
+test "an untyped table records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} AnyValue {(#typed AnyValue {a: 1})})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+    _ = output;
+}
+
+test "a bare symbol table at a struct-typed parameter compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The declared parameter type anchors the literal: the fields are
+    // matched by name, order-independently, and widened to the struct's
+    // layout — no #typed needed.
+    _ = try compileSource(&d.store, &d.diags, "(def S (Struct {x: B8, y: B16}))\n" ++
+        "(def f \\{s: S} B8 {(s x)})\n" ++
+        "(def g \\{} B8 {(f {y: 2, x: 1})})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "a bare symbol table at a struct-typed def body compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A def body's bare table is typed by its declared struct return.
+    _ = try compileSource(&d.store, &d.diags, "(def S (Struct {x: B8, y: B16}))\n" ++
+        "(def mk \\{} S { {y: 2, x: 1} })\n" ++
+        "(def f \\{} B8 {(let {s: (mk)} (s x))})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "a one-parameter proc with a product-typed parameter is callable" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A proc whose single parameter is itself a multi-field Product is not
+    // mistaken for a multi-parameter proc: the whole input descriptor is the
+    // parameter's type.
+    _ = try compileSource(&d.store, &d.diags, "(def CSpec (Product {a: B8, b: B16}))\n" ++
+        "(def f \\{c: CSpec} B8 {(c 0)})\n" ++
+        "(def g \\{c: CSpec} AnyValue {(f c)})\n" ++
+        "(def h \\{} AnyValue {(f (#typed CSpec {0: 1, 1: 2}))})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "uncraft of a struct yields the base product" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The uncraft result carries the base Product's static type, so the
+    // value can cross a port boundary: the VM returns the base product and
+    // its fields read positionally.
+    const proc_value = try r.compileSymbol("(def S (Struct {a: B8, b: B16}))\n" ++
+        "(def mk \\{} S { {a: 7, b: 300} })\n" ++
+        "(def f \\{} (Product B8 B16) {(uncraft (mk))})\n", "f");
+
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    std.debug.print("uncraft result type2: {any}\n", .{result._type.type2});
+    var ht = try myc.dyn.ManType.init(r.io(), std.testing.allocator, r.ro(), result._type);
+    defer ht.deinit();
+    std.debug.print("uncraft result man tag: {any}\n", .{std.meta.activeTag(ht.x)});
+    if (ht.x == .product) std.debug.print("fields: {d}\n", .{ht.x.product.len});
+    if (ht.x == .distinct) {
+        var bht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.ro(), ht.x.distinct.base);
+        defer bht.deinit();
+        std.debug.print("distinct base: {any} fields {d}\n", .{ std.meta.activeTag(bht.x), bht.x.product.len });
+    }
+    const P = myc.Product(&.{ u8, u16 });
+    const want_val: P = .{ .data = .{ .@"0" = @as(u8, 7), .@"1" = @as(u16, 300) } };
+    try expectValue(&r, result, P, want_val);
+}
+
+test "a typed task wrapper uncraffts its struct task" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The build.spawn wrapper shape: a typed task flows into an AnyValue
+    // slot, uncrafted so the erased cell carries the base Product descriptor
+    // (the shape the host's unwrapAnyValue expects).
+    const proc_value = try r.compileSymbol("(def FileTask (Struct {urls : (List String), hash : B256, algo : String}))\n" ++
+        "(def mkTask \\{op : String, input : AnyValue} (Struct {op_name : String, input : AnyValue}) { {op_name : op, input : input} })\n" ++
+        "(def f \\{task : FileTask} AnyValue {(uncraft (mkTask \"download.file\" (uncraft task)))})\n", "f");
+
+    const url = try myc.String.init(r.io(), r.wo(), "https://example.com/a.tar");
+    const urls = try myc.List(myc.String).init(r.io(), r.wo(), &.{url});
+    const hash: myc.Array(myc.Bit, 256) = 0xb5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5;
+    const FileTask = myc.Product(&.{ myc.List(myc.String), myc.Array(myc.Bit, 256), myc.String });
+    const task: FileTask = .{ .data = .{
+        .@"0" = urls,
+        .@"1" = hash,
+        .@"2" = try myc.String.init(r.io(), r.wo(), "sha256"),
+    } };
+    const input = try myc.AnyValue.init(FileTask, r.io(), r.wo(), task);
+    const result = try r.runProcSync(proc_value, input);
+
+    // The uncraft result's static type is the base Task product, so the
+    // value crossing the port carries the plain Product descriptor (the
+    // shape the host's unwrapAnyValue expects).
+    try std.testing.expectEqual(myc.Type2.Product(2), result._type.type2);
+    var ht = try myc.dyn.ManType.init(r.io(), std.testing.allocator, r.ro(), result._type);
+    defer ht.deinit();
+    try std.testing.expect(ht.x == .product);
+    try std.testing.expectEqual(@as(usize, 2), ht.x.product.len);
 }

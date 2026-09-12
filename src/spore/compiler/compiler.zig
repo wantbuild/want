@@ -122,6 +122,15 @@ fn lambdaDirectiveValue(prims: *const PrimTable, node: ast_mod.AST) anyerror!?st
     return .{ .kind = kind, .lambda = lambda };
 }
 
+/// MainValue is an inline `(main <value>)` argument compiled during the
+/// compile pass: the compiled value plus the declared parameter count when
+/// the value is a lambda (0 for a constant, so the constant-init path
+/// applies).
+const MainValue = struct {
+    value: myc.AnyValue,
+    arity: usize,
+};
+
 /// lambdaValueOf returns the Lambda a definition's value denotes, either a
 /// bare Lambda or one wrapped in a `(#proc ...)`/`(#closure ...)` directive.
 /// A malformed directive yields null here; toAnyValue reports it.
@@ -211,6 +220,9 @@ pub const Compiler = struct {
             def_arity.deinit();
         }
         var main_node: ?ast_mod.AST = null;
+        // An inline `(main <value>)` argument — typically a lambda —
+        // compiled during the compile pass against the file's scope.
+        var main_value: ?MainValue = null;
 
         // Parse the preamble once and keep its AST alive in `ctx` for the
         // whole compile, so preamble macros (whose definitions reference the
@@ -276,7 +288,7 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             const nodes = ast.parsed.SExpr;
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, .collect, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, .collect, node);
             }
         }
 
@@ -284,27 +296,27 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             const nodes = ast.parsed.SExpr;
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, .compile, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, .compile, node);
             }
         }
 
         return .{
             .ns = try buildNS(io, wo, self.allocator, &values_index),
             .src = src,
-            .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node),
+            .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node, main_value),
         };
     }
 
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, phase: Phase, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, phase, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, phase: Phase, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, main_value, phase, node) catch |e| {
             try errors.recordErr(diags, e, node.beg, node.end);
         };
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, phase: Phase, node: ast_mod.AST) anyerror!void {
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, phase: Phase, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
@@ -331,11 +343,26 @@ pub const Compiler = struct {
                         .collect => try self.collectDef(self.allocator, ast_index, def_arity, prim_table, macro_index, children),
                         .compile => try self.compileDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, prim_table, macro_index, scope, children),
                     },
-                    .main => {
-                        if (phase != .collect) return;
-                        if (children.len != 2) return error.InvalidDirective;
-                        if (main_node.* != null) return error.DuplicateMain;
-                        main_node.* = children[1];
+                    .main => switch (phase) {
+                        .collect => {
+                            if (children.len != 2) return error.InvalidDirective;
+                            if (main_node.* != null or main_value.* != null) return error.DuplicateMain;
+                            main_node.* = children[1];
+                        },
+                        .compile => {
+                            // A symbol argument defers to resolveMain (the
+                            // collected node is resolved against the fully
+                            // compiled values at the end). Any other value
+                            // form — typically an inline lambda — compiles
+                            // here, against this file's scope, exactly like
+                            // a def's value is.
+                            if (children[1].parsed == .Symbol) return;
+                            var arity: usize = 0;
+                            if (lambdaValueOf(prim_table, children[1])) |lam| arity = lam[0].parsed.Table.len;
+                            if (arity > 1) return error.MainArity;
+                            const v = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prim_table, macro_index, scope, children[1], ast_index);
+                            main_value.* = .{ .value = v, .arity = arity };
+                        },
                     },
                     else => {
                         if (phase == .compile) return;
@@ -551,11 +578,21 @@ pub const Compiler = struct {
     /// Proc[In, Out] by stripping the context. A proc-shaped Proc's input is
     /// already In-only and is reused. Any other compile-time value is wrapped
     /// in a Proc[In, Out] whose single DATA node returns it.
-    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, def_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) anyerror!?myc.AnyValue {
+    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, def_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST, main_value: ?MainValue) anyerror!?myc.AnyValue {
+        if (main_value) |mv| {
+            if (mv.arity > 1) {
+                try errors.recordErr(diags, error.MainArity, 0, 0);
+                return null;
+            }
+            if (mv.value._type.type2.code != .PROC) {
+                return try self.constantInit(zctx, io, wo, mv.value);
+            }
+            return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, mv.arity, mv.value));
+        }
         const node = main_node orelse return null;
         const name: ?[]const u8 = switch (node.parsed) {
             .Symbol => |s| s,
-            else => null,
+            else => return null, // an inline value: compiled in the compile pass
         };
         const value = if (name) |s|
             values_index.get(s) orelse {

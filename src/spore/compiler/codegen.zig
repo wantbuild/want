@@ -18,6 +18,7 @@ pub const Capture = sc.Capture;
 pub const StructDescEntry = sc.StructDescEntry;
 pub const StructDescM = sc.StructDescM;
 pub const StructLayout = sc.StructLayout;
+pub const StructLayoutField = sc.StructLayoutField;
 pub const UnionLayout = sc.UnionLayout;
 pub const collectCaptures = sc.collectCaptures;
 pub const resolveType = sc.resolveType;
@@ -785,6 +786,10 @@ pub fn bodyEmitsSelf(prog: vm.Prog) bool {
 pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
     const params = lambda[0].parsed.Table;
     const n = params.len;
+    // The body's expected type: the simple expected type (bit widths,
+    // AnyValue, Port) when the return type constrains one, else the fully
+    // resolved return type (named products, sums, structs, unions, ...), so
+    // a def body's tail literal is typed by its declared return type.
     const expected = try retExpected(io, wo, lambda[1]);
     const ret_ty = try resolveRetType(alloc, io, wo, ro, file_scope, asts, macros, lambda[1]);
     const captures = try collectCaptures(alloc, prims, lambda, parent);
@@ -796,7 +801,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
         .auto => captures.len > 0,
     };
     inline for (0..MaxParams + 1) |k| {
-        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, k, params, expected, ret_ty, lambda[2], values, builtins, file_scope, prims, macros, asts, closure, captures);
+        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, k, params, expected orelse ret_ty, ret_ty, lambda[2], values, builtins, file_scope, prims, macros, asts, closure, captures);
     }
     return error.TooManyParameters;
 }
@@ -1078,7 +1083,10 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
 /// conform checks a compiled Code against an expected type, returning the
 /// Code unchanged when no expected type is given, the Code when its static
 /// type matches, a value crafted into a unit Product[T] or Array[T, 1]
-/// when the result's static type is T, or CannotInfer.
+/// when the result's static type is T, or CannotInfer. A dynamically-typed
+/// result (an AnyValue-valued callee's output) is acceptable in any
+/// position: the caller vouches for the value's real type, and only bits
+/// move at runtime.
 pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.dyn.Type, node: ast_mod.AST) anyerror!Code {
     _ = .{ scope, diags, node };
     const exp = expected orelse return result;
@@ -1087,6 +1095,7 @@ pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diag
     // n]) must match the result's static type exactly.
     if (classifyExpected(exp) == .any) return result;
     if (result.ty) |got| {
+        if (classifyExpected(got) == .any) return result;
         if (typesMatch(got, exp)) return result;
         if (try craftUnitWrap(io, wo, gen, result, got, exp)) |wrapped| return wrapped;
     }
@@ -1286,19 +1295,90 @@ pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope
     return compileProductVals(io, wo, gen, scope, diags, node, fields, items, expected);
 }
 
-/// compileTableLiteral compiles a named `{k: v, ...}` literal against an
-/// expected product type (matched by field order).
+/// compileTableLiteral compiles a `{k: v, ...}` literal against its
+/// expected type. The key kind selects the form: a symbol-keyed table is a
+/// name-keyed literal, valid only for a Struct or TaggedUnion (matched
+/// order-independently against the type's mark); a numeric-keyed table is a
+/// positional literal, valid for a Product (the keys must be the ascending
+/// indices 0..n-1) or for a Sum (a single case index selects the active
+/// case). With no expected type the literal cannot be compiled: a table's
+/// type can only come from context.
 pub fn compileTableLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, pairs: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type) anyerror!Code {
     const exp = expected orelse return error.CannotInfer;
-    const fields = switch (exp) {
-        .product => |fs| fs,
-        else => return error.UnsupportedExpr, // Sum literals not yet supported
-    };
-    if (pairs.len != fields.len) return error.CannotInfer;
-    if (pairs.len > MaxParams) return error.TooManyParameters;
-    var exprs: [MaxParams]ast_mod.AST = undefined;
-    for (pairs, 0..) |pair, i| exprs[i] = pair.right;
-    return compileProductVals(io, wo, gen, scope, diags, node, fields, exprs[0..pairs.len], expected);
+    switch (exp) {
+        .product => |fields| {
+            // Positional numeric keys only: symbol keys are reserved for
+            // structs and tagged unions.
+            for (pairs, 0..) |pair, i| {
+                const k = switch (pair.left.parsed) {
+                    .Number => |s| std.fmt.parseInt(usize, s, 0) catch return error.TableIndexInvalid,
+                    else => return error.NamedTableOnlyStruct,
+                };
+                if (k != i) return error.TableIndexInvalid;
+            }
+            if (pairs.len != fields.len) return error.CannotInfer;
+            if (pairs.len > MaxParams) return error.TooManyParameters;
+            var exprs: [MaxParams]ast_mod.AST = undefined;
+            for (pairs, 0..) |pair, i| exprs[i] = pair.right;
+            return compileProductVals(io, wo, gen, scope, diags, node, fields, exprs[0..pairs.len], expected);
+        },
+        .sum => |cases| {
+            // A sum literal is a single numeric-keyed case; a symbol key
+            // names nothing a sum declares.
+            if (pairs.len > 0 and pairs[0].left.parsed == .Symbol) {
+                return error.NamedTableOnlyStruct;
+            }
+            return compileSumLiteral(io, wo, gen, scope, diags, node, cases, expected);
+        },
+        .distinct => |d| {
+            // A Distinct is a Struct (Product base + name mark) or a
+            // TaggedUnion (Sum base + name mark): rebuild the layout from
+            // the base's field/case types and the mark's name->index map,
+            // then lower as the matching name-keyed literal form. A numeric
+            // key is rejected by the struct/union literal's own table check.
+            const base = try gen.loadDynType(io, wo, d.base);
+            switch (base) {
+                .product => |fs| {
+                    const layout = (try structLayoutFromMark(io, wo, gen, d.mark, fs, StructLayout)) orelse return error.NoFieldNames;
+                    defer std.heap.page_allocator.free(layout.fields);
+                    return compileStructLiteral(io, wo, gen, scope, diags, node, layout, expected);
+                },
+                .sum => |cases| {
+                    const layout = (try structLayoutFromMark(io, wo, gen, d.mark, cases, UnionLayout)) orelse return error.NoFieldNames;
+                    defer std.heap.page_allocator.free(layout.fields);
+                    return compileUnionLiteral(io, wo, gen, scope, diags, node, layout, expected);
+                },
+                else => return error.CannotInfer,
+            }
+        },
+        // No shape to match the keys against: the literal's type can only
+        // come from context.
+        else => return error.CannotInfer,
+    }
+}
+
+/// structLayoutFromMark rebuilds a Struct/Union layout from a Distinct's
+/// base (the field/case types in declaration order) and its name->index
+/// mark (a List[Product[String, Byte]] value). Returns null when the mark
+/// is not such a list or its size disagrees with the base. The layout's
+/// field slice is page-allocated and owned by the caller.
+fn structLayoutFromMark(io: std.Io, wo: stores.WO, gen: *Gen, mark: myc.AnyValue, base_fields: []align(1) const myc.AnyType, comptime Layout: type) !?Layout {
+    const raw = myc.load(StructDescM, io, gen.ro, .{ .cid = mark.ref.cid }) catch return null;
+    const entries = zmyc.unmarshal([]StructDescEntry, gen.alloc, io, gen.ro, raw) catch return null;
+    defer gen.alloc.free(entries);
+    if (entries.len != base_fields.len) return null;
+    const fields = try std.heap.page_allocator.alloc(StructLayoutField, entries.len);
+    errdefer std.heap.page_allocator.free(fields);
+    for (entries) |e| {
+        if (e.index >= base_fields.len) return null;
+        var buf: [256]u8 = undefined;
+        const n = try myc.readString(io, gen.ro, e.name, buf[0..@min(buf.len, e.name.len)]);
+        fields[e.index] = .{
+            .name = try std.heap.page_allocator.dupe(u8, buf[0..n]),
+            .ty = try gen.loadDynType(io, wo, base_fields[e.index]),
+        };
+    }
+    return .{ .fields = fields };
 }
 
 /// compileProductVals builds a Product value from `fields` types and `exprs`
@@ -1442,6 +1522,9 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
         else => return error.SumExpectedTable,
     };
     if (pairs.len != 1) return error.SumNotSingleCase;
+    // A sum literal's key is a case index; a symbol key names nothing a sum
+    // declares (named tables are reserved for structs and tagged unions).
+    if (pairs[0].left.parsed == .Symbol) return error.NamedTableOnlyStruct;
     const sel: usize = switch (pairs[0].left.parsed) {
         .Number => |s| std.fmt.parseInt(usize, s, 0) catch return error.SumExpectedIndex,
         else => return error.SumExpectedIndex,
@@ -1606,7 +1689,32 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 // a primitive field form) is UNCRAFTed to its base first,
                 // so FIELD sees a statically-known container.
                 const prod_node = if (prod.ty) |t| (if (t == .distinct) try gen.pb.uncraft(prod.node) else prod.node) else prod.node;
-                const result: Code = .{ .node = try gen.pb.field(prod_node, idx.node) };
+                var result: Code = .{ .node = try gen.pb.field(prod_node, idx.node) };
+                // A statically-known container yields a statically-known
+                // field/case type (numeric index against a product, sum, or
+                // a Distinct's base).
+                if (prod.ty) |pt| {
+                    if (std.fmt.parseInt(u32, switch (children[2].parsed) {
+                        .Number => |n| n,
+                        else => "",
+                    }, 0) catch null) |si| {
+                        const base: myc.dyn.Type = switch (pt) {
+                            .distinct => |d| try gen.loadDynType(io, wo, d.base),
+                            else => pt,
+                        };
+                        const fields: ?[]align(1) const myc.AnyType = switch (base) {
+                            .product => |fs| fs,
+                            .sum => |cs| cs,
+                            else => null,
+                        };
+                        if (fields) |fs| {
+                            if (si < fs.len) {
+                                const ft = try gen.loadDynType(io, wo, fs[si]);
+                                result = .{ .node = result.node, .bits = dynTypeBits(ft), .ty = ft };
+                            }
+                        }
+                    }
+                }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // listslot(list, idx) evaluates to the idx-th element of a List.
@@ -1614,7 +1722,14 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 if (children.len != 3) return error.UnsupportedBody;
                 const list = try compileAST(io, wo, gen, scope, diags, children[1], null);
                 const idx = try compileAST(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 32));
-                const result: Code = .{ .node = try gen.pb.listSlot(list.node, idx.node) };
+                var result: Code = .{ .node = try gen.pb.listSlot(list.node, idx.node) };
+                // A statically-known List yields a statically-known element.
+                if (list.ty) |lt| {
+                    if (lt == .list) {
+                        const elem = try gen.loadDynType(io, wo, lt.list.elem);
+                        result = .{ .node = result.node, .bits = dynTypeBits(elem), .ty = elem };
+                    }
+                }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // list([a, b, ...]) builds a mycelium List from an array
@@ -1675,11 +1790,20 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             },
             // uncraft(x) deconstructs a crafted value: a Distinct drops
             // its mark, a List becomes Product[Ref[Array[T, n]], B32].
-            // The result type is dynamic.
+            // When the operand's static type is a Distinct the result carries
+            // the base's static type, so the value can be erased into an
+            // AnyValue slot tagged with the base Product descriptor (the
+            // shape host ops' unwrapAnyValue expects at port boundaries).
             .uncraft => {
                 if (children.len != 2) return error.UnsupportedBody;
                 const x = try compileAST(io, wo, gen, scope, diags, children[1], null);
-                const result: Code = .{ .node = try gen.pb.uncraft(x.node) };
+                var result: Code = .{ .node = try gen.pb.uncraft(x.node) };
+                if (x.ty) |t| {
+                    if (t == .distinct) {
+                        const base = try gen.loadDynType(io, wo, t.distinct.base);
+                        result = .{ .node = result.node, .bits = dynTypeBits(base), .ty = base };
+                    }
+                }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // which(x) evaluates to the active Sum case index as a B32.
@@ -1891,6 +2015,20 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     }
 
     const n = table.len;
+    // The match's static type: the expected type the arms were conformed
+    // to, else the arms' common static type when they agree.
+    const result_ty: ?myc.dyn.Type = expected orelse blk: {
+        var common: ?myc.dyn.Type = null;
+        for (arms[0..n]) |a| {
+            const at = a.ty orelse break :blk null;
+            if (common) |c| {
+                if (!typesMatch(c, at)) break :blk null;
+            } else {
+                common = at;
+            }
+        }
+        break :blk common;
+    };
     // For two arms unite(a0, rest) selects a0 when gate 0 holds, else
     // rest (defined iff gate 1 holds).
     if (n == 2) {
@@ -1898,7 +2036,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         const a1 = try gen.pb.cond(gates[1], arms[1].node);
         const rest = try gen.pb.condNot(gates[0], a1);
         const result = try gen.pb.unite(a0, rest);
-        return .{ .node = result, .bits = ref_bits };
+        return .{ .node = result, .bits = ref_bits, .ty = result_ty };
     }
     // More than two arms: fold them into a condNot chain. Each arm
     // cell_i is defined iff its gate g_i holds,no earlier gate holds;
@@ -1916,7 +2054,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         k -= 1;
         acc = try gen.pb.unite(cells[k], try gen.pb.condNot(gates[k], acc));
     }
-    return .{ .node = acc, .bits = ref_bits };
+    return .{ .node = acc, .bits = ref_bits, .ty = result_ty };
 }
 
 /// compileAdd lowers `(add a b)` to an apply of the add32 accelerator
@@ -2020,7 +2158,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     if (nargs > MaxParams) return error.TooManyParameters;
 
     if (isProcInput(callee_v)) {
-        return conform(io, wo, gen, scope, diags, try compileProcApply(io, wo, gen, scope, diags, callee_v, pd.in, nargs, children, out_bits, out_ty), expected, node);
+        return conform(io, wo, gen, scope, diags, try compileProcApply(io, wo, gen, scope, diags, head, callee_v, pd.in, nargs, children, out_bits, out_ty), expected, node);
     }
 
     // A closure-shaped callee: the input is Product[Ctx, In] with Ctx the
@@ -2083,30 +2221,63 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 /// a real 544-bit AnyValue cell so the callee's input packing keeps the
 /// declared width. The nested concat-built input of a 3+ argument call is
 /// crafted into the callee's flat `in` product, matching how the callee
-/// FIELD-binds its parameters.
-pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, children: []const ast_mod.AST, out_bits: ?u16, out_ty: ?myc.dyn.Type) anyerror!Code {
+/// FIELD-binds its parameters. The callee's declared lambda (when it is a
+/// def in this file) is authoritative for its parameter count and
+/// disambiguates a one-parameter proc whose single parameter is itself a
+/// Product from a multi-parameter proc: for one declared parameter the
+/// whole `in` descriptor is that parameter's type. Without the declaration
+/// (an imported callee) the descriptor's product fields stand in.
+pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, children: []const ast_mod.AST, out_bits: ?u16, out_ty: ?myc.dyn.Type) anyerror!Code {
     const in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, in_descriptor);
-    const fields: []align(1) const myc.AnyType = switch (in_ty) {
-        .product => |fs| fs,
-        // A one-parameter proc's input is the parameter cell itself; a
-        // zero-parameter proc's input is the empty product.
-        else => blk: {
-            var single: [1]myc.AnyType align(1) = undefined;
-            single[0] = in_descriptor;
-            break :blk single[0..];
-        },
-    };
-    if (fields.len != nargs) return error.TooManyParameters;
+    // The per-argument types: the callee's declared lambda (a def in this
+    // file) is authoritative for its parameter count; a one-parameter
+    // callee's input is the parameter cell itself, so a Product-typed input
+    // descriptor is NOT a parameter list. Without the declaration (an
+    // imported callee) the descriptor's product fields stand in.
+    var arg_types: []align(1) const myc.AnyType = undefined;
+    var arg_single: [1]myc.AnyType align(1) = undefined;
+    if (calleeLambda(gen.asts, head)) |lam| {
+        const p = lam[0].parsed.Table.len;
+        if (p != nargs) return error.TooManyParameters;
+        if (p <= 1) {
+            arg_single[0] = in_descriptor;
+            arg_types = arg_single[0..];
+        } else {
+            const fs: []align(1) const myc.AnyType = switch (in_ty) {
+                .product => |fs| fs,
+                else => return error.TooManyParameters,
+            };
+            if (fs.len != p) return error.TooManyParameters;
+            arg_types = fs;
+        }
+    } else {
+        const fields: []align(1) const myc.AnyType = switch (in_ty) {
+            .product => |fs| fs,
+            // A one-parameter proc's input is the parameter cell itself; a
+            // zero-parameter proc's input is the empty product.
+            else => blk: {
+                arg_single[0] = in_descriptor;
+                break :blk arg_single[0..];
+            },
+        };
+        if (fields.len != nargs) return error.TooManyParameters;
+        arg_types = fields;
+    }
 
     var nodes: [MaxParams]myc.ProgBuilder.Node = undefined;
     for (children[1..], 0..) |arg, i| {
-        const field_ty = try gen.loadDynType(io, wo, fields[i]);
+        const field_ty = try gen.loadDynType(io, wo, arg_types[i]);
         var a = try compileArgSoft(io, wo, gen, scope, diags, arg, field_ty);
         if (erasureParam(field_ty)) {
             // AnyValue/opaque slot: a statically-known concrete value is
-            // erased into a real AnyValue cell (post + type tag).
+            // erased into a real AnyValue cell (post + type tag); an argument
+            // with no statically-known type (an untyped binding, itself an
+            // AnyValue cell by the caller's declaration) is wrapped into a
+            // unit Product[AnyValue] so it is a strict CONCAT operand.
             if (a.ty) |at| {
                 if (!erasureParam(at)) a.node = try eraseToAnyValue(io, wo, gen, a);
+            } else {
+                a.node = try wrapCellAsUnit(io, wo, gen, a.node, .{ .any_value = .{} });
             }
         } else if (a.ty) |at| {
             if (!typesMatch(at, field_ty)) return error.ApplyArgTypeMismatch;
