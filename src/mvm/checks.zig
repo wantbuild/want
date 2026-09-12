@@ -88,6 +88,7 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     if (t == .Array and t.Array.elem.* == .List) break :blk t.Array.elem.*;
                     break :blk Type.Opaque;
                 },
+                .PANIC => Type.Opaque,
             },
             .i2 => |inst| switch (inst.op) {
                 .CRAFT => try resolveType(infos, i, inst.arg0), // result type is arg0's static type

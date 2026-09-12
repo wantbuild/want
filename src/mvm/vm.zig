@@ -1,68 +1,43 @@
 const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
-const accelerators = @import("accelerators.zig");
 const io_mod = @import("io.zig");
+const bytecode = @import("bytecode.zig");
+const cache = @import("cache.zig");
+const old_vm = @import("vm_typechecker.zig");
+const accelerators = @import("accelerators.zig");
+const checks = @import("checks.zig");
 
-const SELF_LAZY: myc.Type2 = .{ .code = myc.TypeCode.LAZY };
-const SELF_PROC: myc.Type2 = .{ .code = myc.TypeCode.PROC };
+pub const Prog = old_vm.Prog;
+pub const Value = old_vm.Value;
 
-/// AT_BYTES is the packed byte length of a mycelium AnyType (288 bits).
-/// @sizeOf(myc.AnyType) includes alignment padding, so it cannot be used.
-const AT_BYTES = @bitSizeOf(myc.AnyType) / 8;
-
-/// AV_BYTES is the packed byte length of a mycelium AnyValue (544 bits), as
-/// serialized at the head of a program blob (see myc.Builder.flush).
-const AV_BYTES = myc.ANY_VALUE_BYTES;
-
-/// LIST_BYTES is the packed byte length of a mycelium List value (288 bits).
-const LIST_BYTES = @bitSizeOf(myc.List(anyopaque)) / 8;
-
-/// PROC_BYTES is the packed byte length of a mycelium Proc value, equal to
-/// its AnyProg payload (288 bits).
-const PROC_BYTES = @bitSizeOf(myc.Proc(anyopaque, anyopaque)) / 8;
-
-// Prog is the format of a mycelium program.
-// It is what the reference in myc.AnyProg points to.
-pub const Prog = struct {
-    data: myc.AnyValue,
-    nodes: []const myc.I,
-
-    pub fn len(self: Prog) u32 {
-        return @intCast(self.nodes.len);
-    }
-
-    pub fn sizeBytes(self: Prog) u32 {
-        const sizeAv = (32 + 32 + 4);
-        const sizeNodes = 4 * self.len();
-        return sizeAv + sizeNodes;
-    }
+pub const VMState = enum {
+    Uninitialized,
+    Reset,
+    Ready,
+    Running,
+    Halted,
+    Panicking,
 };
 
-/// Frame is the state threaded through one program's graph evaluation: the
-/// running program, its input, the lazily-filled node results, and the
-/// per-node "done" bitmap marking which nodes have been evaluated with full
-/// effects. Nodes are evaluated on demand from the final node; a node whose
-/// value is only needed to size a type (a dead COND arm) is evaluated with
-/// effects disabled so applies/interacts inside it do not run.
-const Frame = struct {
-    prog: Prog,
-    args: ?myc.AnyValue,
-    results: []Value,
-    done: []bool,
+pub const StepResult = struct {
+    steps_executed: usize,
+    is_halted: bool,
 };
 
-pub const Value = struct {
-    _type: myc.DynType,
-    data: []const u8,
-    /// defined is a per-element bitmap of which cells of the value are
-    /// defined. A "cell" is a top-level element: a leaf value has one cell,
-    /// an Array has `len` cells, and a Product one per field. An empty slice
-    /// means every cell is defined (unconditioned). Conditions are attached
-    /// by COND/COND_NOT and consumed by UNITE; they are not serialized.
-    ///
-    /// bit `k` of `defined` (k >= 0) is set iff cell k is defined.
-    defined: []const u8 = &.{},
+pub const Frame = struct {
+    prog: old_vm.Prog,
+    bytecode: *const bytecode.BytecodeProg,
+    pc: u32,
+    frame_base: usize,
+    dest_reg: u32,
+    dest_loc: bytecode.Loc,
+    is_intern: []bool,
+    reg_len: []usize,
+    self_bytes: ?[]const u8 = null,
+    args: ?myc.AnyValue = null,
+    interact_out_type: ?myc.AnyValue = null,
+    last_out_type: ?myc.AnyType = null,
 };
 
 pub const VM = struct {
@@ -71,1387 +46,943 @@ pub const VM = struct {
     arena: std.heap.ArenaAllocator,
     mem: stores.Mem,
     ro: stores.RO,
-    /// cur_self is the value `SELF` evaluates to: the currently-running
-    /// Proc (in an apply context) or Lazy (in an eval context).
-    cur_self: ?Value,
-    /// io_handler is the optional host callback consulted by the `interact`
-    /// instruction. Null in pure/test contexts.
+
     io_handler: ?io_mod.IOHandler = null,
 
+    state: VMState = .Uninitialized,
+
+    data_stack: std.ArrayListUnmanaged(u32) = .empty,
+    call_stack: std.ArrayListUnmanaged(u32) = .empty,
+    intern_pool: std.ArrayListUnmanaged([]const u8) = .empty,
+    frames: std.ArrayListUnmanaged(Frame) = .empty,
+
+    fault_value: ?myc.AnyValue = null,
+    result_value: ?myc.AnyValue = null,
+
+    translation_cache: *cache.TranslationCache,
+    checker: old_vm.VM,
+
     pub fn init(gpa: std.mem.Allocator, io: std.Io, s: stores.RO) VM {
+        const tcache = gpa.create(cache.TranslationCache) catch unreachable;
+        tcache.* = cache.TranslationCache.init(gpa);
         return .{
             .allocator = gpa,
             .io = io,
             .arena = std.heap.ArenaAllocator.init(gpa),
             .mem = stores.Mem.init(gpa),
             .ro = s,
-            .cur_self = null,
+            .state = .Uninitialized,
+            .fault_value = null,
+            .result_value = null,
+            .translation_cache = tcache,
+            .checker = old_vm.VM.init(gpa, io, s),
         };
     }
 
     pub fn deinit(self: *VM) void {
+        self.data_stack.deinit(self.allocator);
+        self.call_stack.deinit(self.allocator);
+        self.intern_pool.deinit(self.allocator);
+        self.frames.deinit(self.allocator);
+        self.translation_cache.deinit();
+        self.allocator.destroy(self.translation_cache);
         self.mem.deinit();
         self.arena.deinit();
+        self.checker.deinit();
     }
 
-    pub fn eval(self: *VM, ro: stores.RO, lazy: myc.Lazy(anyopaque)) anyerror!myc.AnyValue {
-        self.reset();
-        self.ro = ro;
-        const prog = try self.loadProg(lazy.prog);
-        const ty: myc.LazyType = .{ .out = prog.data._type };
-        return self._eval(ty, lazy);
-    }
-
-    fn _eval(self: *VM, ty: myc.LazyType, lazy: myc.Lazy(anyopaque)) anyerror!myc.AnyValue {
-        const prog = try self.loadProg(lazy.prog);
-        const lazy_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&lazy));
-        return self.runProg(prog, null, lazy_bytes, .{ .lazy = ty });
-    }
-
-    pub fn apply(self: *VM, ro: stores.RO, proc: myc.Proc(anyopaque, anyopaque), args: myc.AnyValue) anyerror!myc.AnyValue {
-        self.reset();
-        self.ro = ro;
-        return self._apply(proc, args);
-    }
-
-    /// store exposes the VM's internal writable store as read-only, so results
-    /// (posted into it) can be synced into an external store.
-    pub fn store(self: *VM) stores.RO {
-        return self.mem.ro();
-    }
-
-    fn _apply(self: *VM, proc: myc.Proc(anyopaque, anyopaque), args: myc.AnyValue) anyerror!myc.AnyValue {
-        if (try accelerators.Accels.lookup(proc.prog)) |acc| {
-            const arg_val = try self.loadAnyValue(args);
-            const res = try acc.f(self, arg_val);
-            const cid = try self.postData(res.data);
-            return myc.AnyValue{ ._type = try self.anyType(res._type), .ref = .{ .cid = cid } };
-        }
-        const prog = try self.loadProg(proc.prog);
-        const proc_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&proc));
-        return self.runProg(prog, args, proc_bytes, .{ .type2 = SELF_PROC });
-    }
-
-    fn reset(self: *VM) void {
+    pub fn reset(self: *VM) void {
         self.arena.deinit();
         self.arena = std.heap.ArenaAllocator.init(self.allocator);
         self.mem.deinit();
         self.mem = stores.Mem.init(self.allocator);
-        self.cur_self = null;
+        self.data_stack.clearRetainingCapacity();
+        self.call_stack.clearRetainingCapacity();
+        self.intern_pool.clearRetainingCapacity();
+        self.frames.clearRetainingCapacity();
+        self.fault_value = null;
+        self.result_value = null;
+        self.state = .Reset;
+    }
+
+    fn alloc(self: *VM) std.mem.Allocator {
+        return self.checker.alloc();
+    }
+
+    fn aa(self: *VM) std.mem.Allocator {
+        return self.checker.aa();
+    }
+
+    fn reader(self: *VM) stores.RO {
+        return .{
+            .ptr = self,
+            .getFn = roGet,
+            .hashFn = roHash,
+            .existsFn = roExists,
+        };
+    }
+
+    fn store(self: *VM) stores.RO {
+        return self.mem.ro();
+    }
+
+    pub fn panic(self: *VM, fault: myc.AnyValue) void {
+        self.state = .Panicking;
+        self.fault_value = fault;
+    }
+
+    pub fn getResult(self: *VM, comptime Out: type, dst: stores.WO) anyerror!Out {
+        if (self.state == .Panicking) return error.Panic;
+        if (self.state != .Halted) return error.NotHalted;
+        const res = self.result_value orelse return error.NoResult;
+        if (res.ref.cid != 0) {
+            if (res._type.ref.cid != 0) {
+                try res.sync(self.io, self.allocator, self.reader(), dst);
+            } else {
+                try stores.copy(self.io, self.reader(), dst, res.ref.cid);
+            }
+        }
+        if (res._type.ref.cid != 0) {
+            try res._type.sync(self.io, self.allocator, self.reader(), dst);
+        }
+        if (Out == myc.AnyValue) {
+            return res;
+        } else if (Out == void or Out == myc.Unit) {
+            return {};
+        } else {
+            return try myc.load(Out, self.io, self.reader(), myc.Ref(Out){ .cid = res.ref.cid });
+        }
+    }
+
+    pub const get_result = getResult;
+
+    pub fn getStackTrace(self: *const VM) []const u32 {
+        return self.call_stack.items;
+    }
+
+    pub fn setEval(self: *VM, comptime Out: type, lazy: myc.Lazy(Out)) !void {
+        if (self.state != .Uninitialized and self.state != .Reset) {
+            return error.InvalidState;
+        }
+        self.checker.ro = self.reader();
+        self.checker.io_handler = self.io_handler;
+
+        const any_prog: myc.AnyProg = lazy.prog;
+
+        const prog = try self.loadProg(any_prog);
+        if (prog.nodes.len == 0) {
+            self.result_value = prog.data;
+            self.state = .Halted;
+            return;
+        }
+
+        const bc = try self.getOrCompile(any_prog, prog, null);
+        const lazy_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&lazy));
+
+        try self.pushFrame(prog, bc, 0, .inl, lazy_bytes, null);
+        self.state = .Ready;
+    }
+
+    pub fn setApply(self: *VM, comptime In: type, comptime Out: type, proc: myc.Proc(In, Out), args: In) !void {
+        if (self.state != .Uninitialized and self.state != .Reset) {
+            return error.InvalidState;
+        }
+        self.checker.ro = self.reader();
+        self.checker.io_handler = self.io_handler;
+
+        const any_prog: myc.AnyProg = proc.prog;
+
+        const args_av: myc.AnyValue = if (In == myc.AnyValue)
+            args
+        else
+            try myc.AnyValue.init(In, self.io, self.mem.wo(), args);
+
+        if (try accelerators.Accels.lookup(any_prog)) |acc| {
+            const arg_val = try self.checker.loadAnyValue(args_av);
+            const res = try acc.f(&self.checker, arg_val);
+            const cid = try self.postData(res.data);
+            self.result_value = myc.AnyValue{ ._type = try self.checker.anyType(res._type), .ref = .{ .cid = cid } };
+            self.state = .Halted;
+            return;
+        }
+
+        const prog = try self.loadProg(any_prog);
+        if (prog.nodes.len == 0) {
+            self.result_value = prog.data;
+            self.state = .Halted;
+            return;
+        }
+
+        const bc = try self.getOrCompile(any_prog, prog, args_av);
+        const proc_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&proc));
+
+        try self.pushFrame(prog, bc, 0, .inl, proc_bytes, args_av);
+        self.state = .Ready;
+    }
+
+    pub fn step(self: *VM, max_steps: usize) !StepResult {
+        if (self.state == .Halted or self.state == .Panicking) {
+            return .{ .steps_executed = 0, .is_halted = true };
+        }
+        if (self.state != .Ready and self.state != .Running) {
+            return error.NotReady;
+        }
+        self.state = .Running;
+
+        var steps: usize = 0;
+        while (steps < max_steps) {
+            if (self.frames.items.len == 0) {
+                self.state = .Halted;
+                break;
+            }
+
+            var frame = &self.frames.items[self.frames.items.len - 1];
+            if (frame.pc >= frame.bytecode.instructions.len) {
+                try self.popFrame();
+                steps += 1;
+                if (self.frames.items.len == 0) {
+                    self.state = .Halted;
+                    break;
+                }
+                continue;
+            }
+
+            const inst = frame.bytecode.instructions[frame.pc];
+            self.call_stack.items[self.call_stack.items.len - 1] = inst.node_idx;
+
+            switch (inst.op) {
+                .JMP => {
+                    frame.pc = inst.aux;
+                    steps += 1;
+                    continue;
+                },
+                .JMP_FALSE => {
+                    const gate = self.getReg(frame, inst.dest_reg)[0] & 1;
+                    if (gate == 0) {
+                        frame.pc = inst.aux;
+                    } else {
+                        frame.pc += 1;
+                    }
+                    steps += 1;
+                    continue;
+                },
+                .JMP_TRUE => {
+                    const gate = self.getReg(frame, inst.dest_reg)[0] & 1;
+                    if (gate == 1) {
+                        frame.pc = inst.aux;
+                    } else {
+                        frame.pc += 1;
+                    }
+                    steps += 1;
+                    continue;
+                },
+                .MUX2 => {
+                    const gate = self.getReg(frame, inst.arg0.reg)[0] & 1;
+                    const val = if (gate == 1)
+                        self.getReg(frame, inst.arg1.reg)
+                    else
+                        self.getReg(frame, inst.arg2.reg);
+                    try self.setReg(frame, inst.dest_reg, val);
+                },
+                .ROOT => {
+                    const t2 = myc.Type2._Type2;
+                    try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&t2));
+                },
+                .SELF => {
+                    const s = frame.self_bytes orelse return error.NoSelfContext;
+                    try self.setReg(frame, inst.dest_reg, s);
+                },
+                .INPUT => {
+                    const arg_val = frame.args orelse return error.InvalidInputForLazy;
+                    const data = try self.loadDataAlloc(arg_val.ref.cid);
+                    try self.setReg(frame, inst.dest_reg, data);
+                },
+                .DATA => {
+                    const data = try self.loadDataAlloc(frame.prog.data.ref.cid);
+                    try self.setReg(frame, inst.dest_reg, data);
+                },
+                .ZERO => {
+                    try self.setReg(frame, inst.dest_reg, &[_]u8{0});
+                },
+                .ONE => {
+                    try self.setReg(frame, inst.dest_reg, &[_]u8{1});
+                },
+                .SIZE_TYPE => {
+                    const ref = try myc.post(myc.BitType, self.io, self.mem.rw().wo(), .{});
+                    const elem = myc.AnyType{ .ref = ref.castOpaque(), .type2 = myc.Type2.Bit };
+                    const AT_BYTES = @bitSizeOf(myc.AnyType) / 8;
+                    const buf = try self.arena.allocator().alloc(u8, AT_BYTES + 4);
+                    @memcpy(buf[0..AT_BYTES], std.mem.asBytes(&elem)[0..AT_BYTES]);
+                    const len: u32 = 32;
+                    @memcpy(buf[AT_BYTES..][0..4], std.mem.asBytes(&len));
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
+                .BITARRAY_LITERAL => {
+                    const data = inst.aux;
+                    const n = inst.aux2;
+                    const buf = try self.arena.allocator().alloc(u8, (n + 7) / 8);
+                    @memset(buf, 0);
+                    for (0..n) |bit_i| {
+                        if ((data >> @intCast(bit_i)) & 1 == 1) {
+                            buf[bit_i / 8] |= @as(u8, 1) << @intCast(bit_i % 8);
+                        }
+                    }
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
+                .SIZE_LITERAL => {
+                    const v = inst.aux;
+                    try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&v));
+                },
+                .UNCRAFT => {
+                    const v = self.getReg(frame, inst.arg0.reg);
+                    try self.setReg(frame, inst.dest_reg, v);
+                },
+                .POST => {
+                    const v = self.getReg(frame, inst.arg0.reg);
+                    const cid = try self.postData(v);
+                    try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
+                },
+                .LOAD => {
+                    const cid = readCID(self.getReg(frame, inst.arg0.reg));
+                    const blob = try self.readBlob(cid);
+                    try self.setReg(frame, inst.dest_reg, blob);
+                },
+                .LIST_CONCAT => {
+                    const ls = self.getReg(frame, inst.arg0.reg);
+                    const list_bytes = 36;
+                    const n = ls.len / list_bytes;
+                    var buf: std.ArrayListUnmanaged(u8) = .empty;
+                    var total_len: u32 = 0;
+                    for (0..n) |k| {
+                        const l = decodeList(ls[k * list_bytes .. (k + 1) * list_bytes]);
+                        const blob = try self.readBlob(l.ref);
+                        try buf.appendSlice(self.arena.allocator(), blob);
+                        total_len += l.len;
+                    }
+                    const new_ref = try self.postData(buf.items);
+                    const out = try self.makeListData(new_ref, total_len);
+                    try self.setReg(frame, inst.dest_reg, out);
+                },
+                .EVAL => {
+                    const lazy_val = self.getReg(frame, inst.arg0.reg);
+                    const lazy = decodeLazy(lazy_val);
+                    const callee_prog = try self.loadProg(lazy.prog);
+                    const callee_bc = try self.getOrCompile(lazy.prog, callee_prog, null);
+                    frame.pc += 1;
+                    try self.pushFrame(callee_prog, callee_bc, inst.dest_reg, inst.dest_loc, lazy_val, null);
+                    steps += 1;
+                    continue;
+                },
+                .PANIC => {
+                    const x_bytes = self.getReg(frame, inst.arg0.reg);
+                    const cid = try self.postData(x_bytes);
+                    const fault = myc.AnyValue{ ._type = inst.aux_type, .ref = .{ .cid = cid } };
+                    self.panic(fault);
+                    steps += 1;
+                    break;
+                },
+                .CONCAT => {
+                    const a = self.getReg(frame, inst.arg0.reg);
+                    const b = self.getReg(frame, inst.arg1.reg);
+                    const a_bits = inst.aux;
+                    const b_bits = inst.aux2;
+                    const total_bits = a_bits + b_bits;
+                    const buf = try self.arena.allocator().alloc(u8, (total_bits + 7) / 8);
+                    @memset(buf, 0);
+                    writeBits(buf, 0, a_bits, a, 0);
+                    writeBits(buf, a_bits, b_bits, b, 0);
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
+                .SLOT => {
+                    const arr = self.getReg(frame, inst.arg0.reg);
+                    const idx = readU32(self.getReg(frame, inst.arg1.reg));
+                    const e = inst.aux;
+                    const data = try sliceBits(self.arena.allocator(), arr, idx * e, e);
+                    try self.setReg(frame, inst.dest_reg, data);
+                },
+                .FIELD => {
+                    const prod = self.getReg(frame, inst.arg0.reg);
+                    const idx = readU32(self.getReg(frame, inst.arg1.reg));
+                    if (inst.is_sum) {
+                        const max_bits = inst.aux;
+                        const tag_bits = inst.aux2;
+                        var active = true;
+                        if (tag_bits > 0) {
+                            const tag_data = try sliceBits(self.arena.allocator(), prod, max_bits, tag_bits);
+                            active = (readU32(tag_data) == idx);
+                        }
+                        const case_bits = if (idx < inst.field_sizes.len) inst.field_sizes[idx] else 0;
+                        if (!active) {
+                            const zero_buf = try self.arena.allocator().alloc(u8, (case_bits + 7) / 8);
+                            @memset(zero_buf, 0);
+                            try self.setReg(frame, inst.dest_reg, zero_buf);
+                        } else {
+                            const data = try sliceBits(self.arena.allocator(), prod, 0, case_bits);
+                            try self.setReg(frame, inst.dest_reg, data);
+                        }
+                    } else {
+                        if (inst.aux2 == 0 and inst.field_sizes.len == 0 and inst.arg0.reg == 0 and frame.args != null) {
+                            var ht = try self.checker.heapType(frame.args.?._type);
+                            defer ht.deinit();
+                            if (ht.x == .product) {
+                                const fields = ht.x.product;
+                                var off: usize = 0;
+                                for (0..idx) |k| {
+                                    if (k < fields.len) off += try self.checker.bitSizeType(fields[k]);
+                                }
+                                const count = if (idx < fields.len) try self.checker.bitSizeType(fields[idx]) else 0;
+                                const data = try sliceBits(self.arena.allocator(), prod, off, count);
+                                try self.setReg(frame, inst.dest_reg, data);
+                                frame.pc += 1;
+                                steps += 1;
+                                continue;
+                            }
+                        }
+                        const bit_offset: usize = if (inst.aux2 > 0 and inst.aux > 0)
+                            inst.aux
+                        else blk: {
+                            var off: usize = 0;
+                            for (0..idx) |k| {
+                                if (k < inst.field_sizes.len) off += inst.field_sizes[k];
+                            }
+                            break :blk off;
+                        };
+                        const count: usize = if (inst.aux2 > 0)
+                            inst.aux2
+                        else if (idx < inst.field_sizes.len)
+                            inst.field_sizes[idx]
+                        else
+                            0;
+                        const data = try sliceBits(self.arena.allocator(), prod, bit_offset, count);
+                        try self.setReg(frame, inst.dest_reg, data);
+                    }
+                },
+                .WHICH => {
+                    const v = self.getReg(frame, inst.arg0.reg);
+                    const max_bits = inst.aux;
+                    const tag_bits = inst.aux2;
+                    var buf: [4]u8 = @splat(0);
+                    if (tag_bits > 0) {
+                        const tag_data = try sliceBits(self.arena.allocator(), v, max_bits, tag_bits);
+                        @memcpy(buf[0..tag_data.len], tag_data);
+                    }
+                    try self.setReg(frame, inst.dest_reg, &buf);
+                },
+                .APPLY => {
+                    const proc_val = self.getReg(frame, inst.arg0.reg);
+                    const proc = decodeProc(proc_val);
+                    if (try accelerators.Accels.lookup(proc.prog)) |acc| {
+                        const in_bytes = self.getReg(frame, inst.arg1.reg);
+                        const arg_val = old_vm.Value{ ._type = .{ .type2 = myc.Type2._Type2 }, .data = in_bytes };
+                        const res = try acc.f(&self.checker, arg_val);
+                        try self.setReg(frame, inst.dest_reg, res.data);
+                    } else {
+                        const input_bytes = self.getReg(frame, inst.arg1.reg);
+                        const input_cid = try self.postData(input_bytes);
+                        const input_av = myc.AnyValue{ ._type = inst.aux_type, .ref = .{ .cid = input_cid } };
+                        const callee_prog = try self.loadProg(proc.prog);
+                        const callee_bc = try self.getOrCompile(proc.prog, callee_prog, input_av);
+                        frame.pc += 1;
+                        try self.pushFrame(callee_prog, callee_bc, inst.dest_reg, inst.dest_loc, proc_val, input_av);
+                        steps += 1;
+                        continue;
+                    }
+                },
+                .INTERACT => {
+                    const handler = self.io_handler orelse return error.NoIOHandler;
+                    const port_val = self.getReg(frame, inst.arg0.reg);
+                    if (port_val.len < 32) return error.InvalidDataLength;
+                    var port: myc.Port(void, void) = undefined;
+                    @memcpy(std.mem.asBytes(&port), port_val[0..32]);
+
+                    const val_bytes = self.getReg(frame, inst.arg1.reg);
+                    const value_cid = try self.postData(val_bytes);
+                    try inst.aux_type.sync(self.io, self.allocator, self.reader(), self.mem.rw().wo());
+                    const any_value = myc.AnyValue{
+                        ._type = inst.aux_type,
+                        .ref = .{ .cid = value_cid },
+                    };
+                    const result = try handler.interact(handler.ctx, port, any_value, self.mem.rw());
+                    frame.interact_out_type = result;
+                    const res_data = try self.loadDataAlloc(result.ref.cid);
+                    try self.setReg(frame, inst.dest_reg, res_data);
+                },
+                .ANYVALUE_UNWRAP => {
+                    const av_val = self.getReg(frame, inst.arg0.reg);
+                    const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
+                    if (av_val.len < av_bytes) return error.InvalidDataLength;
+                    var av: myc.AnyValue = undefined;
+                    @memcpy(std.mem.asBytes(&av)[0..av_bytes], av_val[0..av_bytes]);
+                    const blob = try self.readBlob(av.ref.cid);
+                    try self.setReg(frame, inst.dest_reg, blob);
+                },
+                .LIST_SLOT => {
+                    const l_data = self.getReg(frame, inst.arg0.reg);
+                    const list = decodeList(l_data);
+                    const slot = readU32(self.getReg(frame, inst.arg1.reg));
+                    const e = inst.aux;
+                    if (slot >= list.len) {
+                        const zero_buf = try self.arena.allocator().alloc(u8, (e + 7) / 8);
+                        @memset(zero_buf, 0);
+                        try self.setReg(frame, inst.dest_reg, zero_buf);
+                    } else {
+                        const blob = try self.readBlob(list.ref);
+                        const data = try sliceBits(self.arena.allocator(), blob, slot * e, e);
+                        try self.setReg(frame, inst.dest_reg, data);
+                    }
+                },
+                .LIST_APPEND => {
+                    const l_data = self.getReg(frame, inst.arg0.reg);
+                    const list = decodeList(l_data);
+                    const x = self.getReg(frame, inst.arg1.reg);
+                    const old = try self.readBlob(list.ref);
+                    const e = x.len * 8;
+                    const total_bits = (list.len + 1) * e;
+                    const buf = try self.arena.allocator().alloc(u8, (total_bits + 7) / 8);
+                    @memset(buf, 0);
+                    writeBits(buf, 0, list.len * e, old, 0);
+                    writeBits(buf, list.len * e, e, x, 0);
+                    const new_ref = try self.postData(buf);
+                    const out = try self.makeListData(new_ref, list.len + 1);
+                    try self.setReg(frame, inst.dest_reg, out);
+                },
+                .EQ => {
+                    const a = self.getReg(frame, inst.arg0.reg);
+                    const b = self.getReg(frame, inst.arg1.reg);
+                    const equal = (a.len == b.len and std.mem.eql(u8, a, b));
+                    try self.setReg(frame, inst.dest_reg, &[_]u8{if (equal) 1 else 0});
+                },
+                .MUX => {
+                    const table = self.getReg(frame, inst.arg0.reg);
+                    const idx = readU32(self.getReg(frame, inst.arg1.reg));
+                    const e = inst.aux;
+                    const data = try sliceBits(self.arena.allocator(), table, idx * e, e);
+                    try self.setReg(frame, inst.dest_reg, data);
+                },
+                .PROC => {
+                    const inv = self.getReg(frame, inst.arg0.reg);
+                    const outv = self.getReg(frame, inst.arg1.reg);
+                    const pv = self.getReg(frame, inst.arg2.reg);
+                    const in_ty = decodeAnyType(inv);
+                    const out_ty = decodeAnyType(outv);
+                    _ = try myc.post(myc.ProcType, self.io, self.mem.wo(), myc.ProcType{ .in = in_ty, .out = out_ty });
+                    try self.setReg(frame, inst.dest_reg, pv);
+                },
+                .SECTION => {
+                    const arr = self.getReg(frame, inst.arg0.reg);
+                    const start = readU32(self.getReg(frame, inst.arg1.reg));
+                    const end = readU32(self.getReg(frame, inst.arg2.reg));
+                    if (end < start) return error.OutOfRange;
+                    const n = end - start;
+                    const e = inst.aux;
+                    const data = try sliceBits(self.arena.allocator(), arr, start * e, n * e);
+                    try self.setReg(frame, inst.dest_reg, data);
+                },
+                .LIST_SECTION => {
+                    const l_data = self.getReg(frame, inst.arg0.reg);
+                    const list = decodeList(l_data);
+                    const start = readU32(self.getReg(frame, inst.arg1.reg));
+                    const end = readU32(self.getReg(frame, inst.arg2.reg));
+                    if (end < start or end > list.len) return error.OutOfRange;
+                    const n = end - start;
+                    const e = inst.aux;
+                    const blob = try self.readBlob(list.ref);
+                    const data = try sliceBits(self.arena.allocator(), blob, start * e, n * e);
+                    try self.setReg(frame, inst.dest_reg, data);
+                },
+                .ARRAY_SLICE => {
+                    const arr = self.getReg(frame, inst.arg0.reg);
+                    const start = readU32(self.getReg(frame, inst.arg1.reg));
+                    const end = readU32(self.getReg(frame, inst.arg2.reg));
+                    if (end < start) return error.OutOfRange;
+                    const n = end - start;
+                    const e = inst.aux;
+                    const bits = try sliceBits(self.arena.allocator(), arr, start * e, n * e);
+                    const new_ref = try self.postData(bits);
+                    const out = try self.makeListData(new_ref, n);
+                    try self.setReg(frame, inst.dest_reg, out);
+                },
+                .LIST_SLICE => {
+                    const l_data = self.getReg(frame, inst.arg0.reg);
+                    const list = decodeList(l_data);
+                    const start = readU32(self.getReg(frame, inst.arg1.reg));
+                    const end = readU32(self.getReg(frame, inst.arg2.reg));
+                    if (end < start or end > list.len) return error.OutOfRange;
+                    const n = end - start;
+                    const e = inst.aux;
+                    const blob = try self.readBlob(list.ref);
+                    const bits = try sliceBits(self.arena.allocator(), blob, start * e, n * e);
+                    const new_ref = try self.postData(bits);
+                    const out = try self.makeListData(new_ref, n);
+                    try self.setReg(frame, inst.dest_reg, out);
+                },
+                .SET_SLOT => {
+                    const arr = self.getReg(frame, inst.arg0.reg);
+                    const idx = readU32(self.getReg(frame, inst.arg1.reg));
+                    const x = self.getReg(frame, inst.arg2.reg);
+                    const e = inst.aux;
+                    const total = arr.len * 8;
+                    const buf = try self.arena.allocator().alloc(u8, (total + 7) / 8);
+                    @memset(buf, 0);
+                    writeBits(buf, 0, total, arr, 0);
+                    writeBits(buf, idx * e, e, x, 0);
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
+                .SET_FIELD => {
+                    const prod = self.getReg(frame, inst.arg0.reg);
+                    const x = self.getReg(frame, inst.arg2.reg);
+                    const idx = readU32(self.getReg(frame, inst.arg1.reg));
+                    const off: usize = if (inst.aux2 > 0 and inst.aux > 0)
+                        inst.aux
+                    else blk: {
+                        var o: usize = 0;
+                        for (0..idx) |k| {
+                            if (k < inst.field_sizes.len) o += inst.field_sizes[k];
+                        }
+                        break :blk o;
+                    };
+                    const sz: usize = if (inst.aux2 > 0)
+                        inst.aux2
+                    else if (idx < inst.field_sizes.len)
+                        inst.field_sizes[idx]
+                    else
+                        x.len * 8;
+                    const total = prod.len * 8;
+                    const buf = try self.arena.allocator().alloc(u8, (total + 7) / 8);
+                    @memset(buf, 0);
+                    writeBits(buf, 0, total, prod, 0);
+                    writeBits(buf, off, sz, x, 0);
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
+                .MAKE_SUM => {
+                    const idx = readU32(self.getReg(frame, inst.arg1.reg));
+                    const payload = self.getReg(frame, inst.arg2.reg);
+                    const total_bits = inst.aux;
+                    const tag_b = inst.aux2;
+                    const buf = try self.arena.allocator().alloc(u8, (total_bits + 7) / 8);
+                    @memset(buf, 0);
+                    const max_payload_bits = if (total_bits >= tag_b) total_bits - tag_b else 0;
+                    const payload_bits = @min(payload.len * 8, max_payload_bits);
+                    if (payload_bits > 0) writeBits(buf, 0, payload_bits, payload, 0);
+                    if (tag_b > 0) {
+                        var tag_bytes: [4]u8 = undefined;
+                        @memset(&tag_bytes, 0);
+                        tag_bytes[0] = @truncate(idx);
+                        tag_bytes[1] = @truncate(idx >> 8);
+                        writeBits(buf, max_payload_bits, tag_b, &tag_bytes, 0);
+                    }
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
+            }
+
+            frame.pc += 1;
+            steps += 1;
+        }
+
+        return .{
+            .steps_executed = steps,
+            .is_halted = (self.state == .Halted or self.state == .Panicking),
+        };
+    }
+
+    fn pushFrame(
+        self: *VM,
+        prog: old_vm.Prog,
+        bc: *const bytecode.BytecodeProg,
+        dest_reg: u32,
+        dest_loc: bytecode.Loc,
+        self_bytes: ?[]const u8,
+        args: ?myc.AnyValue,
+    ) !void {
+        const frame_base = self.data_stack.items.len;
+        try self.data_stack.appendNTimes(self.allocator, 0, bc.num_locals);
+
+        const is_intern = try self.arena.allocator().alloc(bool, bc.num_locals);
+        @memset(is_intern, false);
+        const reg_len = try self.arena.allocator().alloc(usize, bc.num_locals);
+        @memset(reg_len, 0);
+
+        try self.frames.append(self.allocator, .{
+            .prog = prog,
+            .bytecode = bc,
+            .pc = 0,
+            .frame_base = frame_base,
+            .dest_reg = dest_reg,
+            .dest_loc = dest_loc,
+            .is_intern = is_intern,
+            .reg_len = reg_len,
+            .self_bytes = self_bytes,
+            .args = args,
+        });
+        try self.call_stack.append(self.allocator, 0);
+    }
+
+    fn popFrame(self: *VM) !void {
+        const frame = self.frames.pop().?;
+        _ = self.call_stack.pop();
+
+        const out_reg = frame.bytecode.out_reg;
+        const is_intern = frame.is_intern[out_reg];
+        const raw = self.data_stack.items[frame.frame_base + out_reg];
+
+        const out_bytes = if (!is_intern)
+            std.mem.asBytes(&self.data_stack.items[frame.frame_base + out_reg])[0..frame.reg_len[out_reg]]
+        else
+            self.intern_pool.items[raw];
+
+        if (self.frames.items.len == 0) {
+            if (frame.interact_out_type) |ia| {
+                self.data_stack.shrinkRetainingCapacity(frame.frame_base);
+                self.result_value = ia;
+            } else {
+                const out_type = frame.last_out_type orelse frame.bytecode.out_type;
+                if (out_type.ref.cid != 0) {
+                    _ = stores.copy(self.io, self.reader(), self.mem.rw().wo(), out_type.ref.cid) catch {};
+                    out_type.sync(self.io, self.allocator, self.reader(), self.mem.rw().wo()) catch {};
+                }
+                const cid = try self.postData(out_bytes);
+                self.data_stack.shrinkRetainingCapacity(frame.frame_base);
+                self.result_value = myc.AnyValue{
+                    ._type = out_type,
+                    .ref = .{ .cid = cid },
+                };
+            }
+            self.state = .Halted;
+        } else {
+            var out_buf: [4]u8 = undefined;
+            const copy_bytes: []const u8 = if (!is_intern) blk: {
+                @memcpy(out_buf[0..out_bytes.len], out_bytes);
+                break :blk out_buf[0..out_bytes.len];
+            } else out_bytes;
+            self.data_stack.shrinkRetainingCapacity(frame.frame_base);
+            const caller = &self.frames.items[self.frames.items.len - 1];
+            caller.last_out_type = frame.bytecode.out_type;
+            try self.setReg(caller, frame.dest_reg, copy_bytes);
+        }
+    }
+
+    fn getReg(self: *const VM, frame: *const Frame, reg: u32) []const u8 {
+        const raw = self.data_stack.items[frame.frame_base + reg];
+        if (!frame.is_intern[reg]) {
+            const len = if (frame.reg_len[reg] == 0) 1 else frame.reg_len[reg];
+            return std.mem.asBytes(&self.data_stack.items[frame.frame_base + reg])[0..len];
+        } else {
+            return self.intern_pool.items[raw];
+        }
+    }
+
+    fn setReg(self: *VM, frame: *Frame, reg: u32, bytes: []const u8) !void {
+        frame.reg_len[reg] = bytes.len;
+        if (bytes.len <= 4) {
+            var x: u32 = 0;
+            @memcpy(std.mem.asBytes(&x)[0..bytes.len], bytes);
+            self.data_stack.items[frame.frame_base + reg] = x;
+            frame.is_intern[reg] = false;
+        } else {
+            const duped = try self.arena.allocator().dupe(u8, bytes);
+            try self.intern_pool.append(self.allocator, duped);
+            self.data_stack.items[frame.frame_base + reg] = @intCast(self.intern_pool.items.len - 1);
+            frame.is_intern[reg] = true;
+        }
+    }
+
+    fn loadProg(self: *VM, any_prog: myc.AnyProg) anyerror!old_vm.Prog {
+        return self.checker.loadProg(any_prog);
+    }
+
+    fn getOrCompile(self: *VM, any_prog: myc.AnyProg, prog: old_vm.Prog, args: ?myc.AnyValue) !*const bytecode.BytecodeProg {
+        if (any_prog.ref.cid != 0) {
+            if (self.translation_cache.get(any_prog.ref.cid)) |cached| {
+                return cached;
+            }
+        }
+        const bc = try bytecode.compile(self.allocator, prog, &self.checker, args);
+        if (any_prog.ref.cid != 0) {
+            try self.translation_cache.put(any_prog.ref.cid, bc);
+            return self.translation_cache.get(any_prog.ref.cid).?;
+        } else {
+            const ptr = try self.arena.allocator().create(bytecode.BytecodeProg);
+            ptr.* = bc;
+            return ptr;
+        }
     }
 
     fn loadData(self: *VM, cid: stores.CID, buf: []u8) anyerror!?[]const u8 {
         if (self.mem.ro().get(self.io, cid, buf)) |n| {
             return buf[0..n];
         } else |err| switch (err) {
-            error.BlobNotFound => {},
+            error.BlobNotFound, error.EndOfStream => {},
+            else => return err,
+        }
+        if (self.translation_cache.mem.ro().get(self.io, cid, buf)) |n| {
+            return buf[0..n];
+        } else |err| switch (err) {
+            error.BlobNotFound, error.EndOfStream => {},
+            else => return err,
+        }
+        if (self.checker.mem.ro().get(self.io, cid, buf)) |n| {
+            return buf[0..n];
+        } else |err| switch (err) {
+            error.BlobNotFound, error.EndOfStream => {},
             else => return err,
         }
         if (self.ro.get(self.io, cid, buf)) |n| {
             return buf[0..n];
         } else |err| switch (err) {
-            error.BlobNotFound => {},
+            error.BlobNotFound, error.EndOfStream => {},
             else => return err,
         }
         return null;
+    }
+
+    fn loadDataAlloc(self: *VM, cid: stores.CID) ![]const u8 {
+        var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+        const res = try self.loadData(cid, &buf);
+        const data = res orelse return error.UnknownRef;
+        return try self.arena.allocator().dupe(u8, data);
     }
 
     fn postData(self: *VM, data: []const u8) !stores.CID {
         return self.mem.rw().post(self.io, data);
     }
 
-    fn loadProg(self: *VM, any_prog: myc.AnyProg) anyerror!Prog {
-        const arena = self.arena.allocator();
-        const sizeAv = AV_BYTES;
-        const nodes_bytes_len = @as(usize, any_prog.len) * @sizeOf(u32);
-        const total_bytes = sizeAv + nodes_bytes_len;
-
-        const buf = try arena.alloc(u8, total_bytes);
-
-        const data = try self.loadData(any_prog.ref.cid, buf) orelse return error.UnknownRef;
-        if (data.len != total_bytes) return error.InvalidNodesLength;
-
-        var any_val: myc.AnyValue = undefined;
-        @memcpy(std.mem.asBytes(&any_val)[0..AV_BYTES], data[0..sizeAv]);
-
-        // Instructions are serialized as compact 4-byte slots; decode each
-        // into a full I in the arena.
-        const slots = std.mem.bytesAsSlice(u32, data[sizeAv..]);
-        const nodes = try arena.alloc(myc.I, any_prog.len);
-        for (0..any_prog.len) |k| {
-            nodes[k] = myc.ProgBuilder.decode(slots[k]);
-        }
-
-        return Prog{
-            .data = any_val,
-            .nodes = nodes,
-        };
-    }
-
-    /// runProg evaluates a program. The final node is evaluated on demand
-    /// (graphs are evaluated lazily from the output), so nodes that no defined
-    /// cell needs — e.g. the dead arm of a COND — are never executed with
-    /// effects. See evalNode.
-    fn runProg(self: *VM, prog: Prog, args: ?myc.AnyValue, self_bytes: []const u8, selfType: myc.DynType) anyerror!myc.AnyValue {
-        const saved = self.cur_self;
-        self.cur_self = Value{
-            ._type = selfType,
-            .data = self_bytes,
-        };
-        defer self.cur_self = saved;
-
-        if (prog.nodes.len == 0) {
-            return prog.data;
-        }
-
-        const results = try self.arena.allocator().alloc(Value, prog.nodes.len);
-        const done = try self.arena.allocator().alloc(bool, prog.nodes.len);
-        @memset(done, false);
-
-        var rf: Frame = .{ .prog = prog, .args = args, .results = results, .done = done };
-        const final_val = try self.evalNode(&rf, prog.nodes.len - 1, true);
-
-        const cid = try self.postData(final_val.data);
-        return myc.AnyValue{ ._type = try self.anyType(final_val._type), .ref = .{ .cid = cid } };
-    }
-
-    /// evalNode evaluates node `i` of the running program, on demand from the
-    /// final node. A node whose value is only needed to size a type (the dead
-    /// arm of a COND) is evaluated with effects disabled, so `apply`/`eval`/
-    /// `interact` inside it return a type placeholder rather than running.
-    /// This is what makes recursion terminate: a match's unselected arms are
-    /// not recursed into. Caching: a node computed with full effects is stored
-    /// in `rf` and reused; a node computed without effects is never cached, so
-    /// it is re-evaluated normally if a later demand needs its real value.
-    fn evalNode(self: *VM, rf: *Frame, i: usize, effects: bool) anyerror!Value {
-        if (effects and rf.done[i]) return rf.results[i];
-        const node = rf.prog.nodes[i];
-
-        const v: anyerror!Value = switch (node) {
-            .i0 => |inst| switch (inst.class) {
-                .SPECIAL => switch (inst.payload.special) {
-                    .ROOT => try self.immRoot(),
-                    .SIZE_TYPE => try self.sizeTypeValue(),
-                    .SELF => if (self.cur_self) |s| s else error.NoSelfContext,
-                    .INPUT => blk: {
-                        const arg_val = rf.args orelse return error.InvalidInputForLazy;
-                        break :blk try self.loadAnyValue(arg_val);
-                    },
-                    .DATA => try self.loadAnyValue(rf.prog.data),
-                    .ZERO => try self.bitConst(0),
-                    .ONE => try self.bitConst(1),
-                    _ => error.InvalidI0Special,
-                },
-                .BITARRAY_LITERAL => try self.opBitArrayLiteral(inst.payload.bitarray),
-                .SIZE_LITERAL => try self.opSizeLiteral(inst.payload.size_literal),
-                _ => error.InvalidI0Class,
-            },
-            .i1 => |inst| switch (inst.op) {
-                .IDENTITY => try self.resolve(rf, i, inst.arg0, effects),
-                .UNCRAFT => try self.opUncraft(rf, i, inst, effects),
-                .POST => try self.opPost(rf, i, inst, effects),
-                .LOAD => try self.opLoad(rf, i, inst, effects),
-                .LIST_CONCAT => try self.opListConcat(rf, i, inst, effects),
-                .EVAL => try self.opEvalLazy(rf, i, inst, effects),
-            },
-            .i2 => |inst| switch (inst.op) {
-                .CRAFT => try self.opCraft(rf, i, inst, effects),
-                .CONCAT => try self.opConcat(rf, i, inst, effects),
-                .SLOT => try self.opSlot(rf, i, inst, effects),
-                .FIELD => try self.opField(rf, i, inst, effects),
-                .WHICH => try self.opWhich(rf, i, inst, effects),
-                .APPLY => try self.opApply(rf, i, inst, effects),
-                .ASK => error.NotImplemented, // TODO: port effects
-                .DO => error.NotImplemented, // TODO: port effects
-                .INTERACT => try self.opInteract(rf, i, inst, effects),
-                .ANYVALUE_UNWRAP => try self.opAnyValueUnwrap(rf, i, inst, effects),
-                .COND => try self.opCond(rf, i, inst, false, effects),
-                .COND_NOT => try self.opCond(rf, i, inst, true, effects),
-                .UNITE => try self.opUnite(rf, i, inst, effects),
-                .LIST_SLOT => try self.opListSlot(rf, i, inst, effects),
-                .LIST_APPEND => try self.opListAppend(rf, i, inst, effects),
-                .EQ => try self.opEq(rf, i, inst, effects),
-                .MUX => try self.opMux(rf, i, inst, effects),
-                .ANYTYPE_UNWRAP => unreachable,
-            },
-            .i3 => |inst| switch (inst.op) {
-                .PROC => try self.opProc(rf, i, inst, effects),
-                .SECTION => try self.opSection(rf, i, inst, effects),
-                .LIST_SECTION => try self.opListSection(rf, i, inst, effects),
-                .ARRAY_SLICE => try self.opArraySlice(rf, i, inst, effects),
-                .LIST_SLICE => try self.opListSlice(rf, i, inst, effects),
-                .SET_SLOT => try self.opSetSlot(rf, i, inst, effects),
-                .SET_FIELD => try self.opSetField(rf, i, inst, effects),
-                .MAKE_SUM => try self.opMakeSum(rf, i, inst, effects),
-            },
-        };
-
-        const val = try v;
-        if (effects) {
-            rf.results[i] = val;
-            rf.done[i] = true;
-        }
-        return val;
-    }
-
-    /// resolve evaluates the node in [0, i) that node i refers to via the
-    /// relative argument `rel` (the (rel+1)-th node before i), inheriting the
-    /// caller's effects mode.
-    fn resolve(self: *VM, rf: *Frame, i: usize, rel_arg: anytype, effects: bool) anyerror!Value {
-        const rel: usize = rel_arg;
-        if (rel >= i) return error.InvalidNodeReference;
-        const target = i - 1 - rel;
-        return self.evalNode(rf, target, effects);
-    }
-
-    /// zeroValue builds a type-correct zero-filled placeholder for a value of
-    /// type `ty`. An effects-disabled (dead) arm only contributes its shape
-    /// (bit size) to the enclosing concat/craft/unite; the placeholder is never
-    /// selected by UNITE.
-    fn zeroValue(self: *VM, ty: myc.DynType) !Value {
-        const size = try ty.sizeOf(self.io, self.arena.allocator(), self.reader());
-        const buf = try self.aa().alloc(u8, (size + 7) / 8);
-        @memset(buf, 0);
-        return Value{ ._type = ty, .data = buf };
-    }
-
-    /// zeroValueAt builds a zero-filled placeholder for a value of the
-    /// descriptor type `ty`.
-    fn zeroValueAt(self: *VM, ty: myc.AnyType) !Value {
-        return self.zeroValue(try self.dyn(ty));
-    }
-
-    // ------------------------------------------------------------------
-    // I0 helpers
-
-    fn immRoot(self: *VM) !Value {
-        const t2 = myc.Type2._Type2;
-        const data = try self.arena.allocator().dupe(u8, std.mem.asBytes(&t2));
-        return Value{ ._type = .{ .type2 = myc.Type2._Type2 }, .data = data };
-    }
-
-    // ------------------------------------------------------------------
-    // I1 helpers
-
-    /// UNCRAFT deconstructs a crafted value into its canonical form. For a
-    /// Distinct type it returns the underlying base value (mark stripped).
-    /// For a List[T] it returns Product[Ref[Array[T, n]], B32] — a reference
-    /// to the list's backing blob and its current length.
-    fn opUncraft(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const v = try self.resolve(rf, i, inst.arg0, effects);
-        switch (v._type) {
-            .distinct => |d| {
-                return Value{ ._type = try self.dyn(d.base), .data = v.data };
-            },
-            .list => |l| {
-                const elem = l.elem;
-                const list = decodeList(v.data);
-                const arr_ty = try self.arrayType(elem, list.len);
-                const ref_ty = try self.refType(arr_ty);
-                const ref_bytes = try self.aa().alloc(u8, 32);
-                @memcpy(ref_bytes[0..32], std.mem.asBytes(&list.ref));
-                const ref_val = Value{ ._type = try self.dyn(ref_ty), .data = ref_bytes };
-
-                const len_ty = try self.arrayType(try self.bitType(), 32);
-                const len_bytes = try self.aa().alloc(u8, 4);
-                @memset(len_bytes, 0);
-                @memcpy(len_bytes[0..4], std.mem.asBytes(&list.len));
-                const len_val = Value{ ._type = try self.dyn(len_ty), .data = len_bytes };
-
-                const prod_ty = try self.productType(&.{ ref_ty, len_ty });
-                const data = try self.packFields(&.{ ref_val, len_val });
-                return Value{ ._type = try self.dyn(prod_ty), .data = data };
-            },
-            else => return v,
-        }
-    }
-
-    /// opMakeSum builds a Sum value with `idx` as its active case. arg0
-    /// carries the statically-known Sum type, arg1 the B32 case index, arg2
-    /// the payload (a value of the case's type). The payload is laid out at
-    /// bit offset 0 and the tag in the tail bits, matching a Sum's value
-    /// layout (see myc.types.syncSumValue): a max_case_width payload followed
-    /// by ceil(log2(n)) tag bits.
-    fn opMakeSum(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) anyerror!Value {
-        const t = try self.resolve(rf, i, inst.arg0, effects);
-        const idxv = try self.resolve(rf, i, inst.arg1, effects);
-        const idx = readU32(idxv.data);
-        const cases = switch (t._type) {
-            .sum => |s| s,
-            else => return error.FieldOutOfRange,
-        };
-        if (idx >= cases.len) return error.FieldOutOfRange;
-
-        const payload = try self.resolve(rf, i, inst.arg2, effects);
-        var max_bits: myc.Size = 0;
-        const sizes = try self.aa().alloc(myc.Size, cases.len);
-        for (cases, 0..) |c, k| {
-            sizes[k] = try self.bitSizeType(c);
-            max_bits = @max(max_bits, sizes[k]);
-        }
-        const tag_b = tagBits(cases.len);
-        const total = max_bits + tag_b;
-        const buf = try self.aa().alloc(u8, (total + 7) / 8);
-        @memset(buf, 0);
-        // The payload occupies the case slot (its own width, zero-extended to
-        // the sum's max case width).
-        const payload_bits = try self.bitSize(payload);
-        const count = @min(payload_bits, sizes[idx]);
-        if (count > 0) writeBits(buf, 0, count, payload.data, 0);
-        if (tag_b > 0) {
-            var tag_bytes: [4]u8 = undefined;
-            @memset(&tag_bytes, 0);
-            tag_bytes[0] = @truncate(idx);
-            tag_bytes[1] = @truncate(idx >> 8);
-            writeBits(buf, max_bits, tag_b, &tag_bytes, 0);
-        }
-        return Value{ ._type = t._type, .data = buf };
-    }
-
-    /// opUnite evaluates to the one of a or b that is *defined*,
-    /// with conditions removed. An operand is defined iff every one of its
-    /// cells is defined. Panics unless exactly one of the two is defined.
-    fn opUnite(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const a = try self.resolve(rf, i, inst.arg0, effects);
-        const b = try self.resolve(rf, i, inst.arg1, effects);
-        const a_def = try self.isAllDefined(a);
-        const b_def = try self.isAllDefined(b);
-        if (a_def == b_def) @panic("UNITE: exactly one of the two values must be defined");
-        return if (a_def) a else b;
-    }
-
-    /// isAllDefined reports whether every cell of `v` is defined.
-    fn isAllDefined(self: *VM, v: Value) !bool {
-        const n = try self.cellCount(v);
-        for (0..n) |k| {
-            if (!try self.cellDefined(v, k)) return false;
-        }
-        return true;
-    }
-
-    /// EVAL(lazy: Lazy[T]) evaluates to T. In a dead arm (effects off) the
-    /// lazy is not run; a placeholder of its output type is returned instead,
-    /// so enclosing concat/craft/unite still see a correctly sized cell.
-    fn opEvalLazy(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const lazy_val = try self.resolve(rf, i, inst.arg0, effects);
-        if (dynCode(lazy_val._type) != .LAZY) return error.TypeMismatch;
-        if (!effects) return self.zeroValueAt(lazy_val._type.lazy.out);
-        const lazy = decodeLazy(lazy_val);
-
-        const res_any = try self._eval(lazy_val._type.lazy, lazy);
-        return self.loadAnyValue(res_any);
-    }
-
-    // ------------------------------------------------------------------
-    // I2 helpers
-
-    fn opCraft(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        // arg0 is a node of the target type T itself (statically known);
-        // its value carries the type descriptor.
-        const t = try self.resolve(rf, i, inst.arg0, effects);
-        if (!effects) {
-            // In a dead arm the payload is never selected; shape the cell by
-            // the target type alone. This lets a recursion's unselected arm
-            // (whose apply produces a shaped placeholder) normalize to the
-            // declared return shape without running.
-            return self.zeroValue(t._type);
-        }
-        const v = try self.resolve(rf, i, inst.arg1, effects);
-        const want = try t._type.sizeOf(self.io, self.arena.allocator(), self.reader());
-        const have = try self.bitSize(v);
-        if (want != have) return error.BitLengthMismatch;
-        return Value{ ._type = t._type, .data = v.data, .defined = v.defined };
-    }
-
-    fn opConcat(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const a = try self.resolve(rf, i, inst.arg0, effects);
-        const b = try self.resolve(rf, i, inst.arg1, effects);
-        const ty = try self.productType(&[_]myc.AnyType{ try self.anyType(a._type), try self.anyType(b._type) });
-        const data = try self.packFields(&[_]Value{ a, b });
-        const defined = try self.mergeDefined(&[_]Value{ a, b });
-        return Value{ ._type = try self.dyn(ty), .data = data, .defined = defined };
-    }
-
-    fn opSlot(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const arr = try self.resolve(rf, i, inst.arg0, effects);
-        const idxv = try self.resolve(rf, i, inst.arg1, effects);
-        const idx = readU32(idxv.data);
-        const a = switch (arr._type) {
-            .array => |a| a,
-            else => return error.TypeMismatch,
-        };
-        if (idx >= a.len) return error.IndexOutOfRange;
-        const e = try self.bitSizeType(a.elem);
-        const data = try self.sliceBits(arr.data, idx * e, e);
-        const defined = try self.cellDefinedSingle(arr, idx);
-        return Value{ ._type = try self.dyn(a.elem), .data = data, .defined = defined };
-    }
-
-    fn opField(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const prod = try self.resolve(rf, i, inst.arg0, effects);
-        const idxv = try self.resolve(rf, i, inst.arg1, effects);
-        const idx = readU32(idxv.data);
-
-        // A distinct operand is FIELDed through its base type.
-        const at: myc.DynType = switch (prod._type) {
-            .distinct => |d| try self.dyn(d.base),
-            else => prod._type,
-        };
-
-        switch (at) {
-            .product => |fields| {
-                if (idx >= fields.len) return error.FieldOutOfRange;
-                const sizes = try self.aa().alloc(usize, fields.len);
-                for (fields, 0..) |f, k| sizes[k] = try self.bitSizeType(f);
-                const off: usize = blk: {
-                    var o: usize = 0;
-                    for (0..idx) |k| o += sizes[k];
-                    break :blk o;
-                };
-                const data = try self.sliceBits(prod.data, off, sizes[idx]);
-                const defined = try self.cellDefinedSingle(prod, idx);
-                return Value{ ._type = try self.dyn(fields[idx]), .data = data, .defined = defined };
-            },
-            .sum => |cases| {
-                if (idx >= cases.len) return error.FieldOutOfRange;
-                // A sum stores its active case as a tag in the value's tail
-                // bits. The requested field is the case's payload: the full
-                // sum data is never returned. Reading an inactive case yields
-                // a zero-filled value of that case's type (defined: it is the
-                // case's content, all zeros), so WHICH + match dispatch can
-                // FIELD the selected arm for either case.
-                const tag_bits = tagBits(cases.len);
-                var active = true;
-                if (tag_bits > 0) {
-                    const total = try self.bitSize(prod);
-                    const tag_data = try self.sliceBits(prod.data, total - tag_bits, tag_bits);
-                    active = readU32(tag_data) == idx;
-                }
-                if (!active) return self.zeroValueAt(cases[idx]);
-                const case_bits = try self.bitSizeType(cases[idx]);
-                const data = try self.sliceBits(prod.data, 0, case_bits);
-                const defined = try self.cellDefinedSingle(prod, 0);
-                return Value{ ._type = try self.dyn(cases[idx]), .data = data, .defined = defined };
-            },
-            // A dynamic operand (e.g. the zero-shaped AnyValue placeholder a
-            // dead-arm apply produces) has no statically-known product/sum
-            // shape. Return a zero-filled, undefined placeholder so the
-            // enclosing concat/unite still sizes the cell; it is never
-            // selected.
-            else => {
-                const empty = try self.zeroValue(at);
-                const undef = try self.aa().alloc(u8, 1);
-                undef[0] = 0;
-                return Value{ ._type = at, .data = empty.data, .defined = undef };
-            },
-        }
-    }
-
-    /// opWhich returns the index of a Sum's active case as a B32
-    /// (Array[Bit, 32]) value: the tag bits zero-extended to 32 bits. A
-    /// single-case sum has no tag and evaluates to 0.
-    fn opWhich(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const v = try self.resolve(rf, i, inst.arg0, effects);
-        const at: myc.DynType = switch (v._type) {
-            .distinct => |d| try self.dyn(d.base),
-            else => v._type,
-        };
-        const cases = switch (at) {
-            .sum => |s| s,
-            else => return error.TypeMismatch,
-        };
-        const tag_bits = tagBits(cases.len);
-        const buf = try self.aa().alloc(u8, 4);
-        @memset(buf, 0);
-        if (tag_bits > 0) {
-            const total = try self.bitSize(v);
-            const tag_data = try self.sliceBits(v.data, total - tag_bits, tag_bits);
-            @memcpy(buf[0..tag_data.len], tag_data);
-        }
-        return Value{ ._type = try self.dyn(try self.arrayType(try self.bitType(), 32)), .data = buf };
-    }
-
-    /// COND(gate, x) evaluates to x, but only *defined* when gate is true.
-    /// COND_NOT(gate, x) is defined only when gate is false. When the gate
-    /// makes the arm undefined, x is evaluated with effects disabled (so a
-    /// recursion or other effect in the dead arm does not run) and only its
-    /// cell shape is used.
-    fn opCond(self: *VM, rf: *Frame, i: usize, inst: anytype, not: bool, effects: bool) !Value {
-        const gate = try self.resolve(rf, i, inst.arg0, effects);
-        const g = readU32(gate.data) & 1;
-        const on = if (not) g == 0 else g == 1;
-        const arm_effects = if (on) effects else false;
-        const x = try self.resolve(rf, i, inst.arg1, arm_effects);
-        const defined = try self.allDefined(x, on);
-        return Value{ ._type = x._type, .data = x.data, .defined = defined };
-    }
-
-    /// APPLY applies a Proc to its input, exactly as the top-level apply does.
-    /// In a dead arm (effects off) the apply is not executed: a type
-    /// placeholder of the proc's output type is returned instead. A
-    /// self-application carries only a marker descriptor (the current
-    /// proc's SELF), so a recursion in a dead arm is shaped by its input type,
-    /// which recursion contracts preserve.
-    fn opApply(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const proc_val = try self.resolve(rf, i, inst.arg0, effects);
-        if (dynCode(proc_val._type) != .PROC) return error.TypeMismatch;
-        if (!effects) {
-            // In a dead arm the apply is not executed. `SELF` (the `.type2`
-            // marker descriptor) carries no declared shape, so the dead
-            // recursion is shaped by its input's type, which recursion
-            // contracts preserve. A real Proc is shaped by its output type.
-            return switch (proc_val._type) {
-                .type2 => blk: {
-                    const input_val = try self.resolve(rf, i, inst.arg1, false);
-                    break :blk self.zeroValue(input_val._type);
-                },
-                .proc => |p| self.zeroValueAt(p.out),
-                else => error.TypeMismatch,
-            };
-        }
-        const proc = decodeProc(proc_val);
-        const input_val = try self.resolve(rf, i, inst.arg1, effects);
-
-        const input_cid = try self.postData(input_val.data);
-        const input_any_val = myc.AnyValue{ ._type = try self.anyType(input_val._type), .ref = .{ .cid = input_cid } };
-
-        const res_any = try self._apply(proc, input_any_val);
-        return self.loadAnyValue(res_any);
-    }
-
-    fn opListSlot(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const l = try self.resolve(rf, i, inst.arg0, effects);
-        const slotv = try self.resolve(rf, i, inst.arg1, effects);
-        const slot = readU32(slotv.data);
-        const list = decodeList(l.data);
-        const elem_ty = switch (l._type) {
-            .list => |x| x.elem,
-            else => return error.TypeMismatch,
-        };
-        if (slot >= list.len) {
-            // In a dead arm the result is never selected, so an out-of-range
-            // index (e.g. a recursion's unselected base case) must not fault;
-            // a zero-filled placeholder of the element type keeps the cell
-            // shaped.
-            if (!effects) return self.zeroValueAt(elem_ty);
-            return error.IndexOutOfRange;
-        }
-        const e = try self.bitSizeType(elem_ty);
-        const blob = try self.readBlob(list.ref);
-        const data = try self.sliceBits(blob, slot * e, e);
-        return Value{ ._type = try self.dyn(elem_ty), .data = data };
-    }
-
-    fn opListAppend(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const l = try self.resolve(rf, i, inst.arg0, effects);
-        const x = try self.resolve(rf, i, inst.arg1, effects);
-        const list = decodeList(l.data);
-        const elem_ty = switch (l._type) {
-            .list => |lt| lt.elem,
-            else => return error.TypeMismatch,
-        };
-        const e = try self.bitSizeType(elem_ty);
-        if (try self.bitSize(x) != e) return error.TypeMismatch;
-
-        const old = try self.readBlob(list.ref);
-        const total_bits = (list.len + 1) * e;
-        const buf = try self.aa().alloc(u8, (total_bits + 7) / 8);
-        @memset(buf, 0);
-        writeBits(buf, 0, list.len * e, old, 0);
-        writeBits(buf, list.len * e, e, x.data, 0);
-        const new_ref = try self.mem.rw().post(self.io, buf);
-        const data = try self.makeListData(new_ref, list.len + 1);
-        return Value{ ._type = l._type, .data = data };
-    }
-
-    fn opListConcat(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const ls = try self.resolve(rf, i, inst.arg0, effects);
-        const arr = switch (ls._type) {
-            .array => |a| a,
-            else => return error.TypeMismatch,
-        };
-        const n = arr.len;
-
-        var lty = try self.heapType(arr.elem);
-        defer lty.deinit();
-        const elem_ty = lty.x.list.elem;
-        const e = try self.bitSizeType(elem_ty);
-
-        const list_bytes = LIST_BYTES;
-        var buf: std.ArrayList(u8) = .empty;
-        var total_len: u32 = 0;
-        for (0..n) |k| {
-            const lv = ls.data[k * list_bytes ..][0..list_bytes];
-            const l = decodeList(lv);
-            const blob = try self.readBlob(l.ref);
-            const blob_bytes = (l.len * e + 7) / 8;
-            try buf.appendSlice(self.aa(), blob[0..blob_bytes]);
-            total_len += l.len;
-        }
-        const new_ref = try self.mem.rw().post(self.io, buf.items);
-        const data = try self.makeListData(new_ref, total_len);
-        return Value{ ._type = try self.dyn(arr.elem), .data = data };
-    }
-
-    /// EQ(a: T, b: T) evaluates to a Bit that is 1 if a and b are equal
-    /// (content equality), else 0.
-    fn opEq(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const a = try self.resolve(rf, i, inst.arg0, effects);
-        const b = try self.resolve(rf, i, inst.arg1, effects);
-        const equal = a.data.len == b.data.len and std.mem.eql(u8, a.data, b.data);
-        const buf = try self.aa().alloc(u8, 1);
-        buf[0] = if (equal) 1 else 0;
-        return .{ ._type = .{ .bit = .{} }, .data = buf };
-    }
-
-    /// MUX(table: Array[T, 2^n], sel: Array[Bit, n]) evaluates to table[sel].
-    /// The table has already been evaluated; this is a plain lookup and does
-    /// not perform any conditional execution.
-    fn opMux(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const table = try self.resolve(rf, i, inst.arg0, effects);
-        const sel = try self.resolve(rf, i, inst.arg1, effects);
-        const idx = readU32(sel.data);
-        const a = switch (table._type) {
-            .array => |a| a,
-            else => return error.TypeMismatch,
-        };
-        if (idx >= a.len) return error.IndexOutOfRange;
-        const e = try self.bitSizeType(a.elem);
-        const data = try self.sliceBits(table.data, idx * e, e);
-        return .{ ._type = try self.dyn(a.elem), .data = data };
-    }
-
-    /// INTERACT(port, value) sends `value` to the host on `port` and
-    /// evaluates to the response. The port must evaluate to a Port value
-    /// (its 256-bit token is dispatched through the registered IOHandler);
-    /// the value is posted to the store and passed as an AnyValue. In a dead
-    /// arm (effects off) the host is not contacted.
-    fn opInteract(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        if (!effects) {
-            // A dead arm: skip the host; a zero AnyValue placeholder keeps the
-            // cell structurally sized and UNITE will not select it.
-            return self.zeroValue(.{ .any_value = .{} });
-        }
-        const handler = self.io_handler orelse return error.NoIOHandler;
-        const port_val = try self.resolve(rf, i, inst.arg0, effects);
-        if (dynCode(port_val._type) != .PORT) return error.TypeMismatch;
-        if (port_val.data.len < 32) return error.InvalidDataLength;
-        const value_val = try self.resolve(rf, i, inst.arg1, effects);
-
-        var port: myc.Port(void, void) = undefined;
-        @memcpy(std.mem.asBytes(&port), port_val.data[0..32]);
-
-        const value_cid = try self.postData(value_val.data);
-        const any_value = myc.AnyValue{ ._type = try self.anyType(value_val._type), .ref = .{ .cid = value_cid } };
-
-        const result = try handler.interact(handler.ctx, port, any_value, self.mem.rw());
-        return self.loadAnyValue(result);
-    }
-
-    /// POST(x: T) posts x's bytes to the store and evaluates to a Ref[T].
-    fn opPost(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const x = try self.resolve(rf, i, inst.arg0, effects);
-        const cid = try self.mem.rw().post(self.io, x.data);
-        const ty = try self.refType(try self.anyType(x._type));
-        const data = try self.aa().alloc(u8, 32);
-        @memcpy(data[0..32], std.mem.asBytes(&cid));
-        return .{ ._type = try self.dyn(ty), .data = data };
-    }
-
-    /// LOAD(ref: Ref[T]) evaluates to the value referenced by ref.
-    fn opLoad(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const ref = try self.resolve(rf, i, inst.arg0, effects);
-        const r = switch (ref._type) {
-            .ref => |r| r,
-            else => return error.TypeMismatch,
-        };
-        const cid = readCID(ref.data[0..32]);
-        const blob = try self.readBlob(cid);
-        return .{ ._type = try self.dyn(r.elem), .data = blob };
-    }
-
-    /// ANYVALUE_UNWRAP(av: AnyValue, ty: AnyType) evaluates to the value
-    /// referenced by the AnyValue cell, typed by the expected type descriptor
-    /// `ty`, which must match the descriptor the AnyValue carries. It panics
-    /// on mismatch. This is how a spore program derefs a context value (e.g.
-    /// the build context's stdin/stdout/stderr ports, which the host marshals
-    /// as AnyValue-wrapped Port tokens) back into its concrete form, so it can
-    /// be forwarded to INTERACT or packed into an Input/Output sum case. Like
-    /// LOAD, it reads regardless of effects mode: the operand is expected to be
-    /// a real cell.
-    fn opAnyValueUnwrap(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const av_val = try self.resolve(rf, i, inst.arg0, effects);
-        if (dynCode(av_val._type) != .ANY_VALUE) return error.TypeMismatch;
-        const expected = try self.craftType(try self.resolve(rf, i, inst.arg1, effects));
-        const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
-        if (av_val.data.len < av_bytes) return error.InvalidDataLength;
-        var av: myc.AnyValue = undefined;
-        @memcpy(std.mem.asBytes(&av)[0..av_bytes], av_val.data[0..av_bytes]);
-        if (!anyTypeEqual(av._type, expected)) @panic("ANYVALUE_UNWRAP: type mismatch");
-        return try self.loadAnyValue(av);
-    }
-
-    // ------------------------------------------------------------------
-    // I3 helpers
-
-    fn opProc(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const inv = try self.resolve(rf, i, inst.arg0, effects);
-        const outv = try self.resolve(rf, i, inst.arg1, effects);
-        const pv = try self.resolve(rf, i, inst.arg2, effects);
-        const in_ty = try self.craftType(inv);
-        const out_ty = try self.craftType(outv);
-
-        const buf = try self.aa().alloc(u8, AT_BYTES * 2);
-        @memcpy(buf[0..AT_BYTES], anyTypeBytes(in_ty));
-        @memcpy(buf[AT_BYTES..], anyTypeBytes(out_ty));
-        const ref = try self.mem.rw().post(self.io, buf);
-        const proc_ty: myc.AnyType = .{ .ref = .{ .cid = ref }, .type2 = SELF_PROC };
-        return .{ ._type = try self.dyn(proc_ty), .data = pv.data };
-    }
-
-    fn opSection(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const arr = try self.resolve(rf, i, inst.arg0, effects);
-        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
-        const a = switch (arr._type) {
-            .array => |a| a,
-            else => return error.TypeMismatch,
-        };
-        if (end < start or end > a.len) return error.OutOfRange;
-        const n = end - start;
-        const e = try self.bitSizeType(a.elem);
-        const data = try self.sliceBits(arr.data, start * e, n * e);
-        const ty = try self.arrayType(a.elem, n);
-        return .{ ._type = try self.dyn(ty), .data = data };
-    }
-
-    fn opListSection(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const l = try self.resolve(rf, i, inst.arg0, effects);
-        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
-        const list = decodeList(l.data);
-        const elem_ty = switch (l._type) {
-            .list => |lt| lt.elem,
-            else => return error.TypeMismatch,
-        };
-
-        if (end < start or end > list.len) return error.OutOfRange;
-        const n = end - start;
-        const e = try self.bitSizeType(elem_ty);
-        const blob = try self.readBlob(list.ref);
-        const data = try self.sliceBits(blob, start * e, n * e);
-        const ty = try self.arrayType(elem_ty, n);
-        return .{ ._type = try self.dyn(ty), .data = data };
-    }
-
-    fn opArraySlice(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const arr = try self.resolve(rf, i, inst.arg0, effects);
-        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
-        const a = switch (arr._type) {
-            .array => |a| a,
-            else => return error.TypeMismatch,
-        };
-
-        if (end < start or end > a.len) return error.OutOfRange;
-        const n = end - start;
-        const e = try self.bitSizeType(a.elem);
-        const bits = try self.sliceBits(arr.data, start * e, n * e);
-        const new_ref = try self.mem.rw().post(self.io, bits);
-        const data = try self.makeListData(new_ref, n);
-        const ty = try self.listType(a.elem);
-        return .{ ._type = try self.dyn(ty), .data = data };
-    }
-
-    fn opListSlice(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const l = try self.resolve(rf, i, inst.arg0, effects);
-        const start = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const end = readU32((try self.resolve(rf, i, inst.arg2, effects)).data);
-        const list = decodeList(l.data);
-        const elem_ty = switch (l._type) {
-            .list => |lt| lt.elem,
-            else => return error.TypeMismatch,
-        };
-
-        if (end < start or end > list.len) return error.OutOfRange;
-        const n = end - start;
-        const e = try self.bitSizeType(elem_ty);
-        const blob = try self.readBlob(list.ref);
-        const bits = try self.sliceBits(blob, start * e, n * e);
-        const new_ref = try self.mem.rw().post(self.io, bits);
-        const data = try self.makeListData(new_ref, n);
-        return .{ ._type = l._type, .data = data };
-    }
-    fn opSetSlot(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const arr = try self.resolve(rf, i, inst.arg0, effects);
-        const idx = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const x = try self.resolve(rf, i, inst.arg2, effects);
-        const a = switch (arr._type) {
-            .array => |a| a,
-            else => return error.TypeMismatch,
-        };
-        if (idx >= a.len) return error.IndexOutOfRange;
-        const e = try self.bitSizeType(a.elem);
-        if (try self.bitSize(x) != e) return error.TypeMismatch;
-        const total = try self.bitSize(arr);
-        const buf = try self.aa().alloc(u8, (total + 7) / 8);
-        @memset(buf, 0);
-        writeBits(buf, 0, total, arr.data, 0);
-        writeBits(buf, idx * e, e, x.data, 0);
-        return .{ ._type = arr._type, .data = buf };
-    }
-
-    /// opBitArrayLiteral evaluates a BITARRAY_LITERAL: an Array[Bit, n] whose
-    /// element i is payload bit i, n the position of the payload's first
-    /// (most significant) 1 bit. The all-zero payload encodes Array[Bit, 28]
-    /// holding 0.
-    fn opBitArrayLiteral(self: *VM, payload: u28) !Value {
-        const n: u32 = myc.bitArrayLen(payload);
-        const ty = try self.arrayType(try self.bitType(), @intCast(n));
-        const buf = try self.aa().alloc(u8, (n + 7) / 8);
-        @memset(buf, 0);
-        const data: u28 = myc.bitArrayData(payload);
-        for (0..n) |i| {
-            if ((data >> @intCast(i)) & 1 == 1) {
-                buf[i / 8] |= @as(u8, 1) << @intCast(i % 8);
-            }
-        }
-        return .{ ._type = try self.dyn(ty), .data = buf };
-    }
-
-    /// opSizeLiteral evaluates a SIZE_LITERAL: the payload zero-extended to a
-    /// 32-bit Size (Array[Bit, 32]), low bits first.
-    fn opSizeLiteral(self: *VM, payload: u28) !Value {
-        const ty = try self.arrayType(try self.bitType(), 32);
-        const buf = try self.aa().alloc(u8, 4);
-        const v: u32 = payload;
-        @memcpy(buf[0..4], std.mem.asBytes(&v));
-        return .{ ._type = try self.dyn(ty), .data = buf };
-    }
-
-    /// sizeTypeValue evaluates the SIZE_TYPE literal: the type of a Size,
-    /// which is Array[Bit, 32]. The value is the type descriptor itself — the
-    /// packed types.Array blob ({ elem: AnyType, len: u32 }), the same layout
-    /// arrayType() posts — and its own type is Type2.Array, the type of an
-    /// ArrayType. Mirrors ROOT, which evaluates to Type2 typed by
-    /// Type2._Type2.
-    fn sizeTypeValue(self: *VM) !Value {
-        const elem = try self.bitType();
-        const buf = try self.aa().alloc(u8, AT_BYTES + 4);
-        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
-        const len: u32 = 32;
-        @memcpy(buf[AT_BYTES..][0..4], std.mem.asBytes(&len));
-        return Value{ ._type = .{ .type2 = myc.Type2.Array }, .data = buf };
-    }
-
-    fn opSetField(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const prod = try self.resolve(rf, i, inst.arg0, effects);
-        const idx = readU32((try self.resolve(rf, i, inst.arg1, effects)).data);
-        const x = try self.resolve(rf, i, inst.arg2, effects);
-        const fields = switch (prod._type) {
-            .product => |p| p,
-            else => return error.FieldOutOfRange,
-        };
-        if (idx >= fields.len) return error.FieldOutOfRange;
-        const sizes = try self.aa().alloc(usize, fields.len);
-        var total: usize = 0;
-        for (fields, 0..) |f, k| {
-            sizes[k] = try self.bitSizeType(f);
-            total += sizes[k];
-        }
-        if (try self.bitSize(x) != sizes[idx]) return error.TypeMismatch;
-        var off: usize = 0;
-        for (0..idx) |k| off += sizes[k];
-        const buf = try self.aa().alloc(u8, (total + 7) / 8);
-        @memset(buf, 0);
-        writeBits(buf, 0, total, prod.data, 0);
-        writeBits(buf, off, sizes[idx], x.data, 0);
-        return .{ ._type = prod._type, .data = buf };
-    }
-
-    // ------------------------------------------------------------------
-    // Conditional-definition helpers
-    //
-    // A value's `defined` bitmap tracks which of its cells are defined. The
-    // canonical map of a value is all-ones when `defined` is empty. Cells are:
-    //   - leaf types        -> 1 cell
-    //   - Array             -> len cells
-    //   - Product           -> one cell per field
-
-    /// cellCount returns the number of top-level cells in `v`. An Array is a
-    /// container (one cell per element) unless it is a bare n-bit scalar,
-    /// i.e. Array(Bit, n) — which is how all integers/bytes are encoded. A
-    /// Product contributes the sum of its fields' cells, so the per-cell
-    /// condition bitmaps threaded through nested concat chains stay aligned
-    /// with the elements they describe.
-    fn cellCount(self: *VM, v: Value) !usize {
-        return switch (v._type) {
-            .array => |a| if (isBitLeaf(a.elem)) 1 else a.len,
-            .product => |p| blk: {
-                var total: usize = 0;
-                for (p) |f| total += try self.cellCountAt(f);
-                break :blk total;
-            },
-            else => 1,
-        };
-    }
-
-    /// cellCountAt returns the number of leaf cells in a value of type `at`.
-    /// Products sum their fields' cell counts recursively, so a cell index
-    /// uniquely identifies a leaf cell across any nesting depth. This
-    /// recursive model is used by allDefined (COND marking), mergeDefined
-    /// (CONCAT), defMap, and cellDefined. elementAt uses the same recursive
-    /// indexing to return the leaf cell at a given index.
-    fn cellCountAt(self: *VM, at: myc.AnyType) !usize {
-        var ht = try self.heapType(at);
-        defer ht.deinit();
-        return switch (ht.x) {
-            .array => |a| if (isBitLeaf(a.elem)) 1 else a.len,
-            .product => |p| blk: {
-                var total: usize = 0;
-                for (p) |f| total += try self.cellCountAt(f);
-                break :blk total;
-            },
-            else => 1,
-        };
-    }
-
-    /// defMap returns the canonical per-cell defined bitmap for `v` (an
-    /// all-ones bitmap of `cellCount` bits when `v.defined` is empty).
-    /// Cell `k` is bit `k` of the bitmap (little-endian, tight-packed).
-    fn defMap(self: *VM, v: Value) ![]const u8 {
-        if (v.defined.len != 0) return v.defined;
-        const n = try self.cellCount(v);
-        const buf = try self.aa().alloc(u8, (n + 7) / 8);
-        @memset(buf, 0);
-        for (0..n) |k| buf[k / 8] |= @as(u8, 1) << @intCast(k % 8);
-        return buf;
-    }
-
-    /// cellDefined reports whether cell `k` of `v` is defined.
-    fn cellDefined(self: *VM, v: Value, k: usize) !bool {
-        const m = try self.defMap(v);
-        return (m[k / 8] >> @intCast(k % 8)) & 1 == 1;
-    }
-
-    /// cellDefinedSingle builds a single-cell defined bitmap from the status
-    /// of cell `k` of `v`, for a value produced by selecting that cell.
-    /// For a bare bit-scalar (Array[Bit, n]) the cell index is always 0.
-    /// For a nested product, cell k is a flat field index; the recursive
-    /// cell offset is the sum of cell counts of fields before k, so the
-    /// defined check matches the first leaf cell of that field.
-    fn cellDefinedSingle(self: *VM, v: Value, k: usize) ![]const u8 {
-        const cell = switch (v._type) {
-            .array => |a| if (isBitLeaf(a.elem)) 0 else k,
-            .product => |p| blk: {
-                var off: usize = 0;
-                for (0..k) |j| off += try self.cellCountAt(p[j]);
-                break :blk off;
-            },
-            else => k,
-        };
-        const on = try self.cellDefined(v, cell);
-        const buf = try self.aa().alloc(u8, 1);
-        buf[0] = if (on) 1 else 0;
-        return buf;
-    }
-
-    /// allDefined conditions every cell of `v` on `on`, for COND/COND_NOT.
-    fn allDefined(self: *VM, v: Value, on: bool) ![]const u8 {
-        const n = try self.cellCount(v);
-        const buf = try self.aa().alloc(u8, (n + 7) / 8);
-        @memset(buf, if (on) 0xFF else 0x00);
-        return buf;
-    }
-
-    /// mergeDefined repacks the per-cell defined bitmaps of `vs` into a single
-    /// tight bit map (one bit per cell, in order), so a composite carries each
-    /// operand's per-cell conditions.
-    fn mergeDefined(self: *VM, vs: []const Value) ![]const u8 {
-        var total_cells: usize = 0;
-        for (vs) |v| total_cells += try self.cellCount(v);
-        const out = try self.aa().alloc(u8, (total_cells + 7) / 8);
-        @memset(out, 0);
-
-        var bit_off: usize = 0;
-        for (vs) |v| {
-            const m = try self.defMap(v);
-            const ncells = try self.cellCount(v);
-            for (0..ncells) |c| {
-                if ((m[c / 8] >> @intCast(c % 8)) & 1 == 1) {
-                    const d = bit_off + c;
-                    out[d / 8] |= @as(u8, 1) << @intCast(d % 8);
-                }
-            }
-            bit_off += ncells;
-        }
-        return out;
-    }
-
-    /// elementAt returns cell `k` of an Array or Product value as a leaf with
-    /// its conditions removed. Products may nest (a concat chain creates a
-    /// nested product), so the cell index is resolved recursively over each
-    /// field's own cell count, mirroring cellCountAt.
-    fn elementAt(self: *VM, v: Value, k: usize) !Value {
-        return switch (v._type) {
-            .array => |a| blk: {
-                const e = try self.bitSizeType(a.elem);
-                const data = try self.sliceBits(v.data, k * e, e);
-                break :blk Value{ ._type = try self.dyn(a.elem), .data = data };
-            },
-            .product => |p| blk: {
-                var remaining = k;
-                const sizes = try self.aa().alloc(usize, p.len);
-                for (p, 0..) |f, j| sizes[j] = try self.bitSizeType(f);
-                var off: usize = 0;
-                for (p, 0..) |f, j| {
-                    const ncells = try self.cellCountAt(f);
-                    if (remaining < ncells) {
-                        const seed = try self.sliceBits(v.data, off, sizes[j]);
-                        if (ncells == 1) break :blk Value{ ._type = try self.dyn(f), .data = seed };
-                        break :blk try self.elementAt(Value{ ._type = try self.dyn(f), .data = seed }, remaining);
-                    }
-                    remaining -= ncells;
-                    off += sizes[j];
-                }
-                return error.FieldOutOfRange;
-            },
-            else => {
-                if (k != 0) return error.FieldOutOfRange;
-                return v;
-            },
-        };
-    }
-
-    // ------------------------------------------------------------------
-    // Type/value construction helpers
-
-    /// craftType interprets a node value that evaluates to a type (either an
-    /// AnyType or a Type2) into a concrete AnyType descriptor.
-    fn craftType(self: *VM, t: Value) !myc.AnyType {
-        _ = self;
-        return switch (t._type) {
-            .any_type => blk: {
-                if (t.data.len < AT_BYTES) return error.InvalidDataLength;
-                break :blk myc.AnyType{
-                    .ref = .{ .cid = readCID(t.data[0..32]) },
-                    .type2 = readType2(t.data[32..36]),
-                };
-            },
-            .type2 => blk: {
-                if (t.data.len < @sizeOf(myc.Type2)) return error.InvalidDataLength;
-                var t2: myc.Type2 = undefined;
-                @memcpy(std.mem.asBytes(&t2), t.data[0..@sizeOf(myc.Type2)]);
-                break :blk myc.AnyType{ .ref = .{ .cid = 0 }, .type2 = t2 };
-            },
-            else => error.NotAType,
-        };
-    }
-
-    /// productType builds a Product-of-n descriptor from a list of field
-    /// descriptors.
-    fn productType(self: *VM, fields: []const myc.AnyType) !myc.AnyType {
-        const blen = fields.len * AT_BYTES;
-        const buf = try self.aa().alloc(u8, blen);
-        for (fields, 0..) |f, k| {
-            @memcpy(buf[k * AT_BYTES ..][0..AT_BYTES], anyTypeBytes(f));
-        }
-        const ref = try self.mem.rw().post(self.io, buf);
-        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Product(@intCast(fields.len)) };
-    }
-
-    /// arrayType builds an Array descriptor of n elements of type `elem`.
-    fn arrayType(self: *VM, elem: myc.AnyType, n: u32) !myc.AnyType {
-        const buf = try self.aa().alloc(u8, AT_BYTES + 4);
-        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
-        @memcpy(buf[AT_BYTES..], std.mem.asBytes(&n));
-        const ref = try self.mem.rw().post(self.io, buf);
-        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Array };
-    }
-
-    /// listType builds a List descriptor of elements of type `elem`.
-    fn listType(self: *VM, elem: myc.AnyType) !myc.AnyType {
-        const buf = try self.aa().alloc(u8, AT_BYTES);
-        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
-        const ref = try self.mem.rw().post(self.io, buf);
-        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.List };
-    }
-
-    /// refType builds a Ref-of-elem descriptor.
-    fn refType(self: *VM, elem: myc.AnyType) !myc.AnyType {
-        const buf = try self.aa().alloc(u8, AT_BYTES);
-        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
-        const ref = try self.mem.rw().post(self.io, buf);
-        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Ref };
-    }
-
-    /// bitType builds the type of a Bit value (an empty descriptor).
-    fn bitType(self: *VM) !myc.AnyType {
-        const ref = try self.mem.rw().post(self.io, &.{});
-        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Bit };
-    }
-
-    /// bitConst builds a constant Bit value (0 or 1) for ZERO/ONE.
-    fn bitConst(self: *VM, b: u1) !Value {
-        const buf = try self.aa().alloc(u8, 1);
-        buf[0] = b;
-        return .{ ._type = .{ .bit = .{} }, .data = buf };
-    }
-
-    /// packFields packs the semantic bits of `fields` back-to-back, matching
-    /// a Product's bit layout.
-    fn packFields(self: *VM, fields: []const Value) ![]u8 {
-        const sizes = try self.aa().alloc(usize, fields.len);
-        var total: usize = 0;
-        for (fields, 0..) |f, k| {
-            sizes[k] = try self.bitSize(f);
-            total += sizes[k];
-        }
-        const out = try self.aa().alloc(u8, (total + 7) / 8);
-        @memset(out, 0);
-        var off: usize = 0;
-        for (fields, 0..) |f, k| {
-            writeBits(out, off, sizes[k], f.data, 0);
-            off += sizes[k];
-        }
-        return out;
-    }
-
-    // ------------------------------------------------------------------
-    // Low-level store/value access
-
-    /// reader returns an RO that reads the external store first and falls
-    /// back to the VM's own writable store (where VM-built descriptors and
-    /// values are posted). Content-addressing makes this safe. Use this (not
-    /// store) as the source when syncing a VM-produced value into an external
-    /// store: the value's own blob likely lives in the VM's writable store,
-    /// but the type descriptors it references were posted at compile time
-    /// into the external store.
-    pub fn reader(self: *VM) stores.RO {
-        return .{
-            .ptr = self,
-            .getFn = roGet,
-            .hashFn = self.ro.hashFn,
-            .existsFn = roExists,
-        };
-    }
-
-    fn heapType(self: *VM, at: myc.AnyType) !myc.dyn.ManType {
-        return myc.dyn.ManType.init(self.io, self.arena.allocator(), self.reader(), at);
-    }
-
-    fn bitSizeType(self: *VM, at: myc.AnyType) !myc.Size {
-        var ht = try self.heapType(at);
-        defer ht.deinit();
-        return ht.x.sizeOf(self.io, self.arena.allocator(), self.reader());
-    }
-
-    fn bitSize(self: *VM, v: Value) !myc.Size {
-        return v._type.sizeOf(self.io, self.arena.allocator(), self.reader());
-    }
-
-    /// dyn converts an AnyType descriptor into its runtime dyn.Type form,
-    /// deep-copying any product/sum field slices into the arena so the value
-    /// outlives the temporary ManType arena. A zero-ref descriptor (a SELF
-    /// marker or the Opaque placeholder) carries only its type code.
-    fn dyn(self: *VM, at: myc.AnyType) !myc.DynType {
-        if (at.ref.cid == 0) return .{ .type2 = at.type2 };
-        var ht = try self.heapType(at);
-        defer ht.deinit();
-        return dupDyn(self.arena.allocator(), ht.x);
-    }
-
-    /// anyType converts a runtime dyn.Type back into an AnyType descriptor,
-    /// posting its payload to the VM's writable store. A bare `.type2` (e.g. a
-    /// SELF marker) carries no payload and is returned as a zero-ref
-    /// descriptor.
-    fn anyType(self: *VM, ty: myc.DynType) !myc.AnyType {
-        return switch (ty) {
-            .type2 => |t2| myc.AnyType{ .ref = .{ .cid = 0 }, .type2 = t2 },
-            else => myc.AnyType.initDyn(self.io, self.mem.rw().wo(), ty),
-        };
-    }
-
-    /// dupDyn deep-copies a dyn.Type into `allocator`, so the product/sum
-    /// field slices that a ManType loaded into its own arena survive that
-    /// arena's deinit.
-    fn dupDyn(allocator: std.mem.Allocator, ty: myc.DynType) !myc.DynType {
-        return switch (ty) {
-            .sum => |s| blk: {
-                const buf = try allocator.allocWithOptions(myc.AnyType, s.len, .@"1", null);
-                for (s, 0..) |e, k| buf[k] = e;
-                break :blk .{ .sum = buf };
-            },
-            .product => |p| blk: {
-                const buf = try allocator.allocWithOptions(myc.AnyType, p.len, .@"1", null);
-                for (p, 0..) |e, k| buf[k] = e;
-                break :blk .{ .product = buf };
-            },
-            else => ty,
-        };
-    }
-
-    /// dynCode returns the mycelium type code a runtime dyn.Type names. A bare
-    /// `.type2` value *is* a mycelium type, so it reports the code of the
-    /// Type2 it carries rather than the generic TYPE2 code.
-    fn dynCode(ty: myc.DynType) myc.TypeCode {
-        return switch (ty) {
-            .type2 => |t2| t2.code,
-            else => ty.mtype().code,
-        };
-    }
-
-    fn aa(self: *VM) std.mem.Allocator {
-        return self.arena.allocator();
-    }
-
-    /// alloc exposes the VM's arena allocator, for accelerator implementations
-    /// that build result values.
-    pub fn alloc(self: *VM) std.mem.Allocator {
-        return self.aa();
-    }
-
     fn readBlob(self: *VM, cid: stores.CID) ![]u8 {
-        const r = self.reader();
-        var stack: [stores.MAX_BLOB_SIZE]u8 = undefined;
-        const n = try r.get(self.io, cid, &stack);
-        const buf = try self.aa().alloc(u8, n);
-        @memcpy(buf, stack[0..n]);
-        return buf;
-    }
-
-    fn sliceBits(self: *VM, src: []const u8, bit_off: usize, count: usize) ![]u8 {
-        const out = try self.aa().alloc(u8, (count + 7) / 8);
-        @memset(out, 0);
-        writeBits(out, 0, count, src, bit_off);
-        return out;
+        var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+        const res = try self.loadData(cid, &buf);
+        const data = res orelse return error.BlobNotFound;
+        return try self.arena.allocator().dupe(u8, data);
     }
 
     fn makeListData(self: *VM, ref: stores.CID, len: u32) ![]u8 {
-        const buf = try self.aa().alloc(u8, LIST_BYTES);
-        @memset(buf, 0);
-        @memcpy(buf[0..32], std.mem.asBytes(&ref));
-        @memcpy(buf[32..36], std.mem.asBytes(&len));
-        return buf;
-    }
-
-    fn loadAnyValue(self: *VM, any_val: myc.AnyValue) !Value {
-        const buf = try self.arena.allocator().alloc(u8, 4096);
-        const data = try self.loadData(any_val.ref.cid, buf) orelse return error.UnknownRef;
-        return Value{ ._type = try self.dyn(any_val._type), .data = data };
+        const out = try self.arena.allocator().alloc(u8, 36);
+        @memcpy(out[0..32], std.mem.asBytes(&ref));
+        @memcpy(out[32..36], std.mem.asBytes(&len));
+        return out;
     }
 };
 
-// ----------------------------------------------------------------------
-// Erased-value decoding helpers
-
-const DecodedList = struct { ref: stores.CID, len: u32 };
-
-fn decodeList(data: []const u8) DecodedList {
-    return .{ .ref = readCID(data[0..32]), .len = readU32(data[32..36]) };
-}
-
-fn decodeProc(v: Value) myc.Proc(anyopaque, anyopaque) {
-    var p: myc.Proc(anyopaque, anyopaque) = undefined;
-    @memcpy(std.mem.asBytes(&p)[0..PROC_BYTES], v.data[0..PROC_BYTES]);
-    return p;
-}
-
-fn decodeLazy(v: Value) myc.Lazy(anyopaque) {
-    var l: myc.Lazy(anyopaque) = undefined;
-    @memcpy(std.mem.asBytes(&l), v.data[0..@sizeOf(myc.Lazy(anyopaque))]);
-    return l;
-}
-
-// ----------------------------------------------------------------------
-// Bit helpers
-
-/// isBitLeaf reports whether an element type is a bare Bit, i.e. whether an
-/// Array(elem, n) is an n-bit scalar rather than a multi-cell container.
-fn isBitLeaf(at: myc.AnyType) bool {
-    return at.type2.code == .BIT;
-}
-
-fn anyTypeBytes(at: myc.AnyType) []const u8 {
-    const s = std.mem.asBytes(&at);
-    return s[0..AT_BYTES];
-}
-
-/// anyTypeEqual reports whether two AnyType descriptors name the same type:
-/// the same type-code/payload and the same content-addressed descriptor ref.
-fn anyTypeEqual(a: myc.AnyType, b: myc.AnyType) bool {
-    return a.ref.cid == b.ref.cid and a.type2.code == b.type2.code and a.type2.data == b.type2.data;
-}
-
-fn readType2(data: []const u8) myc.Type2 {
-    var t2: myc.Type2 = undefined;
-    @memcpy(std.mem.asBytes(&t2), data[0..@sizeOf(myc.Type2)]);
-    return t2;
-}
-
-fn readU32(data: []const u8) u32 {
-    var v: u32 = 0;
-    const n = @min(4, data.len);
-    for (0..n) |k| v |= @as(u32, data[k]) << @intCast(8 * k);
-    return v;
-}
-
-/// tagBits returns the number of tag bits a Sum over `n` cases needs: 0 for
-/// a single case, else ceil(log2(n)).
-fn tagBits(n: usize) usize {
-    if (n <= 1) return 0;
-    var bits: usize = 1;
-    while ((@as(usize, 1) << @intCast(bits)) < n) bits += 1;
-    return bits;
-}
-
-fn readCID(data: []const u8) stores.CID {
-    var c: stores.CID = 0;
-    const n = @min(32, data.len);
-    for (0..n) |k| c |= @as(stores.CID, data[k]) << @intCast(8 * k);
-    return c;
-}
-
-fn byteBit(data: []const u8, bit_idx: usize) u8 {
-    return (data[bit_idx / 8] >> @intCast(bit_idx % 8)) & 1;
-}
-
-/// writeBits copies `count` bits starting at bit `src_off` of `src` into
-/// `out` starting at bit `bit_off`, clearing each destination bit first.
-fn writeBits(out: []u8, bit_off: usize, count: usize, src: []const u8, src_off: usize) void {
-    for (0..count) |i| {
-        const d = bit_off + i;
-        const mask: u8 = @as(u8, 1) << @intCast(d % 8);
-        out[d / 8] &= ~mask;
-        if (byteBit(src, src_off + i) == 1) {
-            out[d / 8] |= mask;
-        }
-    }
-}
-
-// ----------------------------------------------------------------------
-// Overlay RO callbacks
-
 fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
     const self: *VM = @ptrCast(@alignCast(ptr));
-    if (self.ro.get(io, cid, buf)) |n| return n else |err| switch (err) {
+    if (cid == 0) return error.BlobNotFound;
+
+    if (self.mem.ro().get(io, cid, buf)) |n| {
+        return n;
+    } else |err| switch (err) {
         error.BlobNotFound => {},
+        error.EndOfStream => return 0,
         else => return err,
     }
-    return self.mem.ro().get(io, cid, buf);
+    if (self.translation_cache.mem.ro().get(io, cid, buf)) |n| {
+        return n;
+    } else |err| switch (err) {
+        error.BlobNotFound => {},
+        error.EndOfStream => return 0,
+        else => return err,
+    }
+    if (self.checker.mem.ro().get(io, cid, buf)) |n| {
+        return n;
+    } else |err| switch (err) {
+        error.BlobNotFound => {},
+        error.EndOfStream => return 0,
+        else => return err,
+    }
+    return self.ro.get(io, cid, buf) catch |err| switch (err) {
+        error.EndOfStream => 0,
+        else => err,
+    };
 }
 
-fn roHash(ptr: *anyopaque, data: []const u8) stores.CID {
-    const self: *VM = @ptrCast(@alignCast(ptr));
-    return self.ro.hash(data);
+fn roHash(data: []const u8) stores.CID {
+    return stores.hash(data);
 }
 
 fn roExists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
     const self: *VM = @ptrCast(@alignCast(ptr));
-    if (try self.ro.exists(io, cids)) return true;
-    return self.mem.ro().exists(io, cids);
+    if (try self.mem.ro().exists(io, cids)) return true;
+    if (try self.translation_cache.mem.ro().exists(io, cids)) return true;
+    if (try self.checker.mem.ro().exists(io, cids)) return true;
+    return self.ro.exists(io, cids);
 }
 
-test {
-    _ = @import("vm_test.zig");
+fn readCID(data: []const u8) stores.CID {
+    var cid: stores.CID = 0;
+    @memcpy(std.mem.asBytes(&cid), data[0..@min(data.len, 32)]);
+    return cid;
+}
+
+fn readU32(data: []const u8) u32 {
+    if (data.len >= 4) return std.mem.readInt(u32, data[0..4], .little);
+    var x: u32 = 0;
+    @memcpy(std.mem.asBytes(&x)[0..data.len], data);
+    return x;
+}
+
+fn readType2(data: []const u8) myc.Type2 {
+    var t2: myc.Type2 = undefined;
+    @memset(std.mem.asBytes(&t2), 0);
+    @memcpy(std.mem.asBytes(&t2)[0..@min(data.len, @sizeOf(myc.Type2))], data[0..@min(data.len, @sizeOf(myc.Type2))]);
+    return t2;
+}
+
+fn decodeAnyType(data: []const u8) myc.AnyType {
+    if (data.len >= 36) {
+        return myc.AnyType{
+            .ref = .{ .cid = readCID(data[0..32]) },
+            .type2 = readType2(data[32..36]),
+        };
+    } else {
+        return myc.AnyType{
+            .ref = .{ .cid = 0 },
+            .type2 = readType2(data),
+        };
+    }
+}
+
+const DecodedList = struct { ref: stores.CID, len: u32 };
+
+fn decodeList(data: []const u8) DecodedList {
+    if (data.len < 36) return .{ .ref = 0, .len = 0 };
+    return .{ .ref = readCID(data[0..32]), .len = readU32(data[32..36]) };
+}
+
+fn decodeLazy(data: []const u8) myc.Lazy(anyopaque) {
+    var lz: myc.Lazy(anyopaque) = undefined;
+    @memset(std.mem.asBytes(&lz), 0);
+    @memcpy(std.mem.asBytes(&lz)[0..@min(data.len, @sizeOf(myc.Lazy(anyopaque)))], data[0..@min(data.len, @sizeOf(myc.Lazy(anyopaque)))]);
+    return lz;
+}
+
+fn decodeProc(data: []const u8) myc.Proc(anyopaque, anyopaque) {
+    var pr: myc.Proc(anyopaque, anyopaque) = undefined;
+    @memset(std.mem.asBytes(&pr), 0);
+    @memcpy(std.mem.asBytes(&pr)[0..@min(data.len, @sizeOf(myc.Proc(anyopaque, anyopaque)))], data[0..@min(data.len, @sizeOf(myc.Proc(anyopaque, anyopaque)))]);
+    return pr;
+}
+
+fn sliceBits(allocator: std.mem.Allocator, src: []const u8, bit_off: usize, count: usize) ![]u8 {
+    const bytes = (count + 7) / 8;
+    const buf = try allocator.alloc(u8, bytes);
+    @memset(buf, 0);
+    for (0..count) |i| {
+        const s = bit_off + i;
+        if (s / 8 < src.len) {
+            const b = (src[s / 8] >> @intCast(s % 8)) & 1;
+            if (b == 1) buf[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        }
+    }
+    return buf;
+}
+
+fn writeBits(out: []u8, out_off: usize, count: usize, src: []const u8, src_off: usize) void {
+    for (0..count) |i| {
+        const s = src_off + i;
+        const d = out_off + i;
+        var b: u1 = 0;
+        if (s / 8 < src.len) {
+            b = @truncate((src[s / 8] >> @intCast(s % 8)) & 1);
+        }
+        const mask = @as(u8, 1) << @intCast(d % 8);
+        out[d / 8] &= ~mask;
+        if (b == 1) out[d / 8] |= mask;
+    }
 }

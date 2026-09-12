@@ -1001,32 +1001,26 @@ const Runner = struct {
     /// runProc applies the compiled Proc value (whose ref is the AnyProg) to
     /// `args` in a fresh mvm VM, and returns the result AnyValue.
     fn runProc(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue) !myc.AnyValue {
-        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
-        var vm_state = mvm.VM.init(std.testing.allocator, self.io(), self.ro());
-        defer vm_state.deinit();
-        return vm_state.apply(self.ro(), loaded, args);
+        const prog = try myc.load(myc.AnyProg, self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
+        const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+        return mvm.doApply(myc.AnyValue, myc.AnyValue, self.io(), std.testing.allocator, self.ro(), self.wo(), proc, args);
     }
 
     /// runProcSync is runProc but syncs the VM's result (posted in the VM's
     /// internal store) into the Runner's store, so the result's ref is
     /// readable from `ro()`.
     fn runProcSync(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue) !myc.AnyValue {
-        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
-        var vm_state = mvm.VM.init(std.testing.allocator, self.io(), self.ro());
-        defer vm_state.deinit();
-        const result = try vm_state.apply(self.ro(), loaded, args);
-        try result.sync(self.io(), std.testing.allocator, vm_state.reader(), self.wo());
-        return result;
+        const prog = try myc.load(myc.AnyProg, self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
+        const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+        return mvm.doApply(myc.AnyValue, myc.AnyValue, self.io(), std.testing.allocator, self.ro(), self.wo(), proc, args);
     }
 
     /// runProcWith is runProc with an IOHandler registered on the VM, so a
     /// program using `interact` dispatches through `handler`.
     fn runProcWith(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue, handler: mvm.IOHandler) !myc.AnyValue {
-        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
-        var vm_state = mvm.VM.init(std.testing.allocator, self.io(), self.ro());
-        defer vm_state.deinit();
-        vm_state.io_handler = handler;
-        return vm_state.apply(self.ro(), loaded, args);
+        const prog = try myc.load(myc.AnyProg, self.io(), self.ro(), .{ .cid = proc_value.ref.cid });
+        const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+        return mvm.doApplyIO(myc.AnyValue, myc.AnyValue, self.io(), std.testing.allocator, self.ro(), self.wo(), proc, args, handler);
     }
 };
 
@@ -2014,13 +2008,11 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
         return error.SymbolNotFound;
     };
 
-    const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), std.testing.io, store.ro(), .{ .cid = go_value.ref.cid });
-    var vm_state = mvm.VM.init(allocator, std.testing.io, store.ro());
-    defer vm_state.deinit();
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
-    const args = try myc.AnyValue.init(InputT, std.testing.io, store.wo(), arg_val);
-    const result = try vm_state.apply(store.ro(), loaded, args);
+    const prog = try myc.load(myc.AnyProg, std.testing.io, store.ro(), .{ .cid = go_value.ref.cid });
+    const proc = myc.Proc(InputT, myc.AnyValue){ .prog = prog };
+    const result = try mvm.doApply(InputT, myc.AnyValue, std.testing.io, allocator, store.ro(), store.wo(), proc, arg_val);
 
     const want_str = try myc.String.init(std.testing.io, store.wo(), "op.name");
     const want = try myc.AnyValue.init(myc.String, std.testing.io, store.wo(), want_str);

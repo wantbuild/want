@@ -1,7 +1,7 @@
 const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
-const vm = @import("vm.zig");
+const vm = @import("vm_typechecker.zig");
 
 const Node = myc.ProgBuilder.Node;
 

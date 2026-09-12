@@ -78,12 +78,18 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     const wo = jc.store.wo();
 
     const args = try zigcelium.makeAnyValue(NS, io, wo, t.ns);
-
-    var vm_state = mvm.VM.init(alloc, io, ro);
-    defer vm_state.deinit();
-    vm_state.io_handler = .{ .ctx = jc, .interact = interactFn };
-    const result = try vm_state.apply(ro, t.main, args);
-    try result.sync(io, alloc, vm_state.reader(), wo);
+    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = t.main.prog };
+    const result = try mvm.doApplyIO(
+        myc.AnyValue,
+        myc.AnyValue,
+        io,
+        alloc,
+        ro,
+        wo,
+        proc,
+        args,
+        .{ .ctx = jc, .interact = interactFn },
+    );
     return .{ .ok = result };
 }
 

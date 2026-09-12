@@ -1,5 +1,6 @@
 const std = @import("std");
 const vm = @import("vm.zig");
+const root = @import("root.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 
@@ -61,22 +62,30 @@ test "vm eval apply" {
 const Runner = struct {
     alloc: std.mem.Allocator,
     mem: stores.Mem,
-    v: vm.VM,
+    io_handler: ?root.IOHandler = null,
 
     fn init(alloc: std.mem.Allocator) !Runner {
-        var mem = stores.Mem.init(alloc);
-        const v = vm.VM.init(alloc, std.testing.io, mem.ro());
-        return .{ .alloc = alloc, .mem = mem, .v = v };
+        const mem = stores.Mem.init(alloc);
+        return .{ .alloc = alloc, .mem = mem };
     }
 
     fn deinit(self: *Runner) void {
-        self.v.deinit();
         self.mem.deinit();
     }
 
     fn apply(self: *Runner, prog: myc.AnyProg, args: myc.AnyValue) !myc.AnyValue {
-        const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
-        return self.v.apply(self.mem.ro(), proc, args);
+        const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+        return root.doApplyIO(
+            myc.AnyValue,
+            myc.AnyValue,
+            std.testing.io,
+            self.alloc,
+            self.mem.ro(),
+            self.mem.wo(),
+            proc,
+            args,
+            self.io_handler,
+        );
     }
 };
 
@@ -116,14 +125,12 @@ fn testEvalLazy() !void {
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
     const ro = mem.rw().ro();
-
-    var vm_state = vm.VM.init(allocator, std.testing.io, ro);
-    defer vm_state.deinit();
+    const wo = mem.rw().wo();
 
     const prog = try createTestProg(&mem, allocator);
-    const lazy: myc.Lazy(anyopaque) = .{ .prog = prog };
+    const lazy: myc.Lazy(myc.AnyValue) = .{ .prog = prog };
 
-    _ = vm_state.eval(ro, lazy) catch |err| {
+    _ = root.doEval(myc.AnyValue, std.testing.io, allocator, ro, wo, lazy) catch |err| {
         if (err == error.NotImplemented) return;
         return err;
     };
@@ -134,15 +141,13 @@ fn testApplyProc() !void {
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
     const ro = mem.rw().ro();
-
-    var vm_state = vm.VM.init(allocator, std.testing.io, ro);
-    defer vm_state.deinit();
+    const wo = mem.rw().wo();
 
     const prog = try createTestProg(&mem, allocator);
-    const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+    const proc: myc.Proc(myc.AnyValue, myc.AnyValue) = .{ .prog = prog };
     const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
 
-    _ = vm_state.apply(ro, proc, args) catch |err| {
+    _ = root.doApply(myc.AnyValue, myc.AnyValue, std.testing.io, allocator, ro, wo, proc, args) catch |err| {
         if (err == error.NotImplemented) return;
         return err;
     };
@@ -153,9 +158,7 @@ fn testEvalIdentity() !void {
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
     const ro = mem.rw().ro();
-
-    var vm_state = vm.VM.init(allocator, std.testing.io, ro);
-    defer vm_state.deinit();
+    const wo = mem.rw().wo();
 
     var builder = myc.ProgBuilder.init(allocator);
     defer builder.deinit();
@@ -166,11 +169,11 @@ fn testEvalIdentity() !void {
     const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
     const prog = try builder.flush(std.testing.io, mem.rw().wo(), data);
 
-    const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
+    const proc: myc.Proc(myc.AnyValue, myc.AnyValue) = .{ .prog = prog };
     const args_cid = try mem.rw().wo().post(std.testing.io, "identity-data");
     const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = args_cid } };
 
-    const result = try vm_state.apply(ro, proc, args);
+    const result = try root.doApply(myc.AnyValue, myc.AnyValue, std.testing.io, allocator, ro, wo, proc, args);
     try std.testing.expectEqual(args._type.type2.code, result._type.type2.code);
     try std.testing.expectEqual(args.ref.cid, result.ref.cid);
 }
@@ -190,8 +193,8 @@ fn testEvalEmptyProduct() !void {
         defer b.deinit();
         const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-        const lazy: myc.Lazy(anyopaque) = .{ .prog = prog };
-        const result = try r.v.eval(r.mem.ro(), lazy);
+        const lazy: myc.Lazy(myc.AnyValue) = .{ .prog = prog };
+        const result = try root.doEval(myc.AnyValue, std.testing.io, r.alloc, r.mem.ro(), r.mem.wo(), lazy);
         try expectValue(&r, result, P, value);
     }
 
@@ -203,8 +206,8 @@ fn testEvalEmptyProduct() !void {
         _ = try b.data();
         const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-        const lazy: myc.Lazy(anyopaque) = .{ .prog = prog };
-        const result = try r.v.eval(r.mem.ro(), lazy);
+        const lazy: myc.Lazy(myc.AnyValue) = .{ .prog = prog };
+        const result = try root.doEval(myc.AnyValue, std.testing.io, r.alloc, r.mem.ro(), r.mem.wo(), lazy);
         try expectValue(&r, result, P, value);
     }
 }
@@ -249,7 +252,7 @@ fn testRecursion() !void {
 
     // The u8 zero constants live in the program data product, read back via
     // field(data, 0).
-    const data_v: myc.Product(&.{ myc.Array(myc.Bit, 8) }) = .{ .data = .{ .@"0" = 0 } };
+    const data_v: myc.Product(&.{myc.Array(myc.Bit, 8)}) = .{ .data = .{ .@"0" = 0 } };
     const data_av = try myc.AnyValue.init(@TypeOf(data_v), std.testing.io, r.mem.wo(), data_v);
 
     var b = myc.ProgBuilder.init(std.testing.allocator);
@@ -738,7 +741,7 @@ fn testIndexConst() !void {
 
     const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
     try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
-    const v = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result.ref.cid });
+    const v = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result.ref.cid });
     try std.testing.expectEqual(@as(u32, 7), v);
 
     // A 28-bit+ constant falls back to the least-significant-first CONCAT
@@ -749,7 +752,7 @@ fn testIndexConst() !void {
     const prog2 = try b2.flush(std.testing.io, r.mem.wo(), data);
 
     const result2 = try r.apply(prog2, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
-    const v2 = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result2.ref.cid });
+    const v2 = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result2.ref.cid });
     try std.testing.expectEqual(@as(u32, 0x12345678), v2);
 }
 
@@ -769,7 +772,7 @@ fn testLiterals() !void {
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
         const result = try r.apply(prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
-        const v = try myc.load(u8, std.testing.io, r.v.store(), myc.Ref(u8){ .cid = result.ref.cid });
+        const v = try myc.load(u8, std.testing.io, r.mem.ro(), myc.Ref(u8){ .cid = result.ref.cid });
         try std.testing.expectEqual(@as(u8, 0b0110), v);
     }
 
@@ -782,7 +785,7 @@ fn testLiterals() !void {
         const result = try r.apply(prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
         // result._type is the Array descriptor arrayType() posted.
-        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.v.store(), result._type);
+        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
         defer ht.deinit();
         try std.testing.expect(ht.x == .array);
         try std.testing.expectEqual(@as(u32, 0), ht.x.array.len);
@@ -795,9 +798,9 @@ fn testLiterals() !void {
         _ = try b.bitArray(28, 0);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
         const result = try r.apply(prog, empty_av);
-        const v = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result.ref.cid });
+        const v = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result.ref.cid });
         try std.testing.expectEqual(@as(u32, 0), v);
-        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.v.store(), result._type);
+        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
         defer ht.deinit();
         try std.testing.expect(ht.x == .array);
         try std.testing.expectEqual(@as(u32, 28), ht.x.array.len);
@@ -812,7 +815,7 @@ fn testLiterals() !void {
         _ = try b.sizeConst(0xABC);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
         const result = try r.apply(prog, empty_av);
-        const v = try myc.load(u32, std.testing.io, r.v.store(), myc.Ref(u32){ .cid = result.ref.cid });
+        const v = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result.ref.cid });
         try std.testing.expectEqual(@as(u32, 0xABC), v);
     }
 
@@ -826,7 +829,7 @@ fn testLiterals() !void {
         const result = try r.apply(prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
         const at = myc.AnyType{ .ref = .{ .cid = result.ref.cid }, .type2 = myc.Type2.Array };
-        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.v.store(), at);
+        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.mem.ro(), at);
         defer ht.deinit();
         try std.testing.expect(ht.x == .array);
         try std.testing.expectEqual(@as(u32, 32), ht.x.array.len);
@@ -869,7 +872,7 @@ fn testInteract() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data_av);
 
     var handler = TestHandler{ .port = .{ .token = 0 }, .value = undefined };
-    r.v.io_handler = .{ .ctx = &handler, .interact = testInteractFn };
+    r.io_handler = .{ .ctx = &handler, .interact = testInteractFn };
 
     const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
     // The handler saw the port token and the value (5), and returned 6.

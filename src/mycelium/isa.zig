@@ -81,6 +81,10 @@ pub const I1 = packed struct(u30) {
         /// LIST_CONCAT concatenates several Lists into a single list.
         /// The size of the Array passed to LIST_CONCAT must be known at compile time.
         LIST_CONCAT = 7,
+        /// PANIC(x: T) => Sum[]
+        /// PANIC is defined to return an instance of the empty Sum, which is impossible.
+        /// panics with fault value x, halting the machine.
+        PANIC = 8,
     },
     arg0: u24,
 };
@@ -417,6 +421,12 @@ pub fn Builder(comptime cap: usize) type {
         pub fn uncraft(self: *@This(), x: Node) !Node {
             const r_x = try self.rel24(x);
             self.emit(I{ .i1 = I1{ .op = .UNCRAFT, .arg0 = r_x } });
+            return self.n - 1;
+        }
+
+        pub fn panicOp(self: *@This(), x: Node) !Node {
+            const r_x = try self.rel24(x);
+            self.emit(I{ .i1 = I1{ .op = .PANIC, .arg0 = r_x } });
             return self.n - 1;
         }
 

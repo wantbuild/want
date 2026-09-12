@@ -1,6 +1,6 @@
 const std = @import("std");
 const accels = @import("accelerators.zig");
-const vm = @import("vm.zig");
+const vm = @import("vm_typechecker.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 
