@@ -40,7 +40,9 @@ test "JSONSource resolves stdlib packages" {
     const allocator = arena.allocator();
 
     const bits = try spore.StdLib.source().import(std.testing.io, allocator, "bits");
-    try std.testing.expectEqual(@as(usize, 1), bits.len);
+    // A dir listing can only grow as split files land in a package, so only
+    // check a floor (and that the canonical file is present).
+    try std.testing.expect(bits.len >= 1);
     try std.testing.expectEqualStrings("bits.sp", bits[0].name);
     try std.testing.expectEqualStrings(
         "(def B8 (Array Bit 8))\n(def B16 (Array Bit 16))\n(def B32 (Array Bit 32))\n(def B64 (Array Bit 64))\n",

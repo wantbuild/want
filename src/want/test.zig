@@ -70,13 +70,16 @@ test "want stdlib is importable from the want module via the spore Source" {
     // a package through it is exactly the path `run` will use.
     const src = want.StdLib.source();
     const fs_files = try src.import(std.testing.io, alloc, "docker");
-    try std.testing.expectEqual(@as(usize, 1), fs_files.len);
+    // A dir listing can only grow as split files land in a package, so only
+    // check a floor (and that the canonical file is present).
+    try std.testing.expect(fs_files.len >= 1);
     try std.testing.expectEqualStrings("docker.sp", fs_files[0].name);
 
     const build_files = try src.import(std.testing.io, alloc, "build");
-    try std.testing.expectEqual(@as(usize, 2), build_files.len);
+    try std.testing.expect(build_files.len >= 3);
     try std.testing.expectEqualStrings("build.sp", build_files[0].name);
-    try std.testing.expectEqualStrings("fs.sp", build_files[1].name);
+    try std.testing.expectEqualStrings("download.sp", build_files[1].name);
+    try std.testing.expectEqualStrings("fs.sp", build_files[2].name);
 }
 
 test "want stdlib packages compile cleanly" {

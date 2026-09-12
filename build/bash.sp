@@ -2,7 +2,7 @@
 (import "linux")
 (import "docker")
 
-/// runBash pulls a pinned Debian image, unpacks its rootfs, and runs the bash
+/// main pulls a pinned Debian image, unpacks its rootfs, and runs the bash
 /// shell inside a fresh container with its stdio wired to the host: stdin
 /// attached to the context's stdin, stdout/stderr to the context's
 /// stdout/stderr. The container's exit code is returned.
