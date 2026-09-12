@@ -412,14 +412,15 @@ pub const VM = struct {
 
     /// opUnite evaluates to the one of a or b that is *defined*,
     /// with conditions removed. An operand is defined iff every one of its
-    /// cells is defined. Panics unless exactly one of the two is defined.
+    /// cells is defined. Reports a Panic (halting the machine, not the
+    /// process) unless exactly one of the two is defined.
     fn opUnite(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const a = try self.resolve(rf, i, inst.arg0, effects);
         const b = try self.resolve(rf, i, inst.arg1, effects);
         if (!effects) return a;
         const a_def = try self.isAllDefined(a);
         const b_def = try self.isAllDefined(b);
-        if (a_def == b_def) @panic("UNITE: exactly one of the two values must be defined");
+        if (a_def == b_def) return error.Panic;
         return if (a_def) a else b;
     }
 
@@ -784,8 +785,9 @@ pub const VM = struct {
 
     /// ANYVALUE_UNWRAP(av: AnyValue, ty: AnyType) evaluates to the value
     /// referenced by the AnyValue cell, typed by the expected type descriptor
-    /// `ty`, which must match the descriptor the AnyValue carries. It panics
-    /// on mismatch. This is how a spore program derefs a context value (e.g.
+    /// `ty`, which must match the descriptor the AnyValue carries. On mismatch
+    /// it reports a Panic —halting the machine, never aborting the Zig
+    /// process. This is how a spore program derefs a context value (e.g.
     /// the build context's stdin/stdout/stderr ports, which the host marshals
     /// as AnyValue-wrapped Port tokens) back into its concrete form, so it can
     /// be forwarded to INTERACT or packed into an Input/Output sum case. Like
@@ -795,11 +797,15 @@ pub const VM = struct {
         const av_val = try self.resolve(rf, i, inst.arg0, effects);
         if (dynCode(av_val._type) != .ANY_VALUE) return error.TypeMismatch;
         const expected = try self.craftType(try self.resolve(rf, i, inst.arg1, effects));
+        // Typecheck mode has no real cell contents: the dynamic descriptor an
+        // AnyValue carries is only known when effects run, so contribute the
+        // expected type's shape and defer the descriptor check to runtime.
+        if (!effects) return self.zeroValueAt(expected);
         const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
         if (av_val.data.len < av_bytes) return error.InvalidDataLength;
         var av: myc.AnyValue = undefined;
         @memcpy(std.mem.asBytes(&av)[0..av_bytes], av_val.data[0..av_bytes]);
-        if (!anyTypeEqual(av._type, expected)) @panic("ANYVALUE_UNWRAP: type mismatch");
+        if (!anyTypeEqual(av._type, expected)) return error.Panic;
         return try self.loadAnyValue(av);
     }
 

@@ -798,8 +798,7 @@ pub const VM = struct {
         }
         const bc = try bytecode.compile(self.allocator, prog, &self.checker, args);
         if (any_prog.ref.cid != 0) {
-            try self.translation_cache.put(any_prog.ref.cid, bc);
-            return self.translation_cache.get(any_prog.ref.cid).?;
+            return try self.translation_cache.put(any_prog.ref.cid, bc);
         } else {
             const ptr = try self.arena.allocator().create(bytecode.BytecodeProg);
             ptr.* = bc;
