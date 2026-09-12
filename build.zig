@@ -116,6 +116,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const zwasm_module = zwasm_dep.module("zwasm");
+    const lmdb_dep = b.dependency("lmdb", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const lmdb_module = lmdb_dep.module("lmdb");
     // END outside dependencies
 
     const stores_mod = b.addModule("stores", .{
@@ -207,7 +212,7 @@ pub fn build(b: *std.Build) void {
     const sys_mod = b.addModule("sys", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
-        .link_libc = false,
+        .link_libc = true,
         .link_libcpp = false,
         .imports = &.{
             .{ .name = "ordered", .module = ordered_module },
@@ -218,6 +223,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "zwasm", .module = zwasm_module },
+            .{ .name = "lmdb", .module = lmdb_module },
         },
         .error_tracing = true,
     });

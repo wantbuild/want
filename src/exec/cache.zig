@@ -1,0 +1,173 @@
+const std = @import("std");
+const sys = @import("../sys/root.zig");
+const myc = @import("mycelium");
+const stores = @import("stores");
+const zigcelium = @import("zigcelium");
+const lmdb = @import("lmdb");
+
+// Cache is a persistent, task-keyed cache backed by LMDB. It maps a Task to
+// the product of the FQJobID that produced the entry and the successful
+// result AnyValue. Only successful runs are cached; the caller decides when
+// to read/write (the Executor holds a handle to a Cache but does not yet
+// consult it).
+pub const Cache = struct {
+    env: lmdb.Environment,
+    lock: std.Io.Mutex = .init,
+
+    // Entry is the cached value: the FQJobID of the job that produced the
+    // result, and the successful result itself.
+    pub const Entry = struct {
+        fqid: sys.FQJobID,
+        result: myc.AnyValue,
+    };
+
+    // map_size is the LMDB map size (1 GiB). LMDB requires a fixed map size;
+    // it can be grown later via Environment.resize.
+    const map_size = 1 << 30;
+
+    pub fn init(path: [*:0]const u8) !Cache {
+        const env = try lmdb.Environment.init(path, .{ .map_size = map_size });
+        return .{ .env = env };
+    }
+
+    pub fn deinit(self: *Cache) void {
+        self.env.deinit();
+    }
+
+    // get returns the cached entry for `task`, or null if absent.
+    pub fn get(self: *Cache, io: std.Io, task: sys.Task) !?Entry {
+        const key = std.mem.asBytes(&task);
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+        defer txn.abort();
+        const value = (try txn.get(key)) orelse return null;
+        return try deserialize(io, value);
+    }
+
+    // put stores the entry for `task`. Writes are serialized because LMDB
+    // permits only one write transaction at a time.
+    pub fn put(self: *Cache, io: std.Io, task: sys.Task, fqid: sys.FQJobID, result: myc.AnyValue) !void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+
+        const key = std.mem.asBytes(&task);
+        var value_buf: [@sizeOf(zigcelium.typeOfMarshal(Entry))]u8 = undefined;
+        const value = try serialize(io, .{ .fqid = fqid, .result = result }, &value_buf);
+
+        const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+        errdefer txn.abort();
+        try txn.set(key, value);
+        try txn.commit();
+    }
+
+    // serialize marshals an Entry into its mycelium Product form and returns
+    // the packed bytes. Entry's fields are stationary (FQJobID is a product of
+    // two u64s, AnyValue is a ref+type), so marshal writes nothing to the
+    // store and the Null store suffices.
+    fn serialize(io: std.Io, entry: Entry, buf: []u8) ![]const u8 {
+        const marshaled = try zigcelium.marshal(Entry, io, stores.Null.wo(), entry);
+        const bytes = std.mem.asBytes(&marshaled);
+        @memcpy(buf[0..bytes.len], bytes);
+        return buf[0..bytes.len];
+    }
+
+    // deserialize unmarshals the packed Product bytes back into an Entry.
+    // All fields are stationary, so unmarshal neither allocates nor reads the
+    // store; a scratch Mem store satisfies the RO parameter.
+    fn deserialize(io: std.Io, bytes: []const u8) !Entry {
+        const MT = zigcelium.typeOfMarshal(Entry);
+        if (bytes.len != @sizeOf(MT)) return error.InvalidCacheValue;
+        var marshaled: MT = undefined;
+        @memcpy(std.mem.asBytes(&marshaled), bytes);
+        var mem = stores.Mem.init(std.heap.page_allocator);
+        defer mem.deinit();
+        return zigcelium.unmarshal(Entry, std.heap.page_allocator, io, mem.ro(), marshaled);
+    }
+};
+
+// testCachePath builds the null-terminated absolute path of a "cache"
+// subdirectory under `dir`, creating it first. `tmp.sub_path` is only the
+// base64 name (not the full path), so the real path must be resolved.
+fn testCachePath(io: std.Io, dir: std.Io.Dir, buf: []u8) ![*:0]const u8 {
+    try dir.createDirPath(io, "cache");
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try std.Io.Dir.realPath(dir, io, &real_buf);
+    const real = real_buf[0..real_len];
+    const path = try std.fmt.bufPrint(buf, "{s}/cache", .{real});
+    buf[path.len] = 0;
+    return @ptrCast(path.ptr);
+}
+
+test "put/get round-trips an entry" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try testCachePath(io, tmp.dir, &path_buf);
+
+    var cache = try Cache.init(path);
+    defer cache.deinit();
+
+    const task = sys.Task{
+        .op_name = .{ .ref = .{ .cid = 0x1234 }, .len = 3 },
+        .input = .{ .ref = .{ .cid = 0x5678 }, ._type = .{ .ref = .{ .cid = 0x9abc }, .type2 = .AnyValue } },
+    };
+    const fqid = sys.FQJobID{ .created_at = 1, .random = 2 };
+    const result = myc.AnyValue{ .ref = .{ .cid = 0xdead }, ._type = .{ .ref = .{ .cid = 0xbeef }, .type2 = .AnyValue } };
+
+    try std.testing.expectEqual(@as(?Cache.Entry, null), try cache.get(io, task));
+
+    try cache.put(io, task, fqid, result);
+
+    const got = (try cache.get(io, task)).?;
+    try std.testing.expectEqual(fqid, got.fqid);
+    try std.testing.expectEqual(result, got.result);
+}
+
+test "get returns null for an absent task" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try testCachePath(io, tmp.dir, &path_buf);
+
+    var cache = try Cache.init(path);
+    defer cache.deinit();
+
+    const task = sys.Task{
+        .op_name = .{ .ref = .{ .cid = 0x1 }, .len = 0 },
+        .input = .{ .ref = .{ .cid = 0x2 }, ._type = .{ .ref = .{ .cid = 0x3 }, .type2 = .AnyValue } },
+    };
+    try std.testing.expectEqual(@as(?Cache.Entry, null), try cache.get(io, task));
+}
+
+test "entries persist across reopen" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try testCachePath(io, tmp.dir, &path_buf);
+
+    const task = sys.Task{
+        .op_name = .{ .ref = .{ .cid = 0xaaaa }, .len = 1 },
+        .input = .{ .ref = .{ .cid = 0xbbbb }, ._type = .{ .ref = .{ .cid = 0xcccc }, .type2 = .AnyValue } },
+    };
+    const fqid = sys.FQJobID{ .created_at = 42, .random = 43 };
+    const result = myc.AnyValue{ .ref = .{ .cid = 0xdddd }, ._type = .{ .ref = .{ .cid = 0xeeee }, .type2 = .AnyValue } };
+
+    {
+        var cache = try Cache.init(path);
+        defer cache.deinit();
+        try cache.put(io, task, fqid, result);
+    }
+
+    {
+        var cache = try Cache.init(path);
+        defer cache.deinit();
+        const got = (try cache.get(io, task)).?;
+        try std.testing.expectEqual(fqid, got.fqid);
+        try std.testing.expectEqual(result, got.result);
+    }
+}

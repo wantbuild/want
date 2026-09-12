@@ -10,6 +10,7 @@ pub const mvm = @import("mvm/mvm.zig");
 pub const download = @import("download/download.zig");
 pub const spore = @import("spore/spore.zig");
 pub const wantfs = @import("wantfs/wantfs.zig");
+pub const Cache = @import("cache.zig").Cache;
 
 const Linux = linux;
 const Wasm = wasm;
@@ -171,6 +172,11 @@ pub const Executor = struct {
     spore: Spore.Executor = .{},
     wantfs: Wantfs.Executor = .{},
 
+    // cache is a handle to the persistent task cache opened by the System.
+    // It is optional (null when no cache is configured) and is not yet
+    // consulted by exec; the check/write wiring is a follow-up.
+    cache: ?*Cache = null,
+
     pub fn init() Executor {
         return .{};
     }
@@ -202,4 +208,5 @@ test {
     _ = @import("download/download_test.zig");
     _ = @import("spore/spore.zig");
     _ = @import("wantfs/wantfs.zig");
+    _ = @import("cache.zig");
 }

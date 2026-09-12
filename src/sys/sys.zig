@@ -23,6 +23,7 @@ pub const System = struct {
     execs: exec.Executor = exec.Executor.init(),
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,
+    cache: *exec.Cache,
 
     root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
@@ -43,12 +44,25 @@ pub const System = struct {
         fsstore.* = CachedFS.init(allocator, blob_dir);
         fsstore.link();
 
+        // Open the persistent task cache at {runtime_dir}/want.db.
+        try runtime_dir.createDirPath(io, "want.db");
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path_len = try std.Io.Dir.realPath(runtime_dir, io, &path_buf);
+        const path = path_buf[0..path_len];
+        var db_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const db_path = try std.fmt.bufPrint(&db_path_buf, "{s}/want.db", .{path});
+        db_path_buf[db_path.len] = 0;
+        const cache = try allocator.create(exec.Cache);
+        errdefer allocator.destroy(cache);
+        cache.* = try exec.Cache.init(@ptrCast(db_path.ptr));
+
         var self = System{
-            .execs = .{},
+            .execs = .{ .cache = cache },
             .alloc = allocator,
             .io = io,
             .runtime_dir = runtime_dir,
             .fsstore = fsstore,
+            .cache = cache,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
@@ -88,6 +102,8 @@ pub const System = struct {
         self.ports.deinit();
         self.fsstore.deinit(self.io);
         self.alloc.destroy(self.fsstore);
+        self.cache.deinit();
+        self.alloc.destroy(self.cache);
     }
 
     pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {

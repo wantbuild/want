@@ -10,7 +10,11 @@
     // for the new Build API (b.root, dropped unserializable EnsureDirStep,
     // @splat for the removed `**` operator); no zwasm upstream (main repo or
     // any fork) has a 0.17 branch, so its build.zig is patched for the new
-    // Build API and stripped to exposing the `zwasm` module only.
+    // Build API and stripped to exposing the `zwasm` module only. `lmdb`
+    // (nDimensional/zig-lmdb) is vendored with its build.zig stripped to the
+    // `lmdb` module only (the upstream test/example/benchmark steps reference
+    // files outside its `.paths` and use the removed `.ReleaseFast` enum
+    // literal).
     .dependencies = .{
         .ordered = .{
             .path = "vendor/ordered",
@@ -21,6 +25,9 @@
         },
         .zwasm = .{
             .path = "vendor/zwasm",
+        },
+        .lmdb = .{
+            .path = "vendor/lmdb",
         },
     },
     .paths = .{

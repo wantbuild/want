@@ -76,7 +76,10 @@ pub const I1 = packed struct(u30) {
         /// LOAD(ref: Ref[T]) => T
         /// loads and evaluates the value referenced by ref.
         LOAD = 6,
-        /// (ls: Array[List[T], _]) => List[T]
+        /// LIST_CONCAT (ls: Array[List[T], n]) => List[T]
+        /// - where n is compile time known
+        /// LIST_CONCAT concatenates several Lists into a single list.
+        /// The size of the Array passed to LIST_CONCAT must be known at compile time.
         LIST_CONCAT = 7,
     },
     arg0: u24,
@@ -124,9 +127,9 @@ pub const I2 = packed struct(u30) {
         /// condtNot(gate, x) evaluates to x | !gate
         COND_NOT,
 
-        /// (l: List(T), slot: u32) => T
+        /// LIST_SLOT (l: List[T], slot: u32) => T
         LIST_SLOT,
-        /// (l: List(T), x: T) => T
+        /// LIST_APPEND (l: List[T], x: T) => List[T]
         LIST_APPEND,
         /// interact (port: Port, value: AnyValue) => AnyValue
         /// sends `value` to the host on `port` and evaluates to the response.
