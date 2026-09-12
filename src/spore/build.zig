@@ -1,7 +1,7 @@
 const std = @import("std");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
-const compiler = @import("compiler.zig");
+const compiler = @import("compiler/compiler.zig");
 
 // StdLib is the standard library source, embedded at compile time as a
 // JSONSource whose keys are package paths relative to the stdlib root. The
@@ -14,6 +14,7 @@ const FileSlice = compiler.FileSlice;
 
 const Module = compiler.Module;
 const Compiler = compiler.Compiler;
+
 const Diagnostics = compiler.Diagnostics;
 const preamble = compiler.preamble;
 const ModuleImporter = compiler.ModuleImporter;

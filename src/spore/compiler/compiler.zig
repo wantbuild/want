@@ -1,0 +1,696 @@
+const std = @import("std");
+const ast_mod = @import("../ast.zig");
+const Parser = @import("../parser.zig").Parser;
+const myc = @import("mycelium");
+const stores = @import("stores");
+const zmyc = @import("zigcelium");
+const wantfs = @import("wantfs");
+const errors = @import("errors.zig");
+const sc = @import("scope.zig");
+const codegen = @import("codegen.zig");
+
+pub const Symbol = sc.Symbol;
+pub const CompileError = errors.CompileError;
+pub const Diagnostic = errors.Diagnostic;
+pub const Diagnostics = errors.Diagnostics;
+
+/// preamble is the embedded preamble source every Compiler is seeded with.
+pub const preamble = @embedFile("../preamble.sp");
+const AstIndex = sc.AstIndex;
+const ValueIndex = sc.ValueIndex;
+const FileScope = sc.FileScope;
+const MacroIndex = sc.MacroIndex;
+const PrimTable = sc.PrimTable;
+const Prim = sc.Prim;
+const primFromName = sc.primFromName;
+const resolveHeadPrim = sc.resolveHeadPrim;
+const isImport = sc.isImport;
+const macroDefn = sc.macroDefn;
+const expandMacro = sc.expandMacro;
+const freeAST = sc.freeAST;
+const resolveType = sc.resolveType;
+
+const anyTypeFor = codegen.anyTypeFor;
+const makeProcValue = codegen.makeProcValue;
+const mainInputAt = codegen.mainInputAt;
+const proc_input_flag = codegen.proc_input_flag;
+const LambdaKind = codegen.LambdaKind;
+const MaxParams = codegen.MaxParams;
+const compileLambda = codegen.compileLambda;
+
+pub const File = struct {
+    name: []const u8,
+    contents: []const u8,
+};
+
+pub const FileSlice = []const File;
+
+// ImportMap holds the Modules a single file imports from, keyed by package
+// path. Imports only pollute the namespace of the file that declares them.
+pub const ImportMap = std.StringHashMap(Module);
+
+pub const ModuleImportFn = *const fn (data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!Module;
+
+pub const ModuleImporter = struct {
+    data: *anyopaque,
+    func: ModuleImportFn,
+};
+
+pub const NSEntry = zmyc.assertType(struct {
+    key: myc.String,
+    value: myc.AnyValue,
+});
+
+pub const NS = myc.List(zmyc.typeOfMarshal(NSEntry));
+
+pub const Module = struct {
+    ns: NS,
+    src: wantfs.Root,
+    /// init is the module's entrypoint Proc, set by the `(main ...)`
+    /// directive. When present it is always a Proc[In, Out] value: a
+    /// lambda's Proc[Product[Ctx, In], Out] promoted to main (context
+    /// stripped), a Proc[In, Out] used as-is, or, for a non-Procc
+    /// compile-time constant, a synthesized Proc[{}, Out] whose single DATA
+    /// node returns it.
+    init: ?myc.AnyValue,
+};
+
+const CompileCtx = struct {
+    _asts: std.ArrayListUnmanaged(ast_mod.AST) = .empty,
+    _slices: std.ArrayListUnmanaged([]ast_mod.AST) = .empty,
+
+    fn deinit(self: *CompileCtx, allocator: std.mem.Allocator) void {
+        for (self._asts.items) |*ast| {
+            ast.deinit(allocator);
+        }
+        self._asts.deinit(allocator);
+        for (self._slices.items) |slice| {
+            allocator.free(slice);
+        }
+        self._slices.deinit(allocator);
+    }
+};
+
+/// lambdaDirectiveValue recognizes a `(#proc <lambda>)` / `(#closure
+/// <lambda>)` directive value: an SExpr whose head resolves to the matching
+/// primitive and whose single argument is a Lambda. It returns null for any
+/// other node, and ExpectedLambdaValue when the head matches but the
+/// argument is not a Lambda.
+fn lambdaDirectiveValue(prims: *const PrimTable, node: ast_mod.AST) anyerror!?struct { kind: LambdaKind, lambda: ast_mod.AST.Lambda } {
+    const children = switch (node.parsed) {
+        .SExpr => |c| c,
+        else => return null,
+    };
+    if (children.len != 2) return null;
+    const p = resolveHeadPrim(prims, children) orelse return null;
+    const kind: LambdaKind = switch (p) {
+        ._proc => .proc,
+        .closure => .closure,
+        else => return null,
+    };
+    const lambda = switch (children[1].parsed) {
+        .Lambda => |l| l,
+        else => return error.ExpectedLambdaValue,
+    };
+    return .{ .kind = kind, .lambda = lambda };
+}
+
+/// lambdaValueOf returns the Lambda a definition's value denotes, either a
+/// bare Lambda or one wrapped in a `(#proc ...)`/`(#closure ...)` directive.
+/// A malformed directive yields null here; toAnyValue reports it.
+fn lambdaValueOf(prims: *const PrimTable, node: ast_mod.AST) ?ast_mod.AST.Lambda {
+    if (node.parsed == .Lambda) return node.parsed.Lambda;
+    const children = switch (node.parsed) {
+        .SExpr => |c| c,
+        else => return null,
+    };
+    if (children.len != 2) return null;
+    switch (resolveHeadPrim(prims, children) orelse return null) {
+        ._proc, .closure => {},
+        else => return null,
+    }
+    return switch (children[1].parsed) {
+        .Lambda => |l| l,
+        else => null,
+    };
+}
+
+pub const Compiler = struct {
+    const Self = @This();
+    allocator: std.mem.Allocator,
+    parser: Parser,
+    preamble: []const u8,
+    import_source: ModuleImporter,
+    /// ro is the current compilation's read side of the store; Gen uses it
+    /// to size craft exemplars. Set at the start of compile/compileSnippet.
+    ro: stores.RO = undefined,
+
+    pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, import_source: ModuleImporter) Self {
+        return .{
+            .allocator = allocator,
+            .parser = Parser.init(allocator),
+            .preamble = preamble_text,
+            .import_source = import_source,
+        };
+    }
+
+    pub fn deinit(self: *Self) void {
+        self.parser.deinit();
+    }
+
+    // Compile parses the package files and produces a marshallable Module
+    // whose NS maps each symbol to its value. Module data is written to `wo`
+    // and temporary state uses the Compiler's allocator. Errors are collected
+    // into `diags`; a failed definition or directive is recorded and the rest
+    // of the module still compiles.
+    pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
+        self.ro = ro;
+        // The package files must be sorted by name and each name must be a single
+        // path element (no slashes), so the source Root stays flat.
+        for (package, 0..) |file, i| {
+            if (std.mem.indexOfScalar(u8, file.name, '/') != null) {
+                return error.NestedFileName;
+            }
+            if (i > 0 and std.mem.order(u8, package[i - 1].name, file.name) != .lt) {
+                return error.UnsortedFileSlice;
+            }
+        }
+
+        // Build a source tree of the files passed to compile.
+        var src_writer = wantfs.Writer.init(self.allocator, io, wo);
+        defer src_writer.deinit();
+        for (package) |file| {
+            try src_writer.putFile(file.name, 0o100664, file.contents);
+        }
+        const src = try src_writer.flush();
+
+        var ast_index: AstIndex = .{};
+        defer ast_index.deinit(self.allocator);
+        var values_index: ValueIndex = .{};
+        defer values_index.deinit(self.allocator);
+        // builtins are functions available to bodies but not exported in the
+        // module's namespace.
+        var builtins: ValueIndex = .{};
+        defer builtins.deinit(self.allocator);
+        var ctx: CompileCtx = .{};
+        defer ctx.deinit(self.allocator);
+        // def_arity records the number of declared parameters of each
+        // codegen'd lambda-valued def, keyed by symbol, so `(main ...)` can
+        // rebuild the def's Proc with an In-only input type at compile time.
+        var def_arity: std.StringHashMap(usize) = .init(self.allocator);
+        defer {
+            var it = def_arity.keyIterator();
+            while (it.next()) |key| self.allocator.free(key.*);
+            def_arity.deinit();
+        }
+        var main_node: ?ast_mod.AST = null;
+
+        // Parse the preamble once and keep its AST alive in `ctx` for the
+        // whole compile, so preamble macros (whose definitions reference the
+        // preamble's AST nodes directly) stay valid.
+        var preamble_diags = Diagnostics.init(self.allocator);
+        defer preamble_diags.deinit();
+        const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
+        try ctx._asts.append(self.allocator, preamble_ast);
+        const preamble_nodes = preamble_ast.parsed.SExpr;
+
+        // macro_index resolves Symbols to compile-time macros. It is seeded
+        // from the preamble's `(def X (#macro ...))` declarations, so preamble
+        // macros are available globally, then extended by package files. Keys
+        // are slices into the embedded preamble or package source, so they are
+        // not owned.
+        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_nodes);
+        defer macro_index.deinit();
+
+        // zctx caches runtime-derived mycelium type descriptors for this
+        // compile's store, so each distinct type (e.g. each Proc arity) has
+        // its descriptor closure derived and posted once.
+        var zctx = zmyc.Ctx.init(self.allocator, wo);
+        defer zctx.deinit();
+
+        // prim_table resolves Symbols to primitives at compile time, built
+        // from the preamble's `(def X #prim)` declarations. Keys are slices
+        // into the embedded preamble text, so they are not owned.
+        var prim_table = try self.collectPreamblePrims(self.allocator);
+        defer prim_table.deinit();
+
+        for (package) |file| {
+            // Parse errors are recovered and collected into `diags`; the
+            // (partial) AST is still compiled so later definitions survive.
+            const ast = try self.parser.parseStr(file.contents, diags);
+            try ctx._asts.append(self.allocator, ast);
+            const nodes = ctx._asts.items[ctx._asts.items.len - 1].parsed.SExpr;
+
+            // Each file has its own import namespace, plus a scope holding the
+            // aliases dumped into it (e.g. `bits.B8` -> bits module's B8).
+            var imports: ImportMap = .init(self.allocator);
+            defer imports.deinit();
+            var scope = FileScope.init(self.allocator);
+            defer scope.deinit();
+
+            for (nodes) |node| {
+                try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, node);
+            }
+        }
+
+        return .{
+            .ns = try buildNS(io, wo, self.allocator, &values_index),
+            .src = src,
+            .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node),
+        };
+    }
+
+    /// applyDirective runs a single top-level directive. A failed directive is
+    /// recorded in `diags` and does not abort the compile, so the rest of the
+    /// file still compiles; only fatal errors (OOM) propagate.
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, node) catch |e| {
+            try errors.recordErr(diags, e, node.beg, node.end);
+        };
+    }
+
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) anyerror!void {
+        switch (node.parsed) {
+            .Newline, .Comment => return,
+            .SExpr => |children| {
+                // A directive is a primitive at the head of an SExpr;
+                // the head may be written `#def` or resolve to the
+                // `def` primitive via the preamble. Any other head is
+                // not a directive.
+                const prim = resolveHeadPrim(prim_table, children) orelse {
+                    // A `#name` head that resolves to no primitive names an
+                    // unknown primitive: a semantic error, not a directive
+                    // error. Any other unrecognized head is not a directive.
+                    if (children.len > 0 and children[0].parsed == .Prim) return error.UnknownPrim;
+                    return error.UnknownDirective;
+                };
+                switch (prim) {
+                    .import => try self.resolveImports(io, wo, ro, imports, scope, children),
+                    .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, def_arity, builtins, prim_table, macro_index, scope, children),
+                    .main => {
+                        if (children.len != 2) return error.InvalidDirective;
+                        if (main_node.* != null) return error.DuplicateMain;
+                        main_node.* = children[1];
+                    },
+                    else => return error.UnknownDirective,
+                }
+            },
+            else => return error.ExpectedDirective,
+        }
+    }
+
+    // scanImports returns the unique package paths imported by `package`, in
+    // no particular order. The returned strings and slice are owned by `alloc`.
+    pub fn scanImports(self: *Self, alloc: std.mem.Allocator, package: FileSlice) ![][]const u8 {
+        var seen = std.StringHashMap(void).init(alloc);
+        defer seen.deinit();
+        var out: std.ArrayList([]const u8) = .empty;
+        defer out.deinit(alloc);
+
+        for (package) |file| {
+            var diags = Diagnostics.init(alloc);
+            defer diags.deinit();
+            const ast = try self.parser.parseStr(file.contents, &diags);
+            defer @constCast(&ast).deinit(self.allocator);
+            const nodes = ast.parsed.SExpr;
+
+            for (nodes) |node| {
+                if (node.parsed != .SExpr) continue;
+                const children = node.parsed.SExpr;
+                if (!isImport(children)) continue;
+                for (children[1..]) |child| {
+                    const pkgpath = switch (child.parsed) {
+                        .String => |s| s,
+                        else => continue,
+                    };
+                    if (seen.contains(pkgpath)) continue;
+                    const dup = try alloc.dupe(u8, pkgpath);
+                    errdefer alloc.free(dup);
+                    try seen.put(dup, {});
+                    try out.append(alloc, dup);
+                }
+            }
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    pub fn compileSnippet(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, source: []const u8, diags: *Diagnostics) !Module {
+        const pkg = [_]File{.{ .name = "", .contents = source }};
+        return self.compile(io, wo, ro, pkg[0..], diags);
+    }
+
+    /// collectPreamblePrims parses the preamble and records every
+    /// `(def X #prim)` declaration as X -> prim, so the compiler can resolve
+    /// Symbols to primitives at compile time. The returned map's keys are
+    /// slices into the embedded preamble text and are not owned.
+    fn collectPreamblePrims(self: *Self, alloc: std.mem.Allocator) !PrimTable {
+        var table: PrimTable = .init(alloc);
+        // The preamble is trusted, so parse errors are discarded here.
+        var diags = Diagnostics.init(alloc);
+        defer diags.deinit();
+        const ast = try self.parser.parseStr(self.preamble, &diags);
+        defer @constCast(&ast).deinit(alloc);
+        const nodes = ast.parsed.SExpr;
+
+        for (nodes) |node| {
+            if (node.parsed != .SExpr) continue;
+            const children = node.parsed.SExpr;
+            if (children.len < 3) continue;
+            // Only `def`/`const` directives declare primitives. `def` is the
+            // one directive the compiler recognizes directly so the preamble
+            // can bootstrap itself.
+            const head_prim: ?Prim = switch (children[0].parsed) {
+                .Prim => |p| primFromName(p),
+                .Symbol => |s| primFromName(s),
+                else => null,
+            };
+            const hp = head_prim orelse continue;
+            if (hp != .def and hp != ._const) continue;
+            const name = switch (children[1].parsed) {
+                .Symbol => |s| s,
+                else => continue,
+            };
+            const prim = switch (children[2].parsed) {
+                .Prim => |p| primFromName(p) orelse continue,
+                else => continue,
+            };
+            try table.put(name, prim);
+        }
+        return table;
+    }
+
+    /// collectPreambleMacros records every `(def X (#macro ...))` declaration
+    /// of the preamble as X -> define, so preamble macros (e.g. the `Maybe`
+    /// type constructor) are available globally before any package file is
+    /// compiled. `nodes` are the preamble's top-level SExpr nodes; the returned
+    /// definitions reference them directly, so the preamble AST must outlive
+    /// the returned table. The map's keys are slices into the embedded pretext
+    /// and are not owned.
+    fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, nodes: []const ast_mod.AST) !MacroIndex {
+        _ = self;
+        var table: MacroIndex = .init(alloc);
+
+        for (nodes) |node| {
+            if (node.parsed != .SExpr) continue;
+            const children = node.parsed.SExpr;
+            if (children.len < 3) continue;
+            const head_prim: ?Prim = switch (children[0].parsed) {
+                .Prim => |p| primFromName(p),
+                .Symbol => |s| primFromName(s),
+                else => null,
+            };
+            const hp = head_prim orelse continue;
+            if (hp != .def and hp != ._const) continue;
+            const name = switch (children[1].parsed) {
+                .Symbol => |s| s,
+                else => continue,
+            };
+            const value = children[2];
+            // Only `(#macro ...)` values are macro definitions.
+            const is_macro = switch (value.parsed) {
+                .SExpr => |c| c.len > 0 and switch (c[0].parsed) {
+                    .Prim => |p| primFromName(p) == .macro,
+                    else => false,
+                },
+                else => false,
+            };
+            if (!is_macro) continue;
+            try table.put(name, try macroDefn(value));
+        }
+        return table;
+    }
+
+    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
+        if (nodes.len < 3) return error.InvalidDirective;
+        const name = switch (nodes[1].parsed) {
+            .Symbol => |s| s,
+            else => return error.ExpectedSymbol,
+        };
+        const value = nodes[2];
+        if (ast_index.contains(name)) {
+            return error.DuplicateSymbol;
+        }
+        try ast_index.put(alloc, name, value);
+
+        // A value whose SExpr head resolves to `#macro` defines a compile-time
+        // macro: it is validated, stored in the macro table, and dropped from
+        // the runtime namespace (a macro has no runtime representation).
+        const is_macro = switch (value.parsed) {
+            .SExpr => |c| blk: {
+                const p = resolveHeadPrim(prims, c) orelse break :blk false;
+                break :blk p == .macro;
+            },
+            else => false,
+        };
+        if (is_macro) {
+            const md = try macroDefn(value);
+            try macro_index.put(name, md);
+            return;
+        }
+
+        // A Lambda value defines a Proc; record its arity so `(main ...)` can
+        // rebuild the Proc with an In-only input type. The lambda may be bare
+        // or wrapped in a #proc/#closure directive.
+        if (lambdaValueOf(prims, value)) |lam| {
+            const n = lam[0].parsed.Table.len;
+            const key = try alloc.dupe(u8, name);
+            errdefer alloc.free(key);
+            try def_arity.put(key, n);
+        }
+
+        const any_val = if (resolveType(std.heap.page_allocator, io, wo, self.ro, scope, ast_index, value)) |ty| blk: {
+            // A type alias: export the symbol as a value whose dynamic type is an
+            // AnyType wrapping the resolved descriptor, so a package that imports
+            // this one can reference `{pkg}.{name}` in a type position (see
+            // resolveTypeSym). The descriptor is resolved from the page allocator:
+            // only the posted descriptor kept inside the value survives.
+            const at = try anyTypeFor(io, wo, ty);
+            break :blk try zmyc.makeAnyValueCtx(zctx, myc.AnyType, io, at);
+        } else |_| try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
+        try values_index.put(alloc, name, any_val);
+    }
+    /// resolveMain resolves the `(main ...)` argument (if any) and turns it
+    /// into the module's entrypoint Proc. Main is a function of exactly one
+    /// argument whose input is that argument's type as provided — NOT wrapped
+    /// in a Product — because mvm.apply hands the marshalled namespace (e.g.
+    /// `build.Ctx`) to main as its whole input. A lambda declaring more than
+    /// one parameter is a compile error (MainArity). A closure-shaped Proc is
+    /// Product[Ctx, In]; promoting one to main "converts it back" to a
+    /// Proc[In, Out] by stripping the context. A proc-shaped Proc's input is
+    /// already In-only and is reused. Any other compile-time value is wrapped
+    /// in a Proc[In, Out] whose single DATA node returns it.
+    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, def_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST) anyerror!?myc.AnyValue {
+        const node = main_node orelse return null;
+        const name: ?[]const u8 = switch (node.parsed) {
+            .Symbol => |s| s,
+            else => null,
+        };
+        const value = if (name) |s|
+            values_index.get(s) orelse {
+                try errors.recordErr(diags, error.UndefinedMain, node.beg, node.end);
+                return null;
+            }
+        else
+            try self.encodeLiteral(zctx, io, wo, node);
+
+        if (value._type.type2.code != .PROC) {
+            return try self.constantInit(zctx, io, wo, value);
+        }
+        // Already a Proc: promote it to main by re-typing as Proc[In, Out].
+        // The arity tells us the shape of In; a lambda may declare zero or one
+        // parameter only.
+        const n = if (name) |s|
+            def_arity.get(s) orelse {
+                try errors.recordErr(diags, error.WrongMainType, node.beg, node.end);
+                return null;
+            }
+        else
+            0;
+        if (n > 1) {
+            try errors.recordErr(diags, error.MainArity, node.beg, node.end);
+            return null;
+        }
+        return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, n, value));
+    }
+
+    /// mainProc reapplies the entrypoint's In type to a def's Proc, converting
+    /// Proc[Product[Ctx, In], Out] (a closure) or Proc[In, Out] (a proc) into
+    /// the entrypoint's Proc[In, Out].
+    fn mainProc(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
+        inline for (0..MaxParams + 1) |k| {
+            if (n == k) return try self.mainProcN(io, wo, ro, k, proc_value);
+        }
+        return error.TooManyParameters;
+    }
+
+    fn mainProcN(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, comptime n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
+        _ = .{ self, n };
+        // Re-read the def's program (its data is the packed Proc value, i.e.
+        // just the AnyProg) and re-post it under the entrypoint type,
+        // preserving the def's declared return type.
+        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = proc_value.ref.cid });
+        var ht = try myc.dyn.ManType.init(io, std.heap.page_allocator, ro, proc_value._type);
+        defer ht.deinit();
+        const out_at = switch (ht.x) {
+            .proc => |p| p.out,
+            // Not a Proc descriptor (shouldn't happen: mainProc is only called
+            // on PROC-typed values); fall back to the value's own type.
+            else => proc_value._type,
+        };
+        const in_at = try mainInputAt(io, wo, ro, proc_value);
+        return makeProcValue(io, wo, in_at, out_at, loaded.prog, proc_input_flag);
+    }
+
+    // constantInit wraps a non-Procc compile-time value in a Proc[In, Out]
+    // (In empty) that returns it via a single DATA node.
+    fn constantInit(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, value: myc.AnyValue) !myc.AnyValue {
+        _ = zctx;
+        const pb = try self.allocator.create(myc.ProgBuilder);
+        defer self.allocator.destroy(pb);
+        pb.* = myc.ProgBuilder.init(self.allocator);
+        defer pb.deinit();
+        const data_node = try pb.data();
+        _ = data_node;
+        const anyprog = try pb.flush(io, wo, value);
+        const in_at = try anyTypeFor(io, wo, .{ .product = &.{} });
+        return makeProcValue(io, wo, in_at, value._type, anyprog, proc_input_flag);
+    }
+
+    // resolveImports fetches each module referenced in an import directive and
+    // dumps its symbols into the current file's scope, prefixed with the
+    // package path.
+    fn resolveImports(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, imports: *ImportMap, scope: *FileScope, children: []const ast_mod.AST) !void {
+        for (children[1..]) |child| {
+            const pkgpath = switch (child.parsed) {
+                .String => |s| s,
+                else => continue,
+            };
+            if (imports.contains(pkgpath)) continue;
+            const mod = try (self.import_source.func)(self.import_source.data, io, wo, pkgpath);
+            try imports.put(pkgpath, mod);
+            try self.dumpModule(io, ro, scope, pkgpath, mod);
+        }
+    }
+
+    // dumpModule unmarshals `mod`'s namespace and aliases every symbol into
+    // `scope` as `{pkgname}.{symbol}` -> value, where `pkgname` is the last
+    // path element of the package path. A type alias crosses the boundary as a
+    // value whose dynamic type is an AnyType (see addDef), so it is dumped here
+    // like any other symbol; resolveTypeSym unwraps it back into a type.
+    fn dumpModule(self: *Self, io: std.Io, ro: stores.RO, scope: *FileScope, pkgpath: []const u8, mod: Module) !void {
+        if (mod.ns.len == 0) return;
+        const pkgname = if (std.mem.lastIndexOfScalar(u8, pkgpath, '/')) |i|
+            pkgpath[i + 1 ..]
+        else
+            pkgpath;
+        const entries = try zmyc.unmarshal([]NSEntry, self.allocator, io, ro, mod.ns);
+        defer self.allocator.free(entries);
+        for (entries) |e| {
+            const orig = try zmyc.unmarshal([]u8, self.allocator, io, ro, e.key);
+            defer self.allocator.free(orig);
+            const full = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ pkgname, orig });
+            defer self.allocator.free(full);
+            try scope.put(full, e.value);
+        }
+    }
+
+    // toAnyValue converts a definition's value node into a mycelium value. A
+    // bare symbol is resolved as a reference (imported alias or a locally
+    // defined value); a Lambda compiles to a Proc (bare, or wrapped in a
+    // #proc/#closure directive that selects the shape); any other node is
+    // treated as a structural literal.
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
+        if (try lambdaDirectiveValue(prims, node)) |dv| {
+            return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, prims, macro_index, asts, dv.kind, null);
+        }
+        return switch (node.parsed) {
+            .Symbol => |s| blk: {
+                if (scope.get(s)) |v| break :blk v;
+                if (values_index.get(s)) |v| break :blk v;
+                return error.UndefinedSymbol;
+            },
+            .Lambda => |lambda| try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, prims, macro_index, asts, .auto, null),
+            else => blk: {
+                // An SExpr whose head is a defined macro is expanded one level
+                // and the result encoded (recursing), so `(def X (Maybe B8))`
+                // resolves the macro at compile time and drops it from output.
+                if (node.parsed == .SExpr) {
+                    if (try expandMacro(self.allocator, macro_index, node)) |expanded| {
+                        defer freeAST(self.allocator, expanded);
+                        break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, expanded, asts);
+                    }
+                }
+                break :blk try self.encodeLiteral(zctx, io, wo, node);
+            },
+        };
+    }
+
+    // encodeLiteral structurally encodes an expression node as a mycelium
+    // value: atoms become strings, and SExpr/Array/Product become lists. An
+    // explicit error set is needed because encodeList is mutually recursive.
+    fn encodeLiteral(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, node: ast_mod.AST) anyerror!myc.AnyValue {
+        return switch (node.parsed) {
+            .String => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .Number => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .Symbol => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .SExpr => |children| try self.encodeList(zctx, io, wo, children),
+            .Array => |children| try self.encodeList(zctx, io, wo, children),
+            .Product => |children| try self.encodeList(zctx, io, wo, children),
+            .Body => |children| try self.encodeList(zctx, io, wo, children),
+            // A Table appears inside type expressions (e.g. `(Struct {x: B8})`);
+            // as a value it has no runtime meaning, so it is encoded flat: the
+            // pairs' keys and values as one list.
+            .Table => |pairs| blk: {
+                var items: std.ArrayList(myc.AnyValue) = .empty;
+                defer items.deinit(self.allocator);
+                for (pairs) |pair| {
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.left));
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.right));
+                }
+                break :blk zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
+            },
+            .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
+            .CID => |cid| blk: {
+                const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
+                break :blk zmyc.makeAnyValueCtx(zctx, myc.Ref(anyopaque), io, myc.Ref(anyopaque){ .cid = c });
+            },
+            else => error.UnsupportedExpr,
+        };
+    }
+
+    fn encodeList(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, nodes: []const ast_mod.AST) anyerror!myc.AnyValue {
+        var items: std.ArrayList(myc.AnyValue) = .empty;
+        defer items.deinit(self.allocator);
+        for (nodes) |n| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, n));
+        return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
+    }
+};
+
+const Pair = struct {
+    name: []const u8,
+    value: myc.AnyValue,
+};
+
+fn lessThanPair(_: void, a: Pair, b: Pair) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
+
+// buildNS marshals the compiled symbols into a marshallable NS, sorted by
+// key. Each symbol key is posted to `wo`; values are already mycelium values.
+fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *const ValueIndex) !NS {
+    var pairs: std.ArrayList(Pair) = .empty;
+    defer pairs.deinit(alloc);
+    var it = values_index.iterator();
+    while (it.next()) |kv| {
+        try pairs.append(alloc, .{ .name = kv.key_ptr.*, .value = kv.value_ptr.* });
+    }
+    std.mem.sort(Pair, pairs.items, {}, lessThanPair);
+
+    var entries: std.ArrayList(NSEntry) = .empty;
+    defer entries.deinit(alloc);
+    for (pairs.items) |p| {
+        const key = try myc.String.init(io, wo, p.name);
+        try entries.append(alloc, .{ .key = key, .value = p.value });
+    }
+    return zmyc.marshal([]NSEntry, io, wo, entries.items);
+}

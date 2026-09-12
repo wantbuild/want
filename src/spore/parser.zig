@@ -1,6 +1,6 @@
 const std = @import("std");
 const ast = @import("ast.zig");
-const Diagnostics = @import("diag.zig").Diagnostics;
+const Diagnostics = @import("compiler/compiler.zig").Diagnostics;
 
 /// ParseError is the error set returned by the parser. It is also extended
 /// with the allocator's error so OOM can propagate out of any parse function.
