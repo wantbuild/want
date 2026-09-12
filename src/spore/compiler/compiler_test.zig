@@ -31,6 +31,14 @@ fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const 
     return compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], diags);
 }
 
+/// compileFiles compiles a multi-file package, writing diagnostics into
+/// `diags` (owned by the caller, which must keep the `store` alive).
+fn compileFiles(store: *stores.Mem, diags: *spore.Diagnostics, files: []const spore.File) !spore.Module {
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    return compiler.compile(std.testing.io, store.wo(), store.ro(), files, diags);
+}
+
 fn fresh() struct { store: stores.Mem, diags: spore.Diagnostics, allocator: std.mem.Allocator } {
     const allocator = std.testing.allocator;
     return .{
@@ -2018,4 +2026,58 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     const want = try myc.AnyValue.init(myc.String, std.testing.io, store.wo(), want_str);
     try std.testing.expectEqual(want._type.type2.code, result._type.type2.code);
     try std.testing.expectEqual(want.ref.cid, result.ref.cid);
+}
+
+test "cross-file references within a module resolve" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+
+    // Each case is a two-file package where the second file references a
+    // symbol defined in the first (or, for the forward case, the first
+    // references a type defined in the second). All must compile cleanly.
+    const cases = [_][2]spore.File{
+        // A value reference across files.
+        .{ .{ .name = "a.sp", .contents = "(def x 42)\n" }, .{ .name = "b.sp", .contents = "(def y x)\n" } },
+        // A function call and a type reference across files.
+        .{ .{ .name = "a.sp", .contents = "(def T (Product B8 B8))\n(def f \\{x: B8} B8 {x})\n" }, .{ .name = "b.sp", .contents = "(def g \\{x: B8} B8 {(f x)})\n(def u T)\n" } },
+        // A forward type reference: the first file uses a type defined later.
+        .{ .{ .name = "a.sp", .contents = "(def f \\{x: T} T {x})\n" }, .{ .name = "b.sp", .contents = "(def T (Product B8 B8))\n" } },
+    };
+
+    for (cases) |case| {
+        const files = [_]spore.File{ case[0], case[1] };
+        const output = try compileFiles(&store, &diags, files[0..]);
+        _ = output;
+        if (diags.count() > 0) {
+            const rendered = try diags.render(allocator);
+            defer allocator.free(rendered);
+            std.debug.print("DIAGS:\n{s}\n", .{rendered});
+        }
+        try std.testing.expectEqual(@as(usize, 0), diags.count());
+    }
+}
+
+test "a function call with a B8 return type compiles" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(allocator);
+    defer diags.deinit();
+
+    // A call whose result is checked against a concrete B8 return type must
+    // conform (the descriptor-driven apply computes the callee's out type).
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "(def f \\{x: B8} B8 {x})\n(def g \\{x: B8} B8 {(f x)})\n" },
+    };
+    const output = try compileFiles(&store, &diags, files[0..]);
+    _ = output;
+    if (diags.count() > 0) {
+        const rendered = try diags.render(allocator);
+        defer allocator.free(rendered);
+        std.debug.print("DIAGS:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
 }

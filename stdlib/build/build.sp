@@ -52,3 +52,19 @@
 (def fileAt \{ctx : Ctx, root : FS, path : String} FS {
     (pick ctx root path)
 })
+
+/// TreeTask is the input to the download.tree operator: a set of URLs to try
+/// in order, the content-address hash the downloaded bytes must match, the
+/// hash algorithm, and the archive format (0 = zip, 1 = tar).
+(def TreeTask (Product {
+    urls   : (List String),
+    hash   : B256,
+    algo   : String,
+    format : Bit,
+}))
+
+/// downloadTree fetches an archive from one of `task.urls` (verified against
+/// `task.hash`), expands it into a wantfs tree, and returns the resulting FS.
+(def downloadTree \{ctx : Ctx, task : TreeTask} FS {
+    (spawn ctx "download.tree" task)
+})

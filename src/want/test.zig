@@ -33,6 +33,7 @@ test "want stdlib is embedded and every .sp package parses" {
     try std.testing.expect(obj.contains("build/fs.sp"));
     try std.testing.expect(obj.contains("linux/linux.sp"));
     try std.testing.expect(obj.contains("docker/docker.sp"));
+    try std.testing.expect(obj.contains("zig/zig.sp"));
 
     // Every embedded .sp package must parse cleanly.
     var parser = spore.Parser.init(alloc);
@@ -95,9 +96,9 @@ test "want stdlib packages compile cleanly" {
     var diags = spore.Diagnostics.init(alloc);
     defer diags.deinit();
 
-    // docker and linux import build; a clean compile proves the FS type,
+    // docker, linux, and zig import build; a clean compile proves the FS type,
     // Task, spawn, pick, and the CSpec container shape all type-check.
-    for ([_][]const u8{ "docker", "linux" }) |pkg| {
+    for ([_][]const u8{ "docker", "linux", "zig" }) |pkg| {
         const mod = builder.build(std.testing.io, store.ro(), store.wo(), pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);

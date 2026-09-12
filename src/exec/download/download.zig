@@ -270,26 +270,51 @@ fn downloadBytes(jc: *sys.JobCtx, client: *std.http.Client, uri: std.Uri) ![]u8 
     return sink.toOwnedSlice();
 }
 
-// extractTar expands a (optionally gzip-compressed) tar archive into a wantfs
-// writer, returning the resulting Root.
-fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
-    var input_buf: [64 * 1024]u8 = undefined;
-    var mem = MemReader.init(archive, &input_buf);
-
-    var gz: std.compress.flate.Decompress = undefined;
+// extractTar expands a (optionally compressed) tar archive into a wantfs
+// writer, returning the resulting Root. The archive container is detected by
+// magic bytes: gzip (.tar.gz), xz (.tar.xz), zstd (.tar.zst), or a plain
+// uncompressed tar.
+pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
+    // A compressed archive is decompressed in full into `plain` before the
+    // tar iterator runs; an uncompressed tar passes `archive` through as-is.
+    // Compression is detected by magic bytes: gzip (.tar.gz), xz (.tar.xz),
+    // zstd (.tar.zst), or none (plain tar).
     const is_gzip = archive.len >= 2 and archive[0] == 0x1f and archive[1] == 0x8b;
-    const tar_reader: *std.Io.Reader = if (is_gzip) blk: {
-        var gz_buf: [64 * 1024]u8 = undefined;
-        gz = std.compress.flate.Decompress.init(&mem.reader, .gzip, &gz_buf);
-        break :blk &gz.reader;
-    } else &mem.reader;
+    const is_xz = archive.len >= 6 and std.mem.eql(u8, archive[0..6], &.{ 0xfd, '7', 'z', 'X', 'Z', 0x00 });
+    const is_zstd = archive.len >= 4 and std.mem.eql(u8, archive[0..4], &.{ 0x28, 0xb5, 0x2f, 0xfd });
+
+    var plain: []const u8 = archive;
+    var decompressed: ?[]u8 = null;
+    defer if (decompressed) |d| jc.allocator.free(d);
+    if (is_gzip or is_xz or is_zstd) {
+        var in = std.Io.Reader.fixed(archive);
+        var out = std.Io.Writer.Allocating.init(jc.allocator);
+        defer out.deinit();
+        if (is_gzip) {
+            var gz_buf: [64 * 1024]u8 = undefined;
+            var gz = std.compress.flate.Decompress.init(&in, .gzip, &gz_buf);
+            _ = try gz.reader.streamRemaining(&out.writer);
+        } else if (is_xz) {
+            const xz_buf = try jc.allocator.alloc(u8, 64 * 1024);
+            var xz = try std.compress.xz.Decompress.init(&in, jc.allocator, xz_buf);
+            defer xz.deinit();
+            _ = try xz.reader.streamRemaining(&out.writer);
+        } else {
+            var zstd = std.compress.zstd.Decompress.init(&in, &.{}, .{});
+            _ = try zstd.reader.streamRemaining(&out.writer);
+        }
+        decompressed = try out.toOwnedSlice();
+        plain = decompressed.?;
+    }
+
+    var tar_reader = std.Io.Reader.fixed(plain);
 
     var w = wantfs.Writer.init(jc.allocator, jc.io, jc.store.wo());
     defer w.deinit();
 
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var it = std.tar.Iterator.init(tar_reader, .{
+    var it = std.tar.Iterator.init(&tar_reader, .{
         .file_name_buffer = &name_buf,
         .link_name_buffer = &link_buf,
     });
@@ -385,37 +410,6 @@ fn extractZipEntry(
     defer jc.allocator.free(data);
     try w.putFile(filename, 0o100644, data);
 }
-
-// MemReader is an in-memory reader over a slice, used to feed archive decoders
-// with an already-downloaded buffer. `buffer` is a working buffer of at least
-// a few KB that the reader fills from `data` on demand.
-const MemReader = struct {
-    data: []const u8,
-    pos: usize,
-    reader: std.Io.Reader = undefined,
-
-    fn init(data: []const u8, buffer: []u8) MemReader {
-        var self = MemReader{ .data = data, .pos = 0 };
-        self.reader = .{
-            .vtable = &.{ .stream = stream },
-            .buffer = buffer,
-            .seek = 0,
-            .end = 0,
-        };
-        return self;
-    }
-
-    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
-        const self: *MemReader = @fieldParentPtr("reader", r);
-        if (self.pos >= self.data.len) return error.EndOfStream;
-        const buf = try w.writableSliceGreedy(1);
-        const n = @min(limit.slice(buf).len, self.data.len - self.pos);
-        @memcpy(buf[0..n], self.data[self.pos .. self.pos + n]);
-        self.pos += n;
-        w.advance(n);
-        return n;
-    }
-};
 
 // downloadMatching downloads from `urls` in order until one of them matches
 // `expected` hash, streaming the content into wantfs. It returns the imported

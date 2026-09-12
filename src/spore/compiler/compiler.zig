@@ -75,6 +75,13 @@ pub const Module = struct {
     init: ?myc.AnyValue,
 };
 
+/// Phase selects which half of a two-pass module compile a directive runs
+/// in. The collect pass gathers every `def`'s name and AST (so cross-file
+/// type and macro references resolve regardless of file order) and resolves
+/// imports; the compile pass lowers each `def`'s value into the module
+/// namespace.
+const Phase = enum { collect, compile };
+
 const CompileCtx = struct {
     _asts: std.ArrayListUnmanaged(ast_mod.AST) = .empty,
     _slices: std.ArrayListUnmanaged([]ast_mod.AST) = .empty,
@@ -234,22 +241,50 @@ pub const Compiler = struct {
         var prim_table = try self.collectPreamblePrims(self.allocator);
         defer prim_table.deinit();
 
+        // Parse every file first, keeping each file's AST, import map, and
+        // scope alive across both passes. The collect pass gathers def names
+        // and resolves imports; the compile pass lowers def values. Splitting
+        // the passes lets a file reference a type or macro defined in a later
+        // file of the same module.
+        var file_scopes: std.ArrayList(FileScope) = .empty;
+        defer {
+            for (file_scopes.items) |*s| s.deinit();
+            file_scopes.deinit(self.allocator);
+        }
+        var file_imports: std.ArrayList(ImportMap) = .empty;
+        defer {
+            for (file_imports.items) |*m| m.deinit();
+            file_imports.deinit(self.allocator);
+        }
+
         for (package) |file| {
             // Parse errors are recovered and collected into `diags`; the
             // (partial) AST is still compiled so later definitions survive.
             const ast = try self.parser.parseStr(file.contents, diags);
             try ctx._asts.append(self.allocator, ast);
-            const nodes = ctx._asts.items[ctx._asts.items.len - 1].parsed.SExpr;
 
             // Each file has its own import namespace, plus a scope holding the
             // aliases dumped into it (e.g. `bits.B8` -> bits module's B8).
-            var imports: ImportMap = .init(self.allocator);
-            defer imports.deinit();
-            var scope = FileScope.init(self.allocator);
-            defer scope.deinit();
+            const imports: ImportMap = .init(self.allocator);
+            const scope = FileScope.init(self.allocator);
+            try file_imports.append(self.allocator, imports);
+            try file_scopes.append(self.allocator, scope);
+        }
 
+        // Pass 1 (collect): gather every def's name/AST and resolve imports,
+        // so cross-file references resolve regardless of file order.
+        for (ctx._asts.items[1..], 0..) |ast, i| {
+            const nodes = ast.parsed.SExpr;
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, .collect, node);
+            }
+        }
+
+        // Pass 2 (compile): lower each def's value into the module namespace.
+        for (ctx._asts.items[1..], 0..) |ast, i| {
+            const nodes = ast.parsed.SExpr;
+            for (nodes) |node| {
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, .compile, node);
             }
         }
 
@@ -263,13 +298,13 @@ pub const Compiler = struct {
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, phase: Phase, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, phase, node) catch |e| {
             try errors.recordErr(diags, e, node.beg, node.end);
         };
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, node: ast_mod.AST) anyerror!void {
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, phase: Phase, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
@@ -281,21 +316,37 @@ pub const Compiler = struct {
                     // A `#name` head that resolves to no primitive names an
                     // unknown primitive: a semantic error, not a directive
                     // error. Any other unrecognized head is not a directive.
+                    // The compile pass only lowers defs; these errors were
+                    // already reported in the collect pass.
+                    if (phase == .compile) return;
                     if (children.len > 0 and children[0].parsed == .Prim) return error.UnknownPrim;
                     return error.UnknownDirective;
                 };
                 switch (prim) {
-                    .import => try self.resolveImports(io, wo, ro, imports, scope, children),
-                    .def, ._const => try self.addDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, def_arity, builtins, prim_table, macro_index, scope, children),
+                    .import => {
+                        if (phase != .collect) return;
+                        try self.resolveImports(io, wo, ro, imports, scope, children);
+                    },
+                    .def, ._const => switch (phase) {
+                        .collect => try self.collectDef(self.allocator, ast_index, def_arity, prim_table, macro_index, children),
+                        .compile => try self.compileDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, prim_table, macro_index, scope, children),
+                    },
                     .main => {
+                        if (phase != .collect) return;
                         if (children.len != 2) return error.InvalidDirective;
                         if (main_node.* != null) return error.DuplicateMain;
                         main_node.* = children[1];
                     },
-                    else => return error.UnknownDirective,
+                    else => {
+                        if (phase == .compile) return;
+                        return error.UnknownDirective;
+                    },
                 }
             },
-            else => return error.ExpectedDirective,
+            else => {
+                if (phase == .compile) return;
+                return error.ExpectedDirective;
+            },
         }
     }
 
@@ -420,7 +471,8 @@ pub const Compiler = struct {
         return table;
     }
 
-    fn addDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
+    fn collectDef(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, def_arity: *std.StringHashMap(usize), prims: *const PrimTable, macro_index: *MacroIndex, nodes: []const ast_mod.AST) anyerror!void {
+        _ = self;
         if (nodes.len < 3) return error.InvalidDirective;
         const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
@@ -457,6 +509,26 @@ pub const Compiler = struct {
             errdefer alloc.free(key);
             try def_arity.put(key, n);
         }
+    }
+
+    fn compileDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
+        if (nodes.len < 3) return error.InvalidDirective;
+        const name = switch (nodes[1].parsed) {
+            .Symbol => |s| s,
+            else => return error.ExpectedSymbol,
+        };
+        const value = nodes[2];
+
+        // A macro has no runtime representation; it was collected in the
+        // first pass and is skipped here.
+        const is_macro = switch (value.parsed) {
+            .SExpr => |c| blk: {
+                const p = resolveHeadPrim(prims, c) orelse break :blk false;
+                break :blk p == .macro;
+            },
+            else => false,
+        };
+        if (is_macro) return;
 
         const any_val = if (resolveType(std.heap.page_allocator, io, wo, self.ro, scope, ast_index, value)) |ty| blk: {
             // A type alias: export the symbol as a value whose dynamic type is an

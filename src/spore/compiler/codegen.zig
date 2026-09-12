@@ -1987,11 +1987,6 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             if (try compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
         }
     }
-    if (expected) |exp| {
-        if (classifyExpected(exp) != .any) {
-            return error.CannotInfer;
-        }
-    }
     if (children.len < 1) return error.UnsupportedBody;
     const head = switch (children[0].parsed) {
         .Symbol => |s| s,
@@ -2025,7 +2020,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     if (nargs > MaxParams) return error.TooManyParameters;
 
     if (isProcInput(callee_v)) {
-        return compileProcApply(io, wo, gen, scope, diags, callee_v, pd.in, nargs, children, out_bits, out_ty);
+        return conform(io, wo, gen, scope, diags, try compileProcApply(io, wo, gen, scope, diags, callee_v, pd.in, nargs, children, out_bits, out_ty), expected, node);
     }
 
     // A closure-shaped callee: the input is Product[Ctx, In] with Ctx the
@@ -2064,19 +2059,19 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     if (nargs >= 3) {
         if (calleeFlatInput(io, wo, gen, head)) |flat| {
             const exemplar = try gen.craftExemplar(io, wo, flat);
-            return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty };
+            return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty }, expected, node);
         }
         // The callee's declaration (an imported closure: no parameter table
         // in this file) is unavailable, so shape the flat product from the
         // compiled arguments' static types.
         if (argsFlatType(io, wo, arg_codes[0..nargs])) |flat| {
             const exemplar = try gen.craftExemplar(io, wo, flat);
-            return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty };
+            return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty }, expected, node);
         }
     }
 
     const callee_node = try gen.refConst(io, callee_v);
-    return .{ .node = try gen.pb.apply(callee_node, input_node), .bits = out_bits, .ty = out_ty };
+    return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(callee_node, input_node), .bits = out_bits, .ty = out_ty }, expected, node);
 }
 
 /// compileProcApply compiles the descriptor-driven apply of a proc-shaped
