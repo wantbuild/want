@@ -27,11 +27,20 @@ pub const Task = struct {
     env: NS,
 };
 
-/// ApplyTask is the input to the mvm.apply op: a Proc to run and the
-/// namespace it is applied to.
+/// ApplyTask is the input to the mvm.apply op: a Proc (as an AnyValue) to run
+/// and the AnyValue it is applied to. `main` must be a Proc value whose type
+/// descriptor carries its In/Out types (checked at the top of the executor);
+/// `input` is the marshalled value the Proc receives as its argument, unwrapped
+/// when main is called. When `flatten_anyvalue` is true (valid only for a Proc
+/// whose output is an AnyValue) the op returns the inner AnyValue directly
+/// rather than wrapping the Proc's result a second time.
 pub const ApplyTask = struct {
-    main: myc.Proc(anyopaque, anyopaque),
-    ns: NS,
+    main: myc.AnyValue,
+    input: myc.AnyValue,
+    /// 1 to flatten an AnyValue output (valid only for a Proc whose output is
+    /// an AnyValue); 0 to leave the output as-is. A u1 rather than a bool so
+    /// the struct is marshallable.
+    flatten_anyvalue: u1 = 0,
 };
 
 pub const Executor = struct {
@@ -69,28 +78,87 @@ pub const Executor = struct {
     }
 };
 
-/// apply runs the mycelium VM on `t.main` with the namespace `t.ns` as its
-/// input, syncing the result back into the job store. The VM's IOHandler is
-/// built from `jc` + its System, so `interact` can spawn sub-jobs.
+/// apply runs the mycelium VM on `t.main` (a Proc given as an AnyValue) with
+/// `t.input` as its argument, syncing the result back into the job store. The
+/// VM's IOHandler is built from `jc` + its System, so `interact` can spawn
+/// sub-jobs.
 fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
     const wo = jc.store.wo();
 
-    const args = try zigcelium.makeAnyValue(NS, io, wo, t.ns);
-    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = t.main.prog };
-    const result = try mvm.doApplyIO(
-        myc.AnyValue,
-        myc.AnyValue,
-        io,
-        alloc,
-        ro,
-        wo,
-        proc,
-        args,
-        .{ .ctx = jc, .interact = interactFn },
-    );
+    // `main` must be a Proc value; its type descriptor carries the Proc's
+    // In/Out types.
+    if (t.main._type.type2.code != .PROC) return error.NotAProc;
+    var ht = try myc.dyn.ManType.init(io, std.heap.page_allocator, ro, t.main._type);
+    defer ht.deinit();
+    const pd = switch (ht.x) {
+        .proc => |p| p,
+        else => return error.NotAProc,
+    };
+    const in_at = pd.in;
+    const out_at = pd.out;
+
+    // flatten_anyvalue is only meaningful for a Proc whose output is an
+    // AnyValue; fail immediately otherwise.
+    if (t.flatten_anyvalue == 1 and out_at.type2.code != .ANY_VALUE) return error.FlattenRequiresAnyValueOutput;
+
+    // The input's descriptor must match the Proc's declared input type. A Proc
+    // whose input is an AnyValue accepts any marshalled value (it is used as
+    // the argument directly).
+    if (in_at.type2.code != .ANY_VALUE and !sameType(t.input._type, in_at)) return error.InputTypeMismatch;
+
+    // The Proc value's data is the AnyProg it runs; read it generically and
+    // apply it to the (already type-checked) input.
+    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = t.main.ref.cid });
+    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+    const args = t.input;
+
+    // Run the VM directly so a PANIC fault is distinguishable: record the
+    // faulting value (wrapped in an AnyValue) as the job's err, letting a test
+    // runner classify the test as failed with that payload.
+    var vm_state = mvm.VM.init(alloc, io, ro);
+    defer vm_state.deinit();
+    vm_state.io_handler = .{ .ctx = jc, .interact = interactFn };
+    try vm_state.setApply(myc.AnyValue, myc.AnyValue, proc, args);
+    while (true) {
+        const step_res = try vm_state.step(1000);
+        if (step_res.is_halted) break;
+    }
+    var result = vm_state.getResult(myc.AnyValue, wo) catch |e| switch (e) {
+        error.Panic => {
+            const fv = vm_state.getFaultValue() orelse return e;
+            try fv.sync(io, alloc, vm_state.reader(), wo);
+            return .{ .err = fv };
+        },
+        else => return e,
+    };
+
+    // flatten_anyvalue (checked above to be a Proc with an AnyValue output):
+    // the Proc's result is an AnyValue cell; return the value it references
+    // directly instead of wrapping it in an outer AnyValue.
+    if (t.flatten_anyvalue == 1) {
+        const inner = try myc.load(myc.AnyValue, io, vm_state.reader(), myc.Ref(myc.AnyValue){ .cid = result.ref.cid });
+        try inner.sync(io, alloc, vm_state.reader(), wo);
+        result = inner;
+    }
     return .{ .ok = result };
+}
+
+/// sameType reports whether two AnyType descriptors name the same type, by
+/// their static type code and payload. (Content-address refs are ignored, so
+/// the same type re-posted in the store still matches.)
+fn sameType(a: myc.AnyType, b: myc.AnyType) bool {
+    return a.type2.code == b.type2.code and a.type2.data == b.type2.data;
+}
+
+/// makeProcValueAt builds a Proc value (as an AnyValue) with the given input and
+/// output type descriptors around `anyprog`, mirroring spore's makeProcValue.
+fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.AnyType, anyprog: myc.AnyProg) !myc.AnyValue {
+    const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{ .in = in_at, .out = out_at });
+    const PT = myc.Proc(anyopaque, anyopaque);
+    const ref = try myc.post(PT, io, wo, PT{ .prog = anyprog });
+    return .{ ._type = proc_at, .ref = .{ .cid = ref.cid } };
 }
 
 /// interactFn is the IOHandler callback built from a JobCtx + System. The sys
@@ -192,14 +260,18 @@ test "mvm.apply Task marshals and unmarshals" {
     defer builder.deinit();
     const prog_data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
     const prog = try builder.flush(std.testing.io, store.wo(), prog_data);
-    const main = myc.Proc(anyopaque, anyopaque){ .prog = prog };
+    const in_av = try zigcelium.makeAnyValue(NS, std.testing.io, store.wo(), ns);
+    const out_av = try zigcelium.makeAnyValue(myc.AnyValue, std.testing.io, store.wo(), in_av);
+    const main = try makeProcValueAt(std.testing.io, store.wo(), in_av._type, out_av._type, prog);
 
-    const task = ApplyTask{ .main = main, .ns = ns };
+    const task = ApplyTask{ .main = main, .input = in_av };
     const av = try zigcelium.makeAnyValue(ApplyTask, std.testing.io, store.wo(), task);
     const got = try zigcelium.unwrapAnyValue(ApplyTask, std.testing.io, alloc, store.ro(), av);
 
-    try std.testing.expectEqual(main.prog.ref.cid, got.main.prog.ref.cid);
-    try std.testing.expectEqual(ns.ref.cid, got.ns.ref.cid);
+    try std.testing.expectEqual(main.ref.cid, got.main.ref.cid);
+    try std.testing.expectEqual(myc.TypeCode.PROC, got.main._type.type2.code);
+    // The input is the NS marshalled into an AnyValue (a List).
+    try std.testing.expectEqual(myc.TypeCode.LIST, got.input._type.type2.code);
 }
 
 test "mvm.apply interact spawns and awaits a sys task" {
@@ -243,7 +315,10 @@ test "mvm.apply interact spawns and awaits a sys task" {
     const prog = try b.flush(io, rw.wo(), data_av);
 
     const ns = try zigcelium.marshal([]NSEntry, io, rw.wo(), &.{});
-    const apply_task = ApplyTask{ .main = myc.Proc(anyopaque, anyopaque){ .prog = prog }, .ns = ns };
+    const in_av = try zigcelium.makeAnyValue(NS, io, rw.wo(), ns);
+    const out_av = try zigcelium.makeAnyValue(myc.AnyValue, io, rw.wo(), in_av);
+    const main = try makeProcValueAt(io, rw.wo(), in_av._type, out_av._type, prog);
+    const apply_task = ApplyTask{ .main = main, .input = in_av };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.apply"),
         .input = try zigcelium.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
@@ -320,7 +395,10 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     const prog = try b.flush(io, rw.wo(), data_av);
 
     const ns = try zigcelium.marshal([]NSEntry, io, rw.wo(), &.{});
-    const apply_task = ApplyTask{ .main = myc.Proc(anyopaque, anyopaque){ .prog = prog }, .ns = ns };
+    const in_av = try zigcelium.makeAnyValue(NS, io, rw.wo(), ns);
+    const out_av = try zigcelium.makeAnyValue(myc.AnyValue, io, rw.wo(), in_av);
+    const main = try makeProcValueAt(io, rw.wo(), in_av._type, out_av._type, prog);
+    const apply_task = ApplyTask{ .main = main, .input = in_av };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.apply"),
         .input = try zigcelium.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),

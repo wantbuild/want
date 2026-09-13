@@ -92,6 +92,18 @@ pub const CompileError = ParseError || error{
     MatchTypeUnknown,
     WrongMainType,
     ExpectedInit,
+    /// TestArity is raised when a `(test ...)` directive does not take exactly
+    /// two arguments: a description String and a test Proc.
+    TestArity,
+    /// TestDescNotConst is raised when a `(test ...)` directive's description
+    /// is not a compile-time String.
+    TestDescNotConst,
+    /// TestProcMismatch is raised when a `(test ...)` directive's body does not
+    /// evaluate to a Proc.
+    TestProcMismatch,
+    /// DuplicateTest is raised when two `(test ...)` directives resolve to the
+    /// same prefixed name (`test/<description>`).
+    DuplicateTest,
     /// AddTypeMismatch is raised by `#add` when its arguments are not two
     /// equally-sized Array[Bit, n] values.
     AddTypeMismatch,
@@ -201,6 +213,10 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.InvalidDirective => "invalid directive",
         error.DuplicateMain => "duplicate main directive",
         error.UndefinedMain => "main refers to an undefined symbol",
+        error.TestArity => "test takes a description and a proc",
+        error.TestDescNotConst => "test description must be a compile-time String",
+        error.TestProcMismatch => "test body must be a Proc",
+        error.DuplicateTest => "duplicate test name",
         error.DuplicateSymbol => "duplicate symbol",
         error.NestedFileName => "file names must be single path elements",
         error.UnsortedFileSlice => "package files must be sorted by name",

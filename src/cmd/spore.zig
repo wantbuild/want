@@ -3,6 +3,10 @@ const sys = @import("sys");
 const spore = @import("spore");
 const spore_exec = sys.exec.spore;
 const myc = @import("mycelium");
+const zmyc = @import("zigcelium");
+const stores = @import("stores");
+
+const spore_test = spore.test_runner;
 
 /// main dispatches the `want sp` command. `args` are the arguments following
 /// `sp` on the command line; the first is the subcommand name.
@@ -14,6 +18,9 @@ pub fn main(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     }
     if (std.mem.eql(u8, subcommand, "run")) {
         return run(io, bsys, args[1..]);
+    }
+    if (std.mem.eql(u8, subcommand, "test")) {
+        return testCmd(io, bsys, args[1..]);
     }
     return error.UnknownCommand;
 }
@@ -99,6 +106,99 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
         try w.writeAll("\n");
     }
     try stdout_writer.flush();
+}
+
+/// test builds the module at `path` including its `_test.sp` sources and runs
+/// every test, printing a line per test along with the count of pass/fail. The
+/// path `./...` (mirroring `go test ./...`) instead runs every module in the
+/// tree via the spore.run_all_tests op.
+fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
+    if (args.len < 1) return error.MissingArgument;
+    const path: []const u8 = args[0];
+    var v = try view(io, bsys, path);
+    defer v.deinit(bsys.alloc);
+
+    const task = spore_exec.Task{
+        .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
+        .path = v.target,
+    };
+    const spawned = if (std.mem.eql(u8, path, "./..."))
+        try spore_exec.spawnRunAllTests(io, bsys, v.snap.ro, v.snap.wo(), task)
+    else
+        try spore_exec.spawnRunTests(io, bsys, v.snap.ro, v.snap.wo(), task);
+    const job = spawned[1];
+    const result = try job.await();
+
+    const store = bsys.fsstore.rw().ro();
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
+    const w = &stdout_writer.interface;
+    switch (result) {
+        .ok => |value| switch (std.mem.eql(u8, path, "./...")) {
+            true => try printTestAll(w, io, bsys, store, value),
+            false => try printTestResults(w, io, bsys, store, value),
+        },
+        .err => |value| {
+            try w.writeAll("error: ");
+            try myc.print.AnyValue(w, io, bsys.alloc, store, value);
+        },
+    }
+    try w.writeAll("\n");
+    try stdout_writer.flush();
+}
+
+/// printTestResults unmarshals a run-tests result list and prints each test's
+/// name and outcome, followed by a pass/fail summary.
+fn printTestResults(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO, value: myc.AnyValue) !void {
+    const alloc = bsys.alloc;
+    const entries = try spore_test.unmarshalResult(alloc, io, ro, value);
+    defer alloc.free(entries);
+
+    var passed: usize = 0;
+    var failed: usize = 0;
+    for (entries) |entry| {
+        const name = try zmyc.unmarshal([]u8, alloc, io, ro, entry.name);
+        defer alloc.free(name);
+        if (entry.outcome.tag == 0) {
+            passed += 1;
+            try w.print("{s}: ok\n", .{name});
+        } else {
+            failed += 1;
+            try w.print("{s}: FAILED\n", .{name});
+        }
+    }
+    try w.print("passed {d}, failed {d}\n", .{ passed, failed });
+}
+
+/// printTestAll unmarshals a run_all_tests result (per-module groups) and
+/// prints each module's tests, followed by a total pass/fail summary.
+fn printTestAll(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO, value: myc.AnyValue) !void {
+    const alloc = bsys.alloc;
+    const groups = try zmyc.unwrapAnyValue([]spore_test.ModuleResults, io, alloc, ro, value);
+    defer alloc.free(groups);
+
+    var total_passed: usize = 0;
+    var total_failed: usize = 0;
+    for (groups) |g| {
+        const module = try zmyc.unmarshal([]u8, alloc, io, ro, g.module);
+        defer alloc.free(module);
+        try w.print("{s}:\n", .{module});
+
+        const results = try zmyc.unmarshal([]spore_test.TestEntry, alloc, io, ro, g.results);
+        defer alloc.free(results);
+        for (results) |entry| {
+            const name = try zmyc.unmarshal([]u8, alloc, io, ro, entry.name);
+            defer alloc.free(name);
+            if (entry.outcome.tag == 0) {
+                total_passed += 1;
+                try w.print("    {s}: ok\n", .{name});
+            } else {
+                total_failed += 1;
+                try w.print("    {s}: FAILED\n", .{name});
+            }
+        }
+    }
+    try w.print("passed {d}, failed {d}\n", .{ total_passed, total_failed });
 }
 
 fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {

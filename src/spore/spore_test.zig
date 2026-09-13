@@ -40,14 +40,14 @@ test "JSONSource resolves stdlib packages" {
     const allocator = arena.allocator();
 
     const bits = try spore.StdLib.source().import(std.testing.io, allocator, "bits");
-    // A dir listing can only grow as split files land in a package, so only
-    // check a floor (and that the canonical file is present).
-    try std.testing.expect(bits.len >= 1);
+    // bits carries its source plus its _test.sp.
+    try std.testing.expectEqual(@as(usize, 2), bits.len);
     try std.testing.expectEqualStrings("bits.sp", bits[0].name);
     try std.testing.expectEqualStrings(
         "(def B8 (Array Bit 8))\n(def B16 (Array Bit 16))\n(def B32 (Array Bit 32))\n(def B64 (Array Bit 64))\n",
         bits[0].contents,
     );
+    try std.testing.expectEqualStrings("bits_test.sp", bits[1].name);
 }
 
 test "JSONSource selects a package directory's immediate children" {
@@ -231,6 +231,45 @@ fn buildExpectClean(builder: *spore.Builder, store: *stores.Mem, path: []const u
     var diags = spore.Diagnostics.init(std.testing.allocator);
     defer diags.deinit();
     const mod = try builder.build(std.testing.io, store.ro(), store.wo(), path, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    return mod;
+}
+
+test "build_test includes _test.sp sources" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // A package directory with a test file next to its source.
+    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.startFile("lib", 0o040000);
+    try w.putFile("lib/a.sp", 0o100644, "(def X 1)\n");
+    try w.putFile("lib/a_test.sp", 0o100644, "(test \"a\" \\{} Unit {42})\n");
+    const root = try w.flush();
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    defer builder.deinit();
+
+    // A regular build excludes the _test.sp file: only X is defined.
+    const mod = try buildExpectClean(&builder, &store, "lib");
+    try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
+
+    // build_test includes it: X plus the test's registered Proc.
+    const test_mod = try buildExpectCleanTest(&builder, &store, "lib");
+    // X plus the test/ Proc registered by the _test.sp file.
+    try std.testing.expectEqual(@as(usize, 2), test_mod.ns.len);
+}
+
+/// buildExpectCleanTest is build_test with no diagnostics required.
+fn buildExpectCleanTest(builder: *spore.Builder, store: *stores.Mem, path: []const u8) !spore.Module {
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    const mod = try builder.build_test(std.testing.io, store.ro(), store.wo(), path, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     return mod;
 }

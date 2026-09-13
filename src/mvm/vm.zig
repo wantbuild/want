@@ -113,7 +113,7 @@ pub const VM = struct {
         return self.checker.aa();
     }
 
-    fn reader(self: *VM) stores.RO {
+    pub fn reader(self: *VM) stores.RO {
         return .{
             .ptr = self,
             .getFn = roGet,
@@ -129,6 +129,11 @@ pub const VM = struct {
     pub fn panic(self: *VM, fault: myc.AnyValue) void {
         self.state = .Panicking;
         self.fault_value = fault;
+    }
+
+    /// getFaultValue returns the fault value recorded by a PANIC, if any.
+    pub fn getFaultValue(self: *VM) ?myc.AnyValue {
+        return self.fault_value;
     }
 
     pub fn getResult(self: *VM, comptime Out: type, dst: stores.WO) anyerror!Out {

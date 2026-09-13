@@ -5,6 +5,7 @@
 (def def #def)
 (def import #import)
 (def main #main)
+(def test #test)
 (def macro #macro)
 
 // Body forms
@@ -29,6 +30,7 @@
 (def interact #interact)
 (def post #post)
 (def load #load)
+(def panic #panic)
 (def unwrapAnyValue #unwrapAnyValue)
 (def proc #proc)
 (def closure #closure)

@@ -26,11 +26,17 @@ pub const Source = struct {
 
 pub const OP_COMPILE = "spore.compile";
 pub const OP_RUN = "spore.run";
+pub const OP_BUILD_TEST = "spore.build_test";
+pub const OP_RUN_TESTS = "spore.run_tests";
+pub const OP_RUN_ALL_TESTS = "spore.run_all_tests";
 
 pub const Executor = struct {
     pub const op_names = [_][]const u8{
         OP_COMPILE,
         OP_RUN,
+        OP_BUILD_TEST,
+        OP_RUN_TESTS,
+        OP_RUN_ALL_TESTS,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -49,6 +55,9 @@ pub const Executor = struct {
             .{
                 .{ "compile", OP_COMPILE, Task },
                 .{ "run", OP_RUN, Task },
+                .{ "build_test", OP_BUILD_TEST, Task },
+                .{ "run_tests", OP_RUN_TESTS, Task },
+                .{ "run_all_tests", OP_RUN_ALL_TESTS, Task },
             },
             alloc,
             jc.io,
@@ -58,6 +67,9 @@ pub const Executor = struct {
         return switch (taskUnion) {
             .compile => |t| compileOp(jc, alloc, t),
             .run => |t| runOp(jc, alloc, t),
+            .build_test => |t| buildTestOp(jc, alloc, t),
+            .run_tests => |t| runTestsOp(jc, alloc, t),
+            .run_all_tests => |t| runAllTestsOp(jc, alloc, t),
         };
     }
 };
@@ -81,6 +93,54 @@ pub fn spawnRun(
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN),
+        .input = try zigcelium.makeAnyValue(Task, io, wo, x),
+    };
+    return try bsys.spawn(ro, task);
+}
+
+/// spawnBuildTest marshals a spore.build_test task into `wo` and schedules it
+/// as a root job.
+pub fn spawnBuildTest(
+    io: std.Io,
+    bsys: *sys.System,
+    ro: stores.RO,
+    wo: stores.WO,
+    x: Task,
+) !struct { sys.FQJobID, *sys.Job } {
+    const task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD_TEST),
+        .input = try zigcelium.makeAnyValue(Task, io, wo, x),
+    };
+    return try bsys.spawn(ro, task);
+}
+
+/// spawnRunTests marshals a spore.run_tests task into `wo` and schedules it as
+/// a root job.
+pub fn spawnRunTests(
+    io: std.Io,
+    bsys: *sys.System,
+    ro: stores.RO,
+    wo: stores.WO,
+    x: Task,
+) !struct { sys.FQJobID, *sys.Job } {
+    const task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_TESTS),
+        .input = try zigcelium.makeAnyValue(Task, io, wo, x),
+    };
+    return try bsys.spawn(ro, task);
+}
+
+/// spawnRunAllTests marshals a spore.run_all_tests task into `wo` and schedules
+/// it as a root job.
+pub fn spawnRunAllTests(
+    io: std.Io,
+    bsys: *sys.System,
+    ro: stores.RO,
+    wo: stores.WO,
+    x: Task,
+) !struct { sys.FQJobID, *sys.Job } {
+    const task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_ALL_TESTS),
         .input = try zigcelium.makeAnyValue(Task, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -114,6 +174,16 @@ const PlainFailure = struct {
 // diagnostics (an error in the sources), the details are written to `diags`
 // before error.CompileFailed is returned.
 fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !Built {
+    return buildImpl(jc, alloc, srcs_input, path, diags, false);
+}
+
+// buildTest is build, but with `_test.sp` sources included, so the returned
+// Module carries the package's tests ready for a test runner.
+fn buildTest(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !Built {
+    return buildImpl(jc, alloc, srcs_input, path, diags, true);
+}
+
+fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics, include_tests: bool) !Built {
     const io = jc.io;
     const ro = jc.store.ro();
 
@@ -136,7 +206,10 @@ fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, 
 
     var builder = spore.Builder.init(alloc, srcs);
     defer builder.deinit();
-    const mod = try builder.build(io, ro, jc.store.wo(), path, diags);
+    const mod = if (include_tests)
+        try builder.build_test(io, ro, jc.store.wo(), path, diags)
+    else
+        try builder.build(io, ro, jc.store.wo(), path, diags);
     return .{ .mod = mod, .entrypoint = entrypoint.? };
 }
 
@@ -178,6 +251,240 @@ fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     return .{ .ok = try zigcelium.makeAnyValue(spore.Module, io, wo, b.mod) };
 }
 
+// buildTestOp compiles the package at `t.path` including its `_test.sp`
+// sources, like compileOp but for tests. The returned Module carries the
+// package's test Procs (its `tests` list), ready for the spore.run_tests op.
+fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
+    const io = jc.io;
+    const wo = jc.store.wo();
+
+    var diags = spore.Diagnostics.init(alloc);
+    defer diags.deinit();
+    const b = buildTest(jc, alloc, t.srcs, t.path, &diags) catch |err| {
+        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
+        return err;
+    };
+    return .{ .ok = try zigcelium.makeAnyValue(spore.Module, io, wo, b.mod) };
+}
+
+/// TestSpawner is the per-test concurrency hook passed to
+/// spore.test_runner.runTests.
+const TestSpawner = struct {
+    jc: *sys.JobCtx,
+};
+
+/// TestSpawn is the opaque Spawned handle for one test: it holds the child's
+/// id (re-fetched at wait time, since the parent's children array can
+/// reallocate between spawns) and the owning context.
+const TestSpawn = struct {
+    jc: *sys.JobCtx,
+    alloc: std.mem.Allocator,
+    id: sys.JobID,
+};
+
+fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.AnyValue) anyerror!spore.test_runner.Spawned {
+    const ts: *TestSpawner = @ptrCast(@alignCast(data));
+    const jc = ts.jc;
+
+    // The test Proc's value is a typed Proc given as an AnyValue (its type
+    // carries In/Out); apply it (via mvm.apply) to a `testing.T` input
+    // (currently the empty product).
+    const input = try zigcelium.makeAnyValue(myc.Unit, io, jc.store.wo(), myc.Unit{ .data = .{} });
+
+    const apply_task = mvm.ApplyTask{
+        .main = proc,
+        .input = input,
+    };
+    const task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, jc.store.wo(), "mvm.apply"),
+        .input = try zigcelium.makeAnyValue(mvm.ApplyTask, io, jc.store.wo(), apply_task),
+    };
+    const id = try jc.spawn(task);
+    const h = try alloc.create(TestSpawn);
+    h.* = .{ .jc = jc, .alloc = alloc, .id = id };
+    return @ptrCast(h);
+}
+
+fn testStart(data: *anyopaque, spawned: spore.test_runner.Spawned) anyerror!void {
+    _ = data;
+    const h: *TestSpawn = @ptrCast(@alignCast(spawned));
+    const child = try h.jc.job.getChild(h.id);
+    try child.start();
+}
+
+fn testWait(data: *anyopaque, io: std.Io, spawned: spore.test_runner.Spawned) anyerror!spore.test_runner.WaitResult {
+    _ = data;
+    _ = io;
+    const h: *TestSpawn = @ptrCast(@alignCast(spawned));
+    const child = try h.jc.job.getChild(h.id);
+    const res = try child.await();
+    h.alloc.destroy(h);
+    return switch (res) {
+        .ok => .{ .err = null },
+        .err => |e| .{ .err = e },
+    };
+}
+
+// runTestsOp builds the module at `t.path` (including `_test.sp` sources, as a
+// spore.build_test child job) and then runs every test through the
+// test-running logic in spore.test_runner, spawning a concurrent mvm.apply
+// child job per test as the spawner. The result is the marshalled
+// `(List (Product String TestOutcome))`.
+fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
+    const io = jc.io;
+    const ro = jc.store.ro();
+    const wo = jc.store.wo();
+
+    // Build (with tests) as a child job; read the Module back.
+    const compile_task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD_TEST),
+        .input = try zigcelium.makeAnyValue(Task, io, wo, t),
+    };
+    const compile_id = try jc.spawn(compile_task);
+    const compile_job = try jc.job.getChild(compile_id);
+    try compile_job.start();
+    const compile_res = try compile_job.await();
+
+    const mod = switch (compile_res) {
+        .ok => |v| try zigcelium.unwrapAnyValue(spore.Module, io, alloc, ro, v),
+        .err => return compile_res,
+    };
+
+    var ts = TestSpawner{ .jc = jc };
+    const runner = spore.test_runner.Runner{
+        .data = @ptrCast(&ts),
+        .spawn = testSpawn,
+        .start = testStart,
+        .wait = testWait,
+    };
+    const result = try spore.test_runner.runTests(alloc, io, ro, wo, mod, runner);
+    return .{ .ok = try zigcelium.makeAnyValue(spore.test_runner.RunResult, io, wo, result) };
+}
+
+/// ModuleRun bundles a module's path (fully prefixed) with the id of its
+/// spawned spore.run_tests child. The child is re-fetched by id at await time,
+/// since the parent's children array reallocates between spawns.
+const ModuleRun = struct {
+    path: []const u8,
+    id: sys.JobID,
+};
+
+/// runAllTestsOp walks every source root of `t`, finds each module that has
+/// tests (a directory containing a `_test.sp` source), and runs that module's
+/// tests as a concurrent spore.run_tests child job. The aggregated result is
+/// `(List (Product String (List (Product String TestOutcome))))`, one entry
+/// per test-bearing module: the module's prefixed path and its per-test
+/// outcomes. A module whose tests fail to build or run is recorded as a single
+/// failing entry rather than aborting the whole walk.
+fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
+    const io = jc.io;
+    const ro = jc.store.ro();
+    const wo = jc.store.wo();
+
+    // Enumerate the modules with tests across every source, dedup by their
+    // (prefixed) build path.
+    const paths = try collectTestModulePaths(alloc, io, ro, t.srcs);
+    defer {
+        for (paths) |p| alloc.free(p);
+        alloc.free(paths);
+    }
+
+    // Spawn every module's tests first, without starting: the children array
+    // reallocates as children are added, so any pointer taken during the spawn
+    // loop is only safe to start/await after the set is complete.
+    const runs = try alloc.alloc(ModuleRun, paths.len);
+    defer alloc.free(runs);
+    for (paths, 0..) |path, i| {
+        const module_task = Task{ .srcs = t.srcs, .path = path };
+        const task = sys.Task{
+            .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_TESTS),
+            .input = try zigcelium.makeAnyValue(Task, io, wo, module_task),
+        };
+        const id = try jc.spawn(task);
+        runs[i] = .{ .path = path, .id = id };
+    }
+    for (runs) |r| {
+        const child = try jc.job.getChild(r.id);
+        try child.start();
+    }
+
+    // Await each and marshal the aggregated groups.
+    const groups = try alloc.alloc(spore.test_runner.ModuleResults, paths.len);
+    defer alloc.free(groups);
+    for (paths, 0..) |_, i| {
+        const child = try jc.job.getChild(runs[i].id);
+        const res = try child.await();
+        const module = try myc.String.init(io, wo, runs[i].path);
+        groups[i] = switch (res) {
+            .ok => |v| .{
+                .module = module,
+                .results = try zigcelium.unwrapAnyValue(spore.test_runner.RunResult, io, alloc, ro, v),
+            },
+            .err => |e| .{
+                .module = module,
+                .results = try spore.test_runner.failRunResult(io, alloc, ro, wo, runs[i].path, e),
+            },
+        };
+    }
+    const all = try zigcelium.marshal([]spore.test_runner.ModuleResults, io, wo, groups);
+    return .{ .ok = try zigcelium.makeAnyValue(spore.test_runner.AllResults, io, wo, all) };
+}
+
+/// collectTestModulePaths walks each source root and returns the prefixed
+/// build paths of every directory that directly contains a `_test.sp` source
+/// file (i.e. the modules with tests). Dirs at a source root (parent "") and
+/// duplicate paths across sources are omitted.
+fn collectTestModulePaths(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, sources: []const Source) ![][]const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (paths.items) |p| alloc.free(p);
+        paths.deinit(alloc);
+    }
+    var seen = std.StringHashMap(void).init(alloc);
+    defer seen.deinit();
+
+    for (sources) |src| {
+        var it = wantfs.Iter.init(alloc, io, ro, src.root) catch continue;
+        defer it.deinit();
+
+        // The parent dirs (relative to this source) that hold a _test.sp file.
+        var parents = std.StringHashMap(void).init(alloc);
+        defer parents.deinit();
+        while (try it.next()) |e| {
+            if (e.key.end_at == 0) continue; // only extent entries are files
+            if (!std.mem.endsWith(u8, e.key.path, "_test.sp")) continue;
+            const parent = parentDir(e.key.path) orelse continue; // skip root-level
+            const dup = try alloc.dupe(u8, parent);
+            errdefer alloc.free(dup);
+            try parents.put(dup, {});
+        }
+        var pit = parents.iterator();
+        while (pit.next()) |kv| {
+            const parent = kv.key_ptr.*;
+            // The prefix already carries its trailing slash (e.g. "_/"), so the
+            // module path is simply the prefix plus the relative dir.
+            const full = if (src.prefix.len > 0)
+                try std.fmt.allocPrint(alloc, "{s}{s}", .{ src.prefix, parent })
+            else
+                try alloc.dupe(u8, parent);
+            errdefer alloc.free(full);
+            if (seen.contains(full)) continue;
+            const key = try alloc.dupe(u8, full);
+            errdefer alloc.free(key);
+            try seen.put(key, {});
+            try paths.append(alloc, full);
+        }
+    }
+    return paths.toOwnedSlice(alloc);
+}
+
+/// parentDir returns the directory component of `path` (everything up to the
+/// last slash), or null when there is none.
+fn parentDir(path: []const u8) ?[]const u8 {
+    const i = std.mem.lastIndexOfScalar(u8, path, '/') orelse return null;
+    return path[0..i];
+}
+
 // runOp compiles the module (as a child job) and runs its entrypoint (as an
 // mvm.apply child job), all within this single root spore.run job. The mvm
 // result (an arbitrary bit pattern) is forwarded to the caller.
@@ -203,13 +510,25 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     };
     const init = mod.init orelse return error.NoMain;
 
-    // The entrypoint is a typed Proc (main is Proc[In, Out]); its value
-    // packs to exactly the AnyProg it runs. Read it generically.
-    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = init.ref.cid });
-    const proc = myc.Proc(anyopaque, anyopaque){ .prog = prog };
+    // The entrypoint is a typed Proc given as an AnyValue (its type carries
+    // In/Out). Build its input to match its declared input type: an empty
+    // product (a main that ignores its namespace) gets an empty input,
+    // otherwise the task's (NS-shaped) namespace.
+    var input = try zigcelium.makeAnyValue(mvm.NS, io, wo, t.ns);
+    {
+        var ht = try myc.dyn.ManType.init(io, alloc, ro, init._type);
+        defer ht.deinit();
+        const pd = switch (ht.x) {
+            .proc => |p| p,
+            else => return error.NoMain,
+        };
+        if (pd.in.type2.code == myc.TypeCode.PRODUCT and pd.in.type2.data == 0) {
+            input = try zigcelium.makeAnyValue(myc.Unit, io, wo, myc.Unit{ .data = .{} });
+        }
+    }
 
-    // Run: apply the entrypoint Proc to the task's namespace via mvm.apply.
-    const apply_task = mvm.ApplyTask{ .main = proc, .ns = t.ns };
+    // Run: apply the entrypoint Proc to the input via mvm.apply.
+    const apply_task = mvm.ApplyTask{ .main = init, .input = input };
     const run_task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
         .input = try zigcelium.makeAnyValue(mvm.ApplyTask, io, wo, apply_task),
@@ -709,11 +1028,10 @@ test "mvm.apply runs a proc synced from a foreign store" {
         if (std.mem.eql(u8, key, "m")) found = e.value;
     }
     const proc_value = found orelse return error.SymbolNotFound;
-    const proc = try myc.load(myc.Proc(anyopaque, anyopaque), std.testing.io, src.ro(), .{ .cid = proc_value.ref.cid });
 
     const apply_task = mvm.ApplyTask{
-        .main = proc,
-        .ns = try zigcelium.marshal([]mvm.NSEntry, std.testing.io, src.wo(), &.{}),
+        .main = proc_value,
+        .input = try zigcelium.makeAnyValue(myc.Unit, std.testing.io, src.wo(), myc.Unit{ .data = .{} }),
     };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "mvm.apply"),
@@ -732,4 +1050,203 @@ test "mvm.apply runs a proc synced from a foreign store" {
     try std.testing.expectEqual(@as(usize, 2), strs.len);
     try std.testing.expectEqualStrings("ab", strs[0]);
     try std.testing.expectEqualStrings("cd", strs[1]);
+}
+
+test "spore.run_tests runs passing and failing tests" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // A package with two tests: one passes, one panics at runtime.
+    var w = wantfs.Writer.init(alloc, io, rw.wo());
+    defer w.deinit();
+    try w.startFile("lib", 0o040000);
+    try w.putFile("lib/t.sp", 0o100644,
+        "(test \"passes\" \\{} Unit {42})\n" ++
+        "(test \"fails\" \\{} Unit {(#panic \"boom\")})\n");
+    const root = try w.flush();
+
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "lib" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_TESTS),
+        .input = try zigcelium.makeAnyValue(Task, io, rw.wo(), task),
+    };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const entries = try spore.test_runner.unmarshalResult(alloc, io, rw.ro(), got);
+    defer alloc.free(entries);
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+
+    var passed = false;
+    var failed = false;
+    for (entries) |e| {
+        const name = try zigcelium.unmarshal([]u8, alloc, io, rw.ro(), e.name);
+        defer alloc.free(name);
+        if (std.mem.eql(u8, name, "test/passes")) {
+            try std.testing.expectEqual(@as(u32, 0), e.outcome.tag);
+            passed = true;
+        } else if (std.mem.eql(u8, name, "test/fails")) {
+            try std.testing.expectEqual(@as(u32, 1), e.outcome.tag);
+            failed = true;
+        }
+    }
+    try std.testing.expect(passed);
+    try std.testing.expect(failed);
+}
+
+test "spore.run_all_tests walks modules and runs every module's tests" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // Two modules with tests: a passes, b has one passing and one failing.
+    var w = wantfs.Writer.init(alloc, io, rw.wo());
+    defer w.deinit();
+    try w.startFile("a", 0o040000);
+    try w.putFile("a/a_test.sp", 0o100644, "(test \"a passes\" \\{} Unit {1})\n");
+    try w.startFile("b", 0o040000);
+    try w.putFile("b/b_test.sp", 0o100644,
+        "(test \"b passes\" \\{} Unit {1})\n" ++
+        "(test \"b fails\" \\{} Unit {(#panic \"b boom\")})\n");
+    const root = try w.flush();
+
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_ALL_TESTS),
+        .input = try zigcelium.makeAnyValue(Task, io, rw.wo(), task),
+    };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const groups = try zigcelium.unwrapAnyValue([]spore.test_runner.ModuleResults, io, alloc, rw.ro(), got);
+    defer alloc.free(groups);
+    try std.testing.expectEqual(@as(usize, 2), groups.len);
+
+    var found_a = false;
+    var found_b = false;
+    for (groups) |g| {
+        const module = try zigcelium.unmarshal([]u8, alloc, io, rw.ro(), g.module);
+        defer alloc.free(module);
+        const results = try zigcelium.unmarshal([]spore.test_runner.TestEntry, alloc, io, rw.ro(), g.results);
+        defer alloc.free(results);
+        if (std.mem.eql(u8, module, "a")) {
+            try std.testing.expectEqual(@as(usize, 1), results.len);
+            try std.testing.expectEqual(@as(u32, 0), results[0].outcome.tag);
+            found_a = true;
+        } else if (std.mem.eql(u8, module, "b")) {
+            try std.testing.expectEqual(@as(usize, 2), results.len);
+            var passes: usize = 0;
+            var fails: usize = 0;
+            for (results) |r| {
+                if (r.outcome.tag == 0) passes += 1 else fails += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), passes);
+            try std.testing.expectEqual(@as(usize, 1), fails);
+            found_b = true;
+        }
+    }
+    try std.testing.expect(found_a);
+    try std.testing.expect(found_b);
+}
+
+test "spore.run_all_tests runs stdlib module no-op tests" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // Materialize the spore standard library (including each package's
+    // _test.sp) into a root and treat it as the sole source, so
+    // spore.run_all_tests walks the stdlib's modules.
+    const stdlib_root = try materializeStdlibRoot(alloc, io, rw.wo(), spore.StdLib.data);
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = stdlib_root }}, .path = "" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_ALL_TESTS),
+        .input = try zigcelium.makeAnyValue(Task, io, rw.wo(), task),
+    };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const groups = try zigcelium.unwrapAnyValue([]spore.test_runner.ModuleResults, io, alloc, rw.ro(), got);
+    defer alloc.free(groups);
+    // bits, ns, strings, and testing each carry a no-op test.
+    try std.testing.expectEqual(@as(usize, 4), groups.len);
+
+    var saw = [_]bool{ false, false, false, false };
+    const names = [_][]const u8{ "bits", "ns", "strings", "testing" };
+    for (groups) |g| {
+        const module = try zigcelium.unmarshal([]u8, alloc, io, rw.ro(), g.module);
+        defer alloc.free(module);
+        const results = try zigcelium.unmarshal([]spore.test_runner.TestEntry, alloc, io, rw.ro(), g.results);
+        defer alloc.free(results);
+        try std.testing.expectEqual(@as(usize, 1), results.len);
+        try std.testing.expectEqual(@as(u32, 0), results[0].outcome.tag);
+        for (names, 0..) |n, k| {
+            if (std.mem.eql(u8, module, n)) saw[k] = true;
+        }
+    }
+    for (saw) |s_| try std.testing.expect(s_);
+}
+
+/// materializeStdlibRoot parses an embedded `path -> contents` JSON map of .sp
+/// files (the spore stdlib) and writes them into a wantfs.Root, so the tree can
+/// be walked as a source.
+fn materializeStdlibRoot(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, data: []const u8) !wantfs.Root {
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.NotJSONObject,
+    };
+    var keys = std.ArrayList([]const u8).empty;
+    defer keys.deinit(alloc);
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        if (!std.mem.endsWith(u8, kv.key_ptr.*, ".sp")) continue;
+        try keys.append(alloc, kv.key_ptr.*);
+    }
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    var writer = wantfs.Writer.init(alloc, io, wo);
+    defer writer.deinit();
+    for (keys.items) |path| {
+        try writer.putFile(path, 0o100644, obj.get(path).?.string);
+    }
+    return try writer.flush();
 }

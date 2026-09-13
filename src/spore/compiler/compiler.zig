@@ -69,12 +69,15 @@ pub const Module = struct {
     /// init is the module's entrypoint Proc, set by the `(main ...)`
     /// directive. When present it is always a Proc[In, Out] value: a
     /// lambda's Proc[Product[Ctx, In], Out] promoted to main (context
-    /// stripped), a Proc[In, Out] used as-is, or, for a non-Procc
+    /// stripped), a Proc[In, Out] used as-is, or, for a non-Proc
     /// compile-time constant, a synthesized Proc[{}, Out] whose single DATA
     /// node returns it.
     init: ?myc.AnyValue,
 };
 
+/// Tests are exported in the module namespace as `test/<description>`: each
+/// `(test ...)` directive registers its Proc under that name, so a runner
+/// finds every test by scanning ns for the `test/` prefix.
 /// Phase selects which half of a two-pass module compile a directive runs
 /// in. The collect pass gathers every `def`'s name and AST (so cross-file
 /// type and macro references resolve regardless of file order) and resolves
@@ -223,6 +226,12 @@ pub const Compiler = struct {
         // An inline `(main <value>)` argument — typically a lambda —
         // compiled during the compile pass against the file's scope.
         var main_value: ?MainValue = null;
+        // test_names accumulates the prefixed names of the module's
+        // `(test ...)` directives, in declaration order. Each name also keys
+        // the test's Proc in values_index, so buildNS emits it into the
+        // module namespace and a runner can look it up by name.
+        var test_names: std.ArrayList([]const u8) = .empty;
+        defer test_names.deinit(self.allocator);
 
         // Parse the preamble once and keep its AST alive in `ctx` for the
         // whole compile, so preamble macros (whose definitions reference the
@@ -288,7 +297,7 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             const nodes = ast.parsed.SExpr;
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, .collect, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .collect, node);
             }
         }
 
@@ -296,27 +305,31 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             const nodes = ast.parsed.SExpr;
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, .compile, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .compile, node);
             }
         }
 
-        return .{
+        const module = Module{
             .ns = try buildNS(io, wo, self.allocator, &values_index),
             .src = src,
             .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node, main_value),
         };
+        // The test names are owned by test_names (values_index borrows them as
+        // keys, but frees only the key array, not the strings).
+        for (test_names.items) |name| self.allocator.free(name);
+        return module;
     }
 
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, phase: Phase, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, main_value, phase, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, main_value, test_names, phase, node) catch |e| {
             try errors.recordErr(diags, e, node.beg, node.end);
         };
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, phase: Phase, node: ast_mod.AST) anyerror!void {
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
@@ -363,6 +376,10 @@ pub const Compiler = struct {
                             const v = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prim_table, macro_index, scope, children[1], ast_index);
                             main_value.* = .{ .value = v, .arity = arity };
                         },
+                    },
+                    ._test => {
+                        if (phase != .compile) return;
+                        try self.addTest(zctx, io, wo, diags, values_index, builtins, prim_table, macro_index, scope, ast_index, test_names, children);
                     },
                     else => {
                         if (phase == .compile) return;
@@ -568,6 +585,45 @@ pub const Compiler = struct {
         } else |_| try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
         try values_index.put(alloc, name, any_val);
     }
+    /// addTest registers a `(test ...)` directive. The directive takes exactly
+    /// two arguments: a compile-time String description and a test body that
+    /// evaluates to a Proc (its precise Proc[testing.T, Unit] shape is
+    /// validated by the runner, not the compiler). The body's Proc is entered
+    /// into the module namespace under the prefixed name `test/<description>`.
+    /// The name is tracked in `test_names` so the (owned) key can be freed once
+    /// the namespace is marshalled.
+    fn addTest(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, test_names: *std.ArrayList([]const u8), nodes: []const ast_mod.AST) anyerror!void {
+        if (nodes.len != 3) return error.TestArity;
+
+        // The description must resolve to a compile-time String.
+        const desc = try self.resolveConstString(zctx, io, wo, diags, values, builtins, prims, macro_index, scope, asts, nodes[1]) orelse return error.TestDescNotConst;
+        defer self.allocator.free(desc);
+
+        // The body must evaluate to a Proc. The compile result already runs the
+        // full body codegen, so diagnostics (e.g. a bad body) surface here.
+        const proc_value = try self.toAnyValue(zctx, io, wo, diags, values, builtins, prims, macro_index, scope, nodes[2], asts);
+        if (proc_value._type.type2.code != .PROC) return error.TestProcMismatch;
+
+        // Register the test Proc in the namespace under "test/<description>" so
+        // a runner can look it up by name, then record the prefixed name.
+        const name = try std.fmt.allocPrint(self.allocator, "test/{s}", .{desc});
+        if (values.contains(name) or asts.contains(name)) {
+            self.allocator.free(name);
+            return error.DuplicateTest;
+        }
+        errdefer self.allocator.free(name);
+        try values.put(self.allocator, name, proc_value);
+        try test_names.append(self.allocator, name);
+    }
+
+    /// resolveConstString evaluates an expression node to a compile-time String,
+    /// returning its (owned) bytes, or null when the expression is not resolvable
+    /// to a String at compile time.
+    fn resolveConstString(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, node: ast_mod.AST) anyerror!?[]const u8 {
+        const value = self.toAnyValue(zctx, io, wo, diags, values, builtins, prims, macro_index, scope, node, asts) catch return null;
+        return zmyc.unwrapAnyValue([]const u8, io, self.allocator, self.ro, value) catch null;
+    }
+
     /// resolveMain resolves the `(main ...)` argument (if any) and turns it
     /// into the module's entrypoint Proc. Main is a function of exactly one
     /// argument whose input is that argument's type as provided — NOT wrapped

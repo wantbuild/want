@@ -279,6 +279,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ui", .module = ui_mod },
             .{ .name = "git", .module = git_mod },
             .{ .name = "stores", .module = stores_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "spore", .module = spore_mod },

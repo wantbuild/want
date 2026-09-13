@@ -2339,3 +2339,67 @@ test "a typed task wrapper uncraffts its struct task" {
     try std.testing.expect(ht.x == .product);
     try std.testing.expectEqual(@as(usize, 2), ht.x.product.len);
 }
+
+test "test directive registers a prefixed name in tests and ns" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(test \"example A\" \\{} Unit {42})\n");
+
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    // The test's name is test/<description>, exported in the namespace under
+    // that name, and its value is a Proc.
+    const entries = try zmyc.unmarshal([]spore.NSEntry, std.testing.allocator, std.testing.io, d.store.ro(), output.ns);
+    defer std.testing.allocator.free(entries);
+    var found = false;
+    for (entries) |e| {
+        const key = try zmyc.unmarshal([]const u8, std.testing.allocator, std.testing.io, d.store.ro(), e.key);
+        defer std.testing.allocator.free(key);
+        if (std.mem.eql(u8, key, "test/example A")) {
+            try std.testing.expectEqual(.PROC, e.value._type.type2.code);
+            found = true;
+        }
+    }
+    try std.testing.expect(found);
+}
+
+test "test directive with a non-constant description records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(test missing \\{} Unit {42})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("test description must be a compile-time String", d.diags.items.items[0].msg);
+}
+
+test "test directive with a non-Proc body records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(test \"bad\" 42)\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("test body must be a Proc", d.diags.items.items[0].msg);
+}
+
+test "test directive with wrong arity records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(test \"only description\")\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("test takes a description and a proc", d.diags.items.items[0].msg);
+}
+
+test "panic compiles as a bottom-typed body" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def f \\{} B8 {(#panic \"boom\")})\n");
+
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}

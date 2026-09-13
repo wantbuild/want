@@ -171,6 +171,10 @@ pub const Builder = struct {
     srcs: []const Source,
     stdlib: Source,
     modules: std.StringHashMap(Module),
+    /// test_modules caches build_test builds (which include `_test.sp`
+    /// sources) keyed by package path, kept separate so the two build modes
+    /// never return each other's (differently filtered) modules.
+    test_modules: std.StringHashMap(Module),
     building: std.StringHashMap(void),
 
     pub fn init(allocator: std.mem.Allocator, srcs: []const Source) Self {
@@ -179,6 +183,7 @@ pub const Builder = struct {
             .srcs = srcs,
             .stdlib = StdLib.source(),
             .modules = std.StringHashMap(Module).init(allocator),
+            .test_modules = std.StringHashMap(Module).init(allocator),
             .building = std.StringHashMap(void).init(allocator),
         };
     }
@@ -187,6 +192,10 @@ pub const Builder = struct {
         var it = self.modules.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.modules.deinit();
+
+        var tit = self.test_modules.keyIterator();
+        while (tit.next()) |key| self.allocator.free(key.*);
+        self.test_modules.deinit();
 
         var bit = self.building.keyIterator();
         while (bit.next()) |key| self.allocator.free(key.*);
@@ -199,7 +208,14 @@ pub const Builder = struct {
     // When the compilation fails (diagnostics are produced), `diags` is
     // populated with the error details and error.CompileFailed is returned.
     pub fn build(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
-        return self.buildPath(io, ro, wo, path, diags);
+        return self.buildPath(io, ro, wo, path, diags, false);
+    }
+
+    // build_test compiles the package at `path` like build, but includes
+    // `_test.sp` sources, so the returned Module carries the package's test
+    // Procs (populating `tests`) ready for a test runner.
+    pub fn build_test(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
+        return self.buildPath(io, ro, wo, path, diags, true);
     }
 
     // moduleImporter returns the single ModuleImporter callback, which looks
@@ -209,8 +225,17 @@ pub const Builder = struct {
     }
 
     // loadFileSlice resolves `path` to its source files by trying each of the
-    // Builder's sources in order, then the standard library last.
-    fn loadFileSlice(self: *Self, io: std.Io, path: []const u8) !FileSlice {
+    // Builder's sources in order, then the standard library last. When
+    // `include_tests` is false, files whose names end in `_test.sp` are
+    // filtered out of the result, so a regular build never compiles tests.
+    fn loadFileSlice(self: *Self, io: std.Io, path: []const u8, include_tests: bool) !FileSlice {
+        const fs = try self.loadRawFileSlice(io, path);
+        if (include_tests) return fs;
+        defer freeFileSlice(self.allocator, fs);
+        return filterTestSlices(self.allocator, fs);
+    }
+
+    fn loadRawFileSlice(self: *Self, io: std.Io, path: []const u8) !FileSlice {
         for (self.srcs) |src| {
             if (src.import(io, self.allocator, path)) |fs| {
                 return fs;
@@ -226,15 +251,16 @@ pub const Builder = struct {
     // building any imported packages first. Paths currently being built are
     // tracked in `building` so import cycles fail instead of recursing forever.
     // Diagnostic details of a failed compilation are written to `diags`.
-    fn buildPath(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
-        if (self.modules.get(path)) |mod| {
+    fn buildPath(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics, include_tests: bool) !Module {
+        const cache = if (include_tests) &self.test_modules else &self.modules;
+        if (cache.get(path)) |mod| {
             return mod;
         }
         if (self.building.contains(path)) {
             return error.ImportCycle;
         }
 
-        const file_slice = try self.loadFileSlice(io, path);
+        const file_slice = try self.loadFileSlice(io, path, include_tests);
         defer freeFileSlice(self.allocator, file_slice);
 
         // Mark this path as in-progress before recursing into imports.
@@ -253,7 +279,7 @@ pub const Builder = struct {
         const imports = try comp.scanImports(self.allocator, file_slice);
         defer freeImportSlice(self.allocator, imports);
         for (imports) |dep| {
-            _ = try self.buildPath(io, ro, wo, dep, diags);
+            _ = try self.buildPath(io, ro, wo, dep, diags, include_tests);
         }
 
         const mod = try comp.compile(io, wo, ro, file_slice, diags);
@@ -261,7 +287,7 @@ pub const Builder = struct {
 
         // Transfer the owned key from the in-progress set to the module cache.
         _ = self.building.remove(path);
-        self.modules.put(key, mod) catch |err| {
+        cache.put(key, mod) catch |err| {
             self.allocator.free(key);
             return err;
         };
@@ -275,7 +301,29 @@ fn dirImportFn(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8)
     _ = io;
     _ = wo;
     const b: *Builder = @ptrCast(@alignCast(data));
-    return b.modules.get(pkgpath) orelse error.ImportNotFound;
+    return b.modules.get(pkgpath) orelse b.test_modules.get(pkgpath) orelse error.ImportNotFound;
+}
+
+// filterTestSlices returns a new FileSlice containing only `files` whose names
+// do not end in `_test.sp`. The surviving names and contents are duplicated;
+// the caller keeps ownership of the original slice.
+fn filterTestSlices(alloc: std.mem.Allocator, files: FileSlice) !FileSlice {
+    var out: std.ArrayList(File) = .empty;
+    errdefer {
+        for (out.items) |file| {
+            alloc.free(file.name);
+            alloc.free(file.contents);
+        }
+        out.deinit(alloc);
+    }
+    for (files) |file| {
+        if (std.mem.endsWith(u8, file.name, "_test.sp")) continue;
+        try out.append(alloc, .{
+            .name = try alloc.dupe(u8, file.name),
+            .contents = try alloc.dupe(u8, file.contents),
+        });
+    }
+    return out.toOwnedSlice(alloc);
 }
 
 fn freeImportSlice(alloc: std.mem.Allocator, imports: [][]const u8) void {

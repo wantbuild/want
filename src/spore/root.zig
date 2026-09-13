@@ -11,6 +11,7 @@ pub const FileSlice = compiler.FileSlice;
 pub const Module = compiler.Module;
 pub const NS = compiler.NS;
 pub const NSEntry = compiler.NSEntry;
+pub const test_runner = @import("test.zig");
 pub const Source = @import("build.zig").Source;
 pub const WantFSSource = @import("build.zig").WantFSSource;
 pub const JSONSource = @import("build.zig").JSONSource;

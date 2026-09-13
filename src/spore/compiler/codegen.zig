@@ -1822,6 +1822,16 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const result: Code = .{ .node = try gen.pb.interact(port.node, value.node) };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
+            // panic(x) faults the machine, wrapping the value of x in an
+            // AnyValue. x's type T is known at compile time, its value at
+            // runtime. A fault is a test failure; the result never evaluates,
+            // so it conforms to any expected type (bottom).
+            .panic => {
+                if (children.len != 2) return error.UnsupportedBody;
+                const x = try compileAST(io, wo, gen, scope, diags, children[1], null);
+                const result: Code = .{ .node = try gen.pb.panicOp(x.node), .ty = expected };
+                return conform(io, wo, gen, scope, diags, result, expected, node);
+            },
             // post(x) => Ref[T]
             .post => {
                 if (children.len != 2) return error.UnsupportedBody;
