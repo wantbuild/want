@@ -16,6 +16,40 @@ pub fn importPath(io: std.Io, dst: stores.WO, p: wantfs.Path) !Root {
     return try importFile(io, dst, f);
 }
 
+// importStream imports a single regular file into the store and returns
+// a Root referencing it, reading from `reader`. The first entry is an Info
+// entry with an empty path. The stream is read in chunks of at most
+// MAX_BLOB_SIZE bytes, each posted as an extent, until end of stream. This
+// avoids materializing the whole file in memory or writing it out to disk
+// before it is imported.
+pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Root {
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(std.heap.page_allocator);
+
+    // Info entry for the file path.
+    try entries.append(std.heap.page_allocator, .{
+        .key = .{ .path = "", .end_at = 0 },
+        .value = .{ .info = .{ .mode = 0o100644 } },
+    });
+
+    // Read the stream and post as one or more extents.
+    var byte_count: u64 = 0;
+    var end_at: u64 = 0;
+    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+    while (true) {
+        const n = try reader.readSliceShort(&buf);
+        if (n == 0) break;
+        const cid = try dst.post(io, buf[0..n]);
+        end_at += n;
+        byte_count += n;
+        try entries.append(std.heap.page_allocator, .{
+            .key = .{ .path = "", .end_at = end_at },
+            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
+        });
+    }
+    return try wantfs.rootFromEntries(io, dst, &entries, byte_count);
+}
+
 // importFile imports a single regular host file into the store and returns
 // a Root referencing it. The first entry is an Info entry with an empty
 // path. The file contents are split into extents of at most
@@ -58,9 +92,8 @@ pub fn importFile(io: std.Io, dst: stores.WO, f: std.Io.File) !Root {
 // with the modes recorded in their Info entries; other special file types are
 // skipped. A symlink is represented as a regular file whose contents are the
 // link-target path and whose mode has the symlink type bits set (0o120000).
-pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void {
-    const alloc = std.heap.page_allocator;
-    var it = try Iter.init(alloc, io, ro, root);
+pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Root, dir: std.Io.Dir) !void {
+    var it = try Iter.init(io, alloc, ro, root, .{});
     defer it.deinit();
 
     var cur_file: ?std.Io.File = null;
@@ -72,7 +105,7 @@ pub fn materialize(io: std.Io, ro: stores.RO, root: Root, dir: std.Io.Dir) !void
     var cur_link_target: std.ArrayList(u8) = .empty;
     defer cur_link_target.deinit(alloc);
 
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         switch (entry.value) {
             .info => |info| {
                 if (cur_file) |*f| {

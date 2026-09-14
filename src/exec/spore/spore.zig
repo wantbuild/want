@@ -444,13 +444,13 @@ fn collectTestModulePaths(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, s
     defer seen.deinit();
 
     for (sources) |src| {
-        var it = wantfs.Iter.init(alloc, io, ro, src.root) catch continue;
+        var it = wantfs.Iter.init(io, alloc, ro, src.root, .{}) catch continue;
         defer it.deinit();
 
         // The parent dirs (relative to this source) that hold a _test.sp file.
         var parents = std.StringHashMap(void).init(alloc);
         defer parents.deinit();
-        while (try it.next()) |e| {
+        while (try it.next(io)) |e| {
             if (e.key.end_at == 0) continue; // only extent entries are files
             if (!std.mem.endsWith(u8, e.key.path, "_test.sp")) continue;
             const parent = parentDir(e.key.path) orelse continue; // skip root-level
@@ -916,7 +916,7 @@ const runSnippet = struct {
             .ok => |v| v,
             .err => return error.Unexpected,
         };
-const value = try zigcelium.unwrapAnyValue(T, std.testing.io, std.testing.allocator, rw.ro(), got);
+        const value = try zigcelium.unwrapAnyValue(T, std.testing.io, std.testing.allocator, rw.ro(), got);
         try std.testing.expectEqual(expected, value);
     }
 };
@@ -1067,8 +1067,7 @@ test "spore.run_tests runs passing and failing tests" {
     var w = wantfs.Writer.init(alloc, io, rw.wo());
     defer w.deinit();
     try w.startFile("lib", 0o040000);
-    try w.putFile("lib/t.sp", 0o100644,
-        "(test \"passes\" \\{} Unit {42})\n" ++
+    try w.putFile("lib/t.sp", 0o100644, "(test \"passes\" \\{} Unit {42})\n" ++
         "(test \"fails\" \\{} Unit {(#panic \"boom\")})\n");
     const root = try w.flush();
 
@@ -1123,8 +1122,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     try w.startFile("a", 0o040000);
     try w.putFile("a/a_test.sp", 0o100644, "(test \"a passes\" \\{} Unit {1})\n");
     try w.startFile("b", 0o040000);
-    try w.putFile("b/b_test.sp", 0o100644,
-        "(test \"b passes\" \\{} Unit {1})\n" ++
+    try w.putFile("b/b_test.sp", 0o100644, "(test \"b passes\" \\{} Unit {1})\n" ++
         "(test \"b fails\" \\{} Unit {(#panic \"b boom\")})\n");
     const root = try w.flush();
 

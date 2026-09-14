@@ -104,7 +104,7 @@ test "tree task round-trips" {
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var urls = [_][]const u8{ "https://example.com/foo.tar" };
+    var urls = [_][]const u8{"https://example.com/foo.tar"};
     const tree_task = download.TreeTask{
         .urls = urls[0..],
         .hash = @as(stores.CID, 0),
@@ -131,7 +131,7 @@ test "system spawns download.file root job" {
     // the connect fails without needing outbound network access. The task is
     // issued a zero hash so it can never match even if the connect somehow
     // succeeded.
-    var urls = [_][]const u8{ "http://127.0.0.1:9/" };
+    var urls = [_][]const u8{"http://127.0.0.1:9/"};
     const file_task = download.FileTask{
         .urls = urls[0..],
         .hash = @as(stores.CID, 0),
@@ -180,7 +180,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     const url = "https://raw.githubusercontent.com/blobcache/blobcache/fb7b9b698a178476b07d573d3083452d7e24a58d/go.mod";
     const expected_cid = cidFromHex("400d7219cd0f05cd5cac2a0d853c21bdfe850b3688f4d8f592800858d23278a0");
 
-    var urls = [_][]const u8{ url };
+    var urls = [_][]const u8{url};
     const file_task = download.FileTask{
         .urls = urls[0..],
         .hash = expected_cid,
@@ -208,7 +208,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     };
 
     const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
-    const content = try wantfs.readFile(std.testing.allocator, std.testing.io, rw.ro(), root);
+    const content = try wantfs.readFileAlloc(std.testing.io, std.testing.allocator, rw.ro(), root, "");
     defer std.testing.allocator.free(content);
 
     // Re-hash the downloaded bytes and confirm they match the pinned file.
@@ -265,7 +265,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
         const rw = system.fsstore.rw();
         const wo = rw.wo();
 
-        var urls = [_][]const u8{ blob.url };
+        var urls = [_][]const u8{blob.url};
         const tree_task = download.TreeTask{
             .urls = urls[0..],
             .hash = blob.cid,
@@ -422,11 +422,11 @@ fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wa
     var files = std.array_list.Managed(TestFile).init(allocator);
     errdefer freeFiles(&files);
 
-    var it = try wantfs.Iter.init(allocator, io, ro, root);
+    var it = try wantfs.Iter.init(io, allocator, ro, root, .{});
     defer it.deinit();
 
     var cur: ?*TestFile = null;
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         switch (entry.value) {
             .info => {
                 const f = try files.addOne();
@@ -516,4 +516,3 @@ test "extractTar expands xz and zstd compressed archives" {
         try std.testing.expect(entries.len >= 4);
     }
 }
-

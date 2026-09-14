@@ -36,7 +36,7 @@ pub fn run(h: *Harness, alloc: std.mem.Allocator) !void {
     const t = h.task();
     const root = try zigcelium.unwrapAnyValue(wantfs.Root, io, alloc, ro, t.input);
 
-    var it = try wantfs.Iter.init(alloc, io, ro, root);
+    var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
     defer it.deinit();
 
     var top_dirs: std.ArrayList([]const u8) = .empty;
@@ -45,7 +45,7 @@ pub fn run(h: *Harness, alloc: std.mem.Allocator) !void {
         top_dirs.deinit(alloc);
     }
 
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         const full_path = entry.key.path;
 
         var top_dir: ?[]const u8 = null;

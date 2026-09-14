@@ -68,11 +68,11 @@ fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wa
         files.deinit();
     }
 
-    var it = try wantfs.Iter.init(allocator, io, ro, root);
+    var it = try wantfs.Iter.init(io, allocator, ro, root, .{});
     defer it.deinit();
 
     var cur: ?*TestFile = null;
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         switch (entry.value) {
             .info => {
                 const f = try files.addOne();

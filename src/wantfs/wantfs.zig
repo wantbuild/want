@@ -197,41 +197,6 @@ pub const Root = packed struct {
     idx: MIndex,
 };
 
-// importStream imports a single regular file into the store and returns
-// a Root referencing it, reading from `reader`. The first entry is an Info
-// entry with an empty path. The stream is read in chunks of at most
-// MAX_BLOB_SIZE bytes, each posted as an extent, until end of stream. This
-// avoids materializing the whole file in memory or writing it out to disk
-// before it is imported.
-pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Root {
-    var entries: std.ArrayList(Entry) = .empty;
-    defer entries.deinit(std.heap.page_allocator);
-
-    // Info entry for the file path.
-    try entries.append(std.heap.page_allocator, .{
-        .key = .{ .path = "", .end_at = 0 },
-        .value = .{ .info = .{ .mode = 0o100644 } },
-    });
-
-    // Read the stream and post as one or more extents.
-    var byte_count: u64 = 0;
-    var end_at: u64 = 0;
-    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-    while (true) {
-        const n = try reader.readSliceShort(&buf);
-        if (n == 0) break;
-        const cid = try dst.post(io, buf[0..n]);
-        end_at += n;
-        byte_count += n;
-        try entries.append(std.heap.page_allocator, .{
-            .key = .{ .path = "", .end_at = end_at },
-            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
-        });
-    }
-
-    return try rootFromEntries(io, dst, &entries, byte_count);
-}
-
 // rootFromEntries encodes `entries` into wire format and returns a Root which
 // references them in the store.
 pub fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList(Entry), byte_count: u64) !Root {
@@ -264,31 +229,61 @@ pub fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList
     };
 }
 
-// readFile reads all file data from a Root and returns it as an owned
-// slice. The Root must have been created by importFile (flat, depth 0).
-pub fn readFile(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: Root) ![]u8 {
-    var it = try Iter.init(allocator, io, ro, root);
-    defer it.deinit();
+/// FileAgg is an in-memory aggregate of file information, which is spread
+/// across multiple entries in the on-disk format.
+/// FileAgg is private and should not be exported, it is an implementation detail.
+const FileAgg = struct {
+    info: Info,
+    extents: []const Extent,
+    size: usize,
 
-    // Collect extents and compute the total size in a single pass.
-    var extents: std.ArrayList(Extent) = .empty;
-    defer extents.deinit(allocator);
-    var total: usize = 0;
-    while (try it.next()) |entry| {
-        switch (entry.value) {
-            .extent => |ext| {
-                try extents.append(allocator, ext);
-                total += ext.len;
-            },
-            .info => {},
+    pub fn init(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Root, path: []const u8) !FileAgg {
+        var it = try Iter.init(io, alloc, ro, root, Iter.PathSpan.unit(path));
+        defer it.deinit();
+
+        const firstEntry = try it.next(io);
+        if (firstEntry == null) return error.MissingInfoEntry;
+        const info = switch (firstEntry.?.value) {
+            .info => |info| info,
+            else => return error.MissingInfoEntry,
+        };
+
+        // Collect extents and compute the total size in a single pass. The
+        // extents slice is returned in `self` and freed by deinit, so the
+        // list must not be deinit'd here.
+        var extents: std.ArrayList(Extent) = .empty;
+        var total: usize = 0;
+        while (try it.next(io)) |entry| {
+            switch (entry.value) {
+                .extent => |ext| {
+                    try extents.append(alloc, ext);
+                    total += ext.len;
+                },
+                .info => return error.UnexpectedInfoEntry,
+            }
         }
+        return .{ .info = info, .extents = extents.items, .size = total };
     }
 
+    pub fn deinit(self: FileAgg, alloc: std.mem.Allocator) void {
+        alloc.free(self.extents);
+    }
+};
+
+/// readFileAlloc reads all file data from a path (which can be "" for the root) and returns it as an owned
+/// slice.
+/// In general, the keyspace under path must contain 1 Info entry for a file, and
+/// some number of extents, which make up the file.
+/// For a file at the root: the Root must have been created by importFile (flat, depth 0).
+pub fn readFileAlloc(io: std.Io, a: std.mem.Allocator, ro: stores.RO, root: Root, path: []const u8) ![]u8 {
+    const fileAgg = try FileAgg.init(io, a, ro, root, path);
+    defer fileAgg.deinit(a);
+
     // Read extent data.
-    const out = try allocator.alloc(u8, total);
-    errdefer allocator.free(out);
+    const out = try a.alloc(u8, fileAgg.size);
+    errdefer a.free(out);
     var off: usize = 0;
-    for (extents.items) |ext| {
+    for (fileAgg.extents) |ext| {
         const got = try ro.get(io, ext.ref.cid, out[off .. off + ext.len]);
         if (got != ext.len) return error.InvalidLoadSize;
         off += ext.len;
@@ -303,11 +298,13 @@ pub fn readFile(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: R
 /// store as it is appended, so only entry metadata is buffered in memory.
 pub const Writer = @import("./writer.zig");
 pub const Iter = @import("./iterator.zig");
+pub const PathSpan = Iter.PathSpan;
 
 // Port consolidates all operations that read from or write to the real POSIX
 // filesystem (importPath, importFile, importDir, materialize). The individual
 // symbols are re-exported below for compatibility with existing call sites.
 pub const porting = @import("./porting.zig");
+pub const importStream = porting.importStream;
 pub const importPath = porting.importPath;
 pub const importFile = porting.importFile;
 pub const materialize = porting.materialize;

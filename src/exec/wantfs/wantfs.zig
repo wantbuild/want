@@ -60,10 +60,10 @@ pub const Executor = struct {
         defer entries.deinit(alloc);
         var byte_count: u64 = 0;
 
-        var it = try wantfs.Iter.init(alloc, io, ro, task.root);
+        var it = try wantfs.Iter.init(io, alloc, ro, task.root, .{});
         defer it.deinit();
 
-        while (try it.next()) |entry| {
+        while (try it.next(io)) |entry| {
             const p = entry.key.path;
             const new_path: []const u8 = if (std.mem.eql(u8, p, target))
                 ""

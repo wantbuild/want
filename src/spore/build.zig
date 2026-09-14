@@ -456,7 +456,7 @@ fn readFile(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, entries: []cons
 // wantfs.Iter, so each Entry carries its complete path. Paths are allocated
 // from `alloc` and freed by `freeEntries`.
 fn decodeEntries(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wantfs.Root) ![]wantfs.Entry {
-    var it = try wantfs.Iter.init(alloc, io, ro, root);
+    var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
     defer it.deinit();
 
     var out: std.ArrayList(wantfs.Entry) = .empty;
@@ -465,7 +465,7 @@ fn decodeEntries(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, root: want
         out.deinit(alloc);
     }
 
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         // The iterator reuses a single path buffer across entries, so each
         // entry's path must be copied to keep it valid after the iterator
         // advances.

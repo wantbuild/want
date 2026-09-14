@@ -50,7 +50,7 @@ pub const Executor = struct {
         const ro = jc.store.ro();
 
         // Read the binary from the wantfs root.
-        const binary = try wantfs.readFile(alloc, io, ro, task.init);
+        const binary = try wantfs.readFileAlloc(io, alloc, ro, task.init, "");
 
         // Create a rootfs directory within the job dir.
         try jc.job.dir.createDirPath(io, "rootfs");
@@ -93,7 +93,7 @@ pub const Executor = struct {
                     const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-in", sync_in_count);
                     sync_in_count += 1;
                     try sync_dirs.append(alloc, dir);
-                    try wantfs.materialize(io, ro, root, dir);
+                    try wantfs.materialize(io, alloc, ro, root, dir);
                     break :blk .{ .dst = m.dst, .src = .{ .seeded = @intCast(dir.handle) } };
                 },
                 .output => blk: {

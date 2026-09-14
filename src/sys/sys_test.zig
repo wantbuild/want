@@ -232,7 +232,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     // Materialize the captured output tree and verify the payload's file.
     var out_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer out_tmp.cleanup();
-    try wantfs.materialize(std.testing.io, rw.ro(), cspawn_result.outputs[0], out_tmp.dir);
+    try wantfs.materialize(std.testing.io, std.testing.allocator, rw.ro(), cspawn_result.outputs[0], out_tmp.dir);
 
     var out_buf: [64]u8 = undefined;
     const written = try out_tmp.dir.readFile(std.testing.io, "foo.txt", &out_buf);

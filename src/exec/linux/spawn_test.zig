@@ -119,7 +119,7 @@ test "spawn combinations" {
             .root = rootfs.dir,
             .mounts = scenario.mounts,
             .network = &.{},
-.fds = &.{ .closed, .closed, .closed },
+            .fds = &.{ .closed, .closed, .closed },
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);
@@ -299,7 +299,7 @@ test "wantfs materialize/importDir roundtrip" {
 
     var dst = std.testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();
-    try wantfs.materialize(io, mem.ro(), root, dst.dir);
+    try wantfs.materialize(io, alloc, mem.ro(), root, dst.dir);
 
     var buf: [64]u8 = undefined;
     const a = try dst.dir.readFile(io, "a.txt", &buf);
