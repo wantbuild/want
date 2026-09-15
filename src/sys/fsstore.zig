@@ -46,10 +46,27 @@ pub const FSStore = struct {
         const self: *FSStore = @ptrCast(@alignCast(ptr));
         const cid = stores.hash(data);
         const name = fileName(cid);
-        self.dir.writeFile(io, .{ .sub_path = name[0..], .data = data }) catch |err| {
-            if (err == error.PathAlreadyExists) return cid;
-            return err;
-        };
+
+        // Blobs are content-addressed and immutable, so an already-present
+        // blob of the expected size already holds exactly `data`; never
+        // rewrite it. `writeFile` would truncate the destination first,
+        // letting a concurrent reader observe a short or empty read of a blob
+        // it depends on. A size mismatch means a stale truncated blob (e.g.
+        // left by an interrupted writer), which the atomic write below heals.
+        if (self.dir.statFile(io, name[0..], .{})) |st| {
+            if (st.size == data.len) return cid;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+
+        // Create the blob out-of-place and atomically rename it, so a reader
+        // sees either the previous complete blob or the new one, never a
+        // partially-written file.
+        var af = try self.dir.createFileAtomic(io, name[0..], .{ .replace = true });
+        defer af.deinit(io);
+        try af.file.writeStreamingAll(io, data);
+        try af.replace(io);
         return cid;
     }
 
