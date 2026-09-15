@@ -57,6 +57,7 @@ pub const Job = struct {
     task: Task,
     input_store: stores.RO,
     dir: std.Io.Dir,
+    fqid: FQJobID,
     created_at: u64,
 
     children: std.ArrayList(Job) = .empty,
@@ -68,10 +69,11 @@ pub const Job = struct {
     log_readers: ?std.StringHashMapUnmanaged(*LogReader) = null,
     log_dir_created: bool = false,
 
-    pub fn init(system: *System, dir: std.Io.Dir, ro: stores.RO, task: Task, created_at: u64, limit: JobLimits) !Job {
+    pub fn init(system: *System, dir: std.Io.Dir, ro: stores.RO, task: Task, fqid: FQJobID, limit: JobLimits) !Job {
         try dir.writeFile(system.io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) });
         return .{
-            .created_at = created_at,
+            .fqid = fqid,
+            .created_at = fqid.created_at,
             .dir = dir,
             .input_store = ro,
             .limits = limit,
@@ -83,7 +85,7 @@ pub const Job = struct {
         };
     }
 
-    pub fn initDone(system: *System, dir: std.Io.Dir, limit: JobLimits) !Job {
+    pub fn initDone(system: *System, dir: std.Io.Dir, fqid: FQJobID, limit: JobLimits) !Job {
         const stat = try dir.stat(system.io);
         const created_at: u64 = @intCast(stat.ctime.toMilliseconds());
 
@@ -113,7 +115,7 @@ pub const Job = struct {
                         std.log.err("failed to load child job {s}", .{hex_name[0..]});
                         continue;
                     };
-                    const child_job = Job.initDone(system, child_dir, limit) catch |err| {
+                    const child_job = Job.initDone(system, child_dir, child_fqid, limit) catch |err| {
                         child_dir.close(system.io);
                         std.log.err("failed to init done child job {s}: {any}", .{ hex_name[0..], err });
                         continue;
@@ -124,6 +126,7 @@ pub const Job = struct {
         } else |_| {}
 
         return .{
+            .fqid = fqid,
             .created_at = created_at,
             .dir = dir,
             .input_store = undefined,

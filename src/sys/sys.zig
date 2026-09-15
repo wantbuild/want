@@ -5,6 +5,7 @@ const stores = @import("stores");
 const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
+const lmdb = @import("lmdb");
 
 const Job = @import("job.zig").Job;
 const Task = @import("job.zig").Task;
@@ -20,10 +21,10 @@ pub const System = struct {
     alloc: std.mem.Allocator = undefined,
     io: std.Io = undefined,
     runtime_dir: std.Io.Dir,
-    execs: exec.Executor = exec.Executor.init(),
+    execs: exec.Executor,
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,
-    cache: *exec.Cache,
+    lmdb_env: lmdb.Environment,
 
     root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
@@ -52,17 +53,16 @@ pub const System = struct {
         var db_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const db_path = try std.fmt.bufPrint(&db_path_buf, "{s}/want.db", .{path});
         db_path_buf[db_path.len] = 0;
-        const cache = try allocator.create(exec.Cache);
-        errdefer allocator.destroy(cache);
-        cache.* = try exec.Cache.init(@ptrCast(db_path.ptr));
 
+        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{});
+        const executor = exec.Executor.init(lmdb_env);
         var self = System{
-            .execs = .{ .cache = cache },
+            .execs = executor,
             .alloc = allocator,
             .io = io,
             .runtime_dir = runtime_dir,
             .fsstore = fsstore,
-            .cache = cache,
+            .lmdb_env = lmdb_env,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
@@ -102,8 +102,6 @@ pub const System = struct {
         self.ports.deinit();
         self.fsstore.deinit(self.io);
         self.alloc.destroy(self.fsstore);
-        self.cache.deinit();
-        self.alloc.destroy(self.cache);
     }
 
     pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {
@@ -199,7 +197,7 @@ pub const System = struct {
         }
 
         const root_job = try self.alloc.create(Job);
-        root_job.* = try Job.init(self, job_dir, ro, task, fqid.created_at, .{ .max_mem_bytes = 1024 * 1024 });
+        root_job.* = try Job.init(self, job_dir, ro, task, fqid, .{ .max_mem_bytes = 1024 * 1024 });
         errdefer root_job.deinit();
         if (parent == null) {
             try self.root_job_cache.put(fqid, root_job);
@@ -264,7 +262,7 @@ pub const System = struct {
         const root_job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(root_job);
 
-        root_job.* = try Job.initDone(self, sub_dir, .{ .max_mem_bytes = 1024 * 1024 });
+        root_job.* = try Job.initDone(self, sub_dir, id, .{ .max_mem_bytes = 1024 * 1024 });
         try self.root_job_cache.put(id, root_job);
         return root_job;
     }

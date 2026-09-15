@@ -1,8 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("../sys/root.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
+const lmdb = @import("lmdb");
 
 pub const linux = @import("linux/linux.zig");
 pub const wasm = @import("wasm/wasm.zig");
@@ -173,32 +175,88 @@ pub const Executor = struct {
     wantfs: Wantfs.Executor = .{},
 
     // cache is a handle to the persistent task cache opened by the System.
-    // It is optional (null when no cache is configured) and is not yet
-    // consulted by exec; the check/write wiring is a follow-up.
-    cache: ?*Cache = null,
+    // It is optional (null when no cache is configured). Ops matched by
+    // shouldCache consult it before executing and store their successful
+    // results in it afterwards.
+    cache: Cache,
 
-    pub fn init() Executor {
-        return .{};
+    pub fn init(lmdb_env: lmdb.Environment) Executor {
+        const cache = try Cache.init(lmdb_env);
+        return .{ .cache = cache };
     }
 
     pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
         const cid = task.op_name.ref.cid;
         for (op_routes) |r| {
-            if (r.cid == cid) {
-                const result = switch (r.kind) {
-                    .linux => self.linux.exec(jc, task),
-                    .wasm => self.wasm.exec(jc, task),
-                    .mvm => self.mvm.exec(jc, task),
-                    .download => self.download.exec(jc, task),
-                    .spore => self.spore.exec(jc, task),
-                    .wantfs => self.wantfs.exec(jc, task),
+            if (r.cid != cid) continue;
+
+            var op_buf: [128]u8 = undefined;
+            const op = opName(jc, task, &op_buf);
+
+            if (shouldCache(op)) {
+                const hit = self.cache.get(jc.io, task) catch |err| blk: {
+                    logCacheError("get", err);
+                    break :blk null;
                 };
-                return catchSystemError(jc, result);
+                if (hit) |entry| {
+                    logCacheHit(op, entry.fqid);
+                    return .{ .ok = entry.result };
+                }
             }
+
+            const result = switch (r.kind) {
+                .linux => self.linux.exec(jc, task),
+                .wasm => self.wasm.exec(jc, task),
+                .mvm => self.mvm.exec(jc, task),
+                .download => self.download.exec(jc, task),
+                .spore => self.spore.exec(jc, task),
+                .wantfs => self.wantfs.exec(jc, task),
+            };
+            const handled = try catchSystemError(jc, result);
+
+            // Cache store: only successful results are cached (the Cache
+            // contract), and only for ops matched by shouldCache. Best-effort:
+            // a failed write does not fail the job.
+            if (handled == .ok and shouldCache(op)) {
+                self.cache.put(jc.io, task, jc.job.fqid, handled.ok) catch |err| {
+                    logCacheError("put", err);
+                };
+            }
+            return handled;
         }
         return error.UnknownOp;
     }
 };
+
+// shouldCache reports whether results for op `op` should be cached. Only
+// download ops are cached for now: a download is a pure function of its
+// (urls, hash, algo) input and is content-verified, so replaying a cached
+// result is safe and skips the network fetch.
+pub fn shouldCache(op: []const u8) bool {
+    for (download.Executor.op_names) |name| {
+        if (std.mem.eql(u8, op, name)) return true;
+    }
+    return false;
+}
+
+// opName resolves the task's op name bytes into `buf`. Best-effort: an
+// unresolvable name yields the empty slice, which is never cacheable.
+fn opName(jc: *sys.JobCtx, task: sys.Task, buf: []u8) []const u8 {
+    const len = myc.readString(jc.io, jc.job.input_store, task.op_name, buf) catch 0;
+    return buf[0..len];
+}
+
+// logCacheHit logs the use of a cached value at info level. Routine
+// diagnostics; skipped in test builds like the per-job logs (see Job.logStart).
+fn logCacheHit(op: []const u8, fqid: sys.FQJobID) void {
+    if (comptime builtin.is_test) return;
+    const hex = fqid.toString();
+    std.log.info("cache hit: op={s} produced_by={s}", .{ op, hex[0..] });
+}
+
+fn logCacheError(kind: []const u8, err: anyerror) void {
+    std.log.warn("cache {s} failed: {s}", .{ kind, @errorName(err) });
+}
 
 test {
     _ = @import("wasm/wasm.zig");
@@ -209,4 +267,59 @@ test {
     _ = @import("spore/spore.zig");
     _ = @import("wantfs/wantfs.zig");
     _ = @import("cache.zig");
+}
+
+test "shouldCache matches only download ops" {
+    for (download.Executor.op_names) |name| {
+        try std.testing.expect(shouldCache(name));
+    }
+    for ([_][]const u8{
+        "",
+        "download",
+        "download.files",
+        "linux.exec",
+        "wasm.run",
+        "mvm.exec",
+        "spore.run",
+        "wantfs.pick",
+    }) |name| {
+        try std.testing.expect(!shouldCache(name));
+    }
+}
+
+test "executor returns a pre-seeded cached download result" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // The op is cacheable, but the task's input is inert: if the cache misses,
+    // execution fails the job instead of hitting the network, so the test
+    // stays hermetic either way.
+    const op_list = try zigcelium.marshal([]const u8, std.testing.io, wo, "download.file");
+    const input = try zigcelium.makeAnyValue([]const u8, std.testing.io, wo, @as([]const u8, "input"));
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    // Pre-seed the cache with a successful result for the task, as if a
+    // previous run had produced it.
+    const cached = try zigcelium.makeAnyValue([]const u8, std.testing.io, wo, @as([]const u8, "cached root"));
+    const seeded_fqid = sys.FQJobID{ .created_at = 1, .random = 2 };
+    try system.execs.cache.put(std.testing.io, task, seeded_fqid, cached);
+
+    const spawned = try system.spawn(rw.ro(), task);
+    const job = spawned[1];
+
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    // The cached value (not a fresh download) must be returned.
+    try std.testing.expectEqual(cached.ref.cid, got.ref.cid);
+    try std.testing.expectEqual(cached._type.ref.cid, got._type.ref.cid);
 }

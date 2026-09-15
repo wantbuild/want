@@ -7,9 +7,8 @@ const lmdb = @import("lmdb");
 
 // Cache is a persistent, task-keyed cache backed by LMDB. It maps a Task to
 // the product of the FQJobID that produced the entry and the successful
-// result AnyValue. Only successful runs are cached; the caller decides when
-// to read/write (the Executor holds a handle to a Cache but does not yet
-// consult it).
+// result AnyValue. Only successful runs are cached; the Executor consults it
+// for ops matched by shouldCache and stores their successful results.
 pub const Cache = struct {
     env: lmdb.Environment,
     lock: std.Io.Mutex = .init,
@@ -25,8 +24,7 @@ pub const Cache = struct {
     // it can be grown later via Environment.resize.
     const map_size = 1 << 30;
 
-    pub fn init(path: [*:0]const u8) !Cache {
-        const env = try lmdb.Environment.init(path, .{ .map_size = map_size });
+    pub fn init(env: lmdb.Environment) !Cache {
         return .{ .env = env };
     }
 
@@ -105,7 +103,8 @@ test "put/get round-trips an entry" {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try testCachePath(io, tmp.dir, &path_buf);
 
-    var cache = try Cache.init(path);
+    const env = try lmdb.Environment.init(path, .{});
+    var cache = try Cache.init(env);
     defer cache.deinit();
 
     const task = sys.Task{
@@ -132,7 +131,8 @@ test "get returns null for an absent task" {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try testCachePath(io, tmp.dir, &path_buf);
 
-    var cache = try Cache.init(path);
+    const env = try lmdb.Environment.init(path, .{});
+    var cache = try Cache.init(env);
     defer cache.deinit();
 
     const task = sys.Task{
@@ -158,13 +158,15 @@ test "entries persist across reopen" {
     const result = myc.AnyValue{ .ref = .{ .cid = 0xdddd }, ._type = .{ .ref = .{ .cid = 0xeeee }, .type2 = .AnyValue } };
 
     {
-        var cache = try Cache.init(path);
+        const env = try lmdb.Environment.init(path, .{});
+        var cache = try Cache.init(env);
         defer cache.deinit();
         try cache.put(io, task, fqid, result);
     }
 
     {
-        var cache = try Cache.init(path);
+        const env = try lmdb.Environment.init(path, .{});
+        var cache = try Cache.init(env);
         defer cache.deinit();
         const got = (try cache.get(io, task)).?;
         try std.testing.expectEqual(fqid, got.fqid);

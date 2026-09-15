@@ -79,7 +79,7 @@ test "basic wasm execution" {
     const empty_task = sys.Task{ .op_name = .{ .ref = .{ .cid = 0 }, .len = 0 }, .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque } } };
     try tmp.dir.createDirPath(std.testing.io, "job");
     const job_dir = try tmp.dir.openDir(std.testing.io, "job", .{ .iterate = true });
-    var root_job = try sys.Job.init(&system, job_dir, mem_store.ro(), empty_task, 0, .{ .max_mem_bytes = 1024 });
+    var root_job = try sys.Job.init(&system, job_dir, mem_store.ro(), empty_task, .{ .created_at = 0, .random = 0 }, .{ .max_mem_bytes = 1024 });
     defer root_job.deinit();
 
     var jc = sys.JobCtx{
