@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../../sys/root.zig");
+const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
@@ -91,6 +92,7 @@ pub const Executor = struct {
                 .{ "tree", "download.tree", TreeTask },
                 .{ "oci_image", "download.oci_image", OCIImageTask },
             },
+            exec_root.task_marshaller,
             alloc,
             jc.io,
             jc.store.ro(),

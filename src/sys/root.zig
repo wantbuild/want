@@ -38,11 +38,12 @@ pub fn UnmarshalTaskResult(comptime pairs: anytype) type {
 
 // unmarshalTask materializes task.op_name via myc.readString, compares it
 // against each pair's op_name, and on the first match unwraps task.input
-// via myc.unwrapAnyValue into the pair's type T, returning it tagged in a
-// UnmarshalTaskResult(pairs) union. If no pair matches, returns
-// error.UnknownOp.
+// (using `marshaller`, whose annotated_types must include the pair's type T)
+// into T, returning it tagged in a UnmarshalTaskResult(pairs) union. If no
+// pair matches, returns error.UnknownOp.
 pub fn unmarshalTask(
     comptime pairs: anytype,
+    comptime marshaller: zigcelium.Marshaller,
     allocator: std.mem.Allocator,
     io: std.Io,
     s: stores.RO,
@@ -55,7 +56,7 @@ pub fn unmarshalTask(
     inline for (pairs) |p| {
         if (std.mem.eql(u8, op_name, p[1])) {
             const T = p[2];
-            const v = try zigcelium.unwrapAnyValue(T, io, allocator, s, task.input);
+            const v = try marshaller.unwrapAnyValue(T, io, allocator, s, task.input);
             return @unionInit(UResult, p[0], v);
         }
     }

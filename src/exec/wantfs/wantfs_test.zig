@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../../sys/root.zig");
+const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
@@ -35,8 +36,8 @@ test "pick task round-trips" {
     const root = try w.flush();
 
     const task = wantfs_exec.PickTask{ .root = root, .path = "a" };
-    const av = try zmyc.makeAnyValue(wantfs_exec.PickTask, std.testing.io, store.wo(), task);
-    const got = try zmyc.unwrapAnyValue(wantfs_exec.PickTask, std.testing.io, aalloc, store.ro(), av);
+    const av = try exec_root.task_marshaller.makeAnyValue(wantfs_exec.PickTask, std.testing.io, store.wo(), task);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(wantfs_exec.PickTask, std.testing.io, aalloc, store.ro(), av);
     try std.testing.expectEqualStrings("a", got.path);
 }
 
@@ -104,7 +105,7 @@ fn freeTree(files: *std.array_list.Managed(TestFile)) void {
 fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root, path: []const u8) !wantfs.Root {
     const task = wantfs_exec.PickTask{ .root = root, .path = path };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "wantfs.pick");
-    const input = try zmyc.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
+    const input = try exec_root.task_marshaller.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
 
     const stask = sys.Task{
         .op_name = op_list,
@@ -181,7 +182,7 @@ test "wantfs.pick reports FileNotFound for a missing path" {
 
     const task = wantfs_exec.PickTask{ .root = root, .path = "does/not/exist" };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "wantfs.pick");
-    const input = try zmyc.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
+    const input = try exec_root.task_marshaller.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
     const spawned = try system.spawn(rw.ro(), stask);

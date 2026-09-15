@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../../sys/root.zig");
+const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
@@ -45,8 +46,8 @@ test "oci image task round-trips" {
         .algo = "sha256",
     };
 
-    const av = try zmyc.makeAnyValue(download.OCIImageTask, std.testing.io, store.wo(), image_task);
-    const got = try zmyc.unwrapAnyValue(download.OCIImageTask, std.testing.io, aalloc, store.ro(), av);
+    const av = try exec_root.task_marshaller.makeAnyValue(download.OCIImageTask, std.testing.io, store.wo(), image_task);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(download.OCIImageTask, std.testing.io, aalloc, store.ro(), av);
     try std.testing.expectEqualStrings(image_task.url, got.url);
     try std.testing.expectEqualStrings(image_task.repo, got.repo);
     try std.testing.expectEqualStrings("sha256", got.algo);
@@ -75,7 +76,7 @@ test "system spawns download.oci_image root job" {
     };
 
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.oci_image");
-    const input = try zmyc.makeAnyValue(download.OCIImageTask, std.testing.io, wo, image_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(download.OCIImageTask, std.testing.io, wo, image_task);
 
     const task = sys.Task{
         .op_name = op_list,
@@ -112,8 +113,8 @@ test "tree task round-trips" {
         .format = .tar,
     };
 
-    const av = try zmyc.makeAnyValue(download.TreeTask, std.testing.io, store.wo(), tree_task);
-    const got = try zmyc.unwrapAnyValue(download.TreeTask, std.testing.io, aalloc, store.ro(), av);
+    const av = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, store.wo(), tree_task);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(download.TreeTask, std.testing.io, aalloc, store.ro(), av);
     try std.testing.expectEqual(download.ArchiveFormat.tar, got.format);
 }
 
@@ -139,7 +140,7 @@ test "system spawns download.file root job" {
     };
 
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
-    const input = try zmyc.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
 
     const task = sys.Task{
         .op_name = op_list,
@@ -188,7 +189,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     };
 
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
-    const input = try zmyc.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
 
     const task = sys.Task{
         .op_name = op_list,
@@ -274,7 +275,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
         };
 
         const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.tree");
-        const input = try zmyc.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
+        const input = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
 
         const task = sys.Task{
             .op_name = op_list,
@@ -328,7 +329,7 @@ test "download.oci_image pulls a container image from a mock registry" {
     };
 
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.oci_image");
-    const input = try zmyc.makeAnyValue(download.OCIImageTask, std.testing.io, wo, image_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(download.OCIImageTask, std.testing.io, wo, image_task);
 
     const task = sys.Task{
         .op_name = op_list,

@@ -6,6 +6,7 @@ const stores = @import("stores");
 const wantfs = @import("wantfs");
 const linux = @import("../exec/linux/linux.zig");
 const zmyc = @import("zigcelium");
+const exec_root = @import("../exec/root.zig");
 
 test "system spawns mvm.identity task and awaits result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -85,7 +86,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
 
     // Marshal the task.
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
-    const input = try zmyc.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -154,7 +155,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     };
 
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
-    const input = try zmyc.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -209,7 +210,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     };
 
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
-    const input = try zmyc.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,
@@ -278,7 +279,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     };
 
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
-    const input = try zmyc.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
         .op_name = op_list,

@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../../sys/root.zig");
+const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
@@ -67,6 +68,7 @@ pub const Executor = struct {
 
         const taskUnion = try sys.unmarshalTask(
             .{.{ "apply", "mvm.apply", ApplyTask }},
+            exec_root.task_marshaller,
             alloc,
             jc.io,
             jc.store.ro(),
@@ -234,7 +236,7 @@ pub fn spawn(
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
-        .input = try zigcelium.makeAnyValue(ApplyTask, io, wo, x),
+        .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);
 }
@@ -265,8 +267,8 @@ test "mvm.apply Task marshals and unmarshals" {
     const main = try makeProcValueAt(std.testing.io, store.wo(), in_av._type, out_av._type, prog);
 
     const task = ApplyTask{ .main = main, .input = in_av };
-    const av = try zigcelium.makeAnyValue(ApplyTask, std.testing.io, store.wo(), task);
-    const got = try zigcelium.unwrapAnyValue(ApplyTask, std.testing.io, alloc, store.ro(), av);
+    const av = try exec_root.task_marshaller.makeAnyValue(ApplyTask, std.testing.io, store.wo(), task);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(ApplyTask, std.testing.io, alloc, store.ro(), av);
 
     try std.testing.expectEqual(main.ref.cid, got.main.ref.cid);
     try std.testing.expectEqual(myc.TypeCode.PROC, got.main._type.type2.code);
@@ -321,7 +323,7 @@ test "mvm.apply interact spawns and awaits a sys task" {
     const apply_task = ApplyTask{ .main = main, .input = in_av };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.apply"),
-        .input = try zigcelium.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
+        .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
     };
 
     const spawned = try system.spawn(rw.ro(), stask);
@@ -401,7 +403,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     const apply_task = ApplyTask{ .main = main, .input = in_av };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.apply"),
-        .input = try zigcelium.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
+        .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
     };
 
     const spawned = try system.spawn(rw.ro(), stask);

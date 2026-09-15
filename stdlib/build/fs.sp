@@ -31,7 +31,7 @@
 /// becomes the new root.
 (def pick \{ctx : Ctx, root : FS, path : String} FS {
     (spawn ctx "wantfs.pick"
-        (uncraft (mkPickTask root path)))
+        (mkPickTask root path))
 })
 
 /// fileAt picks the single file at path out of an FS, returning it as a flat

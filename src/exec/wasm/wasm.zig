@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../../sys/root.zig");
+const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
@@ -11,11 +12,11 @@ pub const Task = struct {
     input: myc.AnyValue,
 
     pub fn toAnyValue(self: Task, io: std.Io, s: stores.WO) !myc.AnyValue {
-        return zigcelium.makeAnyValue(Task, io, s, self);
+        return exec_root.task_marshaller.makeAnyValue(Task, io, s, self);
     }
 
     pub fn fromAnyValue(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, val: myc.AnyValue) !Task {
-        return zigcelium.unwrapAnyValue(Task, io, alloc, ro, val);
+        return exec_root.task_marshaller.unwrapAnyValue(Task, io, alloc, ro, val);
     }
 };
 

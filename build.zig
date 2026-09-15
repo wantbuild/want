@@ -60,6 +60,10 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigcelium", .module = zigcelium_mod },
         },
     });
+    // myccanon owns the canonical Struct/TaggedUnion (TypeInfo) definitions and
+    // zigcelium's annotated-type path consumes them; allow the cyclical import
+    // (Zig permits cyclical module imports).
+    zigcelium_mod.addImport("myccanon", myccanon_mod);
     const mvm_mod = b.addModule("mvm", .{
         .root_source_file = b.path("src/mvm/root.zig"),
         .target = target,
@@ -364,6 +368,7 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "stores", .module = stores_mod },
                 .{ .name = "mycelium", .module = mycelium_mod },
                 .{ .name = "zigcelium", .module = zigcelium_mod },
+                .{ .name = "myccanon", .module = myccanon_mod },
                 .{ .name = "wantfs", .module = wantfs_mod },
             },
         }),

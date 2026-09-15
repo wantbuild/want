@@ -206,6 +206,41 @@ pub fn Product(comptime _fields: []const type) type {
     };
 }
 
+/// Distinct pairs a value with a mycelium Distinct descriptor. `base` is the
+/// value type stored inline; `mark_fn` supplies the mark AnyValue at runtime.
+/// The mark is not stored in the value itself: it is rebuilt
+/// (deterministically, hence content-addressed) whenever the descriptor is
+/// materialized by `mtype` or `sync`.
+pub fn Distinct(comptime base: type, comptime mark_fn: *const fn (std.Io, stores.WO) anyerror!AnyValue) type {
+    checkIsValue(base);
+    return packed struct {
+        inner: base,
+
+        pub const is_distinct = true;
+        pub const mark = mark_fn;
+        pub const base_elem = base;
+
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .distinct = types.Distinct{
+                .base = try anyTypeOf(base, io, s),
+                .mark = try mark_fn(io, s),
+            } };
+        }
+
+        pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+            try sync_value(base, io, alloc, src, dst, self.inner);
+            // The mark is derived from comptime type information and is
+            // content-addressed, so rebuilding it into `dst` matches whatever
+            // the source store held.
+            _ = try mark_fn(io, dst);
+        }
+
+        pub fn isValue() isValuePrivate {
+            return .{};
+        }
+    };
+}
+
 pub fn List(comptime T: type) type {
     checkIsValue(T);
     return packed struct {

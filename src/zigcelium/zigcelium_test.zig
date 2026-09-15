@@ -1,7 +1,17 @@
 const std = @import("std");
 const stores = @import("stores");
 const mycelium = @import("mycelium");
-const zigcelium = @import("zigcelium.zig");
+const zigcelium = @import("zigcelium");
+const myccanon = @import("myccanon");
+
+const PlainMarshaller: zigcelium.Marshaller = .{};
+const AnnotatedMarshaller: zigcelium.Marshaller = .{ .annotated_types = &.{
+    PackedPair,
+    PlainStruct,
+    StructWithUnion,
+    Choice,
+    StringOrInt,
+} };
 
 const PackedPair = packed struct {
     a: u8,
@@ -409,4 +419,108 @@ test "Ctx caches descriptors and makeAnyValueCtx roundtrips" {
 
     // The derived descriptor blob is posted to the Ctx's store.
     try expectExists(mem.ro(), av1._type.ref.cid);
+}
+
+test "Marshaller annotated_types maps listed structs and tagged unions to Distinct" {
+    comptime {
+        // The default mapping is unchanged: Product for structs, Sum for unions.
+        comptimeExpect(PlainMarshaller.typeOfMarshal(PlainStruct) == mycelium.Product(&.{ u8, u16, u32 }));
+        comptimeExpect(!@hasDecl(PlainMarshaller.typeOfMarshal(PlainStruct), "is_distinct"));
+
+        // Listed structs and tagged unions become values.Distinct.
+        comptimeExpect(@hasDecl(AnnotatedMarshaller.typeOfMarshal(PlainStruct), "is_distinct"));
+        comptimeExpect(@hasDecl(AnnotatedMarshaller.typeOfMarshal(Choice), "is_distinct"));
+
+        // Unlisted structs and unions stay plain.
+        comptimeExpect(!@hasDecl(AnnotatedMarshaller.typeOfMarshal(?PlainStruct), "is_distinct"));
+
+        // Scalars are unaffected.
+        comptimeExpectSameType(AnnotatedMarshaller.typeOfMarshal(u8), u8);
+        comptimeExpectSameType(AnnotatedMarshaller.typeOfMarshal(?u8), mycelium.Sum(&.{ void, u8 }));
+
+        // Annotation is top-level only: nested field types keep their plain
+        // Product/Sum mappings, so an annotated Struct's base Product matches
+        // the spore side's declared (plain) field types.
+        comptimeExpect(!@hasDecl(AnnotatedMarshaller.typeOfMarshal([]const PlainStruct).elem, "is_distinct"));
+        const AnnotatedStructWithUnion = AnnotatedMarshaller.typeOfMarshal(StructWithUnion);
+        const base_fields = @field(AnnotatedStructWithUnion, "base_elem").fields;
+        comptimeExpect(!@hasDecl(base_fields[0], "is_distinct"));
+    }
+}
+
+test "annotation guard keeps TypeInfo and FieldInfo as plain Products" {
+    comptime {
+        const m: zigcelium.Marshaller = .{ .annotated_types = &.{ myccanon.TypeInfo, myccanon.FieldInfo } };
+        comptimeExpect(!@hasDecl(m.typeOfMarshal(myccanon.TypeInfo), "is_distinct"));
+        comptimeExpect(!@hasDecl(m.typeOfMarshal(myccanon.FieldInfo), "is_distinct"));
+    }
+}
+
+fn annotatedRoundtrip(comptime T: type, value: T) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+
+    const marshaled = try AnnotatedMarshaller.marshal(T, std.testing.io, rw.wo(), value);
+    const unmarshaled = try AnnotatedMarshaller.unmarshal(T, allocator, std.testing.io, rw.ro(), marshaled);
+    try std.testing.expectEqualDeep(value, unmarshaled);
+}
+
+test "annotated struct and tagged union roundtrip" {
+    try annotatedRoundtrip(PackedPair, .{ .a = 0xA1, .b = 0x2233 });
+    try annotatedRoundtrip(PlainStruct, .{ .a = 1, .b = 2, .c = 3 });
+    try annotatedRoundtrip(StructWithUnion, .{ .x = .{ .large = 0xBEEF }, .y = 0xCAFE });
+    try annotatedRoundtrip(Choice, .{ .small = 0x2A });
+    try annotatedRoundtrip(Choice, .{ .pair = .{ .a = 0x44, .b = 0x7788 } });
+    try annotatedRoundtrip(StringOrInt, .{ .text = "hello" });
+    try annotatedRoundtrip([]const PlainStruct, &.{
+        .{ .a = 1, .b = 2, .c = 3 },
+        .{ .a = 4, .b = 5, .c = 6 },
+    });
+    try annotatedRoundtrip(?PlainStruct, null);
+    try annotatedRoundtrip(?PlainStruct, .{ .a = 7, .b = 8, .c = 9 });
+}
+
+test "annotated makeAnyValue produces myccanon Structs and TaggedUnions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+
+    const value = PlainStruct{ .a = 1, .b = 2, .c = 3 };
+    const av = try AnnotatedMarshaller.makeAnyValue(PlainStruct, std.testing.io, mem.wo(), value);
+    try std.testing.expectEqual(mycelium.TypeCode.DISTINCT, av._type.type2.code);
+
+    const d = try mycelium.load(mycelium.DistinctType, std.testing.io, mem.ro(), .{ .cid = av._type.ref.cid });
+    try std.testing.expect(try myccanon.isStruct(d));
+    try std.testing.expect(!try myccanon.isTaggedUnion(d));
+
+    const info = try myccanon.getTypeInfo(std.testing.io, allocator, mem.ro(), d);
+    defer myccanon.freeTypeInfo(allocator, info);
+    try std.testing.expectEqual(@as(usize, 3), info.fields.len);
+    try std.testing.expectEqualStrings("a", info.fields[0].name);
+    try std.testing.expectEqualStrings("b", info.fields[1].name);
+    try std.testing.expectEqualStrings("c", info.fields[2].name);
+
+    const got = try AnnotatedMarshaller.unwrapAnyValue(PlainStruct, std.testing.io, allocator, mem.ro(), av);
+    try std.testing.expectEqualDeep(value, got);
+
+    const avu = try AnnotatedMarshaller.makeAnyValue(Choice, std.testing.io, mem.wo(), .{ .large = 0xBEEF });
+    try std.testing.expectEqual(mycelium.TypeCode.DISTINCT, avu._type.type2.code);
+    const du = try mycelium.load(mycelium.DistinctType, std.testing.io, mem.ro(), .{ .cid = avu._type.ref.cid });
+    try std.testing.expect(try myccanon.isTaggedUnion(du));
+    try std.testing.expect(!try myccanon.isStruct(du));
+
+    const infou = try myccanon.getTypeInfo(std.testing.io, allocator, mem.ro(), du);
+    defer myccanon.freeTypeInfo(allocator, infou);
+    try std.testing.expectEqual(@as(usize, 3), infou.fields.len);
+    try std.testing.expectEqualStrings("small", infou.fields[0].name);
+    try std.testing.expectEqualStrings("large", infou.fields[1].name);
+    try std.testing.expectEqualStrings("pair", infou.fields[2].name);
 }

@@ -74,6 +74,7 @@ pub const Lazy = values.Lazy;
 pub const Proc = values.Proc;
 pub const Port = values.Port;
 pub const Product = values.Product;
+pub const Distinct = values.Distinct;
 pub const AnyProg = values.AnyProg;
 pub const AnyType = values.AnyType;
 pub const AnyValue = values.AnyValue;

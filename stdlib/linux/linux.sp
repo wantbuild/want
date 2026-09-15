@@ -145,10 +145,11 @@
 
 /// run spawns the container described by cspec through the linux executor,
 /// returning the CSpawnResult (exit code plus captured outputs). The spec is
-/// UNCRAFTed to its base Product before the port operation: the host
-/// unmarshals the plain CSpawnTask shape.
+/// sent as its annotated Struct: the host unwraps the matching CSpawnTask
+/// Struct (its base Product is the same plain Product the spec would uncraft
+/// to).
 (def run \{ctx : build.Ctx, cspec : CSpec} CSpawnResult {
-    (build.spawn ctx "linux.cspawn" (uncraft cspec))
+    (build.spawn ctx "linux.cspawn" cspec)
 })
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

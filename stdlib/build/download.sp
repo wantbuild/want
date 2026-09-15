@@ -10,9 +10,10 @@
 }))
 
 /// downloadFile fetches a file from one of `task.urls` (verified against
-/// `task.hash`) and returns it as an FS.
+/// `task.hash`) and returns it as an FS. The task is sent as an annotated
+/// Struct so the host can address its fields by name.
 (def downloadFile \{ctx : Ctx, task : FileTask} FS {
-    (spawn ctx "download.file" (uncraft task))
+    (spawn ctx "download.file" task)
 })
 
 /// TreeTask is the input to the download.tree operator: a set of URLs to try
@@ -29,7 +30,7 @@
 /// downloadTree fetches an archive from one of the URLs (verified against
 /// the hash), expands it into a wantfs tree, and returns the resulting FS.
 (def downloadTree \{ctx : Ctx, task : TreeTask} FS {
-    (spawn ctx "download.tree" (uncraft task))
+    (spawn ctx "download.tree" task)
 })
 
 /// OCIImageTask pulls a container image from a registry and writes it into a
@@ -46,5 +47,5 @@
 /// downloadOciImage pulls the OCI image described by the task and returns it
 /// as a read-only OCI layout FS.
 (def downloadOciImage \{ctx : Ctx, task : OCIImageTask} FS {
-    (spawn ctx "download.oci_image" (uncraft task))
+    (spawn ctx "download.oci_image" task)
 })

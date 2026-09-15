@@ -14,6 +14,22 @@ pub const spore = @import("spore/spore.zig");
 pub const wantfs = @import("wantfs/wantfs.zig");
 pub const Cache = @import("cache.zig").Cache;
 
+/// task_marshaller is the single Marshaller used to marshal and unmarshal
+/// every executor's Task input. Its `annotated_types` list makes each task
+/// input's top-level struct/union a myccanon Struct/TaggedUnion, so a spore
+/// program can address the task's fields by name. The sys.Task envelope
+/// itself stays a plain Product.
+pub const task_marshaller: zigcelium.Marshaller = .{ .annotated_types = &.{
+    linux.CSpawnTask,
+    wasm.Task,
+    mvm.ApplyTask,
+    spore.Task,
+    download.FileTask,
+    download.TreeTask,
+    download.OCIImageTask,
+    wantfs.PickTask,
+} };
+
 const Linux = linux;
 const Wasm = wasm;
 const Mvm = mvm;

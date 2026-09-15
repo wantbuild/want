@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("../../sys/root.zig");
+const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const wantfs = @import("wantfs");
@@ -35,6 +36,7 @@ pub const Executor = struct {
 
         const taskUnion = try sys.unmarshalTask(
             .{.{ "cspawn", "linux.cspawn", CSpawnTask }},
+            exec_root.task_marshaller,
             alloc,
             jc.io,
             jc.store.ro(),
@@ -277,7 +279,7 @@ pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struc
     const wo = s.wo();
     const task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, "linux.cspawn"),
-        .input = try zigcelium.makeAnyValue(CSpawnTask, io, wo, x),
+        .input = try exec_root.task_marshaller.makeAnyValue(CSpawnTask, io, wo, x),
     };
     return try bsys.spawn(s.ro(), task);
 }
