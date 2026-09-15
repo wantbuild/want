@@ -449,6 +449,43 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(zigcelium_step);
     test_step.dependOn(wantfs_step);
     test_step.dependOn(want_step);
+
+    // `check` is the step ZLS's build-on-save runs (`zig build check`). It
+    // compiles every first-party module and executable but never installs
+    // anything: each artifact below duplicates an installed or tested one and
+    // is deliberately kept out of `b.installArtifact`, so the compiler stops
+    // after semantic analysis instead of emitting a binary. This mirrors the
+    // ZLS build-on-save guide and keeps the step fast.
+    const check_step = b.step("check", "Check that the project compiles");
+
+    // `cmd` is the installed entry point; check only that it compiles.
+    const exe_check = b.addExecutable(.{
+        .name = "want",
+        .root_module = cmd_mod,
+    });
+    exe_check.step.dependOn(&embedded_bins.step);
+    check_step.dependOn(&exe_check.step);
+
+    // The executables do not compile `test` blocks, so duplicate every test
+    // artifact to type-check those too. `addTest` with no matching
+    // `addRunArtifact` only compiles; it never runs the tests.
+    const check_tests = [_]*std.Build.Step.Compile{
+        b.addTest(.{ .root_module = stores_tests.root_module }),
+        b.addTest(.{ .root_module = mycelium_tests.root_module }),
+        b.addTest(.{ .root_module = mvm_tests.root_module }),
+        b.addTest(.{ .root_module = spore_tests.root_module }),
+        b.addTest(.{ .root_module = zigcelium_tests.root_module }),
+        b.addTest(.{ .root_module = wantfs_tests.root_module }),
+        b.addTest(.{ .root_module = mod_tests.root_module }),
+        b.addTest(.{ .root_module = want_tests.root_module }),
+        b.addTest(.{ .root_module = exe_tests.root_module }),
+    };
+    for (check_tests) |check_test| {
+        // Several tests `@embedFile` the generated shim/payload/want-init
+        // binaries, so make sure `embedded_bins` has produced them first.
+        check_test.step.dependOn(&embedded_bins.step);
+        check_step.dependOn(&check_test.step);
+    }
 }
 
 const FileEntry = struct {
