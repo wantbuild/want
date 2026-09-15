@@ -272,3 +272,51 @@ fn buildExpectCleanTest(builder: *spore.Builder, store: *stores.Mem, path: []con
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     return mod;
 }
+
+test "builder evalScript evaluates the last expression" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var builder = spore.Builder.init(allocator, &.{});
+    defer builder.deinit();
+
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "(def f \\{} B8 {7})\n(f)\n");
+    try std.testing.expectEqual(@as(u8, 7), v);
+}
+
+test "builder evalScript resolves stdlib imports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var builder = spore.Builder.init(allocator, &.{});
+    defer builder.deinit();
+
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "(import \"bits\")\n(def f \\{} bits.B8 {9})\n(f)\n");
+    try std.testing.expectEqual(@as(u8, 9), v);
+}
+
+test "builder evalScript unmarshals a trailing list literal" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var builder = spore.Builder.init(allocator, &.{});
+    defer builder.deinit();
+
+    const strs = try builder.evalScript([]const []const u8, std.testing.io, allocator, store.wo(), "[\"a\", \"b\", \"c\"]\n");
+    try std.testing.expectEqual(@as(usize, 3), strs.len);
+    try std.testing.expectEqualStrings("a", strs[0]);
+    try std.testing.expectEqualStrings("b", strs[1]);
+    try std.testing.expectEqualStrings("c", strs[2]);
+}

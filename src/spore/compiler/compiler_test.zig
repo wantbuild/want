@@ -29,6 +29,20 @@ fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const 
     return compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], diags);
 }
 
+/// evalScript compiles `source` as a single-file script and evaluates its last
+/// expression, unmarshalling the result into the Zig type `T`.
+fn evalScript(store: *stores.Mem, diags: *spore.Diagnostics, comptime T: type, source: []const u8) !T {
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const file = spore.File{ .name = "a.sp", .contents = source };
+    const av = try compiler.compileScript(T, std.testing.io, store.wo(), store.ro(), file, diags);
+    if (diags.count() > 0) return error.CompileFailed;
+    const MT = zmyc.typeOfMarshal(T);
+    const lazy = try zmyc.unwrapAnyValue(myc.Lazy(MT), std.testing.io, std.testing.allocator, store.ro(), av);
+    const result = try mvm.doEval(MT, std.testing.io, std.testing.allocator, store.ro(), store.wo(), lazy);
+    return zmyc.unmarshal(T, std.testing.allocator, std.testing.io, store.ro(), result);
+}
+
 /// compileFiles compiles a multi-file package, writing diagnostics into
 /// `diags` (owned by the caller, which must keep the `store` alive).
 fn compileFiles(store: *stores.Mem, diags: *spore.Diagnostics, files: []const spore.File) !spore.Module {
@@ -2479,4 +2493,81 @@ test "structs and tagged unions resolve from a foreign module" {
     // Everything compiles except the unknown field, which is recorded as a
     // diagnostic and does not abort the compile.
     try std.testing.expectEqual(@as(usize, 1), diags.count());
+}
+
+test "compileScript evaluates the last expression with a def" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+
+    const v = try evalScript(&store, &diags, u8, "(def f \\{} B8 {7})\n(f)\n");
+    try std.testing.expectEqual(@as(u8, 7), v);
+}
+
+test "compileScript evaluates a trailing literal" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+
+    const v = try evalScript(&store, &diags, u8, "42\n");
+    try std.testing.expectEqual(@as(u8, 42), v);
+}
+
+test "compileScript records diagnostics for a bad final expression" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const file = spore.File{ .name = "a.sp", .contents = "(def f \\{} B8 {missing})\n(f)\n" };
+    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    try std.testing.expect(diags.count() > 0);
+}
+
+test "compileScript requires a trailing expression" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const file = spore.File{ .name = "a.sp", .contents = "(def f \\{} B8 {1})\n" };
+    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    try std.testing.expect(diags.count() > 0);
+}
+
+test "compileScript evaluates a trailing list literal" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+
+    const strs = try evalScript(&store, &diags, []const []const u8, "[\"a\", \"b\", \"c\"]\n");
+    defer {
+        for (strs) |s| std.testing.allocator.free(s);
+        std.testing.allocator.free(strs);
+    }
+    try std.testing.expectEqual(@as(usize, 3), strs.len);
+    try std.testing.expectEqualStrings("a", strs[0]);
+    try std.testing.expectEqualStrings("b", strs[1]);
+    try std.testing.expectEqualStrings("c", strs[2]);
+}
+
+test "compileScript evaluates a trailing table literal" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+
+    const Pair = struct { a: []const u8, b: []const u8 };
+    const p = try evalScript(&store, &diags, Pair, "{0: \"x\", 1: \"y\"}\n");
+    defer std.testing.allocator.free(p.a);
+    defer std.testing.allocator.free(p.b);
+    try std.testing.expectEqualStrings("x", p.a);
+    try std.testing.expectEqualStrings("y", p.b);
 }

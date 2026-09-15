@@ -1,6 +1,9 @@
 const std = @import("std");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
+const myc = @import("mycelium");
+const zmyc = @import("zigcelium");
+const mvm = @import("mvm");
 const compiler = @import("compiler/compiler.zig");
 const spore = @import("root.zig");
 
@@ -216,6 +219,57 @@ pub const Builder = struct {
     // Procs (populating `tests`) ready for a test runner.
     pub fn build_test(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
         return self.buildPath(io, ro, wo, path, diags, true);
+    }
+
+    // evalScript compiles `script` as a single-file script and evaluates its
+    // last top-level expression, returning the result unmarshalled into the Zig
+    // type `T`. `T`'s marshaled mycelium type is passed to the compiler as the
+    // expected result type, so context-typed literals (lists, tables, structs)
+    // infer correctly. Imports are resolved from the Builder's sources and the
+    // standard library; the script and its dependencies are compiled and run in
+    // a private in-memory store, while the mycelium result (and its referenced
+    // blobs) are copied into `dst` before returning.
+    pub fn evalScript(self: *Self, comptime T: type, io: std.Io, alloc: std.mem.Allocator, dst: stores.WO, script: []const u8) !T {
+        var store = stores.Mem.init(alloc);
+        defer store.deinit();
+        const ro = store.ro();
+        const wo = store.wo();
+
+        var diags = Diagnostics.init(alloc);
+        defer diags.deinit();
+
+        // A fresh Builder over the same sources, so every module it compiles
+        // is posted into `store`. A module cached on `self` could reference
+        // blobs that exist only in another store.
+        var deps = Builder.init(alloc, self.srcs);
+        defer deps.deinit();
+
+        const file = File{ .name = "", .contents = script };
+
+        var comp = Compiler.init(alloc, preamble, deps.moduleImporter());
+        defer comp.deinit();
+
+        // Build every imported package into `store` first, so imports resolve
+        // as pure lookups during the script compile.
+        const files = [_]File{file};
+        const imports = try comp.scanImports(alloc, files[0..]);
+        defer freeImportSlice(alloc, imports);
+        for (imports) |dep| {
+            _ = try deps.buildPath(io, ro, wo, dep, &diags, false);
+        }
+
+        const av = try comp.compileScript(T, io, wo, ro, file, &diags);
+        if (diags.count() > 0) return error.CompileFailed;
+
+        // The compiler returns Lazy[MT], where MT is T's marshaled mycelium
+        // type. Unwrap it, run it on the mvm, sync the mycelium result into
+        // `dst` (so its referenced blobs outlive this call), then unmarshal it
+        // back into a Zig T.
+        const MT = zmyc.typeOfMarshal(T);
+        const lazy = try zmyc.unwrapAnyValue(myc.Lazy(MT), io, alloc, ro, av);
+        const result = try mvm.doEval(MT, io, alloc, ro, wo, lazy);
+        try zmyc.sync(MT, io, alloc, ro, dst, result);
+        return try zmyc.unmarshal(T, alloc, io, ro, result);
     }
 
     // moduleImporter returns the single ModuleImporter callback, which looks

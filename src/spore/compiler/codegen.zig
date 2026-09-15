@@ -690,54 +690,35 @@ pub fn checksParamsProduct(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *co
     return .{ .Product = fields };
 }
 
-/// buildLambdaCheckContext reconstructs the static shapes a compiled lambda's
-/// program walks against, matching how compileLambdaN FIELD-binds params. The
-/// `self` field is left null; callers set it only when the body recurses.
-pub fn buildLambdaCheckContext(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *const FileScope, asts: *const AstIndex, comptime n: usize, params: []const ast_mod.AST.Pair, closure: bool, captures: []const Capture, check_alloc: std.mem.Allocator) !vm.Checks.Context {
-    var ctx: vm.Checks.Context = .{
-        .io = io,
-        .ro = gen.ro,
-    };
-
-    // data: the program's constants product (empty product when none).
-    ctx.data = .{ .Product = &.{} };
-    if (gen.consts.items.len > 0) {
-        const fields = try check_alloc.alloc(vm.Checks.Type, gen.consts.items.len);
-        for (gen.consts.items, 0..) |c, k| {
-            fields[k] = try vm.Checks.typeFromAnyType(check_alloc, io, gen.ro, c.ty);
-        }
-        ctx.data = .{ .Product = fields };
-    }
-
-    // input: the declared input shape.
+/// lambdaCheckInput is the static input shape a compiled lambda's program is
+/// checked against, matching how compileLambdaN FIELD-binds params. It mirrors
+/// the declared-input rules: a proc's input is In itself (the single parameter
+/// cell for one parameter, the parameter product otherwise); a closure's input
+/// is Product[Ctx, In] with the captures product as field 0.
+pub fn lambdaCheckInput(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *const FileScope, asts: *const AstIndex, comptime n: usize, params: []const ast_mod.AST.Pair, closure: bool, captures: []const Capture, check_alloc: std.mem.Allocator) !vm.Checks.Type {
     const in_ty = try checksParamsProduct(io, wo, gen, file_scope, asts, params, check_alloc);
     if (!closure) {
         // A proc's input is In itself. With a single parameter no FIELD bind
         // is emitted: the input node IS the parameter.
         if (n == 1) {
-            ctx.input = try checksParamType(io, wo, gen, file_scope, asts, params[0], check_alloc);
-        } else {
-            ctx.input = in_ty;
+            return try checksParamType(io, wo, gen, file_scope, asts, params[0], check_alloc);
         }
-    } else {
-        // A closure's input is Product[Ctx, In]: the captures product is
-        // field 0, the parameters product is field 1.
-        const in_ctx = try check_alloc.alloc(vm.Checks.Type, 2);
-        in_ctx[0] = .{ .Product = &.{} };
-        if (captures.len > 0) {
-            const ctx_fields = try check_alloc.alloc(vm.Checks.Type, captures.len);
-            for (captures, 0..) |cap, k| ctx_fields[k] = checksCodeType(io, wo, gen, check_alloc, cap.code);
-            in_ctx[0] = .{ .Product = ctx_fields };
-        }
-        in_ctx[1] = if (n == 1)
-            try checksParamType(io, wo, gen, file_scope, asts, params[0], check_alloc)
-        else
-            in_ty;
-        ctx.input = .{ .Product = in_ctx };
+        return in_ty;
     }
-
-    ctx.self = null;
-    return ctx;
+    // A closure's input is Product[Ctx, In]: the captures product is
+    // field 0, the parameters product is field 1.
+    const in_ctx = try check_alloc.alloc(vm.Checks.Type, 2);
+    in_ctx[0] = .{ .Product = &.{} };
+    if (captures.len > 0) {
+        const ctx_fields = try check_alloc.alloc(vm.Checks.Type, captures.len);
+        for (captures, 0..) |cap, k| ctx_fields[k] = checksCodeType(io, wo, gen, check_alloc, cap.code);
+        in_ctx[0] = .{ .Product = ctx_fields };
+    }
+    in_ctx[1] = if (n == 1)
+        try checksParamType(io, wo, gen, file_scope, asts, params[0], check_alloc)
+    else
+        in_ty;
+    return .{ .Product = in_ctx };
 }
 
 /// lambdaSelfType is a recursion's SELF cell type: the lambda's own
@@ -765,16 +746,129 @@ pub fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, data: myc.A
     return vm.Prog{ .data = data, .nodes = nodes };
 }
 
-/// bodyEmitsSelf reports whether the emitted program references SELF, i.e. a
-/// recursion whose apply context the analyzer must supply.
-pub fn bodyEmitsSelf(prog: vm.Prog) bool {
-    for (prog.nodes) |node| {
-        switch (node) {
-            .i0 => |inst| if (inst.class == .SPECIAL and inst.payload.special == .SELF) return true,
-            else => {},
+/// emitBodyProgram compiles a sequence of body expressions into a flushed,
+/// validated AnyProg. The last expression is the program's result and is
+/// checked against `expected`; earlier expressions are statements with no
+/// expected type. A failed expression is recorded in `diags` and skipped so
+/// later expressions still compile. The program's constants product is built
+/// after the body compiles, then the program is walked by mvm's static
+/// analyzer against `check_input`/`check_self`. `diag_beg`/`diag_end` locate
+/// an internal-checker diagnostic.
+pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body_nodes: []const ast_mod.AST, expected: ?myc.dyn.Type, check_input: vm.Checks.Type, check_self: ?vm.Checks.Type, check_alloc: std.mem.Allocator, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+    if (body_nodes.len == 0) return error.EmptyLambdaBody;
+    var last: ?Code = null;
+    for (body_nodes, 0..) |expr, i| {
+        // The last expression is the body's result and is checked against
+        // the declared return type; earlier expressions are statements with
+        // no expected type.
+        const expr_expected: ?myc.dyn.Type = if (i == body_nodes.len - 1) expected else null;
+        const res = compileAST(io, wo, gen, scope, diags, expr, expr_expected);
+        if (res) |code| {
+            last = code;
+        } else |e| {
+            // Record and skip this expression, then keep compiling the rest
+            // of the body so a single body reports every independent error.
+            try errors.recordErr(diags, e, expr.beg, expr.end);
         }
     }
-    return false;
+    // The program's result is its final node. When the body's result is a
+    // node emitted before the last one (e.g. a body that is just a captured
+    // variable or an earlier parameter), re-emit it so it is the final node.
+    if (last) |code| {
+        if (code.node != gen.pb.n - 1) {
+            _ = try gen.pb.identity(code.node);
+        }
+    }
+
+    const data = try gen.finalData(gen.zctx, io, wo);
+
+    var ctx: vm.Checks.Context = .{
+        .io = io,
+        .ro = gen.ro,
+        .input = check_input,
+        .self = check_self,
+    };
+    ctx.data = .{ .Product = &.{} };
+    if (gen.consts.items.len > 0) {
+        const fields = try check_alloc.alloc(vm.Checks.Type, gen.consts.items.len);
+        for (gen.consts.items, 0..) |c, k| {
+            fields[k] = try vm.Checks.typeFromAnyType(check_alloc, io, gen.ro, c.ty);
+        }
+        ctx.data = .{ .Product = fields };
+    }
+
+    // Static analysis: every compiled program is validated by mvm's analyzer
+    // (see mvm/checks.zig). A rejection means the codegen produced a program
+    // the analyzer cannot walk — an internal compiler error — so it is
+    // diagnosed and the compile fails.
+    const check_prog = try decodeProgram(gen.alloc, gen.pb, data);
+    defer gen.alloc.free(check_prog.nodes);
+    var fail: vm.Checks.CheckFail = undefined;
+    vm.Checks.checkProgReport(check_alloc, check_prog, ctx, &fail) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        const msg = try std.fmt.allocPrint(gen.alloc, "internal compiler error: {s}: {s}", .{ fail.op, @errorName(fail.err) });
+        defer gen.alloc.free(msg);
+        try diags.append(msg, diag_beg, diag_end);
+        return fail.err;
+    };
+
+    return try gen.pb.flush(io, wo, data);
+}
+
+/// compileScriptProgram lowers a script's final expression to a Lazy value:
+/// the expression compiles into a zero-input program (no parameters, no
+/// captures), which is validated and then wrapped as `myc.Lazy(MT)`, where
+/// `MT = typeOfMarshal(T)` is the mycelium type of the script's result. The
+/// expected type for the expression is derived from `MT`, so the Lazy's
+/// output descriptor is exactly `MT` (matching
+/// `unwrapAnyValue(myc.Lazy(MT))`), letting the compiler infer literals whose
+/// type is only known from context.
+pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, node: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
+    const pb = try alloc.create(myc.ProgBuilder);
+    defer alloc.destroy(pb);
+    pb.* = myc.ProgBuilder.init(alloc);
+    defer pb.deinit();
+    var gen = Gen.init(alloc, pb, values, builtins, file_scope, prims, macros, zctx, asts, ro);
+    defer gen.deinit();
+
+    var scope = Scope.init(alloc, null);
+    defer scope.deinit();
+
+    // The expected dyn.Type may own duplicated slice-backed fields; a
+    // dedicated arena holds it for the duration of the expression's compile.
+    var expected_arena = std.heap.ArenaAllocator.init(alloc);
+    defer expected_arena.deinit();
+    const expected = try scriptExpectedType(T, io, wo, ro, expected_arena.allocator());
+    const body_nodes = [_]ast_mod.AST{node};
+
+    var check_arena = std.heap.ArenaAllocator.init(gen.alloc);
+    defer check_arena.deinit();
+    const check_alloc = check_arena.allocator();
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body_nodes[0..], expected, .{ .Product = &.{} }, null, check_alloc, node.beg, node.end);
+
+    return makeLazyValue(T, zctx, io, anyprog);
+}
+
+/// scriptMarshaledType is the mycelium (marshaled) type a script result of Zig
+/// type `T` is compiled as. It is the type information the compiler infers
+/// against and the type a resulting Lazy carries as its output.
+pub fn scriptMarshaledType(comptime T: type) type {
+    return zmyc.typeOfMarshal(T);
+}
+
+/// scriptExpectedType derives the `myc.dyn.Type` a script's final expression is
+/// compiled against, from the script's result type `T`.
+pub fn scriptExpectedType(comptime T: type, io: std.Io, wo: stores.WO, ro: stores.RO, alloc: std.mem.Allocator) !?myc.dyn.Type {
+    const at = try zmyc.deriveAnyType(scriptMarshaledType(T), io, wo);
+    return try typeFromAnyType(alloc, io, ro, at);
+}
+
+/// makeLazyValue wraps a compiled AnyProg as a `myc.Lazy(MT)` mycelium value,
+/// where `MT` is the marshaled type of `T`. The descriptor and value are posted
+/// through `zctx`'s store.
+pub fn makeLazyValue(comptime T: type, zctx: *zmyc.Ctx, io: std.Io, anyprog: myc.AnyProg) !myc.AnyValue {
+    const MT = scriptMarshaledType(T);
+    return zmyc.makeAnyValueCtx(zctx, myc.Lazy(MT), io, myc.Lazy(MT){ .prog = anyprog });
 }
 
 /// compileLambda compiles a Lambda node to a Proc value, dispatching on
@@ -878,33 +972,6 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     }
 
     const body_nodes = body.parsed.Body;
-    if (body_nodes.len == 0) return error.EmptyLambdaBody;
-    var last: ?Code = null;
-    for (body_nodes, 0..) |expr, i| {
-        // The last expression is the body's result and is checked against
-        // the lambda's declared return type; earlier expressions are
-        // statements with no expected type.
-        const expr_expected: ?myc.dyn.Type = if (i == body_nodes.len - 1) expected else null;
-        const res = compileAST(io, wo, &gen, &scope, diags, expr, expr_expected);
-        if (res) |code| {
-            last = code;
-        } else |e| {
-            // Record and skip this expression, then keep compiling the rest
-            // of the body so a single lambda reports every independent error.
-            try errors.recordErr(diags, e, expr.beg, expr.end);
-        }
-    }
-    // The program's result is its final node. When the body's result is a
-    // node emitted before the last one (e.g. a body that is just a
-    // captured variable or an earlier parameter), re-emit it so it is the
-    // final node.
-    if (last) |code| {
-        if (code.node != pb.n - 1) {
-            _ = try pb.identity(code.node);
-        }
-    }
-
-    const data = try gen.finalData(zctx, io, wo);
 
     // Static analysis: every compiled function is validated by mvm's
     // analyzer (see mvm/checks.zig). A rejection means the codegen
@@ -913,22 +980,10 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     var check_arena = std.heap.ArenaAllocator.init(gen.alloc);
     defer check_arena.deinit();
     const check_alloc = check_arena.allocator();
-    var ctx = try buildLambdaCheckContext(io, wo, &gen, file_scope, asts, n, params, closure, captures, check_alloc);
-    const check_prog = try decodeProgram(gen.alloc, pb, data);
-    defer gen.alloc.free(check_prog.nodes);
-    if (bodyEmitsSelf(check_prog)) {
-        ctx.self = try lambdaSelfType(io, wo, &gen, ctx.input orelse .{ .Product = &.{} }, ret_ty, expected, check_alloc);
-    }
-    var fail: vm.Checks.CheckFail = undefined;
-    vm.Checks.checkProgReport(check_alloc, check_prog, ctx, &fail) catch |e| {
-        if (e == error.OutOfMemory) return error.OutOfMemory;
-        const msg = try std.fmt.allocPrint(gen.alloc, "internal compiler error: {s}: {s}", .{ fail.op, @errorName(fail.err) });
-        defer gen.alloc.free(msg);
-        try diags.append(msg, body.beg, body.end);
-        return fail.err;
-    };
+    const check_input = try lambdaCheckInput(io, wo, &gen, file_scope, asts, n, params, closure, captures, check_alloc);
+    const check_self = try lambdaSelfType(io, wo, &gen, check_input, ret_ty, expected, check_alloc);
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body_nodes, expected, check_input, check_self, check_alloc, body.beg, body.end);
 
-    const anyprog = try pb.flush(io, wo, data);
     // The input descriptor is built from the lambda's *declared* parameter
     // types (each a real type, an opaque AnyValue cell when unresolvable),
     // wrapped in Product[Ctx, In] for closures. Callers craft their inputs

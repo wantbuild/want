@@ -142,6 +142,22 @@ fn lambdaValueOf(prims: *const PrimTable, node: ast_mod.AST) ?ast_mod.AST.Lambda
     };
 }
 
+/// isScriptDirective reports whether a top-level node is a directive the
+/// script compiler processes (its definitions feed later expressions) rather
+/// than an expression to be evaluated. The directive set is the same one
+/// runDirective recognizes.
+fn isScriptDirective(prims: *const PrimTable, node: ast_mod.AST) bool {
+    const children = switch (node.parsed) {
+        .SExpr => |c| c,
+        else => return false,
+    };
+    const p = resolveHeadPrim(prims, children) orelse return false;
+    return switch (p) {
+        .import, .def, ._const, .main, ._test => true,
+        else => false,
+    };
+}
+
 pub const Compiler = struct {
     const Self = @This();
     allocator: std.mem.Allocator,
@@ -432,6 +448,105 @@ pub const Compiler = struct {
     pub fn compileSnippet(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, source: []const u8, diags: *Diagnostics) !Module {
         const pkg = [_]File{.{ .name = "", .contents = source }};
         return self.compile(io, wo, ro, pkg[0..], diags);
+    }
+
+    /// compileScript compiles a single file as a script. Unlike compile, it
+    /// does not build a Module: directives (`import`, `def`/`const`, `main`,
+    /// `test`) are processed so their definitions are available, and the last
+    /// top-level expression is compiled into a zero-input program and returned
+    /// as a `myc.Lazy(MT)` value, where `MT` is the mycelium (marshaled) type of
+    /// `T`. `MT` is also the expected type the expression is compiled against,
+    /// so context-typed literals infer their type. Any non-directive expression
+    /// form is accepted (an SExpr, array, table, string, number, ...); Newline
+    /// and Comment nodes do not count. Earlier non-directive expressions are
+    /// ignored. Diagnostics are recorded in `diags`; a failed script returns
+    /// error.CompileFailed.
+    pub fn compileScript(self: *Self, comptime T: type, io: std.Io, wo: stores.WO, ro: stores.RO, file: File, diags: *Diagnostics) !myc.AnyValue {
+        self.ro = ro;
+        if (std.mem.indexOfScalar(u8, file.name, '/') != null) {
+            return error.NestedFileName;
+        }
+
+        var ast_index: AstIndex = .{};
+        defer ast_index.deinit(self.allocator);
+        var values_index: ValueIndex = .{};
+        defer values_index.deinit(self.allocator);
+        var builtins: ValueIndex = .{};
+        defer builtins.deinit(self.allocator);
+        var ctx: CompileCtx = .{};
+        defer ctx.deinit(self.allocator);
+        var def_arity: std.StringHashMap(usize) = .init(self.allocator);
+        defer {
+            var it = def_arity.keyIterator();
+            while (it.next()) |key| self.allocator.free(key.*);
+            def_arity.deinit();
+        }
+        var main_node: ?ast_mod.AST = null;
+        var main_value: ?MainValue = null;
+        var test_names: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (test_names.items) |name| self.allocator.free(name);
+            test_names.deinit(self.allocator);
+        }
+
+        var preamble_diags = Diagnostics.init(self.allocator);
+        defer preamble_diags.deinit();
+        const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
+        try ctx._asts.append(self.allocator, preamble_ast);
+        const preamble_nodes = preamble_ast.parsed.SExpr;
+
+        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_nodes);
+        defer macro_index.deinit();
+
+        var zctx = zmyc.Ctx.init(self.allocator, wo);
+        defer zctx.deinit();
+
+        var prim_table = try self.collectPreamblePrims(self.allocator);
+        defer prim_table.deinit();
+
+        const ast = try self.parser.parseStr(file.contents, diags);
+        try ctx._asts.append(self.allocator, ast);
+
+        var imports: ImportMap = .init(self.allocator);
+        defer imports.deinit();
+        var scope = FileScope.init(self.allocator);
+        defer scope.deinit();
+
+        const nodes = ast.parsed.SExpr;
+
+        // Directive-only collect and compile passes: defs/imports are lowered
+        // into the values index and file scope, exactly like a module, but
+        // ordinary expressions are skipped.
+        for (nodes) |node| {
+            if (!isScriptDirective(&prim_table, node)) continue;
+            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .collect, node);
+        }
+        for (nodes) |node| {
+            if (!isScriptDirective(&prim_table, node)) continue;
+            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .compile, node);
+        }
+
+        // The script's result is its last non-directive top-level node.
+        var last_expr: ?ast_mod.AST = null;
+        for (nodes) |node| {
+            switch (node.parsed) {
+                .Newline, .Comment => continue,
+                else => {},
+            }
+            if (isScriptDirective(&prim_table, node)) continue;
+            last_expr = node;
+        }
+        const expr = last_expr orelse {
+            try diags.append("script must end with an expression", 0, 0);
+            return error.CompileFailed;
+        };
+
+        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, expr, &values_index, &builtins, &scope, &prim_table, &macro_index, &ast_index) catch |e| {
+            if (diags.count() > 0) return error.CompileFailed;
+            return e;
+        };
+        if (diags.count() > 0) return error.CompileFailed;
+        return lazy_av;
     }
 
     /// collectPreamblePrims parses the preamble and records every
