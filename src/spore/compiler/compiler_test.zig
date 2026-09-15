@@ -4,6 +4,7 @@ const stores = @import("stores");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const mvm = @import("mvm");
 
 var noop_data: u8 = 0;
@@ -11,12 +12,9 @@ var noop_data: u8 = 0;
 fn noopImport(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!spore.Module {
     _ = data;
     _ = pkgpath;
-    var w = wantfs.Writer.init(std.testing.allocator, io, wo);
-    defer w.deinit();
     return .{
-        .ns = try zmyc.marshal([]spore.NSEntry, io, wo, &.{}),
-        .src = try w.flush(),
-        .init = null,
+        .ns = try zmyc.marshal([]myccanon.NSEntry, io, wo, &.{}),
+        .files = try zmyc.marshal([]spore.Module.SourceFile, io, wo, &.{}),
     };
 }
 
@@ -115,7 +113,7 @@ test "init is unset without a main directive" {
     const output = try compileSource(&d.store, &d.diags, "(def x 1)\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expect(output.init == null);
+    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
 test "main on a closure-shaped lambda def sets init to a Proc" {
@@ -123,7 +121,7 @@ test "main on a closure-shaped lambda def sets init to a Proc" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(main entry)\n(def entry (#closure \\{} B8 {42}))\n");
-    const init = output.init orelse return error.ExpectedInit;
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
@@ -133,7 +131,7 @@ test "main on a literal wraps it in a Proc" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(main \"hello\")\n");
-    const init = output.init orelse return error.ExpectedInit;
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
@@ -146,7 +144,7 @@ test "main on an undefined symbol records a diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("main refers to an undefined symbol", d.diags.items.items[0].msg);
-    try std.testing.expect(output.init == null);
+    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
 test "a single-argument main's in is the argument's type, not a Product" {
@@ -156,7 +154,7 @@ test "a single-argument main's in is the argument's type, not a Product" {
     // mvm.apply hands main its marshalled argument as the whole input, so a
     // one-parameter lambda's entrypoint input is the parameter cell itself.
     const output = try compileSource(&d.store, &d.diags, "(main f)\n(def f \\{x: B32} B32 {x})\n");
-    const init = output.init orelse return error.ExpectedInit;
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 
@@ -178,7 +176,7 @@ test "main on a multi-parameter lambda def records a MainArity diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
-    try std.testing.expect(output.init == null);
+    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
 test "duplicate main directive records a diag" {
@@ -189,7 +187,7 @@ test "duplicate main directive records a diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("duplicate main directive", d.diags.items.items[0].msg);
-    try std.testing.expect(output.init != null);
+    _ = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
 }
 
 test "main on an inline lambda sets init to a Proc" {
@@ -200,7 +198,7 @@ test "main on an inline lambda sets init to a Proc" {
     // single parameter's type directly (mvm.apply hands main its marshalled
     // argument as the whole input).
     const output = try compileSource(&d.store, &d.diags, "(main \\{x: B32} B32 {x})\n");
-    const init = output.init orelse return error.ExpectedInit;
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 
@@ -218,7 +216,7 @@ test "main on an inline zero-parameter lambda sets init" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(main \\{} Unit {42})\n");
-    const init = output.init orelse return error.ExpectedInit;
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
@@ -228,7 +226,7 @@ test "main on an inline proc directive lambda sets init" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(main (#proc \\{} B8 {42}))\n");
-    const init = output.init orelse return error.ExpectedInit;
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
@@ -241,7 +239,7 @@ test "main on an inline two-parameter lambda records a MainArity diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
-    try std.testing.expect(output.init == null);
+    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
 test "an inline main body referencing an undefined symbol records a diag" {
@@ -516,7 +514,7 @@ test "main on a lambda-defined def sets init to a Proc" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "(main f)\n(def f \\{} Unit {42})\n");
-    const init = output.init orelse return error.ExpectedInit;
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
@@ -529,7 +527,7 @@ test "main on a multi-parameter lambda-defined def records a MainArity diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
-    try std.testing.expect(output.init == null);
+    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
 test "lambda return type constrains the body's expected type" {
@@ -1053,7 +1051,7 @@ const Runner = struct {
         const mod = try self.compileModule(source, &diags);
         try std.testing.expectEqual(@as(usize, 0), diags.count());
 
-        const entries = try zmyc.unmarshal([]spore.NSEntry, std.testing.allocator, self.io(), self.ro(), mod.ns);
+        const entries = try zmyc.unmarshal([]myccanon.NSEntry, std.testing.allocator, self.io(), self.ro(), mod.ns);
         defer std.testing.allocator.free(entries);
         for (entries) |e| {
             const key = try zmyc.unmarshal([]u8, std.testing.allocator, self.io(), self.ro(), e.key);
@@ -2063,7 +2061,7 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const go_value = blk: {
-        const entries = try zmyc.unmarshal([]spore.NSEntry, allocator, std.testing.io, store.ro(), mod.ns);
+        const entries = try zmyc.unmarshal([]myccanon.NSEntry, allocator, std.testing.io, store.ro(), mod.ns);
         defer allocator.free(entries);
         for (entries) |e| {
             const key = try zmyc.unmarshal([]u8, allocator, std.testing.io, store.ro(), e.key);
@@ -2149,7 +2147,7 @@ test "an inline main runs through the vm" {
     defer diags.deinit();
     const mod = try r.compileModule("(def B8 (Array Bit 8))\n(main \\{x: B8} B8 {x})\n", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
-    const init = mod.init orelse return error.ExpectedInit;
+    const init = try mod.main(r.io(), std.testing.allocator, r.ro());
 
     const input = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
     const result = try r.runProcSync(init, input);
@@ -2166,7 +2164,7 @@ test "an inline main closure runs through the vm" {
     defer diags.deinit();
     const mod = try r.compileModule("(def f \\{x: B8} B8 {x})\n(main \\{x: B8} B8 {(f x)})\n", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
-    const init = mod.init orelse return error.ExpectedInit;
+    const init = try mod.main(r.io(), std.testing.allocator, r.ro());
 
     const input = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 9));
     const result = try r.runProcSync(init, input);
@@ -2292,16 +2290,6 @@ test "uncraft of a struct yields the base product" {
     const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
     const result = try r.runProcSync(proc_value, args);
 
-    std.debug.print("uncraft result type2: {any}\n", .{result._type.type2});
-    var ht = try myc.dyn.ManType.init(r.io(), std.testing.allocator, r.ro(), result._type);
-    defer ht.deinit();
-    std.debug.print("uncraft result man tag: {any}\n", .{std.meta.activeTag(ht.x)});
-    if (ht.x == .product) std.debug.print("fields: {d}\n", .{ht.x.product.len});
-    if (ht.x == .distinct) {
-        var bht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.ro(), ht.x.distinct.base);
-        defer bht.deinit();
-        std.debug.print("distinct base: {any} fields {d}\n", .{ std.meta.activeTag(bht.x), bht.x.product.len });
-    }
     const P = myc.Product(&.{ u8, u16 });
     const want_val: P = .{ .data = .{ .@"0" = @as(u8, 7), .@"1" = @as(u16, 300) } };
     try expectValue(&r, result, P, want_val);
@@ -2350,7 +2338,7 @@ test "test directive registers a prefixed name in tests and ns" {
 
     // The test's name is test/<description>, exported in the namespace under
     // that name, and its value is a Proc.
-    const entries = try zmyc.unmarshal([]spore.NSEntry, std.testing.allocator, std.testing.io, d.store.ro(), output.ns);
+    const entries = try zmyc.unmarshal([]myccanon.NSEntry, std.testing.allocator, std.testing.io, d.store.ro(), output.ns);
     defer std.testing.allocator.free(entries);
     var found = false;
     for (entries) |e| {
@@ -2402,4 +2390,93 @@ test "panic compiles as a bottom-typed body" {
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+/// any_type_bytes is the tight byte length of an AnyType value.
+const any_type_bytes = (@bitSizeOf(myc.AnyType) + 7) / 8;
+
+/// typeDefAnyType fetches a def's namespace value and unwraps the AnyType it
+/// carries (the same unwrap resolveTypeSym applies to cross-package aliases).
+fn typeDefAnyType(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, ns: myccanon.NS, name: []const u8) !?myc.AnyType {
+    const v = (try myccanon.nsGet(io, alloc, ro, ns, name)) orelse return null;
+    if (v._type.type2.code != .ANY_TYPE or v.ref.cid == 0) return null;
+    var buf: [any_type_bytes]u8 = undefined;
+    const n = try ro.get(io, v.ref.cid, &buf);
+    if (n != any_type_bytes) return null;
+    var at: myc.AnyType = undefined;
+    @memcpy(std.mem.asBytes(&at)[0..any_type_bytes], &buf);
+    return at;
+}
+
+test "Struct and TaggedUnion defs carry myccanon TypeInfo marks" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(def Point (Struct {x: B8, y: B16}))\n" ++
+        "(def Shape (TaggedUnion {circle: B16, square: B32}))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    const ro = d.store.ro();
+    const point_at = (try typeDefAnyType(std.testing.io, std.testing.allocator, ro, output.ns, "Point")) orelse return error.MissingDef;
+    const point_d = try myc.load(myc.DistinctType, std.testing.io, ro, .{ .cid = point_at.ref.cid });
+    try std.testing.expect(try myccanon.isStruct(point_d));
+    try std.testing.expect(!try myccanon.isTaggedUnion(point_d));
+
+    const shape_at = (try typeDefAnyType(std.testing.io, std.testing.allocator, ro, output.ns, "Shape")) orelse return error.MissingDef;
+    const shape_d = try myc.load(myc.DistinctType, std.testing.io, ro, .{ .cid = shape_at.ref.cid });
+    try std.testing.expect(!try myccanon.isStruct(shape_d));
+    try std.testing.expect(try myccanon.isTaggedUnion(shape_d));
+
+    // The mark round-trips as a TypeInfo: names in declaration order with
+    // their base indices.
+    const info = try myccanon.getTypeInfo(std.testing.io, std.testing.allocator, ro, point_d);
+    defer myccanon.freeTypeInfo(std.testing.allocator, info);
+    try std.testing.expectEqual(@as(usize, 2), info.fields.len);
+    try std.testing.expectEqualStrings("x", info.fields[0].name);
+    try std.testing.expectEqual(@as(u32, 0), info.fields[0].index);
+    try std.testing.expectEqualStrings("y", info.fields[1].name);
+    try std.testing.expectEqual(@as(u32, 1), info.fields[1].index);
+    try std.testing.expectEqual(@as(?u32, null), info.fieldIndex("z"));
+}
+
+test "structs and tagged unions resolve from a foreign module" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    // Compile module "a" locally, then hand its Module to a second compile's
+    // importer, so "a" is never compiled by that compiler: the types must be
+    // discovered through the posted descriptors and their TypeInfo marks.
+    const mod_a = try compileSource(&d.store, &d.diags, "(def Point (Struct {x: B8, y: B16}))\n" ++
+        "(def Shape (TaggedUnion {circle: B16, square: B32}))\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    const Fixed = struct {
+        mod: spore.Module,
+        fn import(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!spore.Module {
+            _ = io;
+            _ = wo;
+            _ = pkgpath;
+            const self: *@This() = @ptrCast(@alignCast(data));
+            return self.mod;
+        }
+    };
+    var fixed = Fixed{ .mod = mod_a };
+    const import_source = spore.ModuleImporter{ .data = @ptrCast(&fixed), .func = Fixed.import };
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, import_source);
+    defer compiler.deinit();
+    const files = [_]spore.File{.{ .name = "b.sp", .contents = "(import \"a\")\n" ++
+        "(def getx \\{p: a.Point} B8 {(p x)})\n" ++
+        "(def mk \\{} a.Point {(#typed a.Point {y: 2, x: 1})})\n" ++
+        "(def circle \\{} a.Shape {(#typed a.Shape {circle: 7})})\n" ++
+        "(def rad \\{s: a.Shape} B16 {(s circle)})\n" ++
+        "(def bad \\{p: a.Point} B8 {(p zed)})\n" }};
+    var diags = spore.Diagnostics.init(std.testing.allocator);
+    defer diags.deinit();
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &diags);
+
+    // Everything compiles except the unknown field, which is recorded as a
+    // diagnostic and does not abort the compile.
+    try std.testing.expectEqual(@as(usize, 1), diags.count());
 }

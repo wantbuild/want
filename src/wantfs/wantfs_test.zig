@@ -1,5 +1,5 @@
 const std = @import("std");
-const wantfs = @import("wantfs");
+const wantfs = @import("wantfs.zig");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const stores = @import("stores");
@@ -145,7 +145,7 @@ test "symlinks roundtrip through importDir and materialize" {
 
     var dst = std.testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();
-    try wantfs.materialize(io, mem.ro(), root, dst.dir);
+    try wantfs.materialize(io, alloc, mem.ro(), root, dst.dir);
 
     // materialize creates real symlinks on the host with the right targets.
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -160,11 +160,11 @@ test "symlinks roundtrip through importDir and materialize" {
     // and mode (0o120000) survive the round-trip.
     const root2 = try wantfs.importDir(io, alloc, mem.wo(), dst.dir);
 
-    var it = try wantfs.Iter.init(alloc, io, mem.ro(), root2);
+    var it = try wantfs.Iter.init(io, alloc, mem.ro(), root2, .{});
     defer it.deinit();
     var info_seen = false;
     var extent_seen = false;
-    while (try it.next()) |entry| {
+    while (try it.next(io)) |entry| {
         if (!std.mem.eql(u8, entry.key.path, "link-to-a")) continue;
         switch (entry.value) {
             .info => |info| {

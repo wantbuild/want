@@ -102,7 +102,7 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
         defer diags.deinit();
         var ast = try parser.parseStr(file.contents, &diags);
         defer ast.deinit(allocator);
-        try spore.printAst(w, ast);
+        try spore.printAST(w, ast);
         try w.writeAll("\n");
     }
     try stdout_writer.flush();

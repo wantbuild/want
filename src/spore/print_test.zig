@@ -40,7 +40,7 @@ test "parse/print roundtrip table" {
 
         var out1: std.Io.Writer.Allocating = .init(allocator);
         defer out1.deinit();
-        try spore.printAst(&out1.writer, ast);
+        try spore.printAST(&out1.writer, ast);
         try std.testing.expectEqualStrings(source, out1.written());
 
         var ast2 = try parser.parseStr(out1.written(), &diags);
@@ -48,7 +48,7 @@ test "parse/print roundtrip table" {
 
         var out2: std.Io.Writer.Allocating = .init(allocator);
         defer out2.deinit();
-        try spore.printAst(&out2.writer, ast2);
+        try spore.printAST(&out2.writer, ast2);
         try std.testing.expectEqualStrings(source, out2.written());
     }
 }

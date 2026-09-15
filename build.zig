@@ -1,96 +1,5 @@
 const std = @import("std");
 
-const StdLibEntry = struct {
-    path: []const u8,
-    data: []const u8,
-};
-
-fn ltStdLib(_: void, a: StdLibEntry, b: StdLibEntry) bool {
-    return std.mem.order(u8, a.path, b.path) == .lt;
-}
-
-/// generateSporeStdLib walks src/spore/stdlib and returns a JSON object mapping each
-/// package-relative path (e.g. "bits/bits.sp") to its file contents.
-fn generateSporeStdLib(b: *std.Build) ![]const u8 {
-    const io = b.graph.io;
-    var dir = try b.root.openDir(io, "src/spore/stdlib", .{ .iterate = true });
-    defer dir.close(io);
-
-    var list: std.ArrayList(StdLibEntry) = .empty;
-    defer list.deinit(b.allocator);
-
-    var walker = try dir.walk(b.allocator);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
-        // The embedded JSON depends on these files' contents; register them so
-        // the configure phase re-runs (and the embedded stdlib regenerates)
-        // when a .sp file changes, without a manual cache wipe.
-        b.dependOnFileContents(b.path(b.pathJoin(&.{ "src/spore/stdlib", entry.path })));
-        const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
-        const path = try b.allocator.dupe(u8, entry.path);
-        try list.append(b.allocator, .{ .path = path, .data = data });
-    }
-
-    std.mem.sort(StdLibEntry, list.items, {}, ltStdLib);
-
-    var out = std.Io.Writer.Allocating.init(b.allocator);
-    defer out.deinit();
-    var w = &out.writer;
-    try w.writeAll("{");
-    for (list.items, 0..) |entry, i| {
-        if (i != 0) try w.writeByte(',');
-        try std.json.Stringify.value(entry.path, .{}, w);
-        try w.writeByte(':');
-        try std.json.Stringify.value(entry.data, .{}, w);
-    }
-    try w.writeAll("}");
-    return out.toOwnedSlice();
-}
-
-// generateWantStdLib walks the top-level stdlib directory (the *want* build
-// standard library, as opposed to the spore stdlib under src/spore/stdlib)
-// and returns a JSON object mapping each package-relative path (e.g.
-// "linux/linux.sp") to its file contents. It is embedded into the `want`
-// module so `run` can hand it to the spore Builder next to the worktree
-// source and the spore stdlib.
-fn generateWantStdLib(b: *std.Build) ![]const u8 {
-    const io = b.graph.io;
-    var dir = try b.root.openDir(io, "stdlib", .{ .iterate = true });
-    defer dir.close(io);
-
-    var list: std.ArrayList(StdLibEntry) = .empty;
-    defer list.deinit(b.allocator);
-
-    var walker = try dir.walk(b.allocator);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
-        // See generateSporeStdLib for why this dependency is registered.
-        b.dependOnFileContents(b.path(b.pathJoin(&.{ "stdlib", entry.path })));
-        const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
-        const path = try b.allocator.dupe(u8, entry.path);
-        try list.append(b.allocator, .{ .path = path, .data = data });
-    }
-
-    std.mem.sort(StdLibEntry, list.items, {}, ltStdLib);
-
-    var out = std.Io.Writer.Allocating.init(b.allocator);
-    defer out.deinit();
-    var w = &out.writer;
-    try w.writeAll("{");
-    for (list.items, 0..) |entry, i| {
-        if (i != 0) try w.writeByte(',');
-        try std.json.Stringify.value(entry.path, .{}, w);
-        try w.writeByte(':');
-        try std.json.Stringify.value(entry.data, .{}, w);
-    }
-    try w.writeAll("}");
-    return out.toOwnedSlice();
-}
-
 pub fn build(b: *std.Build) void {
     // Standard target options allow the person running `zig build` to choose
     // what target to build for. Here we do not override the defaults, which
@@ -142,6 +51,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mycelium", .module = mycelium_mod },
         },
     });
+    const myccanon_mod = b.addModule("myccanon", .{
+        .root_source_file = b.path("src/myccanon/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+        },
+    });
     const mvm_mod = b.addModule("mvm", .{
         .root_source_file = b.path("src/mvm/root.zig"),
         .target = target,
@@ -161,7 +79,7 @@ pub fn build(b: *std.Build) void {
     });
     // Generate a Zig source containing the standard library as a JSON object of
     // package path -> contents, embedded into the spore module at compile time.
-    const stdlib_json = generateSporeStdLib(b) catch |err| {
+    const stdlib_json = embedDirJSON(b, "src/spore/stdlib") catch |err| {
         std.debug.print("failed to generate the spore standard library: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -180,7 +98,7 @@ pub fn build(b: *std.Build) void {
     // path -> contents embedded into the `want` module (not spore_stdlib) so
     // `run` can pass it to a spore Builder alongside the worktree source and
     // the spore stdlib.
-    const want_stdlib_json = generateWantStdLib(b) catch |err| {
+    const want_stdlib_json = embedDirJSON(b, "stdlib") catch |err| {
         std.debug.print("failed to generate the want standard library: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
@@ -204,6 +122,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "spore_stdlib", .module = spore_stdlib_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
         },
     });
 
@@ -449,6 +368,9 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    const wantfs_tests = b.addTest(.{
+        .root_module = wantfs_mod,
+    });
     const mod_tests = b.addTest(.{
         .root_module = sys_mod,
     });
@@ -503,6 +425,9 @@ pub fn build(b: *std.Build) void {
     const zigcelium_step = b.step("zigcelium", "Build and test the zigcelium module");
     zigcelium_step.dependOn(&b.addRunArtifact(zigcelium_tests).step);
 
+    const wantfs_step = b.step("wantfs", "Build and test the wantfs module");
+    wantfs_step.dependOn(&b.addRunArtifact(wantfs_tests).step);
+
     // `want` covers both the `sys` library module (src/root.zig), the `want`
     // module test (src/want/test.zig runs want-init.wasm on the wasm executor),
     // and the application's `cmd` root module (src/cmd/main.zig), since a test
@@ -522,5 +447,55 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(mvm_step);
     test_step.dependOn(spore_step);
     test_step.dependOn(zigcelium_step);
+    test_step.dependOn(wantfs_step);
     test_step.dependOn(want_step);
+}
+
+const FileEntry = struct {
+    path: []const u8,
+    data: []const u8,
+};
+
+fn ltFileEntry(_: void, a: FileEntry, b: FileEntry) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+fn embedDirJSON(b: *std.Build, dirpath: []const u8) ![]const u8 {
+    const ents = try embedDir(b, dirpath);
+    var out = std.Io.Writer.Allocating.init(b.allocator);
+    defer out.deinit();
+    var w = &out.writer;
+    try w.writeAll("{");
+    for (ents, 0..) |entry, i| {
+        if (i != 0) try w.writeByte(',');
+        try std.json.Stringify.value(entry.path, .{}, w);
+        try w.writeByte(':');
+        try std.json.Stringify.value(entry.data, .{}, w);
+    }
+    try w.writeAll("}");
+    return out.toOwnedSlice();
+}
+
+fn embedDir(b: *std.Build, dirpath: []const u8) ![]const FileEntry {
+    const io = b.graph.io;
+    const alloc = b.allocator;
+    const dir = try b.root.openDir(io, dirpath, .{ .iterate = true });
+
+    var list: std.ArrayList(FileEntry) = .empty;
+    errdefer list.deinit(alloc);
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".sp")) continue;
+        // The embedded JSON depends on these files' contents; register them so
+        // the configure phase re-runs (and the embedded stdlib regenerates)
+        // when a .sp file changes, without a manual cache wipe.
+        b.dependOnFileContents(b.path(b.pathJoin(&.{ dirpath, entry.path })));
+        const data = try dir.readFileAlloc(io, entry.path, b.allocator, .unlimited);
+        const path = try b.allocator.dupe(u8, entry.path);
+        try list.append(b.allocator, .{ .path = path, .data = data });
+    }
+    std.mem.sort(FileEntry, list.items, {}, ltFileEntry);
+    return list.items;
 }

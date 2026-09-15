@@ -27,8 +27,7 @@ test "builder builds a simple multi-file module" {
 
     const module = try buildExpectClean(&builder, &store, "");
 
-    // Two files, each with an info entry and one extent => 4 entries total.
-    try std.testing.expectEqual(@as(u32, 4), module.src.idx.item_count);
+    try std.testing.expectEqual(2, module.files.len);
 
     // Each file defined one symbol.
     try std.testing.expectEqual(@as(usize, 2), module.ns.len);
@@ -252,7 +251,7 @@ test "build_test includes _test.sp sources" {
     const root = try w.flush();
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{ wf.source() });
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // A regular build excludes the _test.sp file: only X is defined.

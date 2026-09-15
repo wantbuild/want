@@ -8,6 +8,7 @@ const wantfs = @import("wantfs");
 const errors = @import("errors.zig");
 const sc = @import("scope.zig");
 const codegen = @import("codegen.zig");
+const myccanon = @import("myccanon");
 
 pub const Symbol = sc.Symbol;
 pub const CompileError = errors.CompileError;
@@ -38,6 +39,12 @@ const LambdaKind = codegen.LambdaKind;
 const MaxParams = codegen.MaxParams;
 const compileLambda = codegen.compileLambda;
 
+const spore = @import("../root.zig");
+const Module = spore.Module;
+const SourceFile = spore.Module.SourceFile;
+const NS = myccanon.NS;
+pub const NSEntry = myccanon.NSEntry;
+
 pub const File = struct {
     name: []const u8,
     contents: []const u8,
@@ -54,25 +61,6 @@ pub const ModuleImportFn = *const fn (data: *anyopaque, io: std.Io, wo: stores.W
 pub const ModuleImporter = struct {
     data: *anyopaque,
     func: ModuleImportFn,
-};
-
-pub const NSEntry = zmyc.assertType(struct {
-    key: myc.String,
-    value: myc.AnyValue,
-});
-
-pub const NS = myc.List(zmyc.typeOfMarshal(NSEntry));
-
-pub const Module = struct {
-    ns: NS,
-    src: wantfs.Root,
-    /// init is the module's entrypoint Proc, set by the `(main ...)`
-    /// directive. When present it is always a Proc[In, Out] value: a
-    /// lambda's Proc[Product[Ctx, In], Out] promoted to main (context
-    /// stripped), a Proc[In, Out] used as-is, or, for a non-Proc
-    /// compile-time constant, a synthesized Proc[{}, Out] whose single DATA
-    /// node returns it.
-    init: ?myc.AnyValue,
 };
 
 /// Tests are exported in the module namespace as `test/<description>`: each
@@ -201,7 +189,6 @@ pub const Compiler = struct {
         for (package) |file| {
             try src_writer.putFile(file.name, 0o100664, file.contents);
         }
-        const src = try src_writer.flush();
 
         var ast_index: AstIndex = .{};
         defer ast_index.deinit(self.allocator);
@@ -309,10 +296,23 @@ pub const Compiler = struct {
             }
         }
 
+        // The entrypoint is resolved to a Proc (or constant wrapped in one)
+        // and stored in the namespace under the empty key "", from where
+        // Module.main loads it.
+        const main_av = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node, main_value);
+
+        // files records the compiled package's source files in the module,
+        // marshalled into the store so the Module stays non-owning. The
+        // names are only borrowed for the duration of the marshal.
+        var src_files: std.ArrayList(SourceFile) = .empty;
+        defer src_files.deinit(self.allocator);
+        for (package) |file| {
+            try src_files.append(self.allocator, .{ .name = file.name });
+        }
+
         const module = Module{
-            .ns = try buildNS(io, wo, self.allocator, &values_index),
-            .src = src,
-            .init = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node, main_value),
+            .ns = try buildNS(io, wo, self.allocator, &values_index, main_av),
+            .files = try zmyc.marshal([]SourceFile, io, wo, src_files.items),
         };
         // The test names are owned by test_names (values_index borrows them as
         // keys, but frees only the key array, not the strings).
@@ -753,6 +753,9 @@ pub const Compiler = struct {
         for (entries) |e| {
             const orig = try zmyc.unmarshal([]u8, self.allocator, io, ro, e.key);
             defer self.allocator.free(orig);
+            // The empty key carries the module's main entrypoint, which is
+            // not a symbol importable under the package prefix.
+            if (orig.len == 0) continue;
             const full = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ pkgname, orig });
             defer self.allocator.free(full);
             try scope.put(full, e.value);
@@ -842,9 +845,14 @@ fn lessThanPair(_: void, a: Pair, b: Pair) bool {
 
 // buildNS marshals the compiled symbols into a marshallable NS, sorted by
 // key. Each symbol key is posted to `wo`; values are already mycelium values.
-fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *const ValueIndex) !NS {
+// The resolved main, if any, is stored under the empty key "" so Module.main
+// can load the entrypoint from the namespace.
+fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *const ValueIndex, main_av: ?myc.AnyValue) !NS {
     var pairs: std.ArrayList(Pair) = .empty;
     defer pairs.deinit(alloc);
+    if (main_av) |mv| {
+        try pairs.append(alloc, .{ .name = "", .value = mv });
+    }
     var it = values_index.iterator();
     while (it.next()) |kv| {
         try pairs.append(alloc, .{ .name = kv.key_ptr.*, .value = kv.value_ptr.* });

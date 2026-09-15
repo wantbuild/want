@@ -4,6 +4,7 @@ pub const vm = @import("mvm");
 pub const myc = @import("mycelium");
 pub const stores = @import("stores");
 pub const zmyc = @import("zigcelium");
+pub const myccanon = @import("myccanon");
 pub const Diagnostics = errors.Diagnostics;
 pub const errors = @import("errors.zig");
 pub const sc = @import("scope.zig");
@@ -15,8 +16,6 @@ pub const ValueIndex = sc.ValueIndex;
 pub const MacroIndex = sc.MacroIndex;
 pub const PrimTable = sc.PrimTable;
 pub const Capture = sc.Capture;
-pub const StructDescEntry = sc.StructDescEntry;
-pub const StructDescM = sc.StructDescM;
 pub const StructLayout = sc.StructLayout;
 pub const StructLayoutField = sc.StructLayoutField;
 pub const UnionLayout = sc.UnionLayout;
@@ -1339,12 +1338,12 @@ pub fn compileTableLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
             const base = try gen.loadDynType(io, wo, d.base);
             switch (base) {
                 .product => |fs| {
-                    const layout = (try structLayoutFromMark(io, wo, gen, d.mark, fs, StructLayout)) orelse return error.NoFieldNames;
+                    const layout = (try structLayoutFromMark(io, wo, gen, d, fs, StructLayout)) orelse return error.NoFieldNames;
                     defer std.heap.page_allocator.free(layout.fields);
                     return compileStructLiteral(io, wo, gen, scope, diags, node, layout, expected);
                 },
                 .sum => |cases| {
-                    const layout = (try structLayoutFromMark(io, wo, gen, d.mark, cases, UnionLayout)) orelse return error.NoFieldNames;
+                    const layout = (try structLayoutFromMark(io, wo, gen, d, cases, UnionLayout)) orelse return error.NoFieldNames;
                     defer std.heap.page_allocator.free(layout.fields);
                     return compileUnionLiteral(io, wo, gen, scope, diags, node, layout, expected);
                 },
@@ -1358,23 +1357,23 @@ pub fn compileTableLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
 }
 
 /// structLayoutFromMark rebuilds a Struct/Union layout from a Distinct's
-/// base (the field/case types in declaration order) and its name->index
-/// mark (a List[Product[String, Byte]] value). Returns null when the mark
-/// is not such a list or its size disagrees with the base. The layout's
-/// field slice is page-allocated and owned by the caller.
-fn structLayoutFromMark(io: std.Io, wo: stores.WO, gen: *Gen, mark: myc.AnyValue, base_fields: []align(1) const myc.AnyType, comptime Layout: type) !?Layout {
-    const raw = myc.load(StructDescM, io, gen.ro, .{ .cid = mark.ref.cid }) catch return null;
-    const entries = zmyc.unmarshal([]StructDescEntry, gen.alloc, io, gen.ro, raw) catch return null;
-    defer gen.alloc.free(entries);
-    if (entries.len != base_fields.len) return null;
-    const fields = try std.heap.page_allocator.alloc(StructLayoutField, entries.len);
+/// base (the field/case types in declaration order) and its myccanon
+/// TypeInfo mark. Returns null when the mark is not a TypeInfo or its size
+/// disagrees with the base. The layout's field slice is page-allocated and
+/// owned by the caller.
+fn structLayoutFromMark(io: std.Io, wo: stores.WO, gen: *Gen, dt: myc.DistinctType, base_fields: []align(1) const myc.AnyType, comptime Layout: type) !?Layout {
+    const info = myccanon.getTypeInfo(io, gen.alloc, gen.ro, dt) catch |e| switch (e) {
+        error.WrongTypeForTypeInfo => return null,
+        else => return e,
+    };
+    defer myccanon.freeTypeInfo(gen.alloc, info);
+    if (info.fields.len != base_fields.len) return null;
+    const fields = try std.heap.page_allocator.alloc(StructLayoutField, info.fields.len);
     errdefer std.heap.page_allocator.free(fields);
-    for (entries) |e| {
+    for (info.fields) |e| {
         if (e.index >= base_fields.len) return null;
-        var buf: [256]u8 = undefined;
-        const n = try myc.readString(io, gen.ro, e.name, buf[0..@min(buf.len, e.name.len)]);
         fields[e.index] = .{
-            .name = try std.heap.page_allocator.dupe(u8, buf[0..n]),
+            .name = try std.heap.page_allocator.dupe(u8, e.name),
             .ty = try gen.loadDynType(io, wo, base_fields[e.index]),
         };
     }
@@ -2403,7 +2402,8 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
             }
             if (children.len != 2) return error.UnsupportedBody;
             const unknown: anyerror = if (base == .sum) error.UnionUnknownCase else error.StructUnknownField;
-            const si = try resolveNameIndex(io, gen, cont.distinct.mark, children[1], unknown);
+            const si = try resolveNameIndex(io, gen, cont.distinct, children[1], unknown);
+            if (si >= fields.len) return unknown;
             // The operand's static type is the Distinct; UNCRAFT it to its
             // base Product/Sum first (mirroring opField), so FIELD sees a
             // statically-known container.
@@ -2426,23 +2426,19 @@ pub fn fieldAccessCode(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
 }
 
 /// resolveNameIndex resolves a field/case *name symbol* against a
-/// StructDesc or SumInfo mark (a List[Product[String, Byte]] value),
-/// returning the field/case's index. An unknown (or non-symbol) name
-/// raises `unknown`.
-fn resolveNameIndex(io: std.Io, gen: *Gen, mark: myc.AnyValue, name_ast: ast_mod.AST, unknown: anyerror) !u32 {
+/// Struct/TaggedUnion Distinct's myccanon TypeInfo mark, returning the
+/// field/case's index. An unknown (or non-symbol) name raises `unknown`.
+fn resolveNameIndex(io: std.Io, gen: *Gen, dt: myc.DistinctType, name_ast: ast_mod.AST, unknown: anyerror) !u32 {
     const name = switch (name_ast.parsed) {
         .Symbol => |s| s,
         else => return error.ExpectedSymbol,
     };
-    const raw = try myc.load(StructDescM, io, gen.ro, .{ .cid = mark.ref.cid });
-    const entries = try zmyc.unmarshal([]StructDescEntry, gen.alloc, io, gen.ro, raw);
-    defer gen.alloc.free(entries);
-    for (entries) |e| {
-        var buf: [256]u8 = undefined;
-        const n = try myc.readString(io, gen.ro, e.name, buf[0..@min(buf.len, e.name.len)]);
-        if (std.mem.eql(u8, name, buf[0..n])) return @intCast(e.index);
-    }
-    return unknown;
+    const info = myccanon.getTypeInfo(io, gen.alloc, gen.ro, dt) catch |e| switch (e) {
+        error.WrongTypeForTypeInfo => return error.NoFieldNames,
+        else => return e,
+    };
+    defer myccanon.freeTypeInfo(gen.alloc, info);
+    return info.fieldIndex(name) orelse unknown;
 }
 
 /// compileWhichCall lowers a zero-argument call on a Sum-typed (or

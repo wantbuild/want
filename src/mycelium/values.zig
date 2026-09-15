@@ -337,10 +337,29 @@ pub fn Port(comptime _motor: type, comptime _sensor: type) type {
     };
 }
 
-pub const AnyProg = packed struct {
+pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
     ref: Ref(Opaque),
     len: u31,
     has_data: bool,
+
+    pub fn init(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
+        const av_size = @bitSizeOf(AnyValue) / 8;
+        const total = av_size + nodes.len * @sizeOf(u32);
+        var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
+        @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
+        for (nodes, 0..) |ins, k| {
+            const c: u32 = isa.ProgBuilder.encode(ins);
+            @memcpy(buf[av_size + k * @sizeOf(u32) ..][0..@sizeOf(u32)], std.mem.asBytes(&c));
+        }
+
+        const ref_cid = try wo.post(io, buf[0..total]);
+
+        return .{
+            .ref = .{ .cid = ref_cid },
+            .len = @intCast(nodes.len),
+            .has_data = true,
+        };
+    }
 
     pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
         return .{ .any_prog = types.AnyProg{} };
@@ -368,11 +387,11 @@ pub const AnyProg = packed struct {
     }
 };
 
-/// the zero value for AnyType is a self reference to the
-/// closest containing Tree.
+/// A self reference to the closest containing Tree.
 /// This is what allows recursive types.
 pub fn Self() AnyType {
-    return .{ .ref = .{ .cid = 0 }, .type2 = types.Type2.AnyValue }; // TODO: Or 0 for Type2?
+    const allOnesCID: stores.CID = @bitCast(@as([256]u1, @splat(1)));
+    return .{ .ref = .{ .cid = allOnesCID }, .type2 = .Tree };
 }
 
 pub const AnyType = packed struct {
@@ -397,7 +416,7 @@ pub const AnyType = packed struct {
     }
 
     pub fn sync(self: AnyType, io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-        if (self.ref.cid == 0) return; // check for the Self sentinel.
+        if (self.isSelf()) return; // check for the Self sentinel.
         if (try dst.existsUnit(io, self.ref.cid)) return;
         var x = try dyn.ManType.init(io, alloc, src, self);
         defer x.deinit();
@@ -407,7 +426,7 @@ pub const AnyType = packed struct {
 
     // isSelf returns true if this type is a self reference.
     pub fn isSelf(self: AnyType) bool {
-        return self.ref != .{};
+        return self == Self();
     }
 
     pub fn isValue() isValuePrivate {
@@ -443,6 +462,15 @@ pub const AnyValue = packed struct {
 
     pub fn isValue() isValuePrivate {
         return .{};
+    }
+
+    /// unwrap unwraps a
+    pub fn unwrap(self: AnyValue, comptime T: type, io: std.Io, s: stores.RO) !T {
+        checkIsValue(T);
+        const at = anyTypeOf(T, io, stores.Null.wo());
+        if (at != self._type) error.AnyValueUnwrapFail;
+        const ref = self.ref.cast(T);
+        try load(T, io, s, ref);
     }
 };
 

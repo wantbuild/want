@@ -3,6 +3,7 @@ pub const ast_mod = @import("../ast.zig");
 pub const myc = @import("mycelium");
 pub const stores = @import("stores");
 pub const zmyc = @import("zigcelium");
+pub const myccanon = @import("myccanon");
 pub const cg = @import("codegen.zig");
 
 pub const Code = cg.Code;
@@ -363,39 +364,18 @@ pub fn resolveTypeName(sym: []const u8) ?TypeName {
     return null;
 }
 
-/// StructDescEntry is one row of a StructDesc: a field name and its index in
-/// the underlying Product. It mirrors the preamble's `(Product String Byte)`.
-pub const StructDescEntry = struct {
-    name: myc.String,
-    index: myc.Byte,
-};
-
-pub const StructDescM = myc.List(zmyc.typeOfMarshal(StructDescEntry));
-
-/// buildStructDesc marshals a layout's field names (in declaration order,
-/// paired with their indices) into the StructDesc mark value of a Struct's
-/// Distinct type.
-pub fn buildStructDesc(io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!myc.AnyValue {
-    return buildNameIndexDesc(io, wo, layout.fields, error.StructTooManyFields);
-}
-
-/// buildSumInfo marshals a union layout's case names (in declaration order,
-/// paired with their indices) into the SumInfo mark value of a TaggedUnion's
-/// Distinct type.
-pub fn buildSumInfo(io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!myc.AnyValue {
-    return buildNameIndexDesc(io, wo, layout.fields, error.UnionTooManyCases);
-}
-
-pub fn buildNameIndexDesc(io: std.Io, wo: stores.WO, fields: []const StructLayoutField, too_many: anyerror) anyerror!myc.AnyValue {
-    const n = fields.len;
-    if (n > 255) return too_many;
-    const entries = try std.heap.page_allocator.alloc(StructDescEntry, n);
-    defer std.heap.page_allocator.free(entries);
+/// buildTypeInfo marshals a layout's field names (in declaration order,
+/// paired with their base Product/Sum indices) into the myccanon TypeInfo
+/// used as the mark of a Struct or TaggedUnion Distinct type. The returned
+/// slice is page-allocated; free `info.fields` after annotatedType has
+/// marshalled it.
+fn buildTypeInfo(fields: []const StructLayoutField) anyerror!myccanon.TypeInfo {
+    const infos = try std.heap.page_allocator.alloc(myccanon.FieldInfo, fields.len);
+    errdefer std.heap.page_allocator.free(infos);
     for (fields, 0..) |f, i| {
-        entries[i] = .{ .name = try myc.String.init(io, wo, f.name), .index = @intCast(i) };
+        infos[i] = .{ .name = f.name, .index = @intCast(i) };
     }
-    const desc_value = try zmyc.marshal([]StructDescEntry, io, wo, entries[0..n]);
-    return myc.AnyValue.init(StructDescM, io, wo, desc_value);
+    return .{ .fields = infos };
 }
 
 /// resolveType resolves a spore type expression (a `def` value) to a mycelium
@@ -476,7 +456,9 @@ pub fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores
             if (ast_index.get(s)) |def| {
                 return resolveStructLayoutDepth(alloc, io, wo, ro, file_scope, ast_index, def, depth + 1);
             }
-            return null;
+            // A symbol imported from a module this compile did not compile:
+            // rebuild the layout from the imported type's posted descriptor.
+            return structLayoutFromScope(alloc, io, ro, file_scope, s);
         },
         .SExpr => |children| {
             if (children.len != 2) return null;
@@ -508,14 +490,15 @@ pub fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores
 
 /// buildStructType resolves a Struct layout into its Distinct value: base is
 /// the product of the fields' types (in declaration order), mark is the
-/// StructDesc. The returned AnyType is the posted Distinct descriptor.
+/// myccanon TypeInfo. The returned AnyType is the posted Distinct descriptor.
 pub fn buildStructType(io: std.Io, wo: stores.WO, layout: StructLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
     var fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
     defer std.heap.page_allocator.free(fields);
     for (layout.fields, 0..) |f, i| fields[i] = try anyTypeFor(io, wo, f.ty);
     const base = try structAnyType(io, wo, .product, fields);
-    const mark = try buildStructDesc(io, wo, layout);
-    const d = myc.DistinctType{ .base = base, .mark = mark };
+    const info = try buildTypeInfo(layout.fields);
+    defer std.heap.page_allocator.free(info.fields);
+    const d = try myccanon.annotatedType(io, wo, std.heap.page_allocator, info, base);
     return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
 }
 
@@ -542,7 +525,9 @@ pub fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.
             if (ast_index.get(s)) |def| {
                 return resolveUnionLayoutDepth(alloc, io, wo, ro, file_scope, ast_index, def, depth + 1);
             }
-            return null;
+            // A symbol imported from a module this compile did not compile:
+            // rebuild the layout from the imported type's posted descriptor.
+            return unionLayoutFromScope(alloc, io, ro, file_scope, s);
         },
         .SExpr => |children| {
             if (children.len != 2) return null;
@@ -574,15 +559,96 @@ pub fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.
 
 /// buildUnionType resolves a TaggedUnion layout into its Distinct value: base
 /// is the Sum of the cases' types (in declaration order), mark is the
-/// SumInfo. The returned AnyType is the posted Distinct descriptor.
+/// myccanon TypeInfo. The returned AnyType is the posted Distinct descriptor.
 pub fn buildUnionType(io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!struct { d: myc.DistinctType, at: myc.AnyType } {
     var fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, layout.fields.len, std.mem.Alignment.@"1", null);
     defer std.heap.page_allocator.free(fields);
     for (layout.fields, 0..) |f, i| fields[i] = try anyTypeFor(io, wo, f.ty);
     const base = try structAnyType(io, wo, .sum, fields);
-    const mark = try buildSumInfo(io, wo, layout);
-    const d = myc.DistinctType{ .base = base, .mark = mark };
+    const info = try buildTypeInfo(layout.fields);
+    defer std.heap.page_allocator.free(info.fields);
+    const d = try myccanon.annotatedType(io, wo, std.heap.page_allocator, info, base);
     return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+}
+
+/// fileScopeAnyType resolves `s` in the file scope and unwraps a value whose
+/// dynamic type is an AnyType into the AnyType it carries (the same unwrap
+/// resolveTypeSym applies to cross-package type aliases). Returns null when
+/// `s` is absent or not an AnyType-carrying value.
+fn fileScopeAnyType(io: std.Io, ro: stores.RO, file_scope: *const FileScope, s: []const u8) !?myc.AnyType {
+    const v = file_scope.get(s) orelse return null;
+    if (v._type.type2.code != .ANY_TYPE or v.ref.cid == 0) return null;
+    var buf: [anyTypeBytes]u8 = undefined;
+    const n = try ro.get(io, v.ref.cid, &buf);
+    if (n != anyTypeBytes) return null;
+    var at: myc.AnyType = undefined;
+    @memcpy(std.mem.asBytes(&at)[0..anyTypeBytes], &buf);
+    return at;
+}
+
+/// distinctFromAnyType loads the Distinct descriptor a posted AnyType wraps,
+/// or returns null when `at` is not a Distinct. The descriptor is stored as
+/// a plain blob (see distinctAnyType), so it is read back byte-wise.
+fn distinctFromAnyType(io: std.Io, ro: stores.RO, at: myc.AnyType) !?myc.DistinctType {
+    if (at.type2.code != .DISTINCT) return null;
+    const d: myc.DistinctType = myc.load(myc.DistinctType, io, ro, .{ .cid = at.ref.cid }) catch return null;
+    return d;
+}
+
+/// layoutFromDistinct rebuilds a Struct or TaggedUnion layout from a
+/// Distinct's base (field/case types in declaration order) and its
+/// myccanon TypeInfo mark. Returns null when the mark is missing or its
+/// size disagrees with the base. The layout's slice is owned by `alloc`.
+const LayoutKind = enum { product, sum };
+
+fn layoutFromDistinct(comptime Layout: type, comptime kind: LayoutKind, alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, d: myc.DistinctType) anyerror!?Layout {
+    const base = try typeFromAnyType(alloc, io, ro, d.base);
+    const base_fields = switch (kind) {
+        .product => switch (base) {
+            .product => |fs| fs,
+            else => return null,
+        },
+        .sum => switch (base) {
+            .sum => |cs| cs,
+            else => return null,
+        },
+    };
+    const info = myccanon.getTypeInfo(io, alloc, ro, d) catch |e| switch (e) {
+        error.WrongTypeForTypeInfo => return null,
+        else => return e,
+    };
+    defer myccanon.freeTypeInfo(alloc, info);
+    if (info.fields.len != base_fields.len) return null;
+    const fields = try alloc.alloc(StructLayoutField, info.fields.len);
+    errdefer alloc.free(fields);
+    for (info.fields) |e| {
+        if (e.index >= base_fields.len) return null;
+        fields[e.index] = .{
+            .name = try alloc.dupe(u8, e.name),
+            .ty = try typeFromAnyType(alloc, io, ro, base_fields[e.index]),
+        };
+    }
+    return .{ .fields = fields };
+}
+
+/// structLayoutFromScope rebuilds a Struct layout for a foreign type: `s` is
+/// resolved in the file scope (a symbol imported from a module this compile
+/// did not compile), unwrapped to its Distinct descriptor, recognized via
+/// myccanon.isStruct, and rebuilt from the base and mark. Returns null when
+/// `s` does not denote a Struct. The layout's slice is owned by `alloc`.
+fn structLayoutFromScope(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, file_scope: *const FileScope, s: []const u8) anyerror!?StructLayout {
+    const at = (try fileScopeAnyType(io, ro, file_scope, s)) orelse return null;
+    const d = (try distinctFromAnyType(io, ro, at)) orelse return null;
+    if (!try myccanon.isStruct(d)) return null;
+    return layoutFromDistinct(StructLayout, .product, alloc, io, ro, d);
+}
+
+/// unionLayoutFromScope is structLayoutFromScope for TaggedUnions.
+fn unionLayoutFromScope(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, file_scope: *const FileScope, s: []const u8) anyerror!?UnionLayout {
+    const at = (try fileScopeAnyType(io, ro, file_scope, s)) orelse return null;
+    const d = (try distinctFromAnyType(io, ro, at)) orelse return null;
+    if (!try myccanon.isTaggedUnion(d)) return null;
+    return layoutFromDistinct(UnionLayout, .sum, alloc, io, ro, d);
 }
 
 pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.dyn.Type {

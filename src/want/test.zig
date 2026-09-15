@@ -255,5 +255,5 @@ test "build/bash.sp compiles against the want stdlib" {
         return err;
     };
     // A clean compile means main resolved (the module exposes an entrypoint).
-    try std.testing.expect(mod.init != null);
+    _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
 }

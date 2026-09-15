@@ -112,6 +112,14 @@ pub const WO = struct {
     }
 };
 
+// Value returns a type for representing a Value stored in a store.
+pub fn Value(comptime T: type) type {
+    return struct {
+        root: T,
+        store: RO,
+    };
+}
+
 // RWD is RW with delete support.
 pub const RWD = struct {
     ptr: *anyopaque,

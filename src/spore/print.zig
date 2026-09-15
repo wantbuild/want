@@ -1,7 +1,7 @@
 const std = @import("std");
 const ast_mod = @import("ast.zig");
 
-pub fn printAst(writer: *std.Io.Writer, ast: ast_mod.AST) !void {
+pub fn printAST(writer: *std.Io.Writer, ast: ast_mod.AST) !void {
     try printNode(writer, ast, true);
 }
 

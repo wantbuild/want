@@ -3,8 +3,9 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const compiler = @import("compiler/compiler.zig");
+const spore = @import("root.zig");
 
-const Module = compiler.Module;
+const Module = spore.Module;
 
 /// TestOutcomeT is the marshalled form of the spore `testing.TestOutcome` type:
 /// a `(Sum {pass: Unit, fail: AnyValue})`. A passing test is case 0 with a
@@ -150,7 +151,6 @@ pub fn failRunResult(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: st
     var entries = [_]TestEntry{.{ .name = name, .outcome = outcome }};
     return zmyc.marshal([]TestEntry, io, wo, entries[0..]);
 }
-
 
 /// isProcTest reports whether `proc` is a Proc whose input is the empty
 /// product (the current `testing.T` shape) and whose output is Unit-like: the

@@ -2,6 +2,7 @@ const std = @import("std");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const compiler = @import("compiler/compiler.zig");
+const spore = @import("root.zig");
 
 // StdLib is the standard library source, embedded at compile time as a
 // JSONSource whose keys are package paths relative to the stdlib root. The
@@ -11,8 +12,7 @@ const StdLib = JSONSource.init(@import("spore_stdlib").json);
 
 const File = compiler.File;
 const FileSlice = compiler.FileSlice;
-
-const Module = compiler.Module;
+const Module = spore.Module;
 const Compiler = compiler.Compiler;
 
 const Diagnostics = compiler.Diagnostics;

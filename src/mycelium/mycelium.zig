@@ -106,31 +106,39 @@ pub const ManagedValue = dyn.ManValue;
 
 pub const print = @import("print.zig");
 
-pub fn makeAnyProg(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
-    const av_size = ANY_VALUE_BYTES;
-    const total = av_size + nodes.len * @sizeOf(u32);
-    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-    @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
-    for (nodes, 0..) |ins, k| {
-        const c: u32 = isa.ProgBuilder.encode(ins);
-        @memcpy(buf[av_size + k * @sizeOf(u32) ..][0..@sizeOf(u32)], std.mem.asBytes(&c));
-    }
-
-    const ref_cid = try wo.post(io, buf[0..total]);
-
-    return AnyProg{
-        .ref = .{ .cid = ref_cid },
-        .len = @intCast(nodes.len),
-        .has_data = true,
-    };
-}
-
 pub fn readString(io: std.Io, ro: stores.RO, list: String, buf: []u8) !u32 {
     if (list.len > buf.len) return error.BufferTooSmall;
     if (list.len == 0) return 0;
     const n = try ro.get(io, list.ref.cid, buf[0..list.len]);
     if (n != list.len) return error.InvalidStringLength;
     return n;
+}
+
+// Once returns a value that is computed only once. The make function only
+// receives a Null store (whose posts are pure content hashes) and an
+// undefined io handle, which store posts never dereference, so make must not
+// itself touch io.
+pub fn Once(comptime T: type, comptime make: fn (io: std.Io, s: stores.WO) anyerror!T) type {
+    values.checkIsValue(T);
+
+    return struct {
+        value: ?T = null,
+        mu: std.atomic.Mutex = .unlocked,
+
+        pub fn get(self: *@This()) !T {
+            // std.atomic.Mutex is tryLock-only; a computation this cheap
+            // makes a bounded spin acceptable.
+            while (!self.mu.tryLock()) {}
+            defer self.mu.unlock();
+
+            if (self.value) |v| return v;
+            const io: std.Io = undefined;
+            const s = stores.Null.wo();
+            const value = try make(io, s);
+            self.value = value;
+            return value;
+        }
+    };
 }
 
 test {

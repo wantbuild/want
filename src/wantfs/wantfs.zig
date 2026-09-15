@@ -303,9 +303,14 @@ pub const PathSpan = Iter.PathSpan;
 // Port consolidates all operations that read from or write to the real POSIX
 // filesystem (importPath, importFile, importDir, materialize). The individual
 // symbols are re-exported below for compatibility with existing call sites.
-pub const porting = @import("./porting.zig");
+const porting = @import("./porting.zig");
 pub const importStream = porting.importStream;
 pub const importPath = porting.importPath;
 pub const importFile = porting.importFile;
 pub const materialize = porting.materialize;
 pub const importDir = porting.importDir;
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = @import("wantfs_test.zig");
+}

@@ -508,7 +508,7 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
         .ok => |v| try zigcelium.unwrapAnyValue(spore.Module, io, alloc, ro, v),
         .err => return compile_res,
     };
-    const init = mod.init orelse return error.NoMain;
+    const init = try mod.main(io, alloc, ro);
 
     // The entrypoint is a typed Proc given as an AnyValue (its type carries
     // In/Out). Build its input to match its declared input type: an empty
@@ -893,7 +893,7 @@ test "spore.compile returns a marshalled Module" {
     };
 
     const mod = try zigcelium.unwrapAnyValue(spore.Module, std.testing.io, std.testing.allocator, rw.ro(), got);
-    try std.testing.expect(mod.init != null);
+    _ = try mod.main(std.testing.io, std.testing.allocator, rw.ro());
 }
 
 const runSnippet = struct {
