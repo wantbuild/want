@@ -5,7 +5,8 @@ pub const myc = @import("mycelium");
 pub const stores = @import("stores");
 pub const zmyc = @import("zigcelium");
 pub const myccanon = @import("myccanon");
-pub const Diagnostics = errors.Diagnostics;
+pub const diag = @import("../diag.zig");
+pub const Diagnostics = diag.Diagnostics;
 pub const errors = @import("errors.zig");
 pub const sc = @import("scope.zig");
 
@@ -41,7 +42,7 @@ pub fn declaredParamsAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *c
     const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, params.len, std.mem.Alignment.@"1", null);
     defer std.heap.page_allocator.free(fields);
     for (params, 0..) |pair, k| {
-        const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, pair.right) catch myc.dyn.Type{ .any_value = .{} };
+        const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, pair.right) catch myc.DynType{ .any_value = .{} };
         fields[k] = try anyTypeFor(io, wo, ty);
     }
     return structAnyType(io, wo, .product, fields);
@@ -53,7 +54,7 @@ pub fn declaredParamsAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *c
 /// "product" is not nested for a single parameter. A parameter whose annotation
 /// fails to resolve (or is AnyValue) becomes an opaque AnyValue cell.
 pub fn paramCellAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, pair: ast_mod.AST.Pair) !myc.AnyType {
-    const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, pair.right) catch myc.dyn.Type{ .any_value = .{} };
+    const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, pair.right) catch myc.DynType{ .any_value = .{} };
     return anyTypeFor(io, wo, ty);
 }
 
@@ -123,7 +124,7 @@ pub const Code = struct {
     /// compileAST to check or coerce an expression against an expected type.
     /// null when the type is dynamic (an untyped parameter, a call) or not
     /// tracked by the (width-based) type model.
-    ty: ?myc.dyn.Type = null,
+    ty: ?myc.DynType = null,
 };
 
 /// Expect classifies a mycelium expected type into what the spore compiler
@@ -138,7 +139,7 @@ pub const Expect = union(enum) {
 };
 
 /// classifyExpected maps a mycelium type descriptor to an Expect.
-pub fn classifyExpected(exp: myc.dyn.Type) Expect {
+pub fn classifyExpected(exp: myc.DynType) Expect {
     const tag = std.meta.activeTag(exp);
     return switch (tag) {
         .bit => .{ .bitwidth = 1 },
@@ -156,7 +157,7 @@ pub fn classifyExpected(exp: myc.dyn.Type) Expect {
 
 /// typesMatch reports whether two static mycelium types are equal in the
 /// coarse structural model the compiler reasons about.
-pub fn typesMatch(got: myc.dyn.Type, want: myc.dyn.Type) bool {
+pub fn typesMatch(got: myc.DynType, want: myc.DynType) bool {
     const gt = std.meta.activeTag(got);
     if (gt != std.meta.activeTag(want)) return false;
     switch (gt) {
@@ -173,7 +174,7 @@ pub fn typesMatch(got: myc.dyn.Type, want: myc.dyn.Type) bool {
 /// (their element types must match), or null when either operand is not a
 /// statically-known List. It drives the `concat` lowering: two Strings
 /// concatenate to a flat List rather than a nested Product.
-pub fn listCatType(a: ?myc.dyn.Type, b: ?myc.dyn.Type) ?myc.dyn.Type {
+pub fn listCatType(a: ?myc.DynType, b: ?myc.DynType) ?myc.DynType {
     if (a == null or b == null) return null;
     const at = a.?;
     const bt = b.?;
@@ -186,7 +187,7 @@ pub fn listCatType(a: ?myc.dyn.Type, b: ?myc.dyn.Type) ?myc.dyn.Type {
 /// bitWidthTy returns the mycelium type of a width-n bit string: Array[Bit, n].
 /// The Bit element descriptor is posted (rather than a zero-ref placeholder),
 /// since the runtime type model loads descriptors out of the store.
-pub fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.dyn.Type {
+pub fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.DynType {
     return .{ .array = .{ .elem = try anyTypeFor(io, wo, .{ .bit = .{} }), .len = width } };
 }
 
@@ -194,7 +195,7 @@ pub fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.dyn.Type {
 /// opaque AnyTypes (void), matching what `myc.Port(void, void)` produces.
 /// Spore has no first-class motor/sensor types yet, so every `(Port M S)`
 /// reference collapses to the same opaque structural type.
-pub fn portType(io: std.Io, wo: stores.WO) !myc.dyn.Type {
+pub fn portType(io: std.Io, wo: stores.WO) !myc.DynType {
     return .{ .port = .{ .motor = try anyTypeFor(io, wo, .{ .product = &.{} }), .sensor = try anyTypeFor(io, wo, .{ .product = &.{} }) } };
 }
 
@@ -202,7 +203,7 @@ pub fn portType(io: std.Io, wo: stores.WO) !myc.dyn.Type {
 /// opaque pointee (`Ref(Opaque)`), i.e. a 256-bit content address with no
 /// statically-known pointee type. In a `(Ref T)` position a CID coerces to the
 /// typed reference instead.
-pub fn opaqueRefType(io: std.Io, wo: stores.WO) !myc.dyn.Type {
+pub fn opaqueRefType(io: std.Io, wo: stores.WO) !myc.DynType {
     return .{ .ref = .{ .elem = try anyTypeFor(io, wo, .{ .opaque_ = .{} }) } };
 }
 
@@ -240,7 +241,7 @@ pub fn structAnyType(io: std.Io, wo: stores.WO, comptime kind: enum { product, s
 /// anyTypeFor serializes a resolved dyn.Type into its AnyType descriptor,
 /// posting any composite descriptors it needs.
 /// TODO: remove this and call postAnyType directly.
-pub fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.dyn.Type) !myc.AnyType {
+pub fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.DynType) !myc.AnyType {
     return ty.toAnyType(io, wo);
 }
 
@@ -286,7 +287,7 @@ pub fn makeProcValue(io: std.Io, wo: stores.WO, input_at: myc.AnyType, out_at: m
 /// lambda's In (the second field) becomes the entrypoint input.
 pub fn mainInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, proc_value: myc.AnyValue) !myc.AnyType {
     _ = wo;
-    var ht = try myc.dyn.ManType.init(io, std.heap.page_allocator, ro, proc_value._type);
+    var ht = try myc.ManagedType.init(io, std.heap.page_allocator, ro, proc_value._type);
     defer ht.deinit();
     const pd = switch (ht.x) {
         .proc => |p| p,
@@ -307,7 +308,7 @@ pub fn mainInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, proc_value: myc.Any
 
 /// lambdaOutType is the resolved return AnyType of a lambda: the full return
 /// type when it resolves, else the simpler expected type, else AnyValue.
-pub fn lambdaOutType(io: std.Io, wo: stores.WO, ret_ty: ?myc.dyn.Type, expected: ?myc.dyn.Type) !myc.AnyType {
+pub fn lambdaOutType(io: std.Io, wo: stores.WO, ret_ty: ?myc.DynType, expected: ?myc.DynType) !myc.AnyType {
     if (ret_ty) |rt| return try anyTypeFor(io, wo, rt);
     if (expected) |et| return try anyTypeFor(io, wo, et);
     return try anyTypeFor(io, wo, .{ .any_value = .{} });
@@ -324,8 +325,8 @@ pub fn capType(io: std.Io, wo: stores.WO, cap: Capture) !myc.AnyType {
 /// The descriptor's composite product/sum field slices are read out of the
 /// store and deep-copied into `alloc`, so the returned type outlives the
 /// short-lived ManType used to decode it.
-pub fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: myc.AnyType) !myc.dyn.Type {
-    var ht = try myc.dyn.ManType.init(io, alloc, ro, at);
+pub fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: myc.AnyType) !myc.DynType {
+    var ht = try myc.ManagedType.init(io, alloc, ro, at);
     defer ht.deinit();
     return dupDynType(alloc, ht.x);
 }
@@ -336,7 +337,7 @@ pub fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: 
 /// product, width 0). Any other case type (String, AnyValue, a
 /// Struct, a nested non-Unit product, ...) has a runtime-dependent
 /// alignment, which is out of scope for now.
-pub fn unionCaseBits(ty: myc.dyn.Type) ?usize {
+pub fn unionCaseBits(ty: myc.DynType) ?usize {
     return switch (ty) {
         .bit => 1,
         .array => |a| blk: {
@@ -401,7 +402,7 @@ pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const F
 /// dynTypeBits returns the statically-known bit width of a mycelium type:
 /// 1 for Bit and n for Array[Bit, n]; every other type has a runtime size
 /// and yields null.
-pub fn dynTypeBits(ty: myc.dyn.Type) ?u16 {
+pub fn dynTypeBits(ty: myc.DynType) ?u16 {
     return switch (ty) {
         .bit => 1,
         .array => |a| blk: {
@@ -415,7 +416,7 @@ pub fn dynTypeBits(ty: myc.dyn.Type) ?u16 {
 /// dupDynType deep-copies a dynamic type into `alloc`, so a type loaded
 /// from a ManType's arena (whose product/sum field slices live there)
 /// outlives the loader.
-pub fn dupDynType(alloc: std.mem.Allocator, ty: myc.dyn.Type) !myc.dyn.Type {
+pub fn dupDynType(alloc: std.mem.Allocator, ty: myc.DynType) !myc.DynType {
     return switch (ty) {
         .sum => |fs| .{ .sum = try dupAnyTypeSlice(alloc, fs) },
         .product => |fs| .{ .product = try dupAnyTypeSlice(alloc, fs) },
@@ -467,7 +468,7 @@ pub const Gen = struct {
     /// ret_ty is the lambda's resolved return type, used to normalize a
     /// recursion's result (live and dead arms) into the declared return shape
     /// by crafting. null when the declared return type does not resolve.
-    ret_ty: ?myc.dyn.Type = null,
+    ret_ty: ?myc.DynType = null,
     /// input_flat is a flat Product descriptor of the lambda's declared
     /// parameter types. A recursion call site crafts its concat-built input
     /// into this flat product so the callee's FIELD parameter bindings (which
@@ -547,7 +548,7 @@ pub const Gen = struct {
         // Bit's descriptor is empty; post the empty blob so type-closure
         // reads succeed for comptime-derived descriptors.
         _ = try wo.post(io, &.{});
-        var ht = try myc.dyn.ManType.init(io, self.alloc, self.ro, at);
+        var ht = try myc.ManagedType.init(io, self.alloc, self.ro, at);
         defer ht.deinit();
         const bits = try ht.x.sizeOf(io, self.alloc, self.ro);
         const buf = try self.alloc.alloc(u8, (bits + 7) / 8);
@@ -580,7 +581,7 @@ pub const Gen = struct {
         const sizes = try std.heap.page_allocator.alloc(myc.Size, n);
         var total_bits: myc.Size = 0;
         for (0..n) |i| {
-            var ht = try myc.dyn.ManType.init(io, self.alloc, self.ro, self.consts.items[i].ty);
+            var ht = try myc.ManagedType.init(io, self.alloc, self.ro, self.consts.items[i].ty);
             defer ht.deinit();
             sizes[i] = try ht.x.sizeOf(io, self.alloc, self.ro);
             total_bits += sizes[i];
@@ -599,9 +600,9 @@ pub const Gen = struct {
     /// loadDynType loads a type descriptor's dynamic structure from the
     /// store, copying slice-backed variants (product/sum field lists) into
     /// the compile allocator so the result outlives the loader's arena.
-    pub fn loadDynType(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.dyn.Type {
+    pub fn loadDynType(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.DynType {
         _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-        var ht = myc.dyn.ManType.init(io, self.alloc, self.ro, at) catch return error.CannotInfer;
+        var ht = myc.ManagedType.init(io, self.alloc, self.ro, at) catch return error.CannotInfer;
         defer ht.deinit();
         // The loaded structure outlives the loader's arena; allocate from
         // the page allocator so per-test leak checking does not flag it.
@@ -614,7 +615,7 @@ pub const Gen = struct {
     /// products), so a Sum case whose payload is an FS or a Port can be laid
     /// out when constructing a Sum value.
     pub fn atSize(self: *Gen, io: std.Io, at: myc.AnyType) !myc.Size {
-        var ht = try myc.dyn.ManType.init(io, self.alloc, self.ro, at);
+        var ht = try myc.ManagedType.init(io, self.alloc, self.ro, at);
         defer ht.deinit();
         return try ht.x.sizeOf(io, self.alloc, self.ro);
     }
@@ -626,7 +627,7 @@ pub const Gen = struct {
         const ref = try self.pb.postRef(bits);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
         const list_bits = try self.pb.concat(ref, len_node);
-        const list_ty: myc.dyn.Type = .{ .list = .{ .elem = elem_at } };
+        const list_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
         const list_at = try anyTypeFor(io, wo, list_ty);
         const exemplar = try self.craftExemplar(io, wo, list_at);
         return self.pb.craft(exemplar, list_bits);
@@ -726,7 +727,7 @@ pub fn lambdaCheckInput(io: std.Io, wo: stores.WO, gen: *Gen, file_scope: *const
 /// recursion codegen exactly — `gen.ret_ty orelse expected` — so a bare
 /// `B<n>` symbol return (which resolveRetType does not resolve) still shapes
 /// the recursion's output.
-pub fn lambdaSelfType(io: std.Io, wo: stores.WO, gen: *Gen, in_ty: vm.Checks.Type, ret_ty: ?myc.dyn.Type, expected: ?myc.dyn.Type, check_alloc: std.mem.Allocator) !vm.Checks.Type {
+pub fn lambdaSelfType(io: std.Io, wo: stores.WO, gen: *Gen, in_ty: vm.Checks.Type, ret_ty: ?myc.DynType, expected: ?myc.DynType, check_alloc: std.mem.Allocator) !vm.Checks.Type {
     _ = wo;
     const in = try check_alloc.create(vm.Checks.Type);
     in.* = in_ty;
@@ -754,14 +755,14 @@ pub fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, data: myc.A
 /// after the body compiles, then the program is walked by mvm's static
 /// analyzer against `check_input`/`check_self`. `diag_beg`/`diag_end` locate
 /// an internal-checker diagnostic.
-pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body_nodes: []const ast_mod.AST, expected: ?myc.dyn.Type, check_input: vm.Checks.Type, check_self: ?vm.Checks.Type, check_alloc: std.mem.Allocator, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body_nodes: []const ast_mod.AST, expected: ?myc.DynType, check_input: vm.Checks.Type, check_self: ?vm.Checks.Type, check_alloc: std.mem.Allocator, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
     if (body_nodes.len == 0) return error.EmptyLambdaBody;
     var last: ?Code = null;
     for (body_nodes, 0..) |expr, i| {
         // The last expression is the body's result and is checked against
         // the declared return type; earlier expressions are statements with
         // no expected type.
-        const expr_expected: ?myc.dyn.Type = if (i == body_nodes.len - 1) expected else null;
+        const expr_expected: ?myc.DynType = if (i == body_nodes.len - 1) expected else null;
         const res = compileAST(io, wo, gen, scope, diags, expr, expr_expected);
         if (res) |code| {
             last = code;
@@ -856,9 +857,9 @@ pub fn scriptMarshaledType(comptime T: type) type {
     return zmyc.typeOfMarshal(T);
 }
 
-/// scriptExpectedType derives the `myc.dyn.Type` a script's final expression is
+/// scriptExpectedType derives the `myc.DynType` a script's final expression is
 /// compiled against, from the script's result type `T`.
-pub fn scriptExpectedType(comptime T: type, io: std.Io, wo: stores.WO, ro: stores.RO, alloc: std.mem.Allocator) !?myc.dyn.Type {
+pub fn scriptExpectedType(comptime T: type, io: std.Io, wo: stores.WO, ro: stores.RO, alloc: std.mem.Allocator) !?myc.DynType {
     const at = try zmyc.deriveAnyType(scriptMarshaledType(T), io, wo);
     return try typeFromAnyType(alloc, io, ro, at);
 }
@@ -877,7 +878,7 @@ pub fn makeLazyValue(comptime T: type, zctx: *zmyc.Ctx, io: std.Io, anyprog: myc
 /// at the lambda's position, used to determine which enclosing-scope
 /// variables the lambda closes over.
 pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
-    const params = lambda[0].parsed.Table;
+    const params = lambda[0].parsed.Table.rows;
     const n = params.len;
     // The body's expected type: the simple expected type (bit widths,
     // AnyValue, Port) when the return type constrains one, else the fully
@@ -910,7 +911,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
 /// program's result. Each top-level body expression is compiled
 /// independently: a failed one is recorded in `diags` and skipped so
 /// later expressions still compile.
-pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type, ret_ty: ?myc.dyn.Type, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
+pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.ProgBuilder);
     defer alloc.destroy(pb);
     pb.* = myc.ProgBuilder.init(alloc);
@@ -1005,7 +1006,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
 ///
 /// Errors are recorded into `diags` as well as returned, so callers that
 /// recover (e.g. a definition's body) observe them.
-pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     return switch (node.parsed) {
         .Number => |s| compileNumber(io, wo, gen, diags, node, s, expected),
         .Symbol => |s| compileSymbolRef(io, wo, gen, scope, diags, node, s, expected),
@@ -1016,8 +1017,8 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .Lambda => |lambda| compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected, .auto),
         .String => |s| compileStringLiteral(io, wo, gen, scope, diags, node, s, expected),
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
-        .Product => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
-        .Table => |pairs| compileTableLiteral(io, wo, gen, scope, diags, node, pairs, expected),
+        .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
+        .Table => |table| compileTableLiteral(io, wo, gen, scope, diags, node, table.rows, expected),
         .CID => |cid| compileCidLiteral(io, wo, gen, scope, diags, node, cid.cid, expected),
         // A bare `#name` in value position has no lowering of its own
         // (primitives are only meaningful at the head of an SExpr). It is
@@ -1033,7 +1034,7 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
 /// and the value fits, it is emitted at that width (widths beyond the
 /// 24-bit immediate limit are built by concatenating two 16-bit halves);
 /// otherwise CannotInfer.
-pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.DynType) anyerror!Code {
     _ = .{ io, wo, diags, node };
     const v = try std.fmt.parseInt(u16, s, 0);
     if (expected) |exp| {
@@ -1060,7 +1061,7 @@ pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 /// static type is known it must match the expected type; a dynamic symbol
 /// (e.g. an untyped parameter) is only acceptable under an `any` expected
 /// type.
-pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.DynType) anyerror!Code {
     _ = .{ io, wo, diags, node };
     const b = scope.get(s) orelse {
         // `self` is the currently-running Proc: a recursion may apply it to
@@ -1115,7 +1116,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 /// proc shape (see LambdaKind); the current scope is the lambda's
 /// enclosing scope for capture analysis. Only an `any` or Proc expected
 /// type is compatible.
-pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, lambda: ast_mod.AST.Lambda, expected: ?myc.dyn.Type, kind: LambdaKind) anyerror!Code {
+pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, lambda: ast_mod.AST.Lambda, expected: ?myc.DynType, kind: LambdaKind) anyerror!Code {
     _ = .{ io, wo, diags, node };
     if (expected) |exp| {
         switch (classifyExpected(exp)) {
@@ -1141,7 +1142,7 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
 /// result (an AnyValue-valued callee's output) is acceptable in any
 /// position: the caller vouches for the value's real type, and only bits
 /// move at runtime.
-pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.dyn.Type, node: ast_mod.AST) anyerror!Code {
+pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.DynType, node: ast_mod.AST) anyerror!Code {
     _ = .{ scope, diags, node };
     const exp = expected orelse return result;
     // An `any` expected type (AnyValue, AnyType, opaque) accepts any
@@ -1161,7 +1162,7 @@ pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diag
 /// not a unit wrapper or T does not match the wrapped element type. It
 /// also recognizes the bit-level equivalence of Bit and Array[Bit, 1]:
 /// both are a single bit, and slot assignment only checks bit counts.
-pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: myc.dyn.Type, exp: myc.dyn.Type) anyerror!?Code {
+pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: myc.DynType, exp: myc.DynType) anyerror!?Code {
     // Bit <-> Array[Bit, 1] equivalence: a width-1 bit string and a Bit
     // hold the same bit, so they check against each other unchanged.
     const got_is_one_bit = std.meta.activeTag(got) == .bit or
@@ -1177,7 +1178,7 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
     // Load the inner leaf's dynamic structure to compare with the
     // result's static type.
     _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-    var ht = myc.dyn.ManType.init(io, gen.alloc, gen.ro, inner) catch return null;
+    var ht = myc.ManagedType.init(io, gen.alloc, gen.ro, inner) catch return null;
     defer ht.deinit();
     if (!typesMatch(got, ht.x)) return null;
 
@@ -1193,17 +1194,17 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
 /// (symbol references, SExpr calls) keep their natural behavior by
 /// compiling with null expected. This lets call sites nudge literal widths
 /// without breaking dynamic argument passing.
-pub fn compileArgSoft(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, arg: ast_mod.AST, preferred: ?myc.dyn.Type) anyerror!Code {
+pub fn compileArgSoft(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, arg: ast_mod.AST, preferred: ?myc.DynType) anyerror!Code {
     if (preferred == null) return compileAST(io, wo, gen, scope, diags, arg, null);
     return switch (arg.parsed) {
-        .Number, .String, .Array, .Product, .Table, .CID => compileAST(io, wo, gen, scope, diags, arg, preferred),
+        .Number, .String, .Array, .Tuple, .Table, .CID => compileAST(io, wo, gen, scope, diags, arg, preferred),
         else => compileAST(io, wo, gen, scope, diags, arg, null),
     };
 }
 
 /// compileStringLiteral compiles a string literal to a String value, recorded
 /// as a compile-time constant in the program data.
-pub fn compileStringLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileStringLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.DynType) anyerror!Code {
     const str_val = try myc.String.init(io, wo, s);
     const byte_ty = try anyTypeFor(io, wo, try byteType(io, wo));
     const string_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
@@ -1220,7 +1221,7 @@ pub fn compileStringLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 /// `Array[Bit]` position (a B256 hash field) it is typed directly as that
 /// bit array — the bits are identical, only the static type tag differs.
 /// Otherwise it has the opaque reference type `Ref(Opaque)`.
-pub fn compileCidLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, cid: [32]u8, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileCidLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, cid: [32]u8, expected: ?myc.DynType) anyerror!Code {
     // A 256-bit Array[Bit] expected type (a B256 content-address field)
     // types the constant as that bit array rather than a Ref.
     if (expected) |e| {
@@ -1237,7 +1238,7 @@ pub fn compileCidLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
             }
         }
     }
-    const ref_ty: myc.dyn.Type = if (expected) |e| blk: {
+    const ref_ty: myc.DynType = if (expected) |e| blk: {
         if (std.meta.activeTag(e) == .ref) break :blk e;
         break :blk try opaqueRefType(io, wo);
     } else try opaqueRefType(io, wo);
@@ -1256,7 +1257,7 @@ pub fn compileCidLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
 /// array's type. Against an expected List[T] it instead posts the
 /// concatenated element bits as one blob and crafts a {ref, len} List — the
 /// same lowering products use.
-pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     if (items.len > MaxParams) return error.TooManyParameters;
     const exp = expected orelse return error.CannotInfer;
     switch (exp) {
@@ -1265,7 +1266,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             // Elements are compiled against the array's element type so
             // their widths match the layout (e.g. Bits in Array[Bit, n]).
             _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-            var elem_ht = myc.dyn.ManType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
+            var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
             defer elem_ht.deinit();
             var bits = if (items.len == 0) try gen.imm(io, wo, 0, 0) else (try compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
             for (0..items.len) |i| {
@@ -1280,7 +1281,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
         },
         .list => |l| {
             _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
-            var elem_ht = myc.dyn.ManType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
+            var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
             defer elem_ht.deinit();
             var bits: ?myc.ProgBuilder.Node = null;
             for (0..items.len) |i| {
@@ -1305,7 +1306,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
 /// analyzer certifies, so it is wrapped (size unchanged — a one-field
 /// product is exactly the cell's own size) and the enclosing product's
 /// CRAFT re-types the packed bits.
-fn concatCellNeedsWrap(declared: myc.dyn.Type) bool {
+fn concatCellNeedsWrap(declared: myc.DynType) bool {
     return switch (declared) {
         .any_value, .opaque_ => true,
         else => false,
@@ -1315,7 +1316,7 @@ fn concatCellNeedsWrap(declared: myc.dyn.Type) bool {
 /// wrapCellAsUnit CRAFTs a value into a unit Product[declared], making it a
 /// strict CONCAT cell. The wrapper is flattened away by the enclosing
 /// product's CRAFT.
-pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilder.Node, declared: myc.dyn.Type) anyerror!myc.ProgBuilder.Node {
+pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilder.Node, declared: myc.DynType) anyerror!myc.ProgBuilder.Node {
     const unit_at = try anyTypeFor(io, wo, .{ .product = &.{try anyTypeFor(io, wo, declared)} });
     const exemplar = try gen.craftExemplar(io, wo, unit_at);
     return gen.pb.craft(exemplar, node);
@@ -1340,7 +1341,7 @@ pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerro
 
 /// compileProductLiteral compiles a positional `{a, b}` literal against an
 /// expected product type.
-pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     const exp = expected orelse return error.CannotInfer;
     const fields = switch (exp) {
         .product => |fs| fs,
@@ -1357,7 +1358,7 @@ pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope
 /// indices 0..n-1) or for a Sum (a single case index selects the active
 /// case). With no expected type the literal cannot be compiled: a table's
 /// type can only come from context.
-pub fn compileTableLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, pairs: []const ast_mod.AST.Pair, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileTableLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, pairs: []const ast_mod.AST.Pair, expected: ?myc.DynType) anyerror!Code {
     const exp = expected orelse return error.CannotInfer;
     switch (exp) {
         .product => |fields| {
@@ -1439,7 +1440,7 @@ fn structLayoutFromMark(io: std.Io, wo: stores.WO, gen: *Gen, dt: myc.DistinctTy
 /// field values: concat the fields, then craft with the product type. Each
 /// field expression is compiled with its declared field type as the
 /// preferred type, widening literals to match.
-pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     if (exprs.len == 0 or exprs.len != fields.len) return error.CannotInfer;
     var field_bits: ?myc.ProgBuilder.Node = null;
     for (0..exprs.len) |i| {
@@ -1462,9 +1463,9 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
 /// compiled against its declared type, concat in declaration order, and
 /// crafted with the Distinct descriptor whose mark records the name->index
 /// mapping.
-pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: StructLayout, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: StructLayout, expected: ?myc.DynType) anyerror!Code {
     const pairs = switch (value.parsed) {
-        .Table => |t| t,
+        .Table => |t| t.rows,
         else => return error.StructExpectedTable,
     };
     if (pairs.len != layout.fields.len) return error.StructArityMismatch;
@@ -1517,9 +1518,9 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 /// with the Distinct descriptor. Cases whose type has no statically-known
 /// width (and thus no static alignment) are rejected, since struct/union
 /// alignment is out of scope for now.
-pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: UnionLayout, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: UnionLayout, expected: ?myc.DynType) anyerror!Code {
     const pairs = switch (value.parsed) {
-        .Table => |t| t,
+        .Table => |t| t.rows,
         else => return error.UnionExpectedTable,
     };
     if (pairs.len != 1) return error.UnionNotSingleCase;
@@ -1570,9 +1571,9 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
 /// sum's descriptor is the (statically known) type operand, the index is
 /// the case's B32 value, and the payload is compiled against the case's
 /// declared type. A zero-width case (Unit) contributes no payload.
-pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, fields: []align(1) const myc.AnyType, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, fields: []align(1) const myc.AnyType, expected: ?myc.DynType) anyerror!Code {
     const pairs = switch (value.parsed) {
-        .Table => |t| t,
+        .Table => |t| t.rows,
         else => return error.SumExpectedTable,
     };
     if (pairs.len != 1) return error.SumNotSingleCase;
@@ -1606,7 +1607,7 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
 /// SExpr; a primitive is never a symbol, so one in any other position is
 /// rejected by compileAST. `expected` threads the desired mycelium type to
 /// forms that can be checked against it.
-pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     const prim = resolveHeadPrim(gen.prims, children);
     if (prim) |p| {
         switch (p) {
@@ -1619,7 +1620,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                     .Table => |table| {
                         var child = Scope.init(gen.alloc, scope);
                         defer child.deinit();
-                        for (table) |pair| {
+                        for (table.rows) |pair| {
                             const nm = switch (pair.left.parsed) {
                                 .Symbol => |s| s,
                                 else => return error.ExpectedSymbol,
@@ -1752,7 +1753,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                         .Number => |n| n,
                         else => "",
                     }, 0) catch null) |si| {
-                        const base: myc.dyn.Type = switch (pt) {
+                        const base: myc.DynType = switch (pt) {
                             .distinct => |d| try gen.loadDynType(io, wo, d.base),
                             else => pt,
                         };
@@ -2025,11 +2026,11 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 /// selected. Each arm lowers to `cond(eq(input, v_i), e_i)` with the
 /// "not already matched" condition folded in via `condNot`, and the arms
 /// are united. All arm expressions must be the same type.
-pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     _ = .{ io, wo, gen, diags, node };
     const input = try compileAST(io, wo, gen, scope, diags, children[1], null);
     const table = switch (children[2].parsed) {
-        .Table => |t| t,
+        .Table => |t| t.rows,
         else => return error.ExpectedMatchTable,
     };
     if (table.len == 0) return error.EmptyMatch;
@@ -2081,8 +2082,8 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const n = table.len;
     // The match's static type: the expected type the arms were conformed
     // to, else the arms' common static type when they agree.
-    const result_ty: ?myc.dyn.Type = expected orelse blk: {
-        var common: ?myc.dyn.Type = null;
+    const result_ty: ?myc.DynType = expected orelse blk: {
+        var common: ?myc.DynType = null;
         for (arms[0..n]) |a| {
             const at = a.ty orelse break :blk null;
             if (common) |c| {
@@ -2127,7 +2128,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 /// a wider add has no lowering yet, and a narrower one is rejected too
 /// (the operands are not Array[Bit, 32] as declared). The result is
 /// statically Array[Bit, 32].
-pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     _ = .{ io, wo, gen, scope, diags, node };
     // Literal operands are widened to B32 so `(add 1 2)` compiles;
     // non-literals keep their natural width and are checked below.
@@ -2164,7 +2165,7 @@ pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
 /// opaque one, whose descriptor falls back to opaque_) has a fixed
 /// 544-bit cell layout instead of a native width, so a concrete argument must
 /// be erased (post + type tag) to match it.
-fn erasureParam(ty: myc.dyn.Type) bool {
+fn erasureParam(ty: myc.DynType) bool {
     return switch (ty) {
         .any_value, .opaque_ => true,
         else => false,
@@ -2176,7 +2177,7 @@ fn erasureParam(ty: myc.dyn.Type) bool {
 /// the head resolves to an Array or List binding, the call is a container
 /// access/assignment instead (see compileContainerCall). The result of a
 /// Proc apply is dynamic, so only an `any` expected type is provable.
-pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.dyn.Type) anyerror!Code {
+pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     // A macro call in expression position expands to its body, which is
     // then compiled normally (so nested macro calls and prim forms expand).
     if (try expandMacro(gen.alloc, gen.macros, node)) |expanded| {
@@ -2215,7 +2216,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const callee_dyn = try gen.loadDynType(io, wo, callee_v._type);
     if (callee_dyn != .proc) return error.NotAProc;
     const pd = callee_dyn.proc;
-    const out_ty: ?myc.dyn.Type = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pd.out);
+    const out_ty: ?myc.DynType = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pd.out);
     const out_bits = if (out_ty) |t| dynTypeBits(t) else null;
 
     const nargs = children.len - 1;
@@ -2233,7 +2234,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     var args: [MaxParams]myc.ProgBuilder.Node = undefined;
     var arg_codes: [MaxParams]Code = undefined;
     for (children[1..], 0..) |arg, i| {
-        const preferred: ?myc.dyn.Type = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
+        const preferred: ?myc.DynType = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
         var a = try compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
         if (param_types) |pts| {
             if (i < pts.len and (pts[i] orelse null) != null and erasureParam(pts[i].?)) {
@@ -2291,7 +2292,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 /// Product from a multi-parameter proc: for one declared parameter the
 /// whole `in` descriptor is that parameter's type. Without the declaration
 /// (an imported callee) the descriptor's product fields stand in.
-pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, children: []const ast_mod.AST, out_bits: ?u16, out_ty: ?myc.dyn.Type) anyerror!Code {
+pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, children: []const ast_mod.AST, out_bits: ?u16, out_ty: ?myc.DynType) anyerror!Code {
     const in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, in_descriptor);
     // The per-argument types: the callee's declared lambda (a def in this
     // file) is authoritative for its parameter count; a one-parameter
@@ -2301,7 +2302,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     var arg_types: []align(1) const myc.AnyType = undefined;
     var arg_single: [1]myc.AnyType align(1) = undefined;
     if (calleeLambda(gen.asts, head)) |lam| {
-        const p = lam[0].parsed.Table.len;
+        const p = lam[0].parsed.Table.rows.len;
         if (p != nargs) return error.TooManyParameters;
         if (p <= 1) {
             arg_single[0] = in_descriptor;
@@ -2370,7 +2371,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 /// Product descriptor of its declared parameter types, or null.
 pub fn calleeFlatInput(io: std.Io, wo: stores.WO, gen: *Gen, head: []const u8) ?myc.AnyType {
     const lam = calleeLambda(gen.asts, head) orelse return null;
-    return flatParamType(io, wo, gen.ro, gen.file_scope, gen.asts, lam[0].parsed.Table);
+    return flatParamType(io, wo, gen.ro, gen.file_scope, gen.asts, lam[0].parsed.Table.rows);
 }
 
 /// argsFlatType builds the flat Product descriptor from the compiled
@@ -2406,7 +2407,7 @@ pub fn argsFlatType(io: std.Io, wo: stores.WO, codes: []const Code) ?myc.AnyType
 ///               the StructDesc mark)
 ///   (u name)    TaggedUnion case access by name (SumInfo mark)
 ///
-pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.dyn.Type) anyerror!?Code {
+pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.DynType) anyerror!?Code {
     const cont = callee.ty orelse return null;
     switch (cont) {
         .array, .list => {
@@ -2473,7 +2474,7 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 /// fieldAccessCode lowers a field/case access to a FIELD with the
 /// statically-resolved index. The result carries the field/case's
 /// static type; for sums the mvm faults when the case is not active.
-pub fn fieldAccessCode(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, callee: Code, field_at: myc.AnyType, si: u32, expected: ?myc.dyn.Type) anyerror!?Code {
+pub fn fieldAccessCode(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, callee: Code, field_at: myc.AnyType, si: u32, expected: ?myc.DynType) anyerror!?Code {
     const field_ty = try gen.loadDynType(io, wo, field_at);
     const field_node = try gen.pb.field(callee.node, try gen.pb.indexConst(si));
     const code = Code{ .node = field_node, .bits = dynTypeBits(field_ty), .ty = field_ty };
@@ -2499,7 +2500,7 @@ fn resolveNameIndex(io: std.Io, gen: *Gen, dt: myc.DistinctType, name_ast: ast_m
 /// compileWhichCall lowers a zero-argument call on a Sum-typed (or
 /// Distinct-of-Sum) symbol to WHICH: the active case index as a B32
 /// value. Callers have verified the arity is exactly 1.
-pub fn compileWhichCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.dyn.Type) anyerror!?Code {
+pub fn compileWhichCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, expected: ?myc.DynType) anyerror!?Code {
     _ = children;
     const which_node = try gen.pb.which(callee.node);
     const code = Code{ .node = which_node, .bits = @as(?u16, 32), .ty = try bitWidthTy(io, wo, 32) };
@@ -2511,7 +2512,7 @@ pub fn compileWhichCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 /// `xs` with slot i set to v (a functional update). The index is
 /// compiled as a B32 value. The VM enforces index bounds and bit widths
 /// at runtime.
-pub fn compileSlotCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, cont: myc.dyn.Type, expected: ?myc.dyn.Type) anyerror!?Code {
+pub fn compileSlotCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, callee: Code, cont: myc.DynType, expected: ?myc.DynType) anyerror!?Code {
     const elem_at: myc.AnyType = switch (cont) {
         .array => |a| a.elem,
         .list => |l| l.elem,
@@ -2569,11 +2570,11 @@ pub fn calleeLambda(asts: *const AstIndex, head: []const u8) ?ast_mod.AST.Lambda
 /// calleeParamTypes resolves the declared parameter types of a def'd
 /// lambda. Returns null when the head is not a def'd lambda. The returned
 /// slice is allocated from the page allocator (it outlives the gen).
-pub fn calleeParamTypes(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, head: []const u8) ?[]const ?myc.dyn.Type {
+pub fn calleeParamTypes(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, head: []const u8) ?[]const ?myc.DynType {
     const lam = calleeLambda(asts, head) orelse return null;
-    const params = lam[0].parsed.Table;
+    const params = lam[0].parsed.Table.rows;
     const page = std.heap.page_allocator;
-    const types = page.alloc(?myc.dyn.Type, params.len) catch return null;
+    const types = page.alloc(?myc.DynType, params.len) catch return null;
     for (params, types) |pair, *t| {
         t.* = resolveType(page, io, wo, ro, file_scope, asts, pair.right) catch null;
     }

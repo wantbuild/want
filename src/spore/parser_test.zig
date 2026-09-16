@@ -3,10 +3,10 @@ const spore = @import("root.zig");
 
 test "parser table" {
     const allocator = std.testing.allocator;
-    var parser = spore.Parser.init(allocator);
+    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
     defer parser.deinit();
 
-    const ASTTag = spore.AST.Node;
+    const ASTTag = spore.AST.Tag;
     const Case = struct {
         source: []const u8,
         expected: union(enum) {
@@ -39,7 +39,7 @@ test "parser table" {
         .{ .source = "\n\n", .expected = .{ .tag = .Newline } },
         .{ .source = "// note\n", .expected = .{ .tag = .Comment } },
         .{ .source = "{}", .expected = .{ .tag = .Body } },
-        .{ .source = "{a, b}", .expected = .{ .tag = .Product } },
+        .{ .source = "{a, b}", .expected = .{ .tag = .Tuple } },
         .{ .source = "{a b}", .expected = .{ .tag = .Body } },
         .{ .source = "{key: value}", .expected = .{ .tag = .Table } },
         .{ .source = "[]", .expected = .{ .tag = .Array } },
@@ -52,20 +52,18 @@ test "parser table" {
     };
 
     for (cases) |case| {
-        var diags = spore.Diagnostics.init(allocator);
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
         defer diags.deinit();
         const parsed = parser.parseStr(case.source, &diags);
         switch (case.expected) {
             .err => {
                 // Recovery records the failure as a diagnostic rather than
                 // aborting the whole parse, so parseStr still returns an AST.
-                var ast = try parsed;
-                defer ast.deinit(allocator);
+                _ = try parsed;
                 try std.testing.expect(diags.count() >= 1);
             },
             .root_count => |expected_count| {
-                var ast = try parsed;
-                defer ast.deinit(allocator);
+                const ast = try parsed;
 
                 switch (ast.parsed) {
                     .SExpr => |nodes| try std.testing.expectEqual(expected_count, nodes.len),
@@ -73,8 +71,7 @@ test "parser table" {
                 }
             },
             .tag => |expected_tag| {
-                var ast = try parsed;
-                defer ast.deinit(allocator);
+                const ast = try parsed;
 
                 const nodes = switch (ast.parsed) {
                     .SExpr => |n| n,
@@ -84,8 +81,7 @@ test "parser table" {
                 try std.testing.expectEqual(expected_tag, std.meta.activeTag(nodes[0].parsed));
             },
             .string => |expected_string| {
-                var ast = try parsed;
-                defer ast.deinit(allocator);
+                const ast = try parsed;
 
                 const nodes = switch (ast.parsed) {
                     .SExpr => |n| n,
@@ -105,13 +101,12 @@ test "parser table" {
 const Allocator = std.mem.Allocator;
 
 fn parseCheckingErrors(allocator: Allocator, source: []const u8, want_errors: usize) !void {
-    var parser = spore.Parser.init(allocator);
+    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
     defer parser.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
     const parsed = parser.parseStr(source, &diags);
-    var ast = try parsed;
-    defer ast.deinit(allocator);
+    _ = try parsed;
     try std.testing.expectEqual(want_errors, diags.count());
 }
 
@@ -123,12 +118,11 @@ test "parser recovers multiple independent errors in one file" {
 test "parser recovers a bad value between two valid ones" {
     const allocator = std.testing.allocator;
     const source = "a @00 b";
-    var parser = spore.Parser.init(allocator);
+    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
     defer parser.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
-    var ast = try parser.parseStr(source, &diags);
-    defer ast.deinit(allocator);
+    const ast = try parser.parseStr(source, &diags);
 
     try std.testing.expectEqual(@as(usize, 1), diags.count());
     try std.testing.expectEqualStrings("invalid cid: expected 64 hex digits", diags.items.items[0].msg);
@@ -147,12 +141,11 @@ test "parser recovers a bad value between two valid ones" {
 test "parser recovers inside a product" {
     const allocator = std.testing.allocator;
     const source = "{a, @0, b}";
-    var parser = spore.Parser.init(allocator);
+    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
     defer parser.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
-    var ast = try parser.parseStr(source, &diags);
-    defer ast.deinit(allocator);
+    const ast = try parser.parseStr(source, &diags);
 
     try std.testing.expectEqual(@as(usize, 1), diags.count());
     switch (ast.parsed) {
@@ -160,8 +153,8 @@ test "parser recovers inside a product" {
             // The bad `@0` is dropped, but `a` and `b` survive.
             try std.testing.expectEqual(@as(usize, 1), root.len);
             const prod = &root[0];
-            try std.testing.expectEqual(.Product, std.meta.activeTag(prod.parsed));
-            try std.testing.expectEqual(@as(usize, 2), prod.parsed.Product.len);
+            try std.testing.expectEqual(.Tuple, std.meta.activeTag(prod.parsed));
+            try std.testing.expectEqual(@as(usize, 2), prod.parsed.Tuple.len);
         },
         else => return error.ExpectedSExpr,
     }
@@ -170,12 +163,11 @@ test "parser recovers inside a product" {
 test "parser records a diagnostic for an unterminated string" {
     const allocator = std.testing.allocator;
     const source = "\"oops";
-    var parser = spore.Parser.init(allocator);
+    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
     defer parser.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
-    var ast = try parser.parseStr(source, &diags);
-    defer ast.deinit(allocator);
+    _ = try parser.parseStr(source, &diags);
 
     try std.testing.expectEqual(@as(usize, 1), diags.count());
     try std.testing.expectEqualStrings("unterminated string", diags.items.items[0].msg);

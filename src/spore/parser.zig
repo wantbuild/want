@@ -20,18 +20,27 @@ pub const ParseError = std.mem.Allocator.Error || error{
     UnexpectedCommaInBody,
 };
 
+/// The Parser serves as an arena for ASTs.
+/// Parsers should typically be created 1 per file, in parallel if possible.
+/// Each parser is single threaded.
 pub const Parser = struct {
     const Self = @This();
-    allocator: std.mem.Allocator,
+    allocator: std.heap.ArenaAllocator,
 
-    pub fn init(allocator: std.mem.Allocator) Self {
+    pub fn init(allocator: std.heap.ArenaAllocator) Self {
         return .{
             .allocator = allocator,
         };
     }
 
+    /// gpa returns the allocation interface of the parser's arena: AST nodes
+    /// are allocated in the arena and freed all at once by deinit.
+    fn gpa(self: *Self) std.mem.Allocator {
+        return self.allocator.allocator();
+    }
+
     pub fn deinit(self: *Self) void {
-        _ = self;
+        self.allocator.deinit();
     }
 
     /// parseStr parses `source` into an AST. Multiple independent errors are
@@ -46,14 +55,12 @@ pub const Parser = struct {
     fn parseSExpr(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
         var nodes = std.ArrayList(ast.AST).empty;
-        defer nodes.deinit(self.allocator);
-        errdefer deinitNodeSlice(self.allocator, nodes.items);
-
+        defer nodes.deinit(self.gpa());
         while (index.* < source.len) {
             self.skipHorizontalWhitespace(source, index);
             const pos = index.*;
             if (self.parseNewline(source, index)) {
-                try nodes.append(self.allocator, .{
+                try nodes.append(self.gpa(), .{
                     .beg = @as(u32, @intCast(pos)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .Newline,
@@ -67,7 +74,7 @@ pub const Parser = struct {
             // comment and the next comment does not strand the parser on the
             // `//` (the comment itself consumes its trailing newline).
             if (self.parseComment(source, index)) |comment_text| {
-                try nodes.append(self.allocator, .{
+                try nodes.append(self.gpa(), .{
                     .beg = @as(u32, @intCast(pos)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .{ .Comment = comment_text },
@@ -77,7 +84,7 @@ pub const Parser = struct {
 
             const value = self.parseValue(source, index, diags);
             if (value) |node| {
-                try nodes.append(self.allocator, node);
+                try nodes.append(self.gpa(), node);
             } else |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
                 self.resync(source, index);
@@ -87,7 +94,7 @@ pub const Parser = struct {
             _ = self.consumeIf(source, index, ',');
         }
 
-        const owned = try nodes.toOwnedSlice(self.allocator);
+        const owned = try nodes.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -175,12 +182,10 @@ pub const Parser = struct {
         try self.expectChar(source, index, '(');
 
         var nodes = std.ArrayList(ast.AST).empty;
-        defer nodes.deinit(self.allocator);
-        errdefer deinitNodeSlice(self.allocator, nodes.items);
-
+        defer nodes.deinit(self.gpa());
         self.skipHorizontalWhitespace(source, index);
         if (self.consumeIf(source, index, ')')) {
-            const empty = try self.allocator.alloc(ast.AST, 0);
+            const empty = try self.gpa().alloc(ast.AST, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -192,7 +197,7 @@ pub const Parser = struct {
             self.skipHorizontalWhitespace(source, index);
             const pos = index.*;
             if (self.parseNewline(source, index)) {
-                try nodes.append(self.allocator, .{
+                try nodes.append(self.gpa(), .{
                     .beg = @as(u32, @intCast(pos)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .Newline,
@@ -203,7 +208,7 @@ pub const Parser = struct {
             if (self.consumeIf(source, index, ')')) break;
             const item_beg = index.*;
             if (self.parseComment(source, index)) |comment_text| {
-                try nodes.append(self.allocator, .{
+                try nodes.append(self.gpa(), .{
                     .beg = @as(u32, @intCast(index.*)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .{ .Comment = comment_text },
@@ -213,7 +218,7 @@ pub const Parser = struct {
 
             const value = self.parseValue(source, index, diags);
             if (value) |node| {
-                try nodes.append(self.allocator, node);
+                try nodes.append(self.gpa(), node);
             } else |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
                 self.resync(source, index);
@@ -230,7 +235,7 @@ pub const Parser = struct {
             if (self.consumeIf(source, index, ')')) break;
         }
 
-        const owned = try nodes.toOwnedSlice(self.allocator);
+        const owned = try nodes.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -243,16 +248,14 @@ pub const Parser = struct {
         try self.expectChar(source, index, '{');
 
         var nodes = std.ArrayList(ast.AST).empty;
-        defer nodes.deinit(self.allocator);
-        errdefer deinitNodeSlice(self.allocator, nodes.items);
-
+        defer nodes.deinit(self.gpa());
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, '}')) {
-            const empty = try self.allocator.alloc(ast.AST, 0);
+            const empty = try self.gpa().alloc(ast.AST, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .parsed = .{ .Product = empty },
+                .parsed = .{ .Tuple = empty },
             };
         }
 
@@ -260,7 +263,7 @@ pub const Parser = struct {
             const item_beg = index.*;
             const value = self.parseValue(source, index, diags);
             if (value) |node| {
-                try nodes.append(self.allocator, node);
+                try nodes.append(self.gpa(), node);
             } else |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
                 self.resync(source, index);
@@ -277,11 +280,11 @@ pub const Parser = struct {
             if (self.consumeIf(source, index, '}')) break;
         }
 
-        const owned = try nodes.toOwnedSlice(self.allocator);
+        const owned = try nodes.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .parsed = .{ .Product = owned },
+            .parsed = .{ .Tuple = owned },
         };
     }
 
@@ -293,12 +296,10 @@ pub const Parser = struct {
         try self.expectChar(source, index, '{');
 
         var nodes = std.ArrayList(ast.AST).empty;
-        defer nodes.deinit(self.allocator);
-        errdefer deinitNodeSlice(self.allocator, nodes.items);
-
+        defer nodes.deinit(self.gpa());
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, '}')) {
-            const empty = try self.allocator.alloc(ast.AST, 0);
+            const empty = try self.gpa().alloc(ast.AST, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -310,7 +311,7 @@ pub const Parser = struct {
             const item_beg = index.*;
             const value = self.parseValue(source, index, diags);
             if (value) |node| {
-                try nodes.append(self.allocator, node);
+                try nodes.append(self.gpa(), node);
             } else |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
                 self.resync(source, index);
@@ -324,7 +325,7 @@ pub const Parser = struct {
             if (self.consumeIf(source, index, '}')) break;
         }
 
-        const owned = try nodes.toOwnedSlice(self.allocator);
+        const owned = try nodes.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -337,12 +338,10 @@ pub const Parser = struct {
         try self.expectChar(source, index, '[');
 
         var nodes = std.ArrayList(ast.AST).empty;
-        defer nodes.deinit(self.allocator);
-        errdefer deinitNodeSlice(self.allocator, nodes.items);
-
+        defer nodes.deinit(self.gpa());
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, ']')) {
-            const empty = try self.allocator.alloc(ast.AST, 0);
+            const empty = try self.gpa().alloc(ast.AST, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -354,7 +353,7 @@ pub const Parser = struct {
             const item_beg = index.*;
             const value = self.parseValue(source, index, diags);
             if (value) |node| {
-                try nodes.append(self.allocator, node);
+                try nodes.append(self.gpa(), node);
             } else |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
                 self.resync(source, index);
@@ -371,7 +370,7 @@ pub const Parser = struct {
             if (self.consumeIf(source, index, ']')) break;
         }
 
-        const owned = try nodes.toOwnedSlice(self.allocator);
+        const owned = try nodes.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -379,19 +378,17 @@ pub const Parser = struct {
         };
     }
 
-    fn parseTable(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError![]ast.AST.Pair {
+    fn parseTable(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.Table {
         try self.expectChar(source, index, '{');
 
         var entries = std.ArrayList(ast.AST.Pair).empty;
-        defer entries.deinit(self.allocator);
-        errdefer deinitPairSlice(self.allocator, entries.items);
+        defer entries.deinit(self.gpa());
 
-        self.skipWhitespace(source, index);
-        if (self.consumeIf(source, index, '}')) {
-            return try self.allocator.alloc(ast.AST.Pair, 0);
-        }
-
+        var trailing_comma = false;
         while (true) {
+            self.skipWhitespace(source, index);
+            if (self.consumeIf(source, index, '}')) break;
+
             const key_beg = index.*;
             const key = self.parseValue(source, index, diags);
             if (key) |k| {
@@ -402,7 +399,7 @@ pub const Parser = struct {
                 const val_beg = index.*;
                 const value = self.parseValue(source, index, diags);
                 if (value) |v| {
-                    try entries.append(self.allocator, .{ .left = k, .right = v });
+                    try entries.append(self.gpa(), .{ .left = k, .right = v });
                 } else |err| {
                     try self.record(diags, err, @intCast(val_beg), @intCast(index.*));
                     self.resync(source, index);
@@ -416,16 +413,14 @@ pub const Parser = struct {
             }
 
             if (self.consumeIf(source, index, ',')) {
-                self.skipWhitespace(source, index);
-                if (self.consumeIf(source, index, '}')) break;
+                trailing_comma = true;
                 continue;
             }
-
-            if (self.consumeIf(source, index, '}')) break;
+            trailing_comma = false;
         }
 
-        const owned = try entries.toOwnedSlice(self.allocator);
-        return owned;
+        const rows = try entries.toOwnedSlice(self.gpa());
+        return .{ .rows = rows, .trailing_comma = trailing_comma };
     }
 
     fn parseSymbol(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError![]const u8 {
@@ -474,11 +469,11 @@ pub const Parser = struct {
         self.skipWhitespace(source, index);
         const body = try self.parseBody(source, index, diags);
 
-        const children = try self.allocator.alloc(ast.AST, 3);
+        const children = try self.gpa().alloc(ast.AST, 3);
         children[0] = args;
         children[1] = ret;
         children[2] = body;
-        return children;
+        return children[0..3];
     }
 
     /// parseLambdaArgs parses the arguments table of a Lambda, always as a
@@ -663,19 +658,6 @@ pub const Parser = struct {
         }
     }
 };
-
-fn deinitNodeSlice(allocator: std.mem.Allocator, nodes: []ast.AST) void {
-    for (nodes) |*node| {
-        node.deinit(allocator);
-    }
-}
-
-fn deinitPairSlice(allocator: std.mem.Allocator, pairs: []ast.AST.Pair) void {
-    for (pairs) |*pair| {
-        pair.left.deinit(allocator);
-        pair.right.deinit(allocator);
-    }
-}
 
 /// braceKind classifies a `{`-delimited literal by its top-level content: a
 /// `:` at depth 0 makes a Table, a `,` at depth 0 makes a Product (tuple),

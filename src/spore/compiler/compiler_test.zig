@@ -55,7 +55,7 @@ fn fresh() struct { store: stores.Mem, diags: spore.Diagnostics, allocator: std.
     const allocator = std.testing.allocator;
     return .{
         .store = stores.Mem.init(allocator),
-        .diags = spore.Diagnostics.init(allocator),
+        .diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator)),
         .allocator = allocator,
     };
 }
@@ -64,7 +64,7 @@ fn compileOk(source: []const u8) !struct { store: stores.Mem, diags: spore.Diagn
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
     errdefer store.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     errdefer diags.deinit();
     const output = try compileSource(&store, &diags, source);
     return .{ .store = store, .diags = diags, .output = output };
@@ -74,7 +74,7 @@ test "compiler empty package" {
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
     const files: [0]spore.File = .{};
     var compiler = spore.Compiler.init(allocator, spore.preamble, noop_source);
@@ -172,10 +172,10 @@ test "a single-argument main's in is the argument's type, not a Product" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 
-    var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
+    var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
     defer ht.deinit();
     const in_at = ht.x.proc.in;
-    var in_ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
+    var in_ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
     defer in_ht.deinit();
     // The in must be B32 (Array[Bit, 32]) directly — not Product[B32].
     try std.testing.expect(in_ht.x == .array);
@@ -216,10 +216,10 @@ test "main on an inline lambda sets init to a Proc" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 
-    var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
+    var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), init._type);
     defer ht.deinit();
     const in_at = ht.x.proc.in;
-    var in_ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
+    var in_ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, d.store.ro(), in_at);
     defer in_ht.deinit();
     try std.testing.expect(in_ht.x == .array);
     try std.testing.expectEqual(@as(u32, 32), in_ht.x.array.len);
@@ -1060,7 +1060,7 @@ const Runner = struct {
     /// for the symbol `name` in the module namespace, requiring the compile
     /// to be clean (no diagnostics).
     fn compileSymbol(self: *Runner, source: []const u8, name: []const u8) !myc.AnyValue {
-        var diags = spore.Diagnostics.init(std.testing.allocator);
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
         defer diags.deinit();
         const mod = try self.compileModule(source, &diags);
         try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -1468,7 +1468,7 @@ test "match arms must have the same type" {
         \\(def bad \{x: B8} AnyValue {(match x { 0 : 1, 1 : 256 })})
         \\
     ;
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule(source, &diags);
     try std.testing.expectEqual(@as(usize, 1), diags.count());
@@ -1511,7 +1511,7 @@ test "macro expansion nests so a macro can feed another" {
         \\(def pair (Pair B8 B16))
         \\
     ;
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule(source, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -1701,7 +1701,7 @@ test "#typed builds a tagged union value from a single-case literal" {
     var d: myc.DistinctType = undefined;
     @memcpy(std.mem.asBytes(&d)[0 .. dbits / 8], &dbytes);
 
-    var ht = try myc.dyn.ManType.init(r.io(), std.testing.allocator, r.ro(), d.base);
+    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), d.base);
     defer ht.deinit();
     try std.testing.expectEqual(@as(usize, 2), ht.x.sum.len);
 
@@ -2069,7 +2069,7 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
     const mod = try builder.build(std.testing.io, store.ro(), store.wo(), "b", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -2101,7 +2101,7 @@ test "cross-file references within a module resolve" {
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
 
     // Each case is a two-file package where the second file references a
@@ -2133,7 +2133,7 @@ test "a function call with a B8 return type compiles" {
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
 
     // A call whose result is checked against a concrete B8 return type must
@@ -2157,7 +2157,7 @@ test "an inline main runs through the vm" {
 
     // The inline lambda is promoted to the entrypoint Proc and executes like
     // a symbol-defined main would.
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule("(def B8 (Array Bit 8))\n(main \\{x: B8} B8 {x})\n", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -2174,7 +2174,7 @@ test "an inline main closure runs through the vm" {
 
     // An inline lambda that references a def closes over nothing at top
     // level; its promotion to main strips the (empty) context.
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule("(def f \\{x: B8} B8 {x})\n(main \\{x: B8} B8 {(f x)})\n", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -2336,7 +2336,7 @@ test "a typed task wrapper uncraffts its struct task" {
     // value crossing the port carries the plain Product descriptor (the
     // shape the host's unwrapAnyValue expects).
     try std.testing.expectEqual(myc.Type2.Product(2), result._type.type2);
-    var ht = try myc.dyn.ManType.init(r.io(), std.testing.allocator, r.ro(), result._type);
+    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), result._type);
     defer ht.deinit();
     try std.testing.expect(ht.x == .product);
     try std.testing.expectEqual(@as(usize, 2), ht.x.product.len);
@@ -2486,7 +2486,7 @@ test "structs and tagged unions resolve from a foreign module" {
         "(def circle \\{} a.Shape {(#typed a.Shape {circle: 7})})\n" ++
         "(def rad \\{s: a.Shape} B16 {(s circle)})\n" ++
         "(def bad \\{p: a.Point} B8 {(p zed)})\n" }};
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &diags);
 
@@ -2498,7 +2498,7 @@ test "structs and tagged unions resolve from a foreign module" {
 test "compileScript evaluates the last expression with a def" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
     const v = try evalScript(&store, &diags, u8, "(def f \\{} B8 {7})\n(f)\n");
@@ -2508,7 +2508,7 @@ test "compileScript evaluates the last expression with a def" {
 test "compileScript evaluates a trailing literal" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
     const v = try evalScript(&store, &diags, u8, "42\n");
@@ -2518,7 +2518,7 @@ test "compileScript evaluates a trailing literal" {
 test "compileScript records diagnostics for a bad final expression" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
     var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
@@ -2531,7 +2531,7 @@ test "compileScript records diagnostics for a bad final expression" {
 test "compileScript requires a trailing expression" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
     var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
@@ -2544,7 +2544,7 @@ test "compileScript requires a trailing expression" {
 test "compileScript evaluates a trailing list literal" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
     const strs = try evalScript(&store, &diags, []const []const u8, "[\"a\", \"b\", \"c\"]\n");
@@ -2561,7 +2561,7 @@ test "compileScript evaluates a trailing list literal" {
 test "compileScript evaluates a trailing table literal" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
     const Pair = struct { a: []const u8, b: []const u8 };

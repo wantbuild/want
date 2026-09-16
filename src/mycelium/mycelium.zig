@@ -99,7 +99,7 @@ pub const bitArrayData = isa.bitArrayData;
 /// It is a 32-bit unsigned integer: no mycelium value or composite is wider.
 pub const Size = u32;
 
-pub const dyn = @import("dyn.zig");
+const dyn = @import("dyn.zig");
 pub const DynValue = dyn.Value;
 pub const DynType = dyn.Type;
 pub const ManagedType = dyn.ManType;

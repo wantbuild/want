@@ -236,10 +236,10 @@ pub const CaptureWalker = struct {
         switch (node.parsed) {
             .Symbol => |s| try self.walkSymbol(s),
             .SExpr => |children| try self.walkSExpr(children),
-            .Product => |children| for (children) |c| try self.walkNode(c),
+            .Tuple => |children| for (children) |c| try self.walkNode(c),
             .Array => |children| for (children) |c| try self.walkNode(c),
             .Body => |children| for (children) |c| try self.walkNode(c),
-            .Table => |pairs| for (pairs) |pair| try self.walkNode(pair.right),
+            .Table => |table| for (table.rows) |pair| try self.walkNode(pair.right),
             // A nested lambda compiles to its own Proc value; its own body is
             // analyzed (against this scope) when it is compiled.
             .Lambda => {},
@@ -267,10 +267,10 @@ pub const CaptureWalker = struct {
             if (p == .let and children.len == 3) {
                 switch (children[1].parsed) {
                     .Table => |table| {
-                        for (table) |pair| try self.walkNode(pair.right);
+                        for (table.rows) |pair| try self.walkNode(pair.right);
                         var added: [MaxParams][]const u8 = undefined;
                         var n_added: usize = 0;
-                        for (table) |pair| {
+                        for (table.rows) |pair| {
                             const nm = switch (pair.left.parsed) {
                                 .Symbol => |s| s,
                                 else => continue,
@@ -320,7 +320,7 @@ pub fn collectCaptures(alloc: std.mem.Allocator, prims: *const PrimTable, lambda
     defer w.deinit();
 
     // The lambda's own parameters shadow enclosing names.
-    for (lambda[0].parsed.Table) |pair| {
+    for (lambda[0].parsed.Table.rows) |pair| {
         switch (pair.left.parsed) {
             .Symbol => |s| try w.bound.put(s, {}),
             else => {},
@@ -383,7 +383,7 @@ fn buildTypeInfo(fields: []const StructLayoutField) anyerror!myccanon.TypeInfo {
 /// aliases; named types are resolved by re-evaluating their `def` AST from
 /// `ast_index`, or, for a compound `{pkg}.{symbol}` name, from the imported
 /// module's type alias dumped into `file_scope`.
-pub fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!myc.dyn.Type {
+pub fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!myc.DynType {
     return switch (node.parsed) {
         .Symbol => |s| try resolveTypeSym(allocator, io, wo, ro, file_scope, ast_index, s),
         .SExpr => |children| try resolveTypeSExpr(allocator, io, wo, ro, file_scope, ast_index, children),
@@ -391,7 +391,7 @@ pub fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: 
     };
 }
 
-pub fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, s: []const u8) anyerror!myc.dyn.Type {
+pub fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, s: []const u8) anyerror!myc.DynType {
     if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
     if (std.mem.eql(u8, s, "AnyType")) return .{ .any_type = .{} };
     if (std.mem.eql(u8, s, "Bit")) return .{ .bit = .{} };
@@ -429,7 +429,7 @@ pub fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, r
 /// defining source) and its resolved static type.
 pub const StructLayoutField = struct {
     name: []const u8,
-    ty: myc.dyn.Type,
+    ty: myc.DynType,
 };
 
 /// StructLayout is the compile-time description of a `(Struct {name: T, ...})`
@@ -469,7 +469,7 @@ pub fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores
             };
             if (!head) return null;
             const table = switch (children[1].parsed) {
-                .Table => |t| t,
+                .Table => |t| t.rows,
                 else => return error.InvalidTypeExpr,
             };
             const fields = try alloc.alloc(StructLayoutField, table.len);
@@ -538,7 +538,7 @@ pub fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.
             };
             if (!head) return null;
             const table = switch (children[1].parsed) {
-                .Table => |t| t,
+                .Table => |t| t.rows,
                 else => return error.InvalidTypeExpr,
             };
             const fields = try alloc.alloc(StructLayoutField, table.len);
@@ -651,7 +651,7 @@ fn unionLayoutFromScope(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, fil
     return layoutFromDistinct(UnionLayout, .sum, alloc, io, ro, d);
 }
 
-pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.dyn.Type {
+pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.DynType {
     if (children.len == 0) return error.InvalidTypeExpr;
     const head_sym: ?[]const u8 = switch (children[0].parsed) {
         .Symbol => |s| s,
@@ -705,7 +705,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             // StructDesc: field name -> index.
             if (children.len != 2) return error.InvalidTypeExpr;
             const table = switch (children[1].parsed) {
-                .Table => |t| t,
+                .Table => |t| t.rows,
                 else => return error.InvalidTypeExpr,
             };
             var fields = try allocator.alloc(StructLayoutField, table.len);
@@ -727,7 +727,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             // case name -> index.
             if (children.len != 2) return error.InvalidTypeExpr;
             const table = switch (children[1].parsed) {
-                .Table => |t| t,
+                .Table => |t| t.rows,
                 else => return error.InvalidTypeExpr,
             };
             var fields = try allocator.alloc(StructLayoutField, table.len);
@@ -755,7 +755,7 @@ pub fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro
     // Fields are either a name-keyed table `(Product {a: T, ...})` (names
     // are ignored for structural typing) or positional `(Sum A B, ...)`.
     if (children[1].parsed == .Table) {
-        for (children[1].parsed.Table) |pair| {
+        for (children[1].parsed.Table.rows) |pair| {
             const ft = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right);
             try out.append(allocator, try anyTypeFor(io, wo, ft));
         }
@@ -774,7 +774,7 @@ pub fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro
 /// The special return symbols (AnyValue/Unit/B<n>) keep retExpected's exact
 /// behavior; a named type alias (e.g. a def'd `Mount`) resolves to its full
 /// type, so a lambda-valued def's Proc carries a real return descriptor.
-pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, macros: *const MacroIndex, ret: ast_mod.AST) anyerror!?myc.dyn.Type {
+pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, macros: *const MacroIndex, ret: ast_mod.AST) anyerror!?myc.DynType {
     if (ret.parsed == .Symbol) {
         const s = ret.parsed.Symbol;
         if (std.mem.eql(u8, s, "AnyValue")) return null;
@@ -799,7 +799,7 @@ pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
 /// `B<n>` symbol constrains the body to a bit string of that width. Unknown
 /// or unsupported widths yield null (no constraint), falling back to the
 /// normal translation rules.
-pub fn retExpected(io: std.Io, wo: stores.WO, ret: ast_mod.AST) !?myc.dyn.Type {
+pub fn retExpected(io: std.Io, wo: stores.WO, ret: ast_mod.AST) !?myc.DynType {
     // A `(Port M S)` return type resolves to the structural Port type; the
     // motor/sensor arguments are not yet first-class spore types, so they are
     // structurally void.
@@ -935,7 +935,7 @@ pub fn macroDefn(value: ast_mod.AST) anyerror!MacroDef {
     // The params tuple may parse as a Product (`{a, b, c}`) or, without
     // commas, a Body (`{elem}`); either way each element must be a symbol.
     const params = switch (children[1].parsed) {
-        .Product => |p| p,
+        .Tuple => |p| p,
         .Body => |b| b,
         else => return error.ExpectedMacroParams,
     };
@@ -979,11 +979,12 @@ pub fn substitute(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: [
             break :blk node.parsed;
         },
         .SExpr => |nodes| .{ .SExpr = try mapSlice(alloc, params, args, nodes) },
-        .Product => |nodes| .{ .Product = try mapSlice(alloc, params, args, nodes) },
+        .Tuple => |nodes| .{ .Tuple = try mapSlice(alloc, params, args, nodes) },
         .Array => |nodes| .{ .Array = try mapSlice(alloc, params, args, nodes) },
         .Body => |nodes| .{ .Body = try mapSlice(alloc, params, args, nodes) },
-        .Lambda => |children| .{ .Lambda = try mapSlice(alloc, params, args, children) },
-        .Table => |pairs| .{ .Table = try mapPairs(alloc, params, args, pairs) },
+        .Lambda => |children| .{ .Lambda = try mapLambda(alloc, params, args, children) },
+        .Lazy => |children| .{ .Lazy = try mapLazy(alloc, params, args, children) },
+        .Table => |table| .{ .Table = .{ .rows = try mapPairs(alloc, params, args, table.rows), .trailing_comma = table.trailing_comma } },
         else => node.parsed,
     };
     return .{ .beg = node.beg, .end = node.end, .parsed = parsed };
@@ -993,6 +994,18 @@ pub fn mapSlice(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []c
     const out = try alloc.alloc(ast_mod.AST, nodes.len);
     for (nodes, 0..) |n, i| out[i] = try substitute(alloc, params, args, n);
     return out;
+}
+
+pub fn mapLambda(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, children: ast_mod.AST.Lambda) anyerror!ast_mod.AST.Lambda {
+    const out = try alloc.alloc(ast_mod.AST, 3);
+    for (children, 0..) |n, i| out[i] = try substitute(alloc, params, args, n);
+    return out[0..3];
+}
+
+pub fn mapLazy(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, children: ast_mod.AST.Lazy) anyerror!ast_mod.AST.Lazy {
+    const out = try alloc.alloc(ast_mod.AST, 2);
+    for (children, 0..) |n, i| out[i] = try substitute(alloc, params, args, n);
+    return out[0..2];
 }
 
 pub fn mapPairs(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, pairs: []const ast_mod.AST.Pair) anyerror![]ast_mod.AST.Pair {
@@ -1010,16 +1023,17 @@ pub fn mapPairs(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []c
 pub fn freeAST(alloc: std.mem.Allocator, node: ast_mod.AST) void {
     switch (node.parsed) {
         .SExpr => |nodes| freeSlice(alloc, nodes),
-        .Product => |nodes| freeSlice(alloc, nodes),
+        .Tuple => |nodes| freeSlice(alloc, nodes),
         .Array => |nodes| freeSlice(alloc, nodes),
         .Body => |nodes| freeSlice(alloc, nodes),
         .Lambda => |children| freeSlice(alloc, children),
-        .Table => |pairs| {
-            for (pairs) |p| {
+        .Lazy => |children| freeSlice(alloc, children),
+        .Table => |table| {
+            for (table.rows) |p| {
                 freeAST(alloc, p.left);
                 freeAST(alloc, p.right);
             }
-            alloc.free(pairs);
+            alloc.free(table.rows);
         },
         else => {},
     }

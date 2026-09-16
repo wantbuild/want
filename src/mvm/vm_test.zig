@@ -785,7 +785,7 @@ fn testLiterals() !void {
         const result = try r.apply(prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
         // result._type is the Array descriptor arrayType() posted.
-        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
+        var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
         defer ht.deinit();
         try std.testing.expect(ht.x == .array);
         try std.testing.expectEqual(@as(u32, 0), ht.x.array.len);
@@ -800,7 +800,7 @@ fn testLiterals() !void {
         const result = try r.apply(prog, empty_av);
         const v = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result.ref.cid });
         try std.testing.expectEqual(@as(u32, 0), v);
-        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
+        var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
         defer ht.deinit();
         try std.testing.expect(ht.x == .array);
         try std.testing.expectEqual(@as(u32, 28), ht.x.array.len);
@@ -829,7 +829,7 @@ fn testLiterals() !void {
         const result = try r.apply(prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
         const at = myc.AnyType{ .ref = .{ .cid = result.ref.cid }, .type2 = myc.Type2.Array };
-        var ht = try myc.dyn.ManType.init(std.testing.io, std.testing.allocator, r.mem.ro(), at);
+        var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), at);
         defer ht.deinit();
         try std.testing.expect(ht.x == .array);
         try std.testing.expectEqual(@as(u32, 32), ht.x.array.len);

@@ -78,9 +78,8 @@ const CompileCtx = struct {
     _slices: std.ArrayListUnmanaged([]ast_mod.AST) = .empty,
 
     fn deinit(self: *CompileCtx, allocator: std.mem.Allocator) void {
-        for (self._asts.items) |*ast| {
-            ast.deinit(allocator);
-        }
+        // The ASTs are owned by the parser's arena and are freed by
+        // Parser.deinit; only the compiler-allocated slices are freed here.
         self._asts.deinit(allocator);
         for (self._slices.items) |slice| {
             allocator.free(slice);
@@ -171,7 +170,7 @@ pub const Compiler = struct {
     pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, import_source: ModuleImporter) Self {
         return .{
             .allocator = allocator,
-            .parser = Parser.init(allocator),
+            .parser = Parser.init(std.heap.ArenaAllocator.init(allocator)),
             .preamble = preamble_text,
             .import_source = import_source,
         };
@@ -239,7 +238,7 @@ pub const Compiler = struct {
         // Parse the preamble once and keep its AST alive in `ctx` for the
         // whole compile, so preamble macros (whose definitions reference the
         // preamble's AST nodes directly) stay valid.
-        var preamble_diags = Diagnostics.init(self.allocator);
+        var preamble_diags = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
         defer preamble_diags.deinit();
         const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
         try ctx._asts.append(self.allocator, preamble_ast);
@@ -387,7 +386,7 @@ pub const Compiler = struct {
                             // a def's value is.
                             if (children[1].parsed == .Symbol) return;
                             var arity: usize = 0;
-                            if (lambdaValueOf(prim_table, children[1])) |lam| arity = lam[0].parsed.Table.len;
+                            if (lambdaValueOf(prim_table, children[1])) |lam| arity = lam[0].parsed.Table.rows.len;
                             if (arity > 1) return error.MainArity;
                             const v = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prim_table, macro_index, scope, children[1], ast_index);
                             main_value.* = .{ .value = v, .arity = arity };
@@ -419,10 +418,9 @@ pub const Compiler = struct {
         defer out.deinit(alloc);
 
         for (package) |file| {
-            var diags = Diagnostics.init(alloc);
+            var diags = Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
             defer diags.deinit();
             const ast = try self.parser.parseStr(file.contents, &diags);
-            defer @constCast(&ast).deinit(self.allocator);
             const nodes = ast.parsed.SExpr;
 
             for (nodes) |node| {
@@ -489,7 +487,7 @@ pub const Compiler = struct {
             test_names.deinit(self.allocator);
         }
 
-        var preamble_diags = Diagnostics.init(self.allocator);
+        var preamble_diags = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
         defer preamble_diags.deinit();
         const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
         try ctx._asts.append(self.allocator, preamble_ast);
@@ -556,10 +554,9 @@ pub const Compiler = struct {
     fn collectPreamblePrims(self: *Self, alloc: std.mem.Allocator) !PrimTable {
         var table: PrimTable = .init(alloc);
         // The preamble is trusted, so parse errors are discarded here.
-        var diags = Diagnostics.init(alloc);
+        var diags = Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
         defer diags.deinit();
         const ast = try self.parser.parseStr(self.preamble, &diags);
-        defer @constCast(&ast).deinit(alloc);
         const nodes = ast.parsed.SExpr;
 
         for (nodes) |node| {
@@ -663,7 +660,7 @@ pub const Compiler = struct {
         // rebuild the Proc with an In-only input type. The lambda may be bare
         // or wrapped in a #proc/#closure directive.
         if (lambdaValueOf(prims, value)) |lam| {
-            const n = lam[0].parsed.Table.len;
+            const n = lam[0].parsed.Table.rows.len;
             const key = try alloc.dupe(u8, name);
             errdefer alloc.free(key);
             try def_arity.put(key, n);
@@ -742,10 +739,10 @@ pub const Compiler = struct {
     /// resolveMain resolves the `(main ...)` argument (if any) and turns it
     /// into the module's entrypoint Proc. Main is a function of exactly one
     /// argument whose input is that argument's type as provided — NOT wrapped
-    /// in a Product — because mvm.apply hands the marshalled namespace (e.g.
+    /// in a.Tuple — because mvm.apply hands the marshalled namespace (e.g.
     /// `build.Ctx`) to main as its whole input. A lambda declaring more than
     /// one parameter is a compile error (MainArity). A closure-shaped Proc is
-    /// Product[Ctx, In]; promoting one to main "converts it back" to a
+    ///.Tuple[Ctx, In]; promoting one to main "converts it back" to a
     /// Proc[In, Out] by stripping the context. A proc-shaped Proc's input is
     /// already In-only and is reused. Any other compile-time value is wrapped
     /// in a Proc[In, Out] whose single DATA node returns it.
@@ -794,7 +791,7 @@ pub const Compiler = struct {
     }
 
     /// mainProc reapplies the entrypoint's In type to a def's Proc, converting
-    /// Proc[Product[Ctx, In], Out] (a closure) or Proc[In, Out] (a proc) into
+    /// Proc.Tuple[Ctx, In], Out] (a closure) or Proc[In, Out] (a proc) into
     /// the entrypoint's Proc[In, Out].
     fn mainProc(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
         inline for (0..MaxParams + 1) |k| {
@@ -809,7 +806,7 @@ pub const Compiler = struct {
         // just the AnyProg) and re-post it under the entrypoint type,
         // preserving the def's declared return type.
         const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = proc_value.ref.cid });
-        var ht = try myc.dyn.ManType.init(io, std.heap.page_allocator, ro, proc_value._type);
+        var ht = try myc.ManagedType.init(io, std.heap.page_allocator, ro, proc_value._type);
         defer ht.deinit();
         const out_at = switch (ht.x) {
             .proc => |p| p.out,
@@ -909,7 +906,7 @@ pub const Compiler = struct {
     }
 
     // encodeLiteral structurally encodes an expression node as a mycelium
-    // value: atoms become strings, and SExpr/Array/Product become lists. An
+    // value: atoms become strings, and SExpr/Array.Tuple become lists. An
     // explicit error set is needed because encodeList is mutually recursive.
     fn encodeLiteral(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, node: ast_mod.AST) anyerror!myc.AnyValue {
         return switch (node.parsed) {
@@ -918,15 +915,15 @@ pub const Compiler = struct {
             .Symbol => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             .SExpr => |children| try self.encodeList(zctx, io, wo, children),
             .Array => |children| try self.encodeList(zctx, io, wo, children),
-            .Product => |children| try self.encodeList(zctx, io, wo, children),
+            .Tuple => |children| try self.encodeList(zctx, io, wo, children),
             .Body => |children| try self.encodeList(zctx, io, wo, children),
             // A Table appears inside type expressions (e.g. `(Struct {x: B8})`);
             // as a value it has no runtime meaning, so it is encoded flat: the
             // pairs' keys and values as one list.
-            .Table => |pairs| blk: {
+            .Table => |table| blk: {
                 var items: std.ArrayList(myc.AnyValue) = .empty;
                 defer items.deinit(self.allocator);
-                for (pairs) |pair| {
+                for (table.rows) |pair| {
                     try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.left));
                     try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.right));
                 }

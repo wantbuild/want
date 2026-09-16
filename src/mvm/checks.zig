@@ -555,7 +555,7 @@ pub fn typeFromAnyType(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, 
     if (at.ref.cid == 0) {
         return typeFromCode(allocator, at.type2);
     }
-    var ht = myc.dyn.ManType.init(io, allocator, ro, at) catch return typeFromCode(allocator, at.type2);
+    var ht = myc.ManagedType.init(io, allocator, ro, at) catch return typeFromCode(allocator, at.type2);
     defer ht.deinit();
     return typeFromDyn(allocator, io, ro, ht.x) catch typeFromCode(allocator, at.type2);
 }
@@ -586,7 +586,7 @@ fn typeFromCode(allocator: std.mem.Allocator, t2: myc.Type2) Type {
 
 /// typeFromDyn converts an already-decoded dynamic type into a static
 /// checks.Type, recursing into descriptor-bearing children via the store.
-pub fn typeFromDyn(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: myc.dyn.Type) anyerror!Type {
+pub fn typeFromDyn(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: myc.DynType) anyerror!Type {
     return switch (x) {
         .type2 => |t2| Type{ .Type2 = t2 },
         .bit => .Bit,

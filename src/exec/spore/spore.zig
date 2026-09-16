@@ -242,7 +242,7 @@ fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
-    var diags = spore.Diagnostics.init(alloc);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
     const b = build(jc, alloc, t.srcs, t.path, &diags) catch |err| {
         // Surface compilation diagnostics in the failure value so the caller
@@ -260,7 +260,7 @@ fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
-    var diags = spore.Diagnostics.init(alloc);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
     const b = buildTest(jc, alloc, t.srcs, t.path, &diags) catch |err| {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
@@ -518,7 +518,7 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     // otherwise the task's (NS-shaped) namespace.
     var input = try zigcelium.makeAnyValue(mvm.NS, io, wo, t.ns);
     {
-        var ht = try myc.dyn.ManType.init(io, alloc, ro, init._type);
+        var ht = try myc.ManagedType.init(io, alloc, ro, init._type);
         defer ht.deinit();
         const pd = switch (ht.x) {
             .proc => |p| p,
@@ -1013,7 +1013,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
     var src = stores.Mem.init(alloc);
     defer src.deinit();
 
-    var diags = spore.Diagnostics.init(alloc);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
     var compiler = spore.Compiler.init(alloc, spore.preamble, failing_importer);
     defer compiler.deinit();

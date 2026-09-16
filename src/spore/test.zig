@@ -158,7 +158,7 @@ pub fn failRunResult(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: st
 /// annotation to an AnyValue output).
 fn isProcTest(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, proc: myc.AnyValue) bool {
     if (proc._type.type2.code != .PROC) return false;
-    var ht = myc.dyn.ManType.init(io, alloc, ro, proc._type) catch return false;
+    var ht = myc.ManagedType.init(io, alloc, ro, proc._type) catch return false;
     defer ht.deinit();
     const pd = switch (ht.x) {
         .proc => |p| p,
@@ -168,7 +168,7 @@ fn isProcTest(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, proc: myc.Any
 }
 
 fn isEmptyProduct(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, at: myc.AnyType) bool {
-    var ht = myc.dyn.ManType.init(io, alloc, ro, at) catch return false;
+    var ht = myc.ManagedType.init(io, alloc, ro, at) catch return false;
     defer ht.deinit();
     return switch (ht.x) {
         .product => |fs| fs.len == 0,

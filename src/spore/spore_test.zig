@@ -227,7 +227,7 @@ test "cross-package typed product compiles cleanly" {
 /// buildExpectClean builds `path` via `builder`, requiring that no diagnostics
 /// were produced. It owns the diagnostics buffer and returns the Module.
 fn buildExpectClean(builder: *spore.Builder, store: *stores.Mem, path: []const u8) !spore.Module {
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try builder.build(std.testing.io, store.ro(), store.wo(), path, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -266,7 +266,7 @@ test "build_test includes _test.sp sources" {
 
 /// buildExpectCleanTest is build_test with no diagnostics required.
 fn buildExpectCleanTest(builder: *spore.Builder, store: *stores.Mem, path: []const u8) !spore.Module {
-    var diags = spore.Diagnostics.init(std.testing.allocator);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try builder.build_test(std.testing.io, store.ro(), store.wo(), path, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());

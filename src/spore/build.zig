@@ -235,7 +235,7 @@ pub const Builder = struct {
         const ro = store.ro();
         const wo = store.wo();
 
-        var diags = Diagnostics.init(alloc);
+        var diags = Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
         defer diags.deinit();
 
         // A fresh Builder over the same sources, so every module it compiles

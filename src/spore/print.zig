@@ -14,7 +14,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
         },
         .Newline => try writer.writeAll("\n\n"),
         .Comment => |comment| try writer.writeAll(comment),
-        .Product => |nodes| {
+        .Tuple => |nodes| {
             try writer.writeByte('{');
             try printNodeList(writer, nodes, ", ");
             try writer.writeByte('}');
@@ -29,14 +29,15 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             try printNodeList(writer, nodes, ", ");
             try writer.writeByte(']');
         },
-        .Table => |pairs| {
+        .Table => |table| {
             try writer.writeByte('{');
-            for (pairs, 0..) |pair, i| {
+            for (table.rows, 0..) |pair, i| {
                 if (i != 0) try writer.writeAll(", ");
                 try printNode(writer, pair.left, false);
                 try writer.writeAll(": ");
                 try printNode(writer, pair.right, false);
             }
+            if (table.trailing_comma) try writer.writeByte(',');
             try writer.writeByte('}');
         },
         .CID => |cid| {
@@ -57,6 +58,12 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             try printNode(writer, children[1], false);
             try writer.writeByte(' ');
             try printNode(writer, children[2], false);
+        },
+        .Lazy => |children| {
+            try writer.writeByte('~');
+            try printNode(writer, children[0], false);
+            try writer.writeByte(' ');
+            try printNode(writer, children[1], false);
         },
         .String => |string| {
             try writer.writeByte('"');

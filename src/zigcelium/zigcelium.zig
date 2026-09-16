@@ -494,7 +494,7 @@ fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.Any
     // (method or constant) gives the canonical dyn.Type, which we post via
     // initDyn.
     if (comptime !@hasDecl(T, "mtype")) return error.UnknownType;
-    const dt: myc.dyn.Type = if (comptime @typeInfo(@TypeOf(T.mtype)) == .@"fn")
+    const dt: myc.DynType = if (comptime @typeInfo(@TypeOf(T.mtype)) == .@"fn")
         try T.mtype(io, wo)
     else
         @as(myc.dyn.Type, T.mtype);

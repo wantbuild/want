@@ -36,7 +36,7 @@ test "want stdlib is embedded and every .sp package parses" {
     try std.testing.expect(obj.contains("zig/zig.sp"));
 
     // Every embedded .sp package must parse cleanly.
-    var parser = spore.Parser.init(alloc);
+    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(alloc));
     defer parser.deinit();
     var sp_count: usize = 0;
     var it = obj.iterator();
@@ -48,10 +48,9 @@ test "want stdlib is embedded and every .sp package parses" {
             .string => |s| s,
             else => continue,
         };
-        var diags = spore.Diagnostics.init(alloc);
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
         defer diags.deinit();
-        var ast = try parser.parseStr(source, &diags);
-        defer ast.deinit(alloc);
+        _ = try parser.parseStr(source, &diags);
         if (diags.count() > 0) {
             std.debug.print("errors: {s}\n", .{path});
         }
@@ -96,7 +95,7 @@ test "want stdlib packages compile cleanly" {
     var builder = spore.Builder.init(alloc, &.{want_src});
     defer builder.deinit();
 
-    var diags = spore.Diagnostics.init(alloc);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
     // docker, linux, and zig import build; a clean compile proves the FS type,
@@ -244,7 +243,7 @@ test "build/bash.sp compiles against the want stdlib" {
     var builder = spore.Builder.init(alloc, &.{ want_src, wf.source() });
     defer builder.deinit();
 
-    var diags = spore.Diagnostics.init(alloc);
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
     const mod = builder.build(std.testing.io, store.ro(), store.wo(), "build/bash.sp", &diags) catch |err| {
         if (diags.count() > 0) {

@@ -1,11 +1,11 @@
 const std = @import("std");
 
 pub const AST = struct {
-    pub const Node = enum {
+    pub const Tag = enum {
         SExpr,
         Newline,
         Comment,
-        Product,
+        Tuple,
         Array,
         Table,
         CID,
@@ -14,16 +14,17 @@ pub const AST = struct {
         String,
         Number,
         Lambda,
+        Lazy,
         Body,
     };
 
     beg: u32,
     end: u32,
-    parsed: union(Node) {
+    parsed: union(Tag) {
         SExpr: SExpr,
         Newline,
         Comment: Comment,
-        Product: Tuple,
+        Tuple: Tuple,
         Array: Array,
         Table: Table,
         CID: CID,
@@ -32,6 +33,7 @@ pub const AST = struct {
         String: String,
         Number: Number,
         Lambda: Lambda,
+        Lazy: Lazy,
         Body: Body,
     },
 
@@ -55,7 +57,10 @@ pub const AST = struct {
         right: AST,
     };
 
-    pub const Table = []Pair;
+    pub const Table = struct {
+        rows: []const Pair,
+        trailing_comma: bool,
+    };
 
     /// Body is a `{expr...}` node: a sequence of expressions without commas,
     /// used for a Lambda's body. The expressions are evaluated in order and
@@ -66,7 +71,10 @@ pub const AST = struct {
     /// the arguments table, the return type expression, and the body Body.
     /// It compiles to a spore Proc and does not need to be wrapped in an
     /// SExpr.
-    pub const Lambda = []const AST;
+    pub const Lambda = *[3]AST;
+
+    /// e.g. \Array[Bit, 32] { 123 }
+    pub const Lazy = *[2]AST;
 
     /// Prim is a `#name` primitive token: a slice into source carrying the
     /// primitive's name. The AST makes no judgement about whether the name
@@ -74,47 +82,4 @@ pub const AST = struct {
     /// resolves names to its own Prim enum), so an unknown `#name` parses
     /// fine and fails only when it is compiled.
     pub const Prim = []const u8;
-
-    pub fn deinit(self: *AST, allocator: std.mem.Allocator) void {
-        switch (self.parsed) {
-            .SExpr => |nodes| {
-                for (nodes) |*node| {
-                    @constCast(node).deinit(allocator);
-                }
-                allocator.free(nodes);
-            },
-            .Product => |nodes| {
-                for (nodes) |*node| {
-                    @constCast(node).deinit(allocator);
-                }
-                allocator.free(nodes);
-            },
-            .Array => |nodes| {
-                for (nodes) |*node| {
-                    @constCast(node).deinit(allocator);
-                }
-                allocator.free(nodes);
-            },
-            .Table => |pairs| {
-                for (pairs) |*pair| {
-                    pair.left.deinit(allocator);
-                    pair.right.deinit(allocator);
-                }
-                allocator.free(pairs);
-            },
-            .Lambda => |children| {
-                for (children) |*child| {
-                    @constCast(child).deinit(allocator);
-                }
-                allocator.free(children);
-            },
-            .Body => |nodes| {
-                for (nodes) |*node| {
-                    @constCast(node).deinit(allocator);
-                }
-                allocator.free(nodes);
-            },
-            .Newline, .Comment, .CID, .Prim, .Symbol, .String, .Number => {},
-        }
-    }
 };

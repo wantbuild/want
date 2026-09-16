@@ -1251,8 +1251,8 @@ pub const VM = struct {
         };
     }
 
-    pub fn heapType(self: *VM, at: myc.AnyType) !myc.dyn.ManType {
-        return myc.dyn.ManType.init(self.io, self.arena.allocator(), self.reader(), at);
+    pub fn heapType(self: *VM, at: myc.AnyType) !myc.ManagedType {
+        return myc.ManagedType.init(self.io, self.arena.allocator(), self.reader(), at);
     }
 
     pub fn bitSizeType(self: *VM, at: myc.AnyType) !myc.Size {
