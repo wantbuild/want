@@ -555,10 +555,11 @@ test "spore.compile Task marshals and unmarshals" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    var w = wantfs.Writer.init(alloc, std.testing.io, store.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile("a.sp", 0o100644, "(def x 1)\n");
-    const root = try w.flush();
+    try w.putFile(io, "a.sp", 0o100644, "(def x 1)\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "a.sp" };
     const av = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, store.wo(), task);
@@ -578,10 +579,11 @@ test "spore.compile Task syncs across stores" {
     var dst = stores.Mem.init(alloc);
     defer dst.deinit();
 
-    var w = wantfs.Writer.init(alloc, std.testing.io, src.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(alloc, src.wo());
     defer w.deinit();
-    try w.putFile("a.sp", 0o100644, "(def x 1)\n");
-    const root = try w.flush();
+    try w.putFile(io, "a.sp", 0o100644, "(def x 1)\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "a.sp" };
     const av = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, src.wo(), task);
@@ -620,10 +622,10 @@ test "spore.run passes the task namespace through to mvm.apply" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    var w = wantfs.Writer.init(alloc, io, rw.wo());
+    var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {42})\n");
-    const root = try w.flush();
+    try w.putFile(io, "app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {42})\n");
+    const root = try w.flush(io);
 
     // A populated namespace: one well-known key bound to a non-sys port token.
     const port = try system.add_port(.{ .stdout = std.Io.File.stdout() });
@@ -659,11 +661,11 @@ test "spore.run executes an entry point and returns a bit pattern" {
     defer system.deinit();
 
     const rw = system.fsstore.rw();
-
-    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {42})\n");
-    const root = try w.flush();
+    try w.putFile(io, "app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {42})\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
     const stask = sys.Task{
@@ -689,11 +691,12 @@ test "spore.run wraps a literal in a Proc when main is a value" {
     var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
+    const io = std.testing.io;
     const rw = system.fsstore.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main \"hello\")\n");
-    const source = try w.flush();
+    try w.putFile(io, "app.sp", 0o100644, "(main \"hello\")\n");
+    const source = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp" };
     const stask = sys.Task{
@@ -720,11 +723,12 @@ test "spore.run fails when the module has no main" {
     var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
+    const io = std.testing.io;
     const rw = system.fsstore.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(def x 1)\n");
-    const source = try w.flush();
+    try w.putFile(io, "app.sp", 0o100644, "(def x 1)\n");
+    const source = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp" };
     const stask = sys.Task{
@@ -750,12 +754,13 @@ test "spore.eval Task syncs a directory tree across stores" {
     var dst = stores.Mem.init(alloc);
     defer dst.deinit();
 
-    var w = wantfs.Writer.init(alloc, std.testing.io, src.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(alloc, src.wo());
     defer w.deinit();
-    try w.startFile("mod", 0o040000);
-    try w.putFile("mod/a.sp", 0o100644, "(def a 1)\n");
-    try w.putFile("mod/b.sp", 0o100644, "(def b 2)\n");
-    const root = try w.flush();
+    try w.startFile(io, "mod", 0o040000);
+    try w.putFile(io, "mod/a.sp", 0o100644, "(def a 1)\n");
+    try w.putFile(io, "mod/b.sp", 0o100644, "(def b 2)\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const av = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, src.wo(), task);
@@ -789,12 +794,13 @@ test "spore.run with multiple source files" {
 
     const rw = system.fsstore.rw();
 
-    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.startFile("mod", 0o040000);
-    try w.putFile("mod/app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {77})\n");
-    try w.putFile("mod/lib.sp", 0o100644, "(def h 99)\n");
-    const root = try w.flush();
+    try w.startFile(io, "mod", 0o040000);
+    try w.putFile(io, "mod/app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {77})\n");
+    try w.putFile(io, "mod/lib.sp", 0o100644, "(def h 99)\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod/app.sp" };
     const stask = sys.Task{
@@ -820,11 +826,12 @@ test "spore.compile surfaces diagnostics in the failure value" {
     var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
+    const io = std.testing.io;
     const rw = system.fsstore.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(def bad \\{} B8 {missing})\n");
-    const root = try w.flush();
+    try w.putFile(io, "app.sp", 0o100644, "(def bad \\{} B8 {missing})\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
     const spawned = try spawn(std.testing.io, &system, rw.ro(), rw.wo(), task);
@@ -852,11 +859,12 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
+    const io = std.testing.io;
     const rw = system.fsstore.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {7})\n");
-    const root = try w.flush();
+    try w.putFile(io, "app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {7})\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
     const stask = sys.Task{
@@ -887,10 +895,11 @@ test "spore.compile returns a marshalled Module" {
     defer system.deinit();
 
     const rw = system.fsstore.rw();
-    var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile("app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {1})\n");
-    const root = try w.flush();
+    try w.putFile(io, "app.sp", 0o100644, "(main entry)\n(def entry \\{} B8 {1})\n");
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
     const spawned = try spawn(std.testing.io, &system, rw.ro(), rw.wo(), task);
@@ -909,10 +918,11 @@ const runSnippet = struct {
         var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
         defer system.deinit();
         const rw = system.fsstore.rw();
-        var w = wantfs.Writer.init(std.testing.allocator, std.testing.io, rw.wo());
+        const io = std.testing.io;
+        var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
         defer w.deinit();
-        try w.putFile("app.sp", 0o100644, source);
-        const root = try w.flush();
+        try w.putFile(io, "app.sp", 0o100644, source);
+        const root = try w.flush(io);
         const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
         const stask = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
@@ -1072,12 +1082,12 @@ test "spore.run_tests runs passing and failing tests" {
     const alloc = std.testing.allocator;
 
     // A package with two tests: one passes, one panics at runtime.
-    var w = wantfs.Writer.init(alloc, io, rw.wo());
+    var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    try w.startFile("lib", 0o040000);
-    try w.putFile("lib/t.sp", 0o100644, "(test \"passes\" \\{} Unit {42})\n" ++
+    try w.startFile(io, "lib", 0o040000);
+    try w.putFile(io, "lib/t.sp", 0o100644, "(test \"passes\" \\{} Unit {42})\n" ++
         "(test \"fails\" \\{} Unit {(#panic \"boom\")})\n");
-    const root = try w.flush();
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "lib" };
     const stask = sys.Task{
@@ -1125,14 +1135,14 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     const alloc = std.testing.allocator;
 
     // Two modules with tests: a passes, b has one passing and one failing.
-    var w = wantfs.Writer.init(alloc, io, rw.wo());
+    var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    try w.startFile("a", 0o040000);
-    try w.putFile("a/a_test.sp", 0o100644, "(test \"a passes\" \\{} Unit {1})\n");
-    try w.startFile("b", 0o040000);
-    try w.putFile("b/b_test.sp", 0o100644, "(test \"b passes\" \\{} Unit {1})\n" ++
+    try w.startFile(io, "a", 0o040000);
+    try w.putFile(io, "a/a_test.sp", 0o100644, "(test \"a passes\" \\{} Unit {1})\n");
+    try w.startFile(io, "b", 0o040000);
+    try w.putFile(io, "b/b_test.sp", 0o100644, "(test \"b passes\" \\{} Unit {1})\n" ++
         "(test \"b fails\" \\{} Unit {(#panic \"b boom\")})\n");
-    const root = try w.flush();
+    const root = try w.flush(io);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "" };
     const stask = sys.Task{
@@ -1249,10 +1259,10 @@ fn materializeStdlibRoot(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, da
             return std.mem.order(u8, a, b) == .lt;
         }
     }.lt);
-    var writer = wantfs.Writer.init(alloc, io, wo);
+    var writer = wantfs.Writer.init(alloc, wo);
     defer writer.deinit();
     for (keys.items) |path| {
-        try writer.putFile(path, 0o100644, obj.get(path).?.string);
+        try writer.putFile(io, path, 0o100644, obj.get(path).?.string);
     }
-    return try writer.flush();
+    return try writer.flush(io);
 }

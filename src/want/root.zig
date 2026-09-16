@@ -71,9 +71,9 @@ pub fn build(bsys: *sys.System) !void {
     const rw = bsys.fsstore.rw();
     const wo = rw.wo();
 
-    var writer = wantfs.Writer.init(bsys.alloc, io, wo);
+    var writer = wantfs.Writer.init(bsys.alloc, wo);
     defer writer.deinit();
-    const root = try writer.flush();
+    const root = try writer.flush(io);
     const root_val = try zigcelium.makeAnyValue(wantfs.Root, io, wo, root);
 
     const op_name = try zigcelium.marshal([]const u8, io, wo, "wasm.run");
@@ -184,12 +184,12 @@ fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !want
 
     // The Writer requires paths in strictly increasing byte order, so the
     // sorted key list is written in order.
-    var writer = wantfs.Writer.init(allocator, io, wo);
+    var writer = wantfs.Writer.init(allocator, wo);
     defer writer.deinit();
     for (keys.items) |path| {
-        try writer.putFile(path, 0o100644, obj.get(path).?.string);
+        try writer.putFile(io, path, 0o100644, obj.get(path).?.string);
     }
-    return try writer.flush();
+    return try writer.flush(io);
 }
 
 /// run compiles and runs the spore program at `path` (in the current working

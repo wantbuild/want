@@ -5,6 +5,10 @@ const myc = @import("mycelium");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
+const want = @import("../want/want.zig");
+
+pub const OP_PICK = "want.pick";
+pub const OP_BUILD_MODULE = "want.build_module";
 
 /// PickTask selects a path within a wantfs filesystem and re-roots it: the
 /// entries at or below `path` are shifted to the root of a new filesystem.
@@ -16,6 +20,12 @@ pub const PickTask = struct {
     path: []const u8,
 };
 
+// BuildModuleTask builds a Want module
+pub const BuildModuleTask = struct {
+    /// modfs is a directory containing a WANT file at the root.
+    modfs: wantfs.Root,
+};
+
 pub const Executor = struct {
     runtime_dir: std.Io.Dir,
 
@@ -24,7 +34,8 @@ pub const Executor = struct {
     }
 
     pub const op_names = [_][]const u8{
-        "wantfs.pick",
+        OP_PICK,
+        OP_BUILD_MODULE,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -40,7 +51,9 @@ pub const Executor = struct {
         const alloc = arena.allocator();
 
         const taskUnion = try sys.unmarshalTask(
-            .{.{ "pick", "wantfs.pick", PickTask }},
+            .{
+                .{ "pick", OP_PICK, PickTask },
+            },
             exec_root.task_marshaller,
             alloc,
             jc.io,
@@ -52,12 +65,12 @@ pub const Executor = struct {
         };
     }
 
-    /// execPick shifts the selected path to the root of a new filesystem by
-    /// manipulating only the root metadata of the source tree: the subtree
-    /// occupies a contiguous run of the delta-encoded entries, and within a
-    /// run every delta survives the strip unchanged (only the run's first
-    /// entries are re-encoded). Extent blobs are content-addressed and shared
-    /// by reference — no data is re-read or re-posted.
+    /// execPick shifts the selected path to the root of a new filesystem. It
+    /// iterates the source Root once, keeping every entry whose path is the
+    /// target or lies strictly beneath it, and rewrites its path by stripping
+    /// the target prefix. Extent blobs are already content-addressed in the
+    /// store, so their references are reused unchanged (no data is re-read or
+    /// re-posted); only the entry paths are re-encoded.
     pub fn execPick(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
         const root = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
         return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
@@ -66,5 +79,5 @@ pub const Executor = struct {
 
 test {
     std.testing.refAllDecls(@This());
-    _ = @import("wantfs_test.zig");
+    _ = @import("want_test.zig");
 }

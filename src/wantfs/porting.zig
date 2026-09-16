@@ -171,7 +171,7 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Ro
 // regular files whose contents are the link-target path and whose mode has the
 // symlink type bits set (0o120000).
 pub fn importDir(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir) !Root {
-    var writer = Writer.init(alloc, io, wo);
+    var writer = Writer.init(alloc, wo);
     defer writer.deinit();
 
     // Collect every entry (full path, kind, mode) with a recursive walk, then
@@ -190,10 +190,10 @@ pub fn importDir(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.I
         defer alloc.free(e.path);
         switch (e.kind) {
             .directory => {
-                try writer.startFile(e.path, 0o040000 | (e.mode & 0o7777));
+                try writer.startFile(io, e.path, 0o040000 | (e.mode & 0o7777));
             },
             .file => {
-                try writer.startFile(e.path, 0o100000 | (e.mode & 0o7777));
+                try writer.startFile(io, e.path, 0o100000 | (e.mode & 0o7777));
                 var f = try dir.openFile(io, e.path, .{});
                 defer f.close(io);
                 const buf = try std.heap.page_allocator.alloc(u8, stores.MAX_BLOB_SIZE);
@@ -202,21 +202,21 @@ pub fn importDir(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.I
                 while (true) {
                     const n = try f.readPositionalAll(io, buf, offset);
                     if (n == 0) break;
-                    try writer.appendData(buf[0..n]);
+                    try writer.appendData(io, buf[0..n]);
                     offset += n;
                 }
             },
             .sym_link => {
-                try writer.startFile(e.path, 0o120000 | (e.mode & 0o7777));
+                try writer.startFile(io, e.path, 0o120000 | (e.mode & 0o7777));
                 var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 const n = try dir.readLink(io, e.path, &buf);
-                try writer.appendData(buf[0..n]);
+                try writer.appendData(io, buf[0..n]);
             },
             else => {},
         }
     }
 
-    return try writer.flush();
+    return try writer.flush(io);
 }
 
 const PathEntry = struct {

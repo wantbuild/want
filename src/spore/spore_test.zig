@@ -9,16 +9,17 @@ test "builder builds a simple multi-file module" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
+    const io = std.testing.io;
 
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
     // Build a wantfs.Root containing the sources.
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile("a.sp", 0o100644, "(def Symbol1 \"hello from a.sp\")\n");
-    try w.putFile("b.sp", 0o100644, "(def Symbol2 \"hello from b.sp\")\n");
-    const root = try w.flush();
+    try w.putFile(io, "a.sp", 0o100644, "(def Symbol1 \"hello from a.sp\")\n");
+    try w.putFile(io, "b.sp", 0o100644, "(def Symbol2 \"hello from b.sp\")\n");
+    const root = try w.flush(io);
 
     // Set up the Builder backed by that Root.
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -68,11 +69,13 @@ test "builder resolves imports and references alias definitions" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
+    const io = std.testing.io;
+
     // main.sp imports the stdlib "bits" package and aliases one of its symbols.
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile("main.sp", 0o100644, "(import \"bits\")\n(def B8 bits.B8)\n(def Alias bits.B16)\n");
-    const root = try w.flush();
+    try w.putFile(io, "main.sp", 0o100644, "(import \"bits\")\n(def B8 bits.B8)\n(def Alias bits.B16)\n");
+    const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});
@@ -112,15 +115,16 @@ test "lambda body calls an imported ns.get without a local alias" {
 
     var store = stores.Mem.init(allocator);
     defer store.deinit();
+    const io = std.testing.io;
 
     // main.sp imports the stdlib "ns" package and a lambda body calls
     // (ns.get ...) and annotates its parameter with ns.NS directly — no
     // top-level `(def ns_get ns.get)` alias. The call head resolves from the
     // file scope's imported `ns.get` entry.
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile("main.sp", 0o100644, "(import \"ns\")\n(def lookup \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n})\n");
-    const root = try w.flush();
+    try w.putFile(io, "main.sp", 0o100644, "(import \"ns\")\n(def lookup \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n})\n");
+    const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});
@@ -138,12 +142,13 @@ test "builder rejects import cycles" {
 
     var store = stores.Mem.init(allocator);
     defer store.deinit();
+    const io = std.testing.io;
 
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile("a.sp", 0o100644, "(import \"b.sp\")\n(def A 1)\n");
-    try w.putFile("b.sp", 0o100644, "(import \"a.sp\")\n(def B 2)\n");
-    const root = try w.flush();
+    try w.putFile(io, "a.sp", 0o100644, "(import \"b.sp\")\n(def A 1)\n");
+    try w.putFile(io, "b.sp", 0o100644, "(import \"a.sp\")\n(def B 2)\n");
+    const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});
@@ -159,6 +164,7 @@ test "imported type alias resolves in a type position" {
 
     var store = stores.Mem.init(allocator);
     defer store.deinit();
+    const io = std.testing.io;
 
     // a defines a type alias; b imports it and references it (without a local
     // alias) in several type positions: as a List element, as a Sum case, and
@@ -166,14 +172,14 @@ test "imported type alias resolves in a type position" {
     // annotation only types it as a Product (so `(x 0)` compiles as a field
     // access) when a.SomeType actually resolves across the boundary — a broken
     // resolve leaves x untyped and records an "undefined symbol" diag.
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile("a/a.sp", 0o100644, "(def SomeType (Product B32))\n");
-    try w.putFile("b/b.sp", 0o100644, "(import \"a\")\n" ++
+    try w.putFile(io, "a/a.sp", 0o100644, "(def SomeType (Product B32))\n");
+    try w.putFile(io, "b/b.sp", 0o100644, "(import \"a\")\n" ++
         "(def Use (List a.SomeType))\n" ++
         "(def MountSrc (Sum { snapshot: a.SomeType, output: Unit }))\n" ++
         "(def f \\{x: a.SomeType} B32 {(x 0)})\n");
-    const root = try w.flush();
+    const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});
@@ -193,18 +199,19 @@ test "cross-package typed product compiles cleanly" {
 
     var store = stores.Mem.init(allocator);
     defer store.deinit();
+    const io = std.testing.io;
 
     // Package "a" defines types; package "b" imports them and uses a bare
     // name-keyed table against the imported Struct-typed return — the
     // cross-package type resolution path (layout rebuilt from the
     // descriptor's base + mark) must not integer-overflow.
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile("a/a.sp", 0o100644, "(def FS (Product))\n" ++
+    try w.putFile(io, "a/a.sp", 0o100644, "(def FS (Product))\n" ++
         "(def MountSrc (Sum {procfs: Unit, sysfs: Unit, fs: FS}))\n" ++
         "(def Mount (Struct {dst: String, src: MountSrc}))\n" ++
         "(def CSpec (Struct {init: FS, args: (List String), env: (List String), wd: String, mounts: (List Mount)}))\n");
-    try w.putFile("b/b.sp", 0o100644, "(import \"a\")\n" ++
+    try w.putFile(io, "b/b.sp", 0o100644, "(import \"a\")\n" ++
         "(def rootfs \\{img: a.FS} a.CSpec {\n" ++
         "    {\n" ++
         "        init   : img,\n" ++
@@ -214,7 +221,7 @@ test "cross-package typed product compiles cleanly" {
         "        mounts : [],\n" ++
         "    }\n" ++
         "})\n");
-    const root = try w.flush();
+    const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});
@@ -241,14 +248,15 @@ test "build_test includes _test.sp sources" {
 
     var store = stores.Mem.init(allocator);
     defer store.deinit();
+    const io = std.testing.io;
 
     // A package directory with a test file next to its source.
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.startFile("lib", 0o040000);
-    try w.putFile("lib/a.sp", 0o100644, "(def X 1)\n");
-    try w.putFile("lib/a_test.sp", 0o100644, "(test \"a\" \\{} Unit {42})\n");
-    const root = try w.flush();
+    try w.startFile(io, "lib", 0o040000);
+    try w.putFile(io, "lib/a.sp", 0o100644, "(def X 1)\n");
+    try w.putFile(io, "lib/a_test.sp", 0o100644, "(test \"a\" \\{} Unit {42})\n");
+    const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});

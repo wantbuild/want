@@ -23,6 +23,14 @@ pub const END_AT_RESET: u32 = std.math.maxInt(u32);
 pub const Key = struct {
     path: []const u8,
     end_at: u64, // zero for infos, > 0 for extents
+
+    pub fn compare(a: Key, b: Key) std.math.Order {
+        const c1 = std.mem.order(u8, a.path, b.path);
+        if (c1 != .eq) return c1;
+        const c2 = std.math.order(a.end_at, b.end_at);
+        if (c2 != .eq) return c2;
+        return .eq;
+    }
 };
 
 pub const Value = union(enum(u16)) {
@@ -44,6 +52,10 @@ pub const Extent = myc.List(u8);
 pub const Entry = struct {
     key: Key,
     value: Value,
+
+    pub fn compare(a: Entry, b: Entry) std.math.Order {
+        return Key.compare(a.key, b.key);
+    }
 
     pub fn is_valid(self: *Entry) bool {
         switch (self.value) {
@@ -192,9 +204,24 @@ pub const MIndex = zmyc.assertType(packed struct {
     byte_count: u32,
 });
 
+pub const FilterFn = fn (ent: Entry) bool;
+
 // Root is the root of the filesystem.
 pub const Root = packed struct {
     idx: MIndex,
+
+    /// filter applies a predicate over all the entries in the filesystem, producing a new Root in dst.
+    pub fn filter(root: Root, io: std.Io, alloc: std.mem.Allocator, s: stores.RW, pred: *const FilterFn) !Root {
+        var it = try Iter.init(io, alloc, s.ro(), root, .{});
+        defer it.deinit();
+        var w = Writer.init(alloc, s.wo());
+        defer w.deinit();
+        while (try it.next(io)) |entry| {
+            if (!pred(entry)) continue;
+            try w.push(io, entry);
+        }
+        return w.flush(io);
+    }
 
     /// pick re-roots the subtree at `path` within `root`, producing a new
     /// Root that manipulates only the root metadata of the source tree.
@@ -392,8 +419,8 @@ pub fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList
 /// FileAgg is private and should not be exported, it is an implementation detail.
 const FileAgg = struct {
     info: Info,
-    extents: []const Extent,
-    size: usize,
+    extents: std.ArrayList(Extent) = .empty,
+    size: usize = 0,
 
     pub fn init(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Root, path: []const u8) !FileAgg {
         var it = try Iter.init(io, alloc, ro, root, Iter.PathSpan.unit(path));
@@ -407,24 +434,23 @@ const FileAgg = struct {
         };
 
         // Collect extents and compute the total size in a single pass. The
-        // extents slice is returned in `self` and freed by deinit, so the
-        // list must not be deinit'd here.
-        var extents: std.ArrayList(Extent) = .empty;
-        var total: usize = 0;
+        // list is owned by the returned FileAgg and freed by deinit.
+        var agg = FileAgg{ .info = info };
+        errdefer agg.extents.deinit(alloc);
         while (try it.next(io)) |entry| {
             switch (entry.value) {
                 .extent => |ext| {
-                    try extents.append(alloc, ext);
-                    total += ext.len;
+                    try agg.extents.append(alloc, ext);
+                    agg.size += ext.len;
                 },
                 .info => return error.UnexpectedInfoEntry,
             }
         }
-        return .{ .info = info, .extents = extents.items, .size = total };
+        return agg;
     }
 
-    pub fn deinit(self: FileAgg, alloc: std.mem.Allocator) void {
-        alloc.free(self.extents);
+    pub fn deinit(self: *FileAgg, alloc: std.mem.Allocator) void {
+        self.extents.deinit(alloc);
     }
 };
 
@@ -434,14 +460,14 @@ const FileAgg = struct {
 /// some number of extents, which make up the file.
 /// For a file at the root: the Root must have been created by importFile (flat, depth 0).
 pub fn readFileAlloc(io: std.Io, a: std.mem.Allocator, ro: stores.RO, root: Root, path: []const u8) ![]u8 {
-    const fileAgg = try FileAgg.init(io, a, ro, root, path);
+    var fileAgg = try FileAgg.init(io, a, ro, root, path);
     defer fileAgg.deinit(a);
 
     // Read extent data.
     const out = try a.alloc(u8, fileAgg.size);
     errdefer a.free(out);
     var off: usize = 0;
-    for (fileAgg.extents) |ext| {
+    for (fileAgg.extents.items) |ext| {
         const got = try ro.get(io, ext.ref.cid, out[off .. off + ext.len]);
         if (got != ext.len) return error.InvalidLoadSize;
         off += ext.len;
@@ -457,6 +483,11 @@ pub fn readFileAlloc(io: std.Io, a: std.mem.Allocator, ro: stores.RO, root: Root
 pub const Writer = @import("./writer.zig");
 pub const Iter = @import("./iterator.zig");
 pub const PathSpan = Iter.PathSpan;
+
+/// UnorderedWriter accumulates a filesystem tree like Writer, but accepts
+/// entries in any order: entries are buffered in memory (a btree) and
+/// encoded in strictly increasing key order on flush.
+pub const UnorderedWriter = @import("./unord_writer.zig");
 
 // Port consolidates all operations that read from or write to the real POSIX
 // filesystem (importPath, importFile, importDir, materialize). The individual

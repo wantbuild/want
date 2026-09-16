@@ -209,19 +209,19 @@ pub const Executor = struct {
 
         std.mem.sort(Blob, blobs.items, {}, lessBlob);
 
-        var w = wantfs.Writer.init(jc.allocator, jc.io, jc.store.wo());
+        var w = wantfs.Writer.init(jc.allocator, jc.store.wo());
         defer w.deinit();
 
         // Emit the layout directory entries first so materialize creates the
         // parent directories before the blobs below (paths are in strictly
         // increasing byte order: blobs < blobs/sha256 < blobs/sha256/<hex>).
-        try w.startFile("blobs", 0o040000 | 0o755);
-        try w.startFile("blobs/sha256", 0o040000 | 0o755);
+        try w.startFile(jc.io, "blobs", 0o040000 | 0o755);
+        try w.startFile(jc.io, "blobs/sha256", 0o040000 | 0o755);
 
         var path_buf: [128]u8 = undefined;
         for (blobs.items) |blob| {
             const path = try std.fmt.bufPrint(&path_buf, "blobs/sha256/{s}", .{blob.hex[0..]});
-            try w.putFile(path, 0o100644, blob.data);
+            try w.putFile(jc.io, path, 0o100644, blob.data);
         }
         // wantfs has committed the blob bytes, so their data can be released.
         for (blob_data.items) |data| jc.allocator.free(data);
@@ -233,11 +233,11 @@ pub const Executor = struct {
         defer jc.allocator.free(manifest_digest);
         const index_json = try oci.layoutIndex(jc.allocator, manifest_digest, resolved.manifest.len);
         defer jc.allocator.free(index_json);
-        try w.putFile("index.json", 0o100644, index_json);
+        try w.putFile(jc.io, "index.json", 0o100644, index_json);
 
-        try w.putFile("oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
+        try w.putFile(jc.io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
 
-        const root = try w.flush();
+        const root = try w.flush(jc.io);
         return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
 };
@@ -317,7 +317,9 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
 
     var tar_reader = std.Io.Reader.fixed(plain);
 
-    var w = wantfs.Writer.init(jc.allocator, jc.io, jc.store.wo());
+    // Tar entries arrive in archive (walk) order, not byte order, so the
+    // UnorderedWriter buffers them and flushes in sorted key order.
+    var w = wantfs.UnorderedWriter.init(jc.allocator, jc.store.wo());
     defer w.deinit();
 
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -335,14 +337,14 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
                 try it.streamRemaining(file, &fbuf.writer);
                 const data = try fbuf.toOwnedSlice();
                 defer jc.allocator.free(data);
-                try w.putFile(file.name, file.mode, data);
+                try w.putFile(jc.io, file.name, file.mode, data);
             },
-            .directory => try w.startFile(file.name, file.mode),
+            .directory => try w.startFile(jc.io, file.name, file.mode),
             .sym_link => {},
         }
     }
 
-    return w.flush();
+    return w.flush(jc.io);
 }
 
 // extractZip expands a zip archive into a wantfs writer, returning the
@@ -358,21 +360,20 @@ fn extractZip(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
 
     var it = try std.zip.Iterator.init(&fr);
 
-    var w = wantfs.Writer.init(jc.allocator, jc.io, jc.store.wo());
+    var w = wantfs.UnorderedWriter.init(jc.allocator, jc.store.wo());
     defer w.deinit();
 
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     while (try it.next()) |entry| {
         try extractZipEntry(jc, &fr, &w, entry, &name_buf);
     }
-
-    return w.flush();
+    return w.flush(jc.io);
 }
 
 fn extractZipEntry(
     jc: *sys.JobCtx,
     fr: *std.Io.File.Reader,
-    w: *wantfs.Writer,
+    w: *wantfs.UnorderedWriter,
     entry: std.zip.Iterator.Entry,
     name_buf: []u8,
 ) !void {
@@ -399,7 +400,7 @@ fn extractZipEntry(
     if (filename.len > 0 and filename[filename.len - 1] == '/') {
         // Directory entries have no content. The trailing slash is preserved
         // so directory paths keep the archive's sorted byte order.
-        try w.startFile(filename, 0o040755);
+        try w.startFile(jc.io, filename, 0o040755);
         return;
     }
 
@@ -416,7 +417,7 @@ fn extractZipEntry(
     }
     const data = try sink.toOwnedSlice();
     defer jc.allocator.free(data);
-    try w.putFile(filename, 0o100644, data);
+    try w.putFile(jc.io, filename, 0o100644, data);
 }
 
 // downloadMatching downloads from `urls` in order until one of them matches

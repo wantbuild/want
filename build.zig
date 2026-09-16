@@ -79,6 +79,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "ordered", .module = ordered_module },
         },
     });
     // Generate a Zig source containing the standard library as a JSON object of

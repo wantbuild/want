@@ -5,10 +5,10 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
-const wantfs_exec = @import("wantfs.zig");
+const want_exec = @import("want.zig");
 
-test "wantfs executor advertises its ops" {
-    try std.testing.expectEqualStrings("wantfs.pick", wantfs_exec.Executor.op_names[0]);
+test "want executor advertises its ops" {
+    try std.testing.expectEqualStrings(want_exec.OP_PICK, want_exec.Executor.op_names[0]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -17,8 +17,8 @@ test "wantfs executor advertises its ops" {
 
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
-    try wantfs_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 1), ops.items.len);
+    try want_exec.Executor.ops(io, store.wo(), &ops);
+    try std.testing.expectEqual(@as(usize, 2), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -29,27 +29,28 @@ test "pick task round-trips" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-
-    var w = wantfs.Writer.init(alloc, std.testing.io, store.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile("a", 0o100644, "hello");
-    const root = try w.flush();
+    try w.putFile(io, "a", 0o100644, "hello");
+    const root = try w.flush(io);
 
-    const task = wantfs_exec.PickTask{ .root = root, .path = "a" };
-    const av = try exec_root.task_marshaller.makeAnyValue(wantfs_exec.PickTask, std.testing.io, store.wo(), task);
-    const got = try exec_root.task_marshaller.unwrapAnyValue(wantfs_exec.PickTask, std.testing.io, aalloc, store.ro(), av);
+    const task = want_exec.PickTask{ .root = root, .path = "a" };
+    const av = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, store.wo(), task);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(want_exec.PickTask, std.testing.io, aalloc, store.ro(), av);
     try std.testing.expectEqualStrings("a", got.path);
 }
 
 // buildTree writes a small tree into `wo`: usr/bin/bash, usr/bin/foo, and
 // etc/passwd, returning its Root.
 fn buildTree(wo: stores.WO) !wantfs.Root {
-    var w = wantfs.Writer.init(std.heap.page_allocator, std.testing.io, wo);
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
-    try w.putFile("etc/passwd", 0o100644, "root:x:0:0:\n");
-    try w.putFile("usr/bin/bash", 0o100755, "bash-content");
-    try w.putFile("usr/bin/foo", 0o100644, "foo-content");
-    return try w.flush();
+    try w.putFile(io, "etc/passwd", 0o100644, "root:x:0:0:\n");
+    try w.putFile(io, "usr/bin/bash", 0o100755, "bash-content");
+    try w.putFile(io, "usr/bin/foo", 0o100644, "foo-content");
+    return try w.flush(io);
 }
 
 // collectTree reads every file in `root` as an owned path/content pair, in
@@ -100,12 +101,12 @@ fn freeTree(files: *std.array_list.Managed(TestFile)) void {
     files.deinit();
 }
 
-// runPick spawns a wantfs.pick job through the System's combined executor and
+// runPick spawns a want.pick job through the System's combined executor and
 // returns the resulting Root.
 fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root, path: []const u8) !wantfs.Root {
-    const task = wantfs_exec.PickTask{ .root = root, .path = path };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "wantfs.pick");
-    const input = try exec_root.task_marshaller.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
+    const task = want_exec.PickTask{ .root = root, .path = path };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PICK);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, wo, task);
 
     const stask = sys.Task{
         .op_name = op_list,
@@ -122,7 +123,7 @@ fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root,
     return try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, ro, got);
 }
 
-test "wantfs.pick shifts a file to the root" {
+test "want.pick shifts a file to the root" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -145,7 +146,7 @@ test "wantfs.pick shifts a file to the root" {
     try std.testing.expectEqualStrings("bash-content", files.items[0].data.items);
 }
 
-test "wantfs.pick shifts a directory subtree to the root" {
+test "want.pick shifts a directory subtree to the root" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -168,7 +169,7 @@ test "wantfs.pick shifts a directory subtree to the root" {
     try std.testing.expectEqualStrings("foo", files.items[1].path);
 }
 
-test "wantfs.pick reports FileNotFound for a missing path" {
+test "want.pick reports FileNotFound for a missing path" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -180,9 +181,9 @@ test "wantfs.pick reports FileNotFound for a missing path" {
 
     const root = try buildTree(wo);
 
-    const task = wantfs_exec.PickTask{ .root = root, .path = "does/not/exist" };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "wantfs.pick");
-    const input = try exec_root.task_marshaller.makeAnyValue(wantfs_exec.PickTask, std.testing.io, wo, task);
+    const task = want_exec.PickTask{ .root = root, .path = "does/not/exist" };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PICK);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
     const spawned = try system.spawn(rw.ro(), stask);

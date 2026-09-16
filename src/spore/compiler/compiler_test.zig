@@ -2058,12 +2058,12 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     // package "b" imports it and passes a concrete String through the AnyValue
     // slot. The descriptor-driven call site erases the String into a real
     // AnyValue cell, so the apply must not BitLengthMismatch.
-    var w = wantfs.Writer.init(allocator, std.testing.io, store.wo());
+    var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile("a/a.sp", 0o100644, "(def process \\{ctx: String, op: String, input: AnyValue} String { op })\n");
-    try w.putFile("b/b.sp", 0o100644, "(import \"a\")\n" ++
+    try w.putFile(std.testing.io, "a/a.sp", 0o100644, "(def process \\{ctx: String, op: String, input: AnyValue} String { op })\n");
+    try w.putFile(std.testing.io, "b/b.sp", 0o100644, "(import \"a\")\n" ++
         "(def go \\{} String {(a.process \"ctx\" \"op.name\" \"hello\")})\n");
-    const root = try w.flush();
+    const root = try w.flush(std.testing.io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});

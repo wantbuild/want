@@ -1,125 +1,147 @@
 const std = @import("std");
 const stores = @import("stores");
 const wantfs = @import("wantfs.zig");
+const zmyc = @import("zigcelium");
 
 const Entry = wantfs.Entry;
 const Root = wantfs.Root;
+const MEntry = wantfs.MEntry;
+const MKey = wantfs.MKey;
+const PathBuf = wantfs.PathBuf;
+const MAX_PATH_LEN = wantfs.MAX_PATH_LEN;
+
+const This = @This();
 
 /// Writer accumulates a filesystem tree as a sequence of entries and produces
 /// a Root on flush. Files are added one at a time via `startFile` (which posts
 /// the file's info entry) followed by zero or more `appendData` calls (which
-/// post extents referencing the file's content). File content is posted to the
-/// store as it is appended, so only entry metadata is buffered in memory.
+/// post extents referencing the file's content).
+///
+/// Entries are buffered in their wire form (MEntry): each path is
+/// delta-encoded against the previous entry and its append suffix is posted
+/// to the store as the entry is added. The Writer therefore holds no
+/// per-entry memory — only the previous entry's path, in a fixed-size buffer
+/// reused across entries, which is needed to compute the next delta.
+/// DO NOT use allocator, we only retain it to free the entries during deinit.
 allocator: std.mem.Allocator,
-io: std.Io,
 dst: stores.WO,
-entries: std.ArrayList(Entry) = .empty,
-paths: std.ArrayList([]const u8) = .empty,
+entries: std.ArrayList(MEntry) = .empty,
+// The previous entry's key: its path in a reused fixed-size buffer (only
+// prev_buf[0..prev_len] is the path) and its end_at.
+prev_buf: PathBuf = undefined,
+prev_len: usize = 0,
+prev_end_at: u64 = 0,
 byte_count: u64 = 0,
 
-const FileGroup = struct {
-    start: usize,
-    len: usize,
-};
-
-pub fn init(allocator: std.mem.Allocator, io: std.Io, dst: stores.WO) @This() {
-    return .{ .allocator = allocator, .io = io, .dst = dst };
+pub fn init(allocator: std.mem.Allocator, dst: stores.WO) This {
+    return .{ .allocator = allocator, .dst = dst };
 }
 
-pub fn deinit(self: *@This()) void {
-    for (self.paths.items) |p| self.allocator.free(p);
-    self.paths.deinit(self.allocator);
+pub fn deinit(self: *This) void {
     self.entries.deinit(self.allocator);
     self.* = undefined;
 }
 
-/// putFile appends a regular file at `path`, posting `data` as extents.
-pub fn putFile(self: *@This(), path: []const u8, mode: u32, data: []const u8) !void {
-    try self.startFile(path, mode);
-    try self.appendData(data);
+/// push writes an entry directly to the writer. The entry's path suffix is
+/// posted to the store; the caller's path bytes are not retained.
+pub fn push(self: *This, io: std.Io, ent: Entry) !void {
+    if (ent.key.path.len > MAX_PATH_LEN) return error.PathTooLong;
+    // check ordering, self.prev < ent *must* be true
+    const prev_path = self.prev_buf[0..self.prev_len];
+    if (self.entries.items.len > 0) {
+        const prev = wantfs.Key{ .path = prev_path, .end_at = self.prev_end_at };
+        if (wantfs.Key.compare(prev, ent.key) != .lt) return error.OutOfOrderEntries;
+    }
+    // check that the Value exists in the store.
+    switch (ent.value) {
+        .extent => |ext| {
+            const exists = try self.dst.existsUnit(io, ext.ref.cid);
+            if (!exists) return error.ExtentRefIntegrity;
+        },
+        else => {},
+    }
+
+    // Delta-encode the path against the previous one and post the append
+    // suffix to the store.
+    const went = ent.to_wire(.{ .path = prev_path, .end_at = self.prev_end_at });
+    const append = try zmyc.marshal([]const u8, io, self.dst, went.key.append);
+    try self.entries.append(self.allocator, .{
+        .key = .{
+            .append = append,
+            .backup = went.key.backup,
+            ._ = 0,
+            .end_at_delta = went.key.end_at_delta,
+        },
+        .value = ent.value,
+    });
+
+    // The previous key becomes this entry's key. When appendData pushes an
+    // extent it passes prev_path back in; the equality check skips the
+    // self-copy.
+    if (!std.mem.eql(u8, prev_path, ent.key.path)) {
+        @memcpy(self.prev_buf[0..ent.key.path.len], ent.key.path);
+        self.prev_len = ent.key.path.len;
+    }
+    self.prev_end_at = ent.key.end_at;
 }
 
-/// startFile begins a new file at `path`, posting its info entry. The path
-/// is duplicated and owned by the Writer until deinit or flush.
+/// putFile appends a regular file at `path`, posting `data` as extents.
+pub fn putFile(self: *This, io: std.Io, path: []const u8, mode: u32, data: []const u8) !void {
+    try self.startFile(io, path, mode);
+    try self.appendData(io, data);
+}
+
+/// startFile begins a new file at `path`, posting its info entry.
 ///
-/// Paths may be added in any order: flush groups each file's entries and
-/// sorts them by path, so the wire format's delta encoding (which requires
-/// strictly increasing paths) always sees a sorted stream. Each path must
-/// still be unique; a duplicate is reported at flush.
-pub fn startFile(self: *@This(), path: []const u8, mode: u32) !void {
-    const owned = try self.allocator.dupe(u8, path);
-    errdefer self.allocator.free(owned);
-    self.paths.append(self.allocator, owned) catch |err| {
-        self.allocator.free(owned);
-        return err;
-    };
-    try self.entries.append(self.allocator, .{
-        .key = .{ .path = owned, .end_at = 0 },
+/// Paths must be added in strictly increasing byte order: the wire format
+/// delta-encodes each path against the previous one, so an out-of-order
+/// path would corrupt the resulting Root.
+pub fn startFile(self: *This, io: std.Io, path: []const u8, mode: u32) !void {
+    if (self.entries.items.len > 0) {
+        if (std.mem.order(u8, self.prev_buf[0..self.prev_len], path) != .lt) return error.OutOfOrderPath;
+    }
+    try self.push(io, .{
+        .key = .{ .path = path, .end_at = 0 },
         .value = .{ .info = .{ .mode = mode } },
     });
 }
 
 /// appendData posts `data` as one or more extents of the most recent file.
-pub fn appendData(self: *@This(), data: []const u8) !void {
+pub fn appendData(self: *@This(), io: std.Io, data: []const u8) !void {
     if (data.len == 0) return;
     if (self.entries.items.len == 0) return error.AppendWithoutFile;
-    const idx = self.entries.items.len - 1;
-    const path = self.entries.items[idx].key.path;
-    var end_at = self.entries.items[idx].key.end_at;
+    var end_at = self.prev_end_at;
     var offset: usize = 0;
     while (offset < data.len) {
         const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
-        const cid = try self.dst.post(self.io, data[offset .. offset + n]);
+        const cid = try self.dst.post(io, data[offset .. offset + n]);
         end_at += n;
         self.byte_count += n;
-        try self.entries.append(self.allocator, .{
-            .key = .{ .path = path, .end_at = end_at },
+        try self.push(io, .{
+            .key = .{ .path = self.prev_buf[0..self.prev_len], .end_at = end_at },
             .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
         });
         offset += n;
     }
 }
 
-/// flush produces a Root referencing the buffered entries. The entries are
-/// grouped into per-file records (each file's info entry plus its extents)
-/// and sorted by path before encoding, so the wire format sees strictly
-/// increasing paths regardless of the order paths were added in.
-pub fn flush(self: *@This()) !Root {
-    var sorted = try self.sortedEntries();
-    defer sorted.deinit(self.allocator);
-    return try wantfs.rootFromEntries(self.io, self.dst, &sorted, self.byte_count);
-}
+/// flush posts the buffered MEntry list and produces a Root referencing it.
+pub fn flush(self: *This, io: std.Io) !Root {
+    const entries_list = try zmyc.marshal([]const MEntry, io, self.dst, self.entries.items);
 
-// sortedEntries groups the buffered entries into per-file records (an info
-// entry followed by its extents, which repeat the file's path with
-// increasing end_at), sorts the groups by path, and flattens them back into
-// an entry list. A duplicate path is rejected: the delta encoding cannot
-// represent two entries with the same path.
-fn sortedEntries(self: *@This()) !std.ArrayList(Entry) {
-    var groups = std.ArrayList(FileGroup).empty;
-    defer groups.deinit(self.allocator);
-    var i: usize = 0;
-    while (i < self.entries.items.len) {
-        const start = i;
-        i += 1;
-        while (i < self.entries.items.len and self.entries.items[i].key.end_at != 0) i += 1;
-        try groups.append(self.allocator, .{ .start = start, .len = i - start });
-    }
-    const Ctx = struct {
-        entries: []const Entry,
-        fn less(ctx: @This(), a: FileGroup, b: FileGroup) bool {
-            return std.mem.order(u8, ctx.entries[a.start].key.path, ctx.entries[b.start].key.path) == .lt;
-        }
+    const first_mkey = MKey{
+        .append = try zmyc.marshal([]const u8, io, self.dst, ""),
+        .backup = 0,
+        ._ = 0,
+        .end_at_delta = 0,
     };
-    std.mem.sort(FileGroup, groups.items, Ctx{ .entries = self.entries.items }, Ctx.less);
 
-    var sorted: std.ArrayList(Entry) = .empty;
-    errdefer sorted.deinit(self.allocator);
-    for (groups.items, 0..) |g, k| {
-        if (k > 0 and std.mem.eql(u8, self.entries.items[groups.items[k - 1].start].key.path, self.entries.items[g.start].key.path)) {
-            return error.DuplicatePath;
-        }
-        try sorted.appendSlice(self.allocator, self.entries.items[g.start .. g.start + g.len]);
-    }
-    return sorted;
+    return Root{
+        .idx = .{
+            .entries = entries_list,
+            .first = first_mkey,
+            .item_count = @intCast(self.entries.items.len),
+            .byte_count = @intCast(self.byte_count),
+        },
+    };
 }

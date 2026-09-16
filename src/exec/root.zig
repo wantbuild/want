@@ -11,7 +11,7 @@ pub const wasm = @import("wasm/wasm.zig");
 pub const mvm = @import("mvm/mvm.zig");
 pub const download = @import("download/download.zig");
 pub const spore = @import("spore/spore.zig");
-pub const wantfs = @import("wantfs/wantfs.zig");
+pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
 
 /// task_marshaller is the single Marshaller used to marshal and unmarshal
@@ -27,7 +27,7 @@ pub const task_marshaller: zigcelium.Marshaller = .{ .annotated_types = &.{
     download.FileTask,
     download.TreeTask,
     download.OCIImageTask,
-    wantfs.PickTask,
+    want_exec.PickTask,
 } };
 
 const Linux = linux;
@@ -35,9 +35,8 @@ const Wasm = wasm;
 const Mvm = mvm;
 const Download = download;
 const Spore = spore;
-const Wantfs = wantfs;
 
-const ExecutorKind = enum { linux, wasm, mvm, download, spore, wantfs };
+const ExecutorKind = enum { linux, wasm, mvm, download, spore, want };
 
 const sub_executors = .{
     .{ .kind = .linux, .Exec = Linux.Executor },
@@ -45,7 +44,7 @@ const sub_executors = .{
     .{ .kind = .mvm, .Exec = Mvm.Executor },
     .{ .kind = .download, .Exec = Download.Executor },
     .{ .kind = .spore, .Exec = Spore.Executor },
-    .{ .kind = .wantfs, .Exec = Wantfs.Executor },
+    .{ .kind = .want, .Exec = want_exec.Executor },
 };
 
 const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
@@ -198,7 +197,7 @@ pub const Executor = struct {
     mvm: Mvm.Executor,
     download: Download.Executor,
     spore: Spore.Executor,
-    wantfs: Wantfs.Executor,
+    want: want_exec.Executor,
 
     // cache is a handle to the persistent task cache opened by the System.
     // It is optional (null when no cache is configured). Ops matched by
@@ -215,7 +214,7 @@ pub const Executor = struct {
             .mvm = Mvm.Executor.init(try subRuntimeDir(io, runtime_dir, "mvm")),
             .download = Download.Executor.init(try subRuntimeDir(io, runtime_dir, "download")),
             .spore = Spore.Executor.init(try subRuntimeDir(io, runtime_dir, "spore")),
-            .wantfs = Wantfs.Executor.init(try subRuntimeDir(io, runtime_dir, "wantfs")),
+            .want = want_exec.Executor.init(try subRuntimeDir(io, runtime_dir, "want")),
             .cache = cache,
         };
     }
@@ -227,7 +226,7 @@ pub const Executor = struct {
         self.mvm.runtime_dir.close(io);
         self.download.runtime_dir.close(io);
         self.spore.runtime_dir.close(io);
-        self.wantfs.runtime_dir.close(io);
+        self.want.runtime_dir.close(io);
         self.runtime_dir.close(io);
     }
 
@@ -256,7 +255,7 @@ pub const Executor = struct {
                 .mvm => self.mvm.exec(jc, task),
                 .download => self.download.exec(jc, task),
                 .spore => self.spore.exec(jc, task),
-                .wantfs => self.wantfs.exec(jc, task),
+                .want => self.want.exec(jc, task),
             };
             const handled = try catchSystemError(jc, result);
 
@@ -280,6 +279,9 @@ pub const Executor = struct {
 // result is safe and skips the network fetch.
 pub fn shouldCache(op: []const u8) bool {
     for (download.Executor.op_names) |name| {
+        if (std.mem.eql(u8, op, name)) return true;
+    }
+    for (want_exec.Executor.op_names) |name| {
         if (std.mem.eql(u8, op, name)) return true;
     }
     return false;
@@ -311,26 +313,8 @@ test {
     _ = @import("download/download.zig");
     _ = @import("download/download_test.zig");
     _ = @import("spore/spore.zig");
-    _ = @import("wantfs/wantfs.zig");
+    _ = @import("want/want.zig");
     _ = @import("cache.zig");
-}
-
-test "shouldCache matches only download ops" {
-    for (download.Executor.op_names) |name| {
-        try std.testing.expect(shouldCache(name));
-    }
-    for ([_][]const u8{
-        "",
-        "download",
-        "download.files",
-        "linux.exec",
-        "wasm.run",
-        "mvm.exec",
-        "spore.run",
-        "wantfs.pick",
-    }) |name| {
-        try std.testing.expect(!shouldCache(name));
-    }
 }
 
 test "executor returns a pre-seeded cached download result" {

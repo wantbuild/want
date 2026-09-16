@@ -3,7 +3,7 @@
 /// FS is the type of a filesystem in want: a wantfs.Root marshalled as a
 /// nested Product. The field and tag order mirrors wantfs.Root's mycelium
 /// type exactly, so a value produced by a host op (download.oci_image,
-/// wantfs.pick, ...) round-trips unchanged through spore.
+/// want.pick, ...) round-trips unchanged through spore.
 (def Extent (List Byte))
 (def Info (Product B32))
 (def Value (Sum Info Extent))
@@ -12,7 +12,7 @@
 (def MIndex (Product (List MEntry) MKey B32 B32))
 (def FS (Product MIndex))
 
-/// PickTask is the input to the wantfs.pick operator: the FS to pick from
+/// PickTask is the input to the want.pick operator: the FS to pick from
 /// and the path whose file (or directory subtree) becomes the new root. The
 /// field order mirrors wantfs.PickTask.
 (def PickTask (Struct {
@@ -26,11 +26,11 @@
 })
 
 /// pick selects a single path out of an FS and re-roots it through the host
-/// wantfs.pick op: the file at path becomes the root of a fresh single-file
+/// want.pick op: the file at path becomes the root of a fresh single-file
 /// FS (the shape linux.cspawn's executable wants), or a directory's subtree
 /// becomes the new root.
 (def pick \{ctx : Ctx, root : FS, path : String} FS {
-    (spawn ctx "wantfs.pick"
+    (spawn ctx "want.pick"
         (mkPickTask root path))
 })
 

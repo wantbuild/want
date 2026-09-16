@@ -180,12 +180,13 @@ test "want-init runs on the wasm executor and logs top-level directories" {
     defer mem_store.deinit();
     const wo = mem_store.wo();
 
+    const io = std.testing.io;
     // Create a wantfs.Root with files under top-level directories
-    var writer = wantfs.Writer.init(alloc, std.testing.io, wo);
+    var writer = wantfs.Writer.init(alloc, wo);
     defer writer.deinit();
-    try writer.putFile("docs/readme.md", 0o100644, "# Docs");
-    try writer.putFile("src/main.zig", 0o100644, "pub fn main() void {}");
-    const root = try writer.flush();
+    try writer.putFile(io, "docs/readme.md", 0o100644, "# Docs");
+    try writer.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
+    const root = try writer.flush(io);
 
     const root_val = try zigcelium.makeAnyValue(wantfs.Root, std.testing.io, wo, root);
     const exec_task = wasm.Task{
@@ -239,10 +240,11 @@ test "build/bash.sp compiles against the want stdlib" {
     const data = try src.readFileAlloc(std.testing.io, "build/bash.sp", alloc, .unlimited);
     defer alloc.free(data);
 
-    var w = wantfs.Writer.init(alloc, std.testing.io, store.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile("build/bash.sp", 0o100644, data);
-    const root = try w.flush();
+    try w.putFile(io, "build/bash.sp", 0o100644, data);
+    const root = try w.flush(io);
 
     var wf = try alloc.create(spore.WantFSSource);
     wf.* = spore.WantFSSource.init(store.ro(), root);
@@ -282,10 +284,11 @@ test "build/zig-watch.sp compiles against the want stdlib" {
     const data = try src.readFileAlloc(std.testing.io, "build/zig-watch.sp", alloc, .unlimited);
     defer alloc.free(data);
 
-    var w = wantfs.Writer.init(alloc, std.testing.io, store.wo());
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile("build/zig-watch.sp", 0o100644, data);
-    const root = try w.flush();
+    try w.putFile(io, "build/zig-watch.sp", 0o100644, data);
+    const root = try w.flush(io);
 
     var wf = try alloc.create(spore.WantFSSource);
     wf.* = spore.WantFSSource.init(store.ro(), root);
@@ -297,7 +300,7 @@ test "build/zig-watch.sp compiles against the want stdlib" {
     defer diag_arena.deinit();
     var diags = spore.Diagnostics.init(diag_arena);
     defer diags.deinit();
-    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "build/zig-watch.sp", &diags) catch |err| {
+    const mod = builder.build(io, store.ro(), store.wo(), "build/zig-watch.sp", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);

@@ -9,22 +9,31 @@ const Entry = wantfs.Entry;
 const Value = wantfs.Value;
 const Root = wantfs.Root;
 const END_AT_RESET = wantfs.END_AT_RESET;
+const PathBuf = wantfs.PathBuf;
+const MAX_PATH_LEN = wantfs.MAX_PATH_LEN;
 
 /// Iter is a stateful iterator over the entries of a wantfs.Root. It lazily
 /// unmarshals the delta-encoded wire entries from the store and reconstructs
 /// the full path and cumulative end_at for each entry, yielding one decoded
 /// Entry at a time via `next`. The iterator owns the slice of marshalled
-/// MEntries and frees it on deinit; each Entry's path is owned by the caller
-/// until the subsequent `next` call (which frees the previous path), so callers
-/// that need to retain a path must copy it out before advancing.
+/// MEntries and frees it on deinit. Each Entry's path is decoded into a
+/// fixed-size buffer reused across entries, so it is owned by the iterator
+/// and remains valid only until the subsequent `next` call; callers that
+/// need to retain a path must copy it out before advancing.
 allocator: std.mem.Allocator,
 ro: stores.RO,
-entries: []const MEntry,
 span: wantfs.PathSpan,
+
+entries: []const MEntry,
 index: usize = 0,
-prev_path: []const u8 = "",
+// cur_buf[0..cur_len] holds the decoded path of the most recent entry; it
+// doubles as the previous path when decoding the next delta (the kept
+// prefix is left in place, only the suffix after it is rewritten).
+// append_buf receives the fetched append suffix.
+cur_buf: PathBuf = undefined,
+cur_len: usize = 0,
+append_buf: PathBuf = undefined,
 prev_end_at: u64 = 0,
-cur_path: ?[]const u8 = null,
 
 /// cmp orders paths by ascending byte order, matching the wire format's
 /// strictly increasing path requirement.
@@ -46,11 +55,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, ro: stores.RO, root: Root,
     };
 }
 
-/// deinit releases the marshalled entry slice. The last yielded path, if
-/// any, is also freed.
+/// deinit releases the marshalled entry slice.
 pub fn deinit(self: *@This()) void {
-    if (self.cur_path) |p| self.allocator.free(p);
-    self.cur_path = null;
     self.allocator.free(self.entries);
     self.* = undefined;
 }
@@ -60,33 +66,34 @@ pub fn deinit(self: *@This()) void {
 /// delta-encoded in strictly increasing path order, so every entry must be
 /// decoded to reconstruct later paths: entries before the span are skipped,
 /// and decoding stops early once a path lands at or past the span's end.
-/// The returned Entry's path is owned by the iterator and remains valid
-/// only until the next call to `next` or `deinit`.
+/// The returned Entry's path is decoded into the iterator's fixed buffer and
+/// remains valid only until the next call to `next` or `deinit`.
 pub fn next(self: *@This(), io: std.Io) !?Entry {
     while (self.index < self.entries.len) {
         const m = self.entries[self.index];
         self.index += 1;
 
-        const append = try zmyc.unmarshal([]u8, self.allocator, io, self.ro, m.key.append);
-        defer self.allocator.free(append);
+        const append_len: usize = @intCast(m.key.append.len);
+        if (append_len > MAX_PATH_LEN) return error.PathTooLong;
+        // Zero-length appends (e.g. extents sharing their file's path) have
+        // no blob to fetch.
+        var n: usize = 0;
+        if (append_len > 0) {
+            n = try self.ro.get(io, m.key.append.ref.cid, &self.append_buf);
+            if (n != append_len) return error.InvalidLoadSize;
+        }
 
-        const keep = self.prev_path.len - @as(usize, @intCast(m.key.backup));
-        const path = try self.allocator.alloc(u8, keep + append.len);
-        errdefer self.allocator.free(path);
-        if (keep > 0) @memcpy(path[0..keep], self.prev_path[0..keep]);
-        if (append.len > 0) @memcpy(path[keep..], append);
+        const keep = self.cur_len - @as(usize, m.key.backup);
+        const path_len = keep + append_len;
+        if (path_len > MAX_PATH_LEN) return error.PathTooLong;
+        if (n > 0) @memcpy(self.cur_buf[keep..path_len], self.append_buf[0..n]);
+        self.cur_len = path_len;
+        const path = self.cur_buf[0..path_len];
 
         const end_at: u64 = if (m.key.end_at_delta == END_AT_RESET)
             0
         else
             self.prev_end_at + @as(u64, m.key.end_at_delta);
-
-        // Release the path from the previous call now that we no longer need
-        // it for delta reconstruction. This also covers paths decoded for
-        // skipped entries, which are never yielded.
-        if (self.cur_path) |p| self.allocator.free(p);
-        self.cur_path = path;
-        self.prev_path = path;
         self.prev_end_at = end_at;
 
         if (self.span.contains(path)) {
@@ -105,10 +112,5 @@ pub fn next(self: *@This(), io: std.Io) !?Entry {
         // Otherwise the entry sits before the span's start; keep scanning.
     }
 
-    if (self.cur_path) |p| {
-        self.allocator.free(p);
-        self.cur_path = null;
-        self.prev_path = "";
-    }
     return null;
 }

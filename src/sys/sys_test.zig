@@ -133,11 +133,12 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
 
     // Build a snapshot root containing a single file.
-    var writer = wantfs.Writer.init(std.testing.allocator, std.testing.io, wo);
+    const io = std.testing.io;
+    var writer = wantfs.Writer.init(std.testing.allocator, wo);
     defer writer.deinit();
-    try writer.startFile("file.txt", 0o100644);
-    try writer.appendData("snapshot-ok\n");
-    const snapshot_root = try writer.flush();
+    try writer.startFile(io, "file.txt", 0o100644);
+    try writer.appendData(io, "snapshot-ok\n");
+    const snapshot_root = try writer.flush(io);
 
     var mounts = [_]linux.CSpawnTask.Mount{
         .{ .dst = "/ci", .src = .{ .snapshot = snapshot_root } },
