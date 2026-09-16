@@ -21,7 +21,6 @@ const AstIndex = sc.AstIndex;
 const ValueIndex = sc.ValueIndex;
 const FileScope = sc.FileScope;
 const MacroIndex = sc.MacroIndex;
-const PrimTable = sc.PrimTable;
 const Prim = sc.Prim;
 const primFromName = sc.primFromName;
 const resolveHeadPrim = sc.resolveHeadPrim;
@@ -93,13 +92,13 @@ const CompileCtx = struct {
 /// primitive and whose single argument is a Lambda. It returns null for any
 /// other node, and ExpectedLambdaValue when the head matches but the
 /// argument is not a Lambda.
-fn lambdaDirectiveValue(prims: *const PrimTable, node: ast_mod.AST) anyerror!?struct { kind: LambdaKind, lambda: ast_mod.AST.Lambda } {
+fn lambdaDirectiveValue(node: ast_mod.AST) anyerror!?struct { kind: LambdaKind, lambda: ast_mod.AST.Lambda } {
     const children = switch (node.parsed) {
         .SExpr => |c| c,
         else => return null,
     };
     if (children.len != 2) return null;
-    const p = resolveHeadPrim(prims, children) orelse return null;
+    const p = resolveHeadPrim(children) orelse return null;
     const kind: LambdaKind = switch (p) {
         ._proc => .proc,
         .closure => .closure,
@@ -124,14 +123,14 @@ const MainValue = struct {
 /// lambdaValueOf returns the Lambda a definition's value denotes, either a
 /// bare Lambda or one wrapped in a `(#proc ...)`/`(#closure ...)` directive.
 /// A malformed directive yields null here; toAnyValue reports it.
-fn lambdaValueOf(prims: *const PrimTable, node: ast_mod.AST) ?ast_mod.AST.Lambda {
+fn lambdaValueOf(node: ast_mod.AST) ?ast_mod.AST.Lambda {
     if (node.parsed == .Lambda) return node.parsed.Lambda;
     const children = switch (node.parsed) {
         .SExpr => |c| c,
         else => return null,
     };
     if (children.len != 2) return null;
-    switch (resolveHeadPrim(prims, children) orelse return null) {
+    switch (resolveHeadPrim(children) orelse return null) {
         ._proc, .closure => {},
         else => return null,
     }
@@ -145,12 +144,12 @@ fn lambdaValueOf(prims: *const PrimTable, node: ast_mod.AST) ?ast_mod.AST.Lambda
 /// script compiler processes (its definitions feed later expressions) rather
 /// than an expression to be evaluated. The directive set is the same one
 /// runDirective recognizes.
-fn isScriptDirective(prims: *const PrimTable, node: ast_mod.AST) bool {
+fn isScriptDirective(node: ast_mod.AST) bool {
     const children = switch (node.parsed) {
         .SExpr => |c| c,
         else => return false,
     };
-    const p = resolveHeadPrim(prims, children) orelse return false;
+    const p = resolveHeadPrim(children) orelse return false;
     return switch (p) {
         .import, .def, ._const, .main, ._test => true,
         else => false,
@@ -258,11 +257,6 @@ pub const Compiler = struct {
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
 
-        // prim_table resolves Symbols to primitives at compile time, built
-        // from the preamble's `(def X #prim)` declarations. Keys are slices
-        // into the embedded preamble text, so they are not owned.
-        var prim_table = try self.collectPreamblePrims(self.allocator);
-        defer prim_table.deinit();
 
         // Parse every file first, keeping each file's AST, import map, and
         // scope alive across both passes. The collect pass gathers def names
@@ -299,7 +293,7 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             const nodes = ast.parsed.SExpr;
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .collect, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node);
             }
         }
 
@@ -307,7 +301,7 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             const nodes = ast.parsed.SExpr;
             for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .compile, node);
+                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node);
             }
         }
 
@@ -338,13 +332,13 @@ pub const Compiler = struct {
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, prim_table, macro_index, main_node, main_value, test_names, phase, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, macro_index, main_node, main_value, test_names, phase, node) catch |e| {
             try errors.recordErr(diags, e, node.beg, node.end);
         };
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, prim_table: *const PrimTable, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
@@ -352,7 +346,7 @@ pub const Compiler = struct {
                 // the head may be written `#def` or resolve to the
                 // `def` primitive via the preamble. Any other head is
                 // not a directive.
-                const prim = resolveHeadPrim(prim_table, children) orelse {
+                const prim = resolveHeadPrim(children) orelse {
                     // A `#name` head that resolves to no primitive names an
                     // unknown primitive: a semantic error, not a directive
                     // error. Any other unrecognized head is not a directive.
@@ -368,8 +362,8 @@ pub const Compiler = struct {
                         try self.resolveImports(io, wo, ro, imports, scope, children);
                     },
                     .def, ._const => switch (phase) {
-                        .collect => try self.collectDef(self.allocator, ast_index, def_arity, prim_table, macro_index, children),
-                        .compile => try self.compileDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, prim_table, macro_index, scope, children),
+                        .collect => try self.collectDef(self.allocator, ast_index, def_arity, macro_index, children),
+                        .compile => try self.compileDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, children),
                     },
                     .main => switch (phase) {
                         .collect => {
@@ -386,15 +380,15 @@ pub const Compiler = struct {
                             // a def's value is.
                             if (children[1].parsed == .Symbol) return;
                             var arity: usize = 0;
-                            if (lambdaValueOf(prim_table, children[1])) |lam| arity = lam[0].parsed.Table.rows.len;
+                            if (lambdaValueOf(children[1])) |lam| arity = lam[0].parsed.Table.rows.len;
                             if (arity > 1) return error.MainArity;
-                            const v = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prim_table, macro_index, scope, children[1], ast_index);
+                            const v = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, children[1], ast_index);
                             main_value.* = .{ .value = v, .arity = arity };
                         },
                     },
                     ._test => {
                         if (phase != .compile) return;
-                        try self.addTest(zctx, io, wo, diags, values_index, builtins, prim_table, macro_index, scope, ast_index, test_names, children);
+                        try self.addTest(zctx, io, wo, diags, values_index, builtins, macro_index, scope, ast_index, test_names, children);
                     },
                     else => {
                         if (phase == .compile) return;
@@ -499,8 +493,6 @@ pub const Compiler = struct {
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
 
-        var prim_table = try self.collectPreamblePrims(self.allocator);
-        defer prim_table.deinit();
 
         const ast = try self.parser.parseStr(file.contents, diags);
         try ctx._asts.append(self.allocator, ast);
@@ -516,12 +508,12 @@ pub const Compiler = struct {
         // into the values index and file scope, exactly like a module, but
         // ordinary expressions are skipped.
         for (nodes) |node| {
-            if (!isScriptDirective(&prim_table, node)) continue;
-            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .collect, node);
+            if (!isScriptDirective(node)) continue;
+            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node);
         }
         for (nodes) |node| {
-            if (!isScriptDirective(&prim_table, node)) continue;
-            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &prim_table, &macro_index, &main_node, &main_value, &test_names, .compile, node);
+            if (!isScriptDirective(node)) continue;
+            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node);
         }
 
         // The script's result is its last non-directive top-level node.
@@ -531,7 +523,7 @@ pub const Compiler = struct {
                 .Newline, .Comment => continue,
                 else => {},
             }
-            if (isScriptDirective(&prim_table, node)) continue;
+            if (isScriptDirective(node)) continue;
             last_expr = node;
         }
         const expr = last_expr orelse {
@@ -539,51 +531,12 @@ pub const Compiler = struct {
             return error.CompileFailed;
         };
 
-        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, expr, &values_index, &builtins, &scope, &prim_table, &macro_index, &ast_index) catch |e| {
+        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, expr, &values_index, &builtins, &scope, &macro_index, &ast_index) catch |e| {
             if (diags.count() > 0) return error.CompileFailed;
             return e;
         };
         if (diags.count() > 0) return error.CompileFailed;
         return lazy_av;
-    }
-
-    /// collectPreamblePrims parses the preamble and records every
-    /// `(def X #prim)` declaration as X -> prim, so the compiler can resolve
-    /// Symbols to primitives at compile time. The returned map's keys are
-    /// slices into the embedded preamble text and are not owned.
-    fn collectPreamblePrims(self: *Self, alloc: std.mem.Allocator) !PrimTable {
-        var table: PrimTable = .init(alloc);
-        // The preamble is trusted, so parse errors are discarded here.
-        var diags = Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-        defer diags.deinit();
-        const ast = try self.parser.parseStr(self.preamble, &diags);
-        const nodes = ast.parsed.SExpr;
-
-        for (nodes) |node| {
-            if (node.parsed != .SExpr) continue;
-            const children = node.parsed.SExpr;
-            if (children.len < 3) continue;
-            // Only `def`/`const` directives declare primitives. `def` is the
-            // one directive the compiler recognizes directly so the preamble
-            // can bootstrap itself.
-            const head_prim: ?Prim = switch (children[0].parsed) {
-                .Prim => |p| primFromName(p),
-                .Symbol => |s| primFromName(s),
-                else => null,
-            };
-            const hp = head_prim orelse continue;
-            if (hp != .def and hp != ._const) continue;
-            const name = switch (children[1].parsed) {
-                .Symbol => |s| s,
-                else => continue,
-            };
-            const prim = switch (children[2].parsed) {
-                .Prim => |p| primFromName(p) orelse continue,
-                else => continue,
-            };
-            try table.put(name, prim);
-        }
-        return table;
     }
 
     /// collectPreambleMacros records every `(def X (#macro ...))` declaration
@@ -603,7 +556,6 @@ pub const Compiler = struct {
             if (children.len < 3) continue;
             const head_prim: ?Prim = switch (children[0].parsed) {
                 .Prim => |p| primFromName(p),
-                .Symbol => |s| primFromName(s),
                 else => null,
             };
             const hp = head_prim orelse continue;
@@ -627,7 +579,7 @@ pub const Compiler = struct {
         return table;
     }
 
-    fn collectDef(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, def_arity: *std.StringHashMap(usize), prims: *const PrimTable, macro_index: *MacroIndex, nodes: []const ast_mod.AST) anyerror!void {
+    fn collectDef(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, def_arity: *std.StringHashMap(usize), macro_index: *MacroIndex, nodes: []const ast_mod.AST) anyerror!void {
         _ = self;
         if (nodes.len < 3) return error.InvalidDirective;
         const name = switch (nodes[1].parsed) {
@@ -645,7 +597,7 @@ pub const Compiler = struct {
         // the runtime namespace (a macro has no runtime representation).
         const is_macro = switch (value.parsed) {
             .SExpr => |c| blk: {
-                const p = resolveHeadPrim(prims, c) orelse break :blk false;
+                const p = resolveHeadPrim(c) orelse break :blk false;
                 break :blk p == .macro;
             },
             else => false,
@@ -659,7 +611,7 @@ pub const Compiler = struct {
         // A Lambda value defines a Proc; record its arity so `(main ...)` can
         // rebuild the Proc with an In-only input type. The lambda may be bare
         // or wrapped in a #proc/#closure directive.
-        if (lambdaValueOf(prims, value)) |lam| {
+        if (lambdaValueOf(value)) |lam| {
             const n = lam[0].parsed.Table.rows.len;
             const key = try alloc.dupe(u8, name);
             errdefer alloc.free(key);
@@ -667,7 +619,7 @@ pub const Compiler = struct {
         }
     }
 
-    fn compileDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
+    fn compileDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
         if (nodes.len < 3) return error.InvalidDirective;
         const name = switch (nodes[1].parsed) {
             .Symbol => |s| s,
@@ -679,7 +631,7 @@ pub const Compiler = struct {
         // first pass and is skipped here.
         const is_macro = switch (value.parsed) {
             .SExpr => |c| blk: {
-                const p = resolveHeadPrim(prims, c) orelse break :blk false;
+                const p = resolveHeadPrim(c) orelse break :blk false;
                 break :blk p == .macro;
             },
             else => false,
@@ -694,7 +646,7 @@ pub const Compiler = struct {
             // only the posted descriptor kept inside the value survives.
             const at = try anyTypeFor(io, wo, ty);
             break :blk try zmyc.makeAnyValueCtx(zctx, myc.AnyType, io, at);
-        } else |_| try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, value, ast_index);
+        } else |_| try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, value, ast_index);
         try values_index.put(alloc, name, any_val);
     }
     /// addTest registers a `(test ...)` directive. The directive takes exactly
@@ -704,16 +656,16 @@ pub const Compiler = struct {
     /// into the module namespace under the prefixed name `test/<description>`.
     /// The name is tracked in `test_names` so the (owned) key can be freed once
     /// the namespace is marshalled.
-    fn addTest(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, test_names: *std.ArrayList([]const u8), nodes: []const ast_mod.AST) anyerror!void {
+    fn addTest(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, test_names: *std.ArrayList([]const u8), nodes: []const ast_mod.AST) anyerror!void {
         if (nodes.len != 3) return error.TestArity;
 
         // The description must resolve to a compile-time String.
-        const desc = try self.resolveConstString(zctx, io, wo, diags, values, builtins, prims, macro_index, scope, asts, nodes[1]) orelse return error.TestDescNotConst;
+        const desc = try self.resolveConstString(zctx, io, wo, diags, values, builtins, macro_index, scope, asts, nodes[1]) orelse return error.TestDescNotConst;
         defer self.allocator.free(desc);
 
         // The body must evaluate to a Proc. The compile result already runs the
         // full body codegen, so diagnostics (e.g. a bad body) surface here.
-        const proc_value = try self.toAnyValue(zctx, io, wo, diags, values, builtins, prims, macro_index, scope, nodes[2], asts);
+        const proc_value = try self.toAnyValue(zctx, io, wo, diags, values, builtins, macro_index, scope, nodes[2], asts);
         if (proc_value._type.type2.code != .PROC) return error.TestProcMismatch;
 
         // Register the test Proc in the namespace under "test/<description>" so
@@ -731,8 +683,8 @@ pub const Compiler = struct {
     /// resolveConstString evaluates an expression node to a compile-time String,
     /// returning its (owned) bytes, or null when the expression is not resolvable
     /// to a String at compile time.
-    fn resolveConstString(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, node: ast_mod.AST) anyerror!?[]const u8 {
-        const value = self.toAnyValue(zctx, io, wo, diags, values, builtins, prims, macro_index, scope, node, asts) catch return null;
+    fn resolveConstString(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, node: ast_mod.AST) anyerror!?[]const u8 {
+        const value = self.toAnyValue(zctx, io, wo, diags, values, builtins, macro_index, scope, node, asts) catch return null;
         return zmyc.unwrapAnyValue([]const u8, io, self.allocator, self.ro, value) catch null;
     }
 
@@ -875,21 +827,22 @@ pub const Compiler = struct {
     }
 
     // toAnyValue converts a definition's value node into a mycelium value. A
-    // bare symbol is resolved as a reference (imported alias or a locally
-    // defined value); a Lambda compiles to a Proc (bare, or wrapped in a
-    // #proc/#closure directive that selects the shape); any other node is
-    // treated as a structural literal.
-    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, prims: *const PrimTable, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
-        if (try lambdaDirectiveValue(prims, node)) |dv| {
-            return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, prims, macro_index, asts, dv.kind, null);
+    // bare symbol is resolved as a reference (imported alias, a locally
+    // defined value, or a builtin); a Lambda compiles to a Proc (bare, or
+    // wrapped in a #proc/#closure directive that selects the shape); any
+    // other node is treated as a structural literal.
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
+        if (try lambdaDirectiveValue(node)) |dv| {
+            return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, macro_index, asts, dv.kind, null);
         }
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
+                if (builtins.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, prims, macro_index, asts, .auto, null),
+            .Lambda => |lambda| try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, macro_index, asts, .auto, null),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`
@@ -897,12 +850,55 @@ pub const Compiler = struct {
                 if (node.parsed == .SExpr) {
                     if (try expandMacro(self.allocator, macro_index, node)) |expanded| {
                         defer freeAST(self.allocator, expanded);
-                        break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, prims, macro_index, scope, expanded, asts);
+                        break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expanded, asts);
+                    }
+                    // A `(#typed T v)` value materializes the constant `v`
+                    // carrying T's descriptor, so a def like
+                    // `(#def hash (#typed B256 @...))` exports a properly
+                    // typed constant (usable in task tables).
+                    const c = node.parsed.SExpr;
+                    if (c.len == 3 and c[0].parsed == .Prim and primFromName(c[0].parsed.Prim) == .typed) {
+                        break :blk try self.typedConst(zctx, io, wo, scope, asts, c[1], c[2]);
                     }
                 }
                 break :blk try self.encodeLiteral(zctx, io, wo, node);
             },
         };
+    }
+
+    // typedConst materializes a `(#typed T v)` constant: T resolves to a
+    // static type and v is a literal whose natural encoding is re-tagged
+    // (or rebuilt) with T's descriptor. Supported literal forms: a String
+    // (any string type), a CID (a B256 hash: the 256 bits are the cid's
+    // bytes), and an Array of Strings (a List[String]).
+    fn typedConst(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, scope: *const FileScope, asts: *const AstIndex, ty_node: ast_mod.AST, v_node: ast_mod.AST) anyerror!myc.AnyValue {
+        const ty = try resolveType(std.heap.page_allocator, io, wo, self.ro, scope, asts, ty_node);
+        switch (v_node.parsed) {
+            .String => {
+                // The natural String value's descriptor is the string type;
+                // the annotation is already carried by the value itself.
+                return self.encodeLiteral(zctx, io, wo, v_node);
+            },
+            .CID => |cid| {
+                // A 256-bit constant: the value's blob is the cid's bytes.
+                const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
+                const blob_cid = try wo.post(io, std.mem.asBytes(&c));
+                const at = try anyTypeFor(io, wo, ty);
+                return myc.AnyValue{ .ref = .{ .cid = blob_cid }, ._type = at };
+            },
+            .Array => |items| {
+                // A list of strings, e.g. the mirrors' url table.
+                if (ty != .list) return error.UnsupportedConst;
+                var strs: std.ArrayList(myc.String) = .empty;
+                defer strs.deinit(self.allocator);
+                for (items) |item| {
+                    if (item.parsed != .String) return error.UnsupportedConst;
+                    try strs.append(self.allocator, try myc.String.init(io, wo, item.parsed.String));
+                }
+                return myc.AnyValue.init(myc.List(myc.String), io, wo, try myc.List(myc.String).init(io, wo, strs.items));
+            },
+            else => return error.UnsupportedConst,
+        }
     }
 
     // encodeLiteral structurally encodes an expression node as a mycelium
@@ -913,6 +909,8 @@ pub const Compiler = struct {
             .String => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             .Number => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             .Symbol => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            // A `#prim` token encodes as its name, like a symbol atom.
+            .Prim => |p| zmyc.makeAnyValueCtx(zctx, []const u8, io, p),
             .SExpr => |children| try self.encodeList(zctx, io, wo, children),
             .Array => |children| try self.encodeList(zctx, io, wo, children),
             .Tuple => |children| try self.encodeList(zctx, io, wo, children),

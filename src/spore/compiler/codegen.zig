@@ -15,7 +15,6 @@ pub const FileScope = sc.FileScope;
 pub const AstIndex = sc.AstIndex;
 pub const ValueIndex = sc.ValueIndex;
 pub const MacroIndex = sc.MacroIndex;
-pub const PrimTable = sc.PrimTable;
 pub const Capture = sc.Capture;
 pub const StructLayout = sc.StructLayout;
 pub const StructLayoutField = sc.StructLayoutField;
@@ -458,9 +457,6 @@ pub const Gen = struct {
     /// `{pkg}.{symbol}` entries here (see dumpModule), so a lambda body may
     /// reference and call them without a local alias.
     file_scope: *const FileScope,
-    /// prims resolves Symbols to primitives at compile time. It is only
-    /// consulted for the head of an SExpr; a primitive is never a symbol.
-    prims: *const PrimTable,
     /// macros resolves Symbols to compile-time macro definitions.
     macros: *const MacroIndex,
     /// zctx caches runtime-derived mycelium type descriptors, needed to
@@ -490,8 +486,8 @@ pub const Gen = struct {
     /// index that addConst emits per constant.
     consts: std.ArrayList(Const) = .empty,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
-        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .file_scope = file_scope, .prims = prims, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
+    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .file_scope = file_scope, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
     }
 
     fn deinit(self: *Gen) void {
@@ -831,12 +827,12 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
 /// output descriptor is exactly `MT` (matching
 /// `unwrapAnyValue(myc.Lazy(MT))`), letting the compiler infer literals whose
 /// type is only known from context.
-pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, node: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
+pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, node: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.ProgBuilder);
     defer alloc.destroy(pb);
     pb.* = myc.ProgBuilder.init(alloc);
     defer pb.deinit();
-    var gen = Gen.init(alloc, pb, values, builtins, file_scope, prims, macros, zctx, asts, ro);
+    var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro);
     defer gen.deinit();
 
     var scope = Scope.init(alloc, null);
@@ -884,7 +880,7 @@ pub fn makeLazyValue(comptime T: type, zctx: *zmyc.Ctx, io: std.Io, anyprog: myc
 /// selects the closure/proc shape (see LambdaKind); `parent` is the scope
 /// at the lambda's position, used to determine which enclosing-scope
 /// variables the lambda closes over.
-pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
+pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*const Scope) anyerror!myc.AnyValue {
     const params = lambda[0].parsed.Table.rows;
     const n = params.len;
     // The body's expected type: the simple expected type (bit widths,
@@ -893,7 +889,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
     // a def body's tail literal is typed by its declared return type.
     const expected = try retExpected(io, wo, lambda[1]);
     const ret_ty = try resolveRetType(alloc, io, wo, ro, file_scope, asts, macros, lambda[1]);
-    const captures = try collectCaptures(alloc, prims, lambda, parent);
+    const captures = try collectCaptures(alloc, lambda, parent);
     defer alloc.free(captures);
     if (captures.len > MaxParams) return error.TooManyParameters;
     const closure = switch (kind) {
@@ -902,7 +898,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
         .auto => captures.len > 0,
     };
     inline for (0..MaxParams + 1) |k| {
-        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, k, params, expected orelse ret_ty, ret_ty, lambda[2], values, builtins, file_scope, prims, macros, asts, closure, captures);
+        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, k, params, expected orelse ret_ty, ret_ty, lambda[2], values, builtins, file_scope, macros, asts, closure, captures);
     }
     return error.TooManyParameters;
 }
@@ -918,12 +914,12 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
 /// program's result. Each top-level body expression is compiled
 /// independently: a failed one is recorded in `diags` and skipped so
 /// later expressions still compile.
-pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, prims: *const PrimTable, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
+pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.ProgBuilder);
     defer alloc.destroy(pb);
     pb.* = myc.ProgBuilder.init(alloc);
     defer pb.deinit();
-    var gen = Gen.init(alloc, pb, values, builtins, file_scope, prims, macros, zctx, asts, ro);
+    var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro);
     gen.ret_ty = ret_ty;
     if (!closure and n >= 2) {
         gen.input_flat = flatParamType(io, wo, gen.ro, gen.file_scope, asts, params);
@@ -1026,6 +1022,20 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Table => |table| compileTableLiteral(io, wo, gen, scope, diags, node, table.rows, expected),
+        // A `{e0, ..., en}` block expression evaluates to its last
+        // expression (earlier ones are statements with no expected type);
+        // an empty block is a zero-width value.
+        .Body => |children| blk: {
+            if (children.len == 0) {
+                break :blk Code{ .node = try gen.imm(io, wo, 0, 0), .bits = 0, .ty = null };
+            }
+            var code: Code = undefined;
+            for (children, 0..) |child, i| {
+                const exp: ?myc.DynType = if (i == children.len - 1) expected else null;
+                code = try compileAST(io, wo, gen, scope, diags, child, exp);
+            }
+            break :blk code;
+        },
         .CID => |cid| compileCidLiteral(io, wo, gen, scope, diags, node, cid.cid, expected),
         // A bare `#name` in value position has no lowering of its own
         // (primitives are only meaningful at the head of an SExpr). It is
@@ -1098,6 +1108,13 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
             }
             return .{ .node = try gen.refConst(io, v), .bits = null, .ty = null };
         }
+        // A def'd value of this package (e.g. a constant defined in another
+        // file, or a preamble constant): reference it directly, carrying its
+        // static type so the position's expected type is checked against it.
+        if (gen.values.get(s) orelse gen.builtins.get(s)) |v| {
+            const ty = typeFromAnyType(gen.alloc, io, gen.ro, v._type) catch null;
+            return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty };
+        }
         return error.UndefinedSymbol;
     };
     if (expected) |exp| {
@@ -1138,7 +1155,7 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
             },
         }
     }
-    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.prims, gen.macros, gen.asts, kind, scope);
+    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, kind, scope);
     return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
 }
 
@@ -1556,9 +1573,16 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     }
 
     // Compile the payload against its declared case type. The emitted
-    // code's static width gives its slot width.
+    // code's static width gives its slot width; a payload whose static
+    // type is known but whose bit width is dynamic (e.g. an AnyValue
+    // cell) is acceptable when the case's declared width is static —
+    // MAKE_SUM pads the payload to the widest case at runtime, exactly as
+    // for plain Sum literals.
     const payload = try compileAST(io, wo, gen, scope, diags, pairs[0].right, layout.fields[sel].ty);
-    const w = payload.bits orelse return error.UnionWidthUnknown;
+    const w = payload.bits orelse blk: {
+        const t = payload.ty orelse return error.UnionWidthUnknown;
+        break :blk unionCaseBits(t) orelse return error.UnionWidthUnknown;
+    };
     if (w > max_bits) return error.UnionWidthUnknown;
 
     // MAKE_SUM assembles the sum's payload+tag; the result is typed as the
@@ -1615,7 +1639,7 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
 /// rejected by compileAST. `expected` threads the desired mycelium type to
 /// forms that can be checked against it.
 pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
-    const prim = resolveHeadPrim(gen.prims, children);
+    const prim = resolveHeadPrim(children);
     if (prim) |p| {
         switch (p) {
             // let {k: e, ...} body..., or the side-effectful statement

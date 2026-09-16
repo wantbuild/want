@@ -1,11 +1,11 @@
-(import "build")
-(import "zig")
+(#import "build")
+(#import "zig")
 
 /// main runs `zig build --watch` on the current working directory inside a
 /// container running the Zig distribution pinned in the zig stdlib, with the
 /// directory mounted read-write at /workspace and stdio wired to the host
 /// terminal. The container's exit code is returned.
-(main \{ctx : build.Ctx} AnyValue {
+(#main \{ctx : build.Ctx} AnyValue {
     (zig.watch ctx
         (build.ctxPort ctx "stdin")
         (build.ctxPort ctx "stdout")

@@ -8,17 +8,17 @@
 /// version, hash, topDir, and urls together.
 
 /// version is the pinned Zig release.
-(def version \{} String { "0.17.0-dev.2131+d08989840" })
+(#def version (#typed String "0.17.0-dev.2131+d08989840"))
 
 /// hash is the sha256 of the x86_64-linux tarball for `version`.
-(def hash \{} B256 { @e603f7b256d78d1f3899e83624b609b5cb04652c3641094892313769551587b0 })
+(#def hash (#typed B256 @e603f7b256d78d1f3899e83624b609b5cb04652c3641094892313769551587b0))
 
 /// topDir is the directory the tarball unpacks into.
-(def topDir \{} String { "zig-x86_64-linux-0.17.0-dev.2131+d08989840" })
+(#def topDir (#typed String "zig-x86_64-linux-0.17.0-dev.2131+d08989840"))
 
 /// urls are the community mirrors serving the tarball, in the order the
 /// download tries them.
-(def urls \{} (List String) { [
+(#def urls (#typed (#List String) [
     "https://pkg.hexops.org/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
     "https://zigmirror.hryx.net/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
     "https://zig.linus.dev/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
@@ -35,4 +35,4 @@
     "https://zig.savalione.com/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
     "https://zig.bcr.ist/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
     "https://zig.vortan.dev/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-] })
+] ))

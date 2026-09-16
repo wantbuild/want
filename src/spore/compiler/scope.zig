@@ -95,6 +95,7 @@ pub const Prim = enum {
     Lazy,
     Proc,
     Port,
+    Ref,
 
     lazy,
     macro,
@@ -144,6 +145,7 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "Lazy", Prim.Lazy },
         .{ "Proc", Prim.Proc },
         .{ "Port", Prim.Port },
+        .{ "Ref", Prim.Ref },
         .{ "lazy", Prim.lazy },
         .{ "macro", Prim.macro },
     };
@@ -152,11 +154,6 @@ pub fn primFromName(name: []const u8) ?Prim {
     }
     return null;
 }
-
-/// PrimTable maps a symbol's name to the primitive it resolves to, as
-/// declared by the preamble's `(def X #prim)` directives. The compiler uses it
-/// to resolve Symbols to primitives at compile time.
-pub const PrimTable = std.StringHashMap(Prim);
 
 // FileScope maps the aliases visible in a single file's namespace to values.
 // Imported modules dump `{path}.{symbol}` entries here. A type alias is
@@ -205,15 +202,13 @@ pub const Capture = struct {
 /// body compilation to report as undefined symbols.
 pub const CaptureWalker = struct {
     alloc: std.mem.Allocator,
-    prims: *const PrimTable,
     parent: *const Scope,
     bound: std.StringHashMap(void),
     captures: std.ArrayList(Capture),
 
-    fn init(alloc: std.mem.Allocator, prims: *const PrimTable, parent: *const Scope) CaptureWalker {
+    fn init(alloc: std.mem.Allocator, parent: *const Scope) CaptureWalker {
         return .{
             .alloc = alloc,
-            .prims = prims,
             .parent = parent,
             .bound = std.StringHashMap(void).init(alloc),
             .captures = .empty,
@@ -256,7 +251,7 @@ pub const CaptureWalker = struct {
 
     fn walkSExpr(self: *CaptureWalker, children: []const ast_mod.AST) anyerror!void {
         if (children.len == 0) return;
-        const prim = resolveHeadPrim(self.prims, children);
+        const prim = resolveHeadPrim(children);
         if (prim) |p| {
             // A `#let` table binds its keys within its body only: the binding
             // values are walked first (they see the outer names), then the
@@ -314,9 +309,9 @@ pub const CaptureWalker = struct {
 /// scope at the lambda's position; null means the lambda has no enclosing
 /// scope (a top-level definition), so it can never close over anything. The
 /// returned slice is owned by `alloc`.
-pub fn collectCaptures(alloc: std.mem.Allocator, prims: *const PrimTable, lambda: ast_mod.AST.Lambda, parent: ?*const Scope) ![]Capture {
+pub fn collectCaptures(alloc: std.mem.Allocator, lambda: ast_mod.AST.Lambda, parent: ?*const Scope) ![]Capture {
     const p = parent orelse return try alloc.alloc(Capture, 0);
-    var w = CaptureWalker.init(alloc, prims, p);
+    var w = CaptureWalker.init(alloc, p);
     defer w.deinit();
 
     // The lambda's own parameters shadow enclosing names.
@@ -350,20 +345,6 @@ pub const TypeName = union(enum) {
     @"union",
 };
 
-/// resolveTypeName maps a symbol to the type constructor it names, or null.
-pub fn resolveTypeName(sym: []const u8) ?TypeName {
-    if (std.mem.eql(u8, sym, "Product")) return .product;
-    if (std.mem.eql(u8, sym, "Sum")) return .sum;
-    if (std.mem.eql(u8, sym, "List")) return .list;
-    if (std.mem.eql(u8, sym, "Array")) return .array;
-    if (std.mem.eql(u8, sym, "Port")) return .port;
-    if (std.mem.eql(u8, sym, "Proc")) return .proc;
-    if (std.mem.eql(u8, sym, "Ref")) return .ref;
-    if (std.mem.eql(u8, sym, "Struct")) return .@"struct";
-    if (std.mem.eql(u8, sym, "TaggedUnion")) return .@"union";
-    return null;
-}
-
 /// buildTypeInfo marshals a layout's field names (in declaration order,
 /// paired with their base Product/Sum indices) into the myccanon TypeInfo
 /// used as the mark of a Struct or TaggedUnion Distinct type. The returned
@@ -379,13 +360,22 @@ fn buildTypeInfo(fields: []const StructLayoutField) anyerror!myccanon.TypeInfo {
 }
 
 /// resolveType resolves a spore type expression (a `def` value) to a mycelium
-/// dyn.Type. It understands the built-in type constructors and the prelude
-/// aliases; named types are resolved by re-evaluating their `def` AST from
-/// `ast_index`, or, for a compound `{pkg}.{symbol}` name, from the imported
-/// module's type alias dumped into `file_scope`.
+/// dyn.Type. It understands the built-in type constructors (spelled either
+/// bare or as `#name` intrinsics) and the prelude aliases; named types are
+/// resolved by re-evaluating their `def` AST from `ast_index`, or, for a
+/// compound `{pkg}.{symbol}` name, from the imported module's type alias
+/// dumped into `file_scope`.
 pub fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!myc.DynType {
     return switch (node.parsed) {
         .Symbol => |s| try resolveTypeSym(allocator, io, wo, ro, file_scope, ast_index, s),
+        // A bare `#Bit` (or the zero-argument `#Product`/`#Sum`) in a type
+        // position.
+        .Prim => |p| switch (primFromName(p) orelse return error.InvalidTypeExpr) {
+            .Bit => .{ .bit = .{} },
+            .Product => .{ .product = &.{} },
+            .Sum => .{ .sum = &.{} },
+            else => error.InvalidTypeExpr,
+        },
         .SExpr => |children| try resolveTypeSExpr(allocator, io, wo, ro, file_scope, ast_index, children),
         else => error.InvalidTypeExpr,
     };
@@ -464,7 +454,6 @@ pub fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores
             if (children.len != 2) return null;
             const head = switch (children[0].parsed) {
                 .Prim => |p| primFromName(p) == .Struct,
-                .Symbol => |s| std.mem.eql(u8, s, "Struct"),
                 else => false,
             };
             if (!head) return null;
@@ -533,7 +522,6 @@ pub fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.
             if (children.len != 2) return null;
             const head = switch (children[0].parsed) {
                 .Prim => |p| primFromName(p) == .TaggedUnion,
-                .Symbol => |s| std.mem.eql(u8, s, "TaggedUnion"),
                 else => false,
             };
             if (!head) return null;
@@ -653,11 +641,22 @@ fn unionLayoutFromScope(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, fil
 
 pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, children: []const ast_mod.AST) anyerror!myc.DynType {
     if (children.len == 0) return error.InvalidTypeExpr;
-    const head_sym: ?[]const u8 = switch (children[0].parsed) {
-        .Symbol => |s| s,
+    const tn: ?TypeName = switch (children[0].parsed) {
+        // The type constructor spelled as a `#name` intrinsic.
+        .Prim => |p| switch (primFromName(p) orelse return error.InvalidTypeExpr) {
+            .Product => .product,
+            .Sum => .sum,
+            .List => .list,
+            .Array => .array,
+            .Port => .port,
+            .Ref => .ref,
+            ._proc => .proc,
+            .Struct => .@"struct",
+            .TaggedUnion => .@"union",
+            else => null,
+        },
         else => null,
     };
-    const tn = if (head_sym) |s| resolveTypeName(s) else null;
     const kind = tn orelse return error.InvalidTypeExpr;
 
     switch (kind) {
@@ -808,7 +807,6 @@ pub fn retExpected(io: std.Io, wo: stores.WO, ret: ast_mod.AST) !?myc.DynType {
         if (children.len > 0) {
             const head = switch (children[0].parsed) {
                 .Prim => |p| primFromName(p) == .Port,
-                .Symbol => |s| std.mem.eql(u8, s, "Port"),
                 else => false,
             };
             if (head) return try portType(io, wo);
@@ -900,18 +898,16 @@ pub const Scope = struct {
     }
 };
 
-/// resolveHeadPrim returns the primitive an SExpr's head denotes, either by
-/// being a `#prim` token or by resolving a Symbol through the preamble's prim
-/// table. A primitive is only meaningful at the head of an SExpr; any other
-/// position is rejected by the caller. Returns null when the head is not a
-/// primitive (e.g. a plain symbol or a literal), so the caller can fall back
-/// to function application, or when a `#name` head names an unknown primitive,
-/// so the caller reports the semantic error.
-pub fn resolveHeadPrim(prim_table: *const PrimTable, children: []const ast_mod.AST) ?Prim {
+/// resolveHeadPrim returns the primitive an SExpr's head denotes. A primitive
+/// is only ever spelled as a `#name` token at the head of an SExpr — bare
+/// symbols never resolve to primitives, so any other head (a plain symbol or
+/// a literal) returns null and the caller falls back to macro expansion or
+/// function application. A `#name` head naming an unknown primitive returns
+/// null too, so the caller reports the semantic error.
+pub fn resolveHeadPrim(children: []const ast_mod.AST) ?Prim {
     if (children.len == 0) return null;
     return switch (children[0].parsed) {
         .Prim => |p| primFromName(p),
-        .Symbol => |s| prim_table.get(s),
         else => null,
     };
 }
@@ -920,7 +916,6 @@ pub fn isImport(nodes: []const ast_mod.AST) bool {
     if (nodes.len == 0) return false;
     return switch (nodes[0].parsed) {
         .Prim => |p| primFromName(p) == .import,
-        .Symbol => |s| std.mem.eql(u8, s, "import"),
         else => false,
     };
 }
