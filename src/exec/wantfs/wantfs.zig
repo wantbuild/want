@@ -46,50 +46,15 @@ pub const Executor = struct {
         };
     }
 
-    /// execPick shifts the selected path to the root of a new filesystem. It
-    /// iterates the source Root once, keeping every entry whose path is the
-    /// target or lies strictly beneath it, and rewrites its path by stripping
-    /// the target prefix. Extent blobs are already content-addressed in the
-    /// store, so their references are reused unchanged (no data is re-read or
-    /// re-posted); only the entry paths are re-encoded.
+    /// execPick shifts the selected path to the root of a new filesystem by
+    /// manipulating only the root metadata of the source tree: the subtree
+    /// occupies a contiguous run of the delta-encoded entries, and within a
+    /// run every delta survives the strip unchanged (only the run's first
+    /// entries are re-encoded). Extent blobs are content-addressed and shared
+    /// by reference — no data is re-read or re-posted.
     pub fn execPick(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
-        const io = jc.io;
-        const ro = jc.store.ro();
-
-        const target = std.mem.trimStart(u8, task.path, "/");
-
-        var entries: std.ArrayList(wantfs.Entry) = .empty;
-        defer entries.deinit(alloc);
-        var byte_count: u64 = 0;
-
-        var it = try wantfs.Iter.init(io, alloc, ro, task.root, .{});
-        defer it.deinit();
-
-        while (try it.next(io)) |entry| {
-            const p = entry.key.path;
-            const new_path: []const u8 = if (std.mem.eql(u8, p, target))
-                ""
-            else if (std.mem.startsWith(u8, p, target) and p.len > target.len and p[target.len] == '/')
-                p[target.len + 1 ..]
-            else
-                continue;
-
-            const owned = try alloc.dupe(u8, new_path);
-            try entries.append(alloc, .{
-                .key = .{ .path = owned, .end_at = entry.key.end_at },
-                .value = entry.value,
-            });
-
-            switch (entry.value) {
-                .extent => |ext| byte_count += ext.len,
-                .info => {},
-            }
-        }
-
-        if (entries.items.len == 0) return error.FileNotFound;
-
-        const root = try wantfs.rootFromEntries(io, jc.store.wo(), &entries, byte_count);
-        return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, io, jc.store.wo(), root) };
+        const root = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
+        return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
 };
 

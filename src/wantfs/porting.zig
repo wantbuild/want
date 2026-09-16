@@ -120,20 +120,27 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Ro
                 }
                 const path = entry.key.path;
                 if (path.len == 0) continue; // the root itself is implicit.
-                switch (info.mode & 0o170000) {
-                    0o040000 => try dir.createDirPath(io, path),
-                    0o100000 => {
-                        cur_file = try dir.createFile(io, path, .{
-                            .permissions = .fromMode(info.mode & 0o7777),
-                        });
-                        cur_end_at = 0;
-                    },
-                    0o120000 => {
-                        cur_link_path = try alloc.dupe(u8, path);
-                        cur_end_at = 0;
-                    },
-                    else => {}, // other special files are skipped.
+                // Directories are explicit dir entries (0o040000) or
+                // tar-style entries whose name ends in '/' (an archive may
+                // carry permission-only modes without file-type bits).
+                const type_bits = info.mode & 0o170000;
+                if (type_bits == 0o040000 or (type_bits == 0 and std.mem.endsWith(u8, path, "/"))) {
+                    try dir.createDirPath(io, path);
+                    continue;
                 }
+                if (type_bits == 0o120000) {
+                    cur_link_path = try alloc.dupe(u8, path);
+                    cur_end_at = 0;
+                    continue;
+                }
+                // Everything else is a regular file. Modes from tar archives
+                // carry only permission bits, and an archive may omit dir
+                // entries entirely, so parents are created on demand.
+                if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
+                cur_file = try dir.createFile(io, path, .{
+                    .permissions = .fromMode(info.mode & 0o7777),
+                });
+                cur_end_at = 0;
             },
             .extent => |ext| {
                 if (entry.key.end_at != cur_end_at + ext.len) return error.InvalidExtentEndAt;

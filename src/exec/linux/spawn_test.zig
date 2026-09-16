@@ -36,12 +36,13 @@ test "spawn runs payload in shim container" {
     defer tmpRoot.cleanup();
 
     const cfg = spawn_mod.SpawnConfig{
-        .binary = payload_binary,
+        .main = .{ .memfd = payload_binary },
         .args = argv[0..],
         .env = &.{},
         .root = tmpRoot.dir,
         .mounts = mounts[0..],
         .network = networks[0..],
+        .wd = "/",
         .fds = &.{ .closed, .closed, .closed },
     };
 
@@ -113,12 +114,13 @@ test "spawn combinations" {
 
         var argv = [_][]const u8{ "payload", scenario.arg };
         const cfg = spawn_mod.SpawnConfig{
-            .binary = payload_binary,
+            .main = .{ .memfd = payload_binary },
             .args = argv[0..],
             .env = &.{},
             .root = rootfs.dir,
             .mounts = scenario.mounts,
             .network = &.{},
+            .wd = "/",
             .fds = &.{ .closed, .closed, .closed },
         };
 
@@ -149,12 +151,13 @@ test "spawn rejects non-empty working directory" {
 
     var argv = [_][]const u8{ "payload", "/dev/null" };
     const cfg = spawn_mod.SpawnConfig{
-        .binary = payload_binary,
+        .main = .{ .memfd = payload_binary },
         .args = argv[0..],
         .env = &.{},
         .root = tmp.dir,
         .mounts = &.{},
         .network = &.{},
+        .wd = "/",
         .fds = &.{ .closed, .closed, .closed },
     };
 
@@ -210,12 +213,13 @@ test "spawn seeded mount copies staging dir into container" {
     defer rootfs.cleanup();
 
     const cfg = spawn_mod.SpawnConfig{
-        .binary = payload_binary,
+        .main = .{ .memfd = payload_binary },
         .args = argv[0..],
         .env = &.{},
         .root = rootfs.dir,
         .mounts = mounts[0..],
         .network = &.{},
+        .wd = "/",
         .fds = &.{ .closed, .closed, .closed },
     };
 
@@ -257,12 +261,13 @@ test "spawn outputs into host_rw mount" {
     defer rootfs.cleanup();
 
     const cfg = spawn_mod.SpawnConfig{
-        .binary = payload_binary,
+        .main = .{ .memfd = payload_binary },
         .args = argv[0..],
         .env = &.{},
         .root = rootfs.dir,
         .mounts = mounts[0..],
         .network = &.{},
+        .wd = "/",
         .fds = &.{ .closed, .closed, .closed },
     };
 
@@ -306,6 +311,63 @@ test "wantfs materialize/importDir roundtrip" {
     try std.testing.expectEqualStrings("hello\n", a);
     const b = try dst.dir.readFile(io, "sub/b.txt", &buf);
     try std.testing.expectEqualStrings("world\n", b);
+}
+
+test "spawn execs a payload by path within the container root" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Host staging dir containing the payload binary, seeded into the
+    // container at /bin so the init can be exec'd by path.
+    var staging = std.testing.tmpDir(.{ .iterate = true });
+    defer staging.cleanup();
+    try staging.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    try staging.dir.setFilePermissions(io, "payload", .fromMode(0o755), .{});
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
+    defer alloc.free(tmp_abs);
+
+    const host_out = try std.mem.concat(alloc, u8, &.{ tmp_abs, "/out" });
+    defer alloc.free(host_out);
+    try std.Io.Dir.cwd().createDirPath(io, host_out);
+
+    const out_file = try std.mem.concat(alloc, u8, &.{ host_out, "/path.txt" });
+    defer alloc.free(out_file);
+
+    var argv = [_][]const u8{ "/bin/payload", "/rw/path.txt" };
+    const mounts = [_]linux_cfg.MountConfig{
+        .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
+        .{ .dst = "/bin", .src = .{ .seeded = @intCast(staging.dir.handle) } },
+    };
+
+    var rootfs = std.testing.tmpDir(.{ .iterate = true });
+    defer rootfs.cleanup();
+
+    const cfg = spawn_mod.SpawnConfig{
+        .main = .{ .path = "/bin/payload" },
+        .args = argv[0..],
+        .env = &.{},
+        .root = rootfs.dir,
+        .mounts = mounts[0..],
+        .network = &.{},
+        .wd = "/",
+        .fds = &.{ .closed, .closed, .closed },
+    };
+
+    var child = try spawn_mod.spawn(io, alloc, cfg);
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+        else => return error.Unexpected,
+    }
+
+    var out_buf: [64]u8 = undefined;
+    const written = try std.Io.Dir.cwd().readFile(io, out_file, &out_buf);
+    try std.testing.expectEqualStrings("spawn-ok\n", written);
 }
 
 fn tmpDirAbsolute(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {

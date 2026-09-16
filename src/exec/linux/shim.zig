@@ -12,6 +12,7 @@ pub fn main(init: std.process.Init) !void {
     const alloc = init.arena.allocator();
     const io = init.io;
 
+    setupLifecycle();
     checkWorkingDirEmpty(io) catch |e| {
         std.debug.print("ERROR: working directory is not empty: {}\n", .{e});
         return e;
@@ -23,6 +24,30 @@ pub fn main(init: std.process.Init) !void {
     const parsed = try std.json.parseFromSlice(ContainerConfig, alloc, args[1], .{});
     const cfg = parsed.value;
     try enterContainer(io, alloc, cfg);
+}
+
+/// setupLifecycle detaches the shim from the spawner's signal state so the
+/// container's processes get default signal dispositions (spawned children
+/// inherit the parent's signal mask, and a masked SIGINT/SIGTERM would make
+/// the whole container ignore ^C), and ties the shim's life to its parent:
+/// if the spawner (want) dies for any reason — including SIGKILL — the shim
+/// is killed too, instead of leaking as an orphan alongside the container.
+fn setupLifecycle() void {
+    // Clear any inherited signal mask so default dispositions apply.
+    const empty = std.posix.sigemptyset();
+    std.posix.sigprocmask(std.posix.SIG.SETMASK, &empty, null);
+
+    // Our own process group, so runtime-level kills (e.g. job cancellation)
+    // target the shim and its container without touching the spawner.
+    _ = linux.setpgid(0, 0);
+
+    // Die when the spawner dies. PR_SET_PDEATHSIG persists across the exec
+    // of the container's init, and the fork child re-arms it below so the
+    // whole want -> shim -> container chain collapses from the top down.
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
+    // Fork/exec race: if the parent already died before the prctl took
+    // effect we have been reparented — exit rather than leak.
+    if (linux.getppid() == 1) linux.exit_group(1);
 }
 
 fn checkWorkingDirEmpty(io: std.Io) !void {
@@ -38,6 +63,11 @@ fn checkWorkingDirEmpty(io: std.Io) !void {
 pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     try setupNamespaces(io);
 
+    // The namespace setup's credential changes (setgid/setuid to map root)
+    // cleared the PDEATHSIG armed at startup — re-arm it so the shim still
+    // dies if want dies.
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
+
     const pid = linux.fork();
     switch (std.posix.errno(pid)) {
         .SUCCESS => {
@@ -52,6 +82,11 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
                 }
                 linux.exit_group(exit_code);
             }
+            // The forked child becomes the container init: re-arm PDEATHSIG
+            // (fork clears it) so the container dies if the shim dies. Must
+            // happen after the namespace setup's credential changes (which
+            // clear PDEATHSIG) and before any setup that can fail.
+            _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
         },
         else => return error.ForkFailed,
     }
@@ -243,7 +278,13 @@ fn closeExtraFds(io: std.Io, cfg: ContainerConfig) !void {
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
         const fd_num = std.fmt.parseInt(i32, entry.name, 10) catch continue;
-        if (fd_num == cfg.main or fd_num == dir.handle) continue;
+        // The memfd'd payload's fd survives into the container only in the
+        // memfd case; a path main needs no fd.
+        const is_main = switch (cfg.main) {
+            .memfd => |fd| fd_num == fd,
+            .path => false,
+        };
+        if (is_main or fd_num == dir.handle) continue;
         var keep = false;
         for (cfg.fds) |shim_fd| {
             const referenced_fd: i32 = @intCast(shim_fd);
@@ -464,11 +505,34 @@ fn execFromFd(alloc: std.mem.Allocator, cfg: ContainerConfig) !void {
     }
     try envp.append(alloc, null);
 
-    const rc = linux.execveat(@intCast(cfg.main), "", @ptrCast(argv.items.ptr), @ptrCast(envp.items.ptr), .{
-        .SYMLINK_NOFOLLOW = false,
-        .EMPTY_PATH = true,
-    });
-    try checkSyscall(rc);
+    // The container's working directory: applied after chroot and all mounts,
+    // just before exec. An empty wd stays at the container root.
+    if (cfg.wd.len > 0) {
+        const wd_z = try std.heap.page_allocator.dupeSentinel(u8, cfg.wd, 0);
+        defer std.heap.page_allocator.free(wd_z);
+        try checkSyscall(linux.chdir(wd_z.ptr));
+    }
+
+    switch (cfg.main) {
+        .memfd => |fd| {
+            // The payload's bytes live in an anonymous memfd at fd; exec it
+            // via AT_EMPTY_PATH. /proc/self/exe will name the memfd.
+            const rc = linux.execveat(@intCast(fd), "", @ptrCast(argv.items.ptr), @ptrCast(envp.items.ptr), .{
+                .SYMLINK_NOFOLLOW = false,
+                .EMPTY_PATH = true,
+            });
+            try checkSyscall(rc);
+        },
+        .path => |p| {
+            // Exec the file at its absolute path within the container root:
+            // /proc/self/exe names a real, openable file, which self
+            // re-execing payloads (e.g. zig's linker driver) require.
+            const p_z = try std.heap.page_allocator.dupeSentinel(u8, p, 0);
+            defer std.heap.page_allocator.free(p_z);
+            const rc = linux.execve(p_z.ptr, @ptrCast(argv.items.ptr), @ptrCast(envp.items.ptr));
+            try checkSyscall(rc);
+        },
+    }
 }
 
 fn mountRaw(source: ?[]const u8, target: []const u8, fstype: ?[]const u8, flags: u32, data: ?[]const u8) !void {

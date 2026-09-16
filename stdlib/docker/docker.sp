@@ -26,7 +26,7 @@
 (def rootfs \{ctx : build.Ctx, img : build.FS} build.FS {
     (let {umi : (umoci ctx)}
         (let {res : (linux.run ctx {
-            init   : umi,
+            init   : (linux.initMemfd umi),
             args   : ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"],
             env    : ["PATH=/usr/bin"],
             wd     : "/",

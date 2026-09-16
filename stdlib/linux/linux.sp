@@ -43,12 +43,11 @@
 }))
 
 /// CSpec is everything needed to spawn one process inside a new container. It
-/// marshals directly onto the host's CSpawnTask: the executable (a wantfs.Root
-/// with the binary at its root), its argv/env/working directory, its mounts,
-/// and its stdin/stdout/stderr plumbing. The field order mirrors
-/// linux.cspawn's input struct.
+/// marshals directly onto the host's CSpawnTask: the init descriptor, its
+/// argv/env/working directory, its mounts, and its stdin/stdout/stderr
+/// plumbing. The field order mirrors linux.cspawn's input struct.
 (def CSpec (Struct {
-    init   : build.FS,
+    init   : Init,
     args   : (List String),
     env    : (List String),
     wd     : String,
@@ -57,6 +56,29 @@
     stderr : Output,
     stdout : Output,
 }))
+
+/// Init is what the container's main process executes: either the
+/// executable's bytes as a flat single-file FS (memfd — exec'd from an
+/// anonymous memfd, the original behavior), or an absolute path of an
+/// executable already within the container root (exec'd after chroot, so
+/// /proc/self/exe names a real, openable file — required by self re-execing
+/// payloads like zig). The case order mirrors CSpawnTask.Init.
+(def Init (Sum {
+    memfd : build.FS,
+    path  : String,
+}))
+
+/// initMemfd wraps a flat single-file FS as the container's init: the bytes
+/// are copied into an anonymous memfd and exec'd.
+(def initMemfd \{fs : build.FS} Init {
+    {0 : fs}
+})
+
+/// initPath names an executable already within the container root as the
+/// container's init.
+(def initPath \{p : String} Init {
+    {1 : p}
+})
 
 /// CSpawnResult is what a cspawn returns: the payload's exit code plus the
 /// wantfs trees captured from any output mounts.
@@ -104,6 +126,17 @@
 /// mount pins a source onto a container path.
 (def mount \{dst : String, src : MountSrc} Mount {
     {dst, src}
+})
+
+/// portSrc binds a host directory behind a port (e.g. the "cwd" context
+/// entry's host_rw port) as a mount source.
+(def portSrc \{p : (Port Empty Empty)} MountSrc {
+    {2 : p}
+})
+
+/// mountPort binds the directory behind a host port onto a container path.
+(def mountPort \{dst : String, p : (Port Empty Empty)} Mount {
+    {dst, (portSrc p)}
 })
 
 /// stdinClosed closes the process's stdin.

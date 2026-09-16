@@ -69,6 +69,12 @@ pub const Job = struct {
     log_readers: ?std.StringHashMapUnmanaged(*LogReader) = null,
     log_dir_created: bool = false,
 
+    /// Process group of a long-running container this job's executor is
+    /// currently waiting on (0 = none). Set by the linux executor around its
+    /// blocking wait so cancellation can kill the container: a cancelled
+    /// future cannot interrupt a waitpid, so the container must die first.
+    kill_pgid: std.atomic.Value(i32) = .init(0),
+
     pub fn init(system: *System, dir: std.Io.Dir, ro: stores.RO, task: Task, fqid: FQJobID, limit: JobLimits) !Job {
         try dir.writeFile(system.io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) });
         return .{
@@ -191,6 +197,12 @@ pub const Job = struct {
 
     // cancel cancels the running Job
     pub fn cancel(self: *Job) void {
+        // A blocked container wait cannot be interrupted by the future's
+        // cancellation; kill the container so the wait returns.
+        const pgid = self.kill_pgid.swap(0, .seq_cst);
+        if (pgid != 0) {
+            std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+        }
         if (self.future) |*future| {
             _ = future.cancel(self.system.io) catch {};
             self.future = null;

@@ -12,15 +12,26 @@ pub const FDConfig = union(enum) {
     /// fd (inherit if the number equals the slot, dup2 otherwise). For slots
     /// >=3 the fd survives at its own host number (no remap to the slot index).
     host: i32,
-    closed,
+    closed, // TODO: remove this
     file: std.Io.File,
     /// empty is an open, empty stream (/dev/null), for runtimes that require
     /// standard descriptors to be open rather than closed.
     empty,
 };
 
+/// Main is the executable the container's init process runs: either the
+/// payload's bytes (spawn copies them into an anonymous memfd — the original
+/// behavior), or an absolute path of an executable already within the
+/// container root (exec'd by the shim after chroot, so /proc/self/exe names
+/// a real, openable file).
+pub const Main = union(enum) {
+    memfd: []const u8,
+    path: []const u8,
+};
+
 pub const SpawnConfig = struct {
-    binary: []const u8,
+    /// main is what the container's init process executes.
+    main: Main,
     args: []const []const u8,
     env: []const []const u8,
     /// root is where the containers rootfs will go.
@@ -28,6 +39,9 @@ pub const SpawnConfig = struct {
     root: std.Io.Dir,
     mounts: []const config.MountConfig,
     network: []const config.NetworkConfig,
+    /// wd is the container's working directory, applied by the shim after
+    /// chroot and all mounts, before exec'ing the main process.
+    wd: []const u8,
     /// fds is the authoritative, positional table of what the container sees.
     /// fds[0] is the container's stdin, fds[1] stdout, fds[2] stderr.
     /// Slots >=3 become extra container fds (kept at their host fd number).
@@ -121,18 +135,30 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         }
     }
 
-    const payload_fd = try createExecutableMemfd("want-payload", cfg.binary);
-    errdefer closeFd(payload_fd);
+    // The main payload. The memfd variant copies the executable's bytes into
+    // an anonymous memfd placed at main_fd (which must survive until the shim
+    // child has been spawned, hence the function-scope restore). The path
+    // variant needs no fd at all: the shim execs the file after chroot.
+    var payload_restore: ?FdRestore = null;
+    defer if (payload_restore) |r| r.restore();
 
-    const restore_fd = try replaceFd(payload_fd, main_fd);
-    defer restore_fd.restore();
+    const main: config.Main = switch (cfg.main) {
+        .memfd => |bytes| blk: {
+            const payload_fd = try createExecutableMemfd("want-payload", bytes);
+            errdefer closeFd(payload_fd);
+            payload_restore = try replaceFd(payload_fd, main_fd);
+            break :blk .{ .memfd = main_fd };
+        },
+        .path => |p| .{ .path = p },
+    };
 
     const container_cfg = ContainerConfig{
-        .main = main_fd,
+        .main = main,
         .args = cfg.args,
         .env = cfg.env,
         .mounts = mounts.items,
         .network = cfg.network,
+        .wd = cfg.wd,
         .fds = shim_fds.items,
     };
 

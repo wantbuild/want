@@ -15,8 +15,12 @@ io: std.Io,
 dst: stores.WO,
 entries: std.ArrayList(Entry) = .empty,
 paths: std.ArrayList([]const u8) = .empty,
-prev_path: ?[]const u8 = null,
 byte_count: u64 = 0,
+
+const FileGroup = struct {
+    start: usize,
+    len: usize,
+};
 
 pub fn init(allocator: std.mem.Allocator, io: std.Io, dst: stores.WO) @This() {
     return .{ .allocator = allocator, .io = io, .dst = dst };
@@ -38,17 +42,17 @@ pub fn putFile(self: *@This(), path: []const u8, mode: u32, data: []const u8) !v
 /// startFile begins a new file at `path`, posting its info entry. The path
 /// is duplicated and owned by the Writer until deinit or flush.
 ///
-/// Paths must be added in strictly increasing byte order: the wire format
-/// delta-encodes each path against the previous one, so an out-of-order
-/// path would corrupt the resulting Root.
+/// Paths may be added in any order: flush groups each file's entries and
+/// sorts them by path, so the wire format's delta encoding (which requires
+/// strictly increasing paths) always sees a sorted stream. Each path must
+/// still be unique; a duplicate is reported at flush.
 pub fn startFile(self: *@This(), path: []const u8, mode: u32) !void {
-    if (self.prev_path) |prev| {
-        if (std.mem.order(u8, prev, path) != .lt) return error.OutOfOrderPath;
-    }
     const owned = try self.allocator.dupe(u8, path);
     errdefer self.allocator.free(owned);
-    self.prev_path = owned;
-    try self.paths.append(self.allocator, owned);
+    self.paths.append(self.allocator, owned) catch |err| {
+        self.allocator.free(owned);
+        return err;
+    };
     try self.entries.append(self.allocator, .{
         .key = .{ .path = owned, .end_at = 0 },
         .value = .{ .info = .{ .mode = mode } },
@@ -76,7 +80,46 @@ pub fn appendData(self: *@This(), data: []const u8) !void {
     }
 }
 
-/// flush produces a Root referencing the buffered entries.
+/// flush produces a Root referencing the buffered entries. The entries are
+/// grouped into per-file records (each file's info entry plus its extents)
+/// and sorted by path before encoding, so the wire format sees strictly
+/// increasing paths regardless of the order paths were added in.
 pub fn flush(self: *@This()) !Root {
-    return try wantfs.rootFromEntries(self.io, self.dst, &self.entries, self.byte_count);
+    var sorted = try self.sortedEntries();
+    defer sorted.deinit(self.allocator);
+    return try wantfs.rootFromEntries(self.io, self.dst, &sorted, self.byte_count);
+}
+
+// sortedEntries groups the buffered entries into per-file records (an info
+// entry followed by its extents, which repeat the file's path with
+// increasing end_at), sorts the groups by path, and flattens them back into
+// an entry list. A duplicate path is rejected: the delta encoding cannot
+// represent two entries with the same path.
+fn sortedEntries(self: *@This()) !std.ArrayList(Entry) {
+    var groups = std.ArrayList(FileGroup).empty;
+    defer groups.deinit(self.allocator);
+    var i: usize = 0;
+    while (i < self.entries.items.len) {
+        const start = i;
+        i += 1;
+        while (i < self.entries.items.len and self.entries.items[i].key.end_at != 0) i += 1;
+        try groups.append(self.allocator, .{ .start = start, .len = i - start });
+    }
+    const Ctx = struct {
+        entries: []const Entry,
+        fn less(ctx: @This(), a: FileGroup, b: FileGroup) bool {
+            return std.mem.order(u8, ctx.entries[a.start].key.path, ctx.entries[b.start].key.path) == .lt;
+        }
+    };
+    std.mem.sort(FileGroup, groups.items, Ctx{ .entries = self.entries.items }, Ctx.less);
+
+    var sorted: std.ArrayList(Entry) = .empty;
+    errdefer sorted.deinit(self.allocator);
+    for (groups.items, 0..) |g, k| {
+        if (k > 0 and std.mem.eql(u8, self.entries.items[groups.items[k - 1].start].key.path, self.entries.items[g.start].key.path)) {
+            return error.DuplicatePath;
+        }
+        try sorted.appendSlice(self.allocator, self.entries.items[g.start .. g.start + g.len]);
+    }
+    return sorted;
 }

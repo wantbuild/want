@@ -122,15 +122,28 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
 }
 
 /// assembleCtx builds the build context namespace `run` hands to a spore
-/// program's `main`: the four well-known keys (`sys`, `stdin`, `stdout`,
-/// `stderr`) mapped to their interned ports. The spore side marshals the same
-/// shape (`ns.NS` is `List (Product String AnyValue)`).
+/// program's `main`: the well-known keys (`sys`, `stdin`, `stdout`, `stderr`,
+/// `cwd`) mapped to their interned ports. `cwd` is a host_rw port for the
+/// current working directory, so scripts can bind-mount it into containers.
+/// The spore side marshals the same shape (`ns.NS` is
+/// `List (Product String AnyValue)`).
 pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm.NS {
+    // The cwd port binds the current working directory by its absolute host
+    // path, so containers can bind-mount it (the shim resolves host_ro/host_rw
+    // mounts against the host filesystem before entering the container).
+    var cwd_dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer cwd_dir.close(io);
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.realPath(cwd_dir, io, &cwd_buf);
     const known = [_]struct { key: []const u8, port: sys.Post }{
         .{ .key = "sys", .port = .sys },
         .{ .key = "stdin", .port = .{ .stdin = std.Io.File.stdin() } },
         .{ .key = "stdout", .port = .{ .stdout = std.Io.File.stdout() } },
         .{ .key = "stderr", .port = .{ .stderr = std.Io.File.stderr() } },
+        .{ .key = "cwd", .port = .{ .host_rw = cwd_buf[0..cwd_len] } },
+        // /dev/null so containers whose payloads spawn children with
+        // ignore-stdio (e.g. zig's linker driver) can bind it at /dev/null.
+        .{ .key = "devnull", .port = .{ .host_rw = "/dev/null" } },
     };
     var entries: [known.len]mvm.NSEntry = undefined;
     for (known, 0..) |k, i| {

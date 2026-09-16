@@ -15,7 +15,7 @@
     }))
     (let rootfs (docker.rootfs ctx img))
     (let res (linux.run ctx {
-        init   : (build.fileAt ctx rootfs "/usr/bin/bash"),
+        init   : (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash")),
         args   : ["/usr/bin/bash", "-c", "echo hello from the debian container"],
         env    : [
             "PATH=/usr/bin:/usr/local/sbin",

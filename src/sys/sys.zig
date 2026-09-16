@@ -99,6 +99,15 @@ pub const System = struct {
             self.alloc.destroy(tfs);
         }
         self.watched_dirs.deinit(self.alloc);
+        var pit = self.ports.iterator();
+        while (pit.next()) |entry| {
+            // host ports carry an interned copy of their path (see add_port);
+            // the interned bytes are freed with the system.
+            switch (entry.value_ptr.*) {
+                .host_ro, .host_rw => |path| self.alloc.free(path),
+                else => {},
+            }
+        }
         self.ports.deinit();
         self.fsstore.deinit(self.io);
         self.alloc.destroy(self.fsstore);

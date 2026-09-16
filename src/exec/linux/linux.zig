@@ -12,6 +12,12 @@ const ContainerConfig = @import("config.zig").ContainerConfig;
 const SpawnConfig = @import("spawn.zig").SpawnConfig;
 const spawn_mod = @import("spawn.zig");
 
+/// active_container_pgid is the process group of the most recently started
+/// container (0 = none). The CLI's signal handler reads it to kill the
+/// container when the user interrupts the process: the handler must stay
+/// async-signal-safe, so it cannot walk the job tree.
+pub var active_container_pgid = std.atomic.Value(i32).init(0);
+
 pub const Executor = struct {
     pub fn init() Executor {
         .{};
@@ -51,8 +57,16 @@ pub const Executor = struct {
         const io = jc.io;
         const ro = jc.store.ro();
 
-        // Read the binary from the wantfs root.
-        const binary = try wantfs.readFileAlloc(io, alloc, ro, task.init, "");
+        // Resolve the main payload: the memfd variant reads the executable's
+        // bytes out of the wantfs root (spawn copies them into a memfd); the
+        // path variant is passed through and exec'd inside the container root.
+        const main: spawn_mod.Main = switch (task.init) {
+            .memfd => |root| blk: {
+                const binary = try wantfs.readFileAlloc(io, alloc, ro, root, "");
+                break :blk .{ .memfd = binary };
+            },
+            .path => |p| .{ .path = p },
+        };
 
         // Create a rootfs directory within the job dir.
         try jc.job.dir.createDirPath(io, "rootfs");
@@ -172,17 +186,27 @@ pub const Executor = struct {
         try fds.append(alloc, stderr_fd);
 
         const cfg = SpawnConfig{
-            .binary = binary,
+            .main = main,
             .args = task.args,
             .env = task.env,
             .root = rootfs_dir,
             .mounts = mounts.items,
             .network = &.{},
+            .wd = task.wd,
             .fds = fds.items,
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);
+
+        // Register the container's process group so cancellation (a cancelled
+        // job, or the CLI's signal handler) can kill it: the wait below is a
+        // blocking waitpid that future cancellation cannot interrupt.
+        const pgid: i32 = @intCast(child.id.?);
+        jc.job.kill_pgid.store(pgid, .seq_cst);
+        active_container_pgid.store(pgid, .seq_cst);
         const term = try child.wait(io);
+        jc.job.kill_pgid.store(0, .seq_cst);
+        active_container_pgid.store(0, .seq_cst);
 
         const exit_code: u8 = switch (term) {
             .exited => |code| code,
@@ -261,8 +285,16 @@ pub const CSpawnTask = struct {
         log,
         port: sys.System.MycPort,
     };
-    /// binary is a wantfs.Root with the binary at the root.
-    init: wantfs.Root,
+    /// Init is what the container's main process executes: either the
+    /// executable's bytes as a flat wantfs.Root (exec'd from an anonymous
+    /// memfd), or an absolute path of an executable already within the
+    /// container root (exec'd after chroot, so /proc/self/exe names a real
+    /// file — required by self re-execing payloads like zig).
+    pub const Init = union(enum) {
+        memfd: wantfs.Root,
+        path: []const u8,
+    };
+    init: Init,
     args: []const []const u8,
     env: []const []const u8,
     /// wd is the working directory within the root.

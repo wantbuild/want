@@ -195,6 +195,164 @@ pub const MIndex = zmyc.assertType(packed struct {
 // Root is the root of the filesystem.
 pub const Root = packed struct {
     idx: MIndex,
+
+    /// pick re-roots the subtree at `path` within `root`, producing a new
+    /// Root that manipulates only the root metadata of the source tree.
+    ///
+    /// The delta encoding makes this cheap: the subtree occupies a contiguous
+    /// run [k, m) of the source's entries, and within a run every entry's delta
+    /// survives the prefix strip unchanged — stripping a common prefix from
+    /// consecutive paths alters neither the append suffix nor the backup count
+    /// (both are relative to the previous path, which shrinks by the same
+    /// prefix). Only two entries are re-encoded:
+    ///
+    ///   - the run's first entry (the subtree root), which becomes the empty
+    ///     path with a reset end_at, and
+    ///   - the entry right after it, whose append would otherwise keep the
+    ///     stripped separator ("/child" -> "child").
+    ///
+    /// Every other entry is copied verbatim, sharing its append blob by
+    /// reference — content-addressed, already in the store, nothing re-read or
+    /// re-posted. The scan to locate the run walks the delta chain (one small
+    /// blob read per entry into reused buffers, no allocations).
+    pub fn pick(root: Root, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, path: []const u8) !Root {
+        const target = std.mem.trimStart(u8, path, "/");
+        if (target.len == 0) {
+            // Picking the root: the tree already is the result.
+            return root;
+        }
+
+        // Decode the wire entries once. The append deltas stay as store refs —
+        // no blob reads happen here.
+        const mentries = try zmyc.unmarshal([]MEntry, alloc, io, ro, root.idx.entries);
+        defer alloc.free(mentries);
+
+        // Scan for the subtree run [k, m). Paths are decoded with reused
+        // buffers; the only per-entry cost is fetching the append blob.
+        var bufs: [2][MAX_PATH_LEN]u8 = undefined;
+        var append_buf: [MAX_PATH_LEN]u8 = undefined;
+        var cur: usize = 0;
+        var prev_len: usize = 0;
+
+        var k: ?usize = null;
+        var m: usize = mentries.len;
+        var byte_count: u64 = 0;
+        // The second run entry needs re-encoding only when the run's first entry
+        // is the target's own entry (the entry after it is delta-encoded against
+        // the target's full path, which the strip changes). When the tree has no
+        // entry for the target itself, the run starts at a child and every delta
+        // after the first is relative to a stripped path already.
+        var first_is_target = false;
+        var second_stripped: []const u8 = "";
+        var first_stripped: []const u8 = "";
+
+        defer {
+            if (second_stripped.len > 0) alloc.free(second_stripped);
+            if (first_stripped.len > 0) alloc.free(first_stripped);
+        }
+
+        for (mentries, 0..) |me, i| {
+            // Zero-length appends (e.g. extents sharing their file's path) have
+            // no blob to fetch.
+            var n: usize = 0;
+            if (me.key.append.len > 0) {
+                n = try ro.get(io, me.key.append.ref.cid, &append_buf);
+                if (n != me.key.append.len) return error.InvalidLoadSize;
+            }
+
+            const keep = prev_len - me.key.backup;
+            const path_len = keep + n;
+            if (path_len > MAX_PATH_LEN) return error.PathTooLong;
+
+            const src = bufs[cur][0..prev_len];
+            const dst = bufs[1 - cur][0..path_len];
+            @memcpy(dst[0..keep], src[0..keep]);
+            @memcpy(dst[keep..path_len], append_buf[0..n]);
+            cur = 1 - cur;
+            prev_len = path_len;
+
+            const p = dst;
+            const in_subtree = std.mem.eql(u8, p, target) or
+                (p.len > target.len and std.mem.startsWith(u8, p, target) and p[target.len] == '/');
+
+            if (k == null) {
+                if (in_subtree) {
+                    k = i;
+                    first_is_target = std.mem.eql(u8, p, target);
+                    // The run's first entry is re-encoded to its stripped path:
+                    // "" for the target's own entry, the child's relative path
+                    // otherwise.
+                    const stripped = if (first_is_target) "" else p[target.len + 1 ..];
+                    first_stripped = try alloc.dupe(u8, stripped);
+                } else if (std.mem.order(u8, p, target) == .gt) {
+                    // Sorted entries: past the target and not inside it — the
+                    // subtree does not exist in this tree.
+                    return error.FileNotFound;
+                }
+                continue;
+            }
+
+            switch (me.value) {
+                .extent => |ext| byte_count += ext.len,
+                .info => {},
+            }
+
+            if (!in_subtree) {
+                m = i;
+                break;
+            }
+
+            // Save the entry after the subtree root: its delta must be
+            // re-encoded against the new base when the root entry is the
+            // target's own entry.
+            if (i == k.? + 1) {
+                const stripped = if (p.len > target.len) p[target.len + 1 ..] else "";
+                second_stripped = try alloc.dupe(u8, stripped);
+            }
+        }
+
+        const start = k orelse return error.FileNotFound;
+        const count = m - start;
+        if (count == 0) return error.FileNotFound;
+
+        // Build the new entries: the run with its first two entries re-encoded
+        // and the rest copied verbatim (sharing the append blob refs).
+        const new_entries = try alloc.alloc(MEntry, count);
+        defer alloc.free(new_entries);
+
+        const first_str = try zmyc.marshal([]const u8, io, wo, first_stripped);
+        new_entries[0] = .{
+            .key = .{ .append = first_str, .backup = 0, ._ = 0, .end_at_delta = END_AT_RESET },
+            .value = mentries[start].value,
+        };
+        if (count > 1 and first_is_target) {
+            const second_str = try zmyc.marshal([]const u8, io, wo, second_stripped);
+            new_entries[1] = .{
+                .key = .{ .append = second_str, .backup = 0, ._ = 0, .end_at_delta = mentries[start + 1].key.end_at_delta },
+                .value = mentries[start + 1].value,
+            };
+            @memcpy(new_entries[2..], mentries[start + 2 .. m]);
+        } else if (count > 1) {
+            @memcpy(new_entries[1..], mentries[start + 1 .. m]);
+        }
+
+        const entries_list = try zmyc.marshal([]MEntry, io, wo, new_entries);
+        const first_mkey = MKey{
+            .append = try zmyc.marshal([]const u8, io, wo, ""),
+            .backup = 0,
+            ._ = 0,
+            .end_at_delta = 0,
+        };
+
+        return Root{
+            .idx = .{
+                .entries = entries_list,
+                .first = first_mkey,
+                .item_count = @intCast(count),
+                .byte_count = @intCast(byte_count),
+            },
+        };
+    }
 };
 
 // rootFromEntries encodes `entries` into wire format and returns a Root which
@@ -313,4 +471,5 @@ pub const importDir = porting.importDir;
 test {
     std.testing.refAllDecls(@This());
     _ = @import("wantfs_test.zig");
+    _ = @import("writer_test.zig");
 }

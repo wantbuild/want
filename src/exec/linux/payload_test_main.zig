@@ -30,6 +30,23 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, args[1], "sleep")) {
+        // sleep <path> <seconds>: touch <path> (so the spawner knows the
+        // container is up), then loop until killed. Used by cancellation and
+        // leak tests: the payload only ends when its process group is killed.
+        if (args.len < 4) return error.InvalidArguments;
+        var file = try std.Io.Dir.createFileAbsolute(io, args[2], .{ .read = true, .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, "up\n");
+
+        const deadline = std.Io.Timestamp.now(io, .real).toMilliseconds() + 60_000;
+        while (std.Io.Timestamp.now(io, .real).toMilliseconds() < deadline) {
+            const req: std.os.linux.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
+            _ = std.os.linux.nanosleep(&req, null);
+        }
+        std.process.exit(42);
+    }
+
     var file = try std.Io.Dir.createFileAbsolute(io, args[1], .{ .read = true, .truncate = true });
     defer file.close(io);
     try file.writeStreamingAll(io, "spawn-ok\n");

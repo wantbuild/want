@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     }
 }
 
-test "assembleCtx interns the four well-known build-context ports" {
+test "assembleCtx interns the well-known build-context ports" {
     const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -128,13 +128,15 @@ test "assembleCtx interns the four well-known build-context ports" {
     const entries = try zigcelium.unmarshal([]mvm.NSEntry, alloc, std.testing.io, rw.ro(), ns);
     defer alloc.free(entries);
 
-    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    try std.testing.expectEqual(@as(usize, 6), entries.len);
 
     const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys_mod.Post) }{
         .{ .key = "sys", .tag = .sys },
         .{ .key = "stdin", .tag = .stdin },
         .{ .key = "stdout", .tag = .stdout },
         .{ .key = "stderr", .tag = .stderr },
+        .{ .key = "cwd", .tag = .host_rw },
+        .{ .key = "devnull", .tag = .host_rw },
     };
 
     var tokens = std.AutoHashMap(u256, void).init(alloc);
@@ -156,6 +158,11 @@ test "assembleCtx interns the four well-known build-context ports" {
         }
         try std.testing.expect(tokens.get(port.token) == null);
         try tokens.put(port.token, {});
+
+        // The cwd port binds the absolute path of the test's working directory.
+        if (exp[i].tag == .host_rw) {
+            try std.testing.expect(std.fs.path.isAbsolute(got.host_rw));
+        }
     }
 }
 
@@ -250,6 +257,51 @@ test "build/bash.sp compiles against the want stdlib" {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
             std.debug.print("bash.sp compile diagnostics:\n{s}\n", .{rendered});
+        }
+        return err;
+    };
+    // A clean compile means main resolved (the module exposes an entrypoint).
+    _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
+}
+
+test "build/zig-watch.sp compiles against the want stdlib" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    const want_src = want.StdLib.source();
+
+    // The live build/zig-watch.sp is the `want run build/zig-watch.sp`
+    // target; read it straight off disk (the writeFiles cache does not track
+    // .sp inputs, so tests use the live file instead of the embedded stdlib).
+    const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
+    defer src.close(std.testing.io);
+    const data = try src.readFileAlloc(std.testing.io, "build/zig-watch.sp", alloc, .unlimited);
+    defer alloc.free(data);
+
+    var w = wantfs.Writer.init(alloc, std.testing.io, store.wo());
+    defer w.deinit();
+    try w.putFile("build/zig-watch.sp", 0o100644, data);
+    const root = try w.flush();
+
+    var wf = try alloc.create(spore.WantFSSource);
+    wf.* = spore.WantFSSource.init(store.ro(), root);
+
+    var builder = spore.Builder.init(alloc, &.{ want_src, wf.source() });
+    defer builder.deinit();
+
+    var diag_arena = std.heap.ArenaAllocator.init(alloc);
+    defer diag_arena.deinit();
+    var diags = spore.Diagnostics.init(diag_arena);
+    defer diags.deinit();
+    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "build/zig-watch.sp", &diags) catch |err| {
+        if (diags.count() > 0) {
+            const rendered = try diags.render(alloc);
+            defer alloc.free(rendered);
+            std.debug.print("zig-watch.sp compile diagnostics:\n{s}\n", .{rendered});
         }
         return err;
     };

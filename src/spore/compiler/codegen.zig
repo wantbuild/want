@@ -87,6 +87,7 @@ pub fn declaredInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *co
 /// comptime dispatch below is bounded by it.
 pub const MaxParams = 32;
 
+
 /// proc_input_flag is recorded in a Proc value's type2.data to mark a proc
 /// whose input is In-only, i.e. compiled without the closure-context first
 /// parameter (a plain lambda). Closures keep data at 0: their input is
@@ -377,10 +378,12 @@ pub fn fitsWidth(v: u16, w: u16) bool {
 
 /// boundParam builds the scope Code for a lambda parameter bound to `node`:
 /// when the parameter's type annotation declares a static type the binding
-/// carries it, so later uses — a `#add` size check, or container call syntax
-/// `(xs i)` — can reason about it. `B<n>` annotations carry a bit width;
-/// Array/List/Product/Sum/Distinct annotations resolve to their container
-/// type. Any other (or unresolvable) annotation leaves the binding untyped.
+/// carries it, so later uses — a `#add` size check, container call syntax
+/// `(xs i)`, or a Sum variant payload — can reason about it. `B<n>`
+/// annotations carry a bit width; Array/List/Product/Sum/Distinct annotations
+/// resolve to their container type; a Port annotation carries the Port type
+/// so the token can be used as an Input/Output sum payload. Any other (or
+/// unresolvable) annotation leaves the binding untyped.
 pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) !Code {
     const bits = paramWidth(annot);
     if (bits) |w| {
@@ -395,6 +398,10 @@ pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const F
     const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, annot) catch return .{ .node = node, .bits = null, .ty = null };
     return switch (ty) {
         .array, .list, .product, .sum, .distinct => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
+        // Ports have no static bit width, but the type is known, so the
+        // binding checks against Port-typed slots (e.g. Sum variant
+        // payloads) instead of being rejected as untyped.
+        .port => .{ .node = node, .bits = null, .ty = ty },
         else => .{ .node = node, .bits = null, .ty = null },
     };
 }
@@ -1739,20 +1746,31 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             .field => {
                 if (children.len != 3) return error.UnsupportedBody;
                 const prod = try compileAST(io, wo, gen, scope, diags, children[1], null);
-                const idx = try compileAST(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 32));
+                // A numeric index emits as an indexConst SIZE_LITERAL (the
+                // constant rides in the literal payload), which the mvm
+                // analyzer's staticIndexValue resolves — so a FIELD on a
+                // statically-known container yields a statically-known field
+                // type. A compiled data-const index read would be opaque to
+                // the analyzer, hiding that type from downstream consumers
+                // (e.g. a CONCAT operand).
+                const si: ?u32 = switch (children[2].parsed) {
+                    .Number => |n| std.fmt.parseInt(u32, n, 0) catch null,
+                    else => null,
+                };
+                const idx_node = if (si) |v|
+                    try gen.pb.indexConst(v)
+                else
+                    (try compileAST(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 32))).node;
                 // A Distinct operand (a Struct/TaggedUnion spelled through
                 // a primitive field form) is UNCRAFTed to its base first,
                 // so FIELD sees a statically-known container.
                 const prod_node = if (prod.ty) |t| (if (t == .distinct) try gen.pb.uncraft(prod.node) else prod.node) else prod.node;
-                var result: Code = .{ .node = try gen.pb.field(prod_node, idx.node) };
+                var result: Code = .{ .node = try gen.pb.field(prod_node, idx_node) };
                 // A statically-known container yields a statically-known
                 // field/case type (numeric index against a product, sum, or
                 // a Distinct's base).
                 if (prod.ty) |pt| {
-                    if (std.fmt.parseInt(u32, switch (children[2].parsed) {
-                        .Number => |n| n,
-                        else => "",
-                    }, 0) catch null) |si| {
+                    if (si) |siv| {
                         const base: myc.DynType = switch (pt) {
                             .distinct => |d| try gen.loadDynType(io, wo, d.base),
                             else => pt,
@@ -1763,8 +1781,8 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                             else => null,
                         };
                         if (fields) |fs| {
-                            if (si < fs.len) {
-                                const ft = try gen.loadDynType(io, wo, fs[si]);
+                            if (siv < fs.len) {
+                                const ft = try gen.loadDynType(io, wo, fs[siv]);
                                 result = .{ .node = result.node, .bits = dynTypeBits(ft), .ty = ft };
                             }
                         }

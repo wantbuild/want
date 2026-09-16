@@ -4,6 +4,28 @@ const git = @import("git");
 const spore_cmd = @import("spore.zig");
 const want = @import("want");
 
+const exec_linux = sys.exec.linux;
+
+/// interrupted tracks whether the user has signalled the process while a
+/// container was active (the handler killed it; the command unwinds and the
+/// CLI exits with the interrupted status).
+var interrupted = std.atomic.Value(bool).init(false);
+
+/// cliSignalHandler implements Ctrl-C for the CLI: if a container is running,
+/// kill it (the executor's blocking wait then returns and the command
+/// unwinds); otherwise exit directly. Only swap/kill happen here, keeping
+/// the handler async-signal-safe.
+fn cliSignalHandler(sig: std.posix.SIG) callconv(.c) void {
+    const pgid = exec_linux.active_container_pgid.swap(0, .seq_cst);
+    if (pgid != 0) {
+        std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
+        interrupted.store(true, .seq_cst);
+        return;
+    }
+    _ = sig;
+    std.process.exit(130);
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc: std.mem.Allocator = init.gpa;
 
@@ -59,6 +81,16 @@ pub fn main(init: std.process.Init) !void {
     var system = try sys.System.init(alloc, io, runtime_dir);
     defer system.deinit();
 
+    // Ctrl-C: kill the active container (if any) and unwind; without a
+    // container the signal exits directly from the handler.
+    const sig_act: std.posix.Sigaction = .{
+        .handler = .{ .handler = cliSignalHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.INT, &sig_act, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &sig_act, null);
+
     if (std.mem.eql(u8, command, "build")) {
         try want.build(&system);
         return;
@@ -91,6 +123,9 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "run")) {
         if (args.len < 3) return error.MissingArgument;
         try want.run(io, &system, args[2]);
+        // A ^C while the container ran kills it and unwinds here; report the
+        // interrupted status instead of success.
+        if (interrupted.load(.seq_cst)) std.process.exit(130);
         return;
     }
 
@@ -149,7 +184,6 @@ pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTre
     };
     const wantfs = @import("wantfs");
     const initBin = try wantfs.importPath(io, s.wo(), program_path);
-    const exec_linux = sys.exec.linux;
     var mounts = [_]exec_linux.CSpawnTask.Mount{
         .{ .dst = "/proc", .src = .procfs },
         .{ .dst = "/root", .src = .empty_dir },
@@ -170,7 +204,7 @@ pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTre
         // },
     };
     const x = exec_linux.CSpawnTask{
-        .init = initBin,
+        .init = .{ .memfd = initBin },
         .args = &.{program_path},
         .env = env,
         .wd = "/root",
