@@ -54,8 +54,13 @@ pub const System = struct {
         const db_path = try std.fmt.bufPrint(&db_path_buf, "{s}/want.db", .{path});
         db_path_buf[db_path.len] = 0;
 
+        // Open the exec runtime dir at {runtime_dir}/exec. Sub-executors each
+        // get their own directory beneath it.
+        try runtime_dir.createDirPath(io, "exec");
+        const exec_dir = try runtime_dir.openDir(io, "exec", .{});
+
         const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{});
-        const executor = exec.Executor.init(lmdb_env);
+        const executor = try exec.Executor.init(io, lmdb_env, exec_dir);
         var self = System{
             .execs = executor,
             .alloc = allocator,
@@ -109,6 +114,7 @@ pub const System = struct {
             }
         }
         self.ports.deinit();
+        self.execs.deinit(self.io);
         self.fsstore.deinit(self.io);
         self.alloc.destroy(self.fsstore);
     }

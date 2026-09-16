@@ -19,8 +19,10 @@ const spawn_mod = @import("spawn.zig");
 pub var active_container_pgid = std.atomic.Value(i32).init(0);
 
 pub const Executor = struct {
-    pub fn init() Executor {
-        .{};
+    runtime_dir: std.Io.Dir,
+
+    pub fn init(runtime_dir: std.Io.Dir) Executor {
+        return .{ .runtime_dir = runtime_dir };
     }
 
     pub const op_names = [_][]const u8{

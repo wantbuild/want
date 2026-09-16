@@ -68,6 +68,12 @@ pub const OCIImageTask = struct {
 };
 
 pub const Executor = struct {
+    runtime_dir: std.Io.Dir,
+
+    pub fn init(runtime_dir: std.Io.Dir) Executor {
+        return .{ .runtime_dir = runtime_dir };
+    }
+
     pub const op_names = [_][]const u8{
         "download.file",
         "download.tree",

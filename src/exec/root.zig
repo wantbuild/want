@@ -73,6 +73,13 @@ fn buildOpRoutes() [op_route_count]OpRoute {
 
 const op_routes = buildOpRoutes();
 
+// subRuntimeDir creates and opens {parent}/{name}, the private runtime
+// directory handed to a single sub-executor.
+fn subRuntimeDir(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
+    try parent.createDirPath(io, name);
+    return try parent.openDir(io, name, .{});
+}
+
 // Failure is the marshalled form of an application error produced by a Job. It
 // is carried in sys.Result.err. Sub-executors may instead return their own
 // err AnyValue; this top-level Failure type is used by the combined Executor
@@ -183,12 +190,15 @@ fn catchSystemError(jc: *sys.JobCtx, r: anyerror!sys.Result) anyerror!sys.Result
 }
 
 pub const Executor = struct {
-    linux: Linux.Executor = .{},
-    wasm: Wasm.Executor = .{},
-    mvm: Mvm.Executor = .{},
-    download: Download.Executor = .{},
-    spore: Spore.Executor = .{},
-    wantfs: Wantfs.Executor = .{},
+    /// runtime_dir is the exec runtime directory ({sys_runtime_dir}/exec).
+    /// Every sub-executor gets its own directory beneath it.
+    runtime_dir: std.Io.Dir,
+    linux: Linux.Executor,
+    wasm: Wasm.Executor,
+    mvm: Mvm.Executor,
+    download: Download.Executor,
+    spore: Spore.Executor,
+    wantfs: Wantfs.Executor,
 
     // cache is a handle to the persistent task cache opened by the System.
     // It is optional (null when no cache is configured). Ops matched by
@@ -196,9 +206,29 @@ pub const Executor = struct {
     // results in it afterwards.
     cache: Cache,
 
-    pub fn init(lmdb_env: lmdb.Environment) Executor {
+    pub fn init(io: std.Io, lmdb_env: lmdb.Environment, runtime_dir: std.Io.Dir) !Executor {
         const cache = try Cache.init(lmdb_env);
-        return .{ .cache = cache };
+        return .{
+            .runtime_dir = runtime_dir,
+            .linux = Linux.Executor.init(try subRuntimeDir(io, runtime_dir, "linux")),
+            .wasm = Wasm.Executor.init(try subRuntimeDir(io, runtime_dir, "wasm")),
+            .mvm = Mvm.Executor.init(try subRuntimeDir(io, runtime_dir, "mvm")),
+            .download = Download.Executor.init(try subRuntimeDir(io, runtime_dir, "download")),
+            .spore = Spore.Executor.init(try subRuntimeDir(io, runtime_dir, "spore")),
+            .wantfs = Wantfs.Executor.init(try subRuntimeDir(io, runtime_dir, "wantfs")),
+            .cache = cache,
+        };
+    }
+
+    pub fn deinit(self: *Executor, io: std.Io) void {
+        self.cache.deinit();
+        self.linux.runtime_dir.close(io);
+        self.wasm.runtime_dir.close(io);
+        self.mvm.runtime_dir.close(io);
+        self.download.runtime_dir.close(io);
+        self.spore.runtime_dir.close(io);
+        self.wantfs.runtime_dir.close(io);
+        self.runtime_dir.close(io);
     }
 
     pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
