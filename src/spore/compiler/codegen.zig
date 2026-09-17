@@ -86,7 +86,6 @@ pub fn declaredInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *co
 /// comptime dispatch below is bounded by it.
 pub const MaxParams = 32;
 
-
 /// proc_input_flag is recorded in a Proc value's type2.data to mark a proc
 /// whose input is In-only, i.e. compiled without the closure-context first
 /// parameter (a plain lambda). Closures keep data at 0: their input is
@@ -734,34 +733,66 @@ pub fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, data: myc.A
     return vm.Prog{ .data = data, .nodes = nodes };
 }
 
-/// emitBodyProgram compiles a sequence of body expressions into a flushed,
-/// validated AnyProg. The last expression is the program's result and is
-/// checked against `expected`; earlier expressions are statements with no
-/// expected type. A failed expression is recorded in `diags` and skipped so
-/// later expressions still compile. The program's constants product is built
-/// after the body compiles, then the program is walked by mvm's static
-/// analyzer against `check_input`/`check_self`. `diag_beg`/`diag_end` locate
-/// an internal-checker diagnostic.
-pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body_nodes: []const ast_mod.AST, expected: ?myc.DynType, check_input: vm.Checks.Type, check_self: ?vm.Checks.Type, check_alloc: std.mem.Allocator, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
-    if (body_nodes.len == 0) return error.EmptyLambdaBody;
+/// lastSingleIndex returns the index of the Body's last single expression, or
+/// null when the body has none (only assignments).
+fn lastSingleIndex(body: ast_mod.AST.Body) ?usize {
+    var i = body.len;
+    while (i > 0) {
+        i -= 1;
+        if (body[i] == .single) return i;
+    }
+    return null;
+}
+
+/// emitBodyProgram compiles a Body into a flushed, validated AnyProg. The
+/// body's last single expression is the program's result and is checked
+/// against `expected`; every other statement (assignments and earlier single
+/// expressions) is a statement with no expected type. A failed statement is
+/// recorded in `diags` and skipped so later statements still compile. The
+/// program's constants product is built after the body compiles, then the
+/// program is walked by mvm's static analyzer against
+/// `check_input`/`check_self`. `diag_beg`/`diag_end` locate an
+/// internal-checker diagnostic.
+pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.AST.Body, expected: ?myc.DynType, check_input: vm.Checks.Type, check_self: ?vm.Checks.Type, check_alloc: std.mem.Allocator, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+    // The result is the last single expression; assignments do not produce a
+    // value. An assignment after it is still compiled (as a statement), but
+    // the result stays the earlier single.
+    const result_idx = lastSingleIndex(body) orelse return error.EmptyBody;
+
+    var body_scope = Scope.init(gen.alloc, scope);
+    defer body_scope.deinit();
+
     var last: ?Code = null;
-    for (body_nodes, 0..) |expr, i| {
-        // The last expression is the body's result and is checked against
-        // the declared return type; earlier expressions are statements with
-        // no expected type.
-        const expr_expected: ?myc.DynType = if (i == body_nodes.len - 1) expected else null;
-        const res = compileAST(io, wo, gen, scope, diags, expr, expr_expected);
-        if (res) |code| {
-            last = code;
-        } else |e| {
-            // Record and skip this expression, then keep compiling the rest
-            // of the body so a single body reports every independent error.
-            try errors.recordErr(diags, e, expr.beg, expr.end);
+    for (body, 0..) |elem, i| {
+        switch (elem) {
+            .assign => |a| {
+                // A binding value sees the bindings earlier in the body, so
+                // it compiles against the body scope and only then binds.
+                const res = compileAST(io, wo, gen, &body_scope, diags, a.value, null);
+                if (res) |code| {
+                    try body_scope.put(a.label, code);
+                } else |e| {
+                    try errors.recordErr(diags, e, a.value.beg, a.value.end);
+                }
+            },
+            .single => |node| {
+                // The result expression is checked against the declared return
+                // type; every other expression is a statement with no expected
+                // type.
+                const expr_expected: ?myc.DynType = if (i == result_idx) expected else null;
+                const res = compileAST(io, wo, gen, &body_scope, diags, node.*, expr_expected);
+                if (res) |code| {
+                    if (i == result_idx) last = code;
+                } else |e| {
+                    try errors.recordErr(diags, e, node.beg, node.end);
+                }
+            },
         }
     }
     // The program's result is its final node. When the body's result is a
     // node emitted before the last one (e.g. a body that is just a captured
-    // variable or an earlier parameter), re-emit it so it is the final node.
+    // variable or a value bound after the result), re-emit it so it is the
+    // final node.
     if (last) |code| {
         if (code.node != gen.pb.n - 1) {
             _ = try gen.pb.identity(code.node);
@@ -827,12 +858,13 @@ pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io
     var expected_arena = std.heap.ArenaAllocator.init(alloc);
     defer expected_arena.deinit();
     const expected = try scriptExpectedType(T, io, wo, ro, expected_arena.allocator());
-    const body_nodes = [_]ast_mod.AST{node};
+    var final_node = node;
+    const body = [_]ast_mod.AST.BodyElem{.{ .single = &final_node }};
 
     var check_arena = std.heap.ArenaAllocator.init(gen.alloc);
     defer check_arena.deinit();
     const check_alloc = check_arena.allocator();
-    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body_nodes[0..], expected, .{ .Product = &.{} }, null, check_alloc, node.beg, node.end);
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body[0..], expected, .{ .Product = &.{} }, null, check_alloc, node.beg, node.end);
 
     return makeLazyValue(T, zctx, io, anyprog);
 }
@@ -959,8 +991,6 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
         }
     }
 
-    const body_nodes = body.parsed.Body;
-
     // Static analysis: every compiled function is validated by mvm's
     // analyzer (see mvm/checks.zig). A rejection means the codegen
     // produced a program the analyzer cannot walk — an internal compiler
@@ -970,7 +1000,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     const check_alloc = check_arena.allocator();
     const check_input = try lambdaCheckInput(io, wo, &gen, file_scope, asts, n, params, closure, captures, check_alloc);
     const check_self = try lambdaSelfType(io, wo, &gen, check_input, ret_ty, expected, check_alloc);
-    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body_nodes, expected, check_input, check_self, check_alloc, body.beg, body.end);
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body.parsed.Body, expected, check_input, check_self, check_alloc, body.beg, body.end);
 
     // The input descriptor is built from the lambda's *declared* parameter
     // types (each a real type, an opaque AnyValue cell when unresolvable),
@@ -997,6 +1027,12 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     return switch (node.parsed) {
         .Number => |s| compileNumber(io, wo, gen, diags, node, s, expected),
         .Symbol => |s| compileSymbolRef(io, wo, gen, scope, diags, node, s, expected),
+        // A qualified symbol (`ns.get`) resolves under its joined name.
+        .QSymbol => blk: {
+            var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+            const s = node.symbolName(&buf) orelse return error.UndefinedSymbol;
+            break :blk try compileSymbolRef(io, wo, gen, scope, diags, node, s, expected);
+        },
         .SExpr => |children| compileSExpr(io, wo, gen, scope, diags, node, children, expected),
         // A Lambda compiles to a Proc value, referenced as the program's
         // data. A bare lambda uses the auto rule: a closure only when it
@@ -1006,20 +1042,10 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Table => |table| compileTableLiteral(io, wo, gen, scope, diags, node, table.rows, expected),
-        // A `{e0, ..., en}` block expression evaluates to its last
-        // expression (earlier ones are statements with no expected type);
-        // an empty block is a zero-width value.
-        .Body => |children| blk: {
-            if (children.len == 0) {
-                break :blk Code{ .node = try gen.imm(io, wo, 0, 0), .bits = 0, .ty = null };
-            }
-            var code: Code = undefined;
-            for (children, 0..) |child, i| {
-                const exp: ?myc.DynType = if (i == children.len - 1) expected else null;
-                code = try compileAST(io, wo, gen, scope, diags, child, exp);
-            }
-            break :blk code;
-        },
+        // A `{stmt...}` block expression evaluates to its last single
+        // expression (assignments and earlier expressions are statements
+        // with no expected type).
+        .Body => |body| compileBodyExpr(io, wo, gen, scope, diags, body, expected),
         .CID => |cid| compileCidLiteral(io, wo, gen, scope, diags, node, cid.cid, expected),
         // A bare `#name` in value position has no lowering of its own
         // (primitives are only meaningful at the head of an SExpr). It is
@@ -1028,6 +1054,31 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .Prim => error.UnknownPrim,
         else => error.UnsupportedExpr,
     };
+}
+
+/// compileBodyExpr lowers a nested Body value: assignments and earlier single
+/// expressions are statements, and the last single expression is the value,
+/// checked against `expected`. A Body with no single expression has no value.
+fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.AST.Body, expected: ?myc.DynType) anyerror!Code {
+    const result_idx = lastSingleIndex(body) orelse return error.EmptyBody;
+
+    var body_scope = Scope.init(gen.alloc, scope);
+    defer body_scope.deinit();
+
+    var code: Code = undefined;
+    for (body, 0..) |elem, i| {
+        switch (elem) {
+            .assign => |a| {
+                const v = try compileAST(io, wo, gen, &body_scope, diags, a.value, null);
+                try body_scope.put(a.label, v);
+            },
+            .single => |node| {
+                const exp: ?myc.DynType = if (i == result_idx) expected else null;
+                code = try compileAST(io, wo, gen, &body_scope, diags, node.*, exp);
+            },
+        }
+    }
+    return code;
 }
 
 /// compileNumber lowers a number literal. When no expected type is given,
@@ -1387,6 +1438,12 @@ pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerro
 /// compileProductLiteral compiles a positional `{a, b}` literal against an
 /// expected product type.
 pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    // The empty product is the zero-width Unit value; it needs no expected
+    // type to lower.
+    if (items.len == 0) {
+        const unit: Code = .{ .node = try gen.imm(io, wo, 0, 0), .bits = 0, .ty = .{ .product = &.{} } };
+        return conform(io, wo, gen, scope, diags, unit, expected, node);
+    }
     const exp = expected orelse return error.CannotInfer;
     const fields = switch (exp) {
         .product => |fs| fs,
@@ -1486,7 +1543,11 @@ fn structLayoutFromMark(io: std.Io, wo: stores.WO, gen: *Gen, dt: myc.DistinctTy
 /// field expression is compiled with its declared field type as the
 /// preferred type, widening literals to match.
 pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, fields: []align(1) const myc.AnyType, exprs: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
-    if (exprs.len == 0 or exprs.len != fields.len) return error.CannotInfer;
+    if (exprs.len != fields.len) return error.CannotInfer;
+    // The empty product is the zero-width Unit value.
+    if (exprs.len == 0) {
+        return conform(io, wo, gen, scope, diags, .{ .node = try gen.imm(io, wo, 0, 0), .bits = 0, .ty = .{ .product = fields } }, expected, node);
+    }
     var field_bits: ?myc.ProgBuilder.Node = null;
     for (0..exprs.len) |i| {
         const field_ty = try gen.loadDynType(io, wo, fields[i]);
@@ -1652,9 +1713,8 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     return conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, value);
 }
 
-/// compileSExpr lowers an SExpr: a primitive form at the head (`let`
-/// bindings, `match`, `cond`, `condNot`, `concat`, `unite`, `xor`), or a
-/// function application. Primitives are only handled at the head of an
+/// compileSExpr lowers an SExpr: a primitive form at the head (`match`,
+/// `cond`, `condNot`, `concat`, `unite`, `xor`), or a function application. Primitives are only handled at the head of an
 /// SExpr; a primitive is never a symbol, so one in any other position is
 /// rejected by compileAST. `expected` threads the desired mycelium type to
 /// forms that can be checked against it.
@@ -1662,41 +1722,6 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const prim = resolveHeadPrim(children);
     if (prim) |p| {
         switch (p) {
-            // let {k: e, ...} body..., or the side-effectful statement
-            // form: let x e binds x into the current scope for the rest of
-            // the lambda body, evaluating to Unit.
-            .let => {
-                if (children.len != 3) return error.UnsupportedBody;
-                switch (children[1].parsed) {
-                    .Table => |table| {
-                        var child = Scope.init(gen.alloc, scope);
-                        defer child.deinit();
-                        for (table.rows) |pair| {
-                            const nm = switch (pair.left.parsed) {
-                                .Symbol => |s| s,
-                                else => return error.ExpectedSymbol,
-                            };
-                            // Binding expressions are type-checked against
-                            // the value they will feed when reachable; for
-                            // now they are compiled without an expected
-                            // type.
-                            const v = try compileAST(io, wo, gen, scope, diags, pair.right, null);
-                            try child.put(nm, v);
-                        }
-                        return compileAST(io, wo, gen, &child, diags, children[2], expected);
-                    },
-                    .Symbol => |nm| {
-                        // The binding value sees the outer names; it is
-                        // compiled without an expected type like the table
-                        // form's binding expressions.
-                        const v = try compileAST(io, wo, gen, scope, diags, children[2], null);
-                        try scope.put(nm, v);
-                        const unit: Code = .{ .node = try gen.imm(io, wo, 0, 0), .ty = .{ .product = &.{} } };
-                        return conform(io, wo, gen, scope, diags, unit, expected, node);
-                    },
-                    else => return error.UnsupportedBody,
-                }
-            },
             // match: (match <input> { value : <expr>, ... })
             .match => {
                 if (children.len != 3) return error.UnsupportedBody;
@@ -2273,7 +2298,7 @@ fn resolveProcOut(io: std.Io, wo: stores.WO, gen: *Gen, ret: ast_mod.AST) anyerr
             ast = e;
         }
     }
-    if (ast.parsed != .SExpr and ast.parsed != .Symbol) return null;
+    if (ast.parsed != .SExpr and ast.parsed != .Symbol and ast.parsed != .QSymbol) return null;
     return resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, ast) catch null;
 }
 
@@ -2299,9 +2324,15 @@ fn procWithOut(io: std.Io, wo: stores.WO, gen: *Gen, base: myc.AnyValue, out_at:
 /// recorded constant's descriptor carries a precise out type even when
 /// spore's own descriptor says AnyValue.
 fn compileProcOperand(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST) anyerror!ProcOperand {
+    var name_buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+    const sym_name: ?[]const u8 = switch (node.parsed) {
+        .Symbol => |s| s,
+        .QSymbol => node.symbolName(&name_buf),
+        else => null,
+    };
     const ret_ast: ?ast_mod.AST = switch (node.parsed) {
         .Lambda => |lambda| lambda[1],
-        .Symbol => |s| if (calleeLambda(gen.asts, s)) |lam| lam[1] else null,
+        .Symbol, .QSymbol => if (sym_name) |s| (if (calleeLambda(gen.asts, s)) |lam| lam[1] else null) else null,
         else => null,
     };
     const out_ty: ?myc.DynType = if (ret_ast) |r| try resolveProcOut(io, wo, gen, r) else null;
@@ -2314,12 +2345,14 @@ fn compileProcOperand(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
     var base: ?myc.AnyValue = null;
     switch (node.parsed) {
         .Lambda => |lambda| base = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, .proc, scope),
-        .Symbol => |s| {
-            if (scope.get(s) == null) {
-                base = gen.builtins.get(s) orelse gen.values.get(s);
-                if (base == null) {
-                    if (gen.file_scope.get(s)) |v| {
-                        if (v._type.type2.code == .PROC) base = v;
+        .Symbol, .QSymbol => {
+            if (sym_name) |s| {
+                if (scope.get(s) == null) {
+                    base = gen.builtins.get(s) orelse gen.values.get(s);
+                    if (base == null) {
+                        if (gen.file_scope.get(s)) |v| {
+                            if (v._type.type2.code == .PROC) base = v;
+                        }
                     }
                 }
             }
@@ -2732,17 +2765,17 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         defer freeAST(gen.alloc, expanded);
         return compileAST(io, wo, gen, scope, diags, expanded, expected);
     }
-    if (children.len >= 1 and children[0].parsed == .Symbol) {
-        const head_sym = children[0].parsed.Symbol;
-        if (scope.get(head_sym)) |callee_code| {
-            if (try compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
-        }
-    }
     if (children.len < 1) return error.UnsupportedBody;
+    // The call head may be a bare or qualified symbol (`ns.get`).
+    var head_buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
     const head = switch (children[0].parsed) {
         .Symbol => |s| s,
+        .QSymbol => children[0].symbolName(&head_buf) orelse return error.UnsupportedBody,
         else => return error.UnsupportedBody,
     };
+    if (scope.get(head)) |callee_code| {
+        if (try compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
+    }
     // Resolve the callee as a plain function: a primitive/def'd Proc in
     // the builtin or values indexes, or an imported symbol (`ns.get`)
     // dumped into the file's scope by dumpModule. Container values (an

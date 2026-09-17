@@ -151,7 +151,7 @@ fn isScriptDirective(node: ast_mod.AST) bool {
     };
     const p = resolveHeadPrim(children) orelse return false;
     return switch (p) {
-        .import, .def, ._const, .main, ._test => true,
+        .import, .main, ._test => true,
         else => false,
     };
 }
@@ -241,7 +241,7 @@ pub const Compiler = struct {
         defer preamble_diags.deinit();
         const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
         try ctx._asts.append(self.allocator, preamble_ast);
-        const preamble_nodes = preamble_ast.parsed.SExpr;
+        const preamble_nodes = preamble_ast.parsed.Body;
 
         // macro_index resolves Symbols to compile-time macros. It is seeded
         // from the preamble's `(def X (#macro ...))` declarations, so preamble
@@ -256,7 +256,6 @@ pub const Compiler = struct {
         // its descriptor closure derived and posted once.
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
-
 
         // Parse every file first, keeping each file's AST, import map, and
         // scope alive across both passes. The collect pass gathers def names
@@ -291,18 +290,18 @@ pub const Compiler = struct {
         // Pass 1 (collect): gather every def's name/AST and resolve imports,
         // so cross-file references resolve regardless of file order.
         for (ctx._asts.items[1..], 0..) |ast, i| {
-            const nodes = ast.parsed.SExpr;
-            for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node);
-            }
+            for (ast.parsed.Body) |elem| switch (elem) {
+                .single => |node| try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node.*),
+                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            };
         }
 
         // Pass 2 (compile): lower each def's value into the module namespace.
         for (ctx._asts.items[1..], 0..) |ast, i| {
-            const nodes = ast.parsed.SExpr;
-            for (nodes) |node| {
-                try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node);
-            }
+            for (ast.parsed.Body) |elem| switch (elem) {
+                .single => |node| try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node.*),
+                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            };
         }
 
         // The entrypoint is resolved to a Proc (or constant wrapped in one)
@@ -338,14 +337,25 @@ pub const Compiler = struct {
         };
     }
 
+    /// applyAssign runs a top-level assignment statement, which defines the
+    /// label in the module namespace. A failure is recorded in `diags` at the
+    /// value's range (an Assign carries no source range of its own).
+    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, macro_index: *MacroIndex, phase: Phase, assign: ast_mod.AST.Assign) !void {
+        switch (phase) {
+            .collect => try self.collectDefName(self.allocator, ast_index, def_arity, macro_index, assign.label, assign.value),
+            .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, assign.label, assign.value),
+        }
+    }
+
     fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
+        // Definitions are top-level assignments, not directives; def_arity is
+        // threaded only for the assignment path.
+        _ = def_arity;
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
-                // A directive is a primitive at the head of an SExpr;
-                // the head may be written `#def` or resolve to the
-                // `def` primitive via the preamble. Any other head is
-                // not a directive.
+                // A directive is a primitive at the head of an SExpr; any
+                // other head is not a directive.
                 const prim = resolveHeadPrim(children) orelse {
                     // A `#name` head that resolves to no primitive names an
                     // unknown primitive: a semantic error, not a directive
@@ -361,10 +371,6 @@ pub const Compiler = struct {
                         if (phase != .collect) return;
                         try self.resolveImports(io, wo, ro, imports, scope, children);
                     },
-                    .def, ._const => switch (phase) {
-                        .collect => try self.collectDef(self.allocator, ast_index, def_arity, macro_index, children),
-                        .compile => try self.compileDef(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, children),
-                    },
                     .main => switch (phase) {
                         .collect => {
                             if (children.len != 2) return error.InvalidDirective;
@@ -378,7 +384,7 @@ pub const Compiler = struct {
                             // form — typically an inline lambda — compiles
                             // here, against this file's scope, exactly like
                             // a def's value is.
-                            if (children[1].parsed == .Symbol) return;
+                            if (children[1].parsed == .Symbol or children[1].parsed == .QSymbol) return;
                             var arity: usize = 0;
                             if (lambdaValueOf(children[1])) |lam| arity = lam[0].parsed.Table.rows.len;
                             if (arity > 1) return error.MainArity;
@@ -415,9 +421,12 @@ pub const Compiler = struct {
             var diags = Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
             defer diags.deinit();
             const ast = try self.parser.parseStr(file.contents, &diags);
-            const nodes = ast.parsed.SExpr;
 
-            for (nodes) |node| {
+            for (ast.parsed.Body) |elem| {
+                const node = switch (elem) {
+                    .single => |n| n.*,
+                    .assign => continue,
+                };
                 if (node.parsed != .SExpr) continue;
                 const children = node.parsed.SExpr;
                 if (!isImport(children)) continue;
@@ -485,14 +494,13 @@ pub const Compiler = struct {
         defer preamble_diags.deinit();
         const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
         try ctx._asts.append(self.allocator, preamble_ast);
-        const preamble_nodes = preamble_ast.parsed.SExpr;
+        const preamble_nodes = preamble_ast.parsed.Body;
 
         var macro_index = try self.collectPreambleMacros(self.allocator, preamble_nodes);
         defer macro_index.deinit();
 
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
-
 
         const ast = try self.parser.parseStr(file.contents, diags);
         try ctx._asts.append(self.allocator, ast);
@@ -502,29 +510,40 @@ pub const Compiler = struct {
         var scope = FileScope.init(self.allocator);
         defer scope.deinit();
 
-        const nodes = ast.parsed.SExpr;
-
         // Directive-only collect and compile passes: defs/imports are lowered
         // into the values index and file scope, exactly like a module, but
-        // ordinary expressions are skipped.
-        for (nodes) |node| {
-            if (!isScriptDirective(node)) continue;
-            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node);
-        }
-        for (nodes) |node| {
-            if (!isScriptDirective(node)) continue;
-            try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node);
-        }
+        // ordinary expressions are skipped. A top-level assignment is a def.
+        for (ast.parsed.Body) |elem| switch (elem) {
+            .single => |node| if (isScriptDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node.*),
+            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+        };
+        for (ast.parsed.Body) |elem| switch (elem) {
+            .single => |node| if (isScriptDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node.*),
+            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+        };
 
-        // The script's result is its last non-directive top-level node.
+        // The script's result is the last single expression: scanning from the
+        // end, assignments and directives are skipped, but trailing comments
+        // and whitespace are disallowed.
         var last_expr: ?ast_mod.AST = null;
-        for (nodes) |node| {
-            switch (node.parsed) {
-                .Newline, .Comment => continue,
-                else => {},
+        var i: usize = ast.parsed.Body.len;
+        while (i > 0) {
+            i -= 1;
+            switch (ast.parsed.Body[i]) {
+                .assign => continue,
+                .single => |node| {
+                    switch (node.parsed) {
+                        .Newline, .Comment => {
+                            try diags.append("script must end with an expression", node.beg, node.end);
+                            return error.CompileFailed;
+                        },
+                        else => {},
+                    }
+                    if (isScriptDirective(node.*)) continue;
+                    last_expr = node.*;
+                    break;
+                },
             }
-            if (isScriptDirective(node)) continue;
-            last_expr = node;
         }
         const expr = last_expr orelse {
             try diags.append("script must end with an expression", 0, 0);
@@ -539,34 +558,24 @@ pub const Compiler = struct {
         return lazy_av;
     }
 
-    /// collectPreambleMacros records every `(def X (#macro ...))` declaration
-    /// of the preamble as X -> define, so preamble macros (e.g. the `Maybe`
-    /// type constructor) are available globally before any package file is
-    /// compiled. `nodes` are the preamble's top-level SExpr nodes; the returned
-    /// definitions reference them directly, so the preamble AST must outlive
-    /// the returned table. The map's keys are slices into the embedded pretext
-    /// and are not owned.
-    fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, nodes: []const ast_mod.AST) !MacroIndex {
+    /// collectPreambleMacros records every `X = (#macro ...)` assignment of
+    /// the preamble as X -> define, so preamble macros (e.g. the `Maybe` type
+    /// constructor) are available globally before any package file is
+    /// compiled. `body` is the preamble's top-level Body. The returned
+    /// definitions reference the preamble AST directly, so the preamble AST
+    /// must outlive the returned table. The map's keys are slices into the
+    /// embedded pretext and are not owned.
+    fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AST.Body) !MacroIndex {
         _ = self;
         var table: MacroIndex = .init(alloc);
 
-        for (nodes) |node| {
-            if (node.parsed != .SExpr) continue;
-            const children = node.parsed.SExpr;
-            if (children.len < 3) continue;
-            const head_prim: ?Prim = switch (children[0].parsed) {
-                .Prim => |p| primFromName(p),
-                else => null,
+        for (body) |elem| {
+            const assign = switch (elem) {
+                .assign => |a| a,
+                .single => continue,
             };
-            const hp = head_prim orelse continue;
-            if (hp != .def and hp != ._const) continue;
-            const name = switch (children[1].parsed) {
-                .Symbol => |s| s,
-                else => continue,
-            };
-            const value = children[2];
             // Only `(#macro ...)` values are macro definitions.
-            const is_macro = switch (value.parsed) {
+            const is_macro = switch (assign.value.parsed) {
                 .SExpr => |c| c.len > 0 and switch (c[0].parsed) {
                     .Prim => |p| primFromName(p) == .macro,
                     else => false,
@@ -574,19 +583,15 @@ pub const Compiler = struct {
                 else => false,
             };
             if (!is_macro) continue;
-            try table.put(name, try macroDefn(value));
+            try table.put(assign.label, try macroDefn(assign.value));
         }
         return table;
     }
 
-    fn collectDef(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, def_arity: *std.StringHashMap(usize), macro_index: *MacroIndex, nodes: []const ast_mod.AST) anyerror!void {
+    /// collectDefName gathers one definition (from a top-level assignment) in
+    /// the collect pass.
+    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, def_arity: *std.StringHashMap(usize), macro_index: *MacroIndex, name: []const u8, value: ast_mod.AST) anyerror!void {
         _ = self;
-        if (nodes.len < 3) return error.InvalidDirective;
-        const name = switch (nodes[1].parsed) {
-            .Symbol => |s| s,
-            else => return error.ExpectedSymbol,
-        };
-        const value = nodes[2];
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
@@ -619,14 +624,9 @@ pub const Compiler = struct {
         }
     }
 
-    fn compileDef(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, scope: *const FileScope, nodes: []const ast_mod.AST) anyerror!void {
-        if (nodes.len < 3) return error.InvalidDirective;
-        const name = switch (nodes[1].parsed) {
-            .Symbol => |s| s,
-            else => return error.ExpectedSymbol,
-        };
-        const value = nodes[2];
-
+    /// compileDefName lowers one definition (from a top-level assignment) into
+    /// the module namespace.
+    fn compileDefName(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, scope: *const FileScope, name: []const u8, value: ast_mod.AST) anyerror!void {
         // A macro has no runtime representation; it was collected in the
         // first pass and is skipped here.
         const is_macro = switch (value.parsed) {
@@ -710,17 +710,19 @@ pub const Compiler = struct {
             return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, mv.arity, mv.value));
         }
         const node = main_node orelse return null;
-        const name: ?[]const u8 = switch (node.parsed) {
-            .Symbol => |s| s,
-            else => return null, // an inline value: compiled in the compile pass
+        // A main argument that is a symbol (possibly qualified, `ns.foo`)
+        // defers to the compiled values index; any other node is an inline
+        // value compiled in the compile pass.
+        switch (node.parsed) {
+            .Symbol, .QSymbol => {},
+            else => return null,
+        }
+        var name_buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+        const name = node.symbolName(&name_buf) orelse return null;
+        const value = values_index.get(name) orelse {
+            try errors.recordErr(diags, error.UndefinedMain, node.beg, node.end);
+            return null;
         };
-        const value = if (name) |s|
-            values_index.get(s) orelse {
-                try errors.recordErr(diags, error.UndefinedMain, node.beg, node.end);
-                return null;
-            }
-        else
-            try self.encodeLiteral(zctx, io, wo, node);
 
         if (value._type.type2.code != .PROC) {
             return try self.constantInit(zctx, io, wo, value);
@@ -728,13 +730,10 @@ pub const Compiler = struct {
         // Already a Proc: promote it to main by re-typing as Proc[In, Out].
         // The arity tells us the shape of In; a lambda may declare zero or one
         // parameter only.
-        const n = if (name) |s|
-            def_arity.get(s) orelse {
-                try errors.recordErr(diags, error.WrongMainType, node.beg, node.end);
-                return null;
-            }
-        else
-            0;
+        const n = def_arity.get(name) orelse {
+            try errors.recordErr(diags, error.WrongMainType, node.beg, node.end);
+            return null;
+        };
         if (n > 1) {
             try errors.recordErr(diags, error.MainArity, node.beg, node.end);
             return null;
@@ -835,6 +834,16 @@ pub const Compiler = struct {
         if (try lambdaDirectiveValue(node)) |dv| {
             return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, macro_index, asts, dv.kind, null);
         }
+        // A bare or qualified symbol is a reference: an imported alias, a
+        // locally defined value, or a builtin.
+        if (node.parsed == .Symbol or node.parsed == .QSymbol) {
+            var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+            const s = node.symbolName(&buf) orelse return error.UndefinedSymbol;
+            if (scope.get(s)) |v| return v;
+            if (values_index.get(s)) |v| return v;
+            if (builtins.get(s)) |v| return v;
+            return error.UndefinedSymbol;
+        }
         return switch (node.parsed) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
@@ -853,9 +862,9 @@ pub const Compiler = struct {
                         break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expanded, asts);
                     }
                     // A `(#typed T v)` value materializes the constant `v`
-                    // carrying T's descriptor, so a def like
-                    // `(#def hash (#typed B256 @...))` exports a properly
-                    // typed constant (usable in task tables).
+                    // carrying T's descriptor, so an assignment like
+                    // `hash = (#typed B256 @...)` exports a properly typed
+                    // constant (usable in task tables).
                     const c = node.parsed.SExpr;
                     if (c.len == 3 and c[0].parsed == .Prim and primFromName(c[0].parsed.Prim) == .typed) {
                         break :blk try self.typedConst(zctx, io, wo, scope, asts, c[1], c[2]);
@@ -909,12 +918,17 @@ pub const Compiler = struct {
             .String => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             .Number => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             .Symbol => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            // A qualified symbol encodes as its joined `qual.sym` name.
+            .QSymbol => blk: {
+                var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+                const s = node.symbolName(&buf) orelse return error.UnsupportedExpr;
+                break :blk zmyc.makeAnyValueCtx(zctx, []const u8, io, s);
+            },
             // A `#prim` token encodes as its name, like a symbol atom.
             .Prim => |p| zmyc.makeAnyValueCtx(zctx, []const u8, io, p),
             .SExpr => |children| try self.encodeList(zctx, io, wo, children),
             .Array => |children| try self.encodeList(zctx, io, wo, children),
             .Tuple => |children| try self.encodeList(zctx, io, wo, children),
-            .Body => |children| try self.encodeList(zctx, io, wo, children),
             // A Table appears inside type expressions (e.g. `(Struct {x: B8})`);
             // as a value it has no runtime meaning, so it is encoded flat: the
             // pairs' keys and values as one list.

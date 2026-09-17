@@ -7,8 +7,8 @@
 /// to the context's stdin, stdout/stderr to the context's stdout/stderr. The
 /// container's exit code is returned.
 (#main \{ctx : build.Ctx} AnyValue {
-    (#let rootfs (debian.rootfs ctx))
-    (#let res (linux.run ctx {
+    rootfs = (debian.rootfs ctx)
+    res = (linux.run ctx {
         init   : (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash")),
         args   : ["/usr/bin/bash", "-c", "echo hello from the debian container"],
         env    : [
@@ -33,6 +33,6 @@
         stdin  : (linux.stdin ctx),
         stderr : (linux.stderr ctx),
         stdout : (linux.stdout ctx),
-    }))
+    })
     (#field res 0)
 })

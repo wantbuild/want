@@ -19,10 +19,20 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             try printNodeList(writer, nodes, ", ");
             try writer.writeByte('}');
         },
-        .Body => |nodes| {
-            try writer.writeByte('{');
-            try printNodeList(writer, nodes, " ");
-            try writer.writeByte('}');
+        .Body => |elems| {
+            if (!top_level) try writer.writeByte('{');
+            for (elems, 0..) |elem, i| {
+                if (i != 0) try writer.writeAll(" ");
+                switch (elem) {
+                    .assign => |a| {
+                        try writer.writeAll(a.label);
+                        try writer.writeAll(" = ");
+                        try printNode(writer, a.value, false);
+                    },
+                    .single => |expr| try printNode(writer, expr.*, false),
+                }
+            }
+            if (!top_level) try writer.writeByte('}');
         },
         .Array => |nodes| {
             try writer.writeByte('[');
@@ -51,6 +61,11 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             try writer.writeAll(prim);
         },
         .Symbol => |symbol| try writer.writeAll(symbol),
+        .QSymbol => |q| {
+            try writer.writeAll(q.qual);
+            try writer.writeByte('.');
+            try writer.writeAll(q.sym);
+        },
         .Lambda => |children| {
             try writer.writeByte('\\');
             try printNode(writer, children[0], false);

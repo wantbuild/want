@@ -1,3 +1,3 @@
-(#def T (#Product))
+T = (#Product)
 
-(#def TestOutcome (#TaggedUnion {pass: Unit, fail: AnyValue}))
+TestOutcome = (#TaggedUnion {pass: Unit, fail: AnyValue})

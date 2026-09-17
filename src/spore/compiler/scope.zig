@@ -54,7 +54,6 @@ pub const MacroIndex = std.StringHashMap(MacroDef);
 pub const Prim = enum {
     eval,
     apply,
-    let,
     _const,
     interact,
     post,
@@ -64,7 +63,6 @@ pub const Prim = enum {
     _proc,
     closure,
 
-    def,
     import,
     main,
     _test,
@@ -110,7 +108,6 @@ pub fn primFromName(name: []const u8) ?Prim {
     const prims = .{
         .{ "eval", Prim.eval },
         .{ "apply", Prim.apply },
-        .{ "let", Prim.let },
         .{ "const", Prim._const },
         .{ "interact", Prim.interact },
         .{ "post", Prim.post },
@@ -119,7 +116,6 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "unwrapAnyValue", Prim.unwrapAnyValue },
         .{ "proc", Prim._proc },
         .{ "closure", Prim.closure },
-        .{ "def", Prim.def },
         .{ "import", Prim.import },
         .{ "main", Prim.main },
         .{ "test", Prim._test },
@@ -201,8 +197,8 @@ pub const Capture = struct {
 };
 
 /// CaptureWalker collects the enclosing-scope variables a lambda's body
-/// references. Names bound by the lambda itself — its parameters, `#let`
-/// bindings inside the body, and inner lambdas' parameters — are not
+/// references. Names bound by the lambda itself — its parameters, the
+/// assignment labels of its own body, and inner lambdas' parameters — are not
 /// captures. Call heads are skipped: they resolve at compile time through the
 /// values/builtins indexes. Nested lambdas are skipped entirely: they are
 /// analyzed when they are compiled. Names that resolve nowhere are left for
@@ -240,7 +236,27 @@ pub const CaptureWalker = struct {
             .SExpr => |children| try self.walkSExpr(children),
             .Tuple => |children| for (children) |c| try self.walkNode(c),
             .Array => |children| for (children) |c| try self.walkNode(c),
-            .Body => |children| for (children) |c| try self.walkNode(c),
+            .Body => |elems| {
+                // Assignment labels bind for the remainder of the body, so
+                // they are not captures; the binding values are walked first,
+                // then the label is marked bound.
+                var added: [MaxParams][]const u8 = undefined;
+                var n_added: usize = 0;
+                for (elems) |elem| switch (elem) {
+                    .assign => |a| {
+                        try self.walkNode(a.value);
+                        if (!self.bound.contains(a.label) and n_added < added.len) {
+                            try self.bound.put(a.label, {});
+                            added[n_added] = a.label;
+                            n_added += 1;
+                        }
+                    },
+                    .single => |expr| try self.walkNode(expr.*),
+                };
+                for (added[0..n_added]) |nm| {
+                    _ = self.bound.remove(nm);
+                }
+            },
             .Table => |table| for (table.rows) |pair| try self.walkNode(pair.right),
             // A nested lambda compiles to its own Proc value; its own body is
             // analyzed (against this scope) when it is compiled.
@@ -260,45 +276,6 @@ pub const CaptureWalker = struct {
         if (children.len == 0) return;
         const prim = resolveHeadPrim(children);
         if (prim) |p| {
-            // A `#let` table binds its keys within its body only: the binding
-            // values are walked first (they see the outer names), then the
-            // keys shadow for the body, then the shadowing is reverted. A
-            // side-effectful `#let x e` binds x into the current scope for the
-            // rest of the enclosing lambda body: its value is walked first,
-            // then x is marked bound and NOT reverted.
-            if (p == .let and children.len == 3) {
-                switch (children[1].parsed) {
-                    .Table => |table| {
-                        for (table.rows) |pair| try self.walkNode(pair.right);
-                        var added: [MaxParams][]const u8 = undefined;
-                        var n_added: usize = 0;
-                        for (table.rows) |pair| {
-                            const nm = switch (pair.left.parsed) {
-                                .Symbol => |s| s,
-                                else => continue,
-                            };
-                            if (self.bound.contains(nm)) continue;
-                            if (n_added >= added.len) break;
-                            try self.bound.put(nm, {});
-                            added[n_added] = nm;
-                            n_added += 1;
-                        }
-                        try self.walkNode(children[2]);
-                        for (added[0..n_added]) |nm| {
-                            _ = self.bound.remove(nm);
-                        }
-                        return;
-                    },
-                    .Symbol => |nm| {
-                        try self.walkNode(children[2]);
-                        if (!self.bound.contains(nm)) {
-                            try self.bound.put(nm, {});
-                        }
-                        return;
-                    },
-                    else => {},
-                }
-            }
             // A `#typed` type expression is not value-compiled; only the
             // value argument is walked.
             if (p == .typed and children.len == 3) {
@@ -377,6 +354,11 @@ fn buildTypeInfo(fields: []const StructLayoutField) anyerror!myccanon.TypeInfo {
 pub fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST) anyerror!myc.DynType {
     return switch (node.parsed) {
         .Symbol => |s| try resolveTypeSym(allocator, io, wo, ro, file_scope, ast_index, s),
+        .QSymbol => blk: {
+            var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+            const name = node.symbolName(&buf) orelse return error.InvalidTypeExpr;
+            break :blk try resolveTypeSym(allocator, io, wo, ro, file_scope, ast_index, name);
+        },
         // A bare `#Bit` (or the zero-argument `#Product`/`#Sum`) in a type
         // position.
         .Prim => |p| switch (primFromName(p) orelse return error.InvalidTypeExpr) {
@@ -459,6 +441,11 @@ pub fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores
             // rebuild the layout from the imported type's posted descriptor.
             return structLayoutFromScope(alloc, io, ro, file_scope, s);
         },
+        .QSymbol => {
+            var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+            const s = node.symbolName(&buf) orelse return null;
+            return structLayoutFromScope(alloc, io, ro, file_scope, s);
+        },
         .SExpr => |children| {
             if (children.len != 2) return null;
             const head = switch (children[0].parsed) {
@@ -525,6 +512,11 @@ pub fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.
             }
             // A symbol imported from a module this compile did not compile:
             // rebuild the layout from the imported type's posted descriptor.
+            return unionLayoutFromScope(alloc, io, ro, file_scope, s);
+        },
+        .QSymbol => {
+            var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+            const s = node.symbolName(&buf) orelse return null;
             return unionLayoutFromScope(alloc, io, ro, file_scope, s);
         },
         .SExpr => |children| {
@@ -830,13 +822,30 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
                         try values.append(allocator, .{ .name = nm, .value = value });
                     }
                 },
-                .Tuple, .Body => |items| {
+                .Tuple => |items| {
                     for (items, 0..) |item, i| {
                         const nm = switch (item.parsed) {
                             .Symbol => |s| s,
                             else => return error.InvalidTypeExpr,
                         };
                         try values.append(allocator, .{ .name = nm, .value = @intCast(i) });
+                    }
+                },
+                // A comma-less `{a b}` parses as a Body of single
+                // expressions, one per variant.
+                .Body => |elems| {
+                    var i: u32 = 0;
+                    for (elems) |elem| {
+                        const item = switch (elem) {
+                            .single => |n| n.*,
+                            .assign => return error.InvalidTypeExpr,
+                        };
+                        const nm = switch (item.parsed) {
+                            .Symbol => |s| s,
+                            else => return error.InvalidTypeExpr,
+                        };
+                        try values.append(allocator, .{ .name = nm, .value = i });
+                        i += 1;
                     }
                 },
                 else => return error.InvalidTypeExpr,
@@ -887,6 +896,10 @@ pub fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro
 /// behavior; a named type alias (e.g. a def'd `Mount`) resolves to its full
 /// type, so a lambda-valued def's Proc carries a real return descriptor.
 pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, macros: *const MacroIndex, ret: ast_mod.AST) anyerror!?myc.DynType {
+    // A qualified name (`ns.NS`) is always a named type: resolve it directly.
+    if (ret.parsed == .QSymbol) {
+        return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, ret) catch null;
+    }
     if (ret.parsed == .Symbol) {
         const s = ret.parsed.Symbol;
         if (std.mem.eql(u8, s, "AnyValue")) return null;
@@ -902,7 +915,7 @@ pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
         expanded = e;
         break :blk e;
     } else ret;
-    if (ty_ast.parsed != .SExpr and ty_ast.parsed != .Symbol) return null;
+    if (ty_ast.parsed != .SExpr and ty_ast.parsed != .Symbol and ty_ast.parsed != .QSymbol) return null;
     return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, ty_ast) catch null;
 }
 
@@ -975,8 +988,8 @@ pub fn paramWidth(annot: ast_mod.AST) ?u16 {
 }
 
 /// Scope is a compile-time symbol table threaded through body compilation.
-/// `#let` introduces a child scope; resolution walks the parent chain so an
-/// inner name shadows an outer one naturally.
+/// A body's assignment labels extend the scope; resolution walks the parent
+/// chain so an inner name shadows an outer one naturally.
 pub const Scope = struct {
     allocator: std.mem.Allocator,
     parent: ?*const Scope,
@@ -1033,18 +1046,15 @@ pub fn isImport(nodes: []const ast_mod.AST) bool {
     };
 }
 
-/// macroDefn validates a `(#macro {params} body)` value and returns the
+/// macroDefn validates a `(#macro (params) body)` value and returns the
 /// extracted definition. The head must already resolve to the macro
-/// primitive. `#macro` requires exactly two arguments; the first must be a
-/// tuple of symbols, the second is the (unexpanded) template body.
+/// primitive. `#macro` requires exactly two arguments; the first must be an
+/// SExpr list of symbols, the second is the (unexpanded) template body.
 pub fn macroDefn(value: ast_mod.AST) anyerror!MacroDef {
     const children = value.parsed.SExpr;
     if (children.len != 3) return error.MacroArity;
-    // The params tuple may parse as a Product (`{a, b, c}`) or, without
-    // commas, a Body (`{elem}`); either way each element must be a symbol.
     const params = switch (children[1].parsed) {
-        .Tuple => |p| p,
-        .Body => |b| b,
+        .SExpr => |p| p,
         else => return error.ExpectedMacroParams,
     };
     for (params) |p| {
@@ -1089,7 +1099,7 @@ pub fn substitute(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: [
         .SExpr => |nodes| .{ .SExpr = try mapSlice(alloc, params, args, nodes) },
         .Tuple => |nodes| .{ .Tuple = try mapSlice(alloc, params, args, nodes) },
         .Array => |nodes| .{ .Array = try mapSlice(alloc, params, args, nodes) },
-        .Body => |nodes| .{ .Body = try mapSlice(alloc, params, args, nodes) },
+        .Body => |elems| .{ .Body = try mapBody(alloc, params, args, elems) },
         .Lambda => |children| .{ .Lambda = try mapLambda(alloc, params, args, children) },
         .Lazy => |children| .{ .Lazy = try mapLazy(alloc, params, args, children) },
         .Table => |table| .{ .Table = .{ .rows = try mapPairs(alloc, params, args, table.rows), .trailing_comma = table.trailing_comma } },
@@ -1101,6 +1111,24 @@ pub fn substitute(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: [
 pub fn mapSlice(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, nodes: []const ast_mod.AST) anyerror![]ast_mod.AST {
     const out = try alloc.alloc(ast_mod.AST, nodes.len);
     for (nodes, 0..) |n, i| out[i] = try substitute(alloc, params, args, n);
+    return out;
+}
+
+/// mapBody deep-copies a Body. Assignment labels are binder positions, so they
+/// are copied verbatim; only binding values and single expressions are
+/// substituted.
+pub fn mapBody(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []const ast_mod.AST, elems: ast_mod.AST.Body) anyerror!ast_mod.AST.Body {
+    const out = try alloc.alloc(ast_mod.AST.BodyElem, elems.len);
+    for (elems, 0..) |elem, i| {
+        out[i] = switch (elem) {
+            .assign => |a| .{ .assign = .{ .label = a.label, .value = try substitute(alloc, params, args, a.value) } },
+            .single => |node| blk: {
+                const boxed = try alloc.create(ast_mod.AST);
+                boxed.* = try substitute(alloc, params, args, node.*);
+                break :blk .{ .single = boxed };
+            },
+        };
+    }
     return out;
 }
 
@@ -1133,7 +1161,16 @@ pub fn freeAST(alloc: std.mem.Allocator, node: ast_mod.AST) void {
         .SExpr => |nodes| freeSlice(alloc, nodes),
         .Tuple => |nodes| freeSlice(alloc, nodes),
         .Array => |nodes| freeSlice(alloc, nodes),
-        .Body => |nodes| freeSlice(alloc, nodes),
+        .Body => |elems| {
+            for (elems) |elem| switch (elem) {
+                .assign => |a| freeAST(alloc, a.value),
+                .single => |expr| {
+                    freeAST(alloc, expr.*);
+                    alloc.destroy(expr);
+                },
+            };
+            alloc.free(elems);
+        },
         .Lambda => |children| freeSlice(alloc, children),
         .Lazy => |children| freeSlice(alloc, children),
         .Table => |table| {

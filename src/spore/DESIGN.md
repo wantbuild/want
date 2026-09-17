@@ -13,7 +13,8 @@ All intrinsics start with `#`
 Below are some examples
 ```spore
 #import
-#def
+#main
+#test
 #list
 #product
 #loop
@@ -30,6 +31,10 @@ a
 abc
 abc123
 ```
+
+A symbol with a single `.` is a qualified symbol (QSymbol), naming a value or type
+exported by an imported module: `bits.b8Add`, `ns.NS`. More than one `.` is
+a parse error.
 
 ### SExpr
 SExpr are used for computation
@@ -113,8 +118,21 @@ Lambdas are used to build procedures and closures
 ```
 
 ### Body
-Body is a set of expressions enclosed in `{}`, without commas.
+Body is a sequence of statements enclosed in `{}`, without commas.
 They are used to create scopes, and to delimit Lambda and Lazy nodes.
+A whole file is also parsed as a Body.
+A statement is either a binding or a single expression:
+```
+{
+  x = 42
+  y = (#add x 1)
+  (#add x y)
+}
+```
+A binding is written `label = expr`; its value may refer to bindings
+earlier in the same Body. The value of a Body is its last single
+expression. Scripts require such a final expression; modules do not.
+At file scope a binding (`x = expr`) defines `x` in the module namespace.
 
 ## Compiler
 The compiler produces modules from either a set of files, or a single in-memory script.
@@ -125,7 +143,12 @@ These AST's are called the root AST nodes for the file.
 A file can have any number of roots.
 When compiling a module (from a set of files), no definition can be defined multiple times across the whole set of files.
 
-At the top level only 4 intrinsics are allowed when compiling a module.
+A module level definition is a top-level assignment. The label is defined
+in the module's namespace and its value may reference earlier assignments,
+definitions, imports, and builtins.
+```spore
+symbol = "string value"
+```
 
 Import a module by path.
 All of the modules public symbols are copied into the current file's scope prefixed with
@@ -135,20 +158,14 @@ e.g. "path/to/mymodule" might produce symbols: `mymodule.aFunction` `mymodule.aC
 (#import "path/to/mymodule")
 ```
 
-Creates a module level definition
-```spore
-(#def symbol "string value")     
-```
-
-creates a definition and makes it visible to importers of this module.
-```spore
-(#pub symbol "public export3ed string")     
-```
-
 Mark the entrypoint for the module, not all modules need to have entrypoints.
 ```spore
-// equivalent to #pub where the symbol is the empty string.
 (#main \{} String {"hello world"})    
 ```
 
-When compiling a script, the last non-newline, non-comment AST in the script will be implicitly wrapped in `(#main <expr>)`.  Using a main in script mode is not allowed.
+Register a test. The runner runs every `test/` symbol in the namespace.
+```spore
+(#test "name" \{} Unit {0})
+```
+
+When compiling a script, its last expression is the script's result.

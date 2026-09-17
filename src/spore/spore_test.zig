@@ -17,8 +17,8 @@ test "builder builds a simple multi-file module" {
     // Build a wantfs.Root containing the sources.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a.sp", 0o100644, "(#def Symbol1 \"hello from a.sp\")\n");
-    try w.putFile(io, "b.sp", 0o100644, "(#def Symbol2 \"hello from b.sp\")\n");
+    try w.putFile(io, "a.sp", 0o100644, "Symbol1 = \"hello from a.sp\"\n");
+    try w.putFile(io, "b.sp", 0o100644, "Symbol2 = \"hello from b.sp\"\n");
     const root = try w.flush(io);
 
     // Set up the Builder backed by that Root.
@@ -44,7 +44,7 @@ test "JSONSource resolves stdlib packages" {
     try std.testing.expectEqual(@as(usize, 2), bits.len);
     try std.testing.expectEqualStrings("bits.sp", bits[0].name);
     try std.testing.expectEqualStrings(
-        "(#def B8 (#Array #Bit 8))\n(#def B16 (#Array #Bit 16))\n(#def B32 (#Array #Bit 32))\n(#def B64 (#Array #Bit 64))\n",
+        "B8  = (#Array #Bit 8)\nB16 = (#Array #Bit 16)\nB32 = (#Array #Bit 32)\nB64 = (#Array #Bit 64)\n",
         bits[0].contents,
     );
     try std.testing.expectEqualStrings("bits_test.sp", bits[1].name);
@@ -74,7 +74,7 @@ test "builder resolves imports and references alias definitions" {
     // main.sp imports the stdlib "bits" package and aliases one of its symbols.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "main.sp", 0o100644, "(#import \"bits\")\n(#def B8 bits.B8)\n(#def Alias bits.B16)\n");
+    try w.putFile(io, "main.sp", 0o100644, "(#import \"bits\")\nB8 = bits.B8\nAlias = bits.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -123,7 +123,7 @@ test "lambda body calls an imported ns.get without a local alias" {
     // file scope's imported `ns.get` entry.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "main.sp", 0o100644, "(#import \"ns\")\n(#def lookup \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n})\n");
+    try w.putFile(io, "main.sp", 0o100644, "(#import \"ns\")\nlookup = \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -146,8 +146,8 @@ test "builder rejects import cycles" {
 
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a.sp", 0o100644, "(#import \"b.sp\")\n(#def A 1)\n");
-    try w.putFile(io, "b.sp", 0o100644, "(#import \"a.sp\")\n(#def B 2)\n");
+    try w.putFile(io, "a.sp", 0o100644, "(#import \"b.sp\")\nA = 1\n");
+    try w.putFile(io, "b.sp", 0o100644, "(#import \"a.sp\")\nB = 2\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -174,11 +174,11 @@ test "imported type alias resolves in a type position" {
     // resolve leaves x untyped and records an "undefined symbol" diag.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a/a.sp", 0o100644, "(#def SomeType (#Product B32))\n");
+    try w.putFile(io, "a/a.sp", 0o100644, "SomeType = (#Product B32)\n");
     try w.putFile(io, "b/b.sp", 0o100644, "(#import \"a\")\n" ++
-        "(#def Use (#List a.SomeType))\n" ++
-        "(#def MountSrc (#Sum { snapshot: a.SomeType, output: Unit }))\n" ++
-        "(#def f \\{x: a.SomeType} B32 {(x 0)})\n");
+        "Use = (#List a.SomeType)\n" ++
+        "MountSrc = (#Sum { snapshot: a.SomeType, output: Unit })\n" ++
+        "f = \\{x: a.SomeType} B32 {(x 0)}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -207,12 +207,12 @@ test "cross-package typed product compiles cleanly" {
     // descriptor's base + mark) must not integer-overflow.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a/a.sp", 0o100644, "(#def FS (#Product))\n" ++
-        "(#def MountSrc (#Sum {procfs: Unit, sysfs: Unit, fs: FS}))\n" ++
-        "(#def Mount (#Struct {dst: String, src: MountSrc}))\n" ++
-        "(#def CSpec (#Struct {init: FS, args: (#List String), env: (#List String), wd: String, mounts: (#List Mount)}))\n");
+    try w.putFile(io, "a/a.sp", 0o100644, "FS = (#Product)\n" ++
+        "MountSrc = (#Sum {procfs: Unit, sysfs: Unit, fs: FS})\n" ++
+        "Mount = (#Struct {dst: String, src: MountSrc})\n" ++
+        "CSpec = (#Struct {init: FS, args: (#List String), env: (#List String), wd: String, mounts: (#List Mount)})\n");
     try w.putFile(io, "b/b.sp", 0o100644, "(#import \"a\")\n" ++
-        "(#def rootfs \\{img: a.FS} a.CSpec {\n" ++
+        "rootfs = \\{img: a.FS} a.CSpec {\n" ++
         "    {\n" ++
         "        init   : img,\n" ++
         "        args   : [\"umoci\"],\n" ++
@@ -220,7 +220,7 @@ test "cross-package typed product compiles cleanly" {
         "        wd     : \"/\",\n" ++
         "        mounts : [],\n" ++
         "    }\n" ++
-        "})\n");
+        "}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -254,7 +254,7 @@ test "build_test includes _test.sp sources" {
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.startFile(io, "lib", 0o040000);
-    try w.putFile(io, "lib/a.sp", 0o100644, "(#def X 1)\n");
+    try w.putFile(io, "lib/a.sp", 0o100644, "X = 1\n");
     try w.putFile(io, "lib/a_test.sp", 0o100644, "(#test \"a\" \\{} Unit {42})\n");
     const root = try w.flush(io);
 
@@ -292,7 +292,7 @@ test "builder evalScript evaluates the last expression" {
     var builder = spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "(#def f \\{} B8 {7})\n(f)\n");
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "f = \\{} B8 {7}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 7), v);
 }
 
@@ -307,7 +307,7 @@ test "builder evalScript resolves stdlib imports" {
     var builder = spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "(#import \"bits\")\n(#def f \\{} bits.B8 {9})\n(f)\n");
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "(#import \"bits\")\nf = \\{} bits.B8 {9}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 9), v);
 }
 

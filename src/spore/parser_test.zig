@@ -38,16 +38,18 @@ test "parser table" {
         .{ .source = "()", .expected = .{ .tag = .SExpr } },
         .{ .source = "\n\n", .expected = .{ .tag = .Newline } },
         .{ .source = "// note\n", .expected = .{ .tag = .Comment } },
-        .{ .source = "{}", .expected = .{ .tag = .Body } },
+        .{ .source = "{}", .expected = .{ .tag = .Tuple } },
         .{ .source = "{a, b}", .expected = .{ .tag = .Tuple } },
         .{ .source = "{a b}", .expected = .{ .tag = .Body } },
+        .{ .source = "{x = 1 x}", .expected = .{ .tag = .Body } },
         .{ .source = "{key: value}", .expected = .{ .tag = .Table } },
         .{ .source = "[]", .expected = .{ .tag = .Array } },
         .{ .source = "\\{a: B32, b: B32} B32 {(bits.addB32 a b)}", .expected = .{ .tag = .Lambda } },
         .{ .source = "\\{} Unit {}", .expected = .{ .tag = .Lambda } },
         .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .CID } },
         .{ .source = "42", .expected = .{ .tag = .Number } },
-        .{ .source = "alpha.beta", .expected = .{ .tag = .Symbol } },
+        .{ .source = "alpha.beta", .expected = .{ .tag = .QSymbol } },
+        .{ .source = "alpha.beta.gamma", .expected = .{ .err = error.InvalidQSymbol } },
         .{ .source = "alpha_1", .expected = .{ .tag = .Symbol } },
     };
 
@@ -65,31 +67,40 @@ test "parser table" {
             .root_count => |expected_count| {
                 const ast = try parsed;
 
-                switch (ast.parsed) {
-                    .SExpr => |nodes| try std.testing.expectEqual(expected_count, nodes.len),
-                    else => return error.ExpectedSExpr,
-                }
+                const elems = switch (ast.parsed) {
+                    .Body => |b| b,
+                    else => return error.ExpectedBody,
+                };
+                try std.testing.expectEqual(expected_count, elems.len);
             },
             .tag => |expected_tag| {
                 const ast = try parsed;
 
-                const nodes = switch (ast.parsed) {
-                    .SExpr => |n| n,
-                    else => return error.ExpectedSExpr,
+                const elems = switch (ast.parsed) {
+                    .Body => |b| b,
+                    else => return error.ExpectedBody,
                 };
-                try std.testing.expectEqual(@as(usize, 1), nodes.len);
-                try std.testing.expectEqual(expected_tag, std.meta.activeTag(nodes[0].parsed));
+                try std.testing.expectEqual(@as(usize, 1), elems.len);
+                const node = switch (elems[0]) {
+                    .single => |n| n.*,
+                    .assign => return error.ExpectedSingle,
+                };
+                try std.testing.expectEqual(expected_tag, std.meta.activeTag(node.parsed));
             },
             .string => |expected_string| {
                 const ast = try parsed;
 
-                const nodes = switch (ast.parsed) {
-                    .SExpr => |n| n,
-                    else => return error.ExpectedSExpr,
+                const elems = switch (ast.parsed) {
+                    .Body => |b| b,
+                    else => return error.ExpectedBody,
                 };
 
-                try std.testing.expectEqual(@as(usize, 1), nodes.len);
-                switch (nodes[0].parsed) {
+                try std.testing.expectEqual(@as(usize, 1), elems.len);
+                const node = switch (elems[0]) {
+                    .single => |n| n.*,
+                    .assign => return error.ExpectedSingle,
+                };
+                switch (node.parsed) {
                     .String => |actual_string| try std.testing.expectEqualStrings(expected_string, actual_string),
                     else => return error.ExpectedString,
                 }
@@ -129,12 +140,12 @@ test "parser recovers a bad value between two valid ones" {
 
     // Both valid siblings must still have been parsed.
     switch (ast.parsed) {
-        .SExpr => |nodes| {
-            try std.testing.expectEqual(@as(usize, 2), nodes.len);
-            try std.testing.expectEqual(.Symbol, std.meta.activeTag(nodes[0].parsed));
-            try std.testing.expectEqual(.Symbol, std.meta.activeTag(nodes[1].parsed));
+        .Body => |elems| {
+            try std.testing.expectEqual(@as(usize, 2), elems.len);
+            try std.testing.expectEqual(.Symbol, std.meta.activeTag(elems[0].single.parsed));
+            try std.testing.expectEqual(.Symbol, std.meta.activeTag(elems[1].single.parsed));
         },
-        else => return error.ExpectedSExpr,
+        else => return error.ExpectedBody,
     }
 }
 
@@ -149,14 +160,14 @@ test "parser recovers inside a product" {
 
     try std.testing.expectEqual(@as(usize, 1), diags.count());
     switch (ast.parsed) {
-        .SExpr => |root| {
+        .Body => |elems| {
             // The bad `@0` is dropped, but `a` and `b` survive.
-            try std.testing.expectEqual(@as(usize, 1), root.len);
-            const prod = &root[0];
+            try std.testing.expectEqual(@as(usize, 1), elems.len);
+            const prod = elems[0].single;
             try std.testing.expectEqual(.Tuple, std.meta.activeTag(prod.parsed));
             try std.testing.expectEqual(@as(usize, 2), prod.parsed.Tuple.len);
         },
-        else => return error.ExpectedSExpr,
+        else => return error.ExpectedBody,
     }
 }
 

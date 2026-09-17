@@ -9,6 +9,7 @@ pub const ParseError = std.mem.Allocator.Error || error{
     UnexpectedToken,
     ExpectedSymbol,
     InvalidSymbol,
+    InvalidQSymbol,
     ExpectedPrim,
     ExpectedString,
     ExpectedLambda,
@@ -43,28 +44,31 @@ pub const Parser = struct {
         self.allocator.deinit();
     }
 
-    /// parseStr parses `source` into an AST. Multiple independent errors are
-    /// collected into `diags`; the parse is not aborted by the first one, so
-    /// a single file can yield several diagnostics. Only genuine failures that
-    /// prevent further parsing (OOM) are returned as an error.
+    /// parseStr parses `source` into a Body AST: a file is a sequence of
+    /// statements, each either an assignment (`label = expr`) or a single
+    /// expression. Blank-line Newline nodes and Comment nodes are kept as
+    /// single statements so the AST can round-trip. Multiple independent
+    /// errors are collected into `diags`; the parse is not aborted by the
+    /// first one, so a single file can yield several diagnostics. Only
+    /// genuine failures that prevent further parsing (OOM) are returned.
     pub fn parseStr(self: *Self, source: []const u8, diags: *Diagnostics) ParseError!ast.AST {
         var index: usize = 0;
-        return self.parseSExpr(source, &index, diags);
+        return self.parseFileBody(source, &index, diags);
     }
 
-    fn parseSExpr(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
+    fn parseFileBody(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
-        var nodes = std.ArrayList(ast.AST).empty;
-        defer nodes.deinit(self.gpa());
+        var elems = std.ArrayList(ast.AST.BodyElem).empty;
+        defer elems.deinit(self.gpa());
         while (index.* < source.len) {
             self.skipHorizontalWhitespace(source, index);
             const pos = index.*;
             if (self.parseNewline(source, index)) {
-                try nodes.append(self.gpa(), .{
+                try elems.append(self.gpa(), .{ .single = try self.singleNode(.{
                     .beg = @as(u32, @intCast(pos)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .Newline,
-                });
+                }) });
                 continue;
             }
             self.skipWhitespace(source, index);
@@ -74,32 +78,55 @@ pub const Parser = struct {
             // comment and the next comment does not strand the parser on the
             // `//` (the comment itself consumes its trailing newline).
             if (self.parseComment(source, index)) |comment_text| {
-                try nodes.append(self.gpa(), .{
+                try elems.append(self.gpa(), .{ .single = try self.singleNode(.{
                     .beg = @as(u32, @intCast(pos)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .{ .Comment = comment_text },
-                });
+                }) });
                 continue;
             }
 
-            const value = self.parseValue(source, index, diags);
-            if (value) |node| {
-                try nodes.append(self.gpa(), node);
-            } else |err| {
+            const elem = self.parseBodyElem(source, index, diags) catch |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
                 self.resync(source, index);
                 if (index.* <= item_beg) break;
-            }
+                continue;
+            };
+            try elems.append(self.gpa(), elem);
             self.skipHorizontalWhitespace(source, index);
             _ = self.consumeIf(source, index, ',');
         }
 
-        const owned = try nodes.toOwnedSlice(self.gpa());
+        const owned = try elems.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .parsed = .{ .SExpr = owned },
+            .parsed = .{ .Body = owned },
         };
+    }
+
+    /// singleNode boxes an AST as a Body `single` statement.
+    fn singleNode(self: *Self, node: ast.AST) ParseError!*ast.AST {
+        const boxed = try self.gpa().create(ast.AST);
+        boxed.* = node;
+        return boxed;
+    }
+
+    /// parseBodyElem parses one Body statement: an assignment when a symbol
+    /// is followed by `=`, otherwise a single expression.
+    fn parseBodyElem(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.BodyElem {
+        const value = try self.parseValue(source, index, diags);
+        if (value.parsed == .Symbol) {
+            const save = index.*;
+            self.skipWhitespace(source, index);
+            if (self.consumeIf(source, index, '=')) {
+                self.skipWhitespace(source, index);
+                const bound = try self.parseValue(source, index, diags);
+                return .{ .assign = .{ .label = value.parsed.Symbol, .value = bound } };
+            }
+            index.* = save;
+        }
+        return .{ .single = try self.singleNode(value) };
     }
 
     fn parseValue(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
@@ -170,6 +197,17 @@ pub const Parser = struct {
             };
         }
         const symbol = try self.parseSymbol(source, index, diags);
+        if (std.mem.indexOfScalar(u8, symbol, '.')) |dot| {
+            // A qualified symbol has exactly one dot: `qual.sym`.
+            if (std.mem.indexOfScalarPos(u8, symbol, dot + 1, '.') != null) {
+                return error.InvalidQSymbol;
+            }
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .QSymbol = .{ .qual = symbol[0..dot], .sym = symbol[dot + 1 ..] } },
+            };
+        }
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -288,18 +326,18 @@ pub const Parser = struct {
         };
     }
 
-    /// parseBody parses a `{expr...}` Body node: a sequence of expressions
-    /// separated only by whitespace. Unlike a Product (tuple), a Body has no
-    /// commas.
+    /// parseBody parses a `{stmt...}` Body node: a sequence of statements
+    /// (assignments and single expressions) separated only by whitespace.
+    /// Unlike a Product (tuple), a Body has no commas.
     fn parseBody(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
         try self.expectChar(source, index, '{');
 
-        var nodes = std.ArrayList(ast.AST).empty;
-        defer nodes.deinit(self.gpa());
+        var elems = std.ArrayList(ast.AST.BodyElem).empty;
+        defer elems.deinit(self.gpa());
         self.skipWhitespace(source, index);
         if (self.consumeIf(source, index, '}')) {
-            const empty = try self.gpa().alloc(ast.AST, 0);
+            const empty = try self.gpa().alloc(ast.AST.BodyElem, 0);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
@@ -309,14 +347,16 @@ pub const Parser = struct {
 
         while (true) {
             const item_beg = index.*;
-            const value = self.parseValue(source, index, diags);
-            if (value) |node| {
-                try nodes.append(self.gpa(), node);
-            } else |err| {
+            const elem = self.parseBodyElem(source, index, diags) catch |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
                 self.resync(source, index);
                 if (index.* <= item_beg) break;
-            }
+                self.skipWhitespace(source, index);
+                if (self.consumeIf(source, index, ',')) return error.UnexpectedCommaInBody;
+                if (self.consumeIf(source, index, '}')) break;
+                continue;
+            };
+            try elems.append(self.gpa(), elem);
             self.skipWhitespace(source, index);
 
             // A Body has no commas; a top-level comma would make it a Product.
@@ -325,7 +365,7 @@ pub const Parser = struct {
             if (self.consumeIf(source, index, '}')) break;
         }
 
-        const owned = try nodes.toOwnedSlice(self.gpa());
+        const owned = try elems.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
@@ -619,6 +659,7 @@ pub const Parser = struct {
             error.UnexpectedToken => "unexpected token",
             error.ExpectedSymbol => "expected a symbol",
             error.InvalidSymbol => "invalid symbol",
+            error.InvalidQSymbol => "a qualified symbol may contain at most one '.'",
             error.ExpectedPrim => "expected a primitive",
             error.InvalidCidLength => "invalid cid: expected 64 hex digits",
             error.InvalidCid => "invalid cid",
@@ -660,14 +701,16 @@ pub const Parser = struct {
 };
 
 /// braceKind classifies a `{`-delimited literal by its top-level content: a
-/// `:` at depth 0 makes a Table, a `,` at depth 0 makes a Product (tuple),
-/// and neither makes a Body.
+/// `:` at depth 0 makes a Table, a `,` at depth 0 makes a Product (tuple), an
+/// immediately-closed `{}` makes an empty Product, and any other content
+/// makes a Body.
 const BraceKind = enum { table, product, body };
 
 fn braceKind(source: []const u8, brace_index: usize) BraceKind {
     var i = brace_index + 1;
     var depth: usize = 0;
     var in_string = false;
+    var saw_content = false;
 
     while (i < source.len) : (i += 1) {
         const ch = source[i];
@@ -686,11 +729,19 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
         }
 
         switch (ch) {
-            '"' => in_string = true,
-            '{', '[', '(' => depth += 1,
+            '"' => {
+                in_string = true;
+                saw_content = true;
+            },
+            '{', '[', '(' => {
+                depth += 1;
+                saw_content = true;
+            },
             '}', ']', ')' => {
                 if (depth == 0) {
-                    return .body;
+                    // An immediately-closed brace is the empty Product; any
+                    // content makes it a Body.
+                    return if (saw_content) .body else .product;
                 }
                 depth -= 1;
             },
@@ -698,13 +749,16 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
                 if (depth == 0) {
                     return .table;
                 }
+                saw_content = true;
             },
             ',' => {
                 if (depth == 0) {
                     return .product;
                 }
+                saw_content = true;
             },
-            else => {},
+            ' ', '\t', '\r', '\n' => {},
+            else => saw_content = true,
         }
     }
 
@@ -713,7 +767,7 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
 
 fn isDelimiter(ch: u8) bool {
     return switch (ch) {
-        ' ', '\t', '\n', '\r', ',', '{', '}', '[', ']', '(', ')', ':' => true,
+        ' ', '\t', '\n', '\r', ',', '{', '}', '[', ']', '(', ')', ':', '=' => true,
         else => false,
     };
 }

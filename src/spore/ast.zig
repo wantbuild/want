@@ -11,6 +11,7 @@ pub const AST = struct {
         CID,
         Prim,
         Symbol,
+        QSymbol,
         String,
         Number,
         Lambda,
@@ -30,6 +31,7 @@ pub const AST = struct {
         CID: CID,
         Prim: Prim,
         Symbol: Symbol,
+        QSymbol: QSymbol,
         String: String,
         Number: Number,
         Lambda: Lambda,
@@ -44,6 +46,28 @@ pub const AST = struct {
     pub const Symbol = []const u8;
     pub const String = []const u8;
     pub const Number = []const u8;
+
+    /// QSymbol is a qualified symbol `qual.sym`: `qual` is the part before the
+    /// single dot and `sym` is the part after it. A qualified symbol names a
+    /// value or type exported by an imported module.
+    pub const QSymbol = struct {
+        qual: Symbol,
+        sym: Symbol,
+    };
+
+    /// The size of the buffer symbolName joins a QSymbol's `qual.sym` into.
+    pub const symbol_name_buf_len = 1024;
+
+    /// symbolName returns the name a Symbol or QSymbol node denotes. A
+    /// QSymbol's joined `qual.sym` form is written into `buf`, which must
+    /// outlive the returned slice. Returns null for any other node.
+    pub fn symbolName(self: AST, buf: []u8) ?[]const u8 {
+        return switch (self.parsed) {
+            .Symbol => |s| s,
+            .QSymbol => |q| std.fmt.bufPrint(buf, "{s}.{s}", .{ q.qual, q.sym }) catch null,
+            else => null,
+        };
+    }
 
     /// CID is a content address literal `@<64 hex digits>`: a raw 256-bit
     /// hash. It is not itself a reference; in a `(Ref T)` position it coerces
@@ -62,10 +86,25 @@ pub const AST = struct {
         trailing_comma: bool,
     };
 
-    /// Body is a `{expr...}` node: a sequence of expressions without commas,
-    /// used for a Lambda's body. The expressions are evaluated in order and
-    /// the last one is the result.
-    pub const Body = []const AST;
+    /// Body is a sequence of statements: `{stmt...}` inside braces, or a
+    /// whole file when parsed as a Body. Statements are evaluated in order.
+    /// A statement is either a binding (`label = expr`) or a single
+    /// expression. The body's value is its last single expression.
+    pub const Body = []const BodyElem;
+
+    /// BodyElem is one statement of a Body: an assignment binding or a
+    /// single expression.
+    pub const BodyElem = union(enum(u2)) {
+        assign: Assign,
+        single: *AST,
+    };
+
+    /// Assign is a `label = expr` binding statement. Its value sees the
+    /// bindings earlier in the same Body.
+    pub const Assign = struct {
+        label: Symbol,
+        value: AST,
+    };
 
     /// Lambda is a `\args ret body` node holding exactly three child nodes:
     /// the arguments table, the return type expression, and the body Body.

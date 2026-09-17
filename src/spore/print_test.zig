@@ -9,6 +9,7 @@ test "parse/print roundtrip table" {
     const cases = [_][]const u8{
         "",
         "alpha",
+        "alpha.beta",
         "42",
         "\"hello\"",
         "#eval",
@@ -22,6 +23,7 @@ test "parse/print roundtrip table" {
         "{}",
         "{a b}",
         "{a, b}",
+        "{x = 1 y = 2 (f x y)}",
         "{key: value}",
         "()",
         "\\{} Unit {}",
