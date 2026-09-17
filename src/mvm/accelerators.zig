@@ -3,12 +3,17 @@ const myc = @import("mycelium");
 const stores = @import("stores");
 const vm = @import("vm_typechecker.zig");
 
-const Node = myc.ProgBuilder.Node;
+const Node = myc.Builder.Node;
 
-/// Builder is the fixed-size builder used to construct accelerator programs.
-/// A large comptime array is expensive to mutate, so this is far smaller than
-/// the runtime max-size ProgBuilder.
-const Builder = myc.Builder(4096);
+/// Builder is the non-generic program builder; accelerator programs are small,
+/// so each is assembled into a stack-backed FixedBufferAllocator rather than a
+/// heap allocation.
+const Builder = myc.Builder;
+
+/// accel_buffer_size bounds an accelerator's instruction buffer plus its
+/// serialized blob; the full adder is the largest program and fits well within
+/// it.
+const accel_buffer_size = 32 * 1024;
 const CNode = Builder.Node;
 
 /// AccelFn is the native Zig implementation backing an accelerator. It takes
@@ -31,7 +36,9 @@ pub const Accel = struct {
 /// just MUX(DATA, INPUT) — the input Product[Bit,Bit] is equivalent to
 /// Array[Bit,2], the MUX selector.
 fn buildBitOp(io: std.Io, wo: stores.WO, table: u4) !myc.AnyProg {
-    var b = Builder.init(undefined);
+    var buf: [accel_buffer_size]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = Builder.init(fba.allocator());
     defer b.deinit();
     const in = try b.input();
     const data = try b.data();
@@ -87,7 +94,9 @@ fn buildBytes(b: *Builder, z: CNode, o: CNode, v: u64, bits: u6) !CNode {
 /// runtime; comptime callers pass `stores.Null.wo()`, which hashes but discards.
 pub fn buildFullAdder(io_arg: std.Io, wo: stores.WO) !myc.AnyProg {
     @setEvalBranchQuota(10_000_000);
-    var b = Builder.init(undefined);
+    var buf: [accel_buffer_size]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = Builder.init(fba.allocator());
     defer b.deinit();
 
     const in = try b.input(); // Product[Array[Bit,32], Array[Bit,32]]

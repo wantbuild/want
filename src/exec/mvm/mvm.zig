@@ -264,7 +264,7 @@ test "mvm.apply Task marshals and unmarshals" {
     const ns = try zigcelium.marshal([]NSEntry, std.testing.io, store.wo(), entries[0..]);
 
     // Build a Proc value referencing an (empty) program.
-    var builder = myc.ProgBuilder.init(alloc);
+    var builder = myc.Builder.init(alloc);
     defer builder.deinit();
     // The prog data must be well-formed: a posted Opaque descriptor and a
     // posted (empty) value blob — no zero CIDs.
@@ -317,7 +317,7 @@ test "mvm.apply interact spawns and awaits a sys task" {
     };
     const data_av = try myc.AnyValue.init(DataT, io, rw.wo(), data_v);
 
-    var b = myc.ProgBuilder.init(alloc);
+    var b = myc.Builder.init(alloc);
     defer b.deinit();
     const data = try b.data();
     const z = try b.indexConst(0);
@@ -393,7 +393,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     } };
     const data_av = try myc.AnyValue.init(@TypeOf(data_v), io, rw.wo(), data_v);
 
-    var b = myc.ProgBuilder.init(alloc);
+    var b = myc.Builder.init(alloc);
     defer b.deinit();
     const data = try b.data();
     const z = try b.indexConst(0);

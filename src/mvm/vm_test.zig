@@ -123,7 +123,7 @@ fn emptyAv(wo: stores.WO) !myc.AnyValue {
 }
 
 fn createTestProg(mem: *stores.Mem, alloc: std.mem.Allocator) !myc.AnyProg {
-    var builder = myc.ProgBuilder.init(alloc);
+    var builder = myc.Builder.init(alloc);
     defer builder.deinit();
 
     const data = try emptyAv(mem.rw().wo());
@@ -170,7 +170,7 @@ fn testEvalIdentity() !void {
     const ro = mem.rw().ro();
     const wo = mem.rw().wo();
 
-    var builder = myc.ProgBuilder.init(allocator);
+    var builder = myc.Builder.init(allocator);
     defer builder.deinit();
 
     const input_idx = try builder.input();
@@ -199,7 +199,7 @@ fn testEvalEmptyProduct() !void {
     // is itself the empty Product (Lazy[Product[]]).
     {
         const data = try myc.AnyValue.init(P, std.testing.io, r.mem.wo(), value);
-        var b = myc.ProgBuilder.init(std.testing.allocator);
+        var b = myc.Builder.init(std.testing.allocator);
         defer b.deinit();
         const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
@@ -211,7 +211,7 @@ fn testEvalEmptyProduct() !void {
     // Same but the program has a DATA node, exercising the evaluator.
     {
         const data = try myc.AnyValue.init(P, std.testing.io, r.mem.wo(), value);
-        var b = myc.ProgBuilder.init(std.testing.allocator);
+        var b = myc.Builder.init(std.testing.allocator);
         defer b.deinit();
         _ = try b.data();
         const prog = try b.flush(std.testing.io, r.mem.wo(), data);
@@ -229,7 +229,7 @@ fn testRoot() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     _ = try b.root();
     const data = try emptyAv(r.mem.wo());
@@ -244,7 +244,7 @@ fn testSelf() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     _ = try b.selfNode();
     const data = try emptyAv(r.mem.wo());
@@ -267,7 +267,7 @@ fn testRecursion() !void {
     const data_v: myc.Product(&.{myc.Array(myc.Bit, 8)}) = .{ .data = .{ .@"0" = 0 } };
     const data_av = try myc.AnyValue.init(@TypeOf(data_v), std.testing.io, r.mem.wo(), data_v);
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input(); // u8 n
     const data = try b.data();
@@ -292,7 +292,7 @@ fn testUncraft() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     _ = try b.uncraft(in);
@@ -309,7 +309,7 @@ fn testUncraftList() !void {
 
     // UNCRAFT of List[T] is Product[Ref[Array[T, n]], B32]; FIELD 1 is the
     // list's current length.
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const un = try b.uncraft(in);
@@ -330,7 +330,7 @@ fn testFieldInactiveSum() !void {
     // FIELDing a Sum returns only the requested case's payload. Reading the
     // inactive case yields a zero-filled value of that case's type (defined),
     // never the whole sum.
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -351,7 +351,7 @@ fn testUnite() !void {
     // Build a oneof: `c0` is defined iff gate=1, `c1` iff gate=0.
     // UNITE should yield the single defined operand. UNITE takes two
     // operands directly, no concat into a Product is involved.
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input(); // u16 value
     const gate = try b.data(); // u1 gate
@@ -369,7 +369,7 @@ fn testUniteOther() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const gate = try b.data();
@@ -387,7 +387,7 @@ fn testEq() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -403,7 +403,7 @@ fn testEqNot() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -427,7 +427,7 @@ fn testPostLoad() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const p = try b.postRef(in);
@@ -443,7 +443,7 @@ fn testMux() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const sel = try b.data();
@@ -460,7 +460,7 @@ fn testCraft() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -478,7 +478,7 @@ fn testConcat() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -502,7 +502,7 @@ fn testSlot() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -519,7 +519,7 @@ fn testField() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -537,7 +537,7 @@ fn testCond() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -553,7 +553,7 @@ fn testCondNot() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -569,7 +569,7 @@ fn testListSlot() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -586,7 +586,7 @@ fn testListAppend() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -603,7 +603,7 @@ fn testListConcat() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     _ = try b.listConcat(in);
@@ -622,7 +622,7 @@ fn testSection() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const beg = try b.indexConst(1);
@@ -641,7 +641,7 @@ fn testListSection() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const beg = try b.indexConst(1);
@@ -660,7 +660,7 @@ fn testArraySlice() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -678,7 +678,7 @@ fn testListSlice() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -695,7 +695,7 @@ fn testSetSlot() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -713,7 +713,7 @@ fn testSetField() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -734,7 +734,7 @@ fn testIndexConst() !void {
 
     // A size literal evaluates to a Size (Array[Bit, 32]): the payload
     // zero-extended to 32 bits, low bits first.
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     _ = try b.indexConst(7);
     const data = try emptyAv(r.mem.wo());
@@ -748,7 +748,7 @@ fn testIndexConst() !void {
 
     // A 28-bit+ constant falls back to the least-significant-first CONCAT
     // chain of 4-bit literals: 0x12345678 loads back as a u32.
-    var b2 = myc.ProgBuilder.init(std.testing.allocator);
+    var b2 = myc.Builder.init(std.testing.allocator);
     defer b2.deinit();
     _ = try b2.indexConst(0x12345678);
     const prog2 = try b2.flush(std.testing.io, r.mem.wo(), data);
@@ -768,7 +768,7 @@ fn testLiterals() !void {
     // A BITARRAY_LITERAL evaluates to an Array[Bit, n] holding its low n
     // bits, element i at payload bit i (little-endian).
     {
-        var b = myc.ProgBuilder.init(std.testing.allocator);
+        var b = myc.Builder.init(std.testing.allocator);
         defer b.deinit();
         _ = try b.bitArray(4, 0b0110);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
@@ -780,7 +780,7 @@ fn testLiterals() !void {
 
     // Only the sentinel bit: an empty Array[Bit, 0].
     {
-        var b = myc.ProgBuilder.init(std.testing.allocator);
+        var b = myc.Builder.init(std.testing.allocator);
         defer b.deinit();
         _ = try b.bitArray(0, 0);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
@@ -795,7 +795,7 @@ fn testLiterals() !void {
 
     // The all-zero payload encodes Array[Bit, 28] holding 0.
     {
-        var b = myc.ProgBuilder.init(std.testing.allocator);
+        var b = myc.Builder.init(std.testing.allocator);
         defer b.deinit();
         _ = try b.bitArray(28, 0);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
@@ -812,7 +812,7 @@ fn testLiterals() !void {
     // A SIZE_LITERAL evaluates to a 32-bit Size holding the payload
     // zero-extended.
     {
-        var b = myc.ProgBuilder.init(std.testing.allocator);
+        var b = myc.Builder.init(std.testing.allocator);
         defer b.deinit();
         _ = try b.sizeConst(0xABC);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
@@ -824,7 +824,7 @@ fn testLiterals() !void {
     // SIZE_TYPE evaluates to the type of a Size: the ArrayType Array[Bit,
     // 32] descriptor, typed by Type2.Array.
     {
-        var b = myc.ProgBuilder.init(std.testing.allocator);
+        var b = myc.Builder.init(std.testing.allocator);
         defer b.deinit();
         _ = try b.sizeType();
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
@@ -860,7 +860,7 @@ fn testInteract() !void {
 
     // Program: data = Product[Port, u8]; result = ASK(field(data, 0),
     // field(data, 1)).
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const data = try b.data();
     const z = try b.indexConst(0);
@@ -890,12 +890,12 @@ fn testProc() !void {
     defer r.deinit();
 
     // Empty target program referenced by the proc value.
-    var inner = myc.ProgBuilder.init(std.testing.allocator);
+    var inner = myc.Builder.init(std.testing.allocator);
     defer inner.deinit();
     const inner_data = try emptyAv(r.mem.wo());
     const inner_prog = try inner.flush(std.testing.io, r.mem.wo(), inner_data);
 
-    var b = myc.ProgBuilder.init(std.testing.allocator);
+    var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
@@ -933,7 +933,7 @@ test "debug analyze types for uncraft_list prog" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    var b = myc.ProgBuilder.init(allocator);
+    var b = myc.Builder.init(allocator);
     defer b.deinit();
     const inp = try b.input();
     const un = try b.uncraft(inp);

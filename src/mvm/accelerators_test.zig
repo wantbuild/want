@@ -63,7 +63,7 @@ test "zero and one ops" {
     defer v.deinit();
 
     {
-        var b = myc.ProgBuilder.init(allocator);
+        var b = myc.Builder.init(allocator);
         defer b.deinit();
         _ = try b.zero();
         const data = try emptyAv(mem.wo());
@@ -75,7 +75,7 @@ test "zero and one ops" {
         try std.testing.expectEqual(want.ref.cid, res.ref.cid);
     }
     {
-        var b = myc.ProgBuilder.init(allocator);
+        var b = myc.Builder.init(allocator);
         defer b.deinit();
         _ = try b.one();
         const data = try emptyAv(mem.wo());
@@ -101,7 +101,7 @@ test "bit-op mux logic interprets correctly" {
     const DataT = myc.Array(myc.Bit, 4);
     const data_av = try myc.AnyValue.init(DataT, std.testing.io, mem.wo(), @as(u4, 0b1000));
 
-    var b = myc.ProgBuilder.init(allocator);
+    var b = myc.Builder.init(allocator);
     defer b.deinit();
     const in = try b.input();
     const data = try b.data();
@@ -139,13 +139,13 @@ test "full-adder mux logic interprets correctly" {
         .@"1" = @as(u8, 0b1110_1000),
     } });
 
-    var b = myc.ProgBuilder.init(allocator);
+    var b = myc.Builder.init(allocator);
     defer b.deinit();
     const in = try b.input();
     const a = try b.identity(try b.field(in, try b.zero()));
     const a2 = try b.identity(try b.field(in, try b.one()));
     var carry = try b.identity(try b.zero());
-    var result_node: ?myc.ProgBuilder.Node = null;
+    var result_node: ?myc.Builder.Node = null;
     var i: usize = 0;
     while (i < 32) : (i += 1) {
         const aN = try b.identity(a);
@@ -183,7 +183,7 @@ test "full-adder mux logic interprets correctly" {
     }
 }
 
-fn buildByte(b: *myc.ProgBuilder, z: myc.ProgBuilder.Node, o: myc.ProgBuilder.Node, v: u64) !myc.ProgBuilder.Node {
+fn buildByte(b: *myc.Builder, z: myc.Builder.Node, o: myc.Builder.Node, v: u64) !myc.Builder.Node {
     var result = if ((v & 1) != 0) o else z;
     var k: u6 = 1;
     while (k < 32) : (k += 1) {

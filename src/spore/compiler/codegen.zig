@@ -117,7 +117,7 @@ pub fn numWidth(v: u16) u8 {
 /// statically-known bit width (null when the width is dynamic, e.g. an
 /// untyped parameter or a function call).
 pub const Code = struct {
-    node: myc.ProgBuilder.Node,
+    node: myc.Builder.Node,
     bits: ?u16 = null,
     /// ty is the statically-known mycelium type of the expression, used by
     /// compileAST to check or coerce an expression against an expected type.
@@ -337,7 +337,7 @@ pub fn fitsWidth(v: u16, w: u16) bool {
 /// resolve to their container type; a Port annotation carries the Port type
 /// so the token can be used as an Input/Output sum payload. Any other (or
 /// unresolvable) annotation leaves the binding untyped.
-pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, node: myc.ProgBuilder.Node, annot: ast_mod.AST) !Code {
+pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, node: myc.Builder.Node, annot: ast_mod.AST) !Code {
     const bits = paramWidth(annot);
     if (bits) |w| {
         return .{ .node = node, .bits = w, .ty = try bitWidthTy(io, wo, w) };
@@ -401,11 +401,11 @@ pub const Const = struct {
 };
 
 /// Gen is the state used to lower a single lambda body into a program. It owns
-/// the ProgBuilder and the constants the body references (Procs, string
+/// the Builder and the constants the body references (Procs, string
 /// literals, type descriptors), packed into the program's data product.
 pub const Gen = struct {
     alloc: std.mem.Allocator,
-    pb: *myc.ProgBuilder,
+    pb: *myc.Builder,
     values: *const ValueIndex,
     builtins: *const ValueIndex,
     /// file_scope holds the importing file's namespace: imported modules dump
@@ -441,7 +441,7 @@ pub const Gen = struct {
     /// index that addConst emits per constant.
     consts: std.ArrayList(Const) = .empty,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
+    fn init(alloc: std.mem.Allocator, pb: *myc.Builder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
         return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .file_scope = file_scope, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
     }
 
@@ -455,7 +455,7 @@ pub const Gen = struct {
     /// values and build literals. The constant's bytes are the referenced
     /// value's own blob (typed by `v._type`), so a FIELD yields the inner
     /// value.
-    fn refConst(self: *Gen, io: std.Io, v: myc.AnyValue) !myc.ProgBuilder.Node {
+    fn refConst(self: *Gen, io: std.Io, v: myc.AnyValue) !myc.Builder.Node {
         var buf: [4096]u8 = undefined;
         const n = try self.ro.get(io, v.ref.cid, &buf);
         return self.addConst(buf[0..n], v._type);
@@ -469,7 +469,7 @@ pub const Gen = struct {
     /// 8-bit relative operand range. The constant list is growable; the field
     /// index is a u32 (indexConst emits it as a size literal, or a concat
     /// chain of 4-bit literals), so any index fits.
-    fn addConst(self: *Gen, bytes: []const u8, ty: myc.AnyType) !myc.ProgBuilder.Node {
+    fn addConst(self: *Gen, bytes: []const u8, ty: myc.AnyType) !myc.Builder.Node {
         const owned = try std.heap.page_allocator.alloc(u8, bytes.len);
         @memcpy(owned, bytes);
         const i = self.consts.items.len;
@@ -484,7 +484,7 @@ pub const Gen = struct {
     /// recorded structurally rather than posted, so small values add no
     /// descriptors to the store. `bits` may be 0, yielding an empty (0-bit)
     /// Array used as a Ctx placeholder.
-    fn imm(self: *Gen, io: std.Io, wo: stores.WO, bits: u32, v: u32) !myc.ProgBuilder.Node {
+    fn imm(self: *Gen, io: std.Io, wo: stores.WO, bits: u32, v: u32) !myc.Builder.Node {
         if (bits > 32) return error.InvalidImmediate;
         const at = try anyTypeFor(io, wo, try bitWidthTy(io, wo, bits));
         var buf: [4]u8 = undefined;
@@ -502,7 +502,7 @@ pub const Gen = struct {
     /// recorded byte length must equal the type's runtime bit size in bytes,
     /// since the VM slices constants out of the data product at descriptor
     /// sizes.
-    fn craftExemplar(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.ProgBuilder.Node {
+    fn craftExemplar(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.Builder.Node {
         // Bit's descriptor is empty; post the empty blob so type-closure
         // reads succeed for comptime-derived descriptors.
         _ = try wo.post(io, &.{});
@@ -581,7 +581,7 @@ pub const Gen = struct {
     /// buildListValue assembles a mycelium List from concatenated element
     /// bits: post the bits as one blob (a Ref to the packed element array),
     /// then craft a {ref, len} List value naming that blob.
-    pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.ProgBuilder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+    pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.Builder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.Builder.Node {
         const ref = try self.pb.postRef(bits);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
         const ref_unit = try wrapCellAsUnit(io, wo, self, ref, .{ .ref = .{ .elem = elem_at } });
@@ -700,10 +700,10 @@ pub fn lambdaSelfType(io: std.Io, wo: stores.WO, gen: *Gen, in_ty: vm.Checks.Typ
 /// decodeProgram decodes a builder's emitted slots back into a []myc.I,
 /// mirroring VM.loadProg (src/mvm/vm.zig). `data` is the program's constants
 /// AnyValue, so the analyzer can read store-backed constants out of it.
-pub fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.ProgBuilder, data: myc.AnyValue) !vm.Prog {
+pub fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.Builder, data: myc.AnyValue) !vm.Prog {
     const nodes = try alloc.alloc(myc.I, pb.n);
     errdefer alloc.free(nodes);
-    for (0..pb.n) |k| nodes[k] = myc.ProgBuilder.decode(pb.buf[k]);
+    for (0..pb.n) |k| nodes[k] = myc.Builder.decode(pb.buf[k]);
     return vm.Prog{ .data = data, .nodes = nodes };
 }
 
@@ -817,9 +817,9 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
 /// `unwrapAnyValue(myc.Lazy(MT))`), letting the compiler infer literals whose
 /// type is only known from context.
 pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, node: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
-    const pb = try alloc.create(myc.ProgBuilder);
+    const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
-    pb.* = myc.ProgBuilder.init(alloc);
+    pb.* = myc.Builder.init(alloc);
     defer pb.deinit();
     var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro);
     defer gen.deinit();
@@ -905,9 +905,9 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
 /// independently: a failed one is recorded in `diags` and skipped so
 /// later expressions still compile.
 pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
-    const pb = try alloc.create(myc.ProgBuilder);
+    const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
-    pb.* = myc.ProgBuilder.init(alloc);
+    pb.* = myc.Builder.init(alloc);
     defer pb.deinit();
     var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro);
     gen.ret_ty = ret_ty;
@@ -1330,7 +1330,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
             var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
             defer elem_ht.deinit();
-            var bits: ?myc.ProgBuilder.Node = if (items.len == 0) try gen.imm(io, wo, 0, 0) else null;
+            var bits: ?myc.Builder.Node = if (items.len == 0) try gen.imm(io, wo, 0, 0) else null;
             if (items.len > 0) {
                 const e0 = try compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x);
                 bits = try wrapCellAsUnit(io, wo, gen, e0.node, elem_ht.x);
@@ -1349,7 +1349,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
             var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
             defer elem_ht.deinit();
-            var bits: ?myc.ProgBuilder.Node = null;
+            var bits: ?myc.Builder.Node = null;
             for (0..items.len) |i| {
                 var elem_node = (try compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ht.x)).node;
                 if (concatCellNeedsWrap(elem_ht.x)) {
@@ -1384,7 +1384,7 @@ fn concatCellNeedsWrap(declared: myc.DynType) bool {
 /// wrapCellAsUnit CRAFTs a value into a unit Product[declared], making it a
 /// strict CONCAT cell. The wrapper is flattened away by the enclosing
 /// product's CRAFT.
-pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilder.Node, declared: myc.DynType) anyerror!myc.ProgBuilder.Node {
+pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.Node, declared: myc.DynType) anyerror!myc.Builder.Node {
     const unit_at = try anyTypeFor(io, wo, .{ .product = &.{try anyTypeFor(io, wo, declared)} });
     const exemplar = try gen.craftExemplar(io, wo, unit_at);
     return gen.pb.craft(exemplar, node);
@@ -1396,7 +1396,7 @@ pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilde
 /// the caller's input packing keeps the declared 544-bit width and the
 /// callee's AnyValue binding reads a true cell. The result is returned
 /// wrapped in a unit Product[AnyValue], so it is a strict CONCAT operand.
-pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!myc.ProgBuilder.Node {
+pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!myc.Builder.Node {
     const at = try anyTypeFor(io, wo, code.ty.?);
     const ref_node = try gen.pb.postRef(code.node);
     const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, .{ .any_type = .{} }));
@@ -1522,7 +1522,7 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
     if (exprs.len == 0) {
         return conform(io, wo, gen, scope, diags, .{ .node = try gen.imm(io, wo, 0, 0), .bits = 0, .ty = .{ .product = fields } }, expected, node);
     }
-    var field_bits: ?myc.ProgBuilder.Node = null;
+    var field_bits: ?myc.Builder.Node = null;
     for (0..exprs.len) |i| {
         const field_ty = try gen.loadDynType(io, wo, fields[i]);
         var field_node = (try compileArgSoft(io, wo, gen, scope, diags, exprs[i], field_ty)).node;
@@ -1574,7 +1574,7 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
         if (!matched) return error.StructUnknownField;
     }
 
-    var bits: ?myc.ProgBuilder.Node = null;
+    var bits: ?myc.Builder.Node = null;
     for (0..layout.fields.len) |k| {
         const field_ty = layout.fields[k].ty;
         var node = (try compileAST(io, wo, gen, scope, diags, slots[k], field_ty)).node;
@@ -2142,7 +2142,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // the input's width when known (so byte-length-sensitive eq compares
     // equal-length values, e.g. a B32 WHICH result), else at its own
     // natural width.
-    var gates: [MaxParams]myc.ProgBuilder.Node = undefined;
+    var gates: [MaxParams]myc.Builder.Node = undefined;
     for (0..table.len) |i| {
         const v = values[i];
         const cwidth: u8 = if (input.bits) |ib|
@@ -2181,7 +2181,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // cell_i is defined iff its gate g_i holds,no earlier gate holds;
     // at each unite exactly one operand is defined, so earlier arms
     // win in order.
-    var cells: [MaxParams]myc.ProgBuilder.Node = undefined;
+    var cells: [MaxParams]myc.Builder.Node = undefined;
     for (0..n) |i| {
         // cell_i is defined iff g_i holds. The gates are mutually exclusive
         // when the constants are distinct, so at most one cell is defined.
@@ -2252,7 +2252,7 @@ pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
 /// annotation: spore's Proc descriptors fall back to AnyValue for a bare
 /// `B<n>` return (B32 and wider), but a `#loop`/`#map` needs the real type.
 const ProcOperand = struct {
-    node: myc.ProgBuilder.Node,
+    node: myc.Builder.Node,
     at: myc.AnyType,
     out_at: ?myc.AnyType = null,
     out_ty: ?myc.DynType = null,
@@ -2370,8 +2370,8 @@ fn procParts(io: std.Io, wo: stores.WO, gen: *Gen, op: ProcOperand) anyerror!Pro
 
 /// concatTree bit-joins nodes left-to-right as a balanced binary tree, so the
 /// CONCAT nesting depth is logarithmic in the number of leaves.
-fn concatTree(gen: *Gen, nodes: []const myc.ProgBuilder.Node) anyerror!myc.ProgBuilder.Node {
-    const buf = try std.heap.page_allocator.alloc(myc.ProgBuilder.Node, nodes.len);
+fn concatTree(gen: *Gen, nodes: []const myc.Builder.Node) anyerror!myc.Builder.Node {
+    const buf = try std.heap.page_allocator.alloc(myc.Builder.Node, nodes.len);
     defer std.heap.page_allocator.free(buf);
     @memcpy(buf, nodes);
     var len = buf.len;
@@ -2395,7 +2395,7 @@ fn concatTree(gen: *Gen, nodes: []const myc.ProgBuilder.Node) anyerror!myc.ProgB
 /// type from `at`. mycelium's CONCAT only joins Products (or same-element
 /// Arrays), so every non-Product cell packed into an engine's input product is
 /// wrapped here; a later CRAFT to the enclosing product flattens it away.
-fn wrapUnitAt(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilder.Node, at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+fn wrapUnitAt(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.Node, at: myc.AnyType) anyerror!myc.Builder.Node {
     const ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, at);
     return wrapCellAsUnit(io, wo, gen, node, ty);
 }
@@ -2403,7 +2403,7 @@ fn wrapUnitAt(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilder.Node, 
 /// add32Node applies the add32 accelerator Proc to two B32 operands, matching
 /// compileAdd's lowering. Each operand is wrapped and CONCAT'd into the
 /// proc's Product[B32, B32] input.
-fn add32Node(gen: *Gen, io: std.Io, wo: stores.WO, a: myc.ProgBuilder.Node, b: myc.ProgBuilder.Node) anyerror!myc.ProgBuilder.Node {
+fn add32Node(gen: *Gen, io: std.Io, wo: stores.WO, a: myc.Builder.Node, b: myc.Builder.Node) anyerror!myc.Builder.Node {
     const adder_prog = try vm.accelerators.buildFullAdder(io, wo);
     const PT = myc.Proc(myc.Product(&.{ u32, u32 }), u32);
     const proc_ty = try zmyc.deriveAnyType(PT, io, wo);
@@ -2431,15 +2431,19 @@ fn selfCheckType(ca: std.mem.Allocator, io: std.Io, ro: stores.RO, in_ty: myc.Dy
 /// shape. The craft matters for the VM typechecker: in a dead COND arm a SELF
 /// apply is shaped by its *input* type, which the engine's packed input
 /// product would otherwise leak into the result.
-const RecurBodyFn = fn (*Gen, std.Io, stores.WO, myc.ProgBuilder.Node, myc.AnyType, myc.AnyType) anyerror!myc.ProgBuilder.Node;
+const RecurBodyFn = fn (*Gen, std.Io, stores.WO, myc.Builder.Node, myc.AnyType, myc.AnyType) anyerror!myc.Builder.Node;
 
 /// buildRecurProc compiles a self-recursive Proc[in -> out]. It is the shared
 /// engine for `#loop` and `#map` over a List. The body is emitted by
-/// `body_fn` in a fresh Gen/ProgBuilder, then static-checked and flushed.
+/// `body_fn` in a fresh Gen/Builder, then static-checked and flushed.
 fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, in_ty: myc.DynType, out_at: myc.AnyType, out_ty: myc.DynType, comptime body_fn: RecurBodyFn) anyerror!myc.AnyValue {
-    var pb = myc.ProgBuilder.init(outer.alloc);
+    // Heap-allocate the builder: a max-size Builder is 4 MiB, and a stack
+    // frame that big can overflow the compiler's worker-thread stack.
+    const pb = try outer.alloc.create(myc.Builder);
+    defer outer.alloc.destroy(pb);
+    pb.* = myc.Builder.init(outer.alloc);
     defer pb.deinit();
-    var ng = Gen.init(outer.alloc, &pb, outer.values, outer.builtins, outer.file_scope, outer.macros, outer.zctx, outer.asts, outer.ro);
+    var ng = Gen.init(outer.alloc, pb, outer.values, outer.builtins, outer.file_scope, outer.macros, outer.zctx, outer.asts, outer.ro);
     ng.ret_ty = out_ty;
     defer ng.deinit();
 
@@ -2469,7 +2473,7 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, in
         ctx.data = .{ .Product = fields };
     }
 
-    const check_prog = try decodeProgram(ng.alloc, &pb, data);
+    const check_prog = try decodeProgram(ng.alloc, pb, data);
     defer ng.alloc.free(check_prog.nodes);
     var fail: vm.Checks.CheckFail = undefined;
     vm.Checks.checkProgReport(ca, check_prog, ctx, &fail) catch |e| {
@@ -2483,7 +2487,7 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, in
 
 /// loopRecurBody emits `state := cond(shouldRun(state), self(transition(state)), state)`
 /// for a loop engine whose input is { shouldRun, transition, state }.
-fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.ProgBuilder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.Builder.Node {
     const should_run = try ng.pb.field(input, try ng.pb.indexConst(0));
     const transition = try ng.pb.field(input, try ng.pb.indexConst(1));
     const state = try ng.pb.field(input, try ng.pb.indexConst(2));
@@ -2515,7 +2519,7 @@ fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.ProgBuilder.Nod
 /// listMapRecurBody emits the list-map loop over an engine input
 /// { mapFn, src, out, i }: it appends mapFn(src[i]) to `out` and advances i
 /// while i != len(src).
-fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.ProgBuilder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.Builder.Node {
     const map_fn = try ng.pb.field(input, try ng.pb.indexConst(0));
     const src = try ng.pb.field(input, try ng.pb.indexConst(1));
     const out = try ng.pb.field(input, try ng.pb.indexConst(2));
@@ -2637,7 +2641,12 @@ fn materialize(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!Code {
 
 /// identityProcValue builds a Proc[T, T] whose program returns its input.
 fn identityProcValue(io: std.Io, wo: stores.WO, gen: *Gen, at: myc.AnyType) anyerror!myc.AnyValue {
-    var pb = myc.ProgBuilder.init(gen.alloc);
+    // The identity program is a single INPUT instruction; a small
+    // stack-backed FixedBufferAllocator keeps the builder off the compiler's
+    // heap without a giant stack frame.
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var pb = myc.Builder.init(fba.allocator());
     defer pb.deinit();
     _ = try pb.input();
     const P = myc.Product(&.{});
@@ -2652,7 +2661,7 @@ fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
     if (!typesMatch(fp.in_ty, elem_ty)) return error.MapElemMismatch;
 
-    const nodes = try std.heap.page_allocator.alloc(myc.ProgBuilder.Node, n);
+    const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
     defer std.heap.page_allocator.free(nodes);
     // Re-craft each result to F: the proc descriptor's out may be AnyValue,
     // which CONCAT cannot size statically.
@@ -2786,7 +2795,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // are passed as In, exactly as before; a def'd lambda in this file
     // supplies declared parameter types to nudge literal widths.
     const param_types = calleeParamTypes(io, wo, gen.ro, gen.file_scope, gen.asts, head);
-    var args: [MaxParams]myc.ProgBuilder.Node = undefined;
+    var args: [MaxParams]myc.Builder.Node = undefined;
     var arg_codes: [MaxParams]Code = undefined;
     for (children[1..], 0..) |arg, i| {
         const preferred: ?myc.DynType = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
@@ -2890,7 +2899,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         arg_types = fields;
     }
 
-    var nodes: [MaxParams]myc.ProgBuilder.Node = undefined;
+    var nodes: [MaxParams]myc.Builder.Node = undefined;
     for (children[1..], 0..) |arg, i| {
         const field_ty = try gen.loadDynType(io, wo, arg_types[i]);
         var a = try compileArgSoft(io, wo, gen, scope, diags, arg, field_ty);

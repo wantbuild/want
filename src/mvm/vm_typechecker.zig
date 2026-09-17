@@ -173,7 +173,7 @@ pub const VM = struct {
         const slots = std.mem.bytesAsSlice(u32, data[sizeAv..]);
         const nodes = try arena.alloc(myc.I, any_prog.len);
         for (0..any_prog.len) |k| {
-            nodes[k] = myc.ProgBuilder.decode(slots[k]);
+            nodes[k] = myc.Builder.decode(slots[k]);
         }
 
         return Prog{
@@ -778,7 +778,7 @@ pub const VM = struct {
         return .{ ._type = try self.dyn(r.elem), .data = blob };
     }
 
-/// ANYVALUE_UNWRAP(ty: Type, av: AnyValue) evaluates to the value
+    /// ANYVALUE_UNWRAP(ty: Type, av: AnyValue) evaluates to the value
     /// referenced by the AnyValue cell, typed by the compile-time type node
     /// `ty`. Like CRAFT's exemplar, `ty` is self-describing: its static type
     /// names the expected type and its value bits are never read. The

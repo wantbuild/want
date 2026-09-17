@@ -307,7 +307,9 @@ test "analyze + check infers node info (table)" {
     // CONCAT of same-element arrays widens the array.
     const arr16: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 16 } };
 
-    var b = mycelium.Builder(64).init(allocator);
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = mycelium.Builder.init(fba.allocator());
     defer b.deinit();
     _ = try b.input(); // 0
     _ = try b.identity(0); // 1
@@ -401,29 +403,29 @@ test "analyze + check infers node info (table)" {
 /// which phase rejects it, the expected error, and the context to run in.
 const NegCase = struct {
     name: []const u8,
-    build: *const fn (*mycelium.Builder(16)) anyerror!void,
+    build: *const fn (*mycelium.Builder) anyerror!void,
     phase: enum { analyze, check },
     err: anyerror,
     ctx: enum { proc_bit, proc_out_mismatch, lazy },
 };
 
-fn buildConditionalResult(b: *mycelium.Builder(16)) anyerror!void {
+fn buildConditionalResult(b: *mycelium.Builder) anyerror!void {
     const gate = try b.zero();
     const inp = try b.input();
     _ = try b.cond(gate, inp);
 }
 
-fn buildDegenerateUnite(b: *mycelium.Builder(16)) anyerror!void {
+fn buildDegenerateUnite(b: *mycelium.Builder) anyerror!void {
     const zero = try b.zero();
     const one = try b.one();
     _ = try b.unite(zero, one);
 }
 
-fn buildInputOnly(b: *mycelium.Builder(16)) anyerror!void {
+fn buildInputOnly(b: *mycelium.Builder) anyerror!void {
     _ = try b.input();
 }
 
-fn buildMuxBadShape(b: *mycelium.Builder(16)) anyerror!void {
+fn buildMuxBadShape(b: *mycelium.Builder) anyerror!void {
     const sel = try b.bitArray(2, 0b01);
     const table = try b.bitArray(2, 0b00); // 2 entries, but sel has 2 bits
     _ = try b.mux(table, sel);
@@ -448,7 +450,9 @@ test "analyze/check reject malformed programs (table)" {
         const a = arena.allocator();
         const bit_at = try bitAnyType(rw);
 
-        var b = mycelium.Builder(16).init(allocator);
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var b = mycelium.Builder.init(fba.allocator());
         defer b.deinit();
         try case.build(&b);
         const prog = try decodeProg(a, &b);
@@ -506,7 +510,9 @@ test "check CRAFT into an AnyValueType target" {
         var cell_zeros: [68]u8 = @splat(0);
         const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &cell_zeros) } };
 
-        var b = mycelium.Builder(8).init(allocator);
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var b = mycelium.Builder.init(fba.allocator());
         defer b.deinit();
         const in = try b.input();
         const data = try b.data();
@@ -527,7 +533,9 @@ test "check CRAFT into an AnyValueType target" {
         var cell_zeros: [68]u8 = @splat(0);
         const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &cell_zeros) } };
 
-        var b = mycelium.Builder(8).init(allocator);
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var b = mycelium.Builder.init(fba.allocator());
         defer b.deinit();
         const in = try b.input();
         const data = try b.data();
@@ -541,7 +549,9 @@ test "check CRAFT into an AnyValueType target" {
 
     // Negative: a Bit payload is not a self-describing cell at all.
     {
-        var b = mycelium.Builder(8).init(allocator);
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var b = mycelium.Builder.init(fba.allocator());
         defer b.deinit();
         const in = try b.input();
         const zero = try b.zero();
@@ -581,7 +591,9 @@ test "check CRAFT into an AnyType target accepts a descriptor payload" {
 
     // Positive: CRAFT(AnyType, descriptor) is accepted.
     {
-        var b = mycelium.Builder(8).init(allocator);
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var b = mycelium.Builder.init(fba.allocator());
         defer b.deinit();
         const in = try b.input();
         const data = try b.data();
@@ -596,7 +608,9 @@ test "check CRAFT into an AnyType target accepts a descriptor payload" {
 
     // Negative: a Bit payload is not a descriptor.
     {
-        var b = mycelium.Builder(8).init(allocator);
+        var buf: [4096]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        var b = mycelium.Builder.init(fba.allocator());
         defer b.deinit();
         const in = try b.input();
         const zero = try b.zero();

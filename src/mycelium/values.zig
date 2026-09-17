@@ -383,7 +383,7 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
         @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
         for (nodes, 0..) |ins, k| {
-            const c: u32 = isa.ProgBuilder.encode(ins);
+            const c: u32 = isa.Builder.encode(ins);
             @memcpy(buf[av_size + k * @sizeOf(u32) ..][0..@sizeOf(u32)], std.mem.asBytes(&c));
         }
 
