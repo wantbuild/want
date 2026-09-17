@@ -14,7 +14,7 @@ pub const Cond = packed struct(u32) {
         return .{ .gate = @as(u32, gateIdx), .negated = negate };
     }
 
-    pub fn getNode(self: Cond) u32 {
+    pub fn getGate(self: Cond) u32 {
         return @as(u32, self.gate);
     }
 };
@@ -52,6 +52,9 @@ pub const NodeInfo = struct {
     effects: []const u32,
     /// loop if set is the LOOP_ENTER node
     loop: ?u32,
+    /// out_degree is the number of nodes referencing this one.
+    /// I1's have the longest reach at u24.
+    out_degree: u24,
 };
 
 /// ProgCtx is one of lazy / proc
@@ -69,8 +72,26 @@ pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
             .conds = try analyzeCond(a, infos, prog, @intCast(i)),
             .known_at = analyzeKnownAt(infos, prog, @intCast(i)),
             .effects = try analyzeEffects(a, infos, prog, @intCast(i)),
+            .out_degree = 0, // need to compute at the end,
             .loop = null,
         };
+    }
+    for (prog, 0..) |ix, i| {
+        switch (ix) {
+            .i0 => {},
+            .i1 => |ix1| {
+                infos[try rel(i, ix1.arg0)].out_degree += 1;
+            },
+            .i2 => |ix2| {
+                infos[try rel(i, ix2.arg0)].out_degree += 1;
+                infos[try rel(i, ix2.arg1)].out_degree += 1;
+            },
+            .i3 => |ix3| {
+                infos[try rel(i, ix3.arg0)].out_degree += 1;
+                infos[try rel(i, ix3.arg1)].out_degree += 1;
+                infos[try rel(i, ix3.arg2)].out_degree += 1;
+            },
+        }
     }
 }
 

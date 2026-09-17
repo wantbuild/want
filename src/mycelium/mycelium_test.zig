@@ -391,9 +391,9 @@ test "analyze + check infers node info (table)" {
     try std.testing.expectEqual(@as(usize, 0), infos[0].effects.len);
     try std.testing.expectEqual(@as(usize, 0), infos[18].conds.len); // unite removed conds
     try std.testing.expectEqual(@as(usize, 1), infos[16].conds.len);
-    try std.testing.expectEqual(@as(u32, 2), infos[16].conds[0].getNode());
+    try std.testing.expectEqual(@as(u32, 2), infos[16].conds[0].getGate());
     try std.testing.expect(!infos[16].conds[0].negated);
-    try std.testing.expectEqual(@as(u32, 2), infos[17].conds[0].getNode());
+    try std.testing.expectEqual(@as(u32, 2), infos[17].conds[0].getGate());
     try std.testing.expect(infos[17].conds[0].negated);
 }
 
