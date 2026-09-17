@@ -191,12 +191,11 @@ pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data
                 },
                 // LIST_APPEND: the appended value must be the list's
                 // element type.
-                .LIST_APPEND => blk: {
+                .LIST_APPEND => {
                     const t = try argType(infos, i, inst.arg0);
                     if (t != .list) return error.ListAppendNonList;
                     const elem = try loadType(io, a, rw, t.list.elem);
                     const x = try argType(infos, i, inst.arg1);
-                    if (x == .opaque_) break :blk;
                     if (!x.eql(elem)) return error.ListAppendElemMismatch;
                 },
                 // UNITE requires exactly one operand to be defined: a
@@ -473,9 +472,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
             },
             .LIST_CONCAT => blk: {
                 const t = try argType(infos, i, inst.arg0);
-                if (t != .array) break :blk myc.DynType{ .opaque_ = .{} };
                 const elem = try loadType(io, a, rw, t.array.elem);
-                if (elem != .list) break :blk myc.DynType{ .opaque_ = .{} };
                 break :blk elem;
             },
             .PANIC => myc.DynType{ .sum = &[_]myc.AnyType{} },
