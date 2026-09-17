@@ -279,32 +279,6 @@ pub fn makeProcValue(io: std.Io, wo: stores.WO, input_at: myc.AnyType, out_at: m
     return v;
 }
 
-/// mainInputAt is main's input AnyType: a proc-shaped lambda's input (the
-/// single parameter cell of a one-argument main, or the empty product) is
-/// reused as-is, since it is already the user-visible In; a closure-shaped
-/// lambda's input has its closure-context first field stripped, so the
-/// lambda's In (the second field) becomes the entrypoint input.
-pub fn mainInputAt(io: std.Io, wo: stores.WO, ro: stores.RO, proc_value: myc.AnyValue) !myc.AnyType {
-    _ = wo;
-    var ht = try myc.ManagedType.init(io, std.heap.page_allocator, ro, proc_value._type);
-    defer ht.deinit();
-    const pd = switch (ht.x) {
-        .proc => |p| p,
-        else => return error.WrongMainType,
-    };
-    if (proc_value._type.type2.data == proc_input_flag) return pd.in;
-    // Closure-shaped: strip the closure-context first field. In is the second
-    // field: the single parameter cell, or the empty product.
-    const in_ty = try typeFromAnyType(std.heap.page_allocator, io, ro, pd.in);
-    switch (in_ty) {
-        .product => |fs| {
-            if (fs.len >= 2) return fs[1];
-            return pd.in;
-        },
-        else => return pd.in,
-    }
-}
-
 /// lambdaOutType is the resolved return AnyType of a lambda: the full return
 /// type when it resolves, else the simpler expected type, else AnyValue.
 pub fn lambdaOutType(io: std.Io, wo: stores.WO, ret_ty: ?myc.DynType, expected: ?myc.DynType) !myc.AnyType {

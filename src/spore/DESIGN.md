@@ -13,7 +13,6 @@ All intrinsics start with `#`
 Below are some examples
 ```spore
 #import
-#main
 #test
 #list
 #product
@@ -158,9 +157,12 @@ e.g. "path/to/mymodule" might produce symbols: `mymodule.aFunction` `mymodule.aC
 (#import "path/to/mymodule")
 ```
 
-Mark the entrypoint for the module, not all modules need to have entrypoints.
+Mark the entrypoint for a module by leaving a single unassigned top-level
+expression in its files. The expression does not have to be a Lambda or Lazy.
+A module may have no entrypoint, but it may not have more than one unassigned
+expression across all of its files.
 ```spore
-(#main \{} String {"hello world"})    
+\{ctx : Ctx} String { "hello world" }
 ```
 
 Register a test. The runner runs every `test/` symbol in the namespace.

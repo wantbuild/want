@@ -64,6 +64,8 @@ pub const Prim = enum {
     closure,
 
     import,
+    /// main is retained only to recognize the removed `#main` directive and
+    /// reject it with a clear error from the compiler.
     main,
     _test,
     match,

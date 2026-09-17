@@ -11,8 +11,13 @@ pub const CompileError = ParseError || error{
     UnknownDirective,
     ExpectedDirective,
     InvalidDirective,
-    DuplicateMain,
-    UndefinedMain,
+    /// AmbiguousMain is raised when a module has more than one unassigned
+    /// expression, so the compiler cannot tell which one is the module's main.
+    AmbiguousMain,
+    /// RemovedMain is raised when a `#main` directive is used: the directive
+    /// no longer exists, and a module's main is its single unassigned
+    /// expression.
+    RemovedMain,
     NestedFileName,
     UnsortedFileSlice,
     UnsupportedBody,
@@ -29,7 +34,6 @@ pub const CompileError = ParseError || error{
     MatchValueNotConstant,
     MatchTypeMismatch,
     MatchTypeUnknown,
-    WrongMainType,
     ExpectedInit,
     /// TestArity is raised when a `(test ...)` directive does not take exactly
     /// two arguments: a description String and a test Proc.
@@ -123,10 +127,6 @@ pub const CompileError = ParseError || error{
     /// Distinct whose mark is not a name-index list (a StructDesc or
     /// SumInfo), so its fields cannot be named.
     NoFieldNames,
-    /// MainArity is raised when the `(main ...)` directive's argument is a
-    /// lambda-valued def declaring more than one parameter: main is a function
-    /// of exactly one argument (or zero, for a constant entrypoint).
-    MainArity,
     /// NotAProc is raised when a call site's head resolves to a value that is
     /// not a Proc (its descriptor is not a `.proc`), so it cannot be applied.
     NotAProc,
@@ -159,7 +159,7 @@ pub const CompileError = ParseError || error{
 /// error name otherwise.
 pub fn recordErr(diags: *Diagnostics, e: anyerror, beg: u32, end: u32) CompileError!void {
     if (e == error.OutOfMemory) return error.OutOfMemory;
-    var buf: [80]u8 = undefined;
+    var buf: [256]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, "{s}", .{friendlyMsg(e)}) catch @errorName(e);
     try diags.append(msg, beg, end);
 }
@@ -177,8 +177,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnknownDirective => "unknown directive",
         error.ExpectedDirective => "expected a directive",
         error.InvalidDirective => "invalid directive",
-        error.DuplicateMain => "duplicate main directive",
-        error.UndefinedMain => "main refers to an undefined symbol",
+        error.AmbiguousMain => "more than one expression could be the module's main; the compiler doesn't know which one to use",
+        error.RemovedMain => "the #main directive was removed; a module's main is its single unassigned expression",
         error.TestArity => "test takes a description and a proc",
         error.TestDescNotConst => "test description must be a compile-time String",
         error.TestProcMismatch => "test body must be a #Proc",
@@ -212,7 +212,6 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.ListSetUnsupported => "lists support only access; slot assignment is array-only",
         error.ListExpectedArray => "list expects an array literal",
         error.NoFieldNames => "type has no field names",
-        error.MainArity => "main accepts at most one parameter",
         error.NotAProc => "not a proc",
         error.ApplyArgTypeMismatch => "argument type does not match the proc's declared parameter type",
         error.ExpectedProcType => "expected a proc with a statically-known type",

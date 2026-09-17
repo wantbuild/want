@@ -6,7 +6,7 @@
 /// inside a fresh container with its stdio wired to the host: stdin attached
 /// to the context's stdin, stdout/stderr to the context's stdout/stderr. The
 /// container's exit code is returned.
-(#main \{ctx : build.Ctx} AnyValue {
+\{ctx : build.Ctx} AnyValue {
     rootfs = (debian.rootfs ctx)
     res = (linux.run ctx {
         init   : (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash")),
@@ -35,4 +35,4 @@
         stdout : (linux.stdout ctx),
     })
     (#field res 0)
-})
+}

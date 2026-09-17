@@ -215,12 +215,12 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     // program then unwrapped a zero-width value and the VM rejected it.
     const src =
         \\(#import "build")
-        \\(#main \{ctx : build.Ctx} (#Port Empty Empty) { (build.ctxPort ctx "stdout") })
+        \\\{ctx : build.Ctx} (#Port Empty Empty) { (build.ctxPort ctx "stdout") }
     ;
     var json: std.Io.Writer.Allocating = .init(alloc);
     defer json.deinit();
     try json.writer.writeAll("{");
-    try std.json.Stringify.value("app.sp", .{}, &json.writer);
+    try std.json.Stringify.value("app/app.sp", .{}, &json.writer);
     try json.writer.writeByte(':');
     try std.json.Stringify.value(src, .{}, &json.writer);
     try json.writer.writeByte('}');
@@ -231,7 +231,14 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     defer builder.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = try builder.build(io, ro, wo, "app.sp", &diags);
+    const mod = builder.build(io, ro, wo, "app", &diags) catch |err| {
+        if (diags.count() > 0) {
+            const rendered = try diags.render(alloc);
+            defer alloc.free(rendered);
+            std.debug.print("ctxPort compile diagnostics:\n{s}\n", .{rendered});
+        }
+        return err;
+    };
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const entry = try mod.main(io, alloc, ro);

@@ -31,11 +31,7 @@ const freeAST = sc.freeAST;
 const resolveType = sc.resolveType;
 
 const anyTypeFor = codegen.anyTypeFor;
-const makeProcValue = codegen.makeProcValue;
-const mainInputAt = codegen.mainInputAt;
-const proc_input_flag = codegen.proc_input_flag;
 const LambdaKind = codegen.LambdaKind;
-const MaxParams = codegen.MaxParams;
 const compileLambda = codegen.compileLambda;
 
 const spore = @import("../root.zig");
@@ -111,40 +107,10 @@ fn lambdaDirectiveValue(node: ast_mod.AST) anyerror!?struct { kind: LambdaKind, 
     return .{ .kind = kind, .lambda = lambda };
 }
 
-/// MainValue is an inline `(main <value>)` argument compiled during the
-/// compile pass: the compiled value plus the declared parameter count when
-/// the value is a lambda (0 for a constant, so the constant-init path
-/// applies).
-const MainValue = struct {
-    value: myc.AnyValue,
-    arity: usize,
-};
-
-/// lambdaValueOf returns the Lambda a definition's value denotes, either a
-/// bare Lambda or one wrapped in a `(#proc ...)`/`(#closure ...)` directive.
-/// A malformed directive yields null here; toAnyValue reports it.
-fn lambdaValueOf(node: ast_mod.AST) ?ast_mod.AST.Lambda {
-    if (node.parsed == .Lambda) return node.parsed.Lambda;
-    const children = switch (node.parsed) {
-        .SExpr => |c| c,
-        else => return null,
-    };
-    if (children.len != 2) return null;
-    switch (resolveHeadPrim(children) orelse return null) {
-        ._proc, .closure => {},
-        else => return null,
-    }
-    return switch (children[1].parsed) {
-        .Lambda => |l| l,
-        else => null,
-    };
-}
-
-/// isScriptDirective reports whether a top-level node is a directive the
-/// script compiler processes (its definitions feed later expressions) rather
-/// than an expression to be evaluated. The directive set is the same one
-/// runDirective recognizes.
-fn isScriptDirective(node: ast_mod.AST) bool {
+/// isDirective reports whether a top-level node is a directive the compiler
+/// processes (imports, tests) rather than an expression. Non-directive
+/// expressions are candidates for a script's result or a module's main.
+fn isDirective(node: ast_mod.AST) bool {
     const children = switch (node.parsed) {
         .SExpr => |c| c,
         else => return false,
@@ -153,6 +119,37 @@ fn isScriptDirective(node: ast_mod.AST) bool {
     return switch (p) {
         .import, .main, ._test => true,
         else => false,
+    };
+}
+
+/// scriptResultNode returns the AST of a script's result: the last top-level
+/// single expression. Scanning from the end, assignments and directives are
+/// skipped, but trailing comments and whitespace are disallowed. A script with
+/// no result records a diagnostic and returns error.CompileFailed.
+fn scriptResultNode(ast: ast_mod.AST, diags: *Diagnostics) !ast_mod.AST {
+    var last_expr: ?ast_mod.AST = null;
+    var i: usize = ast.parsed.Body.len;
+    while (i > 0) {
+        i -= 1;
+        switch (ast.parsed.Body[i]) {
+            .assign => continue,
+            .single => |node| {
+                switch (node.parsed) {
+                    .Newline, .Comment => {
+                        try diags.append("script must end with an expression", node.beg, node.end);
+                        return error.CompileFailed;
+                    },
+                    else => {},
+                }
+                if (isDirective(node.*)) continue;
+                last_expr = node.*;
+                break;
+            },
+        }
+    }
+    return last_expr orelse {
+        try diags.append("script must end with an expression", 0, 0);
+        return error.CompileFailed;
     };
 }
 
@@ -185,6 +182,28 @@ pub const Compiler = struct {
     // into `diags`; a failed definition or directive is recorded and the rest
     // of the module still compiles.
     pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
+        return self.compileMode(.module, io, wo, ro, package, diags);
+    }
+
+    // compileScriptModule compiles a single script (given as raw bytes) into a
+    // Module whose `""` entry is the compiled value of the script's last
+    // top-level expression. Unlike compileScript (which evaluates the last
+    // expression into a Lazy), the expression is compiled as a value: a
+    // trailing lambda therefore becomes the module's main Proc, which spore.run
+    // executes with the build-context namespace.
+    pub fn compileScriptModule(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, script: []const u8, diags: *Diagnostics) !Module {
+        const pkg = [_]File{.{ .name = "", .contents = script }};
+        return self.compileMode(.script, io, wo, ro, pkg[0..], diags);
+    }
+
+    // Mode selects how a package's entrypoint is chosen: a module takes its
+    // single unassigned top-level expression, while a script takes its last
+    // one. In both modes directives (imports, tests) and assignments are
+    // processed normally and non-directive expressions are skipped by the
+    // passes.
+    const Mode = enum { module, script };
+
+    fn compileMode(self: *Self, mode: Mode, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
         self.ro = ro;
         // The package files must be sorted by name and each name must be a single
         // path element (no slashes), so the source Root stays flat.
@@ -214,19 +233,6 @@ pub const Compiler = struct {
         defer builtins.deinit(self.allocator);
         var ctx: CompileCtx = .{};
         defer ctx.deinit(self.allocator);
-        // def_arity records the number of declared parameters of each
-        // codegen'd lambda-valued def, keyed by symbol, so `(main ...)` can
-        // rebuild the def's Proc with an In-only input type at compile time.
-        var def_arity: std.StringHashMap(usize) = .init(self.allocator);
-        defer {
-            var it = def_arity.keyIterator();
-            while (it.next()) |key| self.allocator.free(key.*);
-            def_arity.deinit();
-        }
-        var main_node: ?ast_mod.AST = null;
-        // An inline `(main <value>)` argument — typically a lambda —
-        // compiled during the compile pass against the file's scope.
-        var main_value: ?MainValue = null;
         // test_names accumulates the prefixed names of the module's
         // `(test ...)` directives, in declaration order. Each name also keys
         // the test's Proc in values_index, so buildNS emits it into the
@@ -291,23 +297,27 @@ pub const Compiler = struct {
         // so cross-file references resolve regardless of file order.
         for (ctx._asts.items[1..], 0..) |ast, i| {
             for (ast.parsed.Body) |elem| switch (elem) {
-                .single => |node| try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node.*),
-                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
+                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
             };
         }
 
         // Pass 2 (compile): lower each def's value into the module namespace.
         for (ctx._asts.items[1..], 0..) |ast, i| {
             for (ast.parsed.Body) |elem| switch (elem) {
-                .single => |node| try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node.*),
-                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &def_arity, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
+                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
             };
         }
 
-        // The entrypoint is resolved to a Proc (or constant wrapped in one)
-        // and stored in the namespace under the empty key "", from where
-        // Module.main loads it.
-        const main_av = try self.resolveMain(&zctx, io, wo, ro, diags, &values_index, &def_arity, main_node, main_value);
+        // The entrypoint is stored in the namespace under the empty key "",
+        // from where Module.main loads it. A script's entrypoint is the
+        // compiled value of its last top-level expression; a module's is its
+        // single unassigned expression.
+        const main_av = switch (mode) {
+            .module => try self.resolveModuleMain(&zctx, io, wo, diags, &values_index, &builtins, &macro_index, ctx._asts.items[1..], file_scopes.items, &ast_index),
+            .script => try self.resolveScriptMain(&zctx, io, wo, diags, &values_index, &builtins, &macro_index, &file_scopes.items[0], &ast_index, ctx._asts.items[1]),
+        };
 
         // files records the compiled package's source files in the module,
         // marshalled into the store so the Module stays non-owning. The
@@ -331,8 +341,8 @@ pub const Compiler = struct {
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, def_arity, builtins, macro_index, main_node, main_value, test_names, phase, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, builtins, macro_index, test_names, phase, node) catch |e| {
             try errors.recordErr(diags, e, node.beg, node.end);
         };
     }
@@ -340,17 +350,14 @@ pub const Compiler = struct {
     /// applyAssign runs a top-level assignment statement, which defines the
     /// label in the module namespace. A failure is recorded in `diags` at the
     /// value's range (an Assign carries no source range of its own).
-    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *const ValueIndex, macro_index: *MacroIndex, phase: Phase, assign: ast_mod.AST.Assign) !void {
+    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, phase: Phase, assign: ast_mod.AST.Assign) !void {
         switch (phase) {
-            .collect => try self.collectDefName(self.allocator, ast_index, def_arity, macro_index, assign.label, assign.value),
+            .collect => try self.collectDefName(self.allocator, ast_index, macro_index, assign.label, assign.value),
             .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, assign.label, assign.value),
         }
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, def_arity: *std.StringHashMap(usize), builtins: *ValueIndex, macro_index: *MacroIndex, main_node: *?ast_mod.AST, main_value: *?MainValue, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
-        // Definitions are top-level assignments, not directives; def_arity is
-        // threaded only for the assignment path.
-        _ = def_arity;
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
@@ -371,26 +378,12 @@ pub const Compiler = struct {
                         if (phase != .collect) return;
                         try self.resolveImports(io, wo, ro, imports, scope, children);
                     },
-                    .main => switch (phase) {
-                        .collect => {
-                            if (children.len != 2) return error.InvalidDirective;
-                            if (main_node.* != null or main_value.* != null) return error.DuplicateMain;
-                            main_node.* = children[1];
-                        },
-                        .compile => {
-                            // A symbol argument defers to resolveMain (the
-                            // collected node is resolved against the fully
-                            // compiled values at the end). Any other value
-                            // form — typically an inline lambda — compiles
-                            // here, against this file's scope, exactly like
-                            // a def's value is.
-                            if (children[1].parsed == .Symbol or children[1].parsed == .QSymbol) return;
-                            var arity: usize = 0;
-                            if (lambdaValueOf(children[1])) |lam| arity = lam[0].parsed.Table.rows.len;
-                            if (arity > 1) return error.MainArity;
-                            const v = try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, children[1], ast_index);
-                            main_value.* = .{ .value = v, .arity = arity };
-                        },
+                    // The #main directive was removed. It is still recognized
+                    // here so its use produces a clear error rather than being
+                    // silently treated as an ordinary expression.
+                    .main => {
+                        if (phase == .compile) return;
+                        return error.RemovedMain;
                     },
                     ._test => {
                         if (phase != .compile) return;
@@ -452,8 +445,8 @@ pub const Compiler = struct {
     }
 
     /// compileScript compiles a single file as a script. Unlike compile, it
-    /// does not build a Module: directives (`import`, `def`/`const`, `main`,
-    /// `test`) are processed so their definitions are available, and the last
+    /// does not build a Module: directives (`import`, `test`) and definitions
+    /// are processed so they are available, and the last
     /// top-level expression is compiled into a zero-input program and returned
     /// as a `myc.Lazy(MT)` value, where `MT` is the mycelium (marshaled) type of
     /// `T`. `MT` is also the expected type the expression is compiled against,
@@ -476,14 +469,6 @@ pub const Compiler = struct {
         defer builtins.deinit(self.allocator);
         var ctx: CompileCtx = .{};
         defer ctx.deinit(self.allocator);
-        var def_arity: std.StringHashMap(usize) = .init(self.allocator);
-        defer {
-            var it = def_arity.keyIterator();
-            while (it.next()) |key| self.allocator.free(key.*);
-            def_arity.deinit();
-        }
-        var main_node: ?ast_mod.AST = null;
-        var main_value: ?MainValue = null;
         var test_names: std.ArrayList([]const u8) = .empty;
         defer {
             for (test_names.items) |name| self.allocator.free(name);
@@ -514,41 +499,18 @@ pub const Compiler = struct {
         // into the values index and file scope, exactly like a module, but
         // ordinary expressions are skipped. A top-level assignment is a def.
         for (ast.parsed.Body) |elem| switch (elem) {
-            .single => |node| if (isScriptDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .collect, node.*),
-            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
+            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
         };
         for (ast.parsed.Body) |elem| switch (elem) {
-            .single => |node| if (isScriptDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, &main_node, &main_value, &test_names, .compile, node.*),
-            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &def_arity, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
+            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
         };
 
         // The script's result is the last single expression: scanning from the
         // end, assignments and directives are skipped, but trailing comments
         // and whitespace are disallowed.
-        var last_expr: ?ast_mod.AST = null;
-        var i: usize = ast.parsed.Body.len;
-        while (i > 0) {
-            i -= 1;
-            switch (ast.parsed.Body[i]) {
-                .assign => continue,
-                .single => |node| {
-                    switch (node.parsed) {
-                        .Newline, .Comment => {
-                            try diags.append("script must end with an expression", node.beg, node.end);
-                            return error.CompileFailed;
-                        },
-                        else => {},
-                    }
-                    if (isScriptDirective(node.*)) continue;
-                    last_expr = node.*;
-                    break;
-                },
-            }
-        }
-        const expr = last_expr orelse {
-            try diags.append("script must end with an expression", 0, 0);
-            return error.CompileFailed;
-        };
+        const expr = try scriptResultNode(ast, diags);
 
         const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, expr, &values_index, &builtins, &scope, &macro_index, &ast_index) catch |e| {
             if (diags.count() > 0) return error.CompileFailed;
@@ -590,7 +552,7 @@ pub const Compiler = struct {
 
     /// collectDefName gathers one definition (from a top-level assignment) in
     /// the collect pass.
-    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, def_arity: *std.StringHashMap(usize), macro_index: *MacroIndex, name: []const u8, value: ast_mod.AST) anyerror!void {
+    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, name: []const u8, value: ast_mod.AST) anyerror!void {
         _ = self;
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
@@ -611,16 +573,6 @@ pub const Compiler = struct {
             const md = try macroDefn(value);
             try macro_index.put(name, md);
             return;
-        }
-
-        // A Lambda value defines a Proc; record its arity so `(main ...)` can
-        // rebuild the Proc with an In-only input type. The lambda may be bare
-        // or wrapped in a #proc/#closure directive.
-        if (lambdaValueOf(value)) |lam| {
-            const n = lam[0].parsed.Table.rows.len;
-            const key = try alloc.dupe(u8, name);
-            errdefer alloc.free(key);
-            try def_arity.put(key, n);
         }
     }
 
@@ -688,100 +640,55 @@ pub const Compiler = struct {
         return zmyc.unwrapAnyValue([]const u8, io, self.allocator, self.ro, value) catch null;
     }
 
-    /// resolveMain resolves the `(main ...)` argument (if any) and turns it
-    /// into the module's entrypoint Proc. Main is a function of exactly one
-    /// argument whose input is that argument's type as provided — NOT wrapped
-    /// in a.Tuple — because mvm.apply hands the marshalled namespace (e.g.
-    /// `build.Ctx`) to main as its whole input. A lambda declaring more than
-    /// one parameter is a compile error (MainArity). A closure-shaped Proc is
-    ///.Tuple[Ctx, In]; promoting one to main "converts it back" to a
-    /// Proc[In, Out] by stripping the context. A proc-shaped Proc's input is
-    /// already In-only and is reused. Any other compile-time value is wrapped
-    /// in a Proc[In, Out] whose single DATA node returns it.
-    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ro: stores.RO, diags: *Diagnostics, values_index: *const ValueIndex, def_arity: *const std.StringHashMap(usize), main_node: ?ast_mod.AST, main_value: ?MainValue) anyerror!?myc.AnyValue {
-        if (main_value) |mv| {
-            if (mv.arity > 1) {
-                try errors.recordErr(diags, error.MainArity, 0, 0);
-                return null;
+    /// compileEntryExpr compiles a module's or script's entry expression as a
+    /// value and returns it. A lambda becomes a Proc; any other value is stored
+    /// as-is (spore.run rejects a non-Proc entrypoint at run time). A malformed
+    /// expression is recorded in `diags` and reported as error.CompileFailed.
+    fn compileEntryExpr(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, expr: ast_mod.AST, ast_index: *const AstIndex) anyerror!myc.AnyValue {
+        return self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index) catch |e| {
+            if (diags.count() > 0) return error.CompileFailed;
+            try errors.recordErr(diags, e, expr.beg, expr.end);
+            return error.CompileFailed;
+        };
+    }
+
+    /// resolveScriptMain compiles a script's last top-level expression as its
+    /// entry value.
+    fn resolveScriptMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, ast_index: *const AstIndex, ast: ast_mod.AST) anyerror!?myc.AnyValue {
+        const expr = try scriptResultNode(ast, diags);
+        return try self.compileEntryExpr(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index);
+    }
+
+    /// resolveModuleMain finds a module's single unassigned expression, if any,
+    /// and compiles it as the module's entry value. An unassigned expression is
+    /// a top-level single expression that is not a directive. A module with more
+    /// than one records error.AmbiguousMain, since the compiler cannot tell
+    /// which one is main. `asts` and `scopes` are the package files (parallel
+    /// arrays); the expression is compiled against its own file's scope.
+    fn resolveModuleMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, asts: []const ast_mod.AST, scopes: []const FileScope, ast_index: *const AstIndex) anyerror!?myc.AnyValue {
+        var found: ?ast_mod.AST = null;
+        var found_file: usize = 0;
+        for (asts, 0..) |ast, i| {
+            for (ast.parsed.Body) |elem| {
+                const node = switch (elem) {
+                    .assign => continue,
+                    .single => |n| n.*,
+                };
+                switch (node.parsed) {
+                    .Newline, .Comment => continue,
+                    else => {},
+                }
+                if (isDirective(node)) continue;
+                if (found != null) {
+                    try errors.recordErr(diags, error.AmbiguousMain, node.beg, node.end);
+                    return error.CompileFailed;
+                }
+                found = node;
+                found_file = i;
             }
-            if (mv.value._type.type2.code != .PROC) {
-                return try self.constantInit(zctx, io, wo, mv.value);
-            }
-            return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, mv.arity, mv.value));
         }
-        const node = main_node orelse return null;
-        // A main argument that is a symbol (possibly qualified, `ns.foo`)
-        // defers to the compiled values index; any other node is an inline
-        // value compiled in the compile pass.
-        switch (node.parsed) {
-            .Symbol, .QSymbol => {},
-            else => return null,
-        }
-        var name_buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
-        const name = node.symbolName(&name_buf) orelse return null;
-        const value = values_index.get(name) orelse {
-            try errors.recordErr(diags, error.UndefinedMain, node.beg, node.end);
-            return null;
-        };
-
-        if (value._type.type2.code != .PROC) {
-            return try self.constantInit(zctx, io, wo, value);
-        }
-        // Already a Proc: promote it to main by re-typing as Proc[In, Out].
-        // The arity tells us the shape of In; a lambda may declare zero or one
-        // parameter only.
-        const n = def_arity.get(name) orelse {
-            try errors.recordErr(diags, error.WrongMainType, node.beg, node.end);
-            return null;
-        };
-        if (n > 1) {
-            try errors.recordErr(diags, error.MainArity, node.beg, node.end);
-            return null;
-        }
-        return @as(?myc.AnyValue, try self.mainProc(io, wo, ro, n, value));
-    }
-
-    /// mainProc reapplies the entrypoint's In type to a def's Proc, converting
-    /// Proc.Tuple[Ctx, In], Out] (a closure) or Proc[In, Out] (a proc) into
-    /// the entrypoint's Proc[In, Out].
-    fn mainProc(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
-        inline for (0..MaxParams + 1) |k| {
-            if (n == k) return try self.mainProcN(io, wo, ro, k, proc_value);
-        }
-        return error.TooManyParameters;
-    }
-
-    fn mainProcN(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, comptime n: usize, proc_value: myc.AnyValue) !myc.AnyValue {
-        _ = .{ self, n };
-        // Re-read the def's program (its data is the packed Proc value, i.e.
-        // just the AnyProg) and re-post it under the entrypoint type,
-        // preserving the def's declared return type.
-        const loaded = try myc.load(myc.Proc(anyopaque, anyopaque), io, ro, .{ .cid = proc_value.ref.cid });
-        var ht = try myc.ManagedType.init(io, std.heap.page_allocator, ro, proc_value._type);
-        defer ht.deinit();
-        const out_at = switch (ht.x) {
-            .proc => |p| p.out,
-            // Not a Proc descriptor (shouldn't happen: mainProc is only called
-            // on PROC-typed values); fall back to the value's own type.
-            else => proc_value._type,
-        };
-        const in_at = try mainInputAt(io, wo, ro, proc_value);
-        return makeProcValue(io, wo, in_at, out_at, loaded.prog, proc_input_flag);
-    }
-
-    // constantInit wraps a non-Procc compile-time value in a Proc[In, Out]
-    // (In empty) that returns it via a single DATA node.
-    fn constantInit(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, value: myc.AnyValue) !myc.AnyValue {
-        _ = zctx;
-        const pb = try self.allocator.create(myc.ProgBuilder);
-        defer self.allocator.destroy(pb);
-        pb.* = myc.ProgBuilder.init(self.allocator);
-        defer pb.deinit();
-        const data_node = try pb.data();
-        _ = data_node;
-        const anyprog = try pb.flush(io, wo, value);
-        const in_at = try anyTypeFor(io, wo, .{ .product = &.{} });
-        return makeProcValue(io, wo, in_at, value._type, anyprog, proc_input_flag);
+        const expr = found orelse return null;
+        return try self.compileEntryExpr(zctx, io, wo, diags, values_index, builtins, macro_index, &scopes[found_file], expr, ast_index);
     }
 
     // resolveImports fetches each module referenced in an import directive and

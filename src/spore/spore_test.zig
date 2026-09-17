@@ -2,6 +2,7 @@ const std = @import("std");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const spore = @import("root.zig");
+const myc = @import("mycelium");
 
 test "builder builds a simple multi-file module" {
     // The Builder owns the loaded source FileSlices, so an arena is used to
@@ -72,9 +73,11 @@ test "builder resolves imports and references alias definitions" {
     const io = std.testing.io;
 
     // main.sp imports the stdlib "bits" package and aliases one of its symbols.
+    // The file lives in a package directory, so building "pkg" compiles it as a
+    // module.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "main.sp", 0o100644, "(#import \"bits\")\nB8 = bits.B8\nAlias = bits.B16\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "(#import \"bits\")\nB8 = bits.B8\nAlias = bits.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -84,7 +87,7 @@ test "builder resolves imports and references alias definitions" {
     // The main module defines B8 and Alias, referencing symbols from the
     // imported bits package (added implicitly as the Builder's last source);
     // those aliases are bumped into this Module's NS.
-    const module = try buildExpectClean(&builder, &store, "main.sp");
+    const module = try buildExpectClean(&builder, &store, "pkg");
     try std.testing.expectEqual(@as(usize, 2), module.ns.len);
 
     // The imported bits package was compiled and cached too.
@@ -120,10 +123,11 @@ test "lambda body calls an imported ns.get without a local alias" {
     // main.sp imports the stdlib "ns" package and a lambda body calls
     // (ns.get ...) and annotates its parameter with ns.NS directly — no
     // top-level `(def ns_get ns.get)` alias. The call head resolves from the
-    // file scope's imported `ns.get` entry.
+    // file scope's imported `ns.get` entry. The package directory makes this a
+    // module build.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "main.sp", 0o100644, "(#import \"ns\")\nlookup = \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "(#import \"ns\")\nlookup = \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -131,7 +135,7 @@ test "lambda body calls an imported ns.get without a local alias" {
     defer builder.deinit();
 
     // Compiles cleanly: zero diagnostics.
-    const module = try buildExpectClean(&builder, &store, "main.sp");
+    const module = try buildExpectClean(&builder, &store, "pkg");
     try std.testing.expectEqual(@as(usize, 1), module.ns.len);
 }
 
@@ -146,15 +150,15 @@ test "builder rejects import cycles" {
 
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a.sp", 0o100644, "(#import \"b.sp\")\nA = 1\n");
-    try w.putFile(io, "b.sp", 0o100644, "(#import \"a.sp\")\nB = 2\n");
+    try w.putFile(io, "pkg/a.sp", 0o100644, "(#import \"pkg/b.sp\")\nA = 1\n");
+    try w.putFile(io, "pkg/b.sp", 0o100644, "(#import \"pkg/a.sp\")\nB = 2\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
-    try std.testing.expectError(error.ImportCycle, buildExpectClean(&builder, &store, "a.sp"));
+    try std.testing.expectError(error.ImportCycle, buildExpectClean(&builder, &store, "pkg"));
 }
 
 test "imported type alias resolves in a type position" {
@@ -327,4 +331,33 @@ test "builder evalScript unmarshals a trailing list literal" {
     try std.testing.expectEqualStrings("a", strs[0]);
     try std.testing.expectEqualStrings("b", strs[1]);
     try std.testing.expectEqualStrings("c", strs[2]);
+}
+
+test "builder build compiles a file path as a script" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // The source root holds a single .sp file; building it by name selects
+    // script mode, so its last expression becomes the module's `""` entry.
+    var w = wantfs.Writer.init(allocator, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "app.sp", 0o100644, "(#import \"bits\")\n\\{} bits.B8 {9}\n");
+    const root = try w.flush(io);
+
+    var wf = spore.WantFSSource.init(store.ro(), root);
+    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    defer builder.deinit();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
+    defer diags.deinit();
+    const mod = try builder.build(io, store.ro(), store.wo(), "app.sp", &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const entry = try mod.main(io, allocator, store.ro());
+    try std.testing.expectEqual(myc.TypeCode.PROC, entry._type.type2.code);
 }

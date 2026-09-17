@@ -29,6 +29,10 @@ pub const Source = struct {
     prefix: []const u8 = "",
     data: *anyopaque,
     func: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice,
+    // is_file reports whether `path` names a single file (rather than a
+    // directory/package) in this source. `path` is prefix-stripped before the
+    // callback runs; ImportNotFound means this source has no such path.
+    is_file: *const fn (data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool,
 
     // import returns ImportNotFound unless `path` starts with `prefix`; when
     // it does, it strips the prefix and dispatches the remainder to `func`.
@@ -37,6 +41,14 @@ pub const Source = struct {
             return error.ImportNotFound;
         }
         return self.func(self.data, io, alloc, path[self.prefix.len..]);
+    }
+
+    // isFile reports whether `path` resolves to a file in this source.
+    pub fn isFile(self: Source, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !bool {
+        if (!std.mem.startsWith(u8, path, self.prefix)) {
+            return error.ImportNotFound;
+        }
+        return self.is_file(self.data, io, alloc, path[self.prefix.len..]);
     }
 };
 
@@ -53,7 +65,7 @@ pub const WantFSSource = struct {
     // source erases the importer into a Source callback bound to this
     // instance.
     pub fn source(self: *WantFSSource) Source {
-        return .{ .data = @ptrCast(self), .func = wantfsImportFn };
+        return .{ .data = @ptrCast(self), .func = wantfsImportFn, .is_file = wantfsIsFileFn };
     }
 
     // load materializes the FileSlice for `path` out of the Root.
@@ -78,11 +90,26 @@ pub const WantFSSource = struct {
         out[0] = .{ .name = name, .contents = contents };
         return out;
     }
+
+    // isFile reports whether `path` resolves to a single spore source file.
+    fn isFile(self: *WantFSSource, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !bool {
+        const entries = try decodeEntries(alloc, io, self.ro, self.root);
+        defer freeEntries(alloc, entries);
+
+        if (try isDir(entries, path)) return false;
+        if (!std.mem.endsWith(u8, path, ".sp")) return error.ImportNotFound;
+        return true;
+    }
 };
 
 fn wantfsImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice {
     const wf: *WantFSSource = @ptrCast(@alignCast(data));
     return wf.load(io, alloc, path);
+}
+
+fn wantfsIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool {
+    const wf: *WantFSSource = @ptrCast(@alignCast(data));
+    return wf.isFile(io, alloc, path);
 }
 
 // JSONSource produces FileSlices from a JSON object whose keys are package
@@ -99,7 +126,7 @@ pub const JSONSource = struct {
     // source erases the importer into a Source callback bound to this
     // instance.
     pub fn source(self: *const JSONSource) Source {
-        return .{ .data = @ptrCast(@constCast(self)), .func = jsonImportFn };
+        return .{ .data = @ptrCast(@constCast(self)), .func = jsonImportFn, .is_file = jsonIsFileFn };
     }
 
     // load materializes the FileSlice for `path` out of the JSON object.
@@ -154,11 +181,44 @@ pub const JSONSource = struct {
         std.mem.sort(File, files.items, {}, lessThanFile);
         return files.toOwnedSlice(alloc);
     }
+
+    // isFile reports whether `path` is a single .sp key in the JSON object.
+    fn isFile(self: *const JSONSource, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !bool {
+        _ = io;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, self.data, .{});
+        defer parsed.deinit();
+        const entries = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return error.NotJSONObject,
+        };
+
+        if (entries.get(path)) |v| {
+            if (v != .string) return error.ImportNotFound;
+            if (!std.mem.endsWith(u8, path, ".sp")) return error.ImportNotFound;
+            return true;
+        }
+
+        // Otherwise it is a directory when some .sp key sits beneath it.
+        var it = entries.iterator();
+        while (it.next()) |kv| {
+            const key = kv.key_ptr.*;
+            if (kv.value_ptr.* != .string) continue;
+            if (!std.mem.endsWith(u8, key, ".sp")) continue;
+            if (path.len == 0) return false;
+            if (key.len > path.len and std.mem.startsWith(u8, key, path) and key[path.len] == '/') return false;
+        }
+        return error.ImportNotFound;
+    }
 };
 
 fn jsonImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!FileSlice {
     const j: *const JSONSource = @ptrCast(@alignCast(data));
     return j.load(io, alloc, path);
+}
+
+fn jsonIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool {
+    const j: *const JSONSource = @ptrCast(@alignCast(data));
+    return j.isFile(io, alloc, path);
 }
 
 // Builder builds a Module from a set of sources, recursively compiling every
@@ -210,7 +270,12 @@ pub const Builder = struct {
     // is the read handle for the same store (used to resolve imported symbols).
     // When the compilation fails (diagnostics are produced), `diags` is
     // populated with the error details and error.CompileFailed is returned.
+    // A `path` that resolves to a source file (rather than a directory/package)
+    // is compiled in script mode: its last top-level expression is the entry.
     pub fn build(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
+        if (try self.pathIsFile(io, path)) {
+            return self.buildScript(io, ro, wo, path, diags);
+        }
         return self.buildPath(io, ro, wo, path, diags, false);
     }
 
@@ -270,6 +335,42 @@ pub const Builder = struct {
         const result = try mvm.doEval(MT, io, alloc, ro, wo, lazy);
         try zmyc.sync(MT, io, alloc, ro, dst, result);
         return try zmyc.unmarshal(T, alloc, io, ro, result);
+    }
+
+    // pathIsFile reports whether `path` resolves to a single source file in
+    // one of the Builder's sources (or its standard library). The source order
+    // mirrors loadRawFileSlice: the first source that resolves the path decides.
+    fn pathIsFile(self: *Self, io: std.Io, path: []const u8) !bool {
+        for (self.srcs) |src| {
+            if (src.isFile(io, self.allocator, path)) |f| return f else |_| {}
+        }
+        if (self.stdlib.isFile(io, self.allocator, path)) |f| return f else |_| {}
+        return false;
+    }
+
+    // buildScript compiles the file at `path` in script mode and returns a
+    // Module whose `""` entry is the compiled value of the script's last
+    // top-level expression. Imports are resolved from the Builder's sources and
+    // the standard library; the imported packages are built into the same store
+    // first, exactly like build. A trailing lambda therefore becomes the
+    // module's main Proc, ready for spore.run.
+    fn buildScript(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
+        const files = try self.loadRawFileSlice(io, path);
+        defer freeFileSlice(self.allocator, files);
+        if (files.len != 1) return error.ImportNotFound;
+
+        var comp = Compiler.init(self.allocator, preamble, self.moduleImporter());
+        defer comp.deinit();
+
+        // Build every imported package into the store first, so imports resolve
+        // as pure lookups during the script compile.
+        const imports = try comp.scanImports(self.allocator, files);
+        defer freeImportSlice(self.allocator, imports);
+        for (imports) |dep| {
+            _ = try self.buildPath(io, ro, wo, dep, diags, false);
+        }
+
+        return comp.compileScriptModule(io, wo, ro, files[0].contents, diags);
     }
 
     // moduleImporter returns the single ModuleImporter callback, which looks

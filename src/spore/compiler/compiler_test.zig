@@ -85,16 +85,16 @@ test "compiler empty package" {
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
-test "compiler records an expected-directive diag for a literal at top level" {
+test "a literal at top level becomes the module's main" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, "42");
 
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("expected a directive", d.diags.items.items[0].msg);
-    // The literal is not a directive, so nothing is exported.
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    // The literal is the single unassigned expression, stored under "".
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+    _ = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
 }
 
 test "compiler import directive" {
@@ -120,7 +120,7 @@ test "stdlib strings compiles" {
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
-test "init is unset without a main directive" {
+test "a module without an unassigned expression has no main" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
@@ -130,35 +130,35 @@ test "init is unset without a main directive" {
     try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
-test "main on a closure-shaped lambda def sets init to a #Proc" {
+test "a closure-valued def with a trailing expression sets main to a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main entry)\nentry = (#closure \\{} B8 {42})\n");
+    const output = try compileSource(&d.store, &d.diags, "entry = (#closure \\{} B8 {42})\nentry\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "main on a literal wraps it in a #Proc" {
+test "a literal unassigned expression is stored as main as-is" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main \"hello\")\n");
+    const output = try compileSource(&d.store, &d.diags, "\"hello\"\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(.PROC, init._type.type2.code);
+    // No wrapping: the entrypoint is the string itself, not a Proc.
+    try std.testing.expect(init._type.type2.code != .PROC);
 }
 
-test "main on an undefined symbol records a diag" {
+test "an unassigned expression with an undefined symbol records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main missing)\n");
+    try std.testing.expectError(error.CompileFailed, compileSource(&d.store, &d.diags, "missing\n"));
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("main refers to an undefined symbol", d.diags.items.items[0].msg);
-    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
+    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
 }
 
 test "a single-argument main's in is the argument's type, not a #Product" {
@@ -167,7 +167,7 @@ test "a single-argument main's in is the argument's type, not a #Product" {
     defer d.diags.deinit();
     // mvm.apply hands main its marshalled argument as the whole input, so a
     // one-parameter lambda's entrypoint input is the parameter cell itself.
-    const output = try compileSource(&d.store, &d.diags, "(#main f)\nf = \\{x: B32} B32 {x}\n");
+    const output = try compileSource(&d.store, &d.diags, "f = \\{x: B32} B32 {x}\nf\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
@@ -182,36 +182,49 @@ test "a single-argument main's in is the argument's type, not a #Product" {
     try std.testing.expectEqual(@as(u32, 32), in_ht.x.array.len);
 }
 
-test "main on a multi-parameter lambda def records a MainArity diag" {
+test "a multi-parameter lambda unassigned expression is a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main add)\nadd = (#closure \\{a: B32, b: B32} B32 {42})\n");
+    const output = try compileSource(&d.store, &d.diags, "add = (#closure \\{a: B32, b: B32} B32 {42})\nadd\n");
 
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
-    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "duplicate main directive records a diag" {
+test "two unassigned expressions records an AmbiguousMain diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main 1)\n(#main 2)\n");
+    try std.testing.expectError(error.CompileFailed, compileSource(&d.store, &d.diags, "1\n2\n"));
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("duplicate main directive", d.diags.items.items[0].msg);
-    _ = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
+    try std.testing.expectEqualStrings("more than one expression could be the module's main; the compiler doesn't know which one to use", d.diags.items.items[0].msg);
 }
 
-test "main on an inline lambda sets init to a #Proc" {
+test "unassigned expressions in two files records an AmbiguousMain diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // The lambda is compiled in place: init is a Proc whose input is the
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "1\n" },
+        .{ .name = "b.sp", .contents = "2\n" },
+    };
+    try std.testing.expectError(error.CompileFailed, compileFiles(&d.store, &d.diags, files[0..]));
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("more than one expression could be the module's main; the compiler doesn't know which one to use", d.diags.items.items[0].msg);
+}
+
+test "an inline lambda sets main to a #Proc" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The lambda is compiled in place: main is a Proc whose input is the
     // single parameter's type directly (mvm.apply hands main its marshalled
     // argument as the whole input).
-    const output = try compileSource(&d.store, &d.diags, "(#main \\{x: B32} B32 {x})\n");
+    const output = try compileSource(&d.store, &d.diags, "\\{x: B32} B32 {x}\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
@@ -225,46 +238,56 @@ test "main on an inline lambda sets init to a #Proc" {
     try std.testing.expectEqual(@as(u32, 32), in_ht.x.array.len);
 }
 
-test "main on an inline zero-parameter lambda sets init" {
+test "an inline zero-parameter lambda sets main" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main \\{} Unit {42})\n");
+    const output = try compileSource(&d.store, &d.diags, "\\{} Unit {42}\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "main on an inline proc directive lambda sets init" {
+test "an inline proc directive lambda sets main" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main (#proc \\{} B8 {42}))\n");
+    const output = try compileSource(&d.store, &d.diags, "(#proc \\{} B8 {42})\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "main on an inline two-parameter lambda records a MainArity diag" {
+test "an inline two-parameter lambda is a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main \\{a: B8, b: B8} B8 {a})\n");
+    const output = try compileSource(&d.store, &d.diags, "\\{a: B8, b: B8} B8 {a}\n");
 
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
-    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
 test "an inline main body referencing an undefined symbol records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main \\{} Unit {missing})\n");
+    const output = try compileSource(&d.store, &d.diags, "\\{} Unit {missing}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
     _ = output;
+}
+
+test "the #main directive was removed" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(#main \\{} Unit {42})\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("the #main directive was removed; a module's main is its single unassigned expression", d.diags.items.items[0].msg);
 }
 
 test "def with an assignment body compiles to a #Proc" {
@@ -360,17 +383,6 @@ test "an unknown #prim at the head of an SExpr records a semantic diag" {
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("no such primitive", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "an unknown #prim directive records a semantic diag" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#bogus 1 2)\n");
-
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("no such primitive", d.diags.items.items[0].msg);
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
 test "multi-error recovery collects independent failing defs" {
@@ -513,25 +525,25 @@ test "a lambda's own assignments do not force a closure" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "main on a lambda-defined def sets init to a #Proc" {
+test "a lambda-defined def with a trailing expression sets main to a #Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main f)\nf = \\{} Unit {42}\n");
+    const output = try compileSource(&d.store, &d.diags, "f = \\{} Unit {42}\nf\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "main on a multi-parameter lambda-defined def records a MainArity diag" {
+test "a multi-parameter lambda-defined def with a trailing expression sets main" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#main add)\nadd = \\{a: B32, b: B32} B32 {(#concat a b)}\n");
+    const output = try compileSource(&d.store, &d.diags, "add = \\{a: B32, b: B32} B32 {(#concat a b)}\nadd\n");
 
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("main accepts at most one parameter", d.diags.items.items[0].msg);
-    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
+    try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
 test "lambda return type constrains the body's expected type" {
@@ -2274,7 +2286,7 @@ test "an inline main runs through the vm" {
     // a symbol-defined main would.
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
-    const mod = try r.compileModule("B8 = (#Array #Bit 8)\n(#main \\{x: B8} B8 {x})\n", &diags);
+    const mod = try r.compileModule("B8 = (#Array #Bit 8)\n\\{x: B8} B8 {x}\n", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     const init = try mod.main(r.io(), std.testing.allocator, r.ro());
 
@@ -2291,7 +2303,7 @@ test "an inline main closure runs through the vm" {
     // level; its promotion to main strips the (empty) context.
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
-    const mod = try r.compileModule("f = \\{x: B8} B8 {x}\n(#main \\{x: B8} B8 {(f x)})\n", &diags);
+    const mod = try r.compileModule("f = \\{x: B8} B8 {x}\n\\{x: B8} B8 {(f x)}\n", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     const init = try mod.main(r.io(), std.testing.allocator, r.ro());
 
@@ -2685,6 +2697,53 @@ test "compileScript evaluates a trailing table literal" {
     defer std.testing.allocator.free(p.b);
     try std.testing.expectEqualStrings("x", p.a);
     try std.testing.expectEqualStrings("y", p.b);
+}
+
+test "compileScriptModule stores a trailing lambda's Proc under the empty key" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const source = "f = \\{} B8 {7}\nf\n";
+    const mod = try compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), source, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    // The last expression is the module's `""` entry, a Proc.
+    const entry = try mod.main(std.testing.io, std.testing.allocator, store.ro());
+    try std.testing.expectEqual(myc.TypeCode.PROC, entry._type.type2.code);
+}
+
+test "compileScriptModule stores a non-proc trailing value as-is" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const mod = try compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), "42\n", &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const entry = try mod.main(std.testing.io, std.testing.allocator, store.ro());
+    try std.testing.expect(entry._type.type2.code != .PROC);
+}
+
+test "compileScriptModule requires a trailing expression" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    try std.testing.expectError(
+        error.CompileFailed,
+        compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), "f = \\{} B8 {1}\n", &diags),
+    );
+    try std.testing.expect(diags.count() > 0);
 }
 
 test "#loop runs a finite state machine and returns the final state" {

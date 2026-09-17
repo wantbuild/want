@@ -239,6 +239,30 @@ fn appFailure(jc: *sys.JobCtx, err: anyerror, diags: *spore.Diagnostics) !myc.An
     return try exec_root.task_marshaller.makeAnyValue(Failure, io, wo, f);
 }
 
+// notAProcFailure marshals a Failure for a run entrypoint that is not a Proc: a
+// script's last expression may compile to any value, and only a Proc can be
+// applied. The message pretty-prints the offending value so the user can see
+// what the script produced.
+fn notAProcFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, value: myc.AnyValue) !myc.AnyValue {
+    const io = jc.io;
+    const wo = jc.store.wo();
+
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("want run doesn't know what to do with ");
+    try myc.print.AnyValue(w, io, alloc, jc.store.ro(), value);
+    const message = try aw.toOwnedSlice();
+    defer alloc.free(message);
+
+    const f = Failure{
+        .code = try zigcelium.marshal([]const u8, io, wo, "NotAProc"),
+        .message = try zigcelium.marshal([]const u8, io, wo, message),
+        .trace = try zigcelium.marshal([]const u8, io, wo, ""),
+    };
+    return try exec_root.task_marshaller.makeAnyValue(Failure, io, wo, f);
+}
+
 // compileOp builds the module at `t.path` and returns it. It does not write
 // to the shared process stdout: ops run as (possibly nested) jobs, and
 // writing to stdout from a job would corrupt a test runner's --listen
@@ -518,17 +542,17 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     };
     const init = try mod.main(io, alloc, ro);
 
-    // The entrypoint is a typed Proc given as an AnyValue (its type carries
-    // In/Out). Build its input to match its declared input type: an empty
-    // product (a main that ignores its namespace) gets an empty input,
-    // otherwise the task's (NS-shaped) namespace.
+    // The entrypoint must be a typed Proc given as an AnyValue (its type
+    // carries In/Out). Anything else is not something `run` can execute: hand
+    // back a Failure that names the offending value (e.g. a script whose last
+    // expression is a literal).
     var input = try zigcelium.makeAnyValue(mvm.NS, io, wo, t.ns);
     {
         var ht = try myc.ManagedType.init(io, alloc, ro, init._type);
         defer ht.deinit();
         const pd = switch (ht.x) {
             .proc => |p| p,
-            else => return error.NoMain,
+            else => return .{ .err = try notAProcFailure(jc, alloc, init) },
         };
         if (pd.in.type2.code == myc.TypeCode.PRODUCT and pd.in.type2.data == 0) {
             input = try zigcelium.makeAnyValue(myc.Unit, io, wo, myc.Unit{ .data = .{} });
@@ -624,7 +648,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
 
     var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "(#main entry)\nentry = \\{} B8 {42}\n");
+    try w.putFile(io, "mod/app.sp", 0o100644, "entry = \\{} B8 {42}\nentry\n");
     const root = try w.flush(io);
 
     // A populated namespace: one well-known key bound to a non-sys port token.
@@ -636,7 +660,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     var entries = [_]mvm.NSEntry{entry};
     const ns = try zigcelium.marshal([]mvm.NSEntry, io, rw.wo(), entries[0..]);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp", .ns = ns };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(Task, io, rw.wo(), task),
@@ -664,10 +688,10 @@ test "spore.run executes an entry point and returns a bit pattern" {
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "(#main entry)\nentry = \\{} B8 {42}\n");
+    try w.putFile(io, "mod/app.sp", 0o100644, "entry = \\{} B8 {42}\nentry\n");
     const root = try w.flush(io);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -684,7 +708,7 @@ test "spore.run executes an entry point and returns a bit pattern" {
     try std.testing.expectEqual(@as(u8, 42), value);
 }
 
-test "spore.run wraps a literal in a #Proc when main is a value" {
+test "spore.run reports a literal module main as not a proc" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -695,10 +719,11 @@ test "spore.run wraps a literal in a #Proc when main is a value" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "(#main \"hello\")\n");
+    // A module's main can be any value; this one is a string, so run fails.
+    try w.putFile(io, "mod/app.sp", 0o100644, "\"hello\"\n");
     const source = try w.flush(io);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "mod" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -706,14 +731,18 @@ test "spore.run wraps a literal in a #Proc when main is a value" {
 
     const result = try system.spawn(rw.ro(), stask);
     const res = try result[1].await();
-    const got = switch (res) {
-        .ok => |v| v,
-        .err => return error.Unexpected,
+    const err_val = switch (res) {
+        .ok => return error.Unexpected,
+        .err => |v| v,
     };
-
-    const value = try zigcelium.unwrapAnyValue([]const u8, std.testing.io, std.testing.allocator, rw.ro(), got);
-    defer std.testing.allocator.free(value);
-    try std.testing.expectEqualStrings("hello", value);
+    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, std.testing.io, std.testing.allocator, rw.ro(), err_val);
+    defer {
+        std.testing.allocator.free(fail.code);
+        std.testing.allocator.free(fail.message);
+        std.testing.allocator.free(fail.trace);
+    }
+    try std.testing.expectEqualStrings("NotAProc", fail.code);
+    try std.testing.expect(std.mem.indexOf(u8, fail.message, "want run doesn't know what to do with") != null);
 }
 
 test "spore.run fails when the module has no main" {
@@ -727,10 +756,10 @@ test "spore.run fails when the module has no main" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "x = 1\n");
+    try w.putFile(io, "mod/app.sp", 0o100644, "x = 1\n");
     const source = try w.flush(io);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "mod" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -742,6 +771,44 @@ test "spore.run fails when the module has no main" {
         .ok => return error.Unexpected,
         .err => {},
     }
+}
+
+test "spore.run reports a non-proc script result" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const rw = system.fsstore.rw();
+    var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
+    defer w.deinit();
+    // A single-file path is a script; this one's last expression is a literal,
+    // so its entrypoint is not a Proc.
+    try w.putFile(io, "app.sp", 0o100644, "42\n");
+    const source = try w.flush(io);
+
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp" };
+    const stask = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN),
+        .input = try exec_root.task_marshaller.makeAnyValue(Task, io, rw.wo(), task),
+    };
+
+    const result = try system.spawn(rw.ro(), stask);
+    const res = try result[1].await();
+    const err_val = switch (res) {
+        .ok => return error.Unexpected,
+        .err => |v| v,
+    };
+    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, std.testing.allocator, rw.ro(), err_val);
+    defer {
+        std.testing.allocator.free(fail.code);
+        std.testing.allocator.free(fail.message);
+        std.testing.allocator.free(fail.trace);
+    }
+    try std.testing.expectEqualStrings("NotAProc", fail.code);
+    try std.testing.expect(std.mem.indexOf(u8, fail.message, "want run doesn't know what to do with") != null);
 }
 
 test "spore.eval Task syncs a directory tree across stores" {
@@ -798,11 +865,11 @@ test "spore.run with multiple source files" {
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
     try w.startFile(io, "mod", 0o040000);
-    try w.putFile(io, "mod/app.sp", 0o100644, "(#main entry)\nentry = \\{} B8 {77}\n");
+    try w.putFile(io, "mod/app.sp", 0o100644, "entry = \\{} B8 {77}\nentry\n");
     try w.putFile(io, "mod/lib.sp", 0o100644, "h = 99\n");
     const root = try w.flush(io);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod/app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -830,10 +897,10 @@ test "spore.compile surfaces diagnostics in the failure value" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "bad = \\{} B8 {missing}\n");
+    try w.putFile(io, "mod/app.sp", 0o100644, "bad = \\{} B8 {missing}\n");
     const root = try w.flush(io);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const spawned = try spawn(std.testing.io, &system, rw.ro(), rw.wo(), task);
     const res = try spawned[1].await();
 
@@ -863,10 +930,10 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "(#main entry)\nentry = \\{} B8 {7}\n");
+    try w.putFile(io, "mod/app.sp", 0o100644, "entry = \\{} B8 {7}\nentry\n");
     const root = try w.flush(io);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -898,10 +965,10 @@ test "spore.compile returns a marshalled Module" {
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "(#main entry)\nentry = \\{} B8 {1}\n");
+    try w.putFile(io, "mod/app.sp", 0o100644, "entry = \\{} B8 {1}\nentry\n");
     const root = try w.flush(io);
 
-    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+    const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const spawned = try spawn(std.testing.io, &system, rw.ro(), rw.wo(), task);
     const res = try spawned[1].await();
     const got = switch (res) {
@@ -921,9 +988,9 @@ const runSnippet = struct {
         const io = std.testing.io;
         var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
         defer w.deinit();
-        try w.putFile(io, "app.sp", 0o100644, source);
+        try w.putFile(io, "mod/app.sp", 0o100644, source);
         const root = try w.flush(io);
-        const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app.sp" };
+        const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
         const stask = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
             .input = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, rw.wo(), task),
@@ -942,13 +1009,13 @@ const runSnippet = struct {
 test "spore.run executes a lambda with an assignment" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(#main f)\nf = \\{} B8 { x = 42 x }\n", u8, @as(u8, 42));
+    try runSnippet.run(tmp, "f = \\{} B8 { x = 42 x }\nf\n", u8, @as(u8, 42));
 }
 
 test "spore.run executes a def with a lambda body" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(#main f)\nf = \\{} Unit {42}\n", u8, @as(u8, 42));
+    try runSnippet.run(tmp, "f = \\{} Unit {42}\nf\n", u8, @as(u8, 42));
 }
 
 test "spore.run executes a lambda with a parameter" {
@@ -957,46 +1024,46 @@ test "spore.run executes a lambda with a parameter" {
     // B8 is used here because the spore.run op's exec path has a CID mismatch
     // for 32+ bit type descriptors between the VM's internal store and
     // deriveAnyType. B8 inference works and proves the mechanism is sound.
-    try runSnippet.run(tmp, "(#main f)\nid = \\{x: B8} B8 {x}\nf = \\{} AnyValue {(id 5)}\n", u8, @as(u8, 5));
+    try runSnippet.run(tmp, "id = \\{x: B8} B8 {x}\nf = \\{} AnyValue {(id 5)}\nf\n", u8, @as(u8, 5));
 }
 
 test "spore.run assignments bind multiple variables and returns the named one" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(#main f)\nf = \\{} B8 { a = 1 b = 2 b }\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, "f = \\{} B8 { a = 1 b = 2 b }\nf\n", u8, @as(u8, 2));
 }
 
 test "spore.run assignment shadowing picks the inner binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(#main f)\nf = \\{} B8 { a = 1 a = 2 a }\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, "f = \\{} B8 { a = 1 a = 2 a }\nf\n", u8, @as(u8, 2));
 }
 
 test "spore.run assignment body may use an outer binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, "(#main f)\nf = \\{} B8 { a = 7 b = a b }\n", u8, @as(u8, 7));
+    try runSnippet.run(tmp, "f = \\{} B8 { a = 7 b = a b }\nf\n", u8, @as(u8, 7));
 }
 
 test "spore.run applies xor to two bits and returns the XOR" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // xor(1,1) = 0 (a single bit)
-    try runSnippet.run(tmp, "(#main f)\nf = \\{} B1 {(#xor 1 1)}\n", u1, @as(u1, 0));
+    try runSnippet.run(tmp, "f = \\{} B1 {(#xor 1 1)}\nf\n", u1, @as(u1, 0));
 }
 
 test "spore.run applies xor to differing bits and returns 1" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // xor(1,0) = 1 (a single bit)
-    try runSnippet.run(tmp, "(#main f)\nf = \\{} B1 {(#xor 1 0)}\n", u1, @as(u1, 1));
+    try runSnippet.run(tmp, "f = \\{} B1 {(#xor 1 0)}\nf\n", u1, @as(u1, 1));
 }
 
 test "spore.run reads a regular input parameter" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // id(a) returns its B8 parameter, so run's call id(5) yields 5 as u8.
-    try runSnippet.run(tmp, "(#main f)\nid = \\{a: B8} B8 {a}\nf = \\{} AnyValue {(id 5)}\n", u8, @as(u8, 5));
+    try runSnippet.run(tmp, "id = \\{a: B8} B8 {a}\nf = \\{} AnyValue {(id 5)}\nf\n", u8, @as(u8, 5));
 }
 
 // failingImport is a ModuleImporter that rejects every import: the tests
