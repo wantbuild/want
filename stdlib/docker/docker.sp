@@ -1,5 +1,5 @@
-(#import "build")
-(#import "linux")
+build = (#import "build")
+linux = (#import "linux")
 
 /// pull pulls the OCI image described by task (the registry base including
 /// its /v2/ API path, the repository path, the manifest digest algorithm and

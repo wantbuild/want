@@ -97,14 +97,65 @@ test "a literal at top level becomes the module's main" {
     _ = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
 }
 
-test "compiler import directive" {
+test "compiler import binding" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#import \"foo\" \"bar\")");
+    const output = try compileSource(&d.store, &d.diags, "foo = (#import \"foo/path\")\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "compiler rejects a duplicate import binding" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "foo = (#import \"foo\")\nfoo = (#import \"bar\")\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}
+
+test "compiler rejects a def that collides with a module binding" {
+    // Def before import, and import before def: both are duplicate symbols.
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "foo = 1\nfoo = (#import \"foo\")\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+
+    var d2 = fresh();
+    defer d2.store.deinit();
+    defer d2.diags.deinit();
+    _ = try compileSource(&d2.store, &d2.diags, "foo = (#import \"foo\")\nfoo = 1\n");
+    try std.testing.expectEqual(@as(usize, 1), d2.diags.count());
+}
+
+test "compiler rejects a malformed import" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // More than one path.
+    _ = try compileSource(&d.store, &d.diags, "foo = (#import \"a\" \"b\")\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+
+    var d2 = fresh();
+    defer d2.store.deinit();
+    defer d2.diags.deinit();
+    // A non-String path.
+    _ = try compileSource(&d2.store, &d2.diags, "foo = (#import 5)\n");
+    try std.testing.expectEqual(@as(usize, 1), d2.diags.count());
+}
+
+test "compiler rejects the old bare import directive" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Unassigned imports are no longer directives; this is an unknown
+    // directive and must not become the module's main.
+    const output = try compileSource(&d.store, &d.diags, "(#import \"foo\")\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
 test "stdlib strings compiles" {
@@ -2188,7 +2239,7 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(std.testing.io, "a/a.sp", 0o100644, "process = \\{ctx: String, op: String, input: AnyValue} String { op }\n");
-    try w.putFile(std.testing.io, "b/b.sp", 0o100644, "(#import \"a\")\n" ++
+    try w.putFile(std.testing.io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++
         "go = \\{} String {(a.process \"ctx\" \"op.name\" \"hello\")}\n");
     const root = try w.flush(std.testing.io);
 
@@ -2607,7 +2658,7 @@ test "structs and tagged unions resolve from a foreign module" {
 
     var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, import_source);
     defer compiler.deinit();
-    const files = [_]spore.File{.{ .name = "b.sp", .contents = "(#import \"a\")\n" ++
+    const files = [_]spore.File{.{ .name = "b.sp", .contents = "a = (#import \"a\")\n" ++
         "getx = \\{p: a.Point} B8 {(p x)}\n" ++
         "mk = \\{} a.Point {(#typed a.Point {y: 2, x: 1})}\n" ++
         "circle = \\{} a.Shape {(#typed a.Shape {circle: 7})}\n" ++

@@ -1,4 +1,4 @@
-(#import "ns")
+ns = (#import "ns")
 
 /// Ctx is the build context: a namespace of resources handed to every build
 /// task. It maps the well-known names "stdin", "stdout", "stderr" and "sys"

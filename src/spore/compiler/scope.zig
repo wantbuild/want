@@ -161,22 +161,34 @@ pub fn primFromName(name: []const u8) ?Prim {
 }
 
 // FileScope maps the aliases visible in a single file's namespace to values.
-// Imported modules dump `{path}.{symbol}` entries here. A type alias is
+// An import binding `sym = (#import "path")` dumps the module's symbols here
+// as `{sym}.{symbol}` entries and records `sym` in `modules`. A type alias is
 // exported as a value whose dynamic type is an AnyType — "a value that is a
 // type" — so resolveTypeSym recovers it by unwrapping that value. Keys are
 // duplicated and owned by the scope, freed on deinit.
 pub const FileScope = struct {
     allocator: std.mem.Allocator,
     map: std.StringHashMap(myc.AnyValue),
+    /// modules is the set of module symbols bound in this file's namespace by
+    /// import assignments. It is per-file (each file has its own imports), so
+    /// it tracks bindings independently of the `{sym}.{symbol}` entries.
+    modules: std.StringHashMap(void),
 
     pub fn init(allocator: std.mem.Allocator) FileScope {
-        return .{ .allocator = allocator, .map = std.StringHashMap(myc.AnyValue).init(allocator) };
+        return .{
+            .allocator = allocator,
+            .map = std.StringHashMap(myc.AnyValue).init(allocator),
+            .modules = std.StringHashMap(void).init(allocator),
+        };
     }
 
     pub fn deinit(self: *FileScope) void {
         var it = self.map.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.map.deinit();
+        var mit = self.modules.keyIterator();
+        while (mit.next()) |key| self.allocator.free(key.*);
+        self.modules.deinit();
     }
 
     pub fn get(self: *const FileScope, key: []const u8) ?myc.AnyValue {
@@ -187,6 +199,19 @@ pub const FileScope = struct {
         const owned = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned);
         try self.map.put(owned, value);
+    }
+
+    /// hasModule reports whether `sym` is bound to a module in this file.
+    pub fn hasModule(self: *const FileScope, sym: []const u8) bool {
+        return self.modules.contains(sym);
+    }
+
+    /// addModule records `sym` as a module binding. The key is duplicated and
+    /// owned by the scope, freed on deinit.
+    pub fn addModule(self: *FileScope, sym: []const u8) !void {
+        const owned = try self.allocator.dupe(u8, sym);
+        errdefer self.allocator.free(owned);
+        try self.modules.put(owned, {});
     }
 };
 
@@ -1046,6 +1071,25 @@ pub fn isImport(nodes: []const ast_mod.AST) bool {
         .Prim => |p| primFromName(p) == .import,
         else => false,
     };
+}
+
+/// importPath extracts the module path from an import SExpr's arguments
+/// (`(#import "path")`). Comments and newlines are ignored. It requires
+/// exactly one String argument, returning ImportArity when the count is wrong
+/// and ImportPath when the argument is not a String.
+pub fn importPath(nodes: []const ast_mod.AST) anyerror![]const u8 {
+    var path: ?[]const u8 = null;
+    var count: usize = 0;
+    for (nodes[1..]) |c| switch (c.parsed) {
+        .Comment, .Newline => {},
+        .String => |s| {
+            count += 1;
+            path = s;
+        },
+        else => return error.ImportPath,
+    };
+    if (count != 1) return error.ImportArity;
+    return path.?;
 }
 
 /// macroDefn validates a `(#macro (params) body)` value and returns the

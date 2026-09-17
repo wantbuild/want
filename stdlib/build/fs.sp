@@ -1,4 +1,4 @@
-(#import "ns")
+ns = (#import "ns")
 
 /// FS is the type of a filesystem in want: a wantfs.Root marshalled with the
 /// myccanon Struct annotations every executor boundary now applies. The field

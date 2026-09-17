@@ -11,6 +11,11 @@ pub const CompileError = ParseError || error{
     UnknownDirective,
     ExpectedDirective,
     InvalidDirective,
+    /// ImportArity is raised when an import expression does not name exactly
+    /// one module path (`sym = (#import "path")`).
+    ImportArity,
+    /// ImportPath is raised when an import's argument is not a String path.
+    ImportPath,
     /// AmbiguousMain is raised when a module has more than one unassigned
     /// expression, so the compiler cannot tell which one is the module's main.
     AmbiguousMain,
@@ -177,6 +182,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnknownDirective => "unknown directive",
         error.ExpectedDirective => "expected a directive",
         error.InvalidDirective => "invalid directive",
+        error.ImportArity => "an import must name exactly one module path",
+        error.ImportPath => "an import path must be a String",
         error.AmbiguousMain => "more than one expression could be the module's main; the compiler doesn't know which one to use",
         error.RemovedMain => "the #main directive was removed; a module's main is its single unassigned expression",
         error.TestArity => "test takes a description and a proc",

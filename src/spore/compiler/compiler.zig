@@ -25,6 +25,7 @@ const Prim = sc.Prim;
 const primFromName = sc.primFromName;
 const resolveHeadPrim = sc.resolveHeadPrim;
 const isImport = sc.isImport;
+const importPath = sc.importPath;
 const macroDefn = sc.macroDefn;
 const expandMacro = sc.expandMacro;
 const freeAST = sc.freeAST;
@@ -47,10 +48,6 @@ pub const File = struct {
 
 pub const FileSlice = []const File;
 
-// ImportMap holds the Modules a single file imports from, keyed by package
-// path. Imports only pollute the namespace of the file that declares them.
-pub const ImportMap = std.StringHashMap(Module);
-
 pub const ModuleImportFn = *const fn (data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!Module;
 
 pub const ModuleImporter = struct {
@@ -64,7 +61,7 @@ pub const ModuleImporter = struct {
 /// Phase selects which half of a two-pass module compile a directive runs
 /// in. The collect pass gathers every `def`'s name and AST (so cross-file
 /// type and macro references resolve regardless of file order) and resolves
-/// imports; the compile pass lowers each `def`'s value into the module
+/// import bindings; the compile pass lowers each `def`'s value into the module
 /// namespace.
 const Phase = enum { collect, compile };
 
@@ -108,8 +105,12 @@ fn lambdaDirectiveValue(node: ast_mod.AST) anyerror!?struct { kind: LambdaKind, 
 }
 
 /// isDirective reports whether a top-level node is a directive the compiler
-/// processes (imports, tests) rather than an expression. Non-directive
-/// expressions are candidates for a script's result or a module's main.
+/// processes (tests) rather than an expression. A real import is a file-scope
+/// assignment whose value is `(#import "path")`; the bare `(#import ...)`
+/// directive form is still recognized here so it is rejected as an unknown
+/// directive instead of being silently compiled as a data value or main.
+/// Non-directive expressions are candidates for a script's result or a
+/// module's main.
 fn isDirective(node: ast_mod.AST) bool {
     const children = switch (node.parsed) {
         .SExpr => |c| c,
@@ -120,6 +121,18 @@ fn isDirective(node: ast_mod.AST) bool {
         .import, .main, ._test => true,
         else => false,
     };
+}
+
+/// importChildren returns the child nodes of `value` when it is an import
+/// expression `(#import ...)`, or null otherwise. An import is now the value
+/// of a file-scope assignment (`sym = (#import "path")`).
+fn importChildren(value: ast_mod.AST) ?[]const ast_mod.AST {
+    const children = switch (value.parsed) {
+        .SExpr => |c| c,
+        else => return null,
+    };
+    if (!isImport(children)) return null;
+    return children;
 }
 
 /// scriptResultNode returns the AST of a script's result: the last top-level
@@ -198,8 +211,8 @@ pub const Compiler = struct {
 
     // Mode selects how a package's entrypoint is chosen: a module takes its
     // single unassigned top-level expression, while a script takes its last
-    // one. In both modes directives (imports, tests) and assignments are
-    // processed normally and non-directive expressions are skipped by the
+    // one. In both modes directives (tests), import bindings, and assignments
+    // are processed normally and non-directive expressions are skipped by the
     // passes.
     const Mode = enum { module, script };
 
@@ -263,20 +276,15 @@ pub const Compiler = struct {
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
 
-        // Parse every file first, keeping each file's AST, import map, and
-        // scope alive across both passes. The collect pass gathers def names
-        // and resolves imports; the compile pass lowers def values. Splitting
-        // the passes lets a file reference a type or macro defined in a later
-        // file of the same module.
+        // Parse every file first, keeping each file's AST and scope alive
+        // across both passes. The collect pass gathers def names and resolves
+        // import bindings; the compile pass lowers def values. Splitting the
+        // passes lets a file reference a type or macro defined in a later file
+        // of the same module.
         var file_scopes: std.ArrayList(FileScope) = .empty;
         defer {
             for (file_scopes.items) |*s| s.deinit();
             file_scopes.deinit(self.allocator);
-        }
-        var file_imports: std.ArrayList(ImportMap) = .empty;
-        defer {
-            for (file_imports.items) |*m| m.deinit();
-            file_imports.deinit(self.allocator);
         }
 
         for (package) |file| {
@@ -285,28 +293,26 @@ pub const Compiler = struct {
             const ast = try self.parser.parseStr(file.contents, diags);
             try ctx._asts.append(self.allocator, ast);
 
-            // Each file has its own import namespace, plus a scope holding the
-            // aliases dumped into it (e.g. `bits.B8` -> bits module's B8).
-            const imports: ImportMap = .init(self.allocator);
+            // Each file has its own scope holding the aliases dumped into it
+            // by its import bindings (e.g. `bits.B8` -> bits module's B8).
             const scope = FileScope.init(self.allocator);
-            try file_imports.append(self.allocator, imports);
             try file_scopes.append(self.allocator, scope);
         }
 
-        // Pass 1 (collect): gather every def's name/AST and resolve imports,
-        // so cross-file references resolve regardless of file order.
+        // Pass 1 (collect): gather every def's name/AST and resolve import
+        // bindings, so cross-file references resolve regardless of file order.
         for (ctx._asts.items[1..], 0..) |ast, i| {
             for (ast.parsed.Body) |elem| switch (elem) {
-                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
-                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
+                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
             };
         }
 
         // Pass 2 (compile): lower each def's value into the module namespace.
         for (ctx._asts.items[1..], 0..) |ast, i| {
             for (ast.parsed.Body) |elem| switch (elem) {
-                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &file_imports.items[i], &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
-                .assign => |a| self.applyAssign(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
+                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
             };
         }
 
@@ -341,23 +347,49 @@ pub const Compiler = struct {
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
-        self.runDirective(io, wo, ro, zctx, diags, imports, scope, ast_index, values_index, builtins, macro_index, test_names, phase, node) catch |e| {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
+        self.runDirective(io, wo, zctx, diags, scope, ast_index, values_index, builtins, macro_index, test_names, phase, node) catch |e| {
             try errors.recordErr(diags, e, node.beg, node.end);
         };
     }
 
-    /// applyAssign runs a top-level assignment statement, which defines the
-    /// label in the module namespace. A failure is recorded in `diags` at the
-    /// value's range (an Assign carries no source range of its own).
-    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, phase: Phase, assign: ast_mod.AST.Assign) !void {
+    /// applyAssign runs a top-level assignment statement. An import binding
+    /// (`sym = (#import "path")`) resolves the module and dumps its exported
+    /// symbols into the file scope under `sym`. Any other assignment defines
+    /// the label in the module namespace. A failure is recorded in `diags` at
+    /// the value's range (an Assign carries no source range of its own).
+    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, phase: Phase, assign: ast_mod.AST.Assign) !void {
+        if (importChildren(assign.value)) |children| {
+            if (phase != .collect) return;
+            try self.applyImport(io, wo, ro, scope, ast_index, assign.label, children);
+            return;
+        }
         switch (phase) {
-            .collect => try self.collectDefName(self.allocator, ast_index, macro_index, assign.label, assign.value),
+            .collect => {
+                // A def may not share a name with a module binding in this
+                // file; the import was collected earlier in source order.
+                if (scope.hasModule(assign.label)) return error.DuplicateSymbol;
+                try self.collectDefName(self.allocator, ast_index, macro_index, assign.label, assign.value);
+            },
             .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, assign.label, assign.value),
         }
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, imports: *ImportMap, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
+    /// applyImport resolves one `sym = (#import "path")` binding: `sym` must
+    /// not already name a module in this file or a def in the package, then
+    /// the module is fetched and its exported symbols are dumped into the file
+    /// scope as `{sym}.{symbol}`.
+    fn applyImport(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, scope: *FileScope, ast_index: *AstIndex, sym: []const u8, children: []const ast_mod.AST) !void {
+        // The label is always a regular Symbol by grammar: assignments are
+        // only formed when a Symbol is followed by `=`.
+        if (scope.hasModule(sym) or ast_index.contains(sym)) return error.DuplicateSymbol;
+        const pkgpath = try importPath(children);
+        const mod = try (self.import_source.func)(self.import_source.data, io, wo, pkgpath);
+        try scope.addModule(sym);
+        try self.dumpModule(io, ro, scope, sym, mod);
+    }
+
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
         switch (node.parsed) {
             .Newline, .Comment => return,
             .SExpr => |children| {
@@ -374,10 +406,6 @@ pub const Compiler = struct {
                     return error.UnknownDirective;
                 };
                 switch (prim) {
-                    .import => {
-                        if (phase != .collect) return;
-                        try self.resolveImports(io, wo, ro, imports, scope, children);
-                    },
                     // The #main directive was removed. It is still recognized
                     // here so its use produces a clear error rather than being
                     // silently treated as an ordinary expression.
@@ -403,7 +431,8 @@ pub const Compiler = struct {
     }
 
     // scanImports returns the unique package paths imported by `package`, in
-    // no particular order. The returned strings and slice are owned by `alloc`.
+    // no particular order. Imports are file-scope assignments whose value is
+    // `(#import "path")`. The returned strings and slice are owned by `alloc`.
     pub fn scanImports(self: *Self, alloc: std.mem.Allocator, package: FileSlice) ![][]const u8 {
         var seen = std.StringHashMap(void).init(alloc);
         defer seen.deinit();
@@ -416,24 +445,19 @@ pub const Compiler = struct {
             const ast = try self.parser.parseStr(file.contents, &diags);
 
             for (ast.parsed.Body) |elem| {
-                const node = switch (elem) {
-                    .single => |n| n.*,
-                    .assign => continue,
+                const value = switch (elem) {
+                    .single => continue,
+                    .assign => |a| a.value,
                 };
-                if (node.parsed != .SExpr) continue;
-                const children = node.parsed.SExpr;
-                if (!isImport(children)) continue;
-                for (children[1..]) |child| {
-                    const pkgpath = switch (child.parsed) {
-                        .String => |s| s,
-                        else => continue,
-                    };
-                    if (seen.contains(pkgpath)) continue;
-                    const dup = try alloc.dupe(u8, pkgpath);
-                    errdefer alloc.free(dup);
-                    try seen.put(dup, {});
-                    try out.append(alloc, dup);
-                }
+                const children = importChildren(value) orelse continue;
+                // A malformed import is reported by the compile pass; skip it
+                // here so the dependency scan does not fail spuriously.
+                const pkgpath = importPath(children) catch continue;
+                if (seen.contains(pkgpath)) continue;
+                const dup = try alloc.dupe(u8, pkgpath);
+                errdefer alloc.free(dup);
+                try seen.put(dup, {});
+                try out.append(alloc, dup);
             }
         }
         return out.toOwnedSlice(alloc);
@@ -445,8 +469,8 @@ pub const Compiler = struct {
     }
 
     /// compileScript compiles a single file as a script. Unlike compile, it
-    /// does not build a Module: directives (`import`, `test`) and definitions
-    /// are processed so they are available, and the last
+    /// does not build a Module: directives (`test`), import bindings, and
+    /// definitions are processed so they are available, and the last
     /// top-level expression is compiled into a zero-input program and returned
     /// as a `myc.Lazy(MT)` value, where `MT` is the mycelium (marshaled) type of
     /// `T`. `MT` is also the expected type the expression is compiled against,
@@ -490,21 +514,20 @@ pub const Compiler = struct {
         const ast = try self.parser.parseStr(file.contents, diags);
         try ctx._asts.append(self.allocator, ast);
 
-        var imports: ImportMap = .init(self.allocator);
-        defer imports.deinit();
         var scope = FileScope.init(self.allocator);
         defer scope.deinit();
 
-        // Directive-only collect and compile passes: defs/imports are lowered
-        // into the values index and file scope, exactly like a module, but
-        // ordinary expressions are skipped. A top-level assignment is a def.
+        // Directive-only collect and compile passes: defs and import bindings
+        // are lowered into the values index and file scope, exactly like a
+        // module, but ordinary expressions are skipped. A top-level assignment
+        // is a def.
         for (ast.parsed.Body) |elem| switch (elem) {
-            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
-            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
+            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
         };
         for (ast.parsed.Body) |elem| switch (elem) {
-            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, ro, &zctx, diags, &imports, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
-            .assign => |a| self.applyAssign(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
+            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
         };
 
         // The script's result is the last single expression: scanning from the
@@ -691,42 +714,22 @@ pub const Compiler = struct {
         return try self.compileEntryExpr(zctx, io, wo, diags, values_index, builtins, macro_index, &scopes[found_file], expr, ast_index);
     }
 
-    // resolveImports fetches each module referenced in an import directive and
-    // dumps its symbols into the current file's scope, prefixed with the
-    // package path.
-    fn resolveImports(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, imports: *ImportMap, scope: *FileScope, children: []const ast_mod.AST) !void {
-        for (children[1..]) |child| {
-            const pkgpath = switch (child.parsed) {
-                .String => |s| s,
-                else => continue,
-            };
-            if (imports.contains(pkgpath)) continue;
-            const mod = try (self.import_source.func)(self.import_source.data, io, wo, pkgpath);
-            try imports.put(pkgpath, mod);
-            try self.dumpModule(io, ro, scope, pkgpath, mod);
-        }
-    }
-
     // dumpModule unmarshals `mod`'s namespace and aliases every symbol into
-    // `scope` as `{pkgname}.{symbol}` -> value, where `pkgname` is the last
-    // path element of the package path. A type alias crosses the boundary as a
-    // value whose dynamic type is an AnyType (see addDef), so it is dumped here
-    // like any other symbol; resolveTypeSym unwraps it back into a type.
-    fn dumpModule(self: *Self, io: std.Io, ro: stores.RO, scope: *FileScope, pkgpath: []const u8, mod: Module) !void {
+    // `scope` as `{sym}.{symbol}` -> value, where `sym` is the binding symbol
+    // of the import assignment. A type alias crosses the boundary as a value
+    // whose dynamic type is an AnyType (see addDef), so it is dumped here like
+    // any other symbol; resolveTypeSym unwraps it back into a type.
+    fn dumpModule(self: *Self, io: std.Io, ro: stores.RO, scope: *FileScope, sym: []const u8, mod: Module) !void {
         if (mod.ns.len == 0) return;
-        const pkgname = if (std.mem.lastIndexOfScalar(u8, pkgpath, '/')) |i|
-            pkgpath[i + 1 ..]
-        else
-            pkgpath;
         const entries = try zmyc.unmarshal([]NSEntry, self.allocator, io, ro, mod.ns);
         defer self.allocator.free(entries);
         for (entries) |e| {
             const orig = try zmyc.unmarshal([]u8, self.allocator, io, ro, e.key);
             defer self.allocator.free(orig);
             // The empty key carries the module's main entrypoint, which is
-            // not a symbol importable under the package prefix.
+            // not a symbol importable under the binding symbol.
             if (orig.len == 0) continue;
-            const full = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ pkgname, orig });
+            const full = try std.fmt.allocPrint(self.allocator, "{s}.{s}", .{ sym, orig });
             defer self.allocator.free(full);
             try scope.put(full, e.value);
         }

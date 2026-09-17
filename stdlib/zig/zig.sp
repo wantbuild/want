@@ -1,6 +1,6 @@
-(#import "build")
-(#import "linux")
-(#import "linux/dist/debian")
+build = (#import "build")
+linux = (#import "linux")
+debian = (#import "linux/dist/debian")
 
 /// latest fetches the pinned Zig distribution tracked by mirrors.sp through
 /// the download executor and expands it into a wantfs tree. The archive is

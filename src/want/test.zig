@@ -214,7 +214,7 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     // the payload when `Maybe` became (TaggedUnion {nothing, just}); the
     // program then unwrapped a zero-width value and the VM rejected it.
     const src =
-        \\(#import "build")
+        \\build = (#import "build")
         \\\{ctx : build.Ctx} (#Port Empty Empty) { (build.ctxPort ctx "stdout") }
     ;
     var json: std.Io.Writer.Allocating = .init(alloc);

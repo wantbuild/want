@@ -1,6 +1,6 @@
-(#import "build")
-(#import "linux")
-(#import "linux/dist/debian")
+build = (#import "build")
+linux = (#import "linux")
+debian = (#import "linux/dist/debian")
 
 /// main pulls the pinned Debian image, unpacks its rootfs, and runs bash
 /// inside a fresh container with its stdio wired to the host: stdin attached

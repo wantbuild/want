@@ -1,4 +1,4 @@
-(#import "ns")
+ns = (#import "ns")
 
 /// FileTask is the input to the download.file operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, and

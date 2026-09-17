@@ -1,5 +1,5 @@
-(#import "build")
-(#import "ns")
+build = (#import "build")
+ns = (#import "ns")
 
 /// MountSrc is the tagged union of mount sources, matching CSpawnTask's
 /// Mount.Src: a snapshot of an existing FS, a writable output capture, or a

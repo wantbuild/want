@@ -2,7 +2,7 @@
 Spore is a programming language cosmetically resembling a LISP.
 
 ## Build Context
-A spord build context is a mapping from arbitrary string paths to module sources.
+A spord build context is a mapping from arbitrary string paths to module source files.
 
 ## AST
 
@@ -32,8 +32,9 @@ abc123
 ```
 
 A symbol with a single `.` is a qualified symbol (QSymbol), naming a value or type
-exported by an imported module: `bits.b8Add`, `ns.NS`. More than one `.` is
-a parse error.
+exported by an imported module. The part before the `.` is the symbol an
+import was bound to: `bits = (#import "bits")` makes `bits.b8Add` and
+`bits.NS` available. More than one `.` is a parse error.
 
 ### SExpr
 SExpr are used for computation
@@ -45,8 +46,6 @@ They are also used for compiler directives
 ```
 (#list 1 2 3 4)
 (#product 1 "" ) => {1, ""} :: (#Product Bit, String)
-
-(#import "asdfasdfasd")
 ```
 
 ### Comments
@@ -133,6 +132,40 @@ earlier in the same Body. The value of a Body is its last single
 expression. Scripts require such a final expression; modules do not.
 At file scope a binding (`x = expr`) defines `x` in the module namespace.
 
+Each statement in a body can either be:
+1. an assignment to a local variable
+```
+localVariable = 42
+```
+
+2. Or an assignment to an exported variable.
+```
+{
+  .exportedVariable = 42
+}
+```
+
+3. An unassigned expression.
+```
+(callee "arg1" 2)
+```
+
+Spore views each Body as having:
+1. A set of exports (which may be empty)
+2. A set of unassigned expressions
+
+Body's are used by some of the # primitives to specify data.
+e.g.
+```spore
+MyStructTheType  = (#Struct {fieldA: B32})
+myStructTheValue = (#typed MyStructTheType {
+  temp1   = 41
+  temp2   = 1
+  .fieldA = (#add temp1 temp2)
+})
+```
+Note how only the .fieldA is exported for use.
+
 ## Compiler
 The compiler produces modules from either a set of files, or a single in-memory script.
  
@@ -149,12 +182,14 @@ definitions, imports, and builtins.
 symbol = "string value"
 ```
 
-Import a module by path.
-All of the modules public symbols are copied into the current file's scope prefixed with
-the final element of the import path.
-e.g. "path/to/mymodule" might produce symbols: `mymodule.aFunction` `mymodule.aConstant`
+Import a module by path and bind it to a symbol. The module's exported
+symbols become available as qualified symbols (QSymbols) `symbol.name`
+anywhere in the file. The binding is a top-level assignment whose value is
+`(#import "path")`; the symbol is the qualifier and is not itself a value. The
+import must name exactly one path.
 ```spore
-(#import "path/to/mymodule")
+mymodule = (#import "path/to/mymodule")
+// mymodule.aFunction, mymodule.aConstant, mymodule.aType
 ```
 
 Mark the entrypoint for a module by leaving a single unassigned top-level
