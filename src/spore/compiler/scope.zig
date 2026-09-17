@@ -80,6 +80,8 @@ pub const Prim = enum {
     listslot,
     list,
     typed,
+    loop,
+    map,
 
     uncraft,
     which,
@@ -132,6 +134,8 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "listslot", Prim.listslot },
         .{ "list", Prim.list },
         .{ "typed", Prim.typed },
+        .{ "loop", Prim.loop },
+        .{ "map", Prim.map },
         .{ "uncraft", Prim.uncraft },
         .{ "which", Prim.which },
         .{ "Array", Prim.Array },
@@ -651,6 +655,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             .Port => .port,
             .Ref => .ref,
             ._proc => .proc,
+            .Proc => .proc,
             .Struct => .@"struct",
             .TaggedUnion => .@"union",
             else => null,
@@ -742,7 +747,10 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             return .{ .distinct = built.d };
         },
         .proc => {
-            return error.InvalidTypeExpr;
+            if (children.len != 3) return error.InvalidTypeExpr;
+            const in = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[1]);
+            const out = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[2]);
+            return .{ .proc = .{ .in = try anyTypeFor(io, wo, in), .out = try anyTypeFor(io, wo, out) } };
         },
     }
 }

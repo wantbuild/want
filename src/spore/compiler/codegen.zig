@@ -397,10 +397,11 @@ pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const F
     const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, annot) catch return .{ .node = node, .bits = null, .ty = null };
     return switch (ty) {
         .array, .list, .product, .sum, .distinct => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
-        // Ports have no static bit width, but the type is known, so the
-        // binding checks against Port-typed slots (e.g. Sum variant
-        // payloads) instead of being rejected as untyped.
-        .port => .{ .node = node, .bits = null, .ty = ty },
+        // Ports, Proc, Ref and Lazy have no static bit width, but the type is
+        // known, so the binding checks against typed slots instead of being
+        // rejected as untyped. A Proc binding in particular lets `#loop`/`#map`
+        // take a runtime proc value whose descriptor is known at compile time.
+        .port, .proc, .ref, .lazy => .{ .node = node, .bits = null, .ty = ty },
         else => .{ .node = node, .bits = null, .ty = null },
     };
 }
@@ -1784,6 +1785,12 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 if (children.len != 3) return error.UnsupportedBody;
                 return compileAdd(io, wo, gen, scope, diags, node, children, expected);
             },
+            // loop(init, shouldRun, transition) runs a finite state machine
+            // from init and evaluates to the final state T.
+            .loop => return compileLoop(io, wo, gen, scope, diags, node, children, expected),
+            // map(container, fn) applies fn to every element of a known-size
+            // Array (a concat tree) or a List (a loop).
+            .map => return compileMap(io, wo, gen, scope, diags, node, children, expected),
             // field(prod, i) evaluates to the i-th field of a Product.
             .field => {
                 if (children.len != 3) return error.UnsupportedBody;
@@ -2217,6 +2224,477 @@ pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .node = try gen.pb.apply(proc_node, both),
         .bits = @as(?u16, 32),
         .ty = try bitWidthTy(io, wo, 32),
+    };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+// ----------------------------------------------------------------------
+// #loop and #map
+//
+// Both lower to a finite-state-machine recursion built by buildRecurProc.
+// The engine is an ordinary Proc whose input is a product carrying the
+// runtime Proc values it needs, so recursion never requires a closure
+// context. Nothing here adds an MVM instruction; when the VM gains LOOP,
+// buildRecurProc is the single seam to replace.
+// ----------------------------------------------------------------------
+
+/// ProcOperand is a compiled Proc value: the program node that evaluates to
+/// it at runtime and its Proc[...] AnyType descriptor. out_ty is an optional
+/// more precise output type recovered from the operand's declared return
+/// annotation: spore's Proc descriptors fall back to AnyValue for a bare
+/// `B<n>` return (B32 and wider), but a `#loop`/`#map` needs the real type.
+const ProcOperand = struct {
+    node: myc.ProgBuilder.Node,
+    at: myc.AnyType,
+    out_at: ?myc.AnyType = null,
+    out_ty: ?myc.DynType = null,
+};
+
+/// resolveProcOut recovers a proc's declared output type from its return-type
+/// annotation. Unlike resolveRetType it also resolves `B<n>` symbols (B32 and
+/// wider), which is exactly the case `#loop`/`#map` need. Macros expand first,
+/// matching resolveRetType.
+fn resolveProcOut(io: std.Io, wo: stores.WO, gen: *Gen, ret: ast_mod.AST) anyerror!?myc.DynType {
+    var ast = ret;
+    var expanded: ?ast_mod.AST = null;
+    defer if (expanded) |e| freeAST(gen.alloc, e);
+    if (ret.parsed == .SExpr) {
+        if (try expandMacro(gen.alloc, gen.macros, ret)) |e| {
+            expanded = e;
+            ast = e;
+        }
+    }
+    if (ast.parsed != .SExpr and ast.parsed != .Symbol) return null;
+    return resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, ast) catch null;
+}
+
+/// procWithOut returns `base` with its Proc descriptor's out replaced by
+/// `out_at` (same runtime ref). spore's Proc descriptors fall back to AnyValue
+/// for a bare `B<n>` return, but the static analyzer sizes an APPLY result
+/// from the descriptor, so `#loop`/`#map` must record the real out. Returns
+/// `base` unchanged when there is no override or it is not a Proc.
+fn procWithOut(io: std.Io, wo: stores.WO, gen: *Gen, base: myc.AnyValue, out_at: ?myc.AnyType) anyerror!myc.AnyValue {
+    const o = out_at orelse return base;
+    const dyn = try gen.loadDynType(io, wo, base._type);
+    if (std.meta.activeTag(dyn) != .proc) return base;
+    var at = try anyTypeFor(io, wo, .{ .proc = .{ .in = dyn.proc.in, .out = o } });
+    at.type2.data = base._type.type2.data;
+    return .{ .ref = base.ref, ._type = at };
+}
+
+/// compileProcOperand compiles an expression that must evaluate to a Proc.
+/// A bare Lambda is compiled as a non-capturing proc (kind .proc) so its
+/// descriptor is statically known; any other expression is compiled normally
+/// and must carry a statically-known Proc type. When the operand is a lambda
+/// (literal or def'd), its declared return type is resolved separately so the
+/// recorded constant's descriptor carries a precise out type even when
+/// spore's own descriptor says AnyValue.
+fn compileProcOperand(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST) anyerror!ProcOperand {
+    const ret_ast: ?ast_mod.AST = switch (node.parsed) {
+        .Lambda => |lambda| lambda[1],
+        .Symbol => |s| if (calleeLambda(gen.asts, s)) |lam| lam[1] else null,
+        else => null,
+    };
+    const out_ty: ?myc.DynType = if (ret_ast) |r| try resolveProcOut(io, wo, gen, r) else null;
+    const out_at: ?myc.AnyType = if (out_ty) |t| try anyTypeFor(io, wo, t) else null;
+
+    // Resolve the operand to a Proc value when it is a lambda literal or a
+    // named proc (a def, builtin, or imported symbol). A scope binding (a
+    // runtime proc-typed parameter) is left to compileAST: its annotation
+    // already carries a real Proc descriptor.
+    var base: ?myc.AnyValue = null;
+    switch (node.parsed) {
+        .Lambda => |lambda| base = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, .proc, scope),
+        .Symbol => |s| {
+            if (scope.get(s) == null) {
+                base = gen.builtins.get(s) orelse gen.values.get(s);
+                if (base == null) {
+                    if (gen.file_scope.get(s)) |v| {
+                        if (v._type.type2.code == .PROC) base = v;
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+    if (base) |b| {
+        const corrected = try procWithOut(io, wo, gen, b, out_at);
+        return .{ .node = try gen.refConst(io, corrected), .at = corrected._type, .out_at = out_at, .out_ty = out_ty };
+    }
+
+    const code = try compileAST(io, wo, gen, scope, diags, node, null);
+    const ty = code.ty orelse return error.ExpectedProcType;
+    if (std.meta.activeTag(ty) != .proc) return error.ExpectedProcType;
+    return .{ .node = code.node, .at = try anyTypeFor(io, wo, ty), .out_at = out_at, .out_ty = out_ty };
+}
+
+/// ProcParts is a Proc descriptor's in/out, as both AnyType descriptors and
+/// their resolved static types. An operand's out override (when present)
+/// replaces the descriptor's out before conversion.
+const ProcParts = struct {
+    in_at: myc.AnyType,
+    out_at: myc.AnyType,
+    in_ty: myc.DynType,
+    out_ty: myc.DynType,
+};
+
+fn procParts(io: std.Io, wo: stores.WO, gen: *Gen, op: ProcOperand) anyerror!ProcParts {
+    const dyn = try gen.loadDynType(io, wo, op.at);
+    if (std.meta.activeTag(dyn) != .proc) return error.ExpectedProcType;
+    const p = dyn.proc;
+    const out_at = op.out_at orelse p.out;
+    const out_ty = op.out_ty orelse try typeFromAnyType(std.heap.page_allocator, io, gen.ro, out_at);
+    return .{
+        .in_at = p.in,
+        .out_at = out_at,
+        .in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, p.in),
+        .out_ty = out_ty,
+    };
+}
+
+/// concatTree bit-joins nodes left-to-right as a balanced binary tree, so the
+/// CONCAT nesting depth is logarithmic in the number of leaves.
+fn concatTree(gen: *Gen, nodes: []const myc.ProgBuilder.Node) anyerror!myc.ProgBuilder.Node {
+    const buf = try std.heap.page_allocator.alloc(myc.ProgBuilder.Node, nodes.len);
+    defer std.heap.page_allocator.free(buf);
+    @memcpy(buf, nodes);
+    var len = buf.len;
+    while (len > 1) {
+        var w: usize = 0;
+        var k: usize = 0;
+        while (k + 1 < len) : (k += 2) {
+            buf[w] = try gen.pb.concat(buf[k], buf[k + 1]);
+            w += 1;
+        }
+        if (k < len) {
+            buf[w] = buf[k];
+            w += 1;
+        }
+        len = w;
+    }
+    return buf[0];
+}
+
+/// wrapUnitAt wraps a node in a unit Product[declared], loading the declared
+/// type from `at`. mycelium's CONCAT only joins Products (or same-element
+/// Arrays), so every non-Product cell packed into an engine's input product is
+/// wrapped here; a later CRAFT to the enclosing product flattens it away.
+fn wrapUnitAt(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.ProgBuilder.Node, at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+    const ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, at);
+    return wrapCellAsUnit(io, wo, gen, node, ty);
+}
+
+/// add32Node applies the add32 accelerator Proc to two B32 operands, matching
+/// compileAdd's lowering. Each operand is wrapped and CONCAT'd into the
+/// proc's Product[B32, B32] input.
+fn add32Node(gen: *Gen, io: std.Io, wo: stores.WO, a: myc.ProgBuilder.Node, b: myc.ProgBuilder.Node) anyerror!myc.ProgBuilder.Node {
+    const adder_prog = try vm.accelerators.buildFullAdder(io, wo);
+    const PT = myc.Proc(myc.Product(&.{ u32, u32 }), u32);
+    const proc_ty = try zmyc.deriveAnyType(PT, io, wo);
+    const proc_node = try gen.addConst(tightBytes(PT, &PT{ .prog = adder_prog }), proc_ty);
+    const b32 = try bitWidthTy(io, wo, 32);
+    const a_unit = try wrapCellAsUnit(io, wo, gen, a, b32);
+    const b_unit = try wrapCellAsUnit(io, wo, gen, b, b32);
+    const both = try gen.pb.concat(a_unit, b_unit);
+    return gen.pb.apply(proc_node, both);
+}
+
+/// selfCheckType is a recursion's SELF cell type: Proc[in -> out].
+fn selfCheckType(ca: std.mem.Allocator, io: std.Io, ro: stores.RO, in_ty: myc.DynType, out_ty: myc.DynType) anyerror!vm.Checks.Type {
+    const in = try ca.create(vm.Checks.Type);
+    in.* = try vm.Checks.typeFromDyn(ca, io, ro, in_ty);
+    const out = try ca.create(vm.Checks.Type);
+    out.* = try vm.Checks.typeFromDyn(ca, io, ro, out_ty);
+    return .{ .Proc = .{ .in = in, .out = out } };
+}
+
+/// RecurBodyFn emits a recursion engine's body from its INPUT node, returning
+/// the result node. `in_at` is the engine input's type descriptor, needed to
+/// CRAFT the next iteration's input; `out_at` is the engine output's type
+/// descriptor, needed to CRAFT the recursion's result back to the output
+/// shape. The craft matters for the VM typechecker: in a dead COND arm a SELF
+/// apply is shaped by its *input* type, which the engine's packed input
+/// product would otherwise leak into the result.
+const RecurBodyFn = fn (*Gen, std.Io, stores.WO, myc.ProgBuilder.Node, myc.AnyType, myc.AnyType) anyerror!myc.ProgBuilder.Node;
+
+/// buildRecurProc compiles a self-recursive Proc[in -> out]. It is the shared
+/// engine for `#loop` and `#map` over a List. The body is emitted by
+/// `body_fn` in a fresh Gen/ProgBuilder, then static-checked and flushed.
+fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, in_ty: myc.DynType, out_at: myc.AnyType, out_ty: myc.DynType, comptime body_fn: RecurBodyFn) anyerror!myc.AnyValue {
+    var pb = myc.ProgBuilder.init(outer.alloc);
+    defer pb.deinit();
+    var ng = Gen.init(outer.alloc, &pb, outer.values, outer.builtins, outer.file_scope, outer.macros, outer.zctx, outer.asts, outer.ro);
+    ng.ret_ty = out_ty;
+    defer ng.deinit();
+
+    const input_node = try pb.input();
+    const body = try body_fn(&ng, io, wo, input_node, in_at, out_at);
+    if (body != pb.n - 1) {
+        _ = try pb.identity(body);
+    }
+
+    const data = try ng.finalData(ng.zctx, io, wo);
+
+    var arena = std.heap.ArenaAllocator.init(ng.alloc);
+    defer arena.deinit();
+    const ca = arena.allocator();
+    var ctx: vm.Checks.Context = .{
+        .io = io,
+        .ro = ng.ro,
+        .input = try vm.Checks.typeFromDyn(ca, io, ng.ro, in_ty),
+        .self = try selfCheckType(ca, io, ng.ro, in_ty, out_ty),
+    };
+    ctx.data = .{ .Product = &.{} };
+    if (ng.consts.items.len > 0) {
+        const fields = try ca.alloc(vm.Checks.Type, ng.consts.items.len);
+        for (ng.consts.items, 0..) |c, k| {
+            fields[k] = try vm.Checks.typeFromAnyType(ca, io, ng.ro, c.ty);
+        }
+        ctx.data = .{ .Product = fields };
+    }
+
+    const check_prog = try decodeProgram(ng.alloc, &pb, data);
+    defer ng.alloc.free(check_prog.nodes);
+    var fail: vm.Checks.CheckFail = undefined;
+    vm.Checks.checkProgReport(ca, check_prog, ctx, &fail) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        return e;
+    };
+
+    const anyprog = try pb.flush(io, wo, data);
+    return try makeProcValue(io, wo, in_at, out_at, anyprog, proc_input_flag);
+}
+
+/// loopRecurBody emits `state := cond(shouldRun(state), self(transition(state)), state)`
+/// for a loop engine whose input is { shouldRun, transition, state }.
+fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.ProgBuilder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+    const should_run = try ng.pb.field(input, try ng.pb.indexConst(0));
+    const transition = try ng.pb.field(input, try ng.pb.indexConst(1));
+    const state = try ng.pb.field(input, try ng.pb.indexConst(2));
+    const gate = try ng.pb.apply(should_run, state);
+    // Guard the transition apply on the gate: a transition must not run (nor a
+    // partial transition fault) once shouldRun is false.
+    const next = try ng.pb.cond(gate, try ng.pb.apply(transition, state));
+    // A proc descriptor's out may be AnyValue (e.g. a bare B32 return), so
+    // re-craft the transition result to T before it is CONCAT'd.
+    const t_ex = try ng.craftExemplar(io, wo, out_at);
+    const next_t = try ng.pb.craft(t_ex, next);
+    const in_dyn = try ng.loadDynType(io, wo, in_at);
+    const sr_unit = try wrapUnitAt(io, wo, ng, should_run, in_dyn.product[0]);
+    const tr_unit = try wrapUnitAt(io, wo, ng, transition, in_dyn.product[1]);
+    const pair = try ng.pb.concat(sr_unit, tr_unit);
+    const next_unit = try wrapUnitAt(io, wo, ng, next_t, out_at);
+    const joined = try ng.pb.concat(pair, next_unit);
+    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const rec_in = try ng.pb.craft(exemplar, joined);
+    const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
+    // Re-craft the recursion result to T: a SELF apply's dead-arm placeholder
+    // is shaped by its input type, which here is the packed engine product.
+    const rec_t = try ng.pb.craft(t_ex, rec);
+    const on_true = try ng.pb.cond(gate, rec_t);
+    const on_false = try ng.pb.condNot(gate, state);
+    return ng.pb.unite(on_true, on_false);
+}
+
+/// listMapRecurBody emits the list-map loop over an engine input
+/// { mapFn, src, out, i }: it appends mapFn(src[i]) to `out` and advances i
+/// while i != len(src).
+fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.ProgBuilder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
+    const map_fn = try ng.pb.field(input, try ng.pb.indexConst(0));
+    const src = try ng.pb.field(input, try ng.pb.indexConst(1));
+    const out = try ng.pb.field(input, try ng.pb.indexConst(2));
+    const i = try ng.pb.field(input, try ng.pb.indexConst(3));
+    const len = try ng.pb.field(try ng.pb.uncraft(src), try ng.pb.indexConst(1));
+    const done = try ng.pb.eq(i, len);
+    const elem = try ng.pb.listSlot(src, i);
+    // Guard the mapping apply on !done: on the final iteration `elem` is the
+    // out-of-range zero cell, and applying the proc to it could fault (e.g. a
+    // string concat dereferencing a null ref).
+    const mapped = try ng.pb.condNot(done, try ng.pb.apply(map_fn, elem));
+    // Re-craft the mapped element to F: the proc descriptor's out may be
+    // AnyValue, which LIST_APPEND/CONCAT cannot size statically.
+    const list_dyn = try ng.loadDynType(io, wo, out_at);
+    if (std.meta.activeTag(list_dyn) != .list) return error.ExpectedProcType;
+    const f_ex = try ng.craftExemplar(io, wo, list_dyn.list.elem);
+    const mapped_t = try ng.pb.craft(f_ex, mapped);
+    const out2 = try ng.pb.listAppend(out, mapped_t);
+    const i_next = try add32Node(ng, io, wo, i, try ng.imm(io, wo, 32, 1));
+    const in_dyn = try ng.loadDynType(io, wo, in_at);
+    const fn_unit = try wrapUnitAt(io, wo, ng, map_fn, in_dyn.product[0]);
+    const src_unit = try wrapUnitAt(io, wo, ng, src, in_dyn.product[1]);
+    const out_unit = try wrapUnitAt(io, wo, ng, out2, out_at);
+    const i_unit = try wrapUnitAt(io, wo, ng, i_next, in_dyn.product[3]);
+    const c0 = try ng.pb.concat(fn_unit, src_unit);
+    const c1 = try ng.pb.concat(c0, out_unit);
+    const c2 = try ng.pb.concat(c1, i_unit);
+    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const rec_in = try ng.pb.craft(exemplar, c2);
+    const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
+    // Re-craft to List[F]: the dead-arm placeholder is shaped by the packed
+    // engine input otherwise.
+    const rec_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), rec);
+    const on_recurse = try ng.pb.condNot(done, rec_t);
+    const on_base = try ng.pb.cond(done, out);
+    return ng.pb.unite(on_recurse, on_base);
+}
+
+/// compileLoop lowers `(#loop init shouldRun transition)`: an FSM that starts
+/// at `init: T`, consults `shouldRun: Proc[T, Bit]` before each step, and
+/// applies `transition: Proc[T, T]` while it holds. It evaluates to the final
+/// T. Codegen builds a recursive Proc[T, T] and applies it to `init`; the
+/// runtime Procs are packed into the engine input, so their values may be
+/// dynamic as long as their types are known at compile time.
+pub fn compileLoop(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 4) return error.LoopArity;
+    const should_run = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
+    const transition = try compileProcOperand(io, wo, gen, scope, diags, children[3]);
+    const sr = try procParts(io, wo, gen, should_run);
+    const tr = try procParts(io, wo, gen, transition);
+
+    // T is transition's domain and codomain; shouldRun must be Proc[T, Bit].
+    const T_at = tr.in_at;
+    const T_ty = tr.in_ty;
+    if (!typesMatch(sr.in_ty, T_ty)) return error.LoopProcMismatch;
+    if (std.meta.activeTag(sr.out_ty) != .bit) return error.LoopProcMismatch;
+    if (!typesMatch(tr.out_ty, T_ty)) return error.LoopProcMismatch;
+
+    // init is the loop's seed; compiling it against T widens literals.
+    const init = try compileArgSoft(io, wo, gen, scope, diags, children[1], T_ty);
+
+    // The engine's input is { shouldRun, transition, state }.
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 3, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    fields[0] = should_run.at;
+    fields[1] = transition.at;
+    fields[2] = T_at;
+    const in_ty: myc.DynType = .{ .product = fields };
+    const in_at = try anyTypeFor(io, wo, in_ty);
+
+    const engine = try buildRecurProc(io, wo, gen, in_at, in_ty, T_at, T_ty, loopRecurBody);
+
+    const sr_unit = try wrapUnitAt(io, wo, gen, should_run.node, should_run.at);
+    const tr_unit = try wrapUnitAt(io, wo, gen, transition.node, transition.at);
+    const pair = try gen.pb.concat(sr_unit, tr_unit);
+    const init_unit = try wrapUnitAt(io, wo, gen, init.node, T_at);
+    const joined = try gen.pb.concat(pair, init_unit);
+    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const engine_in = try gen.pb.craft(exemplar, joined);
+    const result: Code = .{
+        .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
+        .bits = dynTypeBits(T_ty),
+        .ty = T_ty,
+    };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+/// compileMap lowers `(#map container fn)`. The container's type must be a
+/// known-size Array or a List. An Array lowers to a balanced CONCAT tree of
+/// `fn` applied to each slot (its size is known); a List lowers to a loop that
+/// walks the list and appends each mapped element, using the same recursive
+/// engine as `#loop`.
+pub fn compileMap(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 3) return error.MapArity;
+    const raw = try compileAST(io, wo, gen, scope, diags, children[1], null);
+    const cont_ty = raw.ty orelse return error.MapUnsupportedContainer;
+    // Materialize the container through an identity proc so its node carries
+    // its Array/List type at the MVM level: a literal container is a CRAFT,
+    // which the bytecode compiler aliases to its raw (product-typed) bit value.
+    const container = try materialize(io, wo, gen, raw);
+    switch (cont_ty) {
+        .array => |arr| return compileMapArray(io, wo, gen, scope, diags, node, container, arr.elem, arr.len, children, expected),
+        .list => |list| return compileMapList(io, wo, gen, scope, diags, node, container, try anyTypeFor(io, wo, cont_ty), list.elem, children, expected),
+        else => return error.MapUnsupportedContainer,
+    }
+}
+
+/// materialize wraps `code` in an application of an identity Proc of the same
+/// type. It returns `code` unchanged when its type is not statically known.
+/// The wrapper is needed because a CRAFT node is an alias for its raw bit
+/// value in the MVM bytecode, so a crafted Array/List loses its type; the
+/// APPLY result carries the identity proc's declared type instead.
+fn materialize(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!Code {
+    const ty = code.ty orelse return code;
+    const at = try anyTypeFor(io, wo, ty);
+    const idp = try identityProcValue(io, wo, gen, at);
+    return .{ .node = try gen.pb.apply(try gen.refConst(io, idp), code.node), .bits = code.bits, .ty = ty };
+}
+
+/// identityProcValue builds a Proc[T, T] whose program returns its input.
+fn identityProcValue(io: std.Io, wo: stores.WO, gen: *Gen, at: myc.AnyType) anyerror!myc.AnyValue {
+    var pb = myc.ProgBuilder.init(gen.alloc);
+    defer pb.deinit();
+    _ = try pb.input();
+    const P = myc.Product(&.{});
+    const data = try zmyc.makeAnyValueCtx(gen.zctx, P, io, P{ .data = .{} });
+    const anyprog = try pb.flush(io, wo, data);
+    return try makeProcValue(io, wo, at, at, anyprog, proc_input_flag);
+}
+
+fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, container: Code, elem_at: myc.AnyType, n: u32, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    const map_fn = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
+    const fp = try procParts(io, wo, gen, map_fn);
+    const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
+    if (!typesMatch(fp.in_ty, elem_ty)) return error.MapElemMismatch;
+
+    const nodes = try std.heap.page_allocator.alloc(myc.ProgBuilder.Node, n);
+    defer std.heap.page_allocator.free(nodes);
+    // Re-craft each result to F: the proc descriptor's out may be AnyValue,
+    // which CONCAT cannot size statically.
+    const f_ex = try gen.craftExemplar(io, wo, fp.out_at);
+    var k: u32 = 0;
+    while (k < n) : (k += 1) {
+        const slot = try gen.pb.slot(container.node, try gen.pb.indexConst(k));
+        const res = try gen.pb.apply(map_fn.node, slot);
+        // Wrap each element in a unit Product so CONCAT joins Products, and
+        // the final CRAFT flattens the resulting tree into Array[F, n].
+        nodes[k] = try wrapCellAsUnit(io, wo, gen, try gen.pb.craft(f_ex, res), fp.out_ty);
+    }
+    const bits = if (n == 0) try gen.imm(io, wo, 0, 0) else try concatTree(gen, nodes);
+
+    const out_ty: myc.DynType = .{ .array = .{ .elem = fp.out_at, .len = n } };
+    const out_at = try anyTypeFor(io, wo, out_ty);
+    const exemplar = try gen.craftExemplar(io, wo, out_at);
+    const result: Code = .{ .node = try gen.pb.craft(exemplar, bits), .ty = out_ty };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+fn compileMapList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, container: Code, list_at: myc.AnyType, elem_at: myc.AnyType, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    const map_fn = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
+    const fp = try procParts(io, wo, gen, map_fn);
+    const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
+    if (!typesMatch(fp.in_ty, elem_ty)) return error.MapElemMismatch;
+
+    const out_ty: myc.DynType = .{ .list = .{ .elem = fp.out_at } };
+    const out_at = try anyTypeFor(io, wo, out_ty);
+
+    // The engine's input is { mapFn, src, out, i }.
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 4, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    fields[0] = map_fn.at;
+    fields[1] = list_at;
+    fields[2] = out_at;
+    fields[3] = try anyTypeFor(io, wo, try bitWidthTy(io, wo, 32));
+    const in_ty: myc.DynType = .{ .product = fields };
+    const in_at = try anyTypeFor(io, wo, in_ty);
+
+    // Seed the accumulator with an empty List[F] and the index 0.
+    const empty = try gen.buildListValue(io, wo, try gen.imm(io, wo, 0, 0), 0, fp.out_at);
+    const zero = try gen.imm(io, wo, 32, 0);
+
+    const engine = try buildRecurProc(io, wo, gen, in_at, in_ty, out_at, out_ty, listMapRecurBody);
+
+    const fn_unit = try wrapUnitAt(io, wo, gen, map_fn.node, map_fn.at);
+    const src_unit = try wrapUnitAt(io, wo, gen, container.node, list_at);
+    const out_unit = try wrapUnitAt(io, wo, gen, empty, out_at);
+    const zero_unit = try wrapUnitAt(io, wo, gen, zero, fields[3]);
+    const c0 = try gen.pb.concat(fn_unit, src_unit);
+    const c1 = try gen.pb.concat(c0, out_unit);
+    const c2 = try gen.pb.concat(c1, zero_unit);
+    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const engine_in = try gen.pb.craft(exemplar, c2);
+    const result: Code = .{
+        .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
+        .ty = out_ty,
     };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }

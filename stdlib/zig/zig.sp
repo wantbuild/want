@@ -4,11 +4,13 @@
 /// latest fetches the pinned Zig distribution tracked by mirrors.sp through
 /// the download executor and expands it into a wantfs tree. The archive is
 /// xz-compressed, so `download.tree` detects the container by magic bytes and
-/// decompresses it before unpacking the tar. Each mirror in mirrors.sp's urls
-/// is tried in order until the tarball's sha256 matches the pinned hash.
+/// decompresses it before unpacking the tar. The mirror URLs are built by
+/// mirrors.sp's `urls` proc, which maps "/" ++ tarballName over the mirror
+/// bases; each mirror is tried in order until the tarball's sha256 matches the
+/// pinned hash.
 (#def latest \{ctx : build.Ctx} build.FS {
     (build.downloadTree ctx {
-        urls   : urls,
+        urls   : (urls),
         hash   : hash,
         algo   : "sha256",
         format : (#typed #Bit 1),

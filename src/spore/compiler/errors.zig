@@ -128,6 +128,24 @@ pub const CompileError = ParseError || error{
     /// disagrees with the callee's declared parameter type (the `.in` field of
     /// the callee's Proc descriptor).
     ApplyArgTypeMismatch,
+    /// ExpectedProcType is raised when an expression that must evaluate to a
+    /// Proc (a `#loop`/`#map` operand) has no statically-known Proc type.
+    ExpectedProcType,
+    /// LoopArity is raised when `#loop` does not take exactly three arguments:
+    /// an initial state, a should-run Proc and a transition Proc.
+    LoopArity,
+    /// LoopProcMismatch is raised when a `#loop`'s shouldRun Proc is not
+    /// Proc[T, Bit] or its transition Proc is not Proc[T, T].
+    LoopProcMismatch,
+    /// MapArity is raised when `#map` does not take exactly two arguments: a
+    /// container and a mapping Proc.
+    MapArity,
+    /// MapUnsupportedContainer is raised when `#map` is applied to something
+    /// other than an Array of known size or a List.
+    MapUnsupportedContainer,
+    /// MapElemMismatch is raised when a `#map` Proc's declared input type does
+    /// not match the container's element type.
+    MapElemMismatch,
 };
 
 /// recordErr appends a Diagnostic describing a CompileError to `diags`,
@@ -187,6 +205,12 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.MainArity => "main accepts at most one parameter",
         error.NotAProc => "not a proc",
         error.ApplyArgTypeMismatch => "argument type does not match the proc's declared parameter type",
+        error.ExpectedProcType => "expected a proc with a statically-known type",
+        error.LoopArity => "loop takes an initial state, a shouldRun proc and a transition proc",
+        error.LoopProcMismatch => "loop expects shouldRun: Proc[T, Bit] and transition: Proc[T, T]",
+        error.MapArity => "map takes a container and a proc",
+        error.MapUnsupportedContainer => "map supports only known-size arrays and lists",
+        error.MapElemMismatch => "map proc's input type does not match the container's element type",
         else => @errorName(e),
     };
 }

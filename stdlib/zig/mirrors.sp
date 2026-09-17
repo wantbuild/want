@@ -1,11 +1,10 @@
 /// mirrors.sp pins the Zig distribution the stdlib tracks: the version, the
 /// sha256 of its x86_64-linux tarball (verified by download.tree against every
-/// fetched byte), the archive's top-level directory, and the community mirror
-/// URLs the download tries in order. The urls are the mirrors listed at
-/// https://ziglang.org/download/community-mirrors.txt with the tarball's file
-/// name appended, so each entry serves the same tarball at
-/// {mirror}/{tarball-name}. Moving the pin is an edit to this file: update
-/// version, hash, topDir, and urls together.
+/// fetched byte), the archive's top-level directory, the tarball's file name,
+/// and the community mirror base URLs the download tries in order. The `urls`
+/// proc maps over `mirrors`, appending "/" and `tarballName`, so each entry
+/// serves the same tarball at {mirror}/{tarballName}. Moving the pin is an edit
+/// to this file: update version, hash, topDir, and tarballName together.
 
 /// version is the pinned Zig release.
 (#def version (#typed String "0.17.0-dev.2131+d08989840"))
@@ -16,23 +15,35 @@
 /// topDir is the directory the tarball unpacks into.
 (#def topDir (#typed String "zig-x86_64-linux-0.17.0-dev.2131+d08989840"))
 
-/// urls are the community mirrors serving the tarball, in the order the
-/// download tries them.
-(#def urls (#typed (#List String) [
-    "https://pkg.hexops.org/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zigmirror.hryx.net/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.linus.dev/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.squirl.dev/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.mirror.mschae23.de/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://ziglang.freetls.fastly.net/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.tilok.dev/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig-mirror.tsimnet.eu/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.karearl.com/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://pkg.earth/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://fs.liujiacai.net/zigbuilds/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zigmirror.com/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.chainsafe.dev/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.savalione.com/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.bcr.ist/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
-    "https://zig.vortan.dev/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz",
+/// tarballName is the x86_64-linux tarball's file name, shared by every mirror.
+(#def tarballName (#typed String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"))
+
+/// mirrors are the community mirror base URLs, in the order the download tries
+/// them. These are the mirrors listed at
+/// https://ziglang.org/download/community-mirrors.txt with the tarball's file
+/// name removed, so the URL for a mirror is {mirror}/{tarballName}.
+(#def mirrors (#typed (#List String) [
+    "https://pkg.hexops.org/zig",
+    "https://zigmirror.hryx.net/zig",
+    "https://zig.linus.dev/zig",
+    "https://zig.squirl.dev/zig",
+    "https://zig.mirror.mschae23.de/zig",
+    "https://ziglang.freetls.fastly.net",
+    "https://zig.tilok.dev",
+    "https://zig-mirror.tsimnet.eu/zig",
+    "https://zig.karearl.com/zig",
+    "https://pkg.earth/zig",
+    "https://fs.liujiacai.net/zigbuilds",
+    "https://zigmirror.com",
+    "https://zig.chainsafe.dev",
+    "https://zig.savalione.com",
+    "https://zig.bcr.ist/zig",
+    "https://zig.vortan.dev/zig",
 ] ))
+
+/// urls builds the per-mirror tarball URLs by mapping "/" ++ tarballName over
+/// each mirror base. It is a zero-argument proc so the list is built once at
+/// run time when the download is assembled.
+(#def urls \{} (#List String) {
+    (#map mirrors \{m: String} String { (#concat (#concat m "/") tarballName) })
+})

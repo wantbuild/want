@@ -2611,3 +2611,148 @@ test "compileScript evaluates a trailing table literal" {
     try std.testing.expectEqualStrings("x", p.a);
     try std.testing.expectEqualStrings("y", p.b);
 }
+
+test "#loop runs a finite state machine and returns the final state" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // run(3): shouldRun(3)=1 -> 4; shouldRun(4)=1 -> 5; shouldRun(5)=0 -> 5.
+    const proc_value = try r.compileSymbol(
+        \\(#def cont \{y: B8} Bit { (#xor (#eq y 5) 1) })
+        \\(#def step \{y: B8} B8 { (#match y { 3: 4, 4: 5 }) })
+        \\(#def run \{x: B8} B8 { (#loop x cont step) })
+        \\
+    , "run");
+
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 3));
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, @as(u8, 5));
+}
+
+test "#loop returns its init immediately when shouldRun is false" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\(#def cont \{y: B8} Bit { (#xor (#eq y 5) 1) })
+        \\(#def step \{y: B8} B8 { (#match y { 3: 4, 4: 5 }) })
+        \\(#def run \{x: B8} B8 { (#loop x cont step) })
+        \\
+    , "run");
+
+    // shouldRun(5)=0, so the transition (which has no arm for 5) is never run.
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 5));
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, @as(u8, 5));
+}
+
+test "#loop accepts runtime proc values whose types are known" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // runp takes the shouldRun/transition procs as parameters: the values are
+    // runtime, but their Proc types are statically known.
+    const proc_value = try r.compileSymbol(
+        \\(#def cont \{y: B8} Bit { (#xor (#eq y 5) 1) })
+        \\(#def step \{y: B8} B8 { (#match y { 3: 4, 4: 5 }) })
+        \\(#def runp \{x: B8, s: (#Proc B8 Bit), t: (#Proc B8 B8)} B8 { (#loop x s t) })
+        \\(#def run2 \{x: B8} B8 { (runp x cont step) })
+        \\
+    , "run2");
+
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 3));
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, @as(u8, 5));
+}
+
+test "#map over an Array builds a concat tree" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\(#def bump \{x: B32} B32 { (#add x 1) })
+        \\(#def f \{u: Unit} (#Array B32 3) { (#map (#typed (#Array B32 3) [1, 2, 3]) bump) })
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want = myc.Array(u32, 3).init(.{ 2, 3, 4 });
+    try expectValue(&r, result, myc.Array(u32, 3), want);
+}
+
+test "#map over a List loops and rebuilds the list in order" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\(#def bump \{x: B32} B32 { (#add x 1) })
+        \\(#def f \{u: Unit} (#List B32) { (#map (#typed (#List B32) (#list [(#typed B32 1), (#typed B32 2), (#typed B32 3)])) bump) })
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want_items = [_]u32{ 2, 3, 4 };
+    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
+    try expectValue(&r, result, myc.List(u32), want);
+}
+
+test "#map on a non-container records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(#def f \\{x: (#Product B32 B32)} B32 { (#map x \\{y: B32} B32 {y}) })\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("map supports only known-size arrays and lists", d.diags.items.items[0].msg);
+}
+
+test "#loop with a B32 state uses the proc's declared B32 out type" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Counts 0 -> 9 by the add32 accelerator, stopping when x == 9. Exercises
+    // the B32 return-type override (spore's own Proc descriptor would say
+    // AnyValue for a bare `B32` return).
+    const proc_value = try r.compileSymbol(
+        \\(#def cont \{x: B32} Bit { (#xor (#eq x 9) 1) })
+        \\(#def step \{x: B32} B32 { (#add x 1) })
+        \\(#def run \{x: B32} B32 { (#loop x cont step) })
+        \\
+    , "run");
+
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0));
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 9));
+}
+
+
+test "#map builds the zig mirror urls from a base list" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The mirrors.sp shape: a base-URL list mapped through a non-capturing
+    // proc that appends "/" ++ tarballName (both defs, not captures).
+    const proc_value = try r.compileSymbol(
+        \\(#def tarballName (#typed String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"))
+        \\(#def mirrors (#typed (#List String) ["https://a.example/zig", "https://b.example"]))
+        \\(#def urls \{} (#List String) { (#map mirrors \{m: String} String { (#concat (#concat m "/") tarballName) }) })
+        \\
+    , "urls");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const items = [_]myc.String{
+        try myc.String.init(r.io(), r.wo(), "https://a.example/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"),
+        try myc.String.init(r.io(), r.wo(), "https://b.example/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"),
+    };
+    const want = try myc.List(myc.String).init(r.io(), r.wo(), items[0..]);
+    try expectValue(&r, result, myc.List(myc.String), want);
+}
