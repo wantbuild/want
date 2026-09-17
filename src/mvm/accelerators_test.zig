@@ -66,10 +66,10 @@ test "zero and one ops" {
         var b = myc.ProgBuilder.init(allocator);
         defer b.deinit();
         _ = try b.zero();
-        const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const data = try emptyAv(mem.wo());
         const prog = try b.flush(std.testing.io, mem.wo(), data);
         const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
-        const args = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const args = try emptyAv(mem.wo());
         const res = try v.apply(ro, proc, args);
         const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, 0));
         try std.testing.expectEqual(want.ref.cid, res.ref.cid);
@@ -78,10 +78,10 @@ test "zero and one ops" {
         var b = myc.ProgBuilder.init(allocator);
         defer b.deinit();
         _ = try b.one();
-        const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const data = try emptyAv(mem.wo());
         const prog = try b.flush(std.testing.io, mem.wo(), data);
         const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
-        const args = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+        const args = try emptyAv(mem.wo());
         const res = try v.apply(ro, proc, args);
         const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, 1));
         try std.testing.expectEqual(want.ref.cid, res.ref.cid);
@@ -226,3 +226,11 @@ test "buildFullAdder writes the adder program to a real store" {
 }
 
 const AV_BYTES = myc.ANY_VALUE_BYTES;
+
+/// emptyAv mints a well-formed empty AnyValue: an Opaque-typed cell whose
+/// type descriptor and value blob are posted, so no zero CIDs exist.
+fn emptyAv(wo: stores.WO) !myc.AnyValue {
+    const at = try myc.AnyType.initDyn(std.testing.io, wo, .{ .opaque_ = .{} });
+    const cid = try wo.post(std.testing.io, &.{});
+    return .{ ._type = at, .ref = .{ .cid = cid } };
+}

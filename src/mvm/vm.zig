@@ -6,7 +6,6 @@ const bytecode = @import("bytecode.zig");
 const cache = @import("cache.zig");
 const old_vm = @import("vm_typechecker.zig");
 const accelerators = @import("accelerators.zig");
-const checks = @import("checks.zig");
 
 pub const Prog = old_vm.Prog;
 pub const Value = old_vm.Value;
@@ -181,7 +180,11 @@ pub const VM = struct {
             return;
         }
 
-        const bc = try self.getOrCompile(any_prog, prog, null);
+        // The lazy's own Lazy{out} type is the declared context the
+        // program compiles (and analyzes) with.
+        const lazy_dt = try myc.Lazy(Out).mtype(self.io, self.mem.wo());
+        const ctx: myc.ProgCtx = .{ .lazy = lazy_dt.lazy };
+        const bc = try self.getOrCompile(any_prog, prog, ctx);
         const lazy_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&lazy));
 
         try self.pushFrame(prog, bc, 0, .inl, lazy_bytes, null);
@@ -218,7 +221,14 @@ pub const VM = struct {
             return;
         }
 
-        const bc = try self.getOrCompile(any_prog, prog, args_av);
+        // The proc's declared Proc{In, Out} type is the context the program
+        // compiles (and analyzes) with; the input side is pinned to the
+        // actual args value's descriptor, which is what INPUT nodes type by.
+        const proc_dt = try myc.Proc(In, Out).mtype(self.io, self.mem.wo());
+        var proc_ctx = proc_dt.proc;
+        proc_ctx.in = args_av._type;
+        const ctx: myc.ProgCtx = .{ .proc = proc_ctx };
+        const bc = try self.getOrCompile(any_prog, prog, ctx);
         const proc_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&proc));
 
         try self.pushFrame(prog, bc, 0, .inl, proc_bytes, args_av);
@@ -372,7 +382,8 @@ pub const VM = struct {
                     const lazy_val = self.getReg(frame, inst.arg0.reg);
                     const lazy = decodeLazy(lazy_val);
                     const callee_prog = try self.loadProg(lazy.prog);
-                    const callee_bc = try self.getOrCompile(lazy.prog, callee_prog, null);
+                    const callee_ctx = inst.callee_ctx orelse return error.MissingCalleeContext;
+                    const callee_bc = try self.getOrCompile(lazy.prog, callee_prog, callee_ctx);
                     frame.pc += 1;
                     try self.pushFrame(callee_prog, callee_bc, inst.dest_reg, inst.dest_loc, lazy_val, null);
                     steps += 1;
@@ -486,7 +497,8 @@ pub const VM = struct {
                         const input_cid = try self.postData(input_bytes);
                         const input_av = myc.AnyValue{ ._type = inst.aux_type, .ref = .{ .cid = input_cid } };
                         const callee_prog = try self.loadProg(proc.prog);
-                        const callee_bc = try self.getOrCompile(proc.prog, callee_prog, input_av);
+                        const callee_ctx = inst.callee_ctx orelse return error.MissingCalleeContext;
+                        const callee_bc = try self.getOrCompile(proc.prog, callee_prog, callee_ctx);
                         frame.pc += 1;
                         try self.pushFrame(callee_prog, callee_bc, inst.dest_reg, inst.dest_loc, proc_val, input_av);
                         steps += 1;
@@ -513,7 +525,9 @@ pub const VM = struct {
                     try self.setReg(frame, inst.dest_reg, res_data);
                 },
                 .ANYVALUE_UNWRAP => {
-                    const av_val = self.getReg(frame, inst.arg0.reg);
+                    // arg0 is the compile-time type node (aux_type), arg1 the
+                    // AnyValue cell.
+                    const av_val = self.getReg(frame, inst.arg1.reg);
                     const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
                     if (av_val.len < av_bytes) return error.InvalidDataLength;
                     var av: myc.AnyValue = undefined;
@@ -802,15 +816,27 @@ pub const VM = struct {
         return self.checker.loadProg(any_prog);
     }
 
-    fn getOrCompile(self: *VM, any_prog: myc.AnyProg, prog: old_vm.Prog, args: ?myc.AnyValue) !*const bytecode.BytecodeProg {
+    fn getOrCompile(self: *VM, any_prog: myc.AnyProg, prog: old_vm.Prog, ctx: myc.ProgCtx) !*const bytecode.BytecodeProg {
+        // The compiled code depends on the declared input type (INPUT nodes
+        // take it from ctx), so cache entries are keyed by (prog cid, in cid).
+        const in_cid: stores.CID = switch (ctx) {
+            .proc => |p| p.in.ref.cid,
+            .lazy => 0,
+        };
+        const key = cache.CacheKey{ .prog = any_prog.ref.cid, .in = in_cid };
         if (any_prog.ref.cid != 0) {
-            if (self.translation_cache.get(any_prog.ref.cid)) |cached| {
+            if (self.translation_cache.get(key)) |cached| {
                 return cached;
             }
         }
-        const bc = try bytecode.compile(self.allocator, prog, &self.checker, args);
+        // mycelium.analyze is the source of truth for per-node types (and
+        // conds/known_at/effects); a failure means the program is invalid.
+        const infos = try self.arena.allocator().alloc(myc.NodeInfo, prog.nodes.len);
+        try myc.analyze(self.io, self.arena.allocator(), self.analysisStore(), ctx, prog.data, prog.nodes, infos);
+        var bc = try bytecode.compile(self.allocator, prog, &self.checker, infos);
+        bc.infos = infos;
         if (any_prog.ref.cid != 0) {
-            return try self.translation_cache.put(any_prog.ref.cid, bc);
+            return try self.translation_cache.put(key, bc);
         } else {
             const ptr = try self.arena.allocator().create(bytecode.BytecodeProg);
             ptr.* = bc;
@@ -870,7 +896,26 @@ pub const VM = struct {
         @memcpy(out[32..36], std.mem.asBytes(&len));
         return out;
     }
+
+    /// analysisStore is the RW store myc.analyze runs against: reads go
+    /// through the VM's blob overlay (mem + cache + checker + external ro),
+    /// posts land in the VM's own mem store so descriptors minted during
+    /// analysis stay readable.
+    fn analysisStore(self: *VM) stores.RW {
+        return .{
+            .ptr = self,
+            .getFn = roGet,
+            .postFn = vmPost,
+            .hashFn = roHash,
+            .existsFn = roExists,
+        };
+    }
 };
+
+fn vmPost(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
+    const self: *VM = @ptrCast(@alignCast(ptr));
+    return self.mem.wo().post(io, data);
+}
 
 fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
     const self: *VM = @ptrCast(@alignCast(ptr));

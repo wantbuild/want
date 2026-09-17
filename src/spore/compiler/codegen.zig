@@ -629,7 +629,9 @@ pub const Gen = struct {
     pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.ProgBuilder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.ProgBuilder.Node {
         const ref = try self.pb.postRef(bits);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
-        const list_bits = try self.pb.concat(ref, len_node);
+        const ref_unit = try wrapCellAsUnit(io, wo, self, ref, .{ .ref = .{ .elem = elem_at } });
+        const len_unit = try wrapCellAsUnit(io, wo, self, len_node, try bitWidthTy(io, wo, 32));
+        const list_bits = try self.pb.concat(ref_unit, len_unit);
         const list_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
         const list_at = try anyTypeFor(io, wo, list_ty);
         const exemplar = try self.craftExemplar(io, wo, list_at);
@@ -1292,15 +1294,19 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
             var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
             defer elem_ht.deinit();
-            var bits = if (items.len == 0) try gen.imm(io, wo, 0, 0) else (try compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x)).node;
-            for (0..items.len) |i| {
-                if (i == 0) continue;
+            var bits: ?myc.ProgBuilder.Node = if (items.len == 0) try gen.imm(io, wo, 0, 0) else null;
+            if (items.len > 0) {
+                const e0 = try compileAST(io, wo, gen, scope, diags, items[0], elem_ht.x);
+                bits = try wrapCellAsUnit(io, wo, gen, e0.node, elem_ht.x);
+            }
+            for (1..items.len) |i| {
                 const e = try compileAST(io, wo, gen, scope, diags, items[i], elem_ht.x);
-                bits = try gen.pb.concat(bits, e.node);
+                const e_unit = try wrapCellAsUnit(io, wo, gen, e.node, elem_ht.x);
+                bits = try gen.pb.concat(bits.?, e_unit);
             }
             const arr_at = try anyTypeFor(io, wo, exp);
             const type_node = try gen.craftExemplar(io, wo, arr_at);
-            const crafted = try gen.pb.craft(type_node, bits);
+            const crafted = try gen.pb.craft(type_node, bits.?);
             return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
         },
         .list => |l| {
@@ -1331,10 +1337,12 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
 /// product is exactly the cell's own size) and the enclosing product's
 /// CRAFT re-types the packed bits.
 fn concatCellNeedsWrap(declared: myc.DynType) bool {
-    return switch (declared) {
-        .any_value, .opaque_ => true,
-        else => false,
-    };
+    // CONCAT operates on products (flattening) and same-element arrays
+    // (widening) only, so packing operands are always CRAFTed into unit
+    // products first; a unit Product[T] flattens back into its field,
+    // preserving the operand's bits and identity.
+    _ = declared;
+    return true;
 }
 
 /// wrapCellAsUnit CRAFTs a value into a unit Product[declared], making it a
@@ -1356,7 +1364,9 @@ pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerro
     const at = try anyTypeFor(io, wo, code.ty.?);
     const ref_node = try gen.pb.postRef(code.node);
     const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, .{ .any_type = .{} }));
-    const av_bits = try gen.pb.concat(ref_node, type_node);
+    const ref_unit = try wrapCellAsUnit(io, wo, gen, ref_node, .{ .ref = .{ .elem = at } });
+    const type_unit = try wrapCellAsUnit(io, wo, gen, type_node, .{ .any_type = .{} });
+    const av_bits = try gen.pb.concat(ref_unit, type_unit);
     const av_at = try anyTypeFor(io, wo, .{ .any_value = .{} });
     const exemplar = try gen.craftExemplar(io, wo, av_at);
     const cell = try gen.pb.craft(exemplar, av_bits);
@@ -1707,10 +1717,16 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 // LIST_CONCAT — rather than a bit-wise Product merge, which
                 // would nest the cells instead of flattening the bytes.
                 if (listCatType(a.ty, b.ty)) |list_ty| {
+                    // Pack the two list cells as a Product[String, String]
+                    // (CONCAT operates on products), then craft that payload
+                    // into the Array[List, 2] LIST_CONCAT consumes.
+                    const a_unit = try wrapCellAsUnit(io, wo, gen, a.node, list_ty);
+                    const b_unit = try wrapCellAsUnit(io, wo, gen, b.node, list_ty);
+                    const packed_cells = try gen.pb.concat(a_unit, b_unit);
                     const list_at = try anyTypeFor(io, wo, list_ty);
                     const arr_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = list_at, .len = 2 });
                     const type_node = try gen.craftExemplar(io, wo, arr_at);
-                    const cells = try gen.pb.craft(type_node, try gen.pb.concat(a.node, b.node));
+                    const cells = try gen.pb.craft(type_node, packed_cells);
                     const result: Code = .{ .node = try gen.pb.listConcat(cells), .ty = list_ty };
                     return conform(io, wo, gen, scope, diags, result, expected, node);
                 }
@@ -1743,7 +1759,9 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 // and MUX over the [0,1,1,0] truth table.
                 const a = try compileArgSoft(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 1));
                 const b = try compileArgSoft(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 1));
-                const sel = try gen.pb.concat(a.node, b.node);
+                const a_unit = try wrapCellAsUnit(io, wo, gen, a.node, try bitWidthTy(io, wo, 1));
+                const b_unit = try wrapCellAsUnit(io, wo, gen, b.node, try bitWidthTy(io, wo, 1));
+                const sel = try gen.pb.concat(a_unit, b_unit);
                 const table = try gen.imm(io, wo, 4, 0b0110);
                 const result = try gen.pb.mux(table, sel);
                 const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = try bitWidthTy(io, wo, 1) };
@@ -1843,10 +1861,10 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const first = try compileAST(io, wo, gen, scope, diags, items[0], null);
                 const elem_ty = first.ty orelse return error.CannotInfer;
                 const elem_at = anyTypeFor(io, wo, elem_ty) catch return error.CannotInfer;
-                var bits = first.node;
+                var bits = try wrapCellAsUnit(io, wo, gen, first.node, elem_ty);
                 for (1..items.len) |i| {
                     const e = try compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ty);
-                    bits = try gen.pb.concat(bits, e.node);
+                    bits = try gen.pb.concat(bits, try wrapCellAsUnit(io, wo, gen, e.node, elem_ty));
                 }
                 const crafted = try gen.buildListValue(io, wo, bits, items.len, elem_at);
                 return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .list = .{ .elem = elem_at } } }, expected, node);
@@ -1910,13 +1928,13 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const result: Code = .{ .node = try gen.pb.which(x.node), .bits = @as(?u16, 32), .ty = try bitWidthTy(io, wo, 32) };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
-            // interact(port, value) sends `value` to the host on `port`
+            // ask(port, value) sends `value` to the host on `port`
             // and evaluates to the response.
             .interact => {
                 if (children.len != 3) return error.UnsupportedBody;
                 const port = try compileAST(io, wo, gen, scope, diags, children[1], null);
                 const value = try compileAST(io, wo, gen, scope, diags, children[2], null);
-                const result: Code = .{ .node = try gen.pb.interact(port.node, value.node) };
+                const result: Code = .{ .node = try gen.pb.ask(port.node, value.node) };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // panic(x) faults the machine, wrapping the value of x in an
@@ -1947,19 +1965,18 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // runtime descriptor matches the compile-time type T. The
             // context marshals its ports as AnyValue-wrapped Port tokens;
             // unwrapAnyValue loads the token (typed by T) so it can be used
-            // as interact's port argument or an Input/Output sum payload.
+            // as ask's port argument or an Input/Output sum payload.
             // A mismatch panics at runtime.
             .unwrapAnyValue => {
                 if (children.len != 3) return error.UnsupportedBody;
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, children[1]);
-                const at = try anyTypeFor(io, wo, ty);
-                // Compile the AnyValue operand first so the type descriptor
-                // constant (emitted by addConst) lands immediately before
-                // the ANYVALUE_UNWRAP, within its 8-bit relative operand
-                // range.
+                // The type node is self-describing, exactly like CRAFT's
+                // exemplar: a zero-valued constant whose static type is T.
+                // Its value bits are never read; only its type matters.
+                const type_node = try gen.craftExemplar(io, wo, try anyTypeFor(io, wo, ty));
                 const av = try compileAST(io, wo, gen, scope, diags, children[2], null);
-                const type_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, .{ .any_type = .{} }));
-                const result: Code = .{ .node = try gen.pb.anyValueUnwrap(av.node, type_node), .bits = dynTypeBits(ty), .ty = ty };
+                // Compile-time type node first (arg0), matching CRAFT.
+                const result: Code = .{ .node = try gen.pb.anyValueUnwrap(type_node, av.node), .bits = dynTypeBits(ty), .ty = ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // apply(proc, input) => output. When the callee is the self
@@ -2193,7 +2210,9 @@ pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     const proc_ty = try zmyc.deriveAnyType(PT, io, wo);
     const proc_node = try gen.addConst(tightBytes(PT, &PT{ .prog = adder_prog }), proc_ty);
 
-    const both = try gen.pb.concat(a.node, b.node);
+    const a_unit = try wrapCellAsUnit(io, wo, gen, a.node, try bitWidthTy(io, wo, 32));
+    const b_unit = try wrapCellAsUnit(io, wo, gen, b.node, try bitWidthTy(io, wo, 32));
+    const both = try gen.pb.concat(a_unit, b_unit);
     const result: Code = .{
         .node = try gen.pb.apply(proc_node, both),
         .bits = @as(?u16, 32),
@@ -2288,16 +2307,22 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         args[i] = a.node;
         arg_codes[i] = a;
     }
+    const ctx_unit = try wrapCellAsUnit(io, wo, gen, try gen.imm(io, wo, 0, 0), try bitWidthTy(io, wo, 0));
     const in_node = if (nargs == 1)
-        args[0]
+        (try wrapCellAsUnit(io, wo, gen, args[0], arg_codes[0].ty orelse return error.CannotInfer))
     else if (nargs == 0)
-        try gen.imm(io, wo, 0, 0)
+        (try wrapCellAsUnit(io, wo, gen, try gen.imm(io, wo, 0, 0), try bitWidthTy(io, wo, 0)))
     else blk: {
-        var acc = try gen.pb.concat(args[0], args[1]);
-        for (2..nargs) |i| acc = try gen.pb.concat(acc, args[i]);
+        var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, args[0], arg_codes[0].ty orelse return error.CannotInfer), try wrapCellAsUnit(io, wo, gen, args[1], arg_codes[1].ty orelse return error.CannotInfer));
+        for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, args[i], arg_codes[i].ty orelse return error.CannotInfer));
+        // Re-nest the flat parameter product: the closure's declared input
+        // is Product[Ctx, In] with In the parameters product.
+        if (argsFlatType(io, wo, arg_codes[0..nargs])) |flat_at| {
+            break :blk try wrapCellAsUnit(io, wo, gen, acc, try gen.loadDynType(io, wo, flat_at));
+        }
         break :blk acc;
     };
-    const input_node = try gen.pb.concat(try gen.imm(io, wo, 0, 0), in_node);
+    const input_node = try gen.pb.concat(ctx_unit, in_node);
     // 3+ arguments: the concat chain nests, but the callee FIELD-binds its
     // parameters flat. Craft the bits into a flat product of the callee's
     // declared parameter types so the binding resolves.
@@ -2394,11 +2419,13 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 
     const in_node = if (nargs == 1)
         nodes[0]
-    else if (nargs == 0)
-        try gen.imm(io, wo, 0, 0)
-    else blk: {
-        var acc = try gen.pb.concat(nodes[0], nodes[1]);
-        for (2..nargs) |i| acc = try gen.pb.concat(acc, nodes[i]);
+    else if (nargs == 0) blk: {
+        // An empty input is the declared (empty) product value.
+        const exemplar = try gen.craftExemplar(io, wo, in_descriptor);
+        break :blk try gen.pb.craft(exemplar, try gen.imm(io, wo, 0, 0));
+    } else blk: {
+        var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, nodes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnit(io, wo, gen, nodes[1], try gen.loadDynType(io, wo, arg_types[1])));
+        for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, nodes[i], try gen.loadDynType(io, wo, arg_types[i])));
         break :blk acc;
     };
     if (nargs >= 3) {

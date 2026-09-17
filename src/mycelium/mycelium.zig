@@ -40,20 +40,18 @@ pub const ANY_TYPE_TYPE_BITS = 0;
 pub const ANY_VALUE_TYPE_BITS = 0;
 
 const std = @import("std");
-const stores = @import("stores");
-const types = @import("types.zig");
-const values = @import("values.zig");
-const isa = @import("isa.zig");
-const type2 = @import("type2.zig");
 
+const stores = @import("stores");
 pub const CID = stores.CID;
 pub const RO = stores.RO;
 pub const RW = stores.RW;
 pub const WO = stores.WO;
 
+const type2 = @import("type2.zig");
 pub const Type2 = type2.Type2;
 pub const TypeCode = type2.TypeCode;
 
+const types = @import("types.zig");
 pub const BitType = types.Bit;
 pub const ArrayType = types.Array;
 pub const RefType = types.Ref;
@@ -65,6 +63,7 @@ pub const ProcType = types.Proc;
 pub const PortType = types.Port;
 pub const DistinctType = types.Distinct;
 
+const values = @import("values.zig");
 pub const Bit = values.Bit;
 pub const Array = values.Array;
 pub const Ref = values.Ref;
@@ -88,10 +87,15 @@ pub const String = values.String;
 pub const Byte = values.Byte;
 pub const Unit = values.Unit;
 pub const Opaque = values.Opaque;
+
+const isa = @import("isa.zig");
 pub const ProgBuilder = isa.ProgBuilder;
 pub const Builder = isa.Builder;
 pub const I = isa.I;
 pub const I0 = isa.I0;
+pub const I1 = isa.I1;
+pub const I2 = isa.I2;
+pub const I3 = isa.I3;
 pub const bitArrayLen = isa.bitArrayLen;
 pub const bitArrayData = isa.bitArrayData;
 
@@ -104,6 +108,12 @@ pub const DynValue = dyn.Value;
 pub const DynType = dyn.Type;
 pub const ManagedType = dyn.ManType;
 pub const ManagedValue = dyn.ManValue;
+
+const ana = @import("analyze.zig");
+pub const analyze = ana.analyze;
+pub const NodeInfo = ana.NodeInfo;
+pub const Cond = ana.Cond;
+pub const ProgCtx = ana.ProgCtx;
 
 pub const print = @import("print.zig");
 
@@ -145,6 +155,7 @@ pub fn Once(comptime T: type, comptime make: fn (io: std.Io, s: stores.WO) anyer
 test {
     std.testing.refAllDecls(@This());
     _ = @import("mycelium_test.zig");
+    _ = @import("print_test.zig");
     // _ = @import("zigcelium_test.zig");
     // Force semantic analysis of dyn.Type / dyn.Value method bodies
     // (functions are otherwise analyzed lazily only when called).

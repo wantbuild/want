@@ -89,6 +89,8 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     break :blk Type.Opaque;
                 },
                 .PANIC => Type.Opaque,
+                // WHICH evaluates to the active Sum case index as a B32.
+                .WHICH => Type{ .Array = .{ .elem = &bit_type, .n = 32 } },
             },
             .i2 => |inst| switch (inst.op) {
                 .CRAFT => try resolveType(infos, i, inst.arg0), // result type is arg0's static type
@@ -162,24 +164,13 @@ pub fn analyze(allocator: std.mem.Allocator, prog: Prog, ctx: Context) ![]NodeIn
                     }
                     break :blk proc_type.Proc.out.*;
                 },
-                .WHICH => Type{ .Array = .{ .elem = &bit_type, .n = 32 } }, // which -> B32
                 .ASK => Type.Opaque, // TODO: port effects
                 .DO => try resolveType(infos, i, inst.arg1), // do(effect, b) evaluates to b
-                .INTERACT => Type.Opaque, // result is the host's response, not statically known
-                .ANYVALUE_UNWRAP => blk: {
-                    // arg1 names the expected type: spore emits it as a
-                    // field(DATA, i) constant holding an AnyType descriptor.
-                    // Recover that descriptor and return its static type; a
-                    // dynamic arg1 leaves the result Opaque.
-                    if (descriptorConstant(prog, ctx, i - 1 - inst.arg1)) |at| {
-                        if (at.ref.cid != 0) {
-                            if (ctx.io != null and ctx.ro != null) {
-                                break :blk try typeFromAnyType(allocator, ctx.io.?, ctx.ro.?, at);
-                            }
-                        }
-                    }
-                    break :blk Type.Opaque;
-                },
+                // ANYVALUE_UNWRAP(ty, av): arg0 is the compile-time type node
+                // (typically a field(DATA, i) constant holding an AnyType
+                // descriptor); the unwrap evaluates to a value of that
+                // named type.
+                .ANYVALUE_UNWRAP => try resolveType(infos, i, inst.arg0),
                 .LIST_SLOT => blk: {
                     const t = try resolveType(infos, i, inst.arg0);
                     if (t == .List) break :blk t.List.elem.*;
@@ -341,67 +332,6 @@ fn staticIndexBits(prog: Prog, abs: usize) ?StaticIndex {
         },
         else => null,
     };
-}
-
-/// descriptorConstant recovers the AnyType descriptor stored in a constant
-/// cell: a `field(DATA, i)` node reading the i-th field of the program-data
-/// product, where that field's type is AnyType and its value bytes hold a
-/// packed descriptor. Returns null when the node is not such a constant, the
-/// field has no static size, or the data is unavailable.
-fn descriptorConstant(prog: Prog, ctx: Context, abs: usize) ?myc.AnyType {
-    const node = prog.nodes[abs];
-    const inst = switch (node) {
-        .i2 => |x| x,
-        else => return null,
-    };
-    if (inst.op != .FIELD) return null;
-    const data_i = abs - 1 - inst.arg0;
-    const data_node = prog.nodes[data_i];
-    if (data_node != .i0) return null;
-    if (data_node.i0.class != .SPECIAL or data_node.i0.payload.special != .DATA) return null;
-    const idx = staticIndexValue(prog, abs - 1 - inst.arg1) orelse return null;
-    const data_ty = ctx.data orelse return null;
-    const fields = switch (data_ty) {
-        .Product => |fs| fs,
-        else => return null,
-    };
-    if (idx >= fields.len) return null;
-    const field_ty = fields[@intCast(idx)];
-    if (field_ty != .AnyType) return null;
-
-    // The constants product bit-packs each constant's value bits back-to-back
-    // (spore Gen.buildConstProduct, matching the VM's bit-sliced FIELD
-    // reads), so field i starts at the bit sum of the previous fields' sizes.
-    var bit_off: usize = 0;
-    for (0..idx) |k| {
-        const s = sizeOf(fields[@intCast(k)]) orelse return null;
-        bit_off += s;
-    }
-    const fsize = sizeOf(field_ty) orelse return null;
-    const io = ctx.io orelse return null;
-    const ro = ctx.ro orelse return null;
-    var stack: [stores.MAX_BLOB_SIZE]u8 = undefined;
-    const n = ro.get(io, prog.data.ref.cid, &stack) catch return null;
-    const need = (bit_off + fsize + 7) / 8;
-    if (need > n) return null;
-    const tight = comptime (@bitSizeOf(myc.AnyType) + 7) / 8;
-    var at: myc.AnyType = undefined;
-    @memset(std.mem.asBytes(&at), 0);
-    // A preceding non-byte-aligned constant can leave the descriptor's start
-    // at a sub-byte bit offset; copy `tight` bytes bit-wise to be safe.
-    readBitsInto(std.mem.asBytes(&at)[0..tight], stack[0..n], bit_off, tight * 8);
-    return at;
-}
-
-/// readBitsInto copies `count` bits from `src` (starting at bit `bit_off`)
-/// into `out`, little-endian, mirroring the VM's sliceBits.
-fn readBitsInto(out: []u8, src: []const u8, bit_off: usize, count: usize) void {
-    @memset(out, 0);
-    for (0..count) |i| {
-        const s = bit_off + i;
-        const b = (src[s / 8] >> @intCast(s % 8)) & 1;
-        if (b == 1) out[i / 8] |= @as(u8, 1) << @intCast(i % 8);
-    }
 }
 
 /// isStaticallyKnown reports whether a type has a statically-known layout:

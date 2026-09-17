@@ -163,17 +163,17 @@
 /// stdin attaches a process's stdin to the build context's stdin port,
 /// so the container inherits the host terminal's stdin.
 (#def stdin \{ctx : build.Ctx} Input {
-    {1 : (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx "stdin") 0))}
+    {1 : (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx "stdin") 1))}
 })
 
 /// stdout connects a process's stdout to the build context's stdout port.
 (#def stdout \{ctx : build.Ctx} Output {
-    {2 : (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx "stdout") 0))}
+    {2 : (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx "stdout") 1))}
 })
 
 /// stderr connects a process's stderr to the build context's stderr port.
 (#def stderr \{ctx : build.Ctx} Output {
-    {2 : (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx "stderr") 0))}
+    {2 : (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx "stderr") 1))}
 })
 
 /// run spawns the container described by cspec through the linux executor,

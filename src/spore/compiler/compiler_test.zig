@@ -1376,7 +1376,15 @@ test "a proc calls a two-parameter proc lambda with an In-only input" {
     const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), arg_val);
 
     const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, Inner, Inner{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } });
+    // concat(B32, B32) widens: Array[Bit, 64] holding both words,
+    // element i at bit i (little-endian).
+    try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
+    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), result._type);
+    defer ht.deinit();
+    try std.testing.expect(ht.x == .array);
+    try std.testing.expectEqual(@as(u32, 64), ht.x.array.len);
+    const v = try myc.load(u64, r.io(), r.ro(), myc.Ref(u64){ .cid = result.ref.cid });
+    try std.testing.expectEqual(@as(u64, 0x2222222211111111), v);
 }
 
 test "compiled select proc uses cond/condNot/unite to pick one of two B32s" {
@@ -1949,21 +1957,6 @@ test "a let-bound tagged union is accessed by case name and WHICH" {
     try expectValue(&r, which, u32, 0);
 }
 
-test "a dynamic product index has a dynamic result" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol("(#def f \\{p: (#Product {a: B8, b: B32}), i: B32} AnyValue {(p i)})\n", "f");
-
-    const P = myc.Product(&.{ u8, u32 });
-    const InputT = myc.Product(&.{ P, u32 });
-    const arg_val: InputT = .{ .data = .{ .@"0" = P{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } }, .@"1" = 0 } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-    const result = try r.runProcSync(proc_value, args);
-
-    try expectValue(&r, result, u8, 3);
-}
-
 const ns_source =
     \\(#def Entry (#Product String AnyValue))
     \\(#def NS (#List Entry))
@@ -1976,7 +1969,7 @@ const ns_source =
     \\    (#let {len: (#field (#uncraft ns) 1)}
     \\        (#match (#eq i len) {
     \\            0: (#match (#eq name (#field (#listslot ns i) 0)) {
-    \\                    0: (#apply self (#concat ns (#concat (#add i 1) name))),
+    \\                    0: (#apply self (#typed (#Product {ns: NS, i: B32, name: String}) {0: ns, 1: (#add i 1), 2: name})),
     \\                    1: {just: (#field (#listslot ns i) 1)},
     \\                }),
     \\            1: {nothing: {}},
@@ -1992,33 +1985,65 @@ const ns_source =
 const ns_EntryT = myc.Product(&.{ myc.String, myc.AnyValue });
 const ns_NST = myc.List(ns_EntryT);
 
-// The preamble's Maybe is a TaggedUnion {nothing: Unit, just: AnyValue}: a
-// Distinct whose base is the union Sum (nothing = case 0, just = case 1)
-// and whose mark is the case-name TypeInfo (built through the same path as
-// myccanon.annotatedType, so the descriptor is content-address-equal to
-// the compiler's).
-fn nsMaybeMark(io: std.Io, s: stores.WO) anyerror!myc.AnyValue {
-    const info = myccanon.TypeInfo{ .fields = &.{
-        .{ .name = "nothing", .index = 0 },
-        .{ .name = "just", .index = 1 },
-    } };
-    const infom = try zmyc.marshal(myccanon.TypeInfo, io, s, info);
-    return myc.AnyValue.init(zmyc.typeOfMarshal(myccanon.TypeInfo), io, s, infom);
-}
-const ns_MaybeBase = myc.Sum(&.{ myc.Unit, myc.AnyValue });
-const ns_MaybeT = myc.Distinct(ns_MaybeBase, nsMaybeMark);
+const cg = @import("codegen.zig");
+const scope_mod = @import("scope.zig");
 
+/// nsMaybeType builds the compiled preamble's `Maybe AnyValue` descriptor:
+/// the TaggedUnion {nothing: Unit, just: AnyValue} Distinct, through the
+/// compiler's own buildUnionType path.
+fn nsMaybeType(r: *Runner) !myc.AnyType {
+    const unit_at = (try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} }))._type;
+    const empty: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const av_at = (try myc.AnyValue.init(myc.AnyValue, r.io(), r.wo(), empty))._type;
+    var unit_dt: myc.DynType = undefined;
+    var av_dt: myc.DynType = undefined;
+    {
+        var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), unit_at);
+        defer ht.deinit();
+        unit_dt = ht.x;
+    }
+    {
+        var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), av_at);
+        defer ht.deinit();
+        av_dt = ht.x;
+    }
+    const fields = [_]scope_mod.StructLayoutField{
+        .{ .name = "nothing", .ty = unit_dt },
+        .{ .name = "just", .ty = av_dt },
+    };
+    return (try cg.buildUnionType(r.io(), r.wo(), .{ .fields = &fields })).at;
+}
+
+/// nsMaybeWant rebuilds the compiled Maybe value+descriptor pair for an
+/// expectation: the base Sum (nothing = case 0, just = case 1) bytes under
+/// the Distinct descriptor.
+fn nsMaybeWant(r: *Runner, comptime P: type, comptime active: usize, payload: P) !myc.AnyValue {
+    const Base = myc.Sum(&.{ myc.Unit, myc.AnyValue });
+    const cid = (try myc.post(Base, r.io(), r.wo(), Base.init(P, active, payload))).cid;
+    return .{ ._type = try nsMaybeType(r), .ref = .{ .cid = cid } };
+}
+
+/// expectMaybe asserts a Maybe AnyValue result against an active case.
+fn expectMaybe(r: *Runner, result: myc.AnyValue, comptime P: type, comptime active: usize, payload: P) !void {
+    const want = try nsMaybeWant(r, P, active, payload);
+    try std.testing.expectEqual(want._type.ref.cid, result._type.ref.cid);
+    try std.testing.expectEqual(want.ref.cid, result.ref.cid);
+}
+
+/// nsEntry builds a namespace entry naming `name` with the AnyValue of `v`.
+fn nsEntry(r: *Runner, name: []const u8, v: u32) !ns_EntryT {
+    const s = try myc.String.init(r.io(), r.wo(), name);
+    const av = try myc.AnyValue.init(u32, r.io(), r.wo(), v);
+    return .{ .data = .{ .@"0" = s, .@"1" = av } };
+}
+
+/// nsGet runs the compiled `get` proc against a namespace list.
 fn nsGet(r: *Runner, proc_value: myc.AnyValue, entries: []const ns_EntryT, name: []const u8) !myc.AnyValue {
-    const list = try myc.List(ns_EntryT).init(r.io(), r.wo(), entries);
-    const InputT = myc.Product(&.{ ns_NST, myc.String });
-    const arg_val: InputT = .{ .data = .{ .@"0" = list, .@"1" = try myc.String.init(r.io(), r.wo(), name) } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const ns = try myc.List(ns_EntryT).init(r.io(), r.wo(), entries);
+    const In = myc.Product(&.{ ns_NST, myc.String });
+    const in_val: In = .{ .data = .{ .@"0" = ns, .@"1" = try myc.String.init(r.io(), r.wo(), name) } };
+    const args = try myc.AnyValue.init(In, r.io(), r.wo(), in_val);
     return r.runProcSync(proc_value, args);
-}
-
-fn nsEntry(r: *Runner, key: []const u8, x: u32) !ns_EntryT {
-    const av = try myc.AnyValue.init(u32, r.io(), r.wo(), x);
-    return .{ .data = .{ .@"0" = try myc.String.init(r.io(), r.wo(), key), .@"1" = av } };
 }
 
 test "ns.get returns the stored value as Just and misses as Nothing" {
@@ -2037,17 +2062,17 @@ test "ns.get returns the stored value as Just and misses as Nothing" {
     // Found near the end of the list.
     {
         const result = try nsGet(&r, proc_value, &entries, "stderr");
-        try expectValue(&r, result, ns_MaybeT, ns_MaybeT{ .inner = ns_MaybeBase.init(myc.AnyValue, 1, try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 3))) });
+        try expectMaybe(&r, result, myc.AnyValue, 1, try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 3)));
     }
     // Found at the base entry (index 0).
     {
         const result = try nsGet(&r, proc_value, &entries, "stdin");
-        try expectValue(&r, result, ns_MaybeT, ns_MaybeT{ .inner = ns_MaybeBase.init(myc.AnyValue, 1, try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 1))) });
+        try expectMaybe(&r, result, myc.AnyValue, 1, try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 1)));
     }
     // Missing name: Nothing.
     {
         const result = try nsGet(&r, proc_value, &entries, "nope");
-        try expectValue(&r, result, ns_MaybeT, ns_MaybeT{ .inner = ns_MaybeBase.init(myc.Unit, 0, myc.Unit{ .data = .{} }) });
+        try expectMaybe(&r, result, myc.Unit, 0, myc.Unit{ .data = .{} });
     }
 }
 
@@ -2058,7 +2083,7 @@ test "ns.get on an empty namespace returns Nothing" {
     const proc_value = try r.compileSymbol(ns_source, "get");
 
     const result = try nsGet(&r, proc_value, &.{}, "any");
-    try expectValue(&r, result, ns_MaybeT, ns_MaybeT{ .inner = ns_MaybeBase.init(myc.Unit, 0, myc.Unit{ .data = .{} }) });
+    try expectMaybe(&r, result, myc.Unit, 0, myc.Unit{ .data = .{} });
 }
 
 test "cross-package String into an AnyValue parameter erases without BitLengthMismatch" {

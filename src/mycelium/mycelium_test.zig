@@ -262,3 +262,350 @@ test "HeapValue init/deinit does not leak" {
     var hv = try @import("dyn.zig").ManValue.init(std.testing.io, allocator, store.ro(), av);
     hv.deinit();
 }
+
+const analyze = @import("analyze.zig");
+
+/// decodeProg extracts the instruction slice a Builder emitted.
+fn decodeProg(a: std.mem.Allocator, b: anytype) ![]mycelium.I {
+    const prog = try a.alloc(mycelium.I, b.n);
+    for (prog, 0..) |*p, k| p.* = try b.at(@intCast(k));
+    return prog;
+}
+
+/// bitAnyType mints the Bit type descriptor the way analyze does.
+fn bitAnyType(rw: stores.RW) !mycelium.AnyType {
+    return mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
+}
+
+/// bitData mints the program-data AnyValue for the analyze data parameter.
+fn bitData(rw: stores.RW) !mycelium.AnyValue {
+    return mycelium.AnyValue.init(mycelium.BitType, std.testing.io, rw.wo(), .{});
+}
+
+test "analyze + check infers node info (table)" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Expected types, built the same way analyze mints descriptors, so the
+    // content-addressed CIDs match and DynType.eql holds.
+    const bit_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
+    const bit: mycelium.DynType = .{ .bit = .{} };
+    const ref_bit: mycelium.DynType = .{ .ref = .{ .elem = bit_at } };
+    const list_bit: mycelium.DynType = .{ .list = .{ .elem = bit_at } };
+    const t2_root: mycelium.DynType = .{ .type2 = mycelium.Type2._Type2 };
+    const t2_array: mycelium.DynType = .{ .type2 = mycelium.Type2.Array };
+    const arr2: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 2 } };
+    const arr3: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 3 } };
+    const arr4: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 4 } };
+    const arr8: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 8 } };
+    const b32: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 32 } };
+    // CONCAT of same-element arrays widens the array.
+    const arr16: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 16 } };
+
+    var b = mycelium.Builder(64).init(allocator);
+    defer b.deinit();
+    _ = try b.input(); // 0
+    _ = try b.identity(0); // 1
+    _ = try b.zero(); // 2
+    _ = try b.one(); // 3
+    _ = try b.eq(0, 3); // 4
+    const posted = try b.postRef(0); // 5
+    _ = try b.loadRef(posted); // 6
+    const arr8a = try b.bitArray(8, 0xFF); // 7
+    const arr8b = try b.bitArray(8, 0x0F); // 8
+    _ = try b.concat(arr8a, arr8b); // 9: Product[Array[Bit,8], Array[Bit,8]]
+    const idx3 = try b.sizeConst(3); // 10
+    _ = try b.slot(arr8a, idx3); // 11
+    const sel = try b.bitArray(2, 0b01); // 12
+    _ = try b.bitArray(2, 0b10); // 13
+    const table = try b.bitArray(4, 0b0110); // 14
+    _ = try b.mux(table, sel); // 15
+    _ = try b.cond(2, 3); // 16
+    _ = try b.condNot(2, 3); // 17
+    _ = try b.unite(16, 17); // 18
+    _ = try b.setSlot(arr8a, idx3, 3); // 19
+    const beg = try b.sizeConst(2); // 20
+    const end = try b.sizeConst(5); // 21
+    _ = try b.section(arr8a, beg, end); // 22
+    const listed = try b.arraySlice(arr8a, beg, end); // 23
+    _ = try b.listSlice(listed, beg, end); // 24
+    _ = try b.root(); // 25
+    _ = try b.sizeType(); // 26
+    _ = try b.identity(0); // 27: result is the input (Bit), matching ctx.out
+
+    const prog = try decodeProg(a, &b);
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = bit_at } };
+    const data = try bitData(rw);
+
+    const infos = try a.alloc(analyze.NodeInfo, prog.len);
+    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+    try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
+
+    // One table row per node, in program order.
+    const expected = [_]mycelium.DynType{
+        bit, // 0 INPUT
+        bit, // 1 IDENTITY
+        bit, // 2 ZERO
+        bit, // 3 ONE
+        bit, // 4 EQ
+        ref_bit, // 5 POST
+        bit, // 6 LOAD
+        arr8, // 7 BITARRAY_LITERAL
+        arr8, // 8 BITARRAY_LITERAL
+        arr16, // 9 CONCAT
+        b32, // 10 SIZE_LITERAL
+        bit, // 11 SLOT
+        arr2, // 12 BITARRAY_LITERAL
+        arr2, // 13 BITARRAY_LITERAL
+        arr4, // 14 BITARRAY_LITERAL (the MUX table)
+        bit, // 15 MUX
+        bit, // 16 COND
+        bit, // 17 COND_NOT
+        bit, // 18 UNITE
+        arr8, // 19 SET_SLOT
+        b32, // 20 SIZE_LITERAL
+        b32, // 21 SIZE_LITERAL
+        arr3, // 22 SECTION
+        list_bit, // 23 ARRAY_SLICE
+        list_bit, // 24 LIST_SLICE
+        t2_root, // 25 ROOT
+        t2_array, // 26 SIZE_TYPE
+        bit, // 27 IDENTITY (the result)
+    };
+    try std.testing.expectEqual(expected.len, infos.len);
+    for (expected, infos, 0..) |want, got, k| {
+        if (!want.eql(got.type_)) {
+            std.debug.print("node {d}: expected {any}, got {any}\n", .{ k, want, got.type_ });
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // Spot-check the other NodeInfo fields.
+    try std.testing.expect(infos[0].known_at == .calltime); // INPUT
+    try std.testing.expect(infos[7].known_at == .constant); // literal
+    try std.testing.expectEqual(@as(usize, 0), infos[0].effects.len);
+    try std.testing.expectEqual(@as(usize, 0), infos[18].conds.len); // unite removed conds
+    try std.testing.expectEqual(@as(usize, 1), infos[16].conds.len);
+    try std.testing.expectEqual(@as(u32, 2), infos[16].conds[0].getNode());
+    try std.testing.expect(!infos[16].conds[0].negated);
+    try std.testing.expectEqual(@as(u32, 2), infos[17].conds[0].getNode());
+    try std.testing.expect(infos[17].conds[0].negated);
+}
+
+/// NegCase is one malformed-program table row: how to build the program,
+/// which phase rejects it, the expected error, and the context to run in.
+const NegCase = struct {
+    name: []const u8,
+    build: *const fn (*mycelium.Builder(16)) anyerror!void,
+    phase: enum { analyze, check },
+    err: anyerror,
+    ctx: enum { proc_bit, proc_out_mismatch, lazy },
+};
+
+fn buildConditionalResult(b: *mycelium.Builder(16)) anyerror!void {
+    const gate = try b.zero();
+    const inp = try b.input();
+    _ = try b.cond(gate, inp);
+}
+
+fn buildDegenerateUnite(b: *mycelium.Builder(16)) anyerror!void {
+    const zero = try b.zero();
+    const one = try b.one();
+    _ = try b.unite(zero, one);
+}
+
+fn buildInputOnly(b: *mycelium.Builder(16)) anyerror!void {
+    _ = try b.input();
+}
+
+fn buildMuxBadShape(b: *mycelium.Builder(16)) anyerror!void {
+    const sel = try b.bitArray(2, 0b01);
+    const table = try b.bitArray(2, 0b00); // 2 entries, but sel has 2 bits
+    _ = try b.mux(table, sel);
+}
+
+test "analyze/check reject malformed programs (table)" {
+    const cases = [_]NegCase{
+        .{ .name = "conditional result", .build = buildConditionalResult, .phase = .check, .err = error.ResultConditional, .ctx = .proc_bit },
+        .{ .name = "degenerate unite", .build = buildDegenerateUnite, .phase = .check, .err = error.DegenerateUnite, .ctx = .proc_bit },
+        .{ .name = "result type mismatch", .build = buildInputOnly, .phase = .check, .err = error.ResultTypeMismatch, .ctx = .proc_out_mismatch },
+        .{ .name = "mux table not 2^n", .build = buildMuxBadShape, .phase = .check, .err = error.MuxTableShape, .ctx = .proc_bit },
+        .{ .name = "input in lazy context", .build = buildInputOnly, .phase = .analyze, .err = error.InputInLazyContext, .ctx = .lazy },
+    };
+
+    const allocator = std.testing.allocator;
+    for (cases) |case| {
+        var mem = stores.Mem.init(allocator);
+        defer mem.deinit();
+        const rw = mem.rw();
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const bit_at = try bitAnyType(rw);
+
+        var b = mycelium.Builder(16).init(allocator);
+        defer b.deinit();
+        try case.build(&b);
+        const prog = try decodeProg(a, &b);
+
+        const ctx: analyze.ProgCtx = switch (case.ctx) {
+            .proc_bit => .{ .proc = .{ .in = bit_at, .out = bit_at } },
+            .proc_out_mismatch => blk: {
+                const out_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 8 } });
+                break :blk .{ .proc = .{ .in = bit_at, .out = out_at } };
+            },
+            .lazy => .{ .lazy = .{ .out = bit_at } },
+        };
+        const data = try bitData(rw);
+        const infos = try a.alloc(analyze.NodeInfo, prog.len);
+
+        errdefer std.debug.print("case '{s}' failed\n", .{case.name});
+        switch (case.phase) {
+            .analyze => try std.testing.expectError(case.err, analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos)),
+            .check => {
+                try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+                try std.testing.expectError(case.err, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
+            },
+        }
+    }
+}
+
+test "check CRAFT into an AnyValueType target" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The target type node evaluates to the AnyValue erasure: INPUT typed
+    // by a Proc{in, out} of AnyValue.
+    const av_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_value = .{} });
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = av_at, .out = av_at } };
+
+    // The cell payload type: Product{Ref[Value], Ref[Type], Type2} — both
+    // refs name the same type descriptor (Type == typeOf(Value)), and the
+    // Type2 field is Type2-typed (Type2 == typeOf(Type)). The field
+    // descriptors must be posted so their element descriptors load.
+    const elem_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
+    const other_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .type2 = mycelium.Type2._Type2 });
+    const ref_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = elem_at } });
+    const ref_other_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = other_at } });
+    const t2_field_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .type2 = mycelium.Type2._Type2 });
+
+    // Positive: a consistent cell is accepted.
+    {
+        const cell_fields = [_]mycelium.AnyType{ ref_at, ref_at, t2_field_at };
+        const cell_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &cell_fields });
+        var cell_zeros: [68]u8 = @splat(0);
+        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &cell_zeros) } };
+
+        var b = mycelium.Builder(8).init(allocator);
+        defer b.deinit();
+        const in = try b.input();
+        const data = try b.data();
+        _ = try b.craft(in, data);
+
+        const prog = try decodeProg(a, &b);
+        const infos = try a.alloc(analyze.NodeInfo, prog.len);
+        try analyze.analyze(std.testing.io, a, rw, ctx, cell_data, prog, infos);
+        try analyze.check(std.testing.io, a, rw, ctx, cell_data, prog, infos);
+        try std.testing.expect(infos[prog.len - 1].type_ == .any_value);
+    }
+
+    // Negative: the middle ref naming a different type descriptor than the
+    // value ref (Type != typeOf(Value)) is rejected.
+    {
+        const cell_fields = [_]mycelium.AnyType{ ref_at, ref_other_at, t2_field_at };
+        const cell_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &cell_fields });
+        var cell_zeros: [68]u8 = @splat(0);
+        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &cell_zeros) } };
+
+        var b = mycelium.Builder(8).init(allocator);
+        defer b.deinit();
+        const in = try b.input();
+        const data = try b.data();
+        _ = try b.craft(in, data);
+
+        const prog = try decodeProg(a, &b);
+        const infos = try a.alloc(analyze.NodeInfo, prog.len);
+        try analyze.analyze(std.testing.io, a, rw, ctx, cell_data, prog, infos);
+        try std.testing.expectError(error.CraftPayloadNotAnyValue, analyze.check(std.testing.io, a, rw, ctx, cell_data, prog, infos));
+    }
+
+    // Negative: a Bit payload is not a self-describing cell at all.
+    {
+        var b = mycelium.Builder(8).init(allocator);
+        defer b.deinit();
+        const in = try b.input();
+        const zero = try b.zero();
+        _ = try b.craft(in, zero);
+
+        const prog = try decodeProg(a, &b);
+        const infos = try a.alloc(analyze.NodeInfo, prog.len);
+        const bit_data = try bitData(rw);
+        try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
+        try std.testing.expectError(error.CraftPayloadNotAnyValue, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
+    }
+}
+
+test "check CRAFT into an AnyType target accepts a descriptor payload" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // The target type node evaluates to the AnyType erasure.
+    const at_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = at_at, .out = at_at } };
+
+    // The descriptor payload type: Product{AnyType, Type2} — a Ref to the
+    // descriptor blob and the Type2 code (288 bits, the AnyType layout).
+    // The field descriptors must be posted so they load.
+    const elem_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
+    const ref_field_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = elem_at } });
+    const t2_field_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .type2 = mycelium.Type2._Type2 });
+    const desc_fields = [_]mycelium.AnyType{ ref_field_at, t2_field_at };
+    const desc_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &desc_fields });
+    var desc_zeros: [36]u8 = @splat(0);
+    const desc_data: mycelium.AnyValue = .{ ._type = desc_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &desc_zeros) } };
+
+    // Positive: CRAFT(AnyType, descriptor) is accepted.
+    {
+        var b = mycelium.Builder(8).init(allocator);
+        defer b.deinit();
+        const in = try b.input();
+        const data = try b.data();
+        _ = try b.craft(in, data);
+
+        const prog = try decodeProg(a, &b);
+        const infos = try a.alloc(analyze.NodeInfo, prog.len);
+        try analyze.analyze(std.testing.io, a, rw, ctx, desc_data, prog, infos);
+        try analyze.check(std.testing.io, a, rw, ctx, desc_data, prog, infos);
+        try std.testing.expect(infos[prog.len - 1].type_ == .any_type);
+    }
+
+    // Negative: a Bit payload is not a descriptor.
+    {
+        var b = mycelium.Builder(8).init(allocator);
+        defer b.deinit();
+        const in = try b.input();
+        const zero = try b.zero();
+        _ = try b.craft(in, zero);
+
+        const prog = try decodeProg(a, &b);
+        const infos = try a.alloc(analyze.NodeInfo, prog.len);
+        const bit_data = try bitData(rw);
+        try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
+        try std.testing.expectError(error.CraftPayloadNotAnyValue, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
+    }
+}

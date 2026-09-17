@@ -31,12 +31,6 @@ pub const Prog = struct {
     pub fn len(self: Prog) u32 {
         return @intCast(self.nodes.len);
     }
-
-    pub fn sizeBytes(self: Prog) u32 {
-        const sizeAv = (32 + 32 + 4);
-        const sizeNodes = 4 * self.len();
-        return sizeAv + sizeNodes;
-    }
 };
 
 /// Frame is the state threaded through one program's graph evaluation: the
@@ -257,17 +251,18 @@ pub const VM = struct {
                 .LIST_CONCAT => try self.opListConcat(rf, i, inst, effects),
                 .EVAL => try self.opEvalLazy(rf, i, inst, effects),
                 .PANIC => try self.opPanic(rf, i, inst, effects),
+                .WHICH => try self.opWhich(rf, i, inst, effects),
             },
             .i2 => |inst| switch (inst.op) {
                 .CRAFT => try self.opCraft(rf, i, inst, effects),
                 .CONCAT => try self.opConcat(rf, i, inst, effects),
                 .SLOT => try self.opSlot(rf, i, inst, effects),
                 .FIELD => try self.opField(rf, i, inst, effects),
-                .WHICH => try self.opWhich(rf, i, inst, effects),
                 .APPLY => try self.opApply(rf, i, inst, effects),
-                .ASK => error.NotImplemented, // TODO: port effects
+                // ASK(port, value) sends `value` to the host on `port`
+                // and evaluates to the response.
+                .ASK => try self.opAsk(rf, i, inst, effects),
                 .DO => error.NotImplemented, // TODO: port effects
-                .INTERACT => try self.opInteract(rf, i, inst, effects),
                 .ANYVALUE_UNWRAP => try self.opAnyValueUnwrap(rf, i, inst, effects),
                 .COND => try self.opCond(rf, i, inst, false, effects),
                 .COND_NOT => try self.opCond(rf, i, inst, true, effects),
@@ -732,12 +727,12 @@ pub const VM = struct {
         return .{ ._type = try self.dyn(a.elem), .data = data };
     }
 
-    /// INTERACT(port, value) sends `value` to the host on `port` and
+    /// ASK(port, value) sends `value` to the host on `port` and
     /// evaluates to the response. The port must evaluate to a Port value
     /// (its 256-bit token is dispatched through the registered IOHandler);
     /// the value is posted to the store and passed as an AnyValue. In a dead
     /// arm (effects off) the host is not contacted.
-    fn opInteract(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+    fn opAsk(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         if (!effects) {
             // A dead arm: skip the host; a zero AnyValue placeholder keeps the
             // cell structurally sized and UNITE will not select it.
@@ -783,20 +778,22 @@ pub const VM = struct {
         return .{ ._type = try self.dyn(r.elem), .data = blob };
     }
 
-    /// ANYVALUE_UNWRAP(av: AnyValue, ty: AnyType) evaluates to the value
-    /// referenced by the AnyValue cell, typed by the expected type descriptor
-    /// `ty`, which must match the descriptor the AnyValue carries. On mismatch
-    /// it reports a Panic —halting the machine, never aborting the Zig
-    /// process. This is how a spore program derefs a context value (e.g.
-    /// the build context's stdin/stdout/stderr ports, which the host marshals
-    /// as AnyValue-wrapped Port tokens) back into its concrete form, so it can
-    /// be forwarded to INTERACT or packed into an Input/Output sum case. Like
-    /// LOAD, it reads regardless of effects mode: the operand is expected to be
-    /// a real cell.
+/// ANYVALUE_UNWRAP(ty: Type, av: AnyValue) evaluates to the value
+    /// referenced by the AnyValue cell, typed by the compile-time type node
+    /// `ty`. Like CRAFT's exemplar, `ty` is self-describing: its static type
+    /// names the expected type and its value bits are never read. The
+    /// AnyValue's carried descriptor must match it. On mismatch it reports a
+    /// Panic —halting the machine, never aborting the Zig process. This is
+    /// how a spore program derefs a context value (e.g. the build context's
+    /// stdin/stdout/stderr ports, which the host marshals as AnyValue-wrapped
+    /// Port tokens) back into its concrete form, so it can be forwarded to
+    /// ASK or packed into an Input/Output sum case. Like LOAD, it reads
+    /// regardless of effects mode: the operand is expected to be a real cell.
     fn opAnyValueUnwrap(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
-        const av_val = try self.resolve(rf, i, inst.arg0, effects);
+        const ty_val = try self.resolve(rf, i, inst.arg0, effects);
+        const expected = try self.anyType(ty_val._type);
+        const av_val = try self.resolve(rf, i, inst.arg1, effects);
         if (dynCode(av_val._type) != .ANY_VALUE) return error.TypeMismatch;
-        const expected = try self.craftType(try self.resolve(rf, i, inst.arg1, effects));
         // Typecheck mode has no real cell contents: the dynamic descriptor an
         // AnyValue carries is only known when effects run, so contribute the
         // expected type's shape and defer the descriptor check to runtime.
@@ -816,8 +813,11 @@ pub const VM = struct {
         const inv = try self.resolve(rf, i, inst.arg0, effects);
         const outv = try self.resolve(rf, i, inst.arg1, effects);
         const pv = try self.resolve(rf, i, inst.arg2, effects);
-        const in_ty = try self.craftType(inv);
-        const out_ty = try self.craftType(outv);
+        // The in/out operands are self-describing type nodes (like CRAFT's
+        // exemplar): their static types name the proc's input/output, and
+        // their value bits are never read.
+        const in_ty = try self.anyType(inv._type);
+        const out_ty = try self.anyType(outv._type);
 
         const ref = try myc.post(myc.ProcType, self.io, self.mem.wo(), myc.ProcType{ .in = in_ty, .out = out_ty });
         const proc_ty: myc.AnyType = .{ .ref = ref.castOpaque(), .type2 = SELF_PROC };

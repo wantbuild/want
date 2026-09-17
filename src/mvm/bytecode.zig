@@ -1,6 +1,5 @@
 const std = @import("std");
 const myc = @import("mycelium");
-const checks = @import("checks.zig");
 const vm_types = @import("vm_typechecker.zig");
 const stores = @import("stores");
 
@@ -57,14 +56,19 @@ pub const Instruction = struct {
     node_idx: u32,
     dest_reg: u32,
     dest_loc: Loc,
-    arg0: Arg = .{},
-    arg1: Arg = .{},
-    arg2: Arg = .{},
+    arg0: Arg = .{ .reg = 0, .loc = .inl },
+    arg1: Arg = .{ .reg = 0, .loc = .inl },
+    arg2: Arg = .{ .reg = 0, .loc = .inl },
+    /// aux/aux2 are op-specific compile-time hints derived from the
+    /// analyzed node types.
     aux: u32 = 0,
     aux2: u32 = 0,
-    aux_type: myc.AnyType = undefined,
+    aux_type: myc.AnyType = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } },
     field_sizes: []const u32 = &.{},
     is_sum: bool = false,
+    /// callee_ctx is the ProgCtx a nested APPLY/EVAL compiles its callee
+    /// with: the callee value's own Proc{in, out} (or Lazy{out}) type.
+    callee_ctx: ?myc.ProgCtx = null,
 };
 
 pub const BytecodeProg = struct {
@@ -80,6 +84,10 @@ pub const BytecodeProg = struct {
     /// otherwise the static out_type (which accounts for any ops that follow
     /// the last apply, e.g. UNCRAFT, FIELD, LIST_SLOT) is authoritative.
     out_from_callee: bool,
+    /// infos are the per-node analysis results from mycelium.analyze — the
+    /// source of truth for node types (and conds/known_at/effects). They are
+    /// owned by the VM's arena, which outlives the cached BytecodeProg.
+    infos: []const myc.NodeInfo = &.{},
     allocator: std.mem.Allocator,
 
     pub fn deinit(self: *BytecodeProg) void {
@@ -159,7 +167,7 @@ pub fn compile(
     allocator: std.mem.Allocator,
     prog: vm_types.Prog,
     type_checker: *vm_types.VM,
-    args: ?myc.AnyValue,
+    infos: []const myc.NodeInfo,
 ) !BytecodeProg {
     const N = prog.nodes.len;
     if (N == 0) {
@@ -202,36 +210,16 @@ pub fn compile(
         }
     }
 
-    // Type inference pass using type_checker
+    // Node types come from mycelium.analyze — the source of truth. Sizes
+    // are derived from those types, not recomputed from execution.
     const types = try allocator.alloc(myc.DynType, N);
     defer allocator.free(types);
     const sizes = try allocator.alloc(usize, N);
     defer allocator.free(sizes);
 
-    const rf = try allocator.create(vm_types.Frame);
-    defer allocator.destroy(rf);
-    rf.* = .{
-        .prog = prog,
-        .args = args,
-        .results = try allocator.alloc(vm_types.Value, N),
-        .done = try allocator.alloc(bool, N),
-    };
-    defer allocator.free(rf.results);
-    defer allocator.free(rf.done);
-    @memset(rf.done, false);
-
-    for (0..N) |i| {
-        const v = type_checker.evalNode(rf, i, false) catch {
-            const op_ty = myc.DynType{ .type2 = myc.Type2._Type2 };
-            rf.results[i] = .{ ._type = op_ty, .data = &.{} };
-            rf.done[i] = true;
-            types[i] = op_ty;
-            sizes[i] = 32;
-            continue;
-        };
-        types[i] = v._type;
-        types[i] = v._type;
-        sizes[i] = v._type.sizeOf(type_checker.io, type_checker.arena.allocator(), type_checker.reader()) catch 32;
+    for (infos, 0..) |ni, i| {
+        types[i] = ni.type_;
+        sizes[i] = ni.type_.sizeOf(type_checker.io, type_checker.arena.allocator(), type_checker.reader()) catch 32;
     }
 
     const locs = try allocator.alloc(Loc, N);
@@ -385,10 +373,10 @@ pub fn compile(
         var jmp_indices: std.ArrayListUnmanaged(usize) = .empty;
         defer jmp_indices.deinit(allocator);
 
-        // Only guard effectful nodes (APPLY, EVAL, INTERACT)
+        // Only guard effectful nodes (APPLY, EVAL, ASK)
         const is_effectful = switch (node) {
             .i1 => |inst| inst.op == .EVAL,
-            .i2 => |inst| inst.op == .APPLY or inst.op == .INTERACT,
+            .i2 => |inst| inst.op == .APPLY or inst.op == .ASK,
             else => false,
         };
 
@@ -446,10 +434,29 @@ pub fn compile(
                     .LIST_CONCAT => .LIST_CONCAT,
                     .EVAL => .EVAL,
                     .PANIC => .PANIC,
+                    .WHICH => .WHICH,
                 };
                 inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                 if (inst.op == .PANIC) {
-                    inst_out.aux_type = type_checker.anyType(types[a0]) catch myc.AnyType{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } };
+                    inst_out.aux_type = type_checker.anyType(types[a0]) catch try type_checker.anyType(.{ .opaque_ = .{} });
+                }
+                if (inst.op == .EVAL) {
+                    inst_out.callee_ctx = .{ .lazy = types[a0].lazy };
+                }
+                if (inst.op == .WHICH) {
+                    switch (types[a0]) {
+                        .sum => |cases| {
+                            const tag_b: u32 = if (cases.len <= 1) @as(u32, 0) else @as(u32, std.math.log2_int_ceil(usize, cases.len));
+                            var max_bits: usize = 0;
+                            for (cases) |c| {
+                                const c_sz = type_checker.bitSizeType(c) catch 0;
+                                max_bits = @max(max_bits, c_sz);
+                            }
+                            inst_out.aux = @intCast(max_bits);
+                            inst_out.aux2 = tag_b;
+                        },
+                        else => {},
+                    }
                 }
             },
             .i2 => |inst| {
@@ -490,9 +497,10 @@ pub fn compile(
                         .CONCAT => .CONCAT,
                         .SLOT => .SLOT,
                         .FIELD => .FIELD,
-                        .WHICH => .WHICH,
                         .APPLY => .APPLY,
-                        .INTERACT => .INTERACT,
+                        // ASK is the port request-response op: it compiles
+                        // to the bytecode INTERACT op.
+                        .ASK => .INTERACT,
                         .ANYVALUE_UNWRAP => .ANYVALUE_UNWRAP,
                         .LIST_SLOT => .LIST_SLOT,
                         .LIST_APPEND => .LIST_APPEND,
@@ -555,30 +563,22 @@ pub fn compile(
                             },
                             else => {},
                         }
-                    } else if (inst.op == .WHICH) {
-                        switch (types[a0]) {
-                            .sum => |cases| {
-                                const tag_b: u32 = if (cases.len <= 1) @as(u32, 0) else @as(u32, std.math.log2_int_ceil(usize, cases.len));
-                                var max_bits: usize = 0;
-                                for (cases) |c| {
-                                    const c_sz = type_checker.bitSizeType(c) catch 0;
-                                    max_bits = @max(max_bits, c_sz);
-                                }
-                                inst_out.aux = @intCast(max_bits);
-                                inst_out.aux2 = tag_b;
-                            },
-                            else => {},
-                        }
                     } else if (inst.op == .EQ) {
                         inst_out.aux = @intCast(sizes[a0]);
                     } else if (inst.op == .CONCAT) {
                         inst_out.aux = @intCast(sizes[a0]);
                         inst_out.aux2 = @intCast(sizes[a1]);
                     } else if (inst.op == .ANYVALUE_UNWRAP) {
-                        inst_out.aux_type = type_checker.anyType(types[a1]) catch myc.AnyType{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } };
-                    } else if (inst.op == .APPLY or inst.op == .INTERACT) {
+                        // arg0 is the compile-time type node.
+                        inst_out.aux_type = type_checker.anyType(types[a0]) catch try type_checker.anyType(.{ .opaque_ = .{} });
+                    } else if (inst.op == .APPLY or inst.op == .ASK) {
                         const raw_a1 = ui - 1 - inst.arg1;
-                        inst_out.aux_type = type_checker.anyType(types[raw_a1]) catch myc.AnyType{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } };
+                        inst_out.aux_type = type_checker.anyType(types[raw_a1]) catch try type_checker.anyType(.{ .opaque_ = .{} });
+                        // The callee's own Proc{in, out} type (from the
+                        // analyzed arg0 node) compiles the callee with.
+                        if (inst.op == .APPLY) {
+                            inst_out.callee_ctx = .{ .proc = types[a0].proc };
+                        }
                     }
                 }
             },

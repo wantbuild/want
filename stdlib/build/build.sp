@@ -24,9 +24,9 @@
 (#def spawn \{ctx : Ctx, op : String, input : AnyValue} AnyValue {
     (#let {m: (ns.get ctx "sys")}
         (#match (#which m) {
-            0: (#interact (#unwrapAnyValue (#Port Empty Empty) (#field m 0))
+            0: (#interact (#unwrapAnyValue (#Port Empty Empty) (#field m 1))
                     (#uncraft (mkTask op input))),
-            1: (#interact (#unwrapAnyValue (#Port Empty Empty) (#field m 0))
+            1: (#interact (#unwrapAnyValue (#Port Empty Empty) (#field m 1))
                     (#uncraft (mkTask op input))),
         }))
 })
@@ -37,5 +37,5 @@
 /// be present in the context (the build context always binds sys/stdin/stdout/
 /// stderr).
 (#def ctxPort \{ctx : Ctx, name : String} (#Port Empty Empty) {
-    (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx name) 0))
+    (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx name) 1))
 })

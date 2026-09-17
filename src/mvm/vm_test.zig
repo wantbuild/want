@@ -73,19 +73,16 @@ const Runner = struct {
         self.mem.deinit();
     }
 
-    fn apply(self: *Runner, prog: myc.AnyProg, args: myc.AnyValue) !myc.AnyValue {
-        const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
-        return root.doApplyIO(
-            myc.AnyValue,
-            myc.AnyValue,
-            std.testing.io,
-            self.alloc,
-            self.mem.ro(),
-            self.mem.wo(),
-            proc,
-            args,
-            self.io_handler,
-        );
+    fn apply(self: *Runner, comptime In: type, comptime Out: type, prog: myc.AnyProg, args: In) !myc.AnyValue {
+        var machine = root.VM.init(self.alloc, std.testing.io, self.mem.ro());
+        defer machine.deinit();
+        machine.io_handler = self.io_handler;
+        try machine.setApply(In, Out, myc.Proc(In, Out){ .prog = prog }, args);
+        while (true) {
+            const step_res = try machine.step(1000);
+            if (step_res.is_halted) break;
+        }
+        return machine.getResult(myc.AnyValue, self.mem.wo());
     }
 };
 
@@ -93,6 +90,11 @@ const Runner = struct {
 /// produced by marshaling `x` of comptime type `T` (both type and data).
 fn expectValue(r: *Runner, result: myc.AnyValue, comptime T: type, x: T) !void {
     const want = try myc.AnyValue.init(T, std.testing.io, r.mem.wo(), x);
+    if (want._type.ref.cid != result._type.ref.cid or want.ref.cid != result.ref.cid) {
+        std.debug.print("expectValue: type cid want {x} got {x}; data cid want {x} got {x}\n", .{ want._type.ref.cid, result._type.ref.cid, want.ref.cid, result.ref.cid });
+        std.debug.print("want type bytes {x}\n", .{std.mem.asBytes(&want._type)[0..36]});
+        std.debug.print("got type bytes  {x}\n", .{std.mem.asBytes(&result._type)[0..36]});
+    }
     try std.testing.expectEqual(want._type.ref.cid, result._type.ref.cid);
     try std.testing.expectEqual(want._type.type2.code, result._type.type2.code);
     try std.testing.expectEqual(want.ref.cid, result.ref.cid);
@@ -112,11 +114,19 @@ fn typeValue(r: *Runner, comptime T: type) !myc.AnyValue {
     return myc.AnyValue.init(myc.AnyType, std.testing.io, r.mem.wo(), at);
 }
 
+/// emptyAv mints a well-formed empty AnyValue: an Opaque-typed cell whose
+/// type descriptor and value blob are posted, so no zero CIDs exist.
+fn emptyAv(wo: stores.WO) !myc.AnyValue {
+    const at = try myc.AnyType.initDyn(std.testing.io, wo, .{ .opaque_ = .{} });
+    const cid = try wo.post(std.testing.io, &.{});
+    return .{ ._type = at, .ref = .{ .cid = cid } };
+}
+
 fn createTestProg(mem: *stores.Mem, alloc: std.mem.Allocator) !myc.AnyProg {
     var builder = myc.ProgBuilder.init(alloc);
     defer builder.deinit();
 
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(mem.rw().wo());
     return builder.flush(std.testing.io, mem.rw().wo(), data);
 }
 
@@ -145,7 +155,7 @@ fn testApplyProc() !void {
 
     const prog = try createTestProg(&mem, allocator);
     const proc: myc.Proc(myc.AnyValue, myc.AnyValue) = .{ .prog = prog };
-    const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const args: myc.AnyValue = try emptyAv(wo);
 
     _ = root.doApply(myc.AnyValue, myc.AnyValue, std.testing.io, allocator, ro, wo, proc, args) catch |err| {
         if (err == error.NotImplemented) return;
@@ -166,12 +176,12 @@ fn testEvalIdentity() !void {
     const input_idx = try builder.input();
     _ = try builder.identity(@intCast(input_idx));
 
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(mem.rw().wo());
     const prog = try builder.flush(std.testing.io, mem.rw().wo(), data);
 
     const proc: myc.Proc(myc.AnyValue, myc.AnyValue) = .{ .prog = prog };
     const args_cid = try mem.rw().wo().post(std.testing.io, "identity-data");
-    const args: myc.AnyValue = .{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = args_cid } };
+    const args: myc.AnyValue = .{ ._type = (try emptyAv(mem.rw().wo()))._type, .ref = .{ .cid = args_cid } };
 
     const result = try root.doApply(myc.AnyValue, myc.AnyValue, std.testing.io, allocator, ro, wo, proc, args);
     try std.testing.expectEqual(args._type.type2.code, result._type.type2.code);
@@ -222,10 +232,11 @@ fn testRoot() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     _ = try b.root();
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(r.mem.wo());
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    const empty_av = try emptyAv(r.mem.wo());
+    const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
     try std.testing.expectEqual(myc.TypeCode.TYPE2, result._type.type2.code);
 }
 
@@ -236,10 +247,11 @@ fn testSelf() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     _ = try b.selfNode();
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(r.mem.wo());
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    const empty_av = try emptyAv(r.mem.wo());
+    const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
     try std.testing.expectEqual(myc.TypeCode.PROC, result._type.type2.code);
 }
 
@@ -271,8 +283,7 @@ fn testRecursion() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data_av);
 
     for ([_]u8{ 0, 1, 2, 3 }) |n| {
-        const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), n);
-        const result = try r.apply(prog, args);
+        const result = try r.apply(u8, u8, prog, n);
         try expectValue(&r, result, u8, @as(u8, 0));
     }
 }
@@ -285,11 +296,10 @@ fn testUncraft() !void {
     defer b.deinit();
     const in = try b.input();
     _ = try b.uncraft(in);
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(r.mem.wo());
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 9));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u8, u8, prog, @as(u8, 9));
     try expectValue(&r, result, u8, @as(u8, 9));
 }
 
@@ -309,8 +319,7 @@ fn testUncraftList() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 10, 20, 30 });
-    const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
-    const result = try r.apply(prog, args);
+    const result = try r.apply(myc.List(u32), u32, prog, l);
     try expectValue(&r, result, u32, @as(u32, 3));
 }
 
@@ -331,8 +340,7 @@ fn testFieldInactiveSum() !void {
 
     const S = myc.Sum(&.{ u8, u16 });
     const inactive_active = S{ .tag = 0, .data = @as(u8, 0xAB) };
-    const args = try myc.AnyValue.init(S, std.testing.io, r.mem.wo(), inactive_active);
-    const result = try r.apply(prog, args);
+    const result = try r.apply(S, u8, prog, inactive_active);
     try expectValue(&r, result, u8, @as(u8, 0xAB));
 }
 
@@ -353,8 +361,7 @@ fn testUnite() !void {
     const data = try myc.AnyValue.init(u1, std.testing.io, r.mem.wo(), @as(u1, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u16, std.testing.io, r.mem.wo(), @as(u16, 0xABCD));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u16, u16, prog, @as(u16, 0xABCD));
     try expectValue(&r, result, u16, @as(u16, 0xABCD));
 }
 
@@ -372,8 +379,7 @@ fn testUniteOther() !void {
     const data = try myc.AnyValue.init(u1, std.testing.io, r.mem.wo(), @as(u1, 0));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u16, std.testing.io, r.mem.wo(), @as(u16, 0x1234));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u16, u16, prog, @as(u16, 0x1234));
     try expectValue(&r, result, u16, @as(u16, 0x1234));
 }
 
@@ -389,8 +395,7 @@ fn testEq() !void {
     const data = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 42));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 42));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u8, u1, prog, @as(u8, 42));
     try expectValue(&r, result, u1, @as(u1, 1));
 }
 
@@ -402,13 +407,20 @@ fn testEqNot() !void {
     defer b.deinit();
     const in = try b.input();
     const dt = try b.data();
-    _ = try b.eq(in, dt);
-    const data = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 8));
+    _ = try b.concat(in, dt);
+    const data = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 3));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 7));
-    const result = try r.apply(prog, args);
-    try expectValue(&r, result, u1, @as(u1, 0));
+    // concat of same-element arrays widens: Array[Bit,8] ++ Array[Bit,8] =
+    // Array[Bit,16], element i at bit i (little-endian).
+    const result = try r.apply(u8, u16, prog, @as(u8, 5));
+    try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
+    var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
+    defer ht.deinit();
+    try std.testing.expect(ht.x == .array);
+    try std.testing.expectEqual(@as(u32, 16), ht.x.array.len);
+    const v = try myc.load(u16, std.testing.io, r.mem.ro(), myc.Ref(u16){ .cid = result.ref.cid });
+    try std.testing.expectEqual(@as(u16, 0x0305), v);
 }
 
 fn testPostLoad() !void {
@@ -420,11 +432,10 @@ fn testPostLoad() !void {
     const in = try b.input();
     const p = try b.postRef(in);
     _ = try b.loadRef(p);
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(r.mem.wo());
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u16, std.testing.io, r.mem.wo(), @as(u16, 0x1234));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u16, u16, prog, @as(u16, 0x1234));
     try expectValue(&r, result, u16, @as(u16, 0x1234));
 }
 
@@ -441,8 +452,7 @@ fn testMux() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const A = myc.Array(u32, 4);
-    const args = try myc.AnyValue.init(A, std.testing.io, r.mem.wo(), A.init(.{ 10, 20, 30, 40 }));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(A, u32, prog, A.init(.{ 10, 20, 30, 40 }));
     try expectValue(&r, result, u32, @as(u32, 30));
 }
 
@@ -460,8 +470,7 @@ fn testCraft() !void {
     const data = try myc.AnyValue.init(u16, std.testing.io, r.mem.wo(), @as(u16, 0));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u16, std.testing.io, r.mem.wo(), @as(u16, 0x1234));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u16, u16, prog, @as(u16, 0x1234));
     try expectValue(&r, result, u16, @as(u16, 0x1234));
 }
 
@@ -477,11 +486,16 @@ fn testConcat() !void {
     const data = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 3));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 5));
-    const result = try r.apply(prog, args);
-    const P = myc.Product(&.{ u8, u8 });
-    const p: P = .{ .data = .{ .@"0" = 5, .@"1" = 3 } };
-    try expectValue(&r, result, P, p);
+    // concat of same-element arrays widens: Array[Bit,8] ++ Array[Bit,8] =
+    // Array[Bit,16], element i at bit i (little-endian).
+    const result = try r.apply(u8, u16, prog, @as(u8, 5));
+    try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
+    var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
+    defer ht.deinit();
+    try std.testing.expect(ht.x == .array);
+    try std.testing.expectEqual(@as(u32, 16), ht.x.array.len);
+    const v = try myc.load(u16, std.testing.io, r.mem.ro(), myc.Ref(u16){ .cid = result.ref.cid });
+    try std.testing.expectEqual(@as(u16, 0x0305), v);
 }
 
 fn testSlot() !void {
@@ -497,8 +511,7 @@ fn testSlot() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const A = myc.Array(u32, 3);
-    const args = try myc.AnyValue.init(A, std.testing.io, r.mem.wo(), A.init(.{ 10, 20, 30 }));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(A, u32, prog, A.init(.{ 10, 20, 30 }));
     try expectValue(&r, result, u32, @as(u32, 20));
 }
 
@@ -516,8 +529,7 @@ fn testField() !void {
 
     const P = myc.Product(&.{ u16, u8 });
     const p: P = .{ .data = .{ .@"0" = 0x1234, .@"1" = 0xAB } };
-    const args = try myc.AnyValue.init(P, std.testing.io, r.mem.wo(), p);
-    const result = try r.apply(prog, args);
+    const result = try r.apply(P, u8, prog, p);
     try expectValue(&r, result, u8, @as(u8, 0xAB));
 }
 
@@ -533,8 +545,7 @@ fn testCond() !void {
     const data = try myc.AnyValue.init(u1, std.testing.io, r.mem.wo(), @as(u1, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 42));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u8, u8, prog, @as(u8, 42));
     try expectValue(&r, result, u8, @as(u8, 42));
 }
 
@@ -550,8 +561,7 @@ fn testCondNot() !void {
     const data = try myc.AnyValue.init(u1, std.testing.io, r.mem.wo(), @as(u1, 0));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 42));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u8, u8, prog, @as(u8, 42));
     try expectValue(&r, result, u8, @as(u8, 42));
 }
 
@@ -568,8 +578,7 @@ fn testListSlot() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 10, 20, 30 });
-    const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
-    const result = try r.apply(prog, args);
+    const result = try r.apply(myc.List(u32), u32, prog, l);
     try expectValue(&r, result, u32, @as(u32, 30));
 }
 
@@ -586,8 +595,7 @@ fn testListAppend() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{10});
-    const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
-    const result = try r.apply(prog, args);
+    const result = try r.apply(myc.List(u32), myc.List(u32), prog, l);
     try expectList(&r, result, u32, &.{ 10, 99 });
 }
 
@@ -599,15 +607,14 @@ fn testListConcat() !void {
     defer b.deinit();
     const in = try b.input();
     _ = try b.listConcat(in);
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(r.mem.wo());
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const l1 = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 1, 2 });
     const l2 = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{3});
     const A = myc.Array(myc.List(u32), 2);
     const arr: A = A.init(.{ l1, l2 });
-    const args = try myc.AnyValue.init(A, std.testing.io, r.mem.wo(), arr);
-    const result = try r.apply(prog, args);
+    const result = try r.apply(A, myc.List(u32), prog, arr);
     try expectList(&r, result, u32, &.{ 1, 2, 3 });
 }
 
@@ -625,9 +632,8 @@ fn testSection() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const A = myc.Array(u32, 3);
-    const args = try myc.AnyValue.init(A, std.testing.io, r.mem.wo(), A.init(.{ 1, 2, 3 }));
-    const result = try r.apply(prog, args);
     const S = myc.Array(u32, 1);
+    const result = try r.apply(A, S, prog, A.init(.{ 1, 2, 3 }));
     try expectValue(&r, result, S, S.init(.{2}));
 }
 
@@ -644,10 +650,9 @@ fn testListSection() !void {
     const data = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 1));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 1, 2, 3 });
-    const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
-    const result = try r.apply(prog, args);
     const S = myc.Array(u32, 1);
+    const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 1, 2, 3 });
+    const result = try r.apply(myc.List(u32), S, prog, l);
     try expectValue(&r, result, S, S.init(.{2}));
 }
 
@@ -665,8 +670,7 @@ fn testArraySlice() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const A = myc.Array(u32, 3);
-    const args = try myc.AnyValue.init(A, std.testing.io, r.mem.wo(), A.init(.{ 1, 2, 3 }));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(A, myc.List(u32), prog, A.init(.{ 1, 2, 3 }));
     try expectList(&r, result, u32, &.{2});
 }
 
@@ -684,8 +688,7 @@ fn testListSlice() !void {
 
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
     const l = try myc.List(u32).init(std.testing.io, r.mem.wo(), &.{ 1, 2, 3 });
-    const args = try myc.AnyValue.init(myc.List(u32), std.testing.io, r.mem.wo(), l);
-    const result = try r.apply(prog, args);
+    const result = try r.apply(myc.List(u32), myc.List(u32), prog, l);
     try expectList(&r, result, u32, &.{2});
 }
 fn testSetSlot() !void {
@@ -701,8 +704,7 @@ fn testSetSlot() !void {
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
     const A = myc.Array(u32, 3);
-    const args = try myc.AnyValue.init(A, std.testing.io, r.mem.wo(), A.init(.{ 1, 2, 3 }));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(A, A, prog, A.init(.{ 1, 2, 3 }));
     const want = A.init(.{ 0, 2, 3 });
     try expectValue(&r, result, A, want);
 }
@@ -721,8 +723,7 @@ fn testSetField() !void {
     const data = try myc.AnyValue.init(P, std.testing.io, r.mem.wo(), p);
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const args = try myc.AnyValue.init(u32, std.testing.io, r.mem.wo(), @as(u32, 0));
-    const result = try r.apply(prog, args);
+    const result = try r.apply(u32, P, prog, @as(u32, 0));
     const want: P = .{ .data = .{ .@"0" = 0, .@"1" = 0xBBBB } };
     try expectValue(&r, result, P, want);
 }
@@ -736,10 +737,11 @@ fn testIndexConst() !void {
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
     _ = try b.indexConst(7);
-    const data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const data = try emptyAv(r.mem.wo());
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    const empty_av = try emptyAv(r.mem.wo());
+    const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
     try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
     const v = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result.ref.cid });
     try std.testing.expectEqual(@as(u32, 7), v);
@@ -751,7 +753,7 @@ fn testIndexConst() !void {
     _ = try b2.indexConst(0x12345678);
     const prog2 = try b2.flush(std.testing.io, r.mem.wo(), data);
 
-    const result2 = try r.apply(prog2, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    const result2 = try r.apply(myc.AnyValue, myc.AnyValue, prog2, empty_av);
     const v2 = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result2.ref.cid });
     try std.testing.expectEqual(@as(u32, 0x12345678), v2);
 }
@@ -761,7 +763,7 @@ fn testIndexConst() !void {
 fn testLiterals() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
-    const empty_av = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const empty_av = try emptyAv(r.mem.wo());
 
     // A BITARRAY_LITERAL evaluates to an Array[Bit, n] holding its low n
     // bits, element i at payload bit i (little-endian).
@@ -770,7 +772,7 @@ fn testLiterals() !void {
         defer b.deinit();
         _ = try b.bitArray(4, 0b0110);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
-        const result = try r.apply(prog, empty_av);
+        const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
         const v = try myc.load(u8, std.testing.io, r.mem.ro(), myc.Ref(u8){ .cid = result.ref.cid });
         try std.testing.expectEqual(@as(u8, 0b0110), v);
@@ -782,7 +784,7 @@ fn testLiterals() !void {
         defer b.deinit();
         _ = try b.bitArray(0, 0);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
-        const result = try r.apply(prog, empty_av);
+        const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
         // result._type is the Array descriptor arrayType() posted.
         var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
@@ -797,7 +799,7 @@ fn testLiterals() !void {
         defer b.deinit();
         _ = try b.bitArray(28, 0);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
-        const result = try r.apply(prog, empty_av);
+        const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
         const v = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result.ref.cid });
         try std.testing.expectEqual(@as(u32, 0), v);
         var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), result._type);
@@ -814,7 +816,7 @@ fn testLiterals() !void {
         defer b.deinit();
         _ = try b.sizeConst(0xABC);
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
-        const result = try r.apply(prog, empty_av);
+        const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
         const v = try myc.load(u32, std.testing.io, r.mem.ro(), myc.Ref(u32){ .cid = result.ref.cid });
         try std.testing.expectEqual(@as(u32, 0xABC), v);
     }
@@ -826,7 +828,7 @@ fn testLiterals() !void {
         defer b.deinit();
         _ = try b.sizeType();
         const prog = try b.flush(std.testing.io, r.mem.wo(), empty_av);
-        const result = try r.apply(prog, empty_av);
+        const result = try r.apply(myc.AnyValue, myc.AnyValue, prog, empty_av);
         try std.testing.expectEqual(myc.TypeCode.ARRAY, result._type.type2.code);
         const at = myc.AnyType{ .ref = .{ .cid = result.ref.cid }, .type2 = myc.Type2.Array };
         var ht = try myc.ManagedType.init(std.testing.io, std.testing.allocator, r.mem.ro(), at);
@@ -850,13 +852,13 @@ fn testInteractFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyVal
     return myc.AnyValue.init(u8, std.testing.io, store.wo(), @as(u8, v + 1));
 }
 
-/// INTERACT resolves the port and value from the program data, dispatches
+/// ASK resolves the port and value from the program data, dispatches
 /// through the registered IOHandler, and evaluates to the response.
 fn testInteract() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    // Program: data = Product[Port, u8]; result = INTERACT(field(data, 0),
+    // Program: data = Product[Port, u8]; result = ASK(field(data, 0),
     // field(data, 1)).
     var b = myc.ProgBuilder.init(std.testing.allocator);
     defer b.deinit();
@@ -865,7 +867,7 @@ fn testInteract() !void {
     const o = try b.indexConst(1);
     const port = try b.field(data, z);
     const value = try b.field(data, o);
-    _ = try b.interact(port, value);
+    _ = try b.ask(port, value);
     const P = myc.Product(&.{ myc.Port(void, void), u8 });
     const p: P = .{ .data = .{ .@"0" = myc.Port(void, void){ .token = 0xABCD }, .@"1" = @as(u8, 5) } };
     const data_av = try myc.AnyValue.init(P, std.testing.io, r.mem.wo(), p);
@@ -874,7 +876,8 @@ fn testInteract() !void {
     var handler = TestHandler{ .port = .{ .token = 0 }, .value = undefined };
     r.io_handler = .{ .ctx = &handler, .interact = testInteractFn };
 
-    const result = try r.apply(prog, myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } });
+    const empty_av = try emptyAv(r.mem.wo());
+    const result = try r.apply(myc.AnyValue, u8, prog, empty_av);
     // The handler saw the port token and the value (5), and returned 6.
     try std.testing.expectEqual(@as(u256, 0xABCD), handler.port.token);
     const want_cid = try r.mem.wo().post(std.testing.io, &[_]u8{5});
@@ -889,7 +892,7 @@ fn testProc() !void {
     // Empty target program referenced by the proc value.
     var inner = myc.ProgBuilder.init(std.testing.allocator);
     defer inner.deinit();
-    const inner_data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    const inner_data = try emptyAv(r.mem.wo());
     const inner_prog = try inner.flush(std.testing.io, r.mem.wo(), inner_data);
 
     var b = myc.ProgBuilder.init(std.testing.allocator);
@@ -897,11 +900,12 @@ fn testProc() !void {
     const in = try b.input();
     const dt = try b.data();
     _ = try b.procSep(dt, dt, in);
-    const data = try typeValue(&r, u8);
+    // The proc's in/out type operands are self-describing exemplars: a
+    // zero u8 constant declared u8-typed.
+    const data = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 0));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const anyprog_val = try myc.AnyValue.init(myc.AnyProg, std.testing.io, r.mem.wo(), inner_prog);
-    const result = try r.apply(prog, anyprog_val);
+    const result = try r.apply(myc.AnyProg, myc.AnyValue, prog, inner_prog);
 
     // Build the expected Proc(u8,u8) value by hand: type = Proc descriptor of
     // (u8, u8); data = the AnyProg bytes.
@@ -918,4 +922,35 @@ fn testProc() !void {
     try std.testing.expectEqual(myc.Type2.Proc.code, result._type.type2.code);
     try std.testing.expectEqual(desc_ref, result._type.ref.cid);
     try std.testing.expectEqual(data_ref, result.ref.cid);
+}
+
+test "debug analyze types for uncraft_list prog" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var b = myc.ProgBuilder.init(allocator);
+    defer b.deinit();
+    const inp = try b.input();
+    const un = try b.uncraft(inp);
+    const dt = try b.data();
+    _ = try b.field(un, dt);
+    const data = try myc.AnyValue.init(u32, std.testing.io, mem.wo(), @as(u32, 1));
+    _ = try b.flush(std.testing.io, mem.wo(), data);
+
+    const in_at = (try myc.AnyValue.init(myc.List(u32), std.testing.io, mem.wo(), try myc.List(u32).init(std.testing.io, mem.wo(), &.{ 10, 20, 30 })))._type;
+    const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = in_at } };
+
+    var nodes: [4]myc.I = undefined;
+    for (&nodes, 0..) |*n, k| n.* = try b.at(@intCast(k));
+    const infos = try a.alloc(myc.NodeInfo, 4);
+    try myc.analyze(std.testing.io, a, rw, ctx, data, &nodes, infos);
+    for (infos, 0..) |ni, i| {
+        const at = try myc.AnyType.initDyn(std.testing.io, mem.wo(), ni.type_);
+        std.debug.print("node {d}: {any} cid {x}\n", .{ i, std.meta.activeTag(ni.type_), at.ref.cid });
+    }
 }

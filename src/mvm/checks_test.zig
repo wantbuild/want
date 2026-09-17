@@ -370,7 +370,7 @@ test "analyze rejects a MAKE_SUM payload size mismatch" {
     try std.testing.expectError(error.CraftSizeMismatch, checks.analyze(allocator, prog, ctx));
 }
 
-test "analyze resolves ANYVALUE_UNWRAP's static type from the DATA constant" {
+test "analyze resolves ANYVALUE_UNWRAP's static type from the type node" {
     // The analyzer's secondary type-graph allocations are owned by the arena
     // (spore passes a per-lambda arena); mirror that here.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -383,27 +383,23 @@ test "analyze resolves ANYVALUE_UNWRAP's static type from the DATA constant" {
     const wo = mem.wo();
     const ro = mem.ro();
 
-    // A (Port Empty Empty) descriptor, packed as the DATA product's field 0.
+    // The compile-time type node is self-describing (like CRAFT's exemplar):
+    // a field of the DATA product whose static type is the named type (Port).
     const port_mtype = try myc.Port(void, void).mtype(io, wo);
     const port_ty = try myc.AnyType.initDyn(io, wo, port_mtype);
-    const tight = comptime (@bitSizeOf(myc.AnyType) + 7) / 8;
-    const blob = try std.testing.allocator.alloc(u8, tight);
-    defer std.testing.allocator.free(blob);
-    @memset(blob, 0);
-    @memcpy(blob[0..tight], std.mem.asBytes(&port_ty)[0..tight]);
-    const cid = try wo.post(io, blob);
-    const data = myc.AnyValue{ ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Product(1) }, .ref = .{ .cid = cid } };
+    const port_checks_ty = try checks.typeFromAnyType(allocator, io, ro, port_ty);
+    const data = myc.AnyValue{ ._type = port_ty, .ref = .{ .cid = 0 } };
 
     var pb: myc.ProgBuilder = myc.ProgBuilder.init(std.testing.allocator);
     defer pb.deinit();
-    const data_node = try pb.data(); // node0: Product[AnyType] (ctx.data)
+    const data_node = try pb.data(); // node0: Product[Port] (ctx.data)
     const idx = try pb.indexConst(0); // node1: field index 0
-    const ty_node = try pb.field(data_node, idx); // node2: the AnyType constant
+    const ty_node = try pb.field(data_node, idx); // node2: typed Port
     const av = try pb.input(); // node3: ctx.input (AnyValue)
-    const unwrapped = try pb.anyValueUnwrap(av, ty_node); // node4 -> Port
+    const unwrapped = try pb.anyValueUnwrap(ty_node, av); // node4 -> Port
     const prog = Prog{ .data = data, .nodes = try buildProgNodes(std.testing.allocator, &pb) };
     defer std.testing.allocator.free(prog.nodes);
-    const ctx = checks.Context{ .input = .AnyValue, .data = .{ .Product = &.{checks.Type.AnyType} }, .io = io, .ro = ro };
+    const ctx = checks.Context{ .input = .AnyValue, .data = .{ .Product = &.{port_checks_ty} } };
     const infos = try checks.analyze(allocator, prog, ctx);
     try std.testing.expectEqual(.Port, std.meta.activeTag(infos[unwrapped]._type));
 }

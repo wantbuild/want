@@ -29,6 +29,35 @@ pub const Type = union(enum) {
     pub const Sum = []align(1) const values.AnyType;
     pub const Product = []align(1) const values.AnyType;
 
+    /// eql reports whether two types match exactly: same kind, and
+    /// structurally identical descriptors.
+    pub fn eql(ta: Type, tb: Type) bool {
+        if (std.meta.activeTag(ta) != std.meta.activeTag(tb)) return false;
+        return switch (ta) {
+            .type2 => |x| x == tb.type2,
+            .bit => true,
+            .array => |x| x.len == tb.array.len and x.elem == tb.array.elem,
+            .ref => |x| x.elem == tb.ref.elem,
+            .sum => |x| eqlAnyTypes(x, tb.sum),
+            .product => |x| eqlAnyTypes(x, tb.product),
+            .list => |x| x.elem == tb.list.elem,
+            .lazy => |x| x.out == tb.lazy.out,
+            .proc => |x| x.in == tb.proc.in and x.out == tb.proc.out,
+            .tree => |x| x.node == tb.tree.node,
+            .port => |x| x.motor == tb.port.motor and x.sensor == tb.port.sensor,
+            .distinct => |x| x.base == tb.distinct.base and x.mark == tb.distinct.mark,
+            .any_prog, .any_type, .any_value, .opaque_ => true,
+        };
+    }
+
+    fn eqlAnyTypes(xs: []align(1) const values.AnyType, ys: []align(1) const values.AnyType) bool {
+        if (xs.len != ys.len) return false;
+        for (xs, ys) |x, y| {
+            if (x != y) return false;
+        }
+        return true;
+    }
+
     // mtype returns the mycelium type of this mycelium value (mycelium Types are Values)
     // the type of a mycelium type is always a Type2
     pub fn mtype(self: Type) Type2 {

@@ -440,7 +440,7 @@ pub fn deriveAnyType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.A
             const Desc = if (p.size == .slice) myc.ListType else myc.RefType;
             return myc.AnyType.init(Desc, io, wo, .{ .elem = elem_at });
         },
-        .@"opaque" => return .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque },
+        .@"opaque" => return .{ .ref = .{ .cid = try wo.post(io, &.{}) }, .type2 = myc.Type2.Opaque },
         .@"struct", .@"union" => {
             if (comptime myc.isValue(T)) return deriveValueType(T, io, wo);
             @compileError("deriveAnyType: unsupported type " ++ @typeName(T) ++ "; pass the marshaled type, e.g. typeOfMarshal(T)");

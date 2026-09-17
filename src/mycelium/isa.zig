@@ -85,6 +85,10 @@ pub const I1 = packed struct(u30) {
         /// PANIC is defined to return an instance of the empty Sum, which is impossible.
         /// panics with fault value x, halting the machine.
         PANIC = 8,
+        /// WHICH (x: Sum[...]) => B32
+        /// WHICH returns the index of the active case of a Sum as a 32-bit
+        /// (Array[Bit, 32]) value.
+        WHICH = 9,
     },
     arg0: u24,
 };
@@ -112,15 +116,12 @@ pub const I2 = packed struct(u30) {
         /// FIELD (product, u32) => field
         /// FIELD (sum, u32) => field
         FIELD,
-        /// WHICH (x: Sum[...]) => B32
-        /// WHICH returns the index of the active case of a Sum as a 32-bit
-        /// (Array[Bit, 32]) value.
-        WHICH,
         /// apply (proc, input) => output
         APPLY,
 
         // request response interaction on a port.
         // if the value is not used, then ask must be referenced by `do` to have an effect.
+        // ASK(port: Port[In, Out], x: In) -> Out
         ASK,
         /// do(effect, value) => evaluates to b, after all port effects implied by a have been
         /// completed.
@@ -135,9 +136,6 @@ pub const I2 = packed struct(u30) {
         LIST_SLOT,
         /// LIST_APPEND (l: List[T], x: T) => List[T]
         LIST_APPEND,
-        /// interact (port: Port, value: AnyValue) => AnyValue
-        /// sends `value` to the host on `port` and evaluates to the response.
-        INTERACT,
         /// unite(a: T, b: T) => T , with conditions removed.
         /// panics unless exactly one of a, b is defined.
         UNITE,
@@ -389,15 +387,15 @@ pub fn Builder(comptime cap: usize) type {
             return self.n - 1;
         }
 
-        /// anyValueUnwrap(av, ty) derefs an AnyValue cell: it evaluates to the
+        /// anyValueUnwrap(ty, av) derefs an AnyValue cell: it evaluates to the
         /// value the AnyValue references, checking its descriptor matches the
-        /// expected type `ty` (panicking on mismatch).
-        pub fn anyValueUnwrap(self: *@This(), av: Node, ty: Node) !Node {
-            const e_av = try self.ensureNear(av);
+        /// compile-time type node `ty` (panicking on mismatch).
+        pub fn anyValueUnwrap(self: *@This(), ty: Node, av: Node) !Node {
             const e_ty = try self.ensureNear(ty);
-            const r_av = try self.rel8(e_av);
+            const e_av = try self.ensureNear(av);
             const r_ty = try self.rel8(e_ty);
-            self.emit(I{ .i2 = I2{ .op = .ANYVALUE_UNWRAP, .arg0 = r_av, .arg1 = r_ty } });
+            const r_av = try self.rel8(e_av);
+            self.emit(I{ .i2 = I2{ .op = .ANYVALUE_UNWRAP, .arg0 = r_ty, .arg1 = r_av } });
             return self.n - 1;
         }
 
@@ -509,12 +507,14 @@ pub fn Builder(comptime cap: usize) type {
             return self.n - 1;
         }
 
-        pub fn interact(self: *@This(), port: Node, value: Node) !Node {
+        /// ask(port, value) sends `value` to the host on `port` and
+        /// evaluates to the response.
+        pub fn ask(self: *@This(), port: Node, value: Node) !Node {
             const e_port = try self.ensureNear(port);
             const e_value = try self.ensureNear(value);
             const r_port = try self.rel8(e_port);
             const r_value = try self.rel8(e_value);
-            self.emit(I{ .i2 = I2{ .op = .INTERACT, .arg0 = r_port, .arg1 = r_value } });
+            self.emit(I{ .i2 = I2{ .op = .ASK, .arg0 = r_port, .arg1 = r_value } });
             return self.n - 1;
         }
 
@@ -653,9 +653,8 @@ pub fn Builder(comptime cap: usize) type {
         /// which returns the index of the active case of a Sum value: the
         /// tag bits read as a B32 (Array[Bit, 32]) value.
         pub fn which(self: *@This(), x: Node) !Node {
-            const e_x = try self.ensureNear(x);
-            const r_x = try self.rel8(e_x);
-            self.emit(I{ .i2 = I2{ .op = .WHICH, .arg0 = r_x, .arg1 = 0 } });
+            const r_x = try self.rel24(x);
+            self.emit(I{ .i1 = I1{ .op = .WHICH, .arg0 = r_x } });
             return self.n - 1;
         }
 

@@ -9,7 +9,7 @@
     (#let {len: (#field (#uncraft ns) 1)}
         (#match (#eq i len) {
             0: (#match (#eq name (#field (#listslot ns i) 0)) {
-                    0: (#apply self (#concat ns (#concat (#add i 1) name))),
+                    0: (#apply self (#typed (#Product {ns: NS, i: B32, name: String}) {0: ns, 1: (#add i 1), 2: name})),
                     1: {just: (#field (#listslot ns i) 1)},
                 }),
             1: {nothing: {}},

@@ -266,7 +266,12 @@ test "mvm.apply Task marshals and unmarshals" {
     // Build a Proc value referencing an (empty) program.
     var builder = myc.ProgBuilder.init(alloc);
     defer builder.deinit();
-    const prog_data = myc.AnyValue{ ._type = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } }, .ref = .{ .cid = 0 } };
+    // The prog data must be well-formed: a posted Opaque descriptor and a
+    // posted (empty) value blob — no zero CIDs.
+    const prog_data: myc.AnyValue = .{
+        ._type = try myc.AnyType.initDyn(std.testing.io, store.wo(), .{ .opaque_ = .{} }),
+        .ref = .{ .cid = try store.wo().post(std.testing.io, &.{}) },
+    };
     const prog = try builder.flush(std.testing.io, store.wo(), prog_data);
     const in_av = try zigcelium.makeAnyValue(NS, std.testing.io, store.wo(), ns);
     const out_av = try zigcelium.makeAnyValue(myc.AnyValue, std.testing.io, store.wo(), in_av);
@@ -302,7 +307,7 @@ test "mvm.apply interact spawns and awaits a sys task" {
     const mt = try zigcelium.marshal(sys.Task, io, rw.wo(), task);
 
     // Program data = Product[Port, MarshalTask]; body =
-    // INTERACT(field(data, 0), field(data, 1)) on the sys port.
+    // ASK(field(data, 0), field(data, 1)) on the sys port.
     const DataT = myc.Product(&.{ myc.Port(void, void), MarshalTask });
     const data_v: DataT = .{
         .data = .{
@@ -319,7 +324,7 @@ test "mvm.apply interact spawns and awaits a sys task" {
     const o = try b.indexConst(1);
     const port_node = try b.field(data, z);
     const task_node = try b.field(data, o);
-    _ = try b.interact(port_node, task_node);
+    _ = try b.ask(port_node, task_node);
     const prog = try b.flush(io, rw.wo(), data_av);
 
     const ns = try zigcelium.marshal([]NSEntry, io, rw.wo(), &.{});
@@ -369,13 +374,19 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     const stderr_port = try system.add_port(.{ .stderr = err_file });
 
     // Program data = Product[stdin, stdout, stderr, out, err, req]; body =
-    // interact(stdout, out), interact(stderr, err), interact(stdin, req), and
-    // the program returns the stdin result, threaded so every interact runs.
+    // ask(stdout, out), ask(stderr, err), ask(stdin, req), and the program
+    // returns the stdin result. The bytecode VM schedules every node, so
+    // naming the asks makes each one evaluate. The ports carry their real
+    // motor/sensor types (write ports send a String and return Unit; the
+    // stdin port sends a String and returns a String), so the asks have
+    // meaningful static types.
     const OutStr = myc.String;
-    const data_v: myc.Product(&.{ myc.Port(void, void), myc.Port(void, void), myc.Port(void, void), OutStr, OutStr, OutStr }) = .{ .data = .{
-        .@"0" = stdin_port,
-        .@"1" = stdout_port,
-        .@"2" = stderr_port,
+    const StdinPort = myc.Port(OutStr, OutStr);
+    const WritePort = myc.Port(OutStr, myc.Unit);
+    const data_v: myc.Product(&.{ StdinPort, WritePort, WritePort, OutStr, OutStr, OutStr }) = .{ .data = .{
+        .@"0" = StdinPort{ .token = stdin_port.token },
+        .@"1" = WritePort{ .token = stdout_port.token },
+        .@"2" = WritePort{ .token = stderr_port.token },
         .@"3" = try OutStr.init(io, rw.wo(), "hi-out\n"),
         .@"4" = try OutStr.init(io, rw.wo(), "hi-err\n"),
         .@"5" = try OutStr.init(io, rw.wo(), ""),
@@ -391,15 +402,9 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     const three = try b.indexConst(3);
     const four = try b.indexConst(4);
     const five = try b.indexConst(5);
-    const r_out = try b.interact(try b.field(data, o), try b.field(data, three));
-    const r_err = try b.interact(try b.field(data, t), try b.field(data, four));
-    const r_in = try b.interact(try b.field(data, z), try b.field(data, five));
-    // concat(r_out, concat(r_err, r_in)); field(...,1) => concat(r_err, r_in);
-    // field(...,1) => r_in. Naming every interact makes each one evaluate.
-    const chain = try b.concat(r_err, r_in);
-    const chained = try b.concat(r_out, chain);
-    const inner = try b.field(chained, o);
-    _ = try b.field(inner, o);
+    _ = try b.ask(try b.field(data, o), try b.field(data, three));
+    _ = try b.ask(try b.field(data, t), try b.field(data, four));
+    _ = try b.ask(try b.field(data, z), try b.field(data, five));
     const prog = try b.flush(io, rw.wo(), data_av);
 
     const ns = try zigcelium.marshal([]NSEntry, io, rw.wo(), &.{});

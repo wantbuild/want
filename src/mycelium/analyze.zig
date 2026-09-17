@@ -1,0 +1,978 @@
+const std = @import("std");
+const stores = @import("stores");
+
+const myc = @import("mycelium.zig");
+
+/// Cond is a condition node.
+/// gate must point to a Node of type Bit
+pub const Cond = packed struct(u32) {
+    gate: u31,
+    negated: bool,
+
+    /// gateIdx should be the bit that determines the condition.
+    pub fn init(gateIdx: u32, negate: bool) Cond {
+        return .{ .gate = @as(u32, gateIdx), .negated = negate };
+    }
+
+    pub fn getNode(self: Cond) u32 {
+        return @as(u32, self.gate);
+    }
+};
+
+/// KnownAt reports whether a node's value is known at compile time
+/// (constant) or only at runtime.
+pub const KnownAt = union(enum(u2)) {
+    /// constant means this value is always determined.
+    constant,
+    /// calltime means determined at the time the function is called.
+    /// INPUT is what starts this, and then it infects everything as it propagates.
+    calltime,
+    /// after_io means this value is known only after IO has taken place
+    /// ASK is what starts this, and it infects everything as it propagates
+    after_io,
+
+    pub fn join2(a: KnownAt, b: KnownAt) KnownAt {
+        if (a == .after_io or b == .after_io) return .after_io;
+        if (a == .calltime or b == .calltime) return .calltime;
+        return .constant;
+    }
+
+    pub fn join3(a: KnownAt, b: KnownAt, c: KnownAt) KnownAt {
+        return join2(a, join2(b, c));
+    }
+};
+
+/// NodeInfo is static analysis information about a node in a Prog.
+pub const NodeInfo = struct {
+    known_at: KnownAt,
+    type_: myc.DynType,
+    /// conds is a list of the conditions that must be satisfied for this node to exist.
+    conds: []const Cond,
+    /// effects are the indexes of nodes that perform a port operation, upstream from this node.
+    effects: []const u32,
+    /// loop if set is the LOOP_ENTER node
+    loop: ?u32,
+};
+
+/// ProgCtx is one of lazy / proc
+pub const ProgCtx = union(enum) {
+    lazy: myc.LazyType,
+    proc: myc.ProcType,
+};
+
+/// analyze performs static analysis on prog, and writes information to infos.
+pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, prog: []const myc.I, infos: []NodeInfo) !void {
+    if (prog.len != infos.len) return error.LengthMismatch;
+    for (prog, 0..) |_, i| {
+        infos[i] = .{
+            .type_ = try analyzeType(io, a, rw, ctx, data, infos, prog, @intCast(i)),
+            .conds = try analyzeCond(a, infos, prog, @intCast(i)),
+            .known_at = analyzeKnownAt(infos, prog, @intCast(i)),
+            .effects = try analyzeEffects(a, infos, prog, @intCast(i)),
+            .loop = null,
+        };
+    }
+}
+
+/// check runs post-analysis validation over the computed NodeInfos: any
+/// well-formedness constraint that analyze does not enforce as it fills
+/// the infos in. It reports the first violation it finds as an error.
+pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo) !void {
+    if (prog.len != infos.len) return error.LengthMismatch;
+
+    // The program's final node is its result: it is evaluated
+    // unconditionally, and it must evaluate to the context's declared
+    // output type (the proc's `out`, or the lazy's `out`).
+    const last = infos[infos.len - 1];
+    if (last.loop != null) return error.ResultInLoop;
+    if (last.conds.len != 0) return error.ResultConditional;
+    const out_at: myc.AnyType = switch (ctx) {
+        .proc => |p| p.out,
+        .lazy => |l| l.out,
+    };
+    const out_ty = try loadType(io, a, rw, out_at);
+    if (!last.type_.eql(out_ty)) return error.ResultTypeMismatch;
+
+    for (prog, 0..) |ix, i| {
+        switch (ix) {
+            .i1 => |inst| switch (inst.op) {
+                // WHICH extracts the active case index of a Sum.
+                .WHICH => {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t != .sum) return error.WhichNonSum;
+                },
+                // UNCRAFT on a List must yield the canonical
+                // Product[Ref[Array[T, _]], B32] layout.
+                .UNCRAFT => {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t == .list) {
+                        const want = try uncraftListType(io, a, rw, t.list.elem);
+                        if (!infos[i].type_.eql(want)) return error.UncraftShape;
+                    }
+                },
+                else => {},
+            },
+            .i2 => |inst| switch (inst.op) {
+                // APPLY and ASK: the input operand must match the
+                // callee's expected input type (the proc's `in`,
+                // respectively the port's `motor`).
+                .APPLY => {
+                    const pt = try argType(infos, i, inst.arg0);
+                    if (pt != .proc) return error.ApplyNonProc;
+                    const in_ty = try loadType(io, a, rw, pt.proc.in);
+                    const arg_ty = try argType(infos, i, inst.arg1);
+                    if (!arg_ty.eql(in_ty)) return error.ApplyInputMismatch;
+                },
+                .ASK => {
+                    const pt = try argType(infos, i, inst.arg0);
+                    if (pt != .port) return error.AskNonPort;
+                    const in_ty = try loadType(io, a, rw, pt.port.motor);
+                    const arg_ty = try argType(infos, i, inst.arg1);
+                    if (!arg_ty.eql(in_ty)) return error.AskInputMismatch;
+                },
+                // CRAFT's checks live in checkCraft.
+                .CRAFT => try checkCraft(io, a, rw, infos, i, inst.arg0, inst.arg1),
+                // MUX: the selector must be Array[Bit, n] and the table
+                // must hold exactly 2^n entries.
+                .MUX => {
+                    const table = try argType(infos, i, inst.arg0);
+                    if (table != .array) return error.MuxNonArray;
+                    const sel = try argType(infos, i, inst.arg1);
+                    if (sel != .array) return error.MuxSelectorNotBits;
+                    const sel_elem = loadType(io, a, rw, sel.array.elem) catch return;
+                    if (sel_elem != .bit) return error.MuxSelectorNotBits;
+                    const n = sel.array.len;
+                    if (n < 32) {
+                        const want = @as(u64, 1) << @intCast(n);
+                        if (table.array.len != want) return error.MuxTableShape;
+                    }
+                },
+                // COND/COND_NOT's gate must be a Bit.
+                .COND, .COND_NOT => {
+                    const gate = try argType(infos, i, inst.arg0);
+                    if (gate != .bit) return error.CondGateNonBit;
+                },
+                // SLOT: a constant index must be within the array.
+                .SLOT => {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t != .array) return error.SlotNonArray;
+                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+                    if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                        if (idx >= t.array.len) return error.OutOfRange;
+                    }
+                },
+                // LIST_SLOT's index is a Size; list lengths are runtime
+                // values, so no static bound applies.
+                .LIST_SLOT => {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t != .list) return error.SlotNonList;
+                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+                },
+                // LIST_APPEND: the appended value must be the list's
+                // element type.
+                .LIST_APPEND => blk: {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t != .list) return error.ListAppendNonList;
+                    const elem = try loadType(io, a, rw, t.list.elem);
+                    const x = try argType(infos, i, inst.arg1);
+                    if (x == .opaque_) break :blk;
+                    if (!x.eql(elem)) return error.ListAppendElemMismatch;
+                },
+                // UNITE requires exactly one operand to be defined: a
+                // cond gating one side must be complemented on the
+                // other. Without any complementary pair the unite is
+                // degenerate (both defined or both undefined together).
+                .UNITE => {
+                    const xs = try argConds(infos, i, inst.arg0);
+                    const ys = try argConds(infos, i, inst.arg1);
+                    if (!hasComplement(xs, ys)) return error.DegenerateUnite;
+                },
+                // DO's effect operand must carry at least one upstream
+                // port effect; otherwise the do performs nothing.
+                .DO => {
+                    const eff = try argEffects(infos, i, inst.arg0);
+                    if (eff.len == 0) return error.DoNoEffect;
+                },
+                // ANYVALUE_UNWRAP's value operand must be an AnyValue
+                // cell; its static argument names the output type.
+                .ANYVALUE_UNWRAP => {
+                    const t = try argType(infos, i, inst.arg1);
+                    if (t != .any_value) return error.AnyvalueUnwrapNonAnyvalue;
+                },
+                // ANYTYPE_UNWRAP's static argument names the type of the
+                // value it unwraps; a type's type is always a Type2, so
+                // the static node must evaluate to a Type2 descriptor.
+                .ANYTYPE_UNWRAP => {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t != .type2) return error.AnytypeUnwrapNonType2;
+                },
+                else => {},
+            },
+            .i3 => |inst| switch (inst.op) {
+                // SET_SLOT: array operand, Size index, constant index in
+                // bounds.
+                .SET_SLOT => {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t != .array) return error.SetSlotNonArray;
+                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+                    if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                        if (idx >= t.array.len) return error.OutOfRange;
+                    }
+                },
+                // SET_FIELD: product operand, Size index, constant index
+                // in bounds.
+                .SET_FIELD => {
+                    const t = try argType(infos, i, inst.arg0);
+                    if (t != .product) return error.SetFieldNonProduct;
+                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+                    if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                        if (idx >= t.product.len) return error.OutOfRange;
+                    }
+                },
+                else => {},
+            },
+            else => {},
+        }
+    }
+}
+
+/// checkSizeIndex verifies that the node referenced by `arg` is a Size:
+/// an Array[Bit, 32] whose element type is Bit. An unloadable element
+/// descriptor skips the bit check (the array shape still applies).
+fn checkSizeIndex(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []const NodeInfo, i: usize, arg: u32) !void {
+    const t = try argType(infos, i, arg);
+    if (t != .array or t.array.len != 32) return error.IndexNotSize;
+    const elem = loadType(io, a, rw, t.array.elem) catch return;
+    if (elem != .bit) return error.IndexNotSize;
+}
+
+/// checkCraft validates a CRAFT(ty, value) node.
+///
+/// The general rule: the payload's static size must equal the target
+/// type's static size. An unknown width on either side (an opaque
+/// component) skips the check.
+///
+/// The erased-type special case: CRAFT(AnyValueType, _) — a target whose
+/// static type is an AnyValueType (the AnyType or AnyValue erasure) —
+/// only accepts a payload that is itself self-describing:
+///   - Product{Ref[Value], Ref[Type], Type2}: a full AnyValue cell — a
+///     Ref to the value bytes, a Ref to the type descriptor, and the
+///     Type2 code; or the same cell with the descriptor carried whole as
+///     Product{Ref[Value], AnyType}; or
+///   - Product{AnyType, Type2}: an AnyType descriptor — a Ref to the
+///     descriptor blob and the Type2 code.
+fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []const NodeInfo, i: usize, arg0: u32, arg1: u32) !void {
+    const ty = try argType(infos, i, arg0);
+    const val = try argType(infos, i, arg1);
+
+    if (ty == .any_type or ty == .any_value) {
+        if (!isAnyValueCell(io, a, rw, val) and !isAnyTypeDescriptor(val)) return error.CraftPayloadNotAnyValue;
+    }
+
+    const ts = staticSize(io, a, rw, ty);
+    const vs = staticSize(io, a, rw, val);
+    if (ts != null and vs != null and ts.? != vs.?) return error.CraftSizeMismatch;
+}
+
+/// fieldCode returns the type code a product field's descriptor names.
+fn fieldCode(f: myc.AnyType) myc.TypeCode {
+    return f.type2.code;
+}
+
+/// isAnyValueCell reports whether `val` is statically a full AnyValue
+/// cell: Product{Ref[Value], Ref[Type], Type2}, or the same cell with the
+/// type descriptor carried whole as Product{Ref[Value], AnyType} — and
+/// that the carried type information is self-consistent:
+///   - Type == typeOf(Value): the two refs must name the same type
+///     descriptor, so the cell's middle ref (plus its Type2) reassembles
+///     exactly the descriptor describing the value the first ref points
+///     at; and
+///   - Type2 == typeOf(Type): the flat field must be Type2-typed — the
+///     type of a type descriptor is always Type2.
+fn isAnyValueCell(io: std.Io, a: std.mem.Allocator, rw: stores.RW, val: myc.DynType) bool {
+    if (val != .product) return false;
+    const f = val.product;
+    if (f.len == 3) {
+        if (fieldCode(f[0]) != .REF or fieldCode(f[1]) != .REF or fieldCode(f[2]) != .TYPE2) return false;
+        const value_ty = refElem(io, a, rw, f[0]) orelse return false;
+        const type_ty = refElem(io, a, rw, f[1]) orelse return false;
+        // Type == typeOf(Value): both refs name the same type descriptor.
+        return type_ty == value_ty;
+    }
+    // TODO: should probably remove this case, or force the ANY_TYPE to be comptime known.
+    if (f.len == 2 and
+        fieldCode(f[0]) == .REF and fieldCode(f[1]) == .ANY_TYPE) return true;
+    return false;
+}
+
+/// isAnyTypeDescriptor reports whether `val` is statically an AnyType
+/// descriptor: Product{AnyType, Type2} — a Ref to the descriptor blob and
+/// the Type2 code.
+fn isAnyTypeDescriptor(val: myc.DynType) bool {
+    if (val != .product or val.product.len != 2) return false;
+    return fieldCode(val.product[0]) == .REF and fieldCode(val.product[1]) == .TYPE2;
+}
+
+/// refElem loads the element descriptor a Ref-typed field descriptor
+/// names, or null when it cannot be loaded (or is not a Ref).
+fn refElem(io: std.Io, a: std.mem.Allocator, rw: stores.RW, f: myc.AnyType) ?myc.AnyType {
+    const t = loadType(io, a, rw, f) catch return null;
+    if (t != .ref) return null;
+    return t.ref.elem;
+}
+
+/// hasComplement reports whether some cond in `xs` is complemented by a
+/// cond over the same node with flipped polarity in `ys`.
+fn hasComplement(xs: []const Cond, ys: []const Cond) bool {
+    for (xs) |c| {
+        const not_c: Cond = .{ .gate = c.gate, .negated = !c.negated };
+        if (containsCond(ys, not_c)) return true;
+    }
+    return false;
+}
+
+/// tagBits returns the number of tag bits needed to distinguish `n` sum
+/// cases: 0 for a single case, else ceil(log2(n)). Mirrors dyn.zig.
+fn tagBits(n: usize) myc.Size {
+    if (n <= 1) return 0;
+    var bits: myc.Size = 1;
+    while ((@as(usize, 1) << @intCast(bits)) < n) bits += 1;
+    return bits;
+}
+
+/// staticSize returns the bit width of an instance of `ty`, or null when
+/// the width cannot be known statically: any opaque component, or a
+/// descriptor that cannot be loaded. Mirrors dyn.Type.sizeOf but reports
+/// unknown-ness instead of guessing a width.
+fn staticSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) ?myc.Size {
+    return switch (ty) {
+        .opaque_ => null,
+        .type2 => |t2| t2.sizeOf(),
+        .bit => 1,
+        .ref => myc.REF_BITS,
+        .list => myc.LIST_BITS,
+        .lazy => myc.LAZY_BITS,
+        .proc => myc.PROC_BITS,
+        .port => myc.PORT_BITS,
+        .any_prog => myc.ANY_PROG_BITS,
+        .any_type => myc.ANY_TYPE_BITS,
+        .any_value => myc.ANY_VALUE_BITS,
+        .array => |x| blk: {
+            const elem = loadType(io, a, rw, x.elem) catch return null;
+            const es = staticSize(io, a, rw, elem) orelse return null;
+            break :blk std.math.mul(myc.Size, es, x.len) catch return null;
+        },
+        .sum => |elems| blk: {
+            var max_bits: myc.Size = 0;
+            for (elems) |e| {
+                if (e.ref.cid == 0) continue;
+                const e_ty = loadType(io, a, rw, e) catch return null;
+                max_bits = @max(max_bits, staticSize(io, a, rw, e_ty) orelse return null);
+            }
+            break :blk max_bits + tagBits(elems.len);
+        },
+        .product => |elems| blk: {
+            var total: myc.Size = 0;
+            for (elems) |e| {
+                if (e.ref.cid == 0) continue;
+                const e_ty = loadType(io, a, rw, e) catch return null;
+                const s = staticSize(io, a, rw, e_ty) orelse return null;
+                total = std.math.add(myc.Size, total, s) catch return null;
+            }
+            break :blk total;
+        },
+        .tree => |t| blk: {
+            const base = loadType(io, a, rw, t.node) catch return null;
+            break :blk staticSize(io, a, rw, base);
+        },
+        .distinct => |d| blk: {
+            const base = loadType(io, a, rw, d.base) catch return null;
+            break :blk staticSize(io, a, rw, base);
+        },
+    };
+}
+
+/// analyzeType computes the static type of the node at index `i` in
+/// `nodes`. Argument types are resolved through `infos`, which must
+/// already hold entries for every node the instruction references
+/// (arguments always reference earlier nodes).
+fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, infos: []const NodeInfo, nodes: []const myc.I, i: u32) !myc.DynType {
+    const ix = nodes[i];
+    const ty: myc.DynType = switch (ix) {
+        .i0 => |inst| switch (inst.class) {
+            .SPECIAL => switch (inst.payload.special) {
+                .ZERO, .ONE => myc.DynType{ .bit = .{} },
+                // ROOT evaluates to the Type2 descriptor of Type2.
+                .ROOT => myc.DynType{ .type2 = myc.Type2._Type2 },
+                // SIZE_TYPE evaluates to the Array[Bit, 32] descriptor.
+                .SIZE_TYPE => myc.DynType{ .type2 = myc.Type2.Array },
+                // DATA evaluates to the program data; its type is the
+                // descriptor carried by the data AnyValue.
+                .DATA => try loadType(io, a, rw, data._type),
+                // INPUT is the input to the procedure; it is invalid in
+                // a lazy context, which has no input.
+                .INPUT => switch (ctx) {
+                    .proc => |p| try loadType(io, a, rw, p.in),
+                    .lazy => return error.InputInLazyContext,
+                },
+                // SELF evaluates to the current Proc or Lazy itself.
+                .SELF => switch (ctx) {
+                    .proc => |p| myc.DynType{ .proc = p },
+                    .lazy => |l| myc.DynType{ .lazy = l },
+                },
+                _ => return error.InvalidI0Special,
+            },
+            .BITARRAY_LITERAL => myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = myc.bitArrayLen(inst.payload.bitarray) } },
+            .SIZE_LITERAL => myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } },
+            _ => return error.InvalidI0Class,
+        },
+        .i1 => |inst| switch (inst.op) {
+            .IDENTITY => try argType(infos, i, inst.arg0),
+            .UNCRAFT => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t == .distinct) break :blk try loadType(io, a, rw, t.distinct.base);
+                // List[T] UNCRAFTs to its canonical form:
+                // Product[Ref[Array[T, maxInt(u32)]], B32].
+                if (t == .list) break :blk try uncraftListType(io, a, rw, t.list.elem);
+                break :blk t;
+            },
+            .EVAL => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .lazy) return error.EvalNonLazy;
+                break :blk try loadType(io, a, rw, t.lazy.out);
+            },
+            .POST => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                break :blk myc.DynType{ .ref = .{ .elem = try anyTypeOf(io, rw, t) } };
+            },
+            .LOAD => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .ref) return error.LoadFromNonRef;
+                break :blk try loadType(io, a, rw, t.ref.elem);
+            },
+            .LIST_CONCAT => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) break :blk myc.DynType{ .opaque_ = .{} };
+                const elem = try loadType(io, a, rw, t.array.elem);
+                if (elem != .list) break :blk myc.DynType{ .opaque_ = .{} };
+                break :blk elem;
+            },
+            .PANIC => myc.DynType{ .sum = &[_]myc.AnyType{} },
+            // WHICH evaluates to the active case index of a Sum as a B32.
+            .WHICH => blk: {
+                _ = try argType(infos, i, inst.arg0);
+                break :blk myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } };
+            },
+        },
+        .i2 => |inst| switch (inst.op) {
+            // CRAFT's result type is arg0's static type.
+            .CRAFT => try argType(infos, i, inst.arg0),
+            .EQ => myc.DynType{ .bit = .{} },
+            .MUX => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.MuxNonArray;
+                break :blk try loadType(io, a, rw, t.array.elem);
+            },
+            .CONCAT => blk: {
+                const ta = try argType(infos, i, inst.arg0);
+                const tb = try argType(infos, i, inst.arg1);
+                if (ta == .array and tb == .array and ta.array.elem == tb.array.elem) {
+                    break :blk myc.DynType{ .array = .{ .elem = ta.array.elem, .len = ta.array.len + tb.array.len } };
+                }
+                if (ta == .product and tb == .product) {
+                    // The result type is the CONCAT of the ProductTypes:
+                    // the fields concatenate. (A nested Product[Unit, Unit]
+                    // needs CRAFT(Product[Unit], u) units first.)
+                    const fields = try a.alloc(myc.AnyType, ta.product.len + tb.product.len);
+                    var off: usize = 0;
+                    for (ta.product) |f| {
+                        fields[off] = f;
+                        off += 1;
+                    }
+                    for (tb.product) |f| {
+                        fields[off] = f;
+                        off += 1;
+                    }
+                    break :blk myc.DynType{ .product = fields };
+                }
+                return error.ConcatNonProductSum;
+            },
+            .SLOT => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.SlotNonArray;
+                break :blk try loadType(io, a, rw, t.array.elem);
+            },
+            .FIELD => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                const fields: []align(1) const myc.AnyType = switch (t) {
+                    .product => |fs| fs,
+                    .sum => |cs| cs,
+                    else => return error.FieldNonProductSum,
+                };
+                const idx = constIndex(io, rw, data, nodes, try rel(i, inst.arg1)) orelse return error.IndexNotConstant;
+                if (idx >= fields.len) return error.OutOfRange;
+                break :blk try loadType(io, a, rw, fields[@intCast(idx)]);
+            },
+            .APPLY => blk: {
+                const pt = try argType(infos, i, inst.arg0);
+                _ = try argType(infos, i, inst.arg1);
+                if (pt != .proc) return error.ApplyNonProc;
+                break :blk try loadType(io, a, rw, pt.proc.out);
+            },
+            // ask(port, x) is apply for ports: the sent value's type is the
+            // port's motor, the response's type is its sensor.
+            .ASK => blk: {
+                const pt = try argType(infos, i, inst.arg0);
+                _ = try argType(infos, i, inst.arg1);
+                if (pt != .port) return error.AskNonPort;
+                break :blk try loadType(io, a, rw, pt.port.sensor);
+            },
+            // ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => T and
+            // ANYTYPE_UNWRAP (static T: Type2, x: AnyType) => T both name
+            // their output type in arg0, like CRAFT.
+            .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => try argType(infos, i, inst.arg0),
+            .DO => blk: {
+                _ = try argType(infos, i, inst.arg0);
+                break :blk try argType(infos, i, inst.arg1);
+            },
+            .COND, .COND_NOT => try argType(infos, i, inst.arg1),
+            .LIST_APPEND => try argType(infos, i, inst.arg0),
+            .LIST_SLOT => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .list) return error.SlotNonList;
+                break :blk try loadType(io, a, rw, t.list.elem);
+            },
+            .UNITE => blk: {
+                const ta = try argType(infos, i, inst.arg0);
+                const tb = try argType(infos, i, inst.arg1);
+                if (!ta.eql(tb)) return error.UniteMismatch;
+                break :blk ta;
+            },
+        },
+        .i3 => |inst| switch (inst.op) {
+            .PROC => blk: {
+                const in_ty = try argType(infos, i, inst.arg0);
+                const out_ty = try argType(infos, i, inst.arg1);
+                _ = try argType(infos, i, inst.arg2);
+                break :blk myc.DynType{ .proc = .{
+                    .in = try anyTypeOf(io, rw, in_ty),
+                    .out = try anyTypeOf(io, rw, out_ty),
+                } };
+            },
+            .SECTION => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.SectionNonArray;
+                const beg = constIndex(io, rw, data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
+                const end = constIndex(io, rw, data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
+                if (beg > end or end > t.array.len) return error.OutOfRange;
+                break :blk myc.DynType{ .array = .{ .elem = t.array.elem, .len = end - beg } };
+            },
+            .LIST_SECTION => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .list) return error.SectionNonList;
+                const beg = constIndex(io, rw, data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
+                const end = constIndex(io, rw, data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
+                if (beg > end) return error.OutOfRange;
+                break :blk myc.DynType{ .array = .{ .elem = t.list.elem, .len = end - beg } };
+            },
+            .SET_SLOT, .SET_FIELD, .MAKE_SUM => try argType(infos, i, inst.arg0),
+            .ARRAY_SLICE => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.SliceNonArray;
+                break :blk myc.DynType{ .list = .{ .elem = t.array.elem } };
+            },
+            .LIST_SLICE => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .list) return error.SliceNonList;
+                break :blk t;
+            },
+        },
+    };
+    return ty;
+}
+
+/// analyzeCond computes the cond list of the node at index `i` in
+/// `nodes`. Most instructions inherit the union of their inputs' conds.
+/// The significant cases are:
+///  - COND: the result exists only where the gate evaluates to 1.
+///  - COND_NOT: the result exists only where the gate evaluates to 0.
+///  - UNITE: conditions are removed; exactly one of the inputs is
+///    defined, so the result itself is unconditional.
+/// The returned list is sorted by node and deduplicated.
+fn analyzeCond(a: std.mem.Allocator, infos: []const NodeInfo, nodes: []const myc.I, i: u32) ![]const Cond {
+    const ix = nodes[i];
+    return switch (ix) {
+        // i0 specials and literals are unconditionally defined.
+        .i0 => &[_]Cond{},
+        .i1 => |inst| try argConds(infos, i, inst.arg0),
+        .i2 => |inst| switch (inst.op) {
+            // cond(gate, x) is defined only where gate is Bit(1);
+            // condNot(gate, x) only where gate is Bit(0).
+            .COND => blk: {
+                const gate: Cond = .{ .gate = @intCast(try rel(i, inst.arg0)), .negated = false };
+                break :blk try mergeConds(a, &[_][]const Cond{
+                    try argConds(infos, i, inst.arg0),
+                    try argConds(infos, i, inst.arg1),
+                }, gate);
+            },
+            .COND_NOT => blk: {
+                const gate: Cond = .{ .gate = @intCast(try rel(i, inst.arg0)), .negated = true };
+                break :blk try mergeConds(a, &[_][]const Cond{
+                    try argConds(infos, i, inst.arg0),
+                    try argConds(infos, i, inst.arg1),
+                }, gate);
+            },
+            // unite(a, b): exactly one of a, b is defined, so cond pairs
+            // that cancel cancel out; only the residual conditions apply.
+            .UNITE => try uniteConds(a, try argConds(infos, i, inst.arg0), try argConds(infos, i, inst.arg1)),
+            else => try mergeConds(a, &[_][]const Cond{
+                try argConds(infos, i, inst.arg0),
+                try argConds(infos, i, inst.arg1),
+            }, null),
+        },
+        .i3 => |inst| try mergeConds(a, &[_][]const Cond{
+            try argConds(infos, i, inst.arg0),
+            try argConds(infos, i, inst.arg1),
+            try argConds(infos, i, inst.arg2),
+        }, null),
+    };
+}
+
+/// analyzeKnownAt computes whether the node at index `i` is constant or
+/// calltime or after_io. The general rule is that a node is constant if all of its
+/// inputs are constant. The exceptions:
+///  - INPUT: the procedure's input is only known at calltime.
+///  - ASK: the port's response is only known at after_io.
+fn analyzeKnownAt(infos: []const NodeInfo, nodes: []const myc.I, i: u32) KnownAt {
+    const ix = nodes[i];
+    // INPUT forces runtime: it is the procedure's dynamic input.
+    if (ix == .i0 and ix.i0.class == .SPECIAL and ix.i0.payload.special == .INPUT) return .calltime;
+    // ASK forces io: the host's response is only known after IO.
+    if (ix == .i2 and ix.i2.op == .ASK) return .after_io;
+    // TODO: we should be able to scan the input, and data section for Ports or AnyValues(which could contain Ports)
+    // if there is no way to get a port in then, fallthrough to the rules below.
+    // if there could be Port, then it is always after_io.
+    if (ix == .i2 and ix.i2.op == .APPLY) return .after_io;
+    // General rule: constant iff all inputs are constant.
+    return switch (ix) {
+        // i0 specials and literals are compile-time known.
+        .i0 => .constant,
+        .i1 => |inst| argKnownAt(infos, i, inst.arg0),
+        .i2 => |inst| blk: {
+            const a = argKnownAt(infos, i, inst.arg0);
+            const b = argKnownAt(infos, i, inst.arg1);
+            break :blk KnownAt.join2(a, b);
+        },
+        .i3 => |inst| blk: {
+            const a = argKnownAt(infos, i, inst.arg0);
+            const b = argKnownAt(infos, i, inst.arg1);
+            const c = argKnownAt(infos, i, inst.arg2);
+            break :blk KnownAt.join3(a, b, c);
+        },
+    };
+}
+
+/// analyzeEffects computes the node indexes of every ASK upstream of the
+/// node at index `i` (including itself). The general rule is that a
+/// node's effects are the union of its inputs' effects; the only
+/// significant case is ASK, which adds its own index. The returned list
+/// is sorted by node index and deduplicated.
+fn analyzeEffects(a: std.mem.Allocator, infos: []const NodeInfo, nodes: []const myc.I, i: u32) ![]const u32 {
+    const ix = nodes[i];
+    // ASK performs the port operation itself.
+    if (ix == .i2 and ix.i2.op == .ASK) {
+        return mergeEffects(a, &[_][]const u32{
+            try argEffects(infos, i, ix.i2.arg0),
+            try argEffects(infos, i, ix.i2.arg1),
+        }, @intCast(i));
+    }
+    return switch (ix) {
+        // i0 specials and literals have no upstream effects.
+        .i0 => &[_]u32{},
+        .i1 => |inst| try argEffects(infos, i, inst.arg0),
+        .i2 => |inst| try mergeEffects(a, &[_][]const u32{
+            try argEffects(infos, i, inst.arg0),
+            try argEffects(infos, i, inst.arg1),
+        }, null),
+        .i3 => |inst| try mergeEffects(a, &[_][]const u32{
+            try argEffects(infos, i, inst.arg0),
+            try argEffects(infos, i, inst.arg1),
+            try argEffects(infos, i, inst.arg2),
+        }, null),
+    };
+}
+
+/// rel resolves a relative node reference to an absolute node index.
+fn rel(i: usize, arg: u32) !usize {
+    if (arg >= i) return error.InvalidNodeReference;
+    return i - 1 - arg;
+}
+
+/// argType returns the analyzed type of the node referenced by `arg`
+/// relative to the instruction at index `i`.
+fn argType(infos: []const NodeInfo, i: usize, arg: u32) !myc.DynType {
+    return infos[try rel(i, arg)].type_;
+}
+
+/// argConds returns the analyzed conds of the node referenced by `arg`
+/// relative to the instruction at index `i`.
+fn argConds(infos: []const NodeInfo, i: usize, arg: u32) ![]const Cond {
+    return infos[try rel(i, arg)].conds;
+}
+
+/// argKnownAt returns the analyzed known-at of the node referenced by
+/// `arg` relative to the instruction at index `i`.
+fn argKnownAt(infos: []const NodeInfo, i: usize, arg: u32) KnownAt {
+    return infos[i - 1 - arg].known_at;
+}
+
+/// argEffects returns the analyzed effects of the node referenced by
+/// `arg` relative to the instruction at index `i`.
+fn argEffects(infos: []const NodeInfo, i: usize, arg: u32) ![]const u32 {
+    return infos[try rel(i, arg)].effects;
+}
+
+/// mergeEffects returns the sorted, deduplicated union of `lists` and
+/// the fresh index `extra`. Mirroring mergeConds, when one of `lists`
+/// already contains every index of the union, its slice is returned
+/// as-is (shared with the input node) and nothing is allocated. `extra`
+/// is a stack temporary, so it is merged in but never returned as a
+/// result slice.
+fn mergeEffects(a: std.mem.Allocator, lists: []const []const u32, extra: ?u32) ![]const u32 {
+    // Fast path: find a persistent operand list that already covers
+    // everything and reuse it without allocating.
+    outer: for (lists) |candidate| {
+        for (lists) |l| {
+            for (l) |v| {
+                if (!containsEffect(candidate, v)) continue :outer;
+            }
+        }
+        if (extra) |v| {
+            if (!containsEffect(candidate, v)) continue :outer;
+        }
+        return candidate;
+    }
+    var count: usize = if (extra != null) 1 else 0;
+    for (lists) |l| count += l.len;
+    if (count == 0) return &[_]u32{};
+    const out = try a.alloc(u32, count);
+    var n: usize = 0;
+    for (lists) |l| {
+        @memcpy(out[n..][0..l.len], l);
+        n += l.len;
+    }
+    if (extra) |v| {
+        out[n] = v;
+        n += 1;
+    }
+    std.mem.sort(u32, out[0..n], {}, std.sort.asc(u32));
+    var m: usize = 1;
+    for (out[1..n]) |v| {
+        if (out[m - 1] == v) continue;
+        out[m] = v;
+        m += 1;
+    }
+    return out[0..m];
+}
+
+/// containsEffect binary-searches a sorted, deduplicated u32 list.
+fn containsEffect(sorted: []const u32, v: u32) bool {
+    var lo: usize = 0;
+    var hi: usize = sorted.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (sorted[mid] == v) return true;
+        if (sorted[mid] < v) lo = mid + 1 else hi = mid;
+    }
+    return false;
+}
+
+/// uniteConds computes the conditions of `unite(a, b)`: exactly one of
+/// the two is defined, so a condition pair (c, !c) that gates the two
+/// sides cancels. Every cond common to both lists (same node, same
+/// polarity) still applies to both inputs and is kept; a cond present
+/// only in `xs` (its negation gates `ys`) is dropped. The result is the
+/// intersection of the two lists, sorted and deduplicated.
+fn uniteConds(a: std.mem.Allocator, xs: []const Cond, ys: []const Cond) ![]const Cond {
+    const count: usize = @min(xs.len, ys.len);
+    if (count == 0) return &[_]Cond{};
+    const out = try a.alloc(Cond, count);
+    var n: usize = 0;
+    // Both lists are sorted; a merge-walk collects the intersection.
+    var ix: usize = 0;
+    var iy: usize = 0;
+    while (ix < xs.len and iy < ys.len) {
+        const cx = xs[ix];
+        const cy = ys[iy];
+        const vx: u32 = @bitCast(cx);
+        const vy: u32 = @bitCast(cy);
+        if (vx < vy) {
+            ix += 1;
+        } else if (vy < vx) {
+            iy += 1;
+        } else {
+            out[n] = cx;
+            n += 1;
+            ix += 1;
+            iy += 1;
+        }
+    }
+    if (n == 0) return &[_]Cond{};
+    return out[0..n];
+}
+
+/// mergeConds returns the sorted, deduplicated union of `lists` and the
+/// fresh cond `extra`. When one of `lists` already contains every cond of
+/// the union, its slice is returned as-is (shared with the input node) and
+/// nothing is allocated. `extra` is a stack temporary, so it is merged in
+/// but never returned as a result slice.
+fn mergeConds(a: std.mem.Allocator, lists: []const []const Cond, extra: ?Cond) ![]const Cond {
+    // Fast path: find a persistent operand list that already covers
+    // everything and reuse it without allocating.
+    outer: for (lists) |candidate| {
+        for (lists) |l| {
+            for (l) |c| {
+                if (!containsCond(candidate, c)) continue :outer;
+            }
+        }
+        if (extra) |c| {
+            if (!containsCond(candidate, c)) continue :outer;
+        }
+        return candidate;
+    }
+    var count: usize = if (extra != null) 1 else 0;
+    for (lists) |l| count += l.len;
+    if (count == 0) return &[_]Cond{};
+    const out = try a.alloc(Cond, count);
+    var n: usize = 0;
+    for (lists) |l| {
+        @memcpy(out[n..][0..l.len], l);
+        n += l.len;
+    }
+    if (extra) |c| {
+        out[n] = c;
+        n += 1;
+    }
+    std.mem.sort(Cond, out[0..n], {}, condLess);
+    var m: usize = 1;
+    for (out[1..n]) |c| {
+        if (@as(u32, @bitCast(out[m - 1])) == @as(u32, @bitCast(c))) continue;
+        out[m] = c;
+        m += 1;
+    }
+    return out[0..m];
+}
+
+/// containsCond binary-searches a sorted, deduplicated cond list.
+fn containsCond(sorted: []const Cond, c: Cond) bool {
+    const key: u32 = @bitCast(c);
+    var lo: usize = 0;
+    var hi: usize = sorted.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const v: u32 = @bitCast(sorted[mid]);
+        if (v == key) return true;
+        if (v < key) lo = mid + 1 else hi = mid;
+    }
+    return false;
+}
+
+/// condLess orders conds by node index, then by negated, so duplicates
+/// are adjacent and lists are canonically sorted.
+fn condLess(_: void, x: Cond, y: Cond) bool {
+    return @as(u32, @bitCast(x)) < @as(u32, @bitCast(y));
+}
+
+/// anyTypeOf derives the AnyType descriptor of an already-analyzed type,
+/// posting its payload to `rw` so the descriptor stays readable.
+fn anyTypeOf(io: std.Io, rw: stores.RW, dt: myc.DynType) !myc.AnyType {
+    return myc.AnyType.initDyn(io, rw.wo(), dt);
+}
+
+/// bitElem returns the AnyType descriptor of Bit.
+fn bitElem(io: std.Io, rw: stores.RW) !myc.AnyType {
+    return anyTypeOf(io, rw, .{ .bit = .{} });
+}
+
+/// loadType loads the DynType named by a descriptor. The returned type
+/// borrows from an arena seeded by `a` that is intentionally never
+/// deinitialized, so it stays valid for the caller's analysis lifetime.
+fn loadType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, at: myc.AnyType) !myc.DynType {
+    const mt = try myc.ManagedType.init(io, a, rw.ro(), at);
+    return mt.x;
+}
+
+/// uncraftListType builds the canonical UNCRAFT result for a List[T]:
+/// Product[Ref[Array[T, maxInt(u32)]], B32] — a ref to the list's backing
+/// array, followed by its 32-bit length.
+fn uncraftListType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, elem: myc.AnyType) !myc.DynType {
+    const arr = try anyTypeOf(io, rw, .{ .array = .{ .elem = elem, .len = std.math.maxInt(u32) } });
+    const ref = try anyTypeOf(io, rw, .{ .ref = .{ .elem = arr } });
+    const len = try anyTypeOf(io, rw, .{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } });
+    // Product fields are align(1) AnyType values.
+    const fields = try a.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    fields[0] = ref;
+    fields[1] = len;
+    return .{ .product = fields };
+}
+
+/// StaticIndex is a statically-known constant index: its numeric value and
+/// the number of bits it occupies.
+const StaticIndex = struct {
+    value: u32,
+    bits: u8,
+};
+
+/// constIndex returns the integer value of a node that is a static constant
+/// index, or null when it is not: a single I0 literal (BITARRAY_LITERAL,
+/// SIZE_LITERAL, ZERO/ONE), the DATA constant (its value bytes read as a
+/// u32), or the least-significant-first CONCAT chain of 4-bit literals that
+/// Builder.indexConst emits, following IDENTITY aliases.
+fn constIndex(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, abs: usize) ?u32 {
+    const idx = constIndexBits(io, rw, data, prog, abs) orelse return null;
+    return idx.value;
+}
+
+fn constIndexBits(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, abs: usize) ?StaticIndex {
+    const ix = prog[abs];
+    return switch (ix) {
+        .i0 => |inst| switch (inst.class) {
+            .SPECIAL => switch (inst.payload.special) {
+                .ZERO => .{ .value = 0, .bits = 1 },
+                .ONE => .{ .value = 1, .bits = 1 },
+                // The program data's value bytes read as the u32 constant
+                // at bit 0 (mirroring mvm's own static-index folding).
+                .DATA => blk: {
+                    if (data.ref.cid == 0) break :blk null;
+                    var buf: [4]u8 = .{ 0, 0, 0, 0 };
+                    _ = rw.ro().get(io, data.ref.cid, &buf) catch break :blk null;
+                    break :blk .{ .value = std.mem.readInt(u32, &buf, .little), .bits = 32 };
+                },
+                else => null,
+            },
+            .BITARRAY_LITERAL => .{
+                .value = myc.bitArrayData(inst.payload.bitarray),
+                .bits = myc.bitArrayLen(inst.payload.bitarray),
+            },
+            .SIZE_LITERAL => .{ .value = inst.payload.size_literal, .bits = 32 },
+            _ => null,
+        },
+        .i1 => |inst| switch (inst.op) {
+            .IDENTITY => constIndexBits(io, rw, data, prog, abs - 1 - inst.arg0),
+            else => null,
+        },
+        .i2 => |inst| switch (inst.op) {
+            .CONCAT => blk: {
+                const lo = constIndexBits(io, rw, data, prog, abs - 1 - inst.arg0) orelse break :blk null;
+                const hi = constIndexBits(io, rw, data, prog, abs - 1 - inst.arg1) orelse break :blk null;
+                if (lo.bits + hi.bits > 32) break :blk null;
+                break :blk .{
+                    .value = lo.value | (hi.value << @intCast(lo.bits)),
+                    .bits = lo.bits + hi.bits,
+                };
+            },
+            else => null,
+        },
+        else => null,
+    };
+}
