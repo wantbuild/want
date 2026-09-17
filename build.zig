@@ -11,11 +11,53 @@ pub fn build(b: *std.Build) void {
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
 
+    // raylib_display selects raylib's Linux display backend. The default is
+    // `wayland` (no X11); `x11` and `both` opt into X11, and `headless` builds
+    // raylib's memory platform (a software framebuffer with no display or GL
+    // system libraries), which is what a container without a Wayland/X11 stack
+    // uses to compile the UI.
+    const raylib_display = b.option(
+        []const u8,
+        "raylib_display",
+        "raylib display backend: wayland (default), x11, both, headless",
+    ) orelse "wayland";
+
     // BEGIN outside dependencies
-    const raylib_dep = b.dependency("raylib_zig", .{
-        .target = target,
-        .optimize = optimize,
-    });
+    const raylib_dep = blk: {
+        if (std.mem.eql(u8, raylib_display, "wayland")) {
+            break :blk b.dependency("raylib_zig", .{
+                .target = target,
+                .optimize = optimize,
+                .linux_display_backend = .Wayland,
+            });
+        }
+        if (std.mem.eql(u8, raylib_display, "x11")) {
+            break :blk b.dependency("raylib_zig", .{
+                .target = target,
+                .optimize = optimize,
+                .linux_display_backend = .X11,
+            });
+        }
+        if (std.mem.eql(u8, raylib_display, "both")) {
+            break :blk b.dependency("raylib_zig", .{
+                .target = target,
+                .optimize = optimize,
+                .linux_display_backend = .Both,
+            });
+        }
+        if (std.mem.eql(u8, raylib_display, "headless") or std.mem.eql(u8, raylib_display, "memory")) {
+            break :blk b.dependency("raylib_zig", .{
+                .target = target,
+                .optimize = optimize,
+                .platform = .memory,
+                // rlsw.h (the memory platform's software renderer) self-includes
+                // via `#include __FILE__` and re-typedefs; compile it as C11
+                // with the build root on the include path.
+                .config = "-std=c11 -I.",
+            });
+        }
+        std.debug.panic("unknown -Draylib_display={s}; expected wayland, x11, both, or headless", .{raylib_display});
+    };
     const raylib_module = raylib_dep.module("raylib");
     const raylib_artifact = raylib_dep.artifact("raylib");
     const ordered_dep = b.dependency("ordered", .{});
@@ -398,8 +440,10 @@ pub fn build(b: *std.Build) void {
                 .{ .name = "zigcelium", .module = zigcelium_mod },
                 .{ .name = "wantfs", .module = wantfs_mod },
                 .{ .name = "spore", .module = spore_mod },
+                .{ .name = "myccanon", .module = myccanon_mod },
                 .{ .name = "stdlib", .module = want_stdlib_mod },
                 .{ .name = "want", .module = want_mod },
+                .{ .name = "mvm", .module = mvm_mod },
                 .{ .name = "zwasm", .module = zwasm_module },
             },
         }),

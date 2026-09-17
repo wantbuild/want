@@ -152,6 +152,13 @@ pub const Type = union(enum) {
                 defer elem_ty.deinit();
                 break :blk try elem_ty.x.containsRefs(io, alloc, s);
             },
+            // A Distinct stores its base value inline, so it references
+            // whatever the base references.
+            .distinct => |d| blk: {
+                var base_ty = try ManType.init(io, alloc, s, d.base);
+                defer base_ty.deinit();
+                break :blk try base_ty.x.containsRefs(io, alloc, s);
+            },
             else => false,
         };
     }
@@ -368,6 +375,13 @@ pub const Value = struct {
             .product => |elems| try Value.syncProduct(io, alloc, src, dst, elems, value),
             .any_value => try Value.syncAnyValue(io, alloc, src, dst, value),
             .any_type => try Value.syncAnyType(io, alloc, src, dst, value),
+            // A Distinct's bits are exactly its base's bits; sync through the
+            // base type so referenced blobs are copied.
+            .distinct => |d| {
+                var base_ty = try ManType.init(io, alloc, src, d.base);
+                defer base_ty.deinit();
+                try Value.syncPayload(io, alloc, src, dst, base_ty.x, value);
+            },
             .lazy, .proc, .any_prog => {
                 const tight = comptime (@bitSizeOf(values.AnyProg) + 7) / 8;
                 var x: values.AnyProg = std.mem.zeroes(values.AnyProg);

@@ -236,7 +236,7 @@ fn appFailure(jc: *sys.JobCtx, err: anyerror, diags: *spore.Diagnostics) !myc.An
         .message = try zigcelium.marshal([]const u8, io, wo, message),
         .trace = try zigcelium.marshal([]const u8, io, wo, ""),
     };
-    return try zigcelium.makeAnyValue(Failure, io, wo, f);
+    return try exec_root.task_marshaller.makeAnyValue(Failure, io, wo, f);
 }
 
 // compileOp builds the module at `t.path` and returns it. It does not write
@@ -256,7 +256,7 @@ fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
-    return .{ .ok = try zigcelium.makeAnyValue(spore.Module, io, wo, b.mod) };
+    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) };
 }
 
 // buildTestOp compiles the package at `t.path` including its `_test.sp`
@@ -272,7 +272,7 @@ fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
-    return .{ .ok = try zigcelium.makeAnyValue(spore.Module, io, wo, b.mod) };
+    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) };
 }
 
 /// TestSpawner is the per-test concurrency hook passed to
@@ -354,7 +354,7 @@ fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const compile_res = try compile_job.await();
 
     const mod = switch (compile_res) {
-        .ok => |v| try zigcelium.unwrapAnyValue(spore.Module, io, alloc, ro, v),
+        .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v),
         .err => return compile_res,
     };
 
@@ -366,7 +366,7 @@ fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
         .wait = testWait,
     };
     const result = try spore.test_runner.runTests(alloc, io, ro, wo, mod, runner);
-    return .{ .ok = try zigcelium.makeAnyValue(spore.test_runner.RunResult, io, wo, result) };
+    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.RunResult, io, wo, result) };
 }
 
 /// ModuleRun bundles a module's path (fully prefixed) with the id of its
@@ -426,7 +426,7 @@ fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result
         groups[i] = switch (res) {
             .ok => |v| .{
                 .module = module,
-                .results = try zigcelium.unwrapAnyValue(spore.test_runner.RunResult, io, alloc, ro, v),
+                .results = try exec_root.task_marshaller.unwrapAnyValue(spore.test_runner.RunResult, io, alloc, ro, v),
             },
             .err => |e| .{
                 .module = module,
@@ -435,7 +435,7 @@ fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result
         };
     }
     const all = try zigcelium.marshal([]spore.test_runner.ModuleResults, io, wo, groups);
-    return .{ .ok = try zigcelium.makeAnyValue(spore.test_runner.AllResults, io, wo, all) };
+    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.AllResults, io, wo, all) };
 }
 
 /// collectTestModulePaths walks each source root and returns the prefixed
@@ -513,7 +513,7 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: Task) !sys.Result {
     const compile_res = try compile_job.await();
 
     const mod = switch (compile_res) {
-        .ok => |v| try zigcelium.unwrapAnyValue(spore.Module, io, alloc, ro, v),
+        .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v),
         .err => return compile_res,
     };
     const init = try mod.main(io, alloc, ro);
@@ -842,7 +842,7 @@ test "spore.compile surfaces diagnostics in the failure value" {
         .ok => return error.Unexpected,
         .err => |v| v,
     };
-    const fail = try zigcelium.unwrapAnyValue(PlainFailure, std.testing.io, std.testing.allocator, rw.ro(), err_val);
+    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, std.testing.io, std.testing.allocator, rw.ro(), err_val);
     defer {
         std.testing.allocator.free(fail.code);
         std.testing.allocator.free(fail.message);
@@ -909,7 +909,7 @@ test "spore.compile returns a marshalled Module" {
         .err => return error.Unexpected,
     };
 
-    const mod = try zigcelium.unwrapAnyValue(spore.Module, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const mod = try exec_root.task_marshaller.unwrapAnyValue(spore.Module, std.testing.io, std.testing.allocator, rw.ro(), got);
     _ = try mod.main(std.testing.io, std.testing.allocator, rw.ro());
 }
 

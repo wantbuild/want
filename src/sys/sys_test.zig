@@ -107,7 +107,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
 
     // The result should carry the payload's exit code. With the /dev mount,
     // the payload should succeed (exit 0).
-    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
     try std.testing.expectEqual(@as(usize, 0), cspawn_result.outputs.len);
 }
@@ -171,7 +171,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
         .err => return error.Unexpected,
     };
 
-    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
@@ -226,7 +226,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
         .err => return error.Unexpected,
     };
 
-    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     defer std.testing.allocator.free(cspawn_result.outputs);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
     try std.testing.expectEqual(@as(usize, 1), cspawn_result.outputs.len);
@@ -295,7 +295,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
         .err => return error.Unexpected,
     };
 
-    const cspawn_result = try zmyc.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 

@@ -109,6 +109,12 @@ pub const CompileError = ParseError || error{
     /// UnionTooManyCases is raised when a TaggedUnion declares more than 255
     /// cases (the SumInfo index is a single byte).
     UnionTooManyCases,
+    /// UnknownEnumValue is raised when a symbol in an Enum-typed position does
+    /// not name one of the enum's allowed values.
+    UnknownEnumValue,
+    /// NotAnEnum is raised when a value is compiled as an enum but the expected
+    /// type is not an Enum.
+    NotAnEnum,
     /// ListSetUnsupported is raised when call-syntax assignment `(l i v)` is
     /// used on a List: lists are immutable refs with no set lowering, so
     /// only arrays support slot assignment.
@@ -199,6 +205,9 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.UnionUnknownCase => "a tagged union literal names an undeclared case",
         error.UnionWidthUnknown => "tagged union cases must have statically-known widths",
         error.UnionTooManyCases => "a tagged union can have at most 255 cases",
+        error.UnknownEnumValue => "not an allowed enum value",
+        error.NotAnEnum => "expected an enum",
+        error.InvalidTypeExpr => "invalid type expression",
         error.ListSetUnsupported => "lists support only access; slot assignment is array-only",
         error.ListExpectedArray => "list expects an array literal",
         error.NoFieldNames => "type has no field names",

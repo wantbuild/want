@@ -550,13 +550,13 @@ fn rootFromEntries(alloc: std.mem.Allocator, io: std.Io, entries: []const wantfs
         break :blk wantfs.MKey{
             .append = try zigcelium.marshal([]const u8, io, wo, k.path),
             .backup = 0,
-            ._ = 0,
+            .padding = 0,
             .end_at_delta = @intCast(k.end_at),
         };
     } else wantfs.MKey{
         .append = try zigcelium.marshal([]const u8, io, wo, ""),
         .backup = 0,
-        ._ = 0,
+        .padding = 0,
         .end_at_delta = 0,
     };
 

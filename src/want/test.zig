@@ -7,6 +7,8 @@ const wantfs = @import("wantfs");
 const spore = @import("spore");
 const want = @import("want");
 const want_stdlib = @import("stdlib");
+const myccanon = @import("myccanon");
+const mvm_root = @import("mvm");
 
 const mvm = sys_mod.exec.mvm;
 
@@ -113,6 +115,148 @@ test "want stdlib packages compile cleanly" {
     }
 }
 
+/// resolveStdlibType compiles `pkg` against the want stdlib and returns the
+/// AnyType descriptor bound to `name`.
+fn resolveStdlibType(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, pkg: []const u8, name: []const u8) !myc.AnyType {
+    const want_src = want.StdLib.source();
+    var builder = spore.Builder.init(alloc, &.{want_src});
+    defer builder.deinit();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+    const mod = try builder.build(io, ro, wo, pkg, &diags);
+    const av = (try myccanon.nsGet(io, alloc, ro, mod.ns, name)) orelse return error.NoSuchType;
+    return try myc.load(myc.AnyType, io, ro, .{ .cid = av.ref.cid });
+}
+
+fn expectSameAnyType(a: myc.AnyType, b: myc.AnyType) !void {
+    try std.testing.expectEqual(a.type2, b.type2);
+    try std.testing.expectEqual(a.ref.cid, b.ref.cid);
+}
+
+test "want stdlib Struct/TaggedUnion types match the annotated host types" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const io = std.testing.io;
+    const ro = store.ro();
+    const wo = store.wo();
+
+    // Every executor boundary now annotates all nested structs/unions, so the
+    // spore stdlib must declare the same shapes or the host's unwrapAnyValue
+    // (which compares content-addressed descriptors) would reject them.
+
+    // wantfs.Root, reached as a task input (linux.cspawn Init.memfd) and as a
+    // result (download.*, want.pick, wasm.run).
+    const fs_at = try resolveStdlibType(io, alloc, ro, wo, "build", "FS");
+    const host_fs = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(wantfs.Root),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(fs_at, host_fs);
+
+    // linux.cspawn's CSpawnTask, including its nested Init/Mount/MountSrc/
+    // Input/Output Structs and TaggedUnions.
+    const cspec_at = try resolveStdlibType(io, alloc, ro, wo, "linux", "CSpec");
+    const host_cspec = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.linux.CSpawnTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(cspec_at, host_cspec);
+
+    // linux.cspawn's CSpawnResult, the result spore reads back from a run.
+    const csresult_at = try resolveStdlibType(io, alloc, ro, wo, "linux", "CSpawnResult");
+    const host_csresult = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.linux.CSpawnResult),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(csresult_at, host_csresult);
+
+    // download.ArchiveFormat, an Enum Distinct over a 1-bit base.
+    const arch_at = try resolveStdlibType(io, alloc, ro, wo, "build", "ArchiveFormat");
+    const host_arch = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.ArchiveFormat),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(arch_at, host_arch);
+
+    // download.TreeTask now carries the ArchiveFormat enum.
+    const tree_at = try resolveStdlibType(io, alloc, ro, wo, "build", "TreeTask");
+    const host_tree = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.TreeTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(tree_at, host_tree);
+}
+
+test "want stdlib ctxPort extracts the Maybe payload" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const io = std.testing.io;
+    const ro = store.ro();
+    const wo = store.wo();
+
+    // A program that reaches through the want stdlib's build.ctxPort, the
+    // helper that pulls a port out of the build context's Maybe-wrapped
+    // namespace entries. Regression: ctxPort read field 0, which stopped being
+    // the payload when `Maybe` became (TaggedUnion {nothing, just}); the
+    // program then unwrapped a zero-width value and the VM rejected it.
+    const src =
+        \\(#import "build")
+        \\(#main \{ctx : build.Ctx} (#Port Empty Empty) { (build.ctxPort ctx "stdout") })
+    ;
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try json.writer.writeAll("{");
+    try std.json.Stringify.value("app.sp", .{}, &json.writer);
+    try json.writer.writeByte(':');
+    try std.json.Stringify.value(src, .{}, &json.writer);
+    try json.writer.writeByte('}');
+    const app = spore.JSONSource.init(try json.toOwnedSlice());
+
+    const want_src = want.StdLib.source();
+    var builder = spore.Builder.init(alloc, &.{ app.source(), want_src });
+    defer builder.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+    const mod = try builder.build(io, ro, wo, "app.sp", &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const entry = try mod.main(io, alloc, ro);
+
+    // A context ns whose `stdout` entry wraps a Port token, the shape
+    // assembleCtx builds: a Maybe.just of the AnyValue-wrapped Port.
+    const Port = myc.Port(void, void);
+    const port = Port{ .token = 0x5A5A };
+    var entries = [_]mvm.NSEntry{.{
+        .key = try myc.String.init(io, wo, "stdout"),
+        .value = try myc.AnyValue.init(Port, io, wo, port),
+    }};
+    const ns = try zigcelium.marshal([]mvm.NSEntry, io, wo, entries[0..]);
+    const input = try zigcelium.makeAnyValue(mvm.NS, io, wo, ns);
+
+    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = entry.ref.cid });
+    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+    const result = try mvm_root.doApply(myc.AnyValue, myc.AnyValue, io, alloc, ro, wo, proc, input);
+
+    const want_port = try myc.AnyValue.init(Port, io, wo, port);
+    try std.testing.expectEqual(want_port._type.type2.code, result._type.type2.code);
+    try std.testing.expectEqual(want_port._type.ref.cid, result._type.ref.cid);
+    try std.testing.expectEqual(want_port.ref.cid, result.ref.cid);
+}
+
 test "assembleCtx interns the well-known build-context ports" {
     const alloc = std.testing.allocator;
 
@@ -188,7 +332,7 @@ test "want-init runs on the wasm executor and logs top-level directories" {
     try writer.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
     const root = try writer.flush(io);
 
-    const root_val = try zigcelium.makeAnyValue(wantfs.Root, std.testing.io, wo, root);
+    const root_val = try sys_mod.exec.task_marshaller.makeAnyValue(wantfs.Root, std.testing.io, wo, root);
     const exec_task = wasm.Task{
         .wasm_binary = wasm_bytes,
         .input = root_val,
@@ -207,7 +351,7 @@ test "want-init runs on the wasm executor and logs top-level directories" {
     const res = try job.await();
     switch (res) {
         .ok => |val| {
-            const out_root = try zigcelium.unwrapAnyValue(wantfs.Root, std.testing.io, alloc, mem_store.ro(), val);
+            const out_root = try sys_mod.exec.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, alloc, mem_store.ro(), val);
             try std.testing.expectEqual(root.idx.item_count, out_root.idx.item_count);
         },
         .err => return error.JobFailed,

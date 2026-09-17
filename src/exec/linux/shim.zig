@@ -311,7 +311,10 @@ fn seedSeededMounts(io: std.Io, mounts: []const config.MountConfig) !void {
                     try copyTreeFromFd(@intCast(fd), "/");
                 } else {
                     try std.Io.Dir.cwd().createDirPath(io, mc.dst);
-                    try mountRaw("tmpfs", mc.dst, "tmpfs", 0, "size=100m,mode=755");
+                    // Seeded mounts can carry whole toolchains (e.g. a Zig
+                    // distribution mounted beside a Debian root), so size the
+                    // tmpfs for an unpacked tree rather than a small seed.
+                    try mountRaw("tmpfs", mc.dst, "tmpfs", 0, "size=1g,mode=755");
                     try copyTreeFromFd(@intCast(fd), mc.dst);
                 }
                 // The donor directory's contents have been copied; close it so

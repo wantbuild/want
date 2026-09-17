@@ -73,7 +73,7 @@ pub const Executor = struct {
     /// re-posted); only the entry paths are re-encoded.
     pub fn execPick(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
         const root = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
-        return .{ .ok = try zigcelium.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
     }
 };
 

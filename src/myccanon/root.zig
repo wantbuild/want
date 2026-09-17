@@ -134,3 +134,136 @@ pub fn freeTypeInfo(alloc: std.mem.Allocator, info: TypeInfo) void {
     for (info.fields) |f| alloc.free(f.name);
     alloc.free(info.fields);
 }
+
+/// enum_max_width is the widest enum base the annotation supports: enum values
+/// are stored and returned as u32, so a base wider than 32 bits is not
+/// representable.
+pub const enum_max_width = 32;
+
+/// EnumBase is the base value type of an n-bit enum: mycelium's
+/// `Array[Bit, n]` (an n-bit unsigned integer, `Bit` when n == 1).
+pub fn EnumBase(comptime n: comptime_int) type {
+    return myc.Array(myc.Bit, n);
+}
+
+/// EnumValue is one allowed value of an Enum: its name and its base value.
+/// `Base` is the enum's true base type (`EnumBase(n)`), so this marshals to
+/// `(Product String Array[Bit, n])`.
+pub fn EnumValue(comptime Base: type) type {
+    return struct {
+        /// is_enum_machinery marks this type as part of an Enum mark; zigcelium
+        /// never annotates it.
+        pub const is_enum_machinery = true;
+
+        name: []const u8,
+        value: Base,
+    };
+}
+
+/// EnumInfo is used to annotate an `Array[Bit, n]` to create an Enum. Its
+/// values list each allowed name and base value.
+pub fn EnumInfo(comptime Base: type) type {
+    return struct {
+        pub const is_enum_machinery = true;
+
+        values: []const EnumValue(Base),
+
+        /// valueFor returns the value named `name`, or null when no value
+        /// matches.
+        pub fn valueFor(self: @This(), name: []const u8) ?Base {
+            for (self.values) |v| {
+                if (std.mem.eql(u8, v.name, name)) return v.value;
+            }
+            return null;
+        }
+    };
+}
+
+/// annotatedEnumType produces a DistinctType that represents an enum. `Base`
+/// is the enum's true base value type (`EnumBase(n)`) and `base` is its
+/// AnyType descriptor.
+pub fn annotatedEnumType(comptime Base: type, io: std.Io, s: stores.WO, info: EnumInfo(Base), base: myc.AnyType) !myc.DistinctType {
+    const MT = zmyc.typeOfMarshal(EnumInfo(Base));
+    const infom = try zmyc.marshal(EnumInfo(Base), io, s, info);
+    const mark = try myc.AnyValue.init(MT, io, s, infom);
+    return .{ .base = base, .mark = mark };
+}
+
+/// enumWidth returns the bit width of a Distinct base that is an Array of
+/// Bits (or the leaf Bit), or null when `base` is not enum-shaped.
+fn enumWidth(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, base: myc.AnyType) !?u32 {
+    if (base.type2.code == .BIT) return 1;
+    if (base.type2.code != .ARRAY) return null;
+    var ht = try myc.ManagedType.init(io, alloc, ro, base);
+    defer ht.deinit();
+    return switch (ht.x) {
+        .array => |a| @intCast(a.len),
+        else => null,
+    };
+}
+
+/// isEnum reports whether `x` is an Enum: a Distinct whose base is
+/// `Array[Bit, n]` and whose mark carries an `EnumInfo(EnumBase(n))`.
+pub fn isEnum(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, x: myc.DistinctType) !bool {
+    const n = (try enumWidth(io, alloc, ro, x.base)) orelse return false;
+    if (n > enum_max_width) return false;
+    inline for (0..enum_max_width + 1) |k| {
+        if (n == k) {
+            const MT = zmyc.typeOfMarshal(EnumInfo(EnumBase(k)));
+            const want = try zmyc.deriveAnyType(MT, io, stores.Null.wo());
+            return x.mark._type == want;
+        }
+    }
+    return false;
+}
+
+/// EnumValueRaw is the normalized form `getEnumInfo` returns: the variant name
+/// and its numeric base value.
+pub const EnumValueRaw = struct {
+    name: []const u8,
+    value: u32,
+};
+
+/// EnumInfoRaw is the normalized form of an Enum's mark.
+pub const EnumInfoRaw = struct {
+    width: u32,
+    values: []const EnumValueRaw,
+};
+
+/// getEnumInfo unmarshals the EnumInfo carried by an Enum Distinct's mark into
+/// its normalized form, or error.WrongTypeForEnumInfo when `dt` is not an Enum
+/// mark.
+pub fn getEnumInfo(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, dt: myc.DistinctType) !EnumInfoRaw {
+    const n = (try enumWidth(io, alloc, ro, dt.base)) orelse return error.WrongTypeForEnumInfo;
+    if (n > enum_max_width) return error.WrongTypeForEnumInfo;
+    inline for (0..enum_max_width + 1) |k| {
+        if (n == k) {
+            return getEnumInfoN(k, io, alloc, ro, dt);
+        }
+    }
+    return error.WrongTypeForEnumInfo;
+}
+
+fn getEnumInfoN(comptime n: comptime_int, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, dt: myc.DistinctType) !EnumInfoRaw {
+    const Base = EnumBase(n);
+    const MT = zmyc.typeOfMarshal(EnumInfo(Base));
+    const canon = try zmyc.deriveAnyType(MT, io, stores.Null.wo());
+    if (dt.mark._type != canon) return error.WrongTypeForEnumInfo;
+    const raw = try myc.load(MT, io, ro, .{ .cid = dt.mark.ref.cid });
+    const info = try zmyc.unmarshal(EnumInfo(Base), alloc, io, ro, raw);
+    defer alloc.free(info.values);
+    defer for (info.values) |v| alloc.free(v.name);
+    const out = try alloc.alloc(EnumValueRaw, info.values.len);
+    errdefer alloc.free(out);
+    for (info.values, 0..) |v, i| {
+        out[i] = .{ .name = try alloc.dupe(u8, v.name), .value = @intCast(v.value) };
+    }
+    return .{ .width = n, .values = out };
+}
+
+/// freeEnumInfo frees an EnumInfoRaw returned by getEnumInfo. It must be
+/// called with the same allocator.
+pub fn freeEnumInfo(alloc: std.mem.Allocator, info: EnumInfoRaw) void {
+    for (info.values) |v| alloc.free(v.name);
+    alloc.free(info.values);
+}

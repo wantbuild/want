@@ -229,7 +229,7 @@ pub const Executor = struct {
             .exit_code = exit_code,
             .outputs = outputs.items,
         };
-        return .{ .ok = try zigcelium.makeAnyValue(CSpawnResult, io, wo, result) };
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(CSpawnResult, io, wo, result) };
     }
 };
 

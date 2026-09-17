@@ -208,7 +208,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         .err => return error.Unexpected,
     };
 
-    const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
     const content = try wantfs.readFileAlloc(std.testing.io, std.testing.allocator, rw.ro(), root, "");
     defer std.testing.allocator.free(content);
 
@@ -294,7 +294,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .err => return error.Unexpected,
         };
 
-        const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+        const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
 
         // The archive must have been expanded into a multi-file tree, not a
         // single flat blob.
@@ -344,7 +344,7 @@ test "download.oci_image pulls a container image from a mock registry" {
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    const root = try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
 
     // The pull must have produced a valid OCI image layout.
     var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), root);

@@ -15,20 +15,11 @@ pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
 
 /// task_marshaller is the single Marshaller used to marshal and unmarshal
-/// every executor's Task input. Its `annotated_types` list makes each task
-/// input's top-level struct/union a myccanon Struct/TaggedUnion, so a spore
-/// program can address the task's fields by name. The sys.Task envelope
-/// itself stays a plain Product.
-pub const task_marshaller: zigcelium.Marshaller = .{ .annotated_types = &.{
-    linux.CSpawnTask,
-    wasm.Task,
-    mvm.ApplyTask,
-    spore.Task,
-    download.FileTask,
-    download.TreeTask,
-    download.OCIImageTask,
-    want_exec.PickTask,
-} };
+/// every executor's task input and result. `annotate_all` makes every Zig
+/// struct/union a myccanon Struct/TaggedUnion, recursively, so a spore program
+/// can address any nested field by name. The sys.Task envelope itself is a
+/// plain Product and is marshalled with the default (plain) Marshaller.
+pub const task_marshaller: zigcelium.Marshaller = .{ .annotate_all = true };
 
 const Linux = linux;
 const Wasm = wasm;
@@ -176,7 +167,7 @@ fn appFailure(jc: *sys.JobCtx, err: anyerror) !myc.AnyValue {
         .message = try zigcelium.marshal([]const u8, io, wo, ""),
         .trace = try zigcelium.marshal([]const u8, io, wo, ""),
     };
-    return try zigcelium.makeAnyValue(Failure, io, wo, f);
+    return try task_marshaller.makeAnyValue(Failure, io, wo, f);
 }
 
 // catchSystemError inspects a sub-executor result: system errors are rethrown,

@@ -120,7 +120,7 @@ fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root,
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    return try zmyc.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, ro, got);
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, ro, got);
 }
 
 test "want.pick shifts a file to the root" {

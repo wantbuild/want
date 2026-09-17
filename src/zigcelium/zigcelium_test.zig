@@ -11,6 +11,7 @@ const AnnotatedMarshaller: zigcelium.Marshaller = .{ .annotated_types = &.{
     StructWithUnion,
     Choice,
     StringOrInt,
+    MyEnum,
 } };
 
 const PackedPair = packed struct {
@@ -49,6 +50,8 @@ const MyEnum = enum(u4) {
     b = 5,
     c = 15,
 };
+
+const OneBitEnum = enum { zip, tar };
 
 const StructWithUnion = struct {
     x: Choice,
@@ -431,20 +434,54 @@ test "Marshaller annotated_types maps listed structs and tagged unions to Distin
         comptimeExpect(@hasDecl(AnnotatedMarshaller.typeOfMarshal(PlainStruct), "is_distinct"));
         comptimeExpect(@hasDecl(AnnotatedMarshaller.typeOfMarshal(Choice), "is_distinct"));
 
-        // Unlisted structs and unions stay plain.
+        // A listed enum becomes an Enum Distinct over its backing integer.
+        comptimeExpect(@hasDecl(AnnotatedMarshaller.typeOfMarshal(MyEnum), "is_distinct"));
+        comptimeExpectSameType(@field(AnnotatedMarshaller.typeOfMarshal(MyEnum), "base_elem"), u4);
+
+        // The optional sum itself is not a Distinct, but its listed payload is.
         comptimeExpect(!@hasDecl(AnnotatedMarshaller.typeOfMarshal(?PlainStruct), "is_distinct"));
+        comptimeExpect(@hasDecl(@field(AnnotatedMarshaller.typeOfMarshal(?PlainStruct), "fields")[1], "is_distinct"));
 
         // Scalars are unaffected.
         comptimeExpectSameType(AnnotatedMarshaller.typeOfMarshal(u8), u8);
         comptimeExpectSameType(AnnotatedMarshaller.typeOfMarshal(?u8), mycelium.Sum(&.{ void, u8 }));
 
-        // Annotation is top-level only: nested field types keep their plain
-        // Product/Sum mappings, so an annotated Struct's base Product matches
-        // the spore side's declared (plain) field types.
-        comptimeExpect(!@hasDecl(AnnotatedMarshaller.typeOfMarshal([]const PlainStruct).elem, "is_distinct"));
+        // Annotation is recursive: a listed type is annotated wherever it
+        // appears, including as a collection element or a nested field.
+        comptimeExpect(@hasDecl(AnnotatedMarshaller.typeOfMarshal([]const PlainStruct).elem, "is_distinct"));
         const AnnotatedStructWithUnion = AnnotatedMarshaller.typeOfMarshal(StructWithUnion);
         const base_fields = @field(AnnotatedStructWithUnion, "base_elem").fields;
-        comptimeExpect(!@hasDecl(base_fields[0], "is_distinct"));
+        comptimeExpect(@hasDecl(base_fields[0], "is_distinct"));
+    }
+}
+
+test "Marshaller annotate_all annotates every nested struct and tagged union" {
+    comptime {
+        const m: zigcelium.Marshaller = .{ .annotate_all = true };
+
+        // The top level and every nested field become Distincts.
+        comptimeExpect(@hasDecl(m.typeOfMarshal(PlainStruct), "is_distinct"));
+        const swu = m.typeOfMarshal(StructWithUnion);
+        const base_fields = @field(swu, "base_elem").fields;
+        comptimeExpect(@hasDecl(base_fields[0], "is_distinct"));
+
+        // Collection elements and optional payloads are annotated too.
+        comptimeExpect(@hasDecl(m.typeOfMarshal([]const PlainStruct).elem, "is_distinct"));
+        comptimeExpect(@hasDecl(@field(m.typeOfMarshal(?PlainStruct), "fields")[1], "is_distinct"));
+
+        // Mycelium value types and scalars are unaffected.
+        comptimeExpectSameType(m.typeOfMarshal([]const u8), mycelium.String);
+        comptimeExpectSameType(m.typeOfMarshal(u8), u8);
+
+        // The annotation machinery is never annotated.
+        comptimeExpect(!@hasDecl(m.typeOfMarshal(myccanon.TypeInfo), "is_distinct"));
+        comptimeExpect(!@hasDecl(m.typeOfMarshal(myccanon.FieldInfo), "is_distinct"));
+
+        // Enums are annotated too, over their backing integer base.
+        comptimeExpect(@hasDecl(m.typeOfMarshal(MyEnum), "is_distinct"));
+        comptimeExpectSameType(@field(m.typeOfMarshal(MyEnum), "base_elem"), u4);
+        comptimeExpect(!@hasDecl(m.typeOfMarshal(myccanon.EnumInfo(u4)), "is_distinct"));
+        comptimeExpect(!@hasDecl(m.typeOfMarshal(myccanon.EnumValue(u4)), "is_distinct"));
     }
 }
 
@@ -477,6 +514,9 @@ test "annotated struct and tagged union roundtrip" {
     try annotatedRoundtrip(Choice, .{ .small = 0x2A });
     try annotatedRoundtrip(Choice, .{ .pair = .{ .a = 0x44, .b = 0x7788 } });
     try annotatedRoundtrip(StringOrInt, .{ .text = "hello" });
+    try annotatedRoundtrip(MyEnum, .a);
+    try annotatedRoundtrip(MyEnum, .b);
+    try annotatedRoundtrip(MyEnum, .c);
     try annotatedRoundtrip([]const PlainStruct, &.{
         .{ .a = 1, .b = 2, .c = 3 },
         .{ .a = 4, .b = 5, .c = 6 },
@@ -523,4 +563,57 @@ test "annotated makeAnyValue produces myccanon Structs and TaggedUnions" {
     try std.testing.expectEqualStrings("small", infou.fields[0].name);
     try std.testing.expectEqualStrings("large", infou.fields[1].name);
     try std.testing.expectEqualStrings("pair", infou.fields[2].name);
+}
+
+test "annotated makeAnyValue produces a myccanon Enum with EnumInfo" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+
+    const av = try AnnotatedMarshaller.makeAnyValue(MyEnum, std.testing.io, mem.wo(), .b);
+    try std.testing.expectEqual(mycelium.TypeCode.DISTINCT, av._type.type2.code);
+
+    const d = try mycelium.load(mycelium.DistinctType, std.testing.io, mem.ro(), .{ .cid = av._type.ref.cid });
+    try std.testing.expect(try myccanon.isEnum(std.testing.io, allocator, mem.ro(), d));
+    try std.testing.expect(!try myccanon.isStruct(d));
+    try std.testing.expect(!try myccanon.isTaggedUnion(d));
+
+    const info = try myccanon.getEnumInfo(std.testing.io, allocator, mem.ro(), d);
+    defer myccanon.freeEnumInfo(allocator, info);
+    try std.testing.expectEqual(@as(u32, 4), info.width);
+    try std.testing.expectEqual(@as(usize, 3), info.values.len);
+    try std.testing.expectEqualStrings("a", info.values[0].name);
+    try std.testing.expectEqual(@as(u32, 0), info.values[0].value);
+    try std.testing.expectEqualStrings("b", info.values[1].name);
+    try std.testing.expectEqual(@as(u32, 5), info.values[1].value);
+    try std.testing.expectEqualStrings("c", info.values[2].name);
+    try std.testing.expectEqual(@as(u32, 15), info.values[2].value);
+
+    const got = try AnnotatedMarshaller.unwrapAnyValue(MyEnum, std.testing.io, allocator, mem.ro(), av);
+    try std.testing.expectEqual(MyEnum.b, got);
+}
+
+test "annotated one-bit enum base stays Array[Bit, 1]" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+
+    const m: zigcelium.Marshaller = .{ .annotate_all = true };
+    const av = try m.makeAnyValue(OneBitEnum, std.testing.io, mem.wo(), .tar);
+    try std.testing.expectEqual(mycelium.TypeCode.DISTINCT, av._type.type2.code);
+
+    const d = try mycelium.load(mycelium.DistinctType, std.testing.io, mem.ro(), .{ .cid = av._type.ref.cid });
+    try std.testing.expect(try myccanon.isEnum(std.testing.io, allocator, mem.ro(), d));
+    // The true base is Array[Bit, 1], not the leaf Bit mycelium would derive
+    // from the u1 backing integer.
+    try std.testing.expectEqual(mycelium.TypeCode.ARRAY, d.base.type2.code);
+
+    const got = try m.unwrapAnyValue(OneBitEnum, std.testing.io, allocator, mem.ro(), av);
+    try std.testing.expectEqual(OneBitEnum.tar, got);
 }

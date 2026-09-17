@@ -11,13 +11,14 @@
 //!   - enums            -> their backing integer
 //!   - arrays of non-value children -> element-wise arrays
 //!
-//! `Marshaller` carries options that affect marshalling. Types listed in
-//! `annotated_types` are compiled to a `values.Distinct` whose mark is a
-//! myccanon TypeInfo (a mycelium `Struct`/`TaggedUnion`) instead of a plain
-//! Product/Sum. Annotation applies to the *top-level* type passed to
-//! `marshal`/`unmarshal`; fields keep their plain mappings, because a myccanon
-//! Struct's base Product is exactly the plain Product of its field types. The
-//! default `Marshaller{}` (empty list) reproduces the mappings above exactly.
+//! `Marshaller` carries options that affect marshalling. With `annotate_all`
+//! (or a type listed in `annotated_types`), a Zig struct/union/enum compiles
+//! to a `values.Distinct` whose mark is a myccanon annotation: a TypeInfo (a
+//! mycelium `Struct`/`TaggedUnion`) for a struct/union, or an EnumInfo for an
+//! enum. The annotation applies recursively to nested struct/union/enum
+//! fields. Mycelium value types (including `List`/`Array` elements) and the
+//! annotation machinery stay plain. The default `Marshaller{}` reproduces the
+//! plain mappings above exactly.
 //!
 //! `can_marshal` is the single source of truth for which Zig types are
 //! supported; `typeOfMarshal`, `marshal`, and `unmarshal` mirror it.
@@ -66,52 +67,68 @@ pub fn can_marshal(x: type) bool {
 /// time; this lets them change the returned Zig type (e.g. a struct maps to
 /// `values.Distinct` rather than `myc.Product`).
 pub const Marshaller = struct {
-    /// annotated_types lists the top-level Zig types that compile to a
-    /// myccanon Struct/TaggedUnion (a `values.Distinct`) rather than a plain
-    /// Product/Sum. Entries must be struct or tagged-union types; anything
-    /// else is a compile error. Fields of a listed type keep their plain
-    /// mappings.
+    /// annotate_all compiles every Zig struct to a myccanon Struct, every
+    /// tagged union to a myccanon TaggedUnion, and every enum to a myccanon
+    /// Enum (a `values.Distinct`) instead of a plain Product/Sum/backing
+    /// integer, recursively into their fields. It is the option executor
+    /// boundaries use so a spore program can address every nested field by
+    /// name. Mycelium value types and the annotation machinery
+    /// (TypeInfo/FieldInfo/EnumInfo/EnumValue) are never annotated.
+    annotate_all: bool = false,
+
+    /// annotated_types lists specific Zig struct/tagged-union/enum types that
+    /// compile to a myccanon Struct/TaggedUnion/Enum (a `values.Distinct`)
+    /// rather than a plain Product/Sum/backing integer. A listed type is
+    /// annotated wherever it appears, including as a nested field. Entries
+    /// must be struct, tagged-union, or enum types; anything else is a compile
+    /// error.
     annotated_types: []const type = &.{},
 
     /// typeOfMarshal returns the Mycelium type for the Zig type `T`,
     /// honoring this Marshaller's options.
     pub fn typeOfMarshal(comptime self: Marshaller, comptime T: type) type {
-        if (comptime self.annotates(T)) {
-            return values.Distinct(typeOfMarshalPlain(T), Mark(T));
-        }
-        return typeOfMarshalPlain(T);
+        return typeOfMarshalCtx(self, T);
     }
 
     /// annotates reports whether `T` should be compiled to a Distinct
-    /// (Struct/TaggedUnion) under this Marshaller. Mycelium value types and
-    /// the annotation machinery itself (TypeInfo/FieldInfo) are never
-    /// annotated, which terminates mark construction.
+    /// (Struct/TaggedUnion/Enum) under this Marshaller. Mycelium value types
+    /// and the annotation machinery itself (TypeInfo/FieldInfo/EnumInfo/
+    /// EnumValue) are never annotated, which terminates mark construction.
     fn annotates(comptime self: Marshaller, comptime T: type) bool {
         if (comptime isAnnotationMachinery(T)) return false;
         if (comptime myc.isValue(T)) return false;
+        const is_listed = comptime self.listed(T);
+        switch (@typeInfo(T)) {
+            .@"struct" => return self.annotate_all or is_listed,
+            .@"union" => |union_info| {
+                if (union_info.tag_type == null) {
+                    if (is_listed) @compileError("annotated_types: " ++ @typeName(T) ++ " is an untagged union");
+                    return false;
+                }
+                return self.annotate_all or is_listed;
+            },
+            .@"enum" => return self.annotate_all or is_listed,
+            else => {
+                if (is_listed) @compileError("annotated_types: " ++ @typeName(T) ++ " is not a struct, tagged union, or enum");
+                return false;
+            },
+        }
+    }
+
+    /// listed reports whether `T` appears in annotated_types.
+    fn listed(comptime self: Marshaller, comptime T: type) bool {
         inline for (self.annotated_types) |A| {
-            if (T == A) switch (@typeInfo(T)) {
-                .@"struct" => return true,
-                .@"union" => |union_info| {
-                    if (union_info.tag_type != null) return true;
-                    @compileError("annotated_types: " ++ @typeName(T) ++ " is an untagged union");
-                },
-                else => @compileError("annotated_types: " ++ @typeName(T) ++ " is not a struct or tagged union"),
-            };
+            if (T == A) return true;
         }
         return false;
     }
 
     /// marshal converts a Zig value `x` of type `T` into the corresponding
-    /// Mycelium value, writing any referenced blobs to `s`. If `T` is listed
-    /// in `annotated_types`, it is wrapped in `values.Distinct` so the
-    /// annotation survives.
+    /// Mycelium value, writing any referenced blobs to `s`. Annotated
+    /// structs/unions are wrapped in `values.Distinct` so the annotation
+    /// survives, recursively through their fields.
     pub fn marshal(comptime self: Marshaller, comptime T: type, io: std.Io, s: stores.WO, x: T) !self.typeOfMarshal(T) {
-        if (comptime self.annotates(T)) {
-            const base = try marshalPlain(T, io, s, x);
-            return .{ .inner = base };
-        }
-        return marshalPlain(T, io, s, x);
+        return marshalCtx(self, T, io, s, x);
     }
 
     /// unmarshal converts a Mycelium value of type
@@ -119,10 +136,7 @@ pub const Marshaller = struct {
     /// Heap-allocated results (strings, lists, referenced values) are
     /// allocated from `allocator`.
     pub fn unmarshal(comptime self: Marshaller, comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: self.typeOfMarshal(T)) !T {
-        if (comptime self.annotates(T)) {
-            return unmarshalPlain(T, allocator, io, ro, x.inner);
-        }
-        return unmarshalPlain(T, allocator, io, ro, x);
+        return unmarshalCtx(self, T, allocator, io, ro, x);
     }
 
     /// makeAnyValue marshals `value` into a Mycelium value and wraps it in an
@@ -176,10 +190,15 @@ pub const Marshaller = struct {
     }
 };
 
-/// typeOfMarshalPlain is the un-annotated mapping: structs -> Product,
-/// tagged unions -> Sum, and every nested type mapped the same way.
-fn typeOfMarshalPlain(comptime T: type) type {
+/// typeOfMarshalCtx is the mapping used by `Marshaller.typeOfMarshal`:
+/// structs -> Product, tagged unions -> Sum, and every nested type mapped the
+/// same way. Any struct/union for which `self.annotates` holds becomes a
+/// `values.Distinct`, recursively through its fields.
+fn typeOfMarshalCtx(comptime self: Marshaller, comptime T: type) type {
     @setEvalBranchQuota(1_000_000);
+    if (comptime self.annotates(T)) {
+        return values.Distinct(annotatedBase(self, T), Mark(T));
+    }
     // Mycelium value types (unsigned ints, void, arrays of values, Ref,
     // List, Sum, Product, ...) are stationary. Signed integers are not
     // supported even though `isValue` accepts them.
@@ -191,12 +210,12 @@ fn typeOfMarshalPlain(comptime T: type) type {
     }
 
     return switch (@typeInfo(T)) {
-        .array => |arr_info| [arr_info.len]typeOfMarshalPlain(arr_info.child),
+        .array => |arr_info| [arr_info.len]typeOfMarshalCtx(self, arr_info.child),
         .@"struct" => |struct_info| blk: {
             const field_types = comptime blk2: {
                 var ft: [struct_info.field_types.len]type = undefined;
                 for (struct_info.field_types, 0..) |field_type, i| {
-                    ft[i] = typeOfMarshalPlain(field_type);
+                    ft[i] = typeOfMarshalCtx(self, field_type);
                 }
                 break :blk2 ft;
             };
@@ -207,52 +226,98 @@ fn typeOfMarshalPlain(comptime T: type) type {
             const field_types = comptime blk2: {
                 var ft: [union_info.field_types.len]type = undefined;
                 for (union_info.field_types, 0..) |field_type, i| {
-                    ft[i] = typeOfMarshalPlain(field_type);
+                    ft[i] = typeOfMarshalCtx(self, field_type);
                 }
                 break :blk2 ft;
             };
             break :blk values.Sum(&field_types);
         },
         .pointer => |ptr_info| switch (ptr_info.size) {
-            .slice => values.List(typeOfMarshalPlain(ptr_info.child)),
+            .slice => values.List(typeOfMarshalCtx(self, ptr_info.child)),
             else => @compileError("typeOfMarshal: only slices are supported"),
         },
-        .@"enum" => |enum_info| typeOfMarshalPlain(enum_info.tag_type),
+        .@"enum" => |enum_info| typeOfMarshalCtx(self, enum_info.tag_type),
         // `?T` maps to a 2-variant sum: tag 0 is None (void), tag 1 is Some (T).
-        .optional => |opt_info| values.Sum(&.{ void, typeOfMarshalPlain(opt_info.child) }),
+        .optional => |opt_info| values.Sum(&.{ void, typeOfMarshalCtx(self, opt_info.child) }),
         else => @compileError("typeOfMarshal: unsupported Zig type " ++ @typeName(T)),
     };
 }
 
-/// marshalPlain marshals `T` without annotating any struct/union.
-fn marshalPlain(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshalPlain(T) {
+/// annotatedBase is the base Product/Sum/Array of an annotated
+/// struct/union/enum, with each field mapped recursively, so nested
+/// structs/unions/enums are annotated too. An enum's base is its backing
+/// integer type (an Array[Bit, n]).
+fn annotatedBase(comptime self: Marshaller, comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |struct_info| blk: {
+            const field_types = comptime blk2: {
+                var ft: [struct_info.field_types.len]type = undefined;
+                for (struct_info.field_types, 0..) |field_type, i| {
+                    ft[i] = typeOfMarshalCtx(self, field_type);
+                }
+                break :blk2 ft;
+            };
+            break :blk myc.Product(&field_types);
+        },
+        .@"union" => |union_info| blk: {
+            if (union_info.tag_type == null) @compileError("annotatedBase: only tagged unions are supported");
+            const field_types = comptime blk2: {
+                var ft: [union_info.field_types.len]type = undefined;
+                for (union_info.field_types, 0..) |field_type, i| {
+                    ft[i] = typeOfMarshalCtx(self, field_type);
+                }
+                break :blk2 ft;
+            };
+            break :blk values.Sum(&field_types);
+        },
+        .@"enum" => |enum_info| enumTag(enum_info.tag_type),
+        else => @compileError("annotatedBase: " ++ @typeName(T) ++ " is not a struct, union, or enum"),
+    };
+}
+
+/// enumTag validates that an enum's backing integer is within the width the
+/// Enum annotation supports, and returns it. The base of an Enum Distinct is
+/// this backing integer type, i.e. mycelium's `Array[Bit, n]`.
+pub fn enumTag(comptime Tag: type) type {
+    if (@bitSizeOf(Tag) > myccanon.enum_max_width) {
+        @compileError("enum backing type wider than " ++ std.fmt.comptimePrint("{d}", .{myccanon.enum_max_width}) ++ " bits is unsupported");
+    }
+    return Tag;
+}
+
+/// marshalCtx marshals `T`, wrapping every annotated struct/union in a
+/// `values.Distinct`.
+fn marshalCtx(comptime self: Marshaller, comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshalCtx(self, T) {
     @setEvalBranchQuota(1_000_000);
+    if (comptime self.annotates(T)) {
+        return .{ .inner = try marshalBase(self, T, io, s, x) };
+    }
     if (comptime myc.isValue(T)) return x;
 
     return switch (@typeInfo(T)) {
         .array => |arr_info| blk: {
-            var out: typeOfMarshalPlain(T) = undefined;
+            var out: typeOfMarshalCtx(self, T) = undefined;
             for (0..arr_info.len) |i| {
-                out[i] = try marshalPlain(arr_info.child, io, s, x[i]);
+                out[i] = try marshalCtx(self, arr_info.child, io, s, x[i]);
             }
             break :blk out;
         },
         .@"struct" => |struct_info| blk: {
-            var out: typeOfMarshalPlain(T) = std.mem.zeroes(typeOfMarshalPlain(T));
+            var out: typeOfMarshalCtx(self, T) = std.mem.zeroes(typeOfMarshalCtx(self, T));
             inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, field_type, i| {
                 const fname = comptime std.fmt.comptimePrint("{d}", .{i});
-                @field(out.data, fname) = try marshalPlain(field_type, io, s, @field(x, field_name));
+                @field(out.data, fname) = try marshalCtx(self, field_type, io, s, @field(x, field_name));
             }
             break :blk out;
         },
         .@"union" => |union_info| blk: {
             if (union_info.tag_type == null) @compileError("marshal: only tagged unions are supported");
-            const Marshaled = typeOfMarshalPlain(T);
+            const Marshaled = typeOfMarshalCtx(self, T);
             const Tag = union_info.tag_type.?;
             const active = std.meta.activeTag(x);
             inline for (union_info.field_names, union_info.field_types, 0..) |field_name, field_type, i| {
                 if (active == @field(Tag, field_name)) {
-                    const marshaled_value = try marshalPlain(field_type, io, s, @field(x, field_name));
+                    const marshaled_value = try marshalCtx(self, field_type, io, s, @field(x, field_name));
                     break :blk Marshaled.init(Marshaled.fields[i], @intCast(i), marshaled_value);
                 }
             }
@@ -261,29 +326,61 @@ fn marshalPlain(comptime T: type, io: std.Io, s: stores.WO, x: T) !typeOfMarshal
         .pointer => |ptr_info| blk: {
             if (ptr_info.size != .slice) @compileError("marshal: only slices are supported");
             if (ptr_info.child == u8) break :blk try marshalString(io, s, x);
-            break :blk try marshalListPlain(ptr_info.child, io, s, x);
+            break :blk try marshalListCtx(self, ptr_info.child, io, s, x);
         },
-        .@"enum" => |enum_info| try marshalPlain(enum_info.tag_type, io, s, @backingInt(x)),
+        .@"enum" => |enum_info| try marshalCtx(self, enum_info.tag_type, io, s, @backingInt(x)),
         .optional => |opt_info| blk: {
-            const M = typeOfMarshalPlain(T);
+            const M = typeOfMarshalCtx(self, T);
             if (x == null) break :blk M.init(void, 0, {});
-            const m = try marshalPlain(opt_info.child, io, s, x.?);
-            break :blk M.init(typeOfMarshalPlain(opt_info.child), 1, m);
+            const m = try marshalCtx(self, opt_info.child, io, s, x.?);
+            break :blk M.init(typeOfMarshalCtx(self, opt_info.child), 1, m);
         },
         else => @compileError("marshal: unsupported Zig type " ++ @typeName(T)),
     };
 }
 
-/// unmarshalPlain reverses `marshalPlain`.
-fn unmarshalPlain(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: typeOfMarshalPlain(T)) !T {
+/// marshalBase marshals the fields of an annotated struct/union into its base
+/// Product/Sum, annotating nested structs/unions.
+fn marshalBase(comptime self: Marshaller, comptime T: type, io: std.Io, s: stores.WO, x: T) !annotatedBase(self, T) {
+    switch (@typeInfo(T)) {
+        .@"struct" => |struct_info| {
+            var out: annotatedBase(self, T) = std.mem.zeroes(annotatedBase(self, T));
+            inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, field_type, i| {
+                const fname = comptime std.fmt.comptimePrint("{d}", .{i});
+                @field(out.data, fname) = try marshalCtx(self, field_type, io, s, @field(x, field_name));
+            }
+            return out;
+        },
+        .@"union" => |union_info| {
+            const Marshaled = annotatedBase(self, T);
+            const Tag = union_info.tag_type.?;
+            const active = std.meta.activeTag(x);
+            inline for (union_info.field_names, union_info.field_types, 0..) |field_name, field_type, i| {
+                if (active == @field(Tag, field_name)) {
+                    const marshaled_value = try marshalCtx(self, field_type, io, s, @field(x, field_name));
+                    return Marshaled.init(Marshaled.fields[i], @intCast(i), marshaled_value);
+                }
+            }
+            unreachable;
+        },
+        .@"enum" => return @backingInt(x),
+        else => @compileError("marshalBase: " ++ @typeName(T) ++ " is not a struct, union, or enum"),
+    }
+}
+
+/// unmarshalCtx reverses `marshalCtx`.
+fn unmarshalCtx(comptime self: Marshaller, comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: typeOfMarshalCtx(self, T)) !T {
     @setEvalBranchQuota(1_000_000);
+    if (comptime self.annotates(T)) {
+        return unmarshalBase(self, T, allocator, io, ro, x.inner);
+    }
     if (comptime myc.isValue(T)) return x;
 
     return switch (@typeInfo(T)) {
         .array => |arr_info| blk: {
             var out: T = undefined;
             for (0..arr_info.len) |i| {
-                out[i] = try unmarshalPlain(arr_info.child, allocator, io, ro, x[i]);
+                out[i] = try unmarshalCtx(self, arr_info.child, allocator, io, ro, x[i]);
             }
             break :blk out;
         },
@@ -291,13 +388,13 @@ fn unmarshalPlain(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro
             var out: T = undefined;
             inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, field_type, i| {
                 const fname = comptime std.fmt.comptimePrint("{d}", .{i});
-                @field(out, field_name) = try unmarshalPlain(field_type, allocator, io, ro, @field(x.data, fname));
+                @field(out, field_name) = try unmarshalCtx(self, field_type, allocator, io, ro, @field(x.data, fname));
             }
             break :blk out;
         },
         .@"union" => |union_info| {
             if (union_info.tag_type == null) @compileError("unmarshal: only tagged unions are supported");
-            const Marshaled = typeOfMarshalPlain(T);
+            const Marshaled = typeOfMarshalCtx(self, T);
             const fields = Marshaled.fields;
             const tag_i = x.tag;
             inline for (union_info.field_names, union_info.field_types, 0..) |field_name, field_type, i| {
@@ -307,7 +404,7 @@ fn unmarshalPlain(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro
                     }
                     const Raw = @Int(.unsigned, @bitSizeOf(fields[i]));
                     const payload: fields[i] = @bitCast(@as(Raw, @truncate(x.data)));
-                    const value = try unmarshalPlain(field_type, allocator, io, ro, payload);
+                    const value = try unmarshalCtx(self, field_type, allocator, io, ro, payload);
                     return @unionInit(T, field_name, value);
                 }
             }
@@ -322,7 +419,7 @@ fn unmarshalPlain(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro
                 break :blk out;
             }
             const Child = ptr_info.child;
-            const MT = comptime typeOfMarshalPlain(Child);
+            const MT = comptime typeOfMarshalCtx(self, Child);
             const bits = @bitSizeOf(MT);
             const blob_len = (x.len * bits + 7) / 8;
             const blob = try allocator.alloc(u8, blob_len);
@@ -332,23 +429,56 @@ fn unmarshalPlain(comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro
             const out = try allocator.alloc(Child, x.len);
             errdefer allocator.free(out);
             for (0..x.len) |i| {
-                out[i] = try unmarshalPlain(Child, allocator, io, ro, sliceElem(MT, blob, i));
+                out[i] = try unmarshalCtx(self, Child, allocator, io, ro, sliceElem(MT, blob, i));
             }
             break :blk out;
         },
         .@"enum" => |enum_info| blk: {
-            const i = try unmarshalPlain(enum_info.tag_type, allocator, io, ro, x);
+            const i = try unmarshalCtx(self, enum_info.tag_type, allocator, io, ro, x);
             break :blk @fromBackingInt(@intCast(i));
         },
         .optional => |opt_info| blk: {
             if (x.tag == 0) break :blk null;
-            const Payload = typeOfMarshalPlain(opt_info.child);
+            const Payload = typeOfMarshalCtx(self, opt_info.child);
             const Raw = @Int(.unsigned, @bitSizeOf(Payload));
             const payload: Payload = @bitCast(@as(Raw, @truncate(x.data)));
-            break :blk try unmarshalPlain(opt_info.child, allocator, io, ro, payload);
+            break :blk try unmarshalCtx(self, opt_info.child, allocator, io, ro, payload);
         },
         else => @compileError("unmarshal: unsupported Zig type " ++ @typeName(T)),
     };
+}
+
+/// unmarshalBase reverses `marshalBase`.
+fn unmarshalBase(comptime self: Marshaller, comptime T: type, allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, x: annotatedBase(self, T)) !T {
+    switch (@typeInfo(T)) {
+        .@"struct" => |struct_info| {
+            var out: T = undefined;
+            inline for (struct_info.field_names, struct_info.field_types, 0..) |field_name, field_type, i| {
+                const fname = comptime std.fmt.comptimePrint("{d}", .{i});
+                @field(out, field_name) = try unmarshalCtx(self, field_type, allocator, io, ro, @field(x.data, fname));
+            }
+            return out;
+        },
+        .@"union" => |union_info| {
+            const Marshaled = annotatedBase(self, T);
+            const fields = Marshaled.fields;
+            const tag_i = x.tag;
+            inline for (union_info.field_names, union_info.field_types, 0..) |field_name, field_type, i| {
+                if (tag_i == i) {
+                    if (comptime @bitSizeOf(fields[i]) == 0) {
+                        return @unionInit(T, field_name, {});
+                    }
+                    const Raw = @Int(.unsigned, @bitSizeOf(fields[i]));
+                    const payload: fields[i] = @bitCast(@as(Raw, @truncate(x.data)));
+                    const value = try unmarshalCtx(self, field_type, allocator, io, ro, payload);
+                    return @unionInit(T, field_name, value);
+                }
+            }
+            return error.InvalidSumTag;
+        },
+        .@"enum" => return @as(T, @fromBackingInt(x)),
+        else => @compileError("unmarshalBase: " ++ @typeName(T) ++ " is not a struct, union, or enum"),
+    }
 }
 
 /// sliceElem extracts the `i`th element from a bit-packed list blob: `bits`
@@ -376,17 +506,17 @@ fn marshalString(io: std.Io, wo: stores.WO, str: []const u8) !values.String {
     return .{ .ref = .{ .cid = cid }, .len = @intCast(str.len) };
 }
 
-/// marshalListPlain marshals each element of `xs` via `marshalPlain` and
+/// marshalListCtx marshals each element of `xs` via `marshalCtx` and
 /// builds the list with mycelium's own `List(T).init`, so the blob layout
 /// (elements bit-packed back-to-back) is the canonical mycelium layout
 /// rather than a zigcelium-specific one.
-fn marshalListPlain(comptime T: type, io: std.Io, wo: stores.WO, xs: []const T) !values.List(typeOfMarshalPlain(T)) {
-    const MT = comptime typeOfMarshalPlain(T);
+fn marshalListCtx(comptime self: Marshaller, comptime T: type, io: std.Io, wo: stores.WO, xs: []const T) !values.List(typeOfMarshalCtx(self, T)) {
+    const MT = comptime typeOfMarshalCtx(self, T);
     if (xs.len > std.math.maxInt(u32)) return error.ListTooLong;
     const ms = try std.heap.page_allocator.alloc(MT, xs.len);
     defer std.heap.page_allocator.free(ms);
     for (xs, 0..) |x, i| {
-        ms[i] = try marshalPlain(T, io, wo, x);
+        ms[i] = try marshalCtx(self, T, io, wo, x);
     }
     return try values.List(MT).init(io, wo, ms);
 }
@@ -407,10 +537,22 @@ fn marshalListPlain(comptime T: type, io: std.Io, wo: stores.WO, xs: []const T) 
 /// type `T` (i.e. `typeOfMarshal(X)` for a Zig type `X`), posting the full
 /// descriptor closure to `wo`.
 pub fn deriveAnyType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.AnyType {
-    // An annotated struct/union is a values.Distinct: its mtype builds the
-    // Distinct descriptor (base type + TypeInfo mark) at runtime.
+    // An annotated struct/union/enum is a values.Distinct: derive its
+    // descriptor structurally (base type + TypeInfo/EnumInfo mark) so nested
+    // annotations — notably an Enum's Array[Bit, n] base — are honored.
     if (comptime isDistinct(T)) {
-        return myc.AnyType.initDyn(io, wo, try T.mtype(io, wo));
+        const base = @field(T, "base_elem");
+        const base_at = if (comptime @typeInfo(base) == .int)
+            // Enum base: force Array[Bit, n], including the 1-bit case that
+            // mycelium would canonicalize to the leaf Bit.
+            try myc.AnyType.init(myc.ArrayType, io, wo, .{
+                .elem = try myc.AnyType.init(myc.BitType, io, wo, myc.BitType{}),
+                .len = @intCast(@bitSizeOf(base)),
+            })
+        else
+            try deriveAnyType(base, io, wo);
+        const mark = try T.mark(io, wo);
+        return myc.AnyType.initDyn(io, wo, .{ .distinct = .{ .base = base_at, .mark = mark } });
     }
     switch (@typeInfo(T)) {
         .int => |i| {
@@ -526,7 +668,11 @@ fn deriveSumProduct(comptime Desc: type, comptime fields: []const type, io: std.
 /// isAnnotationMachinery reports whether `T` is part of building the mark
 /// itself. Such types are never annotated, which terminates recursion.
 fn isAnnotationMachinery(comptime T: type) bool {
-    return T == myccanon.TypeInfo or T == myccanon.FieldInfo;
+    if (T == myccanon.TypeInfo or T == myccanon.FieldInfo) return true;
+    return switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"opaque" => @hasDecl(T, "is_enum_machinery"),
+        else => false,
+    };
 }
 
 /// typeInfoFor builds the myccanon TypeInfo for a Zig struct/union from its
@@ -534,6 +680,21 @@ fn isAnnotationMachinery(comptime T: type) bool {
 fn typeInfoFor(comptime T: type) myccanon.TypeInfo {
     const fields = comptime typeInfoFields(T);
     return .{ .fields = fields };
+}
+
+/// enumInfoFor builds the myccanon EnumInfo for a Zig enum from its variant
+/// names and values, in declaration order.
+fn enumInfoFor(comptime T: type) myccanon.EnumInfo(enumTag(@typeInfo(T).@"enum".tag_type)) {
+    const e = @typeInfo(T).@"enum";
+    const Base = enumTag(e.tag_type);
+    const array: [e.field_names.len]myccanon.EnumValue(Base) = comptime blk: {
+        var a: [e.field_names.len]myccanon.EnumValue(Base) = undefined;
+        for (e.field_names, e.field_values, 0..) |name, value, i| {
+            a[i] = .{ .name = name, .value = @intCast(value) };
+        }
+        break :blk a;
+    };
+    return .{ .values = array[0..] };
 }
 
 fn typeInfoFields(comptime T: type) []const myccanon.FieldInfo {
@@ -559,15 +720,25 @@ fn typeInfoFields(comptime T: type) []const myccanon.FieldInfo {
 }
 
 /// Mark is the mark function used by `values.Distinct` for annotated Zig
-/// structs/unions. It rebuilds the TypeInfo AnyValue at runtime through the
-/// canonical myccanon annotation path. Each `T` yields a distinct function,
-/// so Distinct types are distinct per struct.
+/// structs/unions/enums. It rebuilds the TypeInfo/EnumInfo AnyValue at
+/// runtime through the canonical myccanon annotation path. Each `T` yields a
+/// distinct function, so Distinct types are distinct per type.
 pub fn Mark(comptime T: type) *const fn (std.Io, stores.WO) anyerror!myc.AnyValue {
     const S = struct {
         fn mark(io: std.Io, s: stores.WO) anyerror!myc.AnyValue {
-            const info = comptime typeInfoFor(T);
-            const d = try myccanon.annotatedType(io, s, undefined, info, undefined);
-            return d.mark;
+            switch (@typeInfo(T)) {
+                .@"enum" => {
+                    const Base = enumTag(@typeInfo(T).@"enum".tag_type);
+                    const info = comptime enumInfoFor(T);
+                    const d = try myccanon.annotatedEnumType(Base, io, s, info, undefined);
+                    return d.mark;
+                },
+                else => {
+                    const info = comptime typeInfoFor(T);
+                    const d = try myccanon.annotatedType(io, s, undefined, info, undefined);
+                    return d.mark;
+                },
+            }
         }
     };
     return &S.mark;

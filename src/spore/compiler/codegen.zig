@@ -331,25 +331,6 @@ pub fn typeFromAnyType(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, at: 
     return dupDynType(alloc, ht.x);
 }
 
-/// unionCaseBits returns the statically-known bit width (or null when
-/// dynamic) of a TaggedUnion case type's Sum slot. Spore's static type
-/// model tracks bit and Array(Bit, n) widths, plus Unit (an empty
-/// product, width 0). Any other case type (String, AnyValue, a
-/// Struct, a nested non-Unit product, ...) has a runtime-dependent
-/// alignment, which is out of scope for now.
-pub fn unionCaseBits(ty: myc.DynType) ?usize {
-    return switch (ty) {
-        .bit => 1,
-        .array => |a| blk: {
-            if (a.elem.type2.code != .BIT) break :blk null;
-            break :blk @as(usize, @intCast(a.len));
-        },
-        .product => |fields| if (fields.len == 0) 0 else null,
-        .any_value => @bitSizeOf(myc.AnyValue),
-        else => null,
-    };
-}
-
 /// flatParamType builds a flat Product descriptor of a lambda's declared
 /// parameter types, or null when any annotation is unresolvable. Call sites of
 /// 3+ parameter procs craft their concat-built input into this shape so the
@@ -614,10 +595,10 @@ pub const Gen = struct {
     }
 
     /// atSize computes the packed bit width of a type descriptor, recursively
-    /// resolving nested product/sum/list/ref/port cases. Unlike unionCaseBits,
-    /// it handles arbitrary runtime-sized types (String, Port, nested
-    /// products), so a Sum case whose payload is an FS or a Port can be laid
-    /// out when constructing a Sum value.
+    /// resolving nested product/sum/list/ref/port cases. It handles arbitrary
+    /// runtime-sized types (String, Port, nested Products, Struct/TaggedUnion
+    /// Distincts), so a Sum or TaggedUnion case whose payload is an FS or a
+    /// Port can be laid out when constructing the value.
     pub fn atSize(self: *Gen, io: std.Io, at: myc.AnyType) !myc.Size {
         var ht = try myc.ManagedType.init(io, self.alloc, self.ro, at);
         defer ht.deinit();
@@ -1082,7 +1063,6 @@ pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 /// (e.g. an untyped parameter) is only acceptable under an `any` expected
 /// type.
 pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.DynType) anyerror!Code {
-    _ = .{ io, wo, diags, node };
     const b = scope.get(s) orelse {
         // `self` is the currently-running Proc: a recursion may apply it to
         // a new input. It has no scope binding (it refers to the Proc that
@@ -1118,6 +1098,13 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
             const ty = typeFromAnyType(gen.alloc, io, gen.ro, v._type) catch null;
             return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty };
         }
+        // An unresolved symbol in an Enum-typed position names one of the
+        // enum's allowed values.
+        if (expected) |exp| {
+            if (exp == .distinct and try myccanon.isEnum(io, gen.alloc, gen.ro, exp.distinct)) {
+                return compileEnumValue(io, wo, gen, scope, diags, node, exp.distinct, s, expected);
+            }
+        }
         return error.UndefinedSymbol;
     };
     if (expected) |exp| {
@@ -1136,6 +1123,29 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         }
     }
     return b;
+}
+
+/// compileEnumValue compiles an enum value reference: `name` names one of the
+/// expected Enum's allowed values. The value is emitted as a base-bit
+/// immediate and typed as the Enum Distinct.
+pub fn compileEnumValue(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, d: myc.DistinctType, name: []const u8, expected: ?myc.DynType) anyerror!Code {
+    const info = try myccanon.getEnumInfo(io, gen.alloc, gen.ro, d);
+    defer myccanon.freeEnumInfo(gen.alloc, info);
+    var value: ?u32 = null;
+    for (info.values) |v| {
+        if (std.mem.eql(u8, v.name, name)) {
+            value = v.value;
+            break;
+        }
+    }
+    const n = try gen.imm(io, wo, info.width, value orelse return error.UnknownEnumValue);
+    // Craft the base bits into the Enum Distinct so the runtime value carries
+    // the Distinct descriptor (the base bits are layout-identical).
+    const at = try distinctAnyType(io, wo, d);
+    const type_node = try gen.craftExemplar(io, wo, at);
+    const crafted = try gen.pb.craft(type_node, n);
+    const result: Code = .{ .node = crafted, .bits = @intCast(info.width), .ty = .{ .distinct = d } };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
 /// compileLambdaExpr compiles a Lambda node (a nested Proc) to a Proc
@@ -1576,32 +1586,31 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     }
     if (!matched) return error.UnionUnknownCase;
 
-    // Every case's width must be statically known to lay out the sum slot.
+    // Lay out the sum from the cases' runtime widths. atSize resolves nested
+    // Products, Distincts (Structs/TaggedUnions), Ports, Lists, &c, so a
+    // TaggedUnion case may carry any value type.
     var max_bits: usize = 0;
     for (layout.fields) |f| {
-        const w = unionCaseBits(f.ty) orelse return error.UnionWidthUnknown;
+        const w = try gen.atSize(io, try anyTypeFor(io, wo, f.ty));
         max_bits = @max(max_bits, w);
     }
 
-    // Compile the payload against its declared case type. The emitted
-    // code's static width gives its slot width; a payload whose static
-    // type is known but whose bit width is dynamic (e.g. an AnyValue
-    // cell) is acceptable when the case's declared width is static —
-    // MAKE_SUM pads the payload to the widest case at runtime, exactly as
-    // for plain Sum literals.
-    const payload = try compileAST(io, wo, gen, scope, diags, pairs[0].right, layout.fields[sel].ty);
-    const w = payload.bits orelse blk: {
-        const t = payload.ty orelse return error.UnionWidthUnknown;
-        break :blk unionCaseBits(t) orelse return error.UnionWidthUnknown;
-    };
+    // Compile the payload against its declared case type. A zero-width case
+    // (Unit) contributes no payload bits and its `{}` body is not compiled.
+    const case_at = try anyTypeFor(io, wo, layout.fields[sel].ty);
+    const w = try gen.atSize(io, case_at);
     if (w > max_bits) return error.UnionWidthUnknown;
+    const payload = if (w > 0)
+        (try compileAST(io, wo, gen, scope, diags, pairs[0].right, layout.fields[sel].ty)).node
+    else
+        try gen.imm(io, wo, 0, 0);
 
     // MAKE_SUM assembles the sum's payload+tag; the result is typed as the
     // union's base Sum, then crafted into the Distinct so the value carries
     // the union's descriptor.
     const built = try buildUnionType(io, wo, layout);
     const sum_exemplar = try gen.craftExemplar(io, wo, built.d.base);
-    const sum_node = try gen.pb.makeSum(sum_exemplar, try gen.pb.indexConst(@intCast(sel)), payload.node);
+    const sum_node = try gen.pb.makeSum(sum_exemplar, try gen.pb.indexConst(@intCast(sel)), payload);
     const type_node = try gen.craftExemplar(io, wo, built.at);
     const crafted = try gen.pb.craft(type_node, sum_node);
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);

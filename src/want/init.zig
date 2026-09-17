@@ -34,7 +34,8 @@ pub fn run(h: *Harness, alloc: std.mem.Allocator) !void {
     try h.log("want-init", "want-init started\n");
 
     const t = h.task();
-    const root = try zigcelium.unwrapAnyValue(wantfs.Root, io, alloc, ro, t.input);
+    const annotated: zigcelium.Marshaller = .{ .annotate_all = true };
+    const root = try annotated.unwrapAnyValue(wantfs.Root, io, alloc, ro, t.input);
 
     var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
     defer it.deinit();

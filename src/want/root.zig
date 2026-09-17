@@ -74,7 +74,7 @@ pub fn build(bsys: *sys.System) !void {
     var writer = wantfs.Writer.init(bsys.alloc, wo);
     defer writer.deinit();
     const root = try writer.flush(io);
-    const root_val = try zigcelium.makeAnyValue(wantfs.Root, io, wo, root);
+    const root_val = try sys.exec.task_marshaller.makeAnyValue(wantfs.Root, io, wo, root);
 
     const op_name = try zigcelium.marshal([]const u8, io, wo, "wasm.run");
     const exec_task = wasm.Task{

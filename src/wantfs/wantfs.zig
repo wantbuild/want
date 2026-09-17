@@ -135,7 +135,7 @@ pub const WireKey = struct {
     append: []const u8,
     // backup is the number of bytes to remove.
     backup: u16,
-    _: u16 = 0,
+    padding: u16 = 0,
     // end_at_delta is added to the previous end_at.
     end_at_delta: u32,
 };
@@ -145,7 +145,7 @@ pub const MKey = packed struct {
     /// append points to a string in the store.
     append: myc.String,
     backup: u16,
-    _: u16,
+    padding: u16,
     end_at_delta: u32,
 };
 
@@ -349,13 +349,13 @@ pub const Root = packed struct {
 
         const first_str = try zmyc.marshal([]const u8, io, wo, first_stripped);
         new_entries[0] = .{
-            .key = .{ .append = first_str, .backup = 0, ._ = 0, .end_at_delta = END_AT_RESET },
+            .key = .{ .append = first_str, .backup = 0, .padding = 0, .end_at_delta = END_AT_RESET },
             .value = mentries[start].value,
         };
         if (count > 1 and first_is_target) {
             const second_str = try zmyc.marshal([]const u8, io, wo, second_stripped);
             new_entries[1] = .{
-                .key = .{ .append = second_str, .backup = 0, ._ = 0, .end_at_delta = mentries[start + 1].key.end_at_delta },
+                .key = .{ .append = second_str, .backup = 0, .padding = 0, .end_at_delta = mentries[start + 1].key.end_at_delta },
                 .value = mentries[start + 1].value,
             };
             @memcpy(new_entries[2..], mentries[start + 2 .. m]);
@@ -367,7 +367,7 @@ pub const Root = packed struct {
         const first_mkey = MKey{
             .append = try zmyc.marshal([]const u8, io, wo, ""),
             .backup = 0,
-            ._ = 0,
+            .padding = 0,
             .end_at_delta = 0,
         };
 
@@ -400,7 +400,7 @@ pub fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList
     const first_mkey = MKey{
         .append = try zmyc.marshal([]const u8, io, dst, ""),
         .backup = 0,
-        ._ = 0,
+        .padding = 0,
         .end_at_delta = 0,
     };
 

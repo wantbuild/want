@@ -815,15 +815,100 @@ test "typed tagged union with a non-table value is rejected" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "typed tagged union rejects a case with no static width" {
+test "typed tagged union supports a case with a runtime width" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // String has no statically-known width, so its alignment is out of scope.
+    // String has no statically-known width at the sum's layout level, but the
+    // literal is laid out from its runtime size (like bare Sums).
     const output = try compileSource(&d.store, &d.diags, "(#def f \\{} () {(#typed (#TaggedUnion {s: String}) {s: \"hi\"})})\n");
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("tagged union cases must have statically-known widths", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "enum tuple values name variants by index" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(#def F (#enum 2 {a, b, c}))\n" ++
+        "(#def S (#Struct {f: F}))\n" ++
+        "(#def g \\{} S {{f: c}})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 3), output.ns.len);
+}
+
+test "enum table values are explicit" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(#def F (#enum 3 {a: 0, b: 5}))\n" ++
+        "(#def g \\{} F {(#typed (#enum 3 {a: 0, b: 5}) b)})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
+}
+
+test "enum single-symbol tuple names a variant" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(#def F (#enum 1 {only}))\n" ++
+        "(#def g \\{} F {only})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 2), output.ns.len);
+}
+
+test "enum literal with an unknown name records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const output = try compileSource(&d.store, &d.diags, "(#def F (#enum 1 {a, b}))\n" ++
+        "(#def g \\{} F {c})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("not an allowed enum value", d.diags.items.items[0].msg);
+    _ = output;
+}
+
+test "enum value out of range records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(#def g \\{} AnyValue {(#typed (#enum 2 {a: 4, b: 0}) a)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}
+
+test "enum with more variants than the width allows records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(#def g \\{} AnyValue {(#typed (#enum 1 {a, b, c}) a)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}
+
+test "enum width must be a number" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, "(#def g \\{} AnyValue {(#typed (#enum x {a}) a)})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}
+
+test "enum value compiles to its base bits" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol("(#def f \\{} (#enum 2 {a, b, c}) {c})\n", "f");
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    try std.testing.expectEqual(myc.TypeCode.DISTINCT, result._type.type2.code);
+    const d = try myc.load(myc.DistinctType, r.io(), r.ro(), .{ .cid = result._type.ref.cid });
+    try std.testing.expect(try myccanon.isEnum(r.io(), std.testing.allocator, r.ro(), d));
+
+    // c's value is its index, 2, in a 2-bit base.
+    var buf: [1]u8 = .{0};
+    const n = try r.ro().get(r.io(), result.ref.cid, &buf);
+    try std.testing.expect(n >= 1);
+    try std.testing.expectEqual(@as(u8, 2), buf[0] & 0b11);
 }
 
 test "typed tagged union alias resolves in typed" {

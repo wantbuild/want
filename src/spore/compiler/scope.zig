@@ -93,6 +93,7 @@ pub const Prim = enum {
     Distinct,
     Struct,
     TaggedUnion,
+    Enum,
     Bit,
     Lazy,
     Proc,
@@ -145,6 +146,8 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "Distinct", Prim.Distinct },
         .{ "Struct", Prim.Struct },
         .{ "TaggedUnion", Prim.TaggedUnion },
+        .{ "Enum", Prim.Enum },
+        .{ "enum", Prim.Enum },
         .{ "Bit", Prim.Bit },
         .{ "Lazy", Prim.Lazy },
         .{ "Proc", Prim.Proc },
@@ -336,7 +339,8 @@ pub const InvalidTypeExpr = error.InvalidTypeExpr;
 
 /// TypeName is the head of a type application SExpr: `(Product ...)`,
 /// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`,
-/// `(Struct {name: T, ...})`, `(TaggedUnion {name: T, ...})`.
+/// `(Struct {name: T, ...})`, `(TaggedUnion {name: T, ...})`,
+/// `(#enum <nbits> {variants})`.
 pub const TypeName = union(enum) {
     product,
     sum,
@@ -347,6 +351,7 @@ pub const TypeName = union(enum) {
     ref,
     @"struct",
     @"union",
+    @"enum",
 };
 
 /// buildTypeInfo marshals a layout's field names (in declaration order,
@@ -563,6 +568,55 @@ pub fn buildUnionType(io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!s
     return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
 }
 
+/// EnumValueLayout is one allowed value of an Enum: its name and its value in
+/// the enum's base integer type.
+pub const EnumValueLayout = struct {
+    name: []const u8,
+    value: u32,
+};
+
+/// EnumLayout is the compile-time description of an `(enum nbits {...})`
+/// type: its allowed values in declaration order.
+pub const EnumLayout = struct {
+    values: []const EnumValueLayout,
+};
+
+/// BuiltEnum is a resolved Enum Distinct together with its posted AnyType.
+pub const BuiltEnum = struct {
+    d: myc.DistinctType,
+    at: myc.AnyType,
+};
+
+/// enumBaseType returns the mycelium type of an n-bit enum base: `Array[Bit,
+/// n]`. zigcelium special-cases the annotated side so a 1-bit base stays an
+/// Array rather than collapsing to the leaf Bit.
+pub fn enumBaseType(io: std.Io, wo: stores.WO, n: u32) !myc.DynType {
+    return try bitWidthTy(io, wo, n);
+}
+
+/// buildEnumType resolves an Enum layout into its Distinct value: base is
+/// `Array[Bit, nbits]` and mark is the myccanon EnumInfo. The returned AnyType
+/// is the posted Distinct descriptor.
+pub fn buildEnumType(io: std.Io, wo: stores.WO, nbits: u32, layout: EnumLayout) anyerror!BuiltEnum {
+    inline for (0..myccanon.enum_max_width + 1) |k| {
+        if (nbits == k) return buildEnumTypeN(k, io, wo, layout);
+    }
+    return error.InvalidTypeExpr;
+}
+
+fn buildEnumTypeN(comptime n: comptime_int, io: std.Io, wo: stores.WO, layout: EnumLayout) anyerror!BuiltEnum {
+    const Base = myccanon.EnumBase(n);
+    const base = try anyTypeFor(io, wo, try enumBaseType(io, wo, n));
+    const infos = try std.heap.page_allocator.alloc(myccanon.EnumValue(Base), layout.values.len);
+    defer std.heap.page_allocator.free(infos);
+    for (layout.values, 0..) |v, i| {
+        infos[i] = .{ .name = v.name, .value = @intCast(v.value) };
+    }
+    const info = myccanon.EnumInfo(Base){ .values = infos };
+    const d = try myccanon.annotatedEnumType(Base, io, wo, info, base);
+    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+}
+
 /// fileScopeAnyType resolves `s` in the file scope and unwraps a value whose
 /// dynamic type is an AnyType into the AnyType it carries (the same unwrap
 /// resolveTypeSym applies to cross-package type aliases). Returns null when
@@ -658,6 +712,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             .Proc => .proc,
             .Struct => .@"struct",
             .TaggedUnion => .@"union",
+            .Enum => .@"enum",
             else => null,
         },
         else => null,
@@ -744,6 +799,56 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
                 fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right) };
             }
             const built = try buildUnionType(io, wo, .{ .fields = fields });
+            return .{ .distinct = built.d };
+        },
+        .@"enum" => {
+            // An Enum's type expression is `(#enum <nbits> {variants})`. The
+            // variants are a tuple of symbols (values are their positional
+            // indices) or a table of `symbol: number` (every value provided
+            // explicitly). The resolved type is a Distinct whose base is
+            // Array[Bit, nbits] and whose mark is the EnumInfo.
+            if (children.len != 3) return error.InvalidTypeExpr;
+            const nbits: u32 = switch (children[1].parsed) {
+                .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
+                else => return error.InvalidTypeExpr,
+            };
+            if (nbits > myccanon.enum_max_width) return error.InvalidTypeExpr;
+
+            var values: std.ArrayList(EnumValueLayout) = .empty;
+            defer values.deinit(allocator);
+            switch (children[2].parsed) {
+                .Table => |t| {
+                    for (t.rows) |pair| {
+                        const nm = switch (pair.left.parsed) {
+                            .Symbol => |s| s,
+                            else => return error.InvalidTypeExpr,
+                        };
+                        const value: u32 = switch (pair.right.parsed) {
+                            .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
+                            else => return error.InvalidTypeExpr,
+                        };
+                        try values.append(allocator, .{ .name = nm, .value = value });
+                    }
+                },
+                .Tuple, .Body => |items| {
+                    for (items, 0..) |item, i| {
+                        const nm = switch (item.parsed) {
+                            .Symbol => |s| s,
+                            else => return error.InvalidTypeExpr,
+                        };
+                        try values.append(allocator, .{ .name = nm, .value = @intCast(i) });
+                    }
+                },
+                else => return error.InvalidTypeExpr,
+            }
+            // Every value must fit in `nbits`.
+            if (nbits < 32) {
+                const limit = @as(u32, 1) << @intCast(nbits);
+                for (values.items) |v| {
+                    if (v.value >= limit) return error.InvalidTypeExpr;
+                }
+            }
+            const built = try buildEnumType(io, wo, nbits, .{ .values = values.items });
             return .{ .distinct = built.d };
         },
         .proc => {

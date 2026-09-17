@@ -38,9 +38,10 @@ pub fn UnmarshalTaskResult(comptime pairs: anytype) type {
 
 // unmarshalTask materializes task.op_name via myc.readString, compares it
 // against each pair's op_name, and on the first match unwraps task.input
-// (using `marshaller`, whose annotated_types must include the pair's type T)
-// into T, returning it tagged in a UnmarshalTaskResult(pairs) union. If no
-// pair matches, returns error.UnknownOp.
+// (using `marshaller`, which must annotate the pair's type T — the exec
+// task_marshaller uses annotate_all) into T, returning it tagged in a
+// UnmarshalTaskResult(pairs) union. If no pair matches, returns
+// error.UnknownOp.
 pub fn unmarshalTask(
     comptime pairs: anytype,
     comptime marshaller: zigcelium.Marshaller,

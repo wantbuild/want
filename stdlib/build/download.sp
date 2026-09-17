@@ -16,15 +16,21 @@
     (spawn ctx "download.file" task)
 })
 
+/// ArchiveFormat names the archive container download.tree expands. The names
+/// mirror the host's download.ArchiveFormat enum (zip = 0, tar = 1); values
+/// are their positional indices. An Enum serializes as its base value, so it
+/// is a single bit here.
+(#def ArchiveFormat (#enum 1 {zip, tar}))
+
 /// TreeTask is the input to the download.tree operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, the
-/// hash algorithm, and the archive format (0 = zip, 1 = tar). The field
-/// order mirrors download.TreeTask.
+/// hash algorithm, and the archive format. The field order mirrors
+/// download.TreeTask.
 (#def TreeTask (#Struct {
     urls   : (#List String),
     hash   : B256,
     algo   : String,
-    format : #Bit,
+    format : ArchiveFormat,
 }))
 
 /// downloadTree fetches an archive from one of the URLs (verified against

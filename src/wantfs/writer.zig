@@ -69,7 +69,7 @@ pub fn push(self: *This, io: std.Io, ent: Entry) !void {
         .key = .{
             .append = append,
             .backup = went.key.backup,
-            ._ = 0,
+            .padding = 0,
             .end_at_delta = went.key.end_at_delta,
         },
         .value = ent.value,
@@ -132,7 +132,7 @@ pub fn flush(self: *This, io: std.Io) !Root {
     const first_mkey = MKey{
         .append = try zmyc.marshal([]const u8, io, self.dst, ""),
         .backup = 0,
-        ._ = 0,
+        .padding = 0,
         .end_at_delta = 0,
     };
 
