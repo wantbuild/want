@@ -4,10 +4,8 @@ paths = (#import "build/paths")
 .needs = [
     (paths.unit "./execs") // depend on the output build/execs.want
 ]
-.work = {
-    .fs = \(ctx: build.Ctx) build.FS {
-        (build.tree [
-            build.ent("path1", build.(ctx)),
-        ])
-    }
+.work = \(ctx: build.Ctx) build.FS {
+    (build.tree [
+        build.ent("path1", (build.input ctx)),
+    ])
 }
