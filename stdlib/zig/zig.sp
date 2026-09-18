@@ -51,7 +51,7 @@ latest = \(ctx: build.Ctx) build.FS {
     (#field res 0)
 }
 
-StdIO = (#Port Empty Empty)
+StdIO = (#Port Unit Unit)
 
 /// watch runs `zig build --watch` on the build context's working directory
 /// inside a container whose root is the pinned Debian base, with the pinned

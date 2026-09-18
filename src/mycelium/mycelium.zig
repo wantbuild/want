@@ -110,6 +110,13 @@ pub const ManagedValue = dyn.ManValue;
 
 const ana = @import("analyze.zig");
 pub const analyze = ana.analyze;
+pub const check = ana.check;
+pub const checkReport = ana.checkReport;
+pub const CheckFail = ana.CheckFail;
+pub const isConcrete = ana.isConcrete;
+pub const assertNoOpaque = ana.assertNoOpaque;
+pub const knownSize = ana.knownSize;
+pub const constIndex = ana.constIndex;
 pub const NodeInfo = ana.NodeInfo;
 pub const Cond = ana.Cond;
 pub const ProgCtx = ana.ProgCtx;

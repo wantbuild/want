@@ -1001,7 +1001,14 @@ const runSnippet = struct {
             .ok => |v| v,
             .err => return error.Unexpected,
         };
-        const value = try zigcelium.unwrapAnyValue(T, std.testing.io, std.testing.allocator, rw.ro(), got);
+        // A snippet whose entry def declares AnyValue (or Unit) returns a real
+        // erased AnyValue cell; unwrap it to the value it carries before the
+        // typed unwrap.
+        var value_av = got;
+        if (got._type.type2.code == .ANY_VALUE) {
+            value_av = try myc.load(myc.AnyValue, io, rw.ro(), got.ref.cast(myc.AnyValue));
+        }
+        const value = try zigcelium.unwrapAnyValue(T, std.testing.io, std.testing.allocator, rw.ro(), value_av);
         try std.testing.expectEqual(expected, value);
     }
 };
@@ -1130,7 +1137,13 @@ test "mvm.apply runs a proc synced from a foreign store" {
         .err => return error.Unexpected,
     };
 
-    const strs = try zigcelium.unwrapAnyValue([]const []const u8, std.testing.io, alloc, rw.ro(), got);
+    // m is declared AnyValue, so the result is a real erased AnyValue cell;
+    // unwrap it to the List it carries.
+    var got_av = got;
+    if (got._type.type2.code == .ANY_VALUE) {
+        got_av = try myc.load(myc.AnyValue, std.testing.io, rw.ro(), got.ref.cast(myc.AnyValue));
+    }
+    const strs = try zigcelium.unwrapAnyValue([]const []const u8, std.testing.io, alloc, rw.ro(), got_av);
     defer alloc.free(strs);
     try std.testing.expectEqual(@as(usize, 2), strs.len);
     try std.testing.expectEqualStrings("ab", strs[0]);

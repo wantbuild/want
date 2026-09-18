@@ -259,6 +259,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.MapArity => "map takes a container and a proc",
         error.MapUnsupportedContainer => "map supports only known-size arrays and lists",
         error.MapElemMismatch => "map proc's input type does not match the container's element type",
+        error.WhichNonSum => "which requires a statically-known Sum or tagged union; unwrap an erased value first",
         error.ExportQualifier => "cannot write to a qualified namespace; assign to plain names or to the exports with .name = value",
         error.ReadUnderscore => "_ discards a value and cannot be read",
         error.UnusedLocal => "local variable is never used",

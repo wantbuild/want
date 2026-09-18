@@ -18,24 +18,25 @@ mkTask = \(op: String, input: AnyValue) Task {
 }
 
 /// spawn asks the host to run the operator op on input, marshalling the task
-/// through the sys port in the context. The task is UNCRAFTed to its base
+/// through the sys port in the context. The sys port's motor is the base
+/// Product[String, AnyValue] of Task, so the task is UNCRAFTed to its base
 /// Product before the port operation: the host unmarshals the plain
 /// Product[String, AnyValue] shape.
 .spawn = \(ctx: Ctx, op: String, input: AnyValue) AnyValue {
     m = (ns.get ctx "sys")
     (#match (#which m) {
-        0: (#interact (#unwrapAnyValue (#Port Empty Empty) (#field m 1))
+        0: (#interact (#unwrapAnyValue (#Port (#Product String AnyValue) AnyValue) (#field m 1))
                 (#uncraft (mkTask op input))),
-        1: (#interact (#unwrapAnyValue (#Port Empty Empty) (#field m 1))
+        1: (#interact (#unwrapAnyValue (#Port (#Product String AnyValue) AnyValue) (#field m 1))
                 (#uncraft (mkTask op input))),
     })
 }
 
 /// ctxPort recovers the raw port token a well-known context entry binds. A
 /// context entry is an AnyValue wrapping a Port token; unwrapAnyValue derefs
-/// the AnyValue back to the (Port Empty Empty) it carries. The named key must
+/// the AnyValue back to the (Port Unit Unit) it carries. The named key must
 /// be present in the context (the build context always binds sys/stdin/stdout/
 /// stderr).
-.ctxPort = \(ctx: Ctx, name: String) (#Port Empty Empty) {
-    (#unwrapAnyValue (#Port Empty Empty) (#field (ns.get ctx name) 1))
+.ctxPort = \(ctx: Ctx, name: String) (#Port Unit Unit) {
+    (#unwrapAnyValue (#Port Unit Unit) (#field (ns.get ctx name) 1))
 }

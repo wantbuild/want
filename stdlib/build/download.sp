@@ -13,7 +13,7 @@ ns = (#import "ns")
 /// `task.hash`) and returns it as an FS. The task is sent as an annotated
 /// Struct so the host can address its fields by name.
 .downloadFile = \(ctx: Ctx, task: FileTask) FS {
-    (spawn ctx "download.file" task)
+    (#unwrapAnyValue FS (spawn ctx "download.file" task))
 }
 
 /// ArchiveFormat names the archive container download.tree expands. The names
@@ -36,7 +36,7 @@ ns = (#import "ns")
 /// downloadTree fetches an archive from one of the URLs (verified against
 /// the hash), expands it into a wantfs tree, and returns the resulting FS.
 .downloadTree = \(ctx: Ctx, task: TreeTask) FS {
-    (spawn ctx "download.tree" task)
+    (#unwrapAnyValue FS (spawn ctx "download.tree" task))
 }
 
 /// OCIImageTask pulls a container image from a registry and writes it into a
@@ -53,5 +53,5 @@ ns = (#import "ns")
 /// downloadOciImage pulls the OCI image described by the task and returns it
 /// as a read-only OCI layout FS.
 .downloadOciImage = \(ctx: Ctx, task: OCIImageTask) FS {
-    (spawn ctx "download.oci_image" task)
+    (#unwrapAnyValue FS (spawn ctx "download.oci_image" task))
 }

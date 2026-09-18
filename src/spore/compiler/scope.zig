@@ -616,7 +616,10 @@ pub const BuiltEnum = struct {
 /// n]`. zigcelium special-cases the annotated side so a 1-bit base stays an
 /// Array rather than collapsing to the leaf Bit.
 pub fn enumBaseType(io: std.Io, wo: stores.WO, n: u32) !myc.DynType {
-    return try bitWidthTy(io, wo, n);
+    // An enum's base is always `Array[Bit, n]` (matching myccanon.EnumBase),
+    // even for n == 1: a one-bit enum is distinct from the scalar Bit that a
+    // `B1` annotation names.
+    return .{ .array = .{ .elem = try anyTypeFor(io, wo, .{ .bit = .{} }), .len = n } };
 }
 
 /// buildEnumType resolves an Enum layout into its Distinct value: base is
@@ -775,7 +778,17 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             return .{ .array = .{ .elem = try anyTypeFor(io, wo, elem), .len = len } };
         },
         .port => {
-            return try portType(io, wo);
+            // `(Port M S)` carries the host port's motor (request) and sensor
+            // (response) types. They are resolved like any other type, so a
+            // port typed `(Port (Product String AnyValue) AnyValue)` checks its
+            // `interact` argument against the real request shape.
+            if (children.len != 3) return error.InvalidTypeExpr;
+            const motor = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[1]);
+            const sensor = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[2]);
+            return .{ .port = .{
+                .motor = try anyTypeFor(io, wo, motor),
+                .sensor = try anyTypeFor(io, wo, sensor),
+            } };
         },
         .ref => {
             if (children.len != 2) return error.InvalidTypeExpr;
@@ -921,8 +934,8 @@ pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
         const s = ret.parsed.Symbol;
         if (std.mem.eql(u8, s, "AnyValue")) return null;
         if (std.mem.eql(u8, s, "Unit")) return null;
-        if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) return null;
-        if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) return null;
+        // A `B<n>` symbol constrains the body to a bit string of that width;
+        // resolveTypeSym expands it to Bit (n == 1) or Array[Bit, n].
         return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, ret) catch null;
     }
     if (ret.parsed != .SExpr) return null;
@@ -941,10 +954,9 @@ pub fn resolveRetType(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
 /// `B<n>` symbol constrains the body to a bit string of that width. Unknown
 /// or unsupported widths yield null (no constraint), falling back to the
 /// normal translation rules.
-pub fn retExpected(io: std.Io, wo: stores.WO, ret: ast_mod.AST) !?myc.DynType {
-    // A `(Port M S)` return type resolves to the structural Port type; the
-    // motor/sensor arguments are not yet first-class spore types, so they are
-    // structurally void.
+pub fn retExpected(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, ret: ast_mod.AST) !?myc.DynType {
+    // A `(Port M S)` return type resolves to the structural Port type with
+    // M/S as the motor/sensor descriptors.
     if (ret.parsed == .SExpr) {
         const children = ret.parsed.SExpr;
         if (children.len > 0) {
@@ -952,7 +964,9 @@ pub fn retExpected(io: std.Io, wo: stores.WO, ret: ast_mod.AST) !?myc.DynType {
                 .Prim => |p| primFromName(p) == .Port,
                 else => false,
             };
-            if (head) return try portType(io, wo);
+            if (head) {
+                return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, ret) catch null;
+            }
         }
         return null;
     }
@@ -962,13 +976,10 @@ pub fn retExpected(io: std.Io, wo: stores.WO, ret: ast_mod.AST) !?myc.DynType {
     };
     if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
     if (std.mem.eql(u8, s, "Unit")) return null;
-    if (s.len == 2 and s[0] == 'B' and std.ascii.isDigit(s[1])) {
-        const n = s[1] - '0';
-        if (n == 1 or n == 8) return try bitWidthTy(io, wo, n);
-    }
-    if (s.len == 3 and s[0] == 'B' and std.ascii.isDigit(s[1]) and std.ascii.isDigit(s[2])) {
-        const n: u8 = tryParseTwoDigits(s[1], s[2]) orelse return null;
-        if (n == 16) return try bitWidthTy(io, wo, n);
+    // Any `B<n>` bit string: Bit for n == 1, Array[Bit, n] otherwise.
+    if (s.len >= 2 and s[0] == 'B' and isAllDigits(s[1..])) {
+        const n = std.fmt.parseInt(u16, s[1..], 10) catch return null;
+        return try bitWidthTy(io, wo, n);
     }
     return null;
 }

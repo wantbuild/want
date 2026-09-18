@@ -100,10 +100,14 @@ pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
 /// the infos in. It reports the first violation it finds as an error.
 pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo) !void {
     if (prog.len != infos.len) return error.LengthMismatch;
+    try checkResult(io, a, rw, ctx, infos);
+    for (prog, 0..) |ix, i| try checkOne(io, a, rw, data, prog, infos, ix, i);
+}
 
-    // The program's final node is its result: it is evaluated
-    // unconditionally, and it must evaluate to the context's declared
-    // output type (the proc's `out`, or the lazy's `out`).
+/// checkResult validates the program's final node: it is evaluated
+/// unconditionally, and it must evaluate to the context's declared output
+/// type (the proc's `out`, or the lazy's `out`).
+fn checkResult(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, infos: []const NodeInfo) !void {
     const last = infos[infos.len - 1];
     if (last.loop != null) return error.ResultInLoop;
     if (last.conds.len != 0) return error.ResultConditional;
@@ -113,146 +117,147 @@ pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data
     };
     const out_ty = try loadType(io, a, rw, out_at);
     if (!last.type_.eql(out_ty)) return error.ResultTypeMismatch;
+}
 
-    for (prog, 0..) |ix, i| {
-        switch (ix) {
-            .i1 => |inst| switch (inst.op) {
-                // WHICH extracts the active case index of a Sum.
-                .WHICH => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t != .sum) return error.WhichNonSum;
-                },
-                // UNCRAFT on a List must yield the canonical
-                // Product[Ref[Array[T, _]], B32] layout.
-                .UNCRAFT => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t == .list) {
-                        const want = try uncraftListType(io, a, rw, t.list.elem);
-                        if (!infos[i].type_.eql(want)) return error.UncraftShape;
-                    }
-                },
-                else => {},
+/// checkOne runs check's per-instruction constraints on node `i`.
+fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, ix: myc.I, i: usize) !void {
+    switch (ix) {
+        .i1 => |inst| switch (inst.op) {
+            // WHICH extracts the active case index of a Sum.
+            .WHICH => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .sum) return error.WhichNonSum;
             },
-            .i2 => |inst| switch (inst.op) {
-                // APPLY and ASK: the input operand must match the
-                // callee's expected input type (the proc's `in`,
-                // respectively the port's `motor`).
-                .APPLY => {
-                    const pt = try argType(infos, i, inst.arg0);
-                    if (pt != .proc) return error.ApplyNonProc;
-                    const in_ty = try loadType(io, a, rw, pt.proc.in);
-                    const arg_ty = try argType(infos, i, inst.arg1);
-                    if (!arg_ty.eql(in_ty)) return error.ApplyInputMismatch;
-                },
-                .ASK => {
-                    const pt = try argType(infos, i, inst.arg0);
-                    if (pt != .port) return error.AskNonPort;
-                    const in_ty = try loadType(io, a, rw, pt.port.motor);
-                    const arg_ty = try argType(infos, i, inst.arg1);
-                    if (!arg_ty.eql(in_ty)) return error.AskInputMismatch;
-                },
-                // CRAFT's checks live in checkCraft.
-                .CRAFT => try checkCraft(io, a, rw, infos, i, inst.arg0, inst.arg1),
-                // MUX: the selector must be Array[Bit, n] and the table
-                // must hold exactly 2^n entries.
-                .MUX => {
-                    const table = try argType(infos, i, inst.arg0);
-                    if (table != .array) return error.MuxNonArray;
-                    const sel = try argType(infos, i, inst.arg1);
-                    if (sel != .array) return error.MuxSelectorNotBits;
-                    const sel_elem = loadType(io, a, rw, sel.array.elem) catch return;
-                    if (sel_elem != .bit) return error.MuxSelectorNotBits;
-                    const n = sel.array.len;
-                    if (n < 32) {
-                        const want = @as(u64, 1) << @intCast(n);
-                        if (table.array.len != want) return error.MuxTableShape;
-                    }
-                },
-                // COND/COND_NOT's gate must be a Bit.
-                .COND, .COND_NOT => {
-                    const gate = try argType(infos, i, inst.arg0);
-                    if (gate != .bit) return error.CondGateNonBit;
-                },
-                // SLOT: a constant index must be within the array.
-                .SLOT => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t != .array) return error.SlotNonArray;
-                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
-                    if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
-                        if (idx >= t.array.len) return error.OutOfRange;
-                    }
-                },
-                // LIST_SLOT's index is a Size; list lengths are runtime
-                // values, so no static bound applies.
-                .LIST_SLOT => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t != .list) return error.SlotNonList;
-                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
-                },
-                // LIST_APPEND: the appended value must be the list's
-                // element type.
-                .LIST_APPEND => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t != .list) return error.ListAppendNonList;
-                    const elem = try loadType(io, a, rw, t.list.elem);
-                    const x = try argType(infos, i, inst.arg1);
-                    if (!x.eql(elem)) return error.ListAppendElemMismatch;
-                },
-                // UNITE requires exactly one operand to be defined: a
-                // cond gating one side must be complemented on the
-                // other. Without any complementary pair the unite is
-                // degenerate (both defined or both undefined together).
-                .UNITE => {
-                    const xs = try argConds(infos, i, inst.arg0);
-                    const ys = try argConds(infos, i, inst.arg1);
-                    if (!hasComplement(xs, ys)) return error.DegenerateUnite;
-                },
-                // DO's effect operand must carry at least one upstream
-                // port effect; otherwise the do performs nothing.
-                .DO => {
-                    const eff = try argEffects(infos, i, inst.arg0);
-                    if (eff.len == 0) return error.DoNoEffect;
-                },
-                // ANYVALUE_UNWRAP's value operand must be an AnyValue
-                // cell; its static argument names the output type.
-                .ANYVALUE_UNWRAP => {
-                    const t = try argType(infos, i, inst.arg1);
-                    if (t != .any_value) return error.AnyvalueUnwrapNonAnyvalue;
-                },
-                // ANYTYPE_UNWRAP's static argument names the type of the
-                // value it unwraps; a type's type is always a Type2, so
-                // the static node must evaluate to a Type2 descriptor.
-                .ANYTYPE_UNWRAP => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t != .type2) return error.AnytypeUnwrapNonType2;
-                },
-                else => {},
-            },
-            .i3 => |inst| switch (inst.op) {
-                // SET_SLOT: array operand, Size index, constant index in
-                // bounds.
-                .SET_SLOT => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t != .array) return error.SetSlotNonArray;
-                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
-                    if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
-                        if (idx >= t.array.len) return error.OutOfRange;
-                    }
-                },
-                // SET_FIELD: product operand, Size index, constant index
-                // in bounds.
-                .SET_FIELD => {
-                    const t = try argType(infos, i, inst.arg0);
-                    if (t != .product) return error.SetFieldNonProduct;
-                    try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
-                    if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
-                        if (idx >= t.product.len) return error.OutOfRange;
-                    }
-                },
-                else => {},
+            // UNCRAFT on a List must yield the canonical
+            // Product[Ref[Array[T, _]], B32] layout.
+            .UNCRAFT => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t == .list) {
+                    const want = try uncraftListType(io, a, rw, t.list.elem);
+                    if (!infos[i].type_.eql(want)) return error.UncraftShape;
+                }
             },
             else => {},
-        }
+        },
+        .i2 => |inst| switch (inst.op) {
+            // APPLY and ASK: the input operand must match the
+            // callee's expected input type (the proc's `in`,
+            // respectively the port's `motor`).
+            .APPLY => {
+                const pt = try argType(infos, i, inst.arg0);
+                if (pt != .proc) return error.ApplyNonProc;
+                const in_ty = try loadType(io, a, rw, pt.proc.in);
+                const arg_ty = try argType(infos, i, inst.arg1);
+                if (!arg_ty.eql(in_ty)) return error.ApplyInputMismatch;
+            },
+            .ASK => {
+                const pt = try argType(infos, i, inst.arg0);
+                if (pt != .port) return error.AskNonPort;
+                const in_ty = try loadType(io, a, rw, pt.port.motor);
+                const arg_ty = try argType(infos, i, inst.arg1);
+                if (!arg_ty.eql(in_ty)) return error.AskInputMismatch;
+            },
+            // CRAFT's checks live in checkCraft.
+            .CRAFT => try checkCraft(io, a, rw, infos, i, inst.arg0, inst.arg1),
+            // MUX: the selector must be Array[Bit, n] and the table
+            // must hold exactly 2^n entries.
+            .MUX => {
+                const table = try argType(infos, i, inst.arg0);
+                if (table != .array) return error.MuxNonArray;
+                const sel = try argType(infos, i, inst.arg1);
+                if (sel != .array) return error.MuxSelectorNotBits;
+                const sel_elem = loadType(io, a, rw, sel.array.elem) catch return;
+                if (sel_elem != .bit) return error.MuxSelectorNotBits;
+                const n = sel.array.len;
+                if (n < 32) {
+                    const want = @as(u64, 1) << @intCast(n);
+                    if (table.array.len != want) return error.MuxTableShape;
+                }
+            },
+            // COND/COND_NOT's gate must be a Bit.
+            .COND, .COND_NOT => {
+                const gate = try argType(infos, i, inst.arg0);
+                if (gate != .bit) return error.CondGateNonBit;
+            },
+            // SLOT: a constant index must be within the array.
+            .SLOT => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.SlotNonArray;
+                try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+                if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                    if (idx >= t.array.len) return error.OutOfRange;
+                }
+            },
+            // LIST_SLOT's index is a Size; list lengths are runtime
+            // values, so no static bound applies.
+            .LIST_SLOT => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .list) return error.SlotNonList;
+                try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+            },
+            // LIST_APPEND: the appended value must be the list's
+            // element type.
+            .LIST_APPEND => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .list) return error.ListAppendNonList;
+                const elem = try loadType(io, a, rw, t.list.elem);
+                const x = try argType(infos, i, inst.arg1);
+                if (!x.eql(elem)) return error.ListAppendElemMismatch;
+            },
+            // UNITE requires exactly one operand to be defined: a
+            // cond gating one side must be complemented on the
+            // other. Without any complementary pair the unite is
+            // degenerate (both defined or both undefined together).
+            .UNITE => {
+                const xs = try argConds(infos, i, inst.arg0);
+                const ys = try argConds(infos, i, inst.arg1);
+                if (!hasComplement(xs, ys)) return error.DegenerateUnite;
+            },
+            // DO's effect operand must carry at least one upstream
+            // port effect; otherwise the do performs nothing.
+            .DO => {
+                const eff = try argEffects(infos, i, inst.arg0);
+                if (eff.len == 0) return error.DoNoEffect;
+            },
+            // ANYVALUE_UNWRAP's value operand must be an AnyValue
+            // cell; its static argument names the output type.
+            .ANYVALUE_UNWRAP => {
+                const t = try argType(infos, i, inst.arg1);
+                if (t != .any_value) return error.AnyvalueUnwrapNonAnyvalue;
+            },
+            // ANYTYPE_UNWRAP's static argument names the type of the
+            // value it unwraps; a type's type is always a Type2, so
+            // the static node must evaluate to a Type2 descriptor.
+            .ANYTYPE_UNWRAP => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .type2) return error.AnytypeUnwrapNonType2;
+            },
+            else => {},
+        },
+        .i3 => |inst| switch (inst.op) {
+            // SET_SLOT: array operand, Size index, constant index in
+            // bounds.
+            .SET_SLOT => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.SetSlotNonArray;
+                try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+                if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                    if (idx >= t.array.len) return error.OutOfRange;
+                }
+            },
+            // SET_FIELD: product operand, Size index, constant index
+            // in bounds.
+            .SET_FIELD => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .product) return error.SetFieldNonProduct;
+                try checkSizeIndex(io, a, rw, infos, i, inst.arg1);
+                if (constIndex(io, rw, data, prog, try rel(i, inst.arg1))) |idx| {
+                    if (idx >= t.product.len) return error.OutOfRange;
+                }
+            },
+            else => {},
+        },
+        else => {},
     }
 }
 
@@ -289,9 +294,9 @@ fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []const No
         if (!isAnyValueCell(io, a, rw, val) and !isAnyTypeDescriptor(val)) return error.CraftPayloadNotAnyValue;
     }
 
-    const ts = staticSize(io, a, rw, ty);
-    const vs = staticSize(io, a, rw, val);
-    if (ts != null and vs != null and ts.? != vs.?) return error.CraftSizeMismatch;
+    const ts = try knownSize(io, a, rw, ty);
+    const vs = try knownSize(io, a, rw, val);
+    if (ts != vs) return error.CraftSizeMismatch;
 }
 
 /// fieldCode returns the type code a product field's descriptor names.
@@ -360,13 +365,14 @@ fn tagBits(n: usize) myc.Size {
     return bits;
 }
 
-/// staticSize returns the bit width of an instance of `ty`, or null when
-/// the width cannot be known statically: any opaque component, or a
-/// descriptor that cannot be loaded. Mirrors dyn.Type.sizeOf but reports
-/// unknown-ness instead of guessing a width.
-fn staticSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) ?myc.Size {
+/// knownSize returns the bit width of an instance of `ty`. A valid mycelium
+/// program only contains types with a known size, so every type must resolve:
+/// an opaque component, an absent descriptor (cid 0), a descriptor that fails
+/// to load, or a size that overflows are all errors rather than an "unknown
+/// size".
+pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) !myc.Size {
     return switch (ty) {
-        .opaque_ => null,
+        .opaque_ => error.UnknownSize,
         .type2 => |t2| t2.sizeOf(),
         .bit => 1,
         .ref => myc.REF_BITS,
@@ -378,36 +384,36 @@ fn staticSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) 
         .any_type => myc.ANY_TYPE_BITS,
         .any_value => myc.ANY_VALUE_BITS,
         .array => |x| blk: {
-            const elem = loadType(io, a, rw, x.elem) catch return null;
-            const es = staticSize(io, a, rw, elem) orelse return null;
-            break :blk std.math.mul(myc.Size, es, x.len) catch return null;
+            const elem = try loadType(io, a, rw, x.elem);
+            const es = try knownSize(io, a, rw, elem);
+            break :blk std.math.mul(myc.Size, es, x.len) catch return error.UnknownSize;
         },
         .sum => |elems| blk: {
             var max_bits: myc.Size = 0;
             for (elems) |e| {
-                if (e.ref.cid == 0) continue;
-                const e_ty = loadType(io, a, rw, e) catch return null;
-                max_bits = @max(max_bits, staticSize(io, a, rw, e_ty) orelse return null);
+                if (e.ref.cid == 0) return error.UnknownSize;
+                const e_ty = try loadType(io, a, rw, e);
+                max_bits = @max(max_bits, try knownSize(io, a, rw, e_ty));
             }
-            break :blk max_bits + tagBits(elems.len);
+            break :blk std.math.add(myc.Size, max_bits, tagBits(elems.len)) catch return error.UnknownSize;
         },
         .product => |elems| blk: {
             var total: myc.Size = 0;
             for (elems) |e| {
-                if (e.ref.cid == 0) continue;
-                const e_ty = loadType(io, a, rw, e) catch return null;
-                const s = staticSize(io, a, rw, e_ty) orelse return null;
-                total = std.math.add(myc.Size, total, s) catch return null;
+                if (e.ref.cid == 0) return error.UnknownSize;
+                const e_ty = try loadType(io, a, rw, e);
+                const s = try knownSize(io, a, rw, e_ty);
+                total = std.math.add(myc.Size, total, s) catch return error.UnknownSize;
             }
             break :blk total;
         },
         .tree => |t| blk: {
-            const base = loadType(io, a, rw, t.node) catch return null;
-            break :blk staticSize(io, a, rw, base);
+            const base = try loadType(io, a, rw, t.node);
+            break :blk try knownSize(io, a, rw, base);
         },
         .distinct => |d| blk: {
-            const base = loadType(io, a, rw, d.base) catch return null;
-            break :blk staticSize(io, a, rw, base);
+            const base = try loadType(io, a, rw, d.base);
+            break :blk try knownSize(io, a, rw, base);
         },
     };
 }
@@ -946,7 +952,7 @@ const StaticIndex = struct {
 /// SIZE_LITERAL, ZERO/ONE), the DATA constant (its value bytes read as a
 /// u32), or the least-significant-first CONCAT chain of 4-bit literals that
 /// Builder.indexConst emits, following IDENTITY aliases.
-fn constIndex(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, abs: usize) ?u32 {
+pub fn constIndex(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, abs: usize) ?u32 {
     const idx = constIndexBits(io, rw, data, prog, abs) orelse return null;
     return idx.value;
 }
@@ -993,4 +999,107 @@ fn constIndexBits(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const m
         },
         else => null,
     };
+}
+
+/// isConcrete reports whether the MVM can process a type: no Opaque component
+/// anywhere, except that a Ref may point at opaque bytes (Ref[Opaque]).
+pub fn isConcrete(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) bool {
+    return switch (ty) {
+        .opaque_ => false,
+        .ref => true,
+        .bit, .type2, .list, .lazy, .proc, .port, .any_prog, .any_type, .any_value => true,
+        .array => |x| blk: {
+            const e = loadType(io, a, rw, x.elem) catch break :blk false;
+            break :blk isConcrete(io, a, rw, e);
+        },
+        .sum => |es| blk: {
+            for (es) |e| {
+                if (e.ref.cid == 0) break :blk false;
+                const et = loadType(io, a, rw, e) catch break :blk false;
+                if (!isConcrete(io, a, rw, et)) break :blk false;
+            }
+            break :blk true;
+        },
+        .product => |es| blk: {
+            for (es) |e| {
+                if (e.ref.cid == 0) break :blk false;
+                const et = loadType(io, a, rw, e) catch break :blk false;
+                if (!isConcrete(io, a, rw, et)) break :blk false;
+            }
+            break :blk true;
+        },
+        .tree => |t| blk: {
+            const base = loadType(io, a, rw, t.node) catch break :blk false;
+            break :blk isConcrete(io, a, rw, base);
+        },
+        .distinct => |d| blk: {
+            const base = loadType(io, a, rw, d.base) catch break :blk false;
+            break :blk isConcrete(io, a, rw, base);
+        },
+    };
+}
+
+/// assertNoOpaque errors with OpaqueType when any node's analyzed type still
+/// contains Opaque (other than behind a Ref), i.e. the MVM would have to
+/// process opaque data.
+pub fn assertNoOpaque(
+    io: std.Io,
+    a: std.mem.Allocator,
+    rw: stores.RW,
+    prog: []const myc.I,
+    infos: []const NodeInfo,
+) !void {
+    _ = prog;
+    for (infos) |ni| {
+        if (!isConcrete(io, a, rw, ni.type_)) return error.OpaqueType;
+    }
+}
+
+/// CheckFail describes the first node a checkReport rejection surfaced: its
+/// index, its opcode name, and the error. It is the diagnostic surface for
+/// compiler frontends (spore) that validate emitted programs.
+pub const CheckFail = struct {
+    node: u32 = 0,
+    op: []const u8 = "",
+    err: anyerror = error.Unknown,
+};
+
+/// opName returns a short name for an instruction's opcode, for diagnostics.
+pub fn opName(ix: myc.I) []const u8 {
+    return switch (ix) {
+        .i0 => |z| @tagName(z.class),
+        .i1 => |z| @tagName(z.op),
+        .i2 => |z| @tagName(z.op),
+        .i3 => |z| @tagName(z.op),
+    };
+}
+
+/// checkReport runs analyze, check, and the Opaque rejection over prog,
+/// reporting the first rejected node (index, op name, error) in `fail`. It is
+/// the single diagnostic entry point for compiler frontends that validate
+/// programs they just emitted.
+pub fn checkReport(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, prog: []const myc.I, infos: []NodeInfo, fail: *CheckFail) !void {
+    if (prog.len != infos.len) return error.LengthMismatch;
+    fail.* = .{};
+    analyze(io, a, rw, ctx, data, prog, infos) catch |e| {
+        fail.* = .{ .err = e };
+        return e;
+    };
+    checkResult(io, a, rw, ctx, infos) catch |e| {
+        fail.* = .{ .err = e };
+        return e;
+    };
+    for (prog, 0..) |ix, i| {
+        checkOne(io, a, rw, data, prog, infos, ix, i) catch |e| {
+            fail.* = .{ .node = @intCast(i), .op = opName(ix), .err = e };
+            return e;
+        };
+    }
+    for (prog, 0..) |ix, i| {
+        if (!isConcrete(io, a, rw, infos[i].type_)) {
+            const e = error.OpaqueType;
+            fail.* = .{ .node = @intCast(i), .op = opName(ix), .err = e };
+            return e;
+        }
+    }
 }

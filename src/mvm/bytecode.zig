@@ -579,6 +579,14 @@ pub fn compile(
                         if (inst.op == .APPLY) {
                             inst_out.callee_ctx = .{ .proc = types[a0].proc };
                         }
+                        // The ASK result's static type is the port's sensor.
+                        // When that sensor is AnyValue, the host's response
+                        // AnyValue is itself the value: the VM must place the
+                        // whole cell (not its ref'd payload) in the result
+                        // register.
+                        if (inst.op == .ASK) {
+                            inst_out.aux2 = if (types[ui] == .any_value) 1 else 0;
+                        }
                     }
                 }
             },

@@ -591,7 +591,7 @@ test "a multi-parameter lambda-defined def with a trailing expression sets main"
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".add = \\(a: B32, b: B32) B32 {(#concat a b)}\nadd\n");
+    const output = try compileSource(&d.store, &d.diags, ".add = \\(a: B32, b: B32) B64 {(#concat a b)}\nadd\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
@@ -1242,11 +1242,27 @@ const Runner = struct {
 
 /// expectValue asserts that a VM result is content-identical to the value
 /// produced by marshaling `x` of comptime type `T` (both type and data).
+/// unwrapErased unwraps a value returned by a proc declared to return
+/// AnyValue: the erased cell's bytes are themselves an AnyValue (a Ref to the
+/// value bytes tagged with the value's real type descriptor). A concretely
+/// typed value is returned unchanged.
+fn unwrapErased(r: *Runner, result: myc.AnyValue) !myc.AnyValue {
+    if (result._type.type2.code == .ANY_VALUE) {
+        return try myc.load(myc.AnyValue, r.io(), r.ro(), result.ref.cast(myc.AnyValue));
+    }
+    return result;
+}
+
 fn expectValue(r: *Runner, result: myc.AnyValue, comptime T: type, x: T) !void {
+    // Under the corrected semantics a value returned by a proc declared to
+    // return AnyValue is a real erased AnyValue cell (the value bytes tagged
+    // with their type descriptor). Tests that assert value semantics unwrap
+    // the cell first; a concretely-typed result is compared directly.
+    const res = try unwrapErased(r, result);
     const want = try myc.AnyValue.init(T, r.io(), r.wo(), x);
-    try std.testing.expectEqual(want._type.ref.cid, result._type.ref.cid);
-    try std.testing.expectEqual(want._type.type2.code, result._type.type2.code);
-    try std.testing.expectEqual(want.ref.cid, result.ref.cid);
+    try std.testing.expectEqual(want._type.ref.cid, res._type.ref.cid);
+    try std.testing.expectEqual(want._type.type2.code, res._type.type2.code);
+    try std.testing.expectEqual(want.ref.cid, res.ref.cid);
 }
 
 test "def with a lambda compiles to a #Proc that returns its input" {
@@ -1352,7 +1368,7 @@ test "a lambda that closes over an enclosing variable compiles to a closure" {
     // The lambda references f's parameter x, so it closes over context and
     // compiles as a closure (Product[Ctx, In] input, the captured x in Ctx)
     // without needing #closure. Evaluating f yields that closure value.
-    const proc_value = try r.compileSymbol(".f = (#closure \\(x: B32) AnyValue {\\(y: B32) B32 {(#concat x y)}})\n", "f");
+    const proc_value = try r.compileSymbol(".f = (#closure \\(x: B32) AnyValue {\\(y: B32) B64 {(#concat x y)}})\n", "f");
 
     const Ctx = myc.Product(&.{});
     const InputT = myc.Product(&.{ Ctx, u32 });
@@ -1362,7 +1378,7 @@ test "a lambda that closes over an enclosing variable compiles to a closure" {
     } };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
 
-    const result = try r.runProcSync(proc_value, args);
+    const result = try unwrapErased(&r, try r.runProcSync(proc_value, args));
     try std.testing.expect(result._type.type2.code == .PROC);
     // The result is a closure (not a proc with an In-only input): its first
     // parameter is the closure context holding the captured x.
@@ -1385,7 +1401,7 @@ test "a lambda with no captures inside a closure compiles to a proc" {
     } };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
 
-    const result = try r.runProcSync(proc_value, args);
+    const result = try unwrapErased(&r, try r.runProcSync(proc_value, args));
     try std.testing.expect(result._type.type2.code == .PROC);
     // The inner lambda is a user-visible proc with an In-only flag
     // (proc_input_flag = 1). The VM reconstructs its descriptor from
@@ -1408,7 +1424,7 @@ test "a closure that captures an assignment runs with its context" {
     const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
 
-    const closure = try r.runProcSync(f, args);
+    const closure = try unwrapErased(&r, try r.runProcSync(f, args));
     try std.testing.expect(closure._type.type2.code == .PROC);
     try std.testing.expectEqual(@as(u24, 0), closure._type.type2.data);
 
@@ -1508,7 +1524,7 @@ test "a proc calls a two-parameter proc lambda with an In-only input" {
     // pick is a plain two-parameter proc; the call site passes the two
     // arguments as In directly, so pick reads them as fields 0 and 1 of its
     // input.
-    const proc_value = try r.compileSymbol(".pick = \\(a: B32, b: B32) B32 {(#concat a b)}\n.f = \\(x: B32, y: B32) B32 {(pick x y)}\n", "f");
+    const proc_value = try r.compileSymbol(".pick = \\(a: B32, b: B32) B64 {(#concat a b)}\n.f = \\(x: B32, y: B32) B64 {(pick x y)}\n", "f");
 
     const Inner = myc.Product(&.{ u32, u32 });
     const arg_val: Inner = .{ .data = .{ .@"0" = @as(u32, 0x11111111), .@"1" = @as(u32, 0x22222222) } };
@@ -1607,21 +1623,21 @@ test "match with three arms selects in order" {
     }
 }
 
-test "match arms must have the same type" {
+test "match arms of differing widths erase to a common AnyValue" {
     var r = Runner.init();
     defer r.deinit();
 
+    // The def returns AnyValue, so each match arm is a result position and is
+    // erased into a real AnyValue cell. Differing concrete widths therefore
+    // share the AnyValue type and the match compiles.
     const source =
-        \\.bad = \(x: B8) AnyValue {(#match x { 0 : 1, 1 : 256 })}
+        \\.f = \(x: B8) AnyValue {(#match x { 0 : 1, 1 : 256 })}
         \\
     ;
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule(source, &diags);
-    try std.testing.expectEqual(@as(usize, 1), diags.count());
-    try std.testing.expectEqualStrings("match arm types differ", diags.items.items[0].msg);
-    // The failed body is recorded, but the def is still recovered into the
-    // module's namespace.
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
     try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
 }
 
@@ -1683,10 +1699,11 @@ test "compiled interact dispatches through the registered handler" {
     var r = Runner.init();
     defer r.deinit();
 
-    // f(port) = interact(port, 7): the port is an untyped parameter, the
-    // value is the literal 7. The registered handler returns 8. A bare
-    // lambda takes In directly, so the input is the port itself.
-    const proc_value = try r.compileSymbol(".f = \\(port: AnyValue) AnyValue {(#interact port 7)}\n", "f");
+    // f(port) = interact(port, 7): the port is a (Port B8 B8), so the
+    // request 7 and the response 8 are both B8. The registered handler
+    // returns 8. A bare lambda takes In directly, so the input is the port
+    // itself.
+    const proc_value = try r.compileSymbol(".f = \\(port: (#Port B8 B8)) AnyValue {(#interact port 7)}\n", "f");
 
     const args = try myc.AnyValue.init(myc.Port(void, void), r.io(), r.wo(), myc.Port(void, void){ .token = 0x1234 });
 
@@ -1700,14 +1717,15 @@ test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
     var r = Runner.init();
     defer r.deinit();
 
-    // f(p) = interact(unwrapAnyValue((Port Empty Empty), field(p, 0)), 7). The
+    // f(p) = interact(unwrapAnyValue((Port B8 B8), field(p, 0)), 7). The
     // build context marshals each of its ports as an AnyValue wrapping a Port
     // token (assembleCtx does AnyValue.init(Port, ...)), so unwrapAnyValue is
     // the expression that recovers the raw 256-bit token: it loads the
-    // AnyValue cell's ref, checked against the (Port Empty Empty) type. The
-    // product field keeps the AnyValue cell intact (the apply input is dereffed
-    // by the VM, so a bare AnyValue param would arrive as a Port).
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product {av : AnyValue})) AnyValue {(#interact (#unwrapAnyValue (#Port Empty Empty) (#field p 0)) 7)}\n", "f");
+    // AnyValue cell's ref, checked against the (Port B8 B8) type (whose motor
+    // and sensor are B8, matching the request 7 and response 8). The product
+    // field keeps the AnyValue cell intact (the apply input is dereffed by
+    // the VM, so a bare AnyValue param would arrive as a Port).
+    const proc_value = try r.compileSymbol(".f = \\(p: (#Product {av : AnyValue})) AnyValue {(#interact (#unwrapAnyValue (#Port B8 B8) (#field p 0)) 7)}\n", "f");
 
     const port_tok = myc.Port(void, void){ .token = 0xDEADBEEF };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -1725,14 +1743,14 @@ test "unwrapAnyValue packs a deref'd port into a #Sum case payload" {
     var r = Runner.init();
     defer r.deinit();
 
-    // g(p) = field((Sum (Port Empty Empty) B8){0: unwrapAnyValue((Port Empty
-    // Empty), field(p, 0))}, 0). A linux.Input/Output case payload is exactly
-    // a (Port Empty Empty), so proving the deref'd port rounds-trips through a
+    // g(p) = field((Sum (Port Unit Unit) B8){0: unwrapAnyValue((Port Unit
+    // Unit), field(p, 0))}, 0). A linux.Input/Output case payload is exactly
+    // a (Port Unit Unit), so proving the deref'd port rounds-trips through a
     // Sum literal shows the stdinAttach/stdoutPort/stderrPort helpers build
     // their sums correctly. The result is dynamic (field's result type is not
     // tracked), so the def returns AnyValue and the test checks the resulting
     // Port value directly.
-    const proc_value = try r.compileSymbol(".g = \\(p: (#Product {av : AnyValue})) AnyValue {(#field (#typed (#Sum (#Port Empty Empty) B8) {0 : (#unwrapAnyValue (#Port Empty Empty) (#field p 0))}) 0)}\n", "g");
+    const proc_value = try r.compileSymbol(".g = \\(p: (#Product {av : AnyValue})) AnyValue {(#field (#typed (#Sum (#Port Unit Unit) B8) {0 : (#unwrapAnyValue (#Port Unit Unit) (#field p 0))}) 0)}\n", "g");
 
     const port_tok = myc.Port(void, void){ .token = 0xCAFEBABE };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -2508,11 +2526,12 @@ test "a typed task wrapper uncraffts its struct task" {
         .@"2" = try myc.String.init(r.io(), r.wo(), "sha256"),
     } };
     const input = try myc.AnyValue.init(FileTask, r.io(), r.wo(), task);
-    const result = try r.runProcSync(proc_value, input);
+    const result = try unwrapErased(&r, try r.runProcSync(proc_value, input));
 
     // The uncraft result's static type is the base Task product, so the
     // value crossing the port carries the plain Product descriptor (the
-    // shape the host's unwrapAnyValue expects).
+    // shape the host's unwrapAnyValue expects). The def returns AnyValue, so
+    // the result is a real erased cell wrapping that Product.
     try std.testing.expectEqual(myc.Type2.Product(2), result._type.type2);
     var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), result._type);
     defer ht.deinit();
@@ -2574,11 +2593,14 @@ test "test directive with wrong arity records a diag" {
     try std.testing.expectEqualStrings("test takes a description and a proc", d.diags.items.items[0].msg);
 }
 
-test "panic compiles as a bottom-typed body" {
+test "panic compiles as a bottom-typed body under AnyValue" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 {(#panic \"boom\")}\n");
+    // A panic's static type is the empty Sum (bottom); under an AnyValue
+    // declared out it is erased into a real AnyValue cell like any other
+    // concrete result. (A panic cannot satisfy a concrete declared out.)
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue {(#panic \"boom\")}\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);

@@ -7,7 +7,7 @@ ns = (#import "ns")
 .MountSrc = (#TaggedUnion {
     .snapshot  = build.FS
     .output    = Unit
-    .port      = (#Port Empty Empty)
+    .port      = (#Port Unit Unit)
     .empty_dir = Unit
     .procfs    = Unit
     .sysfs     = Unit
@@ -27,8 +27,8 @@ ns = (#import "ns")
 /// attached to a port, connected to a port, or an open empty (/dev/null) stream.
 .Input = (#TaggedUnion {
     .closed = Unit
-    .attach = (#Port Empty Empty)
-    .port   = (#Port Empty Empty)
+    .attach = (#Port Unit Unit)
+    .port   = (#Port Unit Unit)
     .empty  = Unit
 })
 
@@ -37,7 +37,7 @@ ns = (#import "ns")
 .Output = (#TaggedUnion {
     .closed = Unit
     .log    = Unit
-    .port   = (#Port Empty Empty)
+    .port   = (#Port Unit Unit)
 })
 
 /// CSpec is everything needed to spawn one process inside a new container. It
@@ -128,12 +128,12 @@ ns = (#import "ns")
 
 /// portSrc binds a host directory behind a port (e.g. the "cwd" context
 /// entry's host_rw port) as a mount source.
-.portSrc = \(p: (#Port Empty Empty)) MountSrc {
+.portSrc = \(p: (#Port Unit Unit)) MountSrc {
     {.port = p}
 }
 
 /// mountPort binds the directory behind a host port onto a container path.
-.mountPort = \(dst: String, p: (#Port Empty Empty)) Mount {
+.mountPort = \(dst: String, p: (#Port Unit Unit)) Mount {
     (mount dst (portSrc p))
 }
 
@@ -180,7 +180,7 @@ ns = (#import "ns")
 /// Struct (its base Product is the same plain Product the spec would uncraft
 /// to).
 .run = \(ctx: build.Ctx, cspec: CSpec) CSpawnResult {
-    (build.spawn ctx "linux.cspawn" cspec)
+    (#unwrapAnyValue CSpawnResult (build.spawn ctx "linux.cspawn" cspec))
 }
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

@@ -521,8 +521,17 @@ pub const VM = struct {
                     };
                     const result = try handler.interact(handler.ctx, port, any_value, self.mem.rw());
                     frame.interact_out_type = result;
-                    const res_data = try self.loadDataAlloc(result.ref.cid);
-                    try self.setReg(frame, inst.dest_reg, res_data);
+                    if (inst.aux2 == 1) {
+                        // The port's sensor is AnyValue, so the response
+                        // AnyValue is itself the value: the result register
+                        // must hold the whole cell (ref + type), not just the
+                        // bytes its ref points at. A later ANYVALUE_UNWRAP
+                        // reads this cell's ref.
+                        try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&result));
+                    } else {
+                        const res_data = try self.loadDataAlloc(result.ref.cid);
+                        try self.setReg(frame, inst.dest_reg, res_data);
+                    }
                 },
                 .ANYVALUE_UNWRAP => {
                     // arg0 is the compile-time type node (aux_type), arg1 the
