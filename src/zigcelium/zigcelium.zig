@@ -11,14 +11,13 @@
 //!   - enums            -> their backing integer
 //!   - arrays of non-value children -> element-wise arrays
 //!
-//! `Marshaller` carries options that affect marshalling. With `annotate_all`
-//! (or a type listed in `annotated_types`), a Zig struct/union/enum compiles
-//! to a `values.Distinct` whose mark is a myccanon annotation: a TypeInfo (a
-//! mycelium `Struct`/`TaggedUnion`) for a struct/union, or an EnumInfo for an
-//! enum. The annotation applies recursively to nested struct/union/enum
-//! fields. Mycelium value types (including `List`/`Array` elements) and the
-//! annotation machinery stay plain. The default `Marshaller{}` reproduces the
-//! plain mappings above exactly.
+//! `Marshaller` carries options that affect marshalling. A Zig struct/union/
+//! enum compiles to a `values.Distinct` whose mark is a myccanon annotation:
+//! a TypeInfo (a mycelium `Struct`/`TaggedUnion`) for a struct/union, or an
+//! EnumInfo for an enum. The annotation applies recursively to nested
+//! struct/union/enum fields, except types listed in `do_not_annotate`, which
+//! stay plain wherever they appear. Mycelium value types (including
+//! `List`/`Array` elements) and the annotation machinery stay plain.
 //!
 //! `can_marshal` is the single source of truth for which Zig types are
 //! supported; `typeOfMarshal`, `marshal`, and `unmarshal` mirror it.
@@ -67,22 +66,19 @@ pub fn can_marshal(x: type) bool {
 /// time; this lets them change the returned Zig type (e.g. a struct maps to
 /// `values.Distinct` rather than `myc.Product`).
 pub const Marshaller = struct {
-    /// annotate_all compiles every Zig struct to a myccanon Struct, every
-    /// tagged union to a myccanon TaggedUnion, and every enum to a myccanon
-    /// Enum (a `values.Distinct`) instead of a plain Product/Sum/backing
-    /// integer, recursively into their fields. It is the option executor
-    /// boundaries use so a spore program can address every nested field by
-    /// name. Mycelium value types and the annotation machinery
+    /// Structs, tagged unions, and enums are always compiled to a myccanon
+    /// Struct/TaggedUnion/Enum (a `values.Distinct`) rather than a plain
+    /// Product/Sum/backing integer, recursively into their fields. This is
+    /// what lets a spore program address every nested field by name. Mycelium
+    /// value types and the annotation machinery
     /// (TypeInfo/FieldInfo/EnumInfo/EnumValue) are never annotated.
-    annotate_all: bool = false,
 
-    /// annotated_types lists specific Zig struct/tagged-union/enum types that
-    /// compile to a myccanon Struct/TaggedUnion/Enum (a `values.Distinct`)
-    /// rather than a plain Product/Sum/backing integer. A listed type is
-    /// annotated wherever it appears, including as a nested field. Entries
-    /// must be struct, tagged-union, or enum types; anything else is a compile
-    /// error.
-    annotated_types: []const type = &.{},
+    /// do_not_annotate lists specific Zig struct/tagged-union/enum types that
+    /// stay plain (Product/Sum/backing integer) despite the annotate-always
+    /// default. The exclusion applies wherever the type appears, including as
+    /// a nested field or collection element. Use it for wire-format types and
+    /// other boundaries whose plain shape a counterpart depends on.
+    do_not_annotate: []const type = &.{},
 
     /// typeOfMarshal returns the Mycelium type for the Zig type `T`,
     /// honoring this Marshaller's options.
@@ -97,28 +93,21 @@ pub const Marshaller = struct {
     fn annotates(comptime self: Marshaller, comptime T: type) bool {
         if (comptime isAnnotationMachinery(T)) return false;
         if (comptime myc.isValue(T)) return false;
-        const is_listed = comptime self.listed(T);
-        switch (@typeInfo(T)) {
-            .@"struct" => return self.annotate_all or is_listed,
-            .@"union" => |union_info| {
-                if (union_info.tag_type == null) {
-                    if (is_listed) @compileError("annotated_types: " ++ @typeName(T) ++ " is an untagged union");
-                    return false;
-                }
-                return self.annotate_all or is_listed;
-            },
-            .@"enum" => return self.annotate_all or is_listed,
-            else => {
-                if (is_listed) @compileError("annotated_types: " ++ @typeName(T) ++ " is not a struct, tagged union, or enum");
-                return false;
-            },
-        }
+        // An explicit exclusion opts the type back out of the annotate-always
+        // default.
+        if (comptime self.excluded(T)) return false;
+        return switch (@typeInfo(T)) {
+            .@"struct" => true,
+            .@"union" => |union_info| union_info.tag_type != null,
+            .@"enum" => true,
+            else => false,
+        };
     }
 
-    /// listed reports whether `T` appears in annotated_types.
-    fn listed(comptime self: Marshaller, comptime T: type) bool {
-        inline for (self.annotated_types) |A| {
-            if (T == A) return true;
+    /// excluded reports whether `T` appears in do_not_annotate.
+    fn excluded(comptime self: Marshaller, comptime T: type) bool {
+        inline for (self.do_not_annotate) |E| {
+            if (T == E) return true;
         }
         return false;
     }
@@ -191,9 +180,9 @@ pub const Marshaller = struct {
 };
 
 /// typeOfMarshalCtx is the mapping used by `Marshaller.typeOfMarshal`:
-/// structs -> Product, tagged unions -> Sum, and every nested type mapped the
-/// same way. Any struct/union for which `self.annotates` holds becomes a
-/// `values.Distinct`, recursively through its fields.
+/// annotated structs -> Distinct(Struct Product), annotated tagged unions ->
+/// Distinct(TaggedUnion Sum), everything else mapped plainly, with every
+/// nested type mapped the same way.
 fn typeOfMarshalCtx(comptime self: Marshaller, comptime T: type) type {
     @setEvalBranchQuota(1_000_000);
     if (comptime self.annotates(T)) {
@@ -626,10 +615,15 @@ fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.Any
         const elem_at = try deriveAnyType(@field(T, "elem"), io, wo);
         return myc.AnyType.init(myc.RefType, io, wo, .{ .elem = elem_at });
     }
-    // values.Proc: `in`/`out` decls plus a `prog` field.
+    // values.Proc: `in`/`out` decls plus a `prog` field. The in/out types may
+    // be annotated Zig types, which are mapped through the default marshaller
+    // (mycelium value types pass through unchanged) before deriving.
     if (comptime @hasDecl(T, "in") and @hasDecl(T, "out")) {
-        const in_at = try deriveAnyType(@field(T, "in"), io, wo);
-        const out_at = try deriveAnyType(@field(T, "out"), io, wo);
+        const Default: Marshaller = .{};
+        const In = comptime Default.typeOfMarshal(@field(T, "in"));
+        const Out = comptime Default.typeOfMarshal(@field(T, "out"));
+        const in_at = try deriveAnyType(In, io, wo);
+        const out_at = try deriveAnyType(Out, io, wo);
         return myc.AnyType.init(myc.ProcType, io, wo, .{ .in = in_at, .out = out_at });
     }
     // Leaf kinds (AnyValue, AnyType, AnyProg, Prog, Port, ...): their mtype
@@ -830,4 +824,18 @@ pub fn sync(comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: stores.
 
 pub fn makeAnyValueCtx(ctx: *Ctx, comptime T: type, io: std.Io, x: T) !values.AnyValue {
     return (Marshaller{}).makeAnyValueCtx(ctx, T, io, x);
+}
+
+/// marshallerOf returns the Marshaller a type opts into via a `pub const
+/// marshaller: Marshaller` declaration, or the default (plain) Marshaller
+/// when it declares none. Only struct/union/enum/opaque types can carry a
+/// decl, so every other type resolves to the default.
+pub fn marshallerOf(comptime T: type) Marshaller {
+    switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => if (@hasDecl(T, "marshaller")) {
+            return T.marshaller;
+        },
+        else => {},
+    }
+    return .{};
 }

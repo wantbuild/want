@@ -135,7 +135,7 @@ pub const System = struct {
     // memory referenced by FS is owned by the System.
     pub fn import(self: *System, dir: std.Io.Dir) !MemFS {
         var tfs: WorkTree = undefined;
-        try tfs.init(self.alloc, self.io, dir);
+        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw());
         defer tfs.deinit();
         return try tfs.exportFS(self.alloc);
     }
@@ -160,7 +160,7 @@ pub const System = struct {
         const tfs = try self.alloc.create(WorkTree);
         errdefer self.alloc.destroy(tfs);
 
-        try tfs.init(self.alloc, self.io, dir);
+        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw());
         errdefer tfs.deinit();
 
         try self.watched_dirs.put(self.alloc, path_key, tfs);

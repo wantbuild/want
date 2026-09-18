@@ -8,6 +8,15 @@ const linux = @import("../exec/linux/linux.zig");
 const zmyc = @import("zigcelium");
 const exec_root = @import("../exec/root.zig");
 
+/// importTmpFile imports the file `sub_path` within `dir` into the store.
+/// wantfs.importPath requires an absolute host path, so the sub_path is
+/// resolved first.
+fn importTmpFile(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir, sub_path: []const u8) !wantfs.Root {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try dir.realPathFile(io, sub_path, &buf);
+    return wantfs.importPath(io, alloc, wo, buf[0..n]);
+}
+
 test "system spawns mvm.identity task and awaits result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -61,11 +70,9 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
 
     // Write the payload to a temp file so we can import it via wantfs.
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
-    var payload_file = try tmp.dir.openFile(std.testing.io, "payload", .{});
-    defer payload_file.close(std.testing.io);
 
     // Import the payload binary into the store via wantfs.
-    const root = try wantfs.importFile(std.testing.io, wo, payload_file);
+    const root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
     var mounts = [_]linux.CSpawnTask.Mount{
         .{ .dst = "/dev", .src = .empty_dir },
@@ -127,10 +134,8 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
-    var payload_file = try tmp.dir.openFile(std.testing.io, "payload", .{});
-    defer payload_file.close(std.testing.io);
 
-    const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
+    const init_root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
     // Build a snapshot root containing a single file.
     const io = std.testing.io;
@@ -190,10 +195,8 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
-    var payload_file = try tmp.dir.openFile(std.testing.io, "payload", .{});
-    defer payload_file.close(std.testing.io);
 
-    const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
+    const init_root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
     var mounts = [_]linux.CSpawnTask.Mount{
         .{ .dst = "/out", .src = .output },
@@ -256,10 +259,8 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
-    var payload_file = try tmp.dir.openFile(std.testing.io, "payload", .{});
-    defer payload_file.close(std.testing.io);
 
-    const init_root = try wantfs.importFile(std.testing.io, wo, payload_file);
+    const init_root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
     const stdin_port = try system.add_port(.{ .stdin = std.Io.File.stdin() });
     const stdout_port = try system.add_port(.{ .stdout = std.Io.File.stdout() });
@@ -316,9 +317,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
-    var payload_file = try tmp.dir.openFile(io, "payload", .{});
-    defer payload_file.close(io);
-    const root = try wantfs.importFile(io, wo, payload_file);
+    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     // The host staging dir is bind-mounted at /host so the payload can mark
     // that it is up (host-visible) and the test can observe it.

@@ -845,9 +845,11 @@ pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io
 
 /// scriptMarshaledType is the mycelium (marshaled) type a script result of Zig
 /// type `T` is compiled as. It is the type information the compiler infers
-/// against and the type a resulting Lazy carries as its output.
+/// against and the type a resulting Lazy carries as its output. `T` opts into
+/// annotated (Distinct) marshaling via a `pub const marshaller` declaration;
+/// without one the plain (default) Marshaller applies.
 pub fn scriptMarshaledType(comptime T: type) type {
-    return zmyc.typeOfMarshal(T);
+    return zmyc.marshallerOf(T).typeOfMarshal(T);
 }
 
 /// scriptExpectedType derives the `myc.DynType` a script's final expression is

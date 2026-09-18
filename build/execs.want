@@ -1,14 +1,37 @@
 // this file evaluates to a directory of executable binaries
-(import "build")
-(import "fs")
-(import "ziglang")
+build = (#import "build")
+paths = (#import "paths")
+zig   = (#import "zig")
 
-(def configs {
-    "want_amd64_linux" : (ziglang.newConfig {"amd64", "linux"}),
-})
+// arch, os
+Platform = (#Product String String)
+configs = [
+    {"amd64", "linux"},
+    {"arm64", "linux"},
+    {"arm64", "darwin"},
+])
 
-(fs.tree (map configs (proc {name: String, cfg: Config} fs.FS
-    (fs.ent name 0o644
-        (ziglang.buildExec build.DERIVED, cfg)
-    )
-)))
+.needs = [
+    {paths.unit "build.zig")
+    (paths.unit "build.zig.zon")
+    (paths.prefix "src")
+    (paths.prefix "stdlib")
+]
+.work = {
+    .fs = \(ctx: build.Ctx) build.FS {
+        // input is the filtered view of the filesystem based on needs, defined above
+        input = (build.input ctx)
+
+        (build.tree (#map configs \(cfg: Platform) build.Ent {
+            arch = (cfg 0)
+            os = (cfg 1)
+
+            // zigout will be the zig-out directory
+            zigout = (zig.build input)
+
+            bin = (build.pick zigout "want")
+            name = (#flatten (#list ["want_" os "_" arch]))
+            (build.ent name bin)
+        }))
+    }
+}

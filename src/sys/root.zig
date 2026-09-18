@@ -7,7 +7,6 @@ pub const Task = @import("job.zig").Task;
 pub const JobInfo = @import("job.zig").JobInfo;
 pub const JobCtx = @import("job.zig").JobCtx;
 pub const Result = @import("job.zig").Result;
-pub const Pipeline = @import("pipeline.zig").Pipeline;
 pub const JobID = @import("job.zig").JobID;
 pub const LogReader = @import("job.zig").LogReader;
 pub const FQJobID = @import("sys.zig").FQJobID;
@@ -38,8 +37,8 @@ pub fn UnmarshalTaskResult(comptime pairs: anytype) type {
 
 // unmarshalTask materializes task.op_name via myc.readString, compares it
 // against each pair's op_name, and on the first match unwraps task.input
-// (using `marshaller`, which must annotate the pair's type T — the exec
-// task_marshaller uses annotate_all) into T, returning it tagged in a
+// (using `marshaller`, which must annotate the pair's type T — structs and
+// tagged unions are annotated by default) into T, returning it tagged in a
 // UnmarshalTaskResult(pairs) union. If no pair matches, returns
 // error.UnknownOp.
 pub fn unmarshalTask(

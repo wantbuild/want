@@ -5,11 +5,22 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const spore = @import("spore");
 const zigcelium = @import("zigcelium");
-const want_init = @embedFile("embedded/want-init.wasm");
+const pathset = @import("pathset.zig");
 
-const wasm = sys.exec.wasm;
+const buildm = @import("build.zig");
+
+pub const ModuleConfig = buildm.ModuleConfig;
+pub const Module = buildm.Module;
+pub const Plan = buildm.Plan;
+pub const Target = buildm.Target;
+pub const MODULE_CONFIG_PATH = buildm.MODULE_CONFIG_PATH;
+pub const renderDiags = buildm.renderDiags;
+pub const planFromWire = buildm.planFromWire;
+pub const PathSet = pathset.PathSet;
+pub const Pipeline = @import("pipeline.zig").Pipeline;
+
 const spore_exec = sys.exec.spore;
-const mvm = sys.exec.mvm;
+const mvm_exec = sys.exec.mvm;
 
 // StdLib is the want standard library: a JSONSource whose keys are package
 // paths relative to the top-level stdlib/ (e.g. "build/build.sp") and whose
@@ -17,81 +28,6 @@ const mvm = sys.exec.mvm;
 // spore_stdlib) so `run` can hand it to a spore Builder alongside the
 // worktree source and the spore stdlib.
 pub const StdLib = spore.JSONSource.init(@import("stdlib").json);
-
-pub const ModuleConfig = struct {
-    deps: struct { prefix: []const u8, root: wantfs.Root },
-};
-
-/// Module is a thing to build all at once.
-pub const Module = struct {
-    /// src is the input to a build.
-    src: wantfs.Root,
-    cfg: ModuleConfig,
-};
-
-/// Target is a thing to be computed when building a Module
-pub const Target = struct {
-    dst: wantfs.PathSet,
-    from: union(enum(u2)) {
-        want: myc.Proc(spore.NS, myc.AnyValue),
-        wants: myc.Proc(spore.NS, myc.Unit),
-    },
-};
-
-/// Plan is the set of things that need to be built in order to completely
-/// build a Module
-pub const Plan = struct {
-    derived: []const Target,
-
-    /// query finds the first index of a Target that intersects with q.
-    /// query can be called repeatedly, incrementing start_at = idx + 1
-    /// start_at should be 0 initially to scan the whole list.
-    pub fn query(p: Plan, q: wantfs.PathSet, start_at: u32) ?u32 {
-        if (start_at >= p.derived.len) return null;
-        for (p.derived, 0..) |target, idx| {
-            if (target.dst.intersects(q)) return idx;
-        }
-        return null;
-    }
-};
-
-pub const Output = struct {
-    input: Module,
-    plan: Plan,
-    target_outputs: []const wantfs.Root,
-};
-
-/// build spawns the want-init wasm binary (built from src/want/init.zig)
-/// through the host wasm executor, the same path production takes. It mirrors
-/// the "want-init runs on the wasm executor" test in src/want/test.zig.
-pub fn build(bsys: *sys.System) !void {
-    const io = bsys.io;
-    const wasm_bytes = want_init;
-
-    const rw = bsys.fsstore.rw();
-    const wo = rw.wo();
-
-    var writer = wantfs.Writer.init(bsys.alloc, wo);
-    defer writer.deinit();
-    const root = try writer.flush(io);
-    const root_val = try sys.exec.task_marshaller.makeAnyValue(wantfs.Root, io, wo, root);
-
-    const op_name = try zigcelium.marshal([]const u8, io, wo, "wasm.run");
-    const exec_task = wasm.Task{
-        .wasm_binary = wasm_bytes,
-        .input = root_val,
-    };
-    const input = try exec_task.toAnyValue(io, wo);
-
-    const task = sys.Task{
-        .op_name = op_name,
-        .input = input,
-    };
-
-    const spawned = try bsys.spawn(rw.ro(), task);
-    const job = spawned[1];
-    _ = try job.await();
-}
 
 /// View mounts the current working directory and returns the worktree snapshot
 /// along with the `_/`-prefixed target path for `path`.
@@ -127,7 +63,7 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
 /// current working directory, so scripts can bind-mount it into containers.
 /// The spore side marshals the same shape (`ns.NS` is
 /// `List (Product String AnyValue)`).
-pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm.NS {
+pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm_exec.NS {
     // The cwd port binds the current working directory by its absolute host
     // path, so containers can bind-mount it (the shim resolves host_ro/host_rw
     // mounts against the host filesystem before entering the container).
@@ -145,7 +81,7 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm.NS {
         // ignore-stdio (e.g. zig's linker driver) can bind it at /dev/null.
         .{ .key = "devnull", .port = .{ .host_rw = "/dev/null" } },
     };
-    var entries: [known.len]mvm.NSEntry = undefined;
+    var entries: [known.len]mvm_exec.NSEntry = undefined;
     for (known, 0..) |k, i| {
         const myc_port = try bsys.add_port(k.port);
         // AnyValue.init (not makeAnyValue) so the Port descriptor closure is
@@ -155,7 +91,9 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm.NS {
             .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, myc_port),
         };
     }
-    return try zigcelium.marshal([]mvm.NSEntry, io, wo, entries[0..]);
+    // The namespace entries marshal plain (mvm.ns_marshaller) so the value's
+    // descriptor matches the spore stdlib's ns.NS exactly.
+    return try mvm_exec.ns_marshaller.marshal([]mvm_exec.NSEntry, io, wo, entries[0..]);
 }
 
 /// wantStdLibRoot renders the embedded want stdlib (StdLib) into a wantfs.Root
@@ -233,4 +171,89 @@ pub fn run(io: std.Io, bsys: *sys.System, path: []const u8) !void {
     }
     try w.writeAll("\n");
     try stdout_writer.flush();
+}
+
+/// spawnBuild is the `want build` entrypoint. It snapshots the current working
+/// directory into a wantfs tree and loads the module: the root WANT file is
+/// parsed into a ModuleConfig through spore's Builder.evalScript, and the tree
+/// is filtered down to the .want/.wants planning files. The plan/make phases
+/// are not implemented yet, so the parsed config is logged for now.
+pub fn spawnBuild(jsys: *sys.System) !void {
+    const io = jsys.io;
+    const alloc = jsys.alloc;
+
+    var v = try view(io, jsys, "");
+    defer v.deinit(alloc);
+
+    // The snapshot's blobs live in its own store, so reads and writes (the
+    // parsed config and the filtered planning tree) go through that store's
+    // RW handle.
+    const rw = v.snap.rw();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+
+    var mod = buildm.Module.load(io, alloc, rw, v.snap.root(), &diags) catch |err| {
+        if (err != error.NotAModule and err != error.InvalidModuleConfig) return err;
+        switch (err) {
+            error.NotAModule => std.log.err("not a module: no WANT file at the root of the current directory", .{}),
+            error.InvalidModuleConfig => std.log.err("not a module: the WANT file is not a valid module config", .{}),
+            else => unreachable,
+        }
+        if (diags.count() > 0) {
+            // Re-read the WANT source so the diagnostics carry line/column
+            // positions. If the re-read fails, fall back to the bare
+            // diagnostics render (byte offsets only).
+            const rendered = if (wantfs.readFileAlloc(io, alloc, rw.ro(), v.snap.root(), buildm.MODULE_CONFIG_PATH)) |src| blk: {
+                defer alloc.free(src);
+                break :blk try buildm.renderDiags(alloc, src, &diags);
+            } else |_| try diags.render(alloc);
+            defer alloc.free(rendered);
+            std.log.err("{s}", .{rendered});
+        }
+        return err;
+    };
+    defer mod.modcfg.deinit(alloc);
+
+    std.log.info("parsed module config: {d} ignore prefixes", .{mod.modcfg.ignore.len});
+    for (mod.modcfg.ignore) |prefix| {
+        std.log.info("ignore: {s}", .{prefix});
+    }
+
+    // Spawn the plan op as a Job, then await its completion. The op's own
+    // success log appears between the two lines (it runs inside the Job).
+    const spawned = try spawnPlan(jsys, v.snap.ro, v.snap.wo(), mod.cfgfs);
+    std.log.info("spawned want.plan job {s}", .{spawned[0].toString()});
+
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |val| val,
+        .err => return error.PlanFailed,
+    };
+    // Unwrap the wire Plan; its blobs live in the job's (system) store, so
+    // unwrap against that. The wire Plan's dst string specs are then
+    // converted into the rich PathSet form.
+    var wire = try sys.exec.task_marshaller.unwrapAnyValue(
+        sys.exec.want_exec.Plan,
+        io,
+        alloc,
+        jsys.fsstore.rw().ro(),
+        got,
+    );
+    defer wire.deinit(alloc);
+    var planned = try buildm.planFromWire(alloc, wire);
+    defer planned.deinit(alloc);
+    std.log.info("want.plan job done: plan has {d} target(s)", .{planned.targets.len});
+}
+
+/// spawnPlan marshals a want.plan task over `cfgfs` and schedules it on the
+/// system, returning the job's fully-qualified id and handle. The task blobs
+/// are posted to the snapshot store (`wo`), the store `cfgfs` already lives
+/// in; System.spawn syncs them into the job's own store.
+fn spawnPlan(jsys: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Root) !struct { sys.FQJobID, *sys.Job } {
+    const io = jsys.io;
+    const task = sys.exec.want_exec.PlanTask{ .cfgfs = cfgfs };
+    const op_name = try zigcelium.marshal([]const u8, io, wo, sys.exec.want_exec.OP_PLAN);
+    const input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, wo, task);
+    return jsys.spawn(ro, .{ .op_name = op_name, .input = input });
 }

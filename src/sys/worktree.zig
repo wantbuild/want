@@ -44,71 +44,65 @@ const Buffer = struct {
     }
 };
 
+/// Snapshot is an immutable view of the worktree at one generation.
+///
+/// It is deliberately minimal: just the encoded Root plus the read handle of
+/// the store holding its transitive data (the entry wire blobs and every
+/// file extent). Snapshots share one backing store — the WorkTree's blob
+/// store, which for a System-managed worktree is the persistent FSStore — so
+/// publishing a new generation posts only the new wire entries and changed
+/// file blobs, and a Snapshot is a cheap, allocation-light value to keep
+/// alive. Old snapshots whose blobs were pruned elsewhere are content-
+/// addressed and remain valid as long as their blobs exist.
 pub const Snapshot = struct {
-    arena: std.heap.ArenaAllocator,
-    fs: wantfs.MemFS,
     root: wantfs.Root,
-    store: stores.Mem,
-    handle_refs: usize,
+    store: stores.RO,
+    handle_count: usize,
 
-    fn create(alloc: std.mem.Allocator) !*Snapshot {
+    fn create(alloc: std.mem.Allocator, root: wantfs.Root, store: stores.RO) !*Snapshot {
         const snapshot = try alloc.create(Snapshot);
         errdefer alloc.destroy(snapshot);
-
-        snapshot.arena = std.heap.ArenaAllocator.init(alloc);
-        snapshot.fs = .{ .entries = &.{} };
-        snapshot.root = undefined;
-        snapshot.store = stores.Mem.init(alloc);
-        snapshot.handle_refs = 0;
+        snapshot.* = .{ .root = root, .store = store, .handle_count = 0 };
         return snapshot;
     }
 
-    fn createFromBuffer(alloc: std.mem.Allocator, io: std.Io, src: *const Buffer, blobs: stores.RO) !*Snapshot {
-        const snapshot = try Snapshot.create(alloc);
-        errdefer snapshot.destroy(alloc);
+    fn createFromBuffer(alloc: std.mem.Allocator, io: std.Io, src: *const Buffer, blobs: stores.RW) !*Snapshot {
+        // Temporary work (entry decode, wire encoding) runs on an arena; the
+        // resulting Root references only blobs posted to the backing store.
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const tmp = arena.allocator();
 
-        const salloc = snapshot.arena.allocator();
         var entries = std.ArrayList(wantfs.Entry).empty;
-        defer entries.deinit(salloc);
+        defer entries.deinit(tmp);
 
         var it = try src.map.iterator();
         defer it.deinit();
         while (try it.next()) |entry| {
-            try entries.append(salloc, .{
+            try entries.append(tmp, .{
                 .key = .{
-                    .path = try salloc.dupe(u8, entry.key.path),
+                    .path = try tmp.dupe(u8, entry.key.path),
                     .end_at = entry.key.end_at,
                 },
                 .value = entry.value,
             });
         }
 
-        snapshot.fs = .{ .entries = try entries.toOwnedSlice(salloc) };
-
-        for (snapshot.fs.entries) |entry| {
-            switch (entry.value) {
-                .extent => |extent| try copyBlob(io, blobs, snapshot.store.wo(), extent.ref.cid),
-                .info => {},
-            }
-        }
-
-        snapshot.root = try rootFromEntries(alloc, io, snapshot.fs.entries, snapshot.store.wo());
-        return snapshot;
+        const root = try rootFromEntries(tmp, io, entries.items, blobs.wo());
+        return Snapshot.create(alloc, root, blobs.ro());
     }
 
     fn destroy(self: *Snapshot, alloc: std.mem.Allocator) void {
-        self.store.deinit();
-        self.arena.deinit();
         alloc.destroy(self);
     }
 
     fn retain(self: *Snapshot) void {
-        self.handle_refs += 1;
+        self.handle_count += 1;
     }
 
     fn release(self: *Snapshot) void {
-        std.debug.assert(self.handle_refs > 0);
-        self.handle_refs -= 1;
+        std.debug.assert(self.handle_count > 0);
+        self.handle_count -= 1;
     }
 };
 
@@ -129,9 +123,18 @@ pub const WorkTree = struct {
     latest_gen: u64,
     last_compact_ns: i128,
     cancel_views: bool,
-    blob_store: stores.Mem,
+    /// blobs is the store every snapshot's transitive data lives in: file
+    /// extents (posted by the Importer during scans), entry wire blobs, and
+    /// anything derived through Handle.wo()/rw(). System-managed worktrees
+    /// share the persistent FSStore; tests back it with a Mem store.
+    blobs: stores.RW,
+    /// import_cache backs the Importer: host path -> extents of the file as
+    /// previously imported into blobs. Reusing it across scans skips
+    /// re-reading files whose size and mtime are unchanged.
+    import_cache: wantfs.Importer.Cache,
+    importer: wantfs.Importer,
 
-    pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+    pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, blobs: stores.RW) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try std.Io.Dir.realPath(dir, io, &path_buf);
         const own_dir = try std.Io.Dir.openDirAbsolute(io, path_buf[0..path_len], .{ .iterate = true });
@@ -156,16 +159,19 @@ pub const WorkTree = struct {
             .latest_gen = 0,
             .last_compact_ns = monoNowNs(),
             .cancel_views = false,
-            .blob_store = stores.Mem.init(alloc),
+            .blobs = blobs,
+            .import_cache = wantfs.Importer.Cache.init(alloc),
+            .importer = undefined,
         };
         self.buffer = try Buffer.create(self.alloc);
+        self.importer = wantfs.Importer.init(&self.import_cache, self.blobs.wo());
 
         self.scanDirIntoBuffer(self.dir, "", self.buffer) catch |err| {
             self.deinit();
             return err;
         };
 
-        const initial = try Snapshot.createFromBuffer(self.alloc, self.io, self.buffer, self.blob_store.ro());
+        const initial = try Snapshot.createFromBuffer(self.alloc, self.io, self.buffer, self.blobs);
         errdefer initial.destroy(self.alloc);
 
         self.latest_gen = 1;
@@ -194,7 +200,7 @@ pub const WorkTree = struct {
         }
         self.snapshots.deinit(self.alloc);
         self.buffer.destroy(self.alloc);
-        self.blob_store.deinit();
+        wantfs.Importer.clearCache(&self.import_cache);
 
         self.dir.close(self.io);
     }
@@ -231,7 +237,7 @@ pub const WorkTree = struct {
             .wt = self,
             .gen = self.latest_gen,
             .snapshot = snapshot,
-            .ro = snapshot.store.ro(),
+            .ro = snapshot.store,
         };
     }
 
@@ -253,7 +259,7 @@ pub const WorkTree = struct {
         defer self.lock.unlock(self.io);
 
         const latest = self.snapshots.get(self.latest_gen) orelse return error.NoGeneration;
-        return cloneFS(latest.fs, alloc);
+        return decodeFS(self.io, alloc, latest.store, latest.root);
     }
 
     fn workerMain(self: *WorkTree) void {
@@ -340,7 +346,7 @@ pub const WorkTree = struct {
         while (it.next()) |entry| {
             const gen = entry.key_ptr.*;
             if (gen == self.latest_gen) continue;
-            if (entry.value_ptr.*.handle_refs == 0) {
+            if (entry.value_ptr.*.handle_count == 0) {
                 to_drop.append(self.alloc, gen) catch {};
             }
         }
@@ -357,7 +363,7 @@ pub const WorkTree = struct {
         defer self.lock.unlock(self.io);
 
         if (self.snapshots.get(gen)) |snapshot| {
-            if (snapshot.handle_refs > 0) snapshot.release();
+            if (snapshot.handle_count > 0) snapshot.release();
         }
         self.collectGarbageLocked();
     }
@@ -378,9 +384,18 @@ pub const WorkTree = struct {
                 try self.scanDirIntoBuffer(sub, path, buffer);
             },
             .file => {
-                const data = try self.dir.readFileAlloc(self.io, path, self.alloc, .unlimited);
-                defer self.alloc.free(data);
-                try putFileEntries(buffer, self.io, self.blob_store.wo(), path, data);
+                var f = try self.dir.openFile(self.io, path, .{});
+                defer f.close(self.io);
+                // The Importer caches extents per path: a file whose size
+                // and mtime are unchanged is not re-read or re-posted across
+                // scans.
+                const exts = try self.importer.fileExtents(self.io, path, f);
+                try buffer.put(path, 0, .{ .info = .{ .mode = file_mode } });
+                var end_at: usize = 0;
+                for (exts) |ext| {
+                    end_at += ext.len;
+                    try buffer.put(path, end_at, .{ .extent = ext });
+                }
             },
             else => {},
         }
@@ -401,9 +416,18 @@ pub const WorkTree = struct {
                     try self.scanDirIntoBuffer(sub, rel_path, buffer);
                 },
                 .file => {
-                    const data = try dir.readFileAlloc(self.io, entry.name, self.alloc, .unlimited);
-                    defer self.alloc.free(data);
-                    try putFileEntries(buffer, self.io, self.blob_store.wo(), rel_path, data);
+                    var f = try dir.openFile(self.io, entry.name, .{});
+                    defer f.close(self.io);
+                    // The Importer caches extents per path: a file whose
+                    // size and mtime are unchanged is not re-read or
+                    // re-posted across scans.
+                    const exts = try self.importer.fileExtents(self.io, rel_path, f);
+                    try buffer.put(rel_path, 0, .{ .info = .{ .mode = file_mode } });
+                    var end_at: usize = 0;
+                    for (exts) |ext| {
+                        end_at += ext.len;
+                        try buffer.put(rel_path, end_at, .{ .extent = ext });
+                    }
                 },
                 else => {},
             }
@@ -440,7 +464,7 @@ pub const WorkTree = struct {
     }
 
     fn publishSnapshotLocked(self: *WorkTree) !void {
-        const next = try Snapshot.createFromBuffer(self.alloc, self.io, self.buffer, self.blob_store.ro());
+        const next = try Snapshot.createFromBuffer(self.alloc, self.io, self.buffer, self.blobs);
         errdefer next.destroy(self.alloc);
 
         const new_gen = self.latest_gen + 1;
@@ -475,35 +499,34 @@ pub const Handle = struct {
         return ptr;
     }
 
-    pub fn lookup(self: Handle, path: []const u8) !?wantfs.Info {
+    pub fn lookup(self: Handle, io: std.Io, path: []const u8) !?wantfs.Info {
         if (path.len == 0) return .{ .mode = dir_mode };
 
-        for (self.snapshot.fs.entries) |entry| {
-            if (entry.key.end_at != 0) continue;
-            if (!std.mem.eql(u8, entry.key.path, path)) continue;
-            switch (entry.value) {
-                .info => |info| return info,
-                .extent => return .{ .mode = file_mode },
-            }
-        }
+        // The snapshot Root is wire-encoded, so lookup decodes entries via
+        // Iter. Entries are sorted by (path, end_at), so an exact match
+        // returns immediately (the info entry precedes the path's extents);
+        // otherwise an entry strictly beneath `path` makes it a directory.
+        var it = try wantfs.Iter.init(io, std.heap.page_allocator, self.ro, self.snapshot.root, .{});
+        defer it.deinit();
 
-        for (self.snapshot.fs.entries) |entry| {
-            if (std.mem.eql(u8, entry.key.path, path)) {
+        var found: ?wantfs.Info = null;
+        while (try it.next(io)) |entry| {
+            const p = entry.key.path;
+            if (std.mem.eql(u8, p, path)) {
                 return switch (entry.value) {
                     .info => |info| info,
                     .extent => .{ .mode = file_mode },
                 };
             }
-            if (isDirectOrDescendant(entry.key.path, path)) {
-                return .{ .mode = dir_mode };
+            if (found == null and isDirectOrDescendant(p, path)) {
+                found = .{ .mode = dir_mode };
             }
         }
-
-        return null;
+        return found;
     }
 
     pub fn exportFS(self: Handle, alloc: std.mem.Allocator) !wantfs.MemFS {
-        return cloneFS(self.snapshot.fs, alloc);
+        return decodeFS(self.wt.io, alloc, self.ro, self.snapshot.root);
     }
 
     pub fn root(self: Handle) wantfs.Root {
@@ -511,39 +534,62 @@ pub const Handle = struct {
     }
 
     pub fn wo(self: Handle) stores.WO {
-        return self.snapshot.store.wo();
+        return self.wt.blobs.wo();
+    }
+
+    /// rw returns a read-write handle over the store holding the snapshot's
+    /// transitive data, so derived data (e.g. a filtered config tree) can be
+    /// written alongside it and read back.
+    pub fn rw(self: Handle) stores.RW {
+        return self.wt.blobs;
     }
 };
 
-fn cloneFS(fs: wantfs.MemFS, alloc: std.mem.Allocator) !wantfs.MemFS {
+/// decodeFS decodes the wire entries of `root` into a MemFS whose paths and
+/// entry slice are allocated from `alloc` (caller-owned; paths are duplicated
+/// because the iterator reuses its path buffer across entries).
+fn decodeFS(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: wantfs.Root) !wantfs.MemFS {
     var entries = std.ArrayList(wantfs.Entry).empty;
-    defer entries.deinit(alloc);
+    errdefer {
+        for (entries.items) |entry| alloc.free(entry.key.path);
+        entries.deinit(alloc);
+    }
 
-    for (fs.entries) |entry| {
-        const path_copy = try alloc.dupe(u8, entry.key.path);
-        errdefer alloc.free(path_copy);
+    var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
         try entries.append(alloc, .{
-            .key = .{ .path = path_copy, .end_at = entry.key.end_at },
+            .key = .{ .path = try alloc.dupe(u8, entry.key.path), .end_at = entry.key.end_at },
             .value = entry.value,
         });
     }
-
-    return .{
-        .entries = try entries.toOwnedSlice(alloc),
-    };
+    return .{ .entries = try entries.toOwnedSlice(alloc) };
 }
 
 fn rootFromEntries(alloc: std.mem.Allocator, io: std.Io, entries: []const wantfs.Entry, wo: stores.WO) !wantfs.Root {
-    var wire_entries = std.ArrayList(wantfs.WireEntry).empty;
-    defer wire_entries.deinit(alloc);
+    // Convert entries to wire format, posting each key's append bytes so the
+    // MEntry keys reference them in the store (the same shape Writer.push
+    // produces).
+    var mentries = std.ArrayList(wantfs.MEntry).empty;
+    defer mentries.deinit(alloc);
 
     var prev = wantfs.Key{ .path = "", .end_at = 0 };
     for (entries) |entry| {
-        try wire_entries.append(alloc, entry.to_wire(prev));
+        const went = entry.to_wire(prev);
+        const append = try zigcelium.marshal([]const u8, io, wo, went.key.append);
+        try mentries.append(alloc, .{
+            .key = .{
+                .append = append,
+                .backup = went.key.backup,
+                .padding = went.key.padding,
+                .end_at_delta = went.key.end_at_delta,
+            },
+            .value = entry.value,
+        });
         prev = entry.key;
     }
 
-    const entries_list = try zigcelium.marshal([]const wantfs.WireEntry, io, wo, wire_entries.items);
+    const entries_list = try zigcelium.marshal([]wantfs.MEntry, io, wo, mentries.items);
 
     const first_mkey = if (entries.len > 0) blk: {
         const k = entries[0].key;
@@ -571,26 +617,6 @@ fn rootFromEntries(alloc: std.mem.Allocator, io: std.Io, entries: []const wantfs
             .byte_count = byte_count,
         },
     };
-}
-
-fn putFileEntries(buffer: *Buffer, io: std.Io, blob_wo: stores.WO, path: []const u8, data: []const u8) !void {
-    try buffer.put(path, 0, .{ .info = .{ .mode = file_mode } });
-
-    var offset: usize = 0;
-    while (offset < data.len) {
-        const chunk_len = @min(max_blob_size, data.len - offset);
-        const chunk = data[offset .. offset + chunk_len];
-
-        const cid = try blob_wo.post(io, chunk);
-
-        const end_at = offset + chunk_len;
-        try buffer.put(path, end_at, .{ .extent = .{
-            .ref = .{ .cid = cid },
-            .len = @intCast(chunk_len),
-        } });
-
-        offset = end_at;
-    }
 }
 
 fn shouldIgnorePath(path: wantfs.Path) bool {
@@ -654,40 +680,6 @@ fn buffersEqual(a: *const Buffer, b: *const Buffer) bool {
     }
 }
 
-fn serializeEntries(alloc: std.mem.Allocator, entries: []const wantfs.Entry) ![]u8 {
-    var out = std.ArrayList(u8).empty;
-    defer out.deinit(alloc);
-
-    for (entries) |entry| {
-        if (entry.key.path.len > std.math.maxInt(u16)) return error.PathTooLong;
-        const path_len: u16 = @intCast(entry.key.path.len);
-        try out.appendSlice(alloc, std.mem.asBytes(&path_len));
-        try out.appendSlice(alloc, entry.key.path);
-        try out.appendSlice(alloc, std.mem.asBytes(&entry.key.end_at));
-
-        switch (entry.value) {
-            .info => |info| {
-                try out.append(alloc, 0);
-                try out.appendSlice(alloc, std.mem.asBytes(&info.mode));
-            },
-            .extent => |extent| {
-                try out.append(alloc, 1);
-                try out.appendSlice(alloc, std.mem.asBytes(&extent.ref.cid));
-                try out.appendSlice(alloc, std.mem.asBytes(&extent.len));
-            },
-        }
-    }
-
-    return out.toOwnedSlice(alloc);
-}
-
-fn copyBlob(io: std.Io, ro: stores.RO, wo: stores.WO, cid: stores.CID) !void {
-    var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
-    const n = try ro.get(io, cid, &buf);
-    const posted = try wo.post(io, buf[0..n]);
-    if (posted != cid) return error.CIDMismatch;
-}
-
 fn monoNowNs() i128 {
     var ts: std.os.linux.timespec = undefined;
     const rc = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &ts);
@@ -711,17 +703,20 @@ test "txnfs snapshot lookup works" {
     try tmp.dir.createDirPath(std.testing.io, "sub");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "sub/beta.txt", .data = "beta" });
 
+    var blob_store = stores.Mem.init(std.testing.allocator);
+    defer blob_store.deinit();
+
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
     defer txnfs.deinit();
 
     var snap = try txnfs.view(std.testing.io, null);
     defer snap.deinit();
 
-    try std.testing.expect((try snap.lookup("alpha.txt")) != null);
-    try std.testing.expect((try snap.lookup("sub")) != null);
-    try std.testing.expect((try snap.lookup("sub/beta.txt")) != null);
-    try std.testing.expect((try snap.lookup("missing")) == null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "alpha.txt")) != null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "sub")) != null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "sub/beta.txt")) != null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "missing")) == null);
 }
 
 test "background watcher stages and view compacts" {
@@ -730,8 +725,11 @@ test "background watcher stages and view compacts" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a" });
 
+    var blob_store = stores.Mem.init(std.testing.allocator);
+    defer blob_store.deinit();
+
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
     defer txnfs.deinit();
 
     var snap1 = try txnfs.view(std.testing.io, null);
@@ -759,8 +757,11 @@ test "view waits for next generation when after_gen is set" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
+    var blob_store = stores.Mem.init(std.testing.allocator);
+    defer blob_store.deinit();
+
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
     defer txnfs.deinit();
 
     const start_gen = txnfs.generation();
@@ -783,7 +784,7 @@ test "view waits for next generation when after_gen is set" {
     defer snap.deinit();
 
     try std.testing.expect(snap.gen > start_gen);
-    try std.testing.expect((try snap.lookup("later.txt")) != null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "later.txt")) != null);
 }
 
 test "large files are split into multiple extents" {
@@ -796,8 +797,11 @@ test "large files are split into multiple extents" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.bin", .data = oversized });
 
+    var blob_store = stores.Mem.init(std.testing.allocator);
+    defer blob_store.deinit();
+
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir);
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
     defer txnfs.deinit();
 
     var snap = try txnfs.view(std.testing.io, null);

@@ -90,8 +90,11 @@ pub const Executor = struct {
             sync_dirs.deinit(alloc);
         }
 
-        // Output staging dirs to import into wantfs after the child exits.
+        // Output staging dirs to import into wantfs after the child exits,
+        // paired with their absolute host paths (captured at mount time; the
+        // paths are arena-allocated and live for the duration of exec).
         var output_dirs: std.ArrayList(std.Io.Dir) = .empty;
+        var output_dir_paths: std.ArrayList([]const u8) = .empty;
         defer {
             for (output_dirs.items) |*d| d.close(io);
             output_dirs.deinit(alloc);
@@ -120,6 +123,7 @@ pub const Executor = struct {
                     try output_dirs.append(alloc, dir);
                     // abs_path is arena-allocated and lives for the duration of exec().
                     const abs_path = try realDirPath(io, alloc, dir);
+                    try output_dir_paths.append(alloc, abs_path);
                     break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
                 },
                 .port => |p| blk: {
@@ -220,8 +224,8 @@ pub const Executor = struct {
         const wo = jc.store.wo();
         var outputs = std.ArrayList(wantfs.Root).empty;
         defer outputs.deinit(alloc);
-        for (output_dirs.items) |*d| {
-            const root = try wantfs.importDir(io, alloc, wo, d.*);
+        for (output_dir_paths.items) |path| {
+            const root = try wantfs.importPath(io, alloc, wo, path);
             try outputs.append(alloc, root);
         }
 

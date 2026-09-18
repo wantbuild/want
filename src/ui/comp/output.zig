@@ -2,6 +2,7 @@ const std = @import("std");
 const framectx = @import("../framectx.zig");
 const job = @import("job.zig");
 const wantfs = @import("wantfs");
+const want = @import("want");
 const sys = @import("sys");
 
 const Output = @This();
@@ -10,7 +11,7 @@ pub fn draw(
     _: *Output,
     alloc: std.mem.Allocator,
     io: std.Io,
-    pipelines: *const std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline),
+    pipelines: *const std.AutoHashMapUnmanaged(*sys.WorkTree, *want.Pipeline),
     ctx: framectx.FrameCtx,
 ) void {
     var y: f32 = 8;
@@ -26,12 +27,15 @@ pub fn draw(
         const wt = entry.key_ptr.*;
         const pipeline = entry.value_ptr.*;
 
-        var query = pipeline.getQuery(alloc) catch continue;
-        defer query.deinit(alloc);
+        const query = pipeline.getQuery(alloc) catch continue;
+        defer {
+            for (query) |*q| @constCast(q).deinit(alloc);
+            alloc.free(query);
+        }
 
         var query_writer: std.Io.Writer.Allocating = .init(alloc);
         defer query_writer.deinit();
-        writePathSetPretty(&query_writer.writer, query, 0) catch continue;
+        writePathSetList(&query_writer.writer, "OR", query, 0) catch continue;
         const query_text = query_writer.written();
 
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -124,26 +128,16 @@ fn writeIndent(writer: *std.Io.Writer, n: usize) !void {
     }
 }
 
-fn writePathSetPretty(writer: *std.Io.Writer, set: wantfs.PathSet, indent: usize) anyerror!void {
+fn writePathSetPretty(writer: *std.Io.Writer, set: want.PathSet) anyerror!void {
     switch (set) {
         .empty => try writer.writeAll("(empty)"),
         .unit => |p| try writer.print("(unit \"{s}\")", .{p}),
         .prefix => |p| try writer.print("(prefix \"{s}\")", .{p}),
         .suffix => |p| try writer.print("(suffix \"{s}\")", .{p}),
-        .NOT => |child| {
-            try writer.writeAll("(NOT\n");
-            try writeIndent(writer, indent + 2);
-            try writePathSetPretty(writer, child.*, indent + 2);
-            try writer.writeByte('\n');
-            try writeIndent(writer, indent);
-            try writer.writeByte(')');
-        },
-        .AND => |children| try writePathSetList(writer, "AND", children, indent),
-        .OR => |children| try writePathSetList(writer, "OR", children, indent),
     }
 }
 
-fn writePathSetList(writer: *std.Io.Writer, label: []const u8, children: []const wantfs.PathSet, indent: usize) anyerror!void {
+fn writePathSetList(writer: *std.Io.Writer, label: []const u8, children: []const want.PathSet, indent: usize) anyerror!void {
     try writer.print("({s} [", .{label});
     if (children.len == 0) {
         try writer.writeAll("])");
@@ -152,7 +146,7 @@ fn writePathSetList(writer: *std.Io.Writer, label: []const u8, children: []const
     try writer.writeByte('\n');
     for (children, 0..) |child, i| {
         try writeIndent(writer, indent + 2);
-        try writePathSetPretty(writer, child, indent + 2);
+        try writePathSetPretty(writer, child);
         if (i + 1 < children.len) try writer.writeByte(',');
         try writer.writeByte('\n');
     }

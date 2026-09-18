@@ -126,7 +126,7 @@ test "wire types marshal and unmarshal" {
     try std.testing.expectEqual(index_in.byte_count, index_out.byte_count);
 }
 
-test "symlinks roundtrip through importDir and materialize" {
+test "symlinks roundtrip through importPath and materialize" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
@@ -141,7 +141,10 @@ test "symlinks roundtrip through importDir and materialize" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
-    const root = try wantfs.importDir(io, alloc, mem.wo(), src.dir);
+    // importPath needs an absolute host path.
+    var src_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const src_path_len = try src.dir.realPath(io, &src_path_buf);
+    const root = try wantfs.importPath(io, alloc, mem.wo(), src_path_buf[0..src_path_len]);
 
     var dst = std.testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();
@@ -158,7 +161,9 @@ test "symlinks roundtrip through importDir and materialize" {
 
     // Re-import the materialized tree and confirm the symlink path, target,
     // and mode (0o120000) survive the round-trip.
-    const root2 = try wantfs.importDir(io, alloc, mem.wo(), dst.dir);
+    var dst_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dst_path_len = try dst.dir.realPath(io, &dst_path_buf);
+    const root2 = try wantfs.importPath(io, alloc, mem.wo(), dst_path_buf[0..dst_path_len]);
 
     var it = try wantfs.Iter.init(io, alloc, mem.ro(), root2, .{});
     defer it.deinit();

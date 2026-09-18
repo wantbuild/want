@@ -285,7 +285,7 @@ test "spawn outputs into host_rw mount" {
     try std.testing.expectEqualStrings("spawn-ok\n", written);
 }
 
-test "wantfs materialize/importDir roundtrip" {
+test "wantfs materialize/importPath roundtrip" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 
     const alloc = std.testing.allocator;
@@ -300,7 +300,10 @@ test "wantfs materialize/importDir roundtrip" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
-    const root = try wantfs.importDir(io, alloc, mem.wo(), src.dir);
+    // importPath needs an absolute host path.
+    var src_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const src_path_len = try src.dir.realPath(io, &src_path_buf);
+    const root = try wantfs.importPath(io, alloc, mem.wo(), src_path_buf[0..src_path_len]);
 
     var dst = std.testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();

@@ -1,4 +1,5 @@
+// Module config: `ignore` is a list of path prefixes to skip.
+// Legacy fields pending schema support: deps: {}, vcs: "git"
 {
-	deps: {},
-	vcs: "git",
+	ignore: [],
 }

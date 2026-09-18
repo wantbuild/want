@@ -15,11 +15,15 @@ pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
 
 /// task_marshaller is the single Marshaller used to marshal and unmarshal
-/// every executor's task input and result. `annotate_all` makes every Zig
-/// struct/union a myccanon Struct/TaggedUnion, recursively, so a spore program
-/// can address any nested field by name. The sys.Task envelope itself is a
-/// plain Product and is marshalled with the default (plain) Marshaller.
-pub const task_marshaller: zigcelium.Marshaller = .{ .annotate_all = true };
+/// every executor's task input and result. Structs/unions/enums are always
+/// annotated as myccanon Struct/TaggedUnion/Enum, recursively, so a spore
+/// program can address any nested field by name. `sys.Task` is the one
+/// exception: the job envelope stays a plain Product (DESIGN: a Task is
+/// `(Product String AnyValue)`), matching the plain shape build.sp uncrafts
+/// before sending a task through the sys port.
+pub const task_marshaller: zigcelium.Marshaller = .{
+    .do_not_annotate = &.{sys.Task},
+};
 
 const Linux = linux;
 const Wasm = wasm;
@@ -272,9 +276,7 @@ pub fn shouldCache(op: []const u8) bool {
     for (download.Executor.op_names) |name| {
         if (std.mem.eql(u8, op, name)) return true;
     }
-    for (want_exec.Executor.op_names) |name| {
-        if (std.mem.eql(u8, op, name)) return true;
-    }
+    if (std.mem.eql(u8, op, "want.pick")) return true;
     return false;
 }
 

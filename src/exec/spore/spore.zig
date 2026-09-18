@@ -627,7 +627,7 @@ test "spore.run Task marshals and unmarshals a namespace" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    const ns = try zigcelium.marshal([]mvm.NSEntry, std.testing.io, store.wo(), &.{});
+    const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, std.testing.io, store.wo(), &.{});
     const task = Task{ .srcs = &.{}, .path = "a.sp", .ns = ns };
     const av = try exec_root.task_marshaller.makeAnyValue(Task, std.testing.io, store.wo(), task);
     const got = try exec_root.task_marshaller.unwrapAnyValue(Task, std.testing.io, alloc, store.ro(), av);
@@ -658,7 +658,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
         .value = try zigcelium.makeAnyValue(myc.Port(void, void), io, rw.wo(), port),
     };
     var entries = [_]mvm.NSEntry{entry};
-    const ns = try zigcelium.marshal([]mvm.NSEntry, io, rw.wo(), entries[0..]);
+    const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, io, rw.wo(), entries[0..]);
 
     const task = Task{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
     const stask = sys.Task{

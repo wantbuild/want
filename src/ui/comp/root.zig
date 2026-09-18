@@ -9,6 +9,7 @@ const watchlist = @import("watchlist.zig");
 const framectx = @import("../framectx.zig");
 const git = @import("git");
 const wantfs = @import("wantfs");
+const want = @import("want");
 const sys = @import("sys");
 
 const filetree_min_width: f32 = 500;
@@ -118,7 +119,7 @@ pub const State = struct {
     keymap: KeyMap,
     selection_color: framectx.U32,
     system: *sys.System,
-    pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline),
+    pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *want.Pipeline),
     font_size: f32,
     active_palette: PaletteType,
     palette_state: palette.State,
@@ -137,11 +138,11 @@ pub const State = struct {
             alloc.free(url);
         }
 
-        var pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *sys.Pipeline) = .{};
+        var pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *want.Pipeline) = .{};
         errdefer pipelines.deinit(alloc);
 
         for (worktrees) |wt| {
-            const pipeline = try alloc.create(sys.Pipeline);
+            const pipeline = try alloc.create(want.Pipeline);
             errdefer alloc.destroy(pipeline);
             try pipeline.init(system, wt, alloc);
             try pipelines.put(alloc, wt, pipeline);
@@ -361,14 +362,15 @@ pub const State = struct {
 
         var it = self.pipelines.valueIterator();
         while (it.next()) |pipeline| {
-            pipeline.*.setQuery(owned.query) catch {};
+            pipeline.*.setQuery(owned.children) catch {};
         }
     }
 
     pub const OwnedPipelineQuery = struct {
-        query: wantfs.PathSet,
+        /// children is the build query: the any-of list of specs derived
+        /// from the watchlist.
         paths: [][]u8,
-        children: []wantfs.PathSet,
+        children: []want.PathSet,
 
         pub fn deinit(self: *OwnedPipelineQuery, alloc: std.mem.Allocator) void {
             for (self.paths) |p| alloc.free(p);
@@ -385,7 +387,7 @@ pub const State = struct {
             owned_paths_list.deinit(alloc);
         }
 
-        var children_list = std.ArrayList(wantfs.PathSet).empty;
+        var children_list = std.ArrayList(want.PathSet).empty;
         errdefer children_list.deinit(alloc);
 
         for (self.watchlist_state.paths.items) |p| {
@@ -409,15 +411,7 @@ pub const State = struct {
         const children = try children_list.toOwnedSlice(alloc);
         errdefer alloc.free(children);
 
-        var query: wantfs.PathSet = .empty;
-        if (children.len == 1) {
-            query = children[0];
-        } else if (children.len > 1) {
-            query = .{ .OR = children };
-        }
-
         return .{
-            .query = query,
             .paths = owned_paths,
             .children = children,
         };

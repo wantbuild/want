@@ -2743,7 +2743,10 @@ test "compileScript evaluates a trailing table literal" {
     defer diags.deinit();
 
     const Pair = struct { a: []const u8, b: []const u8 };
-    const p = try evalScript(&store, &diags, Pair, "{0: \"x\", 1: \"y\"}\n");
+    // A struct result marshals as an annotated Distinct Struct, so the
+    // literal must be name-keyed (numeric keys are positional-only for plain
+    // Products).
+    const p = try evalScript(&store, &diags, Pair, "{a: \"x\", b: \"y\"}\n");
     defer std.testing.allocator.free(p.a);
     defer std.testing.allocator.free(p.b);
     try std.testing.expectEqualStrings("x", p.a);

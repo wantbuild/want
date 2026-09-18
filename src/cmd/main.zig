@@ -11,6 +11,50 @@ const exec_linux = sys.exec.linux;
 /// CLI exits with the interrupted status).
 var interrupted = std.atomic.Value(bool).init(false);
 
+/// program_io and program_start are shared with timedLogFn, which has no io
+/// parameter of its own: main sets them (before anything logs) so every
+/// std.log line can be stamped with the seconds elapsed since startup. They
+/// are written once before any threads spawn and read-only afterwards.
+var program_io: std.Io = undefined;
+var program_start: std.Io.Timestamp = undefined;
+
+pub const std_options: std.Options = .{
+    .logFn = timedLogFn,
+};
+
+/// timedLogFn is std.log's default terminal formatter with the elapsed
+/// seconds since program start prepended to each line: a dim timestamp, then
+/// the colored level (and scope, when set), then the message.
+fn timedLogFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime format: []const u8, args: anytype) void {
+    const elapsed = program_start.durationTo(std.Io.Timestamp.now(program_io, .awake)).nanoseconds;
+    const seconds: f64 = @as(f64, @floatFromInt(elapsed)) / std.time.ns_per_s;
+
+    const io = std.Options.debug_io;
+    const prev = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(prev);
+    var buffer: [256]u8 = undefined;
+    const stderr = std.debug.lockStderr(&buffer).terminal();
+    defer std.debug.unlockStderr();
+
+    stderr.setColor(.dim) catch {};
+    stderr.writer.print("[{d: >7.3}s] ", .{seconds}) catch {};
+    stderr.setColor(switch (level) {
+        .err => .red,
+        .warn => .yellow,
+        .info => .green,
+        .debug => .magenta,
+    }) catch {};
+    stderr.setColor(.bold) catch {};
+    stderr.writer.writeAll(level.asText()) catch {};
+    stderr.setColor(.reset) catch {};
+    stderr.setColor(.dim) catch {};
+    stderr.setColor(.bold) catch {};
+    if (scope != .default) stderr.writer.print("({t})", .{scope}) catch {};
+    stderr.writer.writeAll(": ") catch {};
+    stderr.setColor(.reset) catch {};
+    stderr.writer.print(format ++ "\n", args) catch {};
+}
+
 /// cliSignalHandler implements Ctrl-C for the CLI: if a container is running,
 /// kill it (the executor's blocking wait then returns and the command
 /// unwinds); otherwise exit directly. Only swap/kill happen here, keeping
@@ -53,6 +97,11 @@ pub fn main(init: std.process.Init) !void {
     defer threaded.deinit();
     const io = threaded.io();
 
+    // Stamp the clock before anything logs, so log lines carry the seconds
+    // since program start (see timedLogFn).
+    program_io = io;
+    program_start = std.Io.Timestamp.now(io, .awake);
+
     const args = try init.minimal.args.toSlice(alloc);
     defer alloc.free(args);
 
@@ -92,7 +141,12 @@ pub fn main(init: std.process.Init) !void {
     std.posix.sigaction(std.posix.SIG.TERM, &sig_act, null);
 
     if (std.mem.eql(u8, command, "build")) {
-        try want.build(&system);
+        // spawnBuild reports "not a module" errors (with compile diagnostics)
+        // itself; exit non-zero without printing again.
+        want.spawnBuild(&system) catch |err| {
+            if (err == error.NotAModule or err == error.InvalidModuleConfig) std.process.exit(1);
+            return err;
+        };
         return;
     }
 
@@ -183,7 +237,7 @@ pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTre
         "TERM=xterm-256color",
     };
     const wantfs = @import("wantfs");
-    const initBin = try wantfs.importPath(io, s.wo(), program_path);
+    const initBin = try wantfs.importPath(io, bsys.alloc, s.wo(), program_path);
     var mounts = [_]exec_linux.CSpawnTask.Mount{
         .{ .dst = "/proc", .src = .procfs },
         .{ .dst = "/root", .src = .empty_dir },

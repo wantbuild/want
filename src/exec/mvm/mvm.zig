@@ -17,9 +17,16 @@ pub const NSEntry = zigcelium.assertType(struct {
     value: myc.AnyValue,
 });
 
+/// ns_marshaller keeps the namespace boundary types plain: NSEntry marshals
+/// as a plain Product so it matches the spore stdlib's ns.NS
+/// (`(#List (#Product String AnyValue))`) exactly. The annotate-always
+/// default would wrap entries in a Distinct mark the spore side does not
+/// declare.
+pub const ns_marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{NSEntry} };
+
 /// NS is a marshallable namespace: a list of key/value entries, the same
 /// representation the spore Builder produces.
-pub const NS = myc.List(zigcelium.typeOfMarshal(NSEntry));
+pub const NS = myc.List(ns_marshaller.typeOfMarshal(NSEntry));
 
 pub const Task = struct {
     /// main is a mycelium.Proc[NS, AnyValue]
@@ -183,7 +190,9 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
     const p = system.get_port(port) orelse return error.UnknownPort;
     return switch (p) {
         .sys => sys_blk: {
-            const task = try zigcelium.unwrapAnyValue(sys.Task, io, jc.allocator, store.ro(), value);
+            // The spore side uncrafts the task to its base Product before the
+            // port operation (build.sp), so the envelope must unwrap plain.
+            const task = try exec_root.task_marshaller.unwrapAnyValue(sys.Task, io, jc.allocator, store.ro(), value);
             // The marshalled task's value blobs live in the VM's writable
             // store, while the type descriptors it references were posted at
             // compile time into the shared system store. Overlay the two and
@@ -261,7 +270,7 @@ test "mvm.apply Task marshals and unmarshals" {
         .value = try zigcelium.makeAnyValue(u8, std.testing.io, store.wo(), @as(u8, 7)),
     };
     var entries = [_]NSEntry{entry};
-    const ns = try zigcelium.marshal([]NSEntry, std.testing.io, store.wo(), entries[0..]);
+    const ns = try ns_marshaller.marshal([]NSEntry, std.testing.io, store.wo(), entries[0..]);
 
     // Build a Proc value referencing an (empty) program.
     var builder = myc.Builder.init(alloc);
@@ -303,8 +312,9 @@ test "mvm.apply interact spawns and awaits a sys task" {
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 42)),
     };
-    const MarshalTask = zigcelium.typeOfMarshal(sys.Task);
-    const mt = try zigcelium.marshal(sys.Task, io, rw.wo(), task);
+    const task_m: zigcelium.Marshaller = .{ .do_not_annotate = &.{sys.Task} };
+    const MarshalTask = task_m.typeOfMarshal(sys.Task);
+    const mt = try task_m.marshal(sys.Task, io, rw.wo(), task);
 
     // Program data = Product[Port, MarshalTask]; body =
     // ASK(field(data, 0), field(data, 1)) on the sys port.
@@ -327,7 +337,7 @@ test "mvm.apply interact spawns and awaits a sys task" {
     _ = try b.ask(port_node, task_node);
     const prog = try b.flush(io, rw.wo(), data_av);
 
-    const ns = try zigcelium.marshal([]NSEntry, io, rw.wo(), &.{});
+    const ns = try ns_marshaller.marshal([]NSEntry, io, rw.wo(), &.{});
     const in_av = try zigcelium.makeAnyValue(NS, io, rw.wo(), ns);
     const out_av = try zigcelium.makeAnyValue(myc.AnyValue, io, rw.wo(), in_av);
     const main = try makeProcValueAt(io, rw.wo(), in_av._type, out_av._type, prog);
@@ -407,7 +417,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     _ = try b.ask(try b.field(data, z), try b.field(data, five));
     const prog = try b.flush(io, rw.wo(), data_av);
 
-    const ns = try zigcelium.marshal([]NSEntry, io, rw.wo(), &.{});
+    const ns = try ns_marshaller.marshal([]NSEntry, io, rw.wo(), &.{});
     const in_av = try zigcelium.makeAnyValue(NS, io, rw.wo(), ns);
     const out_av = try zigcelium.makeAnyValue(myc.AnyValue, io, rw.wo(), in_av);
     const main = try makeProcValueAt(io, rw.wo(), in_av._type, out_av._type, prog);

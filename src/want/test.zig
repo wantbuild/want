@@ -251,7 +251,7 @@ test "want stdlib ctxPort extracts the Maybe payload" {
         .key = try myc.String.init(io, wo, "stdout"),
         .value = try myc.AnyValue.init(Port, io, wo, port),
     }};
-    const ns = try zigcelium.marshal([]mvm.NSEntry, io, wo, entries[0..]);
+    const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, io, wo, entries[0..]);
     const input = try zigcelium.makeAnyValue(mvm.NS, io, wo, ns);
 
     const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = entry.ref.cid });
@@ -276,7 +276,7 @@ test "assembleCtx interns the well-known build-context ports" {
     const rw = system.fsstore.rw();
     const ns = try want.assembleCtx(std.testing.io, &system, rw.wo());
 
-    const entries = try zigcelium.unmarshal([]mvm.NSEntry, alloc, std.testing.io, rw.ro(), ns);
+    const entries = try mvm.ns_marshaller.unmarshal([]mvm.NSEntry, alloc, std.testing.io, rw.ro(), ns);
     defer alloc.free(entries);
 
     try std.testing.expectEqual(@as(usize, 6), entries.len);
@@ -461,4 +461,177 @@ test "build/zig-watch.sp compiles against the want stdlib" {
     };
     // A clean compile means main resolved (the module exposes an entrypoint).
     _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
+}
+
+test "module config parses the root WANT via spore evalScript" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The marshaled type must be a Distinct (annotated Struct); that is what
+    // lets the config script address fields by name.
+    comptime {
+        const MT = zigcelium.marshallerOf(want.ModuleConfig).typeOfMarshal(want.ModuleConfig);
+        if (!@hasDecl(MT, "is_distinct")) @compileError("ModuleConfig must marshal as an annotated Distinct");
+    }
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    // The script's final table is name-keyed: ModuleConfig marshals as an
+    // annotated Distinct Struct.
+    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{ignore: [\"zig-cache/\", \".git/\"]}\n", null);
+    defer cfg.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 2), cfg.ignore.len);
+    try std.testing.expectEqualStrings("zig-cache/", cfg.ignore[0]);
+    try std.testing.expectEqualStrings(".git/", cfg.ignore[1]);
+}
+
+test "module config with no ignore entries parses to an empty list" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{ignore: []}\n", null);
+    defer cfg.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), cfg.ignore.len);
+}
+
+test "module config converts to wantfs PathSets" {
+    const alloc = std.testing.allocator;
+
+    const empty_cfg = want.ModuleConfig{ .ignore = &.{} };
+    const empty_sets = try empty_cfg.toPathSets(alloc);
+    defer alloc.free(empty_sets);
+    try std.testing.expectEqual(@as(usize, 0), empty_sets.len);
+
+    const cfg = want.ModuleConfig{ .ignore = &.{ "a/", "b/" } };
+    var sets = try cfg.toPathSets(alloc);
+    defer {
+        for (sets) |*s| s.deinit(alloc);
+        alloc.free(sets);
+    }
+    try std.testing.expectEqual(@as(usize, 2), sets.len);
+    try std.testing.expect(sets[0].contains("a/foo"));
+    try std.testing.expect(!sets[0].contains("b/bar"));
+    try std.testing.expect(sets[1].contains("b/bar"));
+    try std.testing.expect(!sets[1].contains("c/baz"));
+}
+
+test "Module.load parses the root WANT and filters planning files" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "WANT", 0o100644, "{ignore: [\"build/\"]}\n");
+    try w.putFile(io, "build/app.want", 0o100644, "1\n");
+    try w.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
+    const root = try w.flush(io);
+
+    var mod = try want.Module.load(io, alloc, store.rw(), root, null);
+    defer mod.modcfg.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), mod.modcfg.ignore.len);
+    try std.testing.expectEqualStrings("build/", mod.modcfg.ignore[0]);
+
+    // cfgfs keeps only the .want/.wants files: the root WANT is not a .want
+    // file, and plain sources are excluded.
+    var it = try wantfs.Iter.init(io, alloc, store.ro(), mod.cfgfs, .{});
+    defer it.deinit();
+    var info_count: usize = 0;
+    while (try it.next(io)) |entry| {
+        try std.testing.expectEqualStrings("build/app.want", entry.key.path);
+        if (entry.key.end_at == 0) info_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), info_count);
+}
+
+test "Module.load reports NotAModule when WANT is missing" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
+    const root = try w.flush(io);
+    try std.testing.expectError(error.NotAModule, want.Module.load(io, alloc, store.rw(), root, null));
+}
+
+test "system and pipeline init/deinit workflow" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root.txt", .data = "ok" });
+
+    var system = try sys_mod.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const wt = try system.addDir(tmp.dir);
+
+    var pipeline: want.Pipeline = undefined;
+    try pipeline.init(&system, wt, std.testing.allocator);
+    defer pipeline.deinit();
+
+    try pipeline.setQuery(&.{});
+}
+
+test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+
+    // The legacy named-key config shape (deps/vcs) does not parse against the
+    // current positional schema.
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "WANT", 0o100644, "{deps: {}, vcs: \"git\"}\n");
+    const root = try w.flush(io);
+
+    try std.testing.expectError(error.InvalidModuleConfig, want.Module.load(io, alloc, store.rw(), root, &diags));
+    try std.testing.expect(diags.count() > 0);
+
+    // The diagnostics render against the source with line/column positions.
+    const data = try wantfs.readFileAlloc(io, alloc, store.ro(), root, want.MODULE_CONFIG_PATH);
+    defer alloc.free(data);
+    const rendered = try want.renderDiags(alloc, data, &diags);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "WANT:1:"));
+}
+
+test "planFromWire converts dst paths into PathSets" {
+    const alloc = std.testing.allocator;
+
+    const zero_proc = myc.Proc(myccanon.NS, wantfs.Root) {
+        .prog = std.mem.zeroes(myc.AnyProg),
+    };
+    const wire_plan = sys_mod.exec.want_exec.Plan{ .targets = &.{
+        .{ .dst = "build/app.want", .src = .{ .fs = zero_proc } },
+        .{ .dst = "", .src = .{ .fs = zero_proc } },
+    } };
+
+    var plan = try want.planFromWire(alloc, wire_plan);
+    defer plan.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 2), plan.targets.len);
+    // The dst path becomes a unit spec.
+    try std.testing.expect(plan.targets[0].dst.contains("build/app.want"));
+    try std.testing.expect(!plan.targets[0].dst.contains("other"));
+    // An empty dst path is the empty set.
+    try std.testing.expect(!plan.targets[1].dst.contains("anything"));
+    // The Work payload is carried over as-is.
+    try std.testing.expectEqual(false, plan.targets[0].src.fs.prog.has_data);
 }

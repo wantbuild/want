@@ -140,6 +140,20 @@ pub fn build(b: *std.Build) void {
         .root_source_file = stdlib_mod,
         .target = target,
     });
+    const spore_mod = b.addModule("spore", .{
+        .root_source_file = b.path("src/spore/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "mvm", .module = mvm_mod },
+            .{ .name = "spore_stdlib", .module = spore_stdlib_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+        },
+    });
+
     // Generate a Zig source for the *want* build standard library (top-level
     // stdlib/), independent of the spore stdlib: a JSON object of package
     // path -> contents embedded into the `want` module (not spore_stdlib) so
@@ -159,19 +173,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = want_stdlib_file,
         .target = target,
     });
-    const spore_mod = b.addModule("spore", .{
-        .root_source_file = b.path("src/spore/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "mvm", .module = mvm_mod },
-            .{ .name = "spore_stdlib", .module = spore_stdlib_mod },
-            .{ .name = "myccanon", .module = myccanon_mod },
-        },
-    });
 
     // `sys` is the core system module. It must NOT depend on the UI (raylib);
     // only the `cmd` module (the application entry point) pulls in the UI.
@@ -184,6 +185,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ordered", .module = ordered_module },
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
@@ -204,6 +206,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "stdlib", .module = want_stdlib_mod },
@@ -219,13 +222,15 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // `ui` is the interactive UI. It depends on `sys`, `git`, and raylib. It
-    // is only referenced by `cmd`, keeping `sys` free of any UI dependency.
+    // `ui` is the interactive UI. It depends on `sys`, `want`, `git`, and
+    // raylib. It is only referenced by `cmd`, keeping `sys` free of any UI
+    // dependency.
     const ui_mod = b.addModule("ui", .{
         .root_source_file = b.path("src/ui/ui.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "sys", .module = sys_mod },
+            .{ .name = "want", .module = want_mod },
             .{ .name = "git", .module = git_mod },
             .{ .name = "raylib", .module = raylib_module },
             .{ .name = "ordered", .module = ordered_module },
@@ -349,6 +354,8 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{
         .name = "want",
         .root_module = cmd_mod,
+        .use_lld = false,
+        .use_llvm = false,
     });
     exe.root_module.linkLibrary(raylib_artifact);
     exe.step.dependOn(&embedded_bins.step);

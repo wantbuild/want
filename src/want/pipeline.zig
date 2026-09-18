@@ -1,19 +1,23 @@
 const std = @import("std");
 const wantfs = @import("wantfs");
-const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
-const System = @import("sys.zig").System;
-const FQJobID = @import("sys.zig").FQJobID;
-const WorkTree = @import("worktree.zig").WorkTree;
-const wasm = @import("../exec/wasm/wasm.zig");
-const want_init = @embedFile("../want/embedded/want-init.wasm");
+const pathset = @import("pathset.zig");
+const sys = @import("sys");
+
+const System = sys.System;
+const FQJobID = sys.FQJobID;
+const WorkTree = sys.WorkTree;
+const wasm = sys.exec.wasm;
+const want_init = @embedFile("embedded/want-init.wasm");
 
 // Pipeline continuously builds a worktree, by spawning new jobs on System.
 // The caller is responsible for calling deinit.
 pub const Pipeline = struct {
     system: *System,
     wt: *WorkTree,
-    query: wantfs.PathSet = .empty,
+    /// query is the build query: the any-of list of PathSet specs the
+    /// pipeline builds for. Empty means nothing is selected.
+    query: []const pathset.PathSet = &.{},
     query_lock: std.Io.Mutex = .init,
     state_lock: std.Io.Mutex = .init,
     last_spawned: ?FQJobID = null,
@@ -32,7 +36,7 @@ pub const Pipeline = struct {
         self.* = .{
             .system = system,
             .wt = wt,
-            .query = .empty,
+            .query = &.{},
             .query_lock = .init,
             .state_lock = .init,
             .last_spawned = null,
@@ -54,27 +58,47 @@ pub const Pipeline = struct {
         }
         self.query_lock.lockUncancelable(self.system.io);
         defer self.query_lock.unlock(self.system.io);
-        self.query.deinit(self.system.alloc);
-        self.query = .empty;
+        freeQuery(self.query, self.system.alloc);
+        self.query = &.{};
     }
 
-    // setQuery updates the build query.
-    pub fn setQuery(self: *Pipeline, query: wantfs.PathSet) !void {
-        const query2 = try query.clone(self.system.alloc);
+    // setQuery updates the build query, taking an owned copy of `query`.
+    pub fn setQuery(self: *Pipeline, query: []const pathset.PathSet) !void {
+        const query2 = try cloneQuery(query, self.system.alloc);
         std.log.info("pipeline query updated", .{});
         self.wt.cancelPendingViews();
         self.query_lock.lockUncancelable(self.system.io);
         defer self.query_lock.unlock(self.system.io);
-        var old = self.query;
+        const old = self.query;
         self.query = query2;
-        old.deinit(self.system.alloc);
+        freeQuery(old, self.system.alloc);
         self.wt.clearPendingViewsCancel();
     }
 
-    pub fn getQuery(self: *Pipeline, alloc: std.mem.Allocator) !wantfs.PathSet {
+    pub fn getQuery(self: *Pipeline, alloc: std.mem.Allocator) ![]pathset.PathSet {
         self.query_lock.lockUncancelable(self.system.io);
         defer self.query_lock.unlock(self.system.io);
-        return try self.query.clone(alloc);
+        return cloneQuery(self.query, alloc);
+    }
+
+    // cloneQuery deep-copies `query` (each PathSet and the slice itself)
+    // into `alloc`.
+    fn cloneQuery(query: []const pathset.PathSet, alloc: std.mem.Allocator) ![]pathset.PathSet {
+        const out = try alloc.alloc(pathset.PathSet, query.len);
+        var done: usize = 0;
+        errdefer freeQuery(out[0..done], alloc);
+        for (query, 0..) |q, i| {
+            out[i] = try q.clone(alloc);
+            done = i + 1;
+        }
+        return out;
+    }
+
+    // freeQuery releases a query list allocated by cloneQuery.
+    fn freeQuery(query: []const pathset.PathSet, alloc: std.mem.Allocator) void {
+        if (query.len == 0) return;
+        for (query) |*q| @constCast(q).deinit(alloc);
+        alloc.free(query);
     }
 
     pub fn latestJob(self: *Pipeline) ?FQJobID {

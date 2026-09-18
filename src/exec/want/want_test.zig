@@ -9,6 +9,7 @@ const want_exec = @import("want.zig");
 
 test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_PICK, want_exec.Executor.op_names[0]);
+    try std.testing.expectEqualStrings(want_exec.OP_PLAN, want_exec.Executor.op_names[1]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -177,16 +178,70 @@ test "want.pick reports FileNotFound for a missing path" {
     defer system.deinit();
 
     const rw = system.fsstore.rw();
-    const wo = rw.wo();
 
-    const root = try buildTree(wo);
+    const root = try buildTree(rw.wo());
 
     const task = want_exec.PickTask{ .root = root, .path = "does/not/exist" };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PICK);
-    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, wo, task);
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, rw.wo(), want_exec.OP_PICK);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, rw.wo(), task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
     const spawned = try system.spawn(rw.ro(), stask);
     const job = spawned[1];
     try std.testing.expectError(error.FileNotFound, job.await());
+}
+
+// runPlan spawns a want.plan job through the System's combined executor and
+// returns the resulting wire Plan, allocated from `alloc`.
+fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Root) !want_exec.Plan {
+    const task = want_exec.PlanTask{ .cfgfs = cfgfs };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
+
+    const stask = sys.Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const spawned = try system.spawn(ro, stask);
+    const job = spawned[1];
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    return try exec_root.task_marshaller.unwrapAnyValue(want_exec.Plan, std.testing.io, alloc, ro, got);
+}
+
+test "want.plan returns a dummy target per planning file" {
+    // The runner logs at warn by default; raise it so the op's success log
+    // is visible in the test output.
+    std.testing.log_level = .info;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // Build a planning tree in the system store so the op can read it.
+    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    defer w.deinit();
+    try w.putFile(std.testing.io, "build/app.want", 0o100644, "1\n");
+    try w.putFile(std.testing.io, "lib/gen.wants", 0o100644, "2\n");
+    const cfgfs = try w.flush(std.testing.io);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs);
+
+    // One dummy target per planning file, in path order; dst is the file
+    // path as a unit spec and src is the inert Proc placeholder.
+    try std.testing.expectEqual(@as(usize, 2), planned.targets.len);
+    try std.testing.expectEqualStrings("build/app.want", planned.targets[0].dst);
+    try std.testing.expectEqualStrings("lib/gen.wants", planned.targets[1].dst);
+    try std.testing.expectEqual(false, planned.targets[0].src.fs.prog.has_data);
 }

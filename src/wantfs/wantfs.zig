@@ -186,10 +186,8 @@ pub const MemFS = struct {
     }
 };
 
-pub const PathSet = @import("pathset.zig").PathSet;
 
-pub const WireIndex = struct {
-    entries: []const WireEntry,
+pub const WireIndex = struct {    entries: []const WireEntry,
     // first is the key of the first entry.
     first: WireKey,
 
@@ -385,17 +383,29 @@ pub const Root = packed struct {
 // rootFromEntries encodes `entries` into wire format and returns a Root which
 // references them in the store.
 pub fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList(Entry), byte_count: u64) !Root {
-    // Convert entries to wire format.
-    var wire_entries = std.ArrayList(WireEntry).empty;
-    defer wire_entries.deinit(std.heap.page_allocator);
+    // Convert entries to wire format, posting each key's append bytes to the
+    // store so the MEntry keys reference them (the same shape Writer.push
+    // produces).
+    var mentries = std.ArrayList(MEntry).empty;
+    defer mentries.deinit(std.heap.page_allocator);
 
     var prev = Key{ .path = "", .end_at = 0 };
     for (entries.items) |entry| {
-        try wire_entries.append(std.heap.page_allocator, entry.to_wire(prev));
+        const went = entry.to_wire(prev);
+        const append = try zmyc.marshal([]const u8, io, dst, went.key.append);
+        try mentries.append(std.heap.page_allocator, .{
+            .key = .{
+                .append = append,
+                .backup = went.key.backup,
+                .padding = went.key.padding,
+                .end_at_delta = went.key.end_at_delta,
+            },
+            .value = entry.value,
+        });
         prev = entry.key;
     }
 
-    const entries_list = try zmyc.marshal([]const WireEntry, io, dst, wire_entries.items);
+    const entries_list = try zmyc.marshal([]MEntry, io, dst, mentries.items);
 
     const first_mkey = MKey{
         .append = try zmyc.marshal([]const u8, io, dst, ""),
@@ -458,7 +468,8 @@ const FileAgg = struct {
 /// slice.
 /// In general, the keyspace under path must contain 1 Info entry for a file, and
 /// some number of extents, which make up the file.
-/// For a file at the root: the Root must have been created by importFile (flat, depth 0).
+/// For a file at the root: the Root must have been created by importPath (flat, depth 0).
+/// TODO: move this to a method on Root.
 pub fn readFileAlloc(io: std.Io, a: std.mem.Allocator, ro: stores.RO, root: Root, path: []const u8) ![]u8 {
     var fileAgg = try FileAgg.init(io, a, ro, root, path);
     defer fileAgg.deinit(a);
@@ -490,14 +501,31 @@ pub const PathSpan = Iter.PathSpan;
 pub const UnorderedWriter = @import("./unord_writer.zig");
 
 // Port consolidates all operations that read from or write to the real POSIX
-// filesystem (importPath, importFile, importDir, materialize). The individual
-// symbols are re-exported below for compatibility with existing call sites.
+// filesystem (importPath, importStream, materialize). The individual symbols
+// are re-exported below.
 const porting = @import("./porting.zig");
 pub const importStream = porting.importStream;
 pub const importPath = porting.importPath;
-pub const importFile = porting.importFile;
 pub const materialize = porting.materialize;
-pub const importDir = porting.importDir;
+
+/// Importer imports host files/directories into the store with a reusable
+/// per-path extent cache. importPath above is its one-shot form; importPath
+/// is also the method to use on an Importer for importing one file or
+/// directory tree.
+pub const Importer = porting.Importer;
+
+/// filter applies a predicate over all the entries in the filesystem, producing a new Root in dst.
+pub fn filter(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, root: Root, pred: *const FilterFn) !Root {
+    var it = try Iter.init(io, alloc, s.ro(), root, .{});
+    defer it.deinit();
+    var w = Writer.init(alloc, s.wo());
+    defer w.deinit();
+    while (try it.next(io)) |entry| {
+        if (!pred(entry)) continue;
+        try w.push(io, entry);
+    }
+    return w.flush(io);
+}
 
 test {
     std.testing.refAllDecls(@This());

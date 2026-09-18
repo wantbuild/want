@@ -12,7 +12,6 @@ pub const Task = sys_root.Task;
 pub const JobInfo = sys_root.JobInfo;
 pub const JobCtx = sys_root.JobCtx;
 pub const Result = sys_root.Result;
-pub const Pipeline = sys_root.Pipeline;
 pub const JobID = sys_root.JobID;
 pub const LogReader = sys_root.LogReader;
 pub const FQJobID = sys_root.FQJobID;

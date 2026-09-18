@@ -1,30 +1,29 @@
 ns = (#import "ns")
 
 /// FS is the type of a filesystem in want: a wantfs.Root marshalled with the
-/// myccanon Struct annotations every executor boundary now applies. The field
-/// and case order mirrors wantfs.Root's Zig types exactly, so a value
-/// produced by a host op (download.oci_image, want.pick, ...) round-trips
-/// unchanged through spore.
+/// myccanon Struct annotations every marshaller now applies. The field and
+/// case order mirrors wantfs.Root's Zig types exactly, so a value produced by
+/// a host op (download.oci_image, want.pick, ...) round-trips unchanged
+/// through spore.
 Extent = (#List Byte)
-Info = (#Product B32)
-Value = (#Sum Info Extent)
-/// MKey is the plain (unannotated) key shape embedded in an MEntry. MEntry is
-/// a List element, so it stays a plain Product and keeps this plain key.
-MKey = (#Product String B16 B16 B32)
-MEntry = (#Product MKey Value)
-/// MIndexKey is the annotated key carried directly by MIndex.first.
-MIndexKey = (#Struct {
+Info = (#Struct {mode: B32})
+Value = (#TaggedUnion {info: Info, extent: Extent})
+
+MKey = (#Struct {
     append        : String,
     backup        : B16,
     padding       : B16,
     end_at_delta  : B32,
 })
+MEntry = (#Struct {key: MKey, value: Value})
+
 MIndex = (#Struct {
     entries    : (#List MEntry),
-    first      : MIndexKey,
+    first      : MKey,
     item_count : B32,
     byte_count : B32,
 })
+
 FS = (#Struct {idx: MIndex})
 
 /// PickTask is the input to the want.pick operator: the FS to pick from
