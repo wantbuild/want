@@ -13,6 +13,19 @@ pub const ParseError = std.mem.Allocator.Error || error{
     ExpectedPrim,
     ExpectedString,
     ExpectedLambda,
+    /// ExpectedInputs is raised when a lambda's `\` is not followed by the
+    /// paren-delimited input list, e.g. `\name: Type) Ret {..}`.
+    ExpectedInputs,
+    /// RemovedLambdaInputs is raised when a lambda's inputs use the removed
+    /// brace form `\{name: Type} Ret {..}`; the replacement is the
+    /// paren-delimited `\(name: Type, ...)`.
+    RemovedLambdaInputs,
+    /// MissingCommaInInputs is raised when two lambda inputs are not
+    /// separated by the required comma: `\(a: A b: B)`.
+    MissingCommaInInputs,
+    /// AssignmentNotInBody is raised when an assignment appears inside a
+    /// product, array, or s-expr, where only values are allowed.
+    AssignmentNotInBody,
     InvalidCidLength,
     InvalidCid,
     ExpectedCid,
@@ -113,16 +126,28 @@ pub const Parser = struct {
     }
 
     /// parseBodyElem parses one Body statement: an assignment when a symbol
-    /// is followed by `=`, otherwise a single expression.
+    /// or qualified symbol is followed by `=`, otherwise a single expression.
+    /// A QSymbol label with an empty qualifier (`.sym`) writes to the body's
+    /// exports; the compiler validates qualifiers and the `_` label.
     fn parseBodyElem(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.BodyElem {
         const value = try self.parseValue(source, index, diags);
-        if (value.parsed == .Symbol) {
+        const label: ?ast.AST.AssignLabel = switch (value.parsed) {
+            .Symbol => |s| .{ .sym = s },
+            .QSymbol => |q| .{ .qsym = q },
+            else => null,
+        };
+        if (label != null) {
             const save = index.*;
             self.skipWhitespace(source, index);
             if (self.consumeIf(source, index, '=')) {
                 self.skipWhitespace(source, index);
                 const bound = try self.parseValue(source, index, diags);
-                return .{ .assign = .{ .label = value.parsed.Symbol, .value = bound } };
+                return .{ .assign = .{
+                    .beg = @intCast(value.beg),
+                    .end = @intCast(bound.end),
+                    .label = label.?,
+                    .value = bound,
+                } };
             }
             index.* = save;
         }
@@ -196,6 +221,21 @@ pub const Parser = struct {
                 .parsed = .{ .Number = number },
             };
         }
+        // A leading `.` is a QSymbol with an empty qualifier: as an
+        // assignment label it writes to the body's exports (`.sym = v`).
+        // Any other position is a read, which the compiler rejects.
+        if (ch == '.') {
+            index.* += 1;
+            const sym = try consumeSymbol(source, index);
+            if (std.mem.indexOfScalar(u8, sym, '.') != null) {
+                return error.InvalidQSymbol;
+            }
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .QSymbol = .{ .qual = "", .sym = sym } },
+            };
+        }
         const symbol = try self.parseSymbol(source, index, diags);
         if (std.mem.indexOfScalar(u8, symbol, '.')) |dot| {
             // A qualified symbol has exactly one dot: `qual.sym`.
@@ -264,6 +304,7 @@ pub const Parser = struct {
             }
             self.skipHorizontalWhitespace(source, index);
 
+            _ = try self.checkStrayAssign(source, index, diags);
             if (self.consumeIf(source, index, ',')) {
                 self.skipHorizontalWhitespace(source, index);
                 if (self.consumeIf(source, index, ')')) break;
@@ -309,6 +350,7 @@ pub const Parser = struct {
             }
             self.skipWhitespace(source, index);
 
+            _ = try self.checkStrayAssign(source, index, diags);
             if (self.consumeIf(source, index, ',')) {
                 self.skipWhitespace(source, index);
                 if (self.consumeIf(source, index, '}')) break;
@@ -401,6 +443,7 @@ pub const Parser = struct {
             }
             self.skipWhitespace(source, index);
 
+            _ = try self.checkStrayAssign(source, index, diags);
             if (self.consumeIf(source, index, ',')) {
                 self.skipWhitespace(source, index);
                 if (self.consumeIf(source, index, ']')) break;
@@ -492,16 +535,32 @@ pub const Parser = struct {
         return source[prim_start..index.*];
     }
 
-    /// parseLambda reads a `\` token followed by three nodes: the arguments
-    /// table, the return type expression, and the body Body. The arguments
-    /// are forced to a Table and the body to a Body, so an empty `{}`
-    /// arguments list still parses as a table.
+    /// checkStrayAssign diagnoses an assignment appearing where only values
+    /// are allowed (products, arrays, s-exprs): those forms hold values, so
+    /// `{.a = 1, .b = 2}` produces one clear message instead of a cascade.
+    /// Returns true when a stray `=` was found (and the index resynced past
+    /// the statement's remainder).
+    fn checkStrayAssign(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!bool {
+        const save = index.*;
+        self.skipHorizontalWhitespace(source, index);
+        if (index.* < source.len and source[index.*] == '=') {
+            try self.record(diags, error.AssignmentNotInBody, @intCast(index.*), @intCast(index.* + 1));
+            self.resync(source, index);
+            return true;
+        }
+        index.* = save;
+        return false;
+    }
+
+    /// parseLambda reads a `\` token followed by three nodes: the inputs
+    /// list `(name: Type, ...)`, the return type expression, and the body
+    /// Body.
     fn parseLambda(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST.Lambda {
         if (index.* >= source.len or source[index.*] != '\\') return error.ExpectedLambda;
         index.* += 1;
 
         self.skipWhitespace(source, index);
-        const args = try self.parseLambdaArgs(source, index, diags);
+        const args = try self.parseLambdaInputs(source, index, diags);
 
         self.skipWhitespace(source, index);
         const ret = try self.parseValue(source, index, diags);
@@ -516,16 +575,72 @@ pub const Parser = struct {
         return children[0..3];
     }
 
-    /// parseLambdaArgs parses the arguments table of a Lambda, always as a
-    /// Table node (even when empty, where `{}` would otherwise parse as an
-    /// empty Product).
-    fn parseLambdaArgs(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
+    /// parseLambdaInputs parses a lambda's input list: `(name: Type, ...)`.
+    /// Inputs are `name: Type` pairs separated by required commas, with an
+    /// optional trailing comma; an empty list is `()`. The removed brace
+    /// form `\{name: Type}` is diagnosed with a pointer to the replacement.
+    fn parseLambdaInputs(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
         const start = index.*;
-        const pairs = try self.parseTable(source, index, diags);
+        if (index.* >= source.len) return error.ExpectedInputs;
+        if (source[index.*] == '{') {
+            try self.record(diags, error.RemovedLambdaInputs, @intCast(index.*), @intCast(index.* + 1));
+            return error.RemovedLambdaInputs;
+        }
+        try self.expectChar(source, index, '(');
+
+        var pairs = std.ArrayList(ast.AST.Pair).empty;
+        defer pairs.deinit(self.gpa());
+        self.skipWhitespace(source, index);
+        if (self.consumeIf(source, index, ')')) {
+            const owned = try pairs.toOwnedSlice(self.gpa());
+            return .{
+                .beg = @as(u32, @intCast(start)),
+                .end = @as(u32, @intCast(index.*)),
+                .parsed = .{ .Inputs = owned },
+            };
+        }
+
+        while (true) {
+            const item_beg = index.*;
+            const name = self.parseValue(source, index, diags) catch |err| {
+                try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
+                self.resync(source, index);
+                if (index.* <= item_beg) break;
+                self.skipWhitespace(source, index);
+                if (self.consumeIf(source, index, ',')) continue;
+                if (self.consumeIf(source, index, ')')) break;
+                continue;
+            };
+            self.skipWhitespace(source, index);
+            self.expectChar(source, index, ':') catch |err| {
+                try self.record(diags, err, @intCast(index.*), @intCast(index.* + 1));
+                return err;
+            };
+            self.skipWhitespace(source, index);
+            const ty = self.parseValue(source, index, diags) catch |err| {
+                try self.record(diags, err, @intCast(index.*), @intCast(index.*));
+                return err;
+            };
+            try pairs.append(self.gpa(), .{ .left = name, .right = ty });
+            self.skipWhitespace(source, index);
+
+            // Commas are required between inputs; a trailing comma is
+            // allowed.
+            if (self.consumeIf(source, index, ',')) {
+                self.skipWhitespace(source, index);
+                if (self.consumeIf(source, index, ')')) break;
+                continue;
+            }
+            if (self.consumeIf(source, index, ')')) break;
+            try self.record(diags, error.MissingCommaInInputs, @intCast(index.*), @intCast(index.* + 1));
+            return error.ExpectedInputs;
+        }
+
+        const owned = try pairs.toOwnedSlice(self.gpa());
         return .{
             .beg = @as(u32, @intCast(start)),
             .end = @as(u32, @intCast(index.*)),
-            .parsed = .{ .Table = pairs },
+            .parsed = .{ .Inputs = owned },
         };
     }
 
@@ -668,6 +783,10 @@ pub const Parser = struct {
             error.UnterminatedString => "unterminated string",
             error.ExpectedNumber => "expected a number",
             error.UnexpectedCommaInBody => "unexpected comma in a body",
+            error.ExpectedInputs => "expected lambda inputs like (name: Type, ...)",
+            error.RemovedLambdaInputs => "lambda inputs use (name: Type, ...); the {name: Type} form was removed",
+            error.MissingCommaInInputs => "expected ',' between lambda inputs",
+            error.AssignmentNotInBody => "assignments belong in a body: use newline-separated statements",
             else => "parse error",
         };
         try diags.append(msg, beg, end);
@@ -808,7 +927,7 @@ fn consumeSymbol(source: []const u8, index: *usize) ParseError![]const u8 {
 }
 
 fn isSymbolStart(ch: u8) bool {
-    return std.ascii.isAlphabetic(ch);
+    return std.ascii.isAlphabetic(ch) or ch == '_';
 }
 
 fn isSymbolContinue(ch: u8) bool {

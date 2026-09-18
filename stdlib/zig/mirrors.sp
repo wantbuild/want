@@ -7,7 +7,7 @@
 /// to this file: update version, hash, topDir, and tarballName together.
 
 /// version is the pinned Zig release.
-version = (#typed String "0.17.0-dev.2131+d08989840")
+.version = "0.17.0-dev.2131+d08989840"
 
 /// hash is the sha256 of the x86_64-linux tarball for `version`.
 hash = (#typed B256 @e603f7b256d78d1f3899e83624b609b5cb04652c3641094892313769551587b0)
@@ -39,11 +39,11 @@ mirrors = (#typed (#List String) [
     "https://zig.savalione.com",
     "https://zig.bcr.ist/zig",
     "https://zig.vortan.dev/zig",
-] )
+])
 
 /// urls builds the per-mirror tarball URLs by mapping "/" ++ tarballName over
 /// each mirror base. It is a zero-argument proc so the list is built once at
 /// run time when the download is assembled.
-urls = \{} (#List String) {
-    (#map mirrors \{m: String} String { (#concat (#concat m "/") tarballName) })
+urls = \() (#List String) {
+    (#map mirrors \(m: String) String { (#concat (#concat m "/") tarballName) })
 }

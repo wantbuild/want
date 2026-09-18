@@ -30,6 +30,7 @@ const macroDefn = sc.macroDefn;
 const expandMacro = sc.expandMacro;
 const freeAST = sc.freeAST;
 const resolveType = sc.resolveType;
+const classifyLabel = sc.classifyLabel;
 
 const anyTypeFor = codegen.anyTypeFor;
 const LambdaKind = codegen.LambdaKind;
@@ -252,6 +253,15 @@ pub const Compiler = struct {
         // module namespace and a runner can look it up by name.
         var test_names: std.ArrayList([]const u8) = .empty;
         defer test_names.deinit(self.allocator);
+        // exported is the set of symbols a body wrote with `.name = value`
+        // labels (plus every `test/` entry): only these land in the module's
+        // namespace.
+        var exported: std.StringHashMapUnmanaged(void) = .empty;
+        defer exported.deinit(self.allocator);
+        // def_order records each top-level definition's name and source
+        // range, in declaration order, for the unused-local check.
+        var def_order: std.ArrayList(DefName) = .empty;
+        defer def_order.deinit(self.allocator);
 
         // Parse the preamble once and keep its AST alive in `ctx` for the
         // whole compile, so preamble macros (whose definitions reference the
@@ -304,7 +314,7 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             for (ast.parsed.Body) |elem| switch (elem) {
                 .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
-                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
             };
         }
 
@@ -312,9 +322,15 @@ pub const Compiler = struct {
         for (ctx._asts.items[1..], 0..) |ast, i| {
             for (ast.parsed.Body) |elem| switch (elem) {
                 .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
-                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
             };
         }
+
+        // A top-level local must be read at least once. Uses are collected
+        // syntactically (every Symbol reference and every import qualifier
+        // in the package's sources), then each non-exported definition that
+        // no reference names is diagnosed. test/ entries are exempt.
+        try self.checkTopLevelLocals(diags, &ast_index, &exported, &def_order, ctx._asts.items[1..]);
 
         // The entrypoint is stored in the namespace under the empty key "",
         // from where Module.main loads it. A script's entrypoint is the
@@ -335,7 +351,7 @@ pub const Compiler = struct {
         }
 
         const module = Module{
-            .ns = try buildNS(io, wo, self.allocator, &values_index, main_av),
+            .ns = try buildNS(io, wo, self.allocator, &values_index, main_av, &exported),
             .files = try zmyc.marshal([]SourceFile, io, wo, src_files.items),
         };
         // The test names are owned by test_names (values_index borrows them as
@@ -353,25 +369,50 @@ pub const Compiler = struct {
         };
     }
 
-    /// applyAssign runs a top-level assignment statement. An import binding
-    /// (`sym = (#import "path")`) resolves the module and dumps its exported
-    /// symbols into the file scope under `sym`. Any other assignment defines
-    /// the label in the module namespace. A failure is recorded in `diags` at
-    /// the value's range (an Assign carries no source range of its own).
-    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, phase: Phase, assign: ast_mod.AST.Assign) !void {
+    /// applyAssign runs a top-level assignment statement. The label's kind
+    /// selects the behavior: an import binding requires a plain local
+    /// label (imports bind a read-only qualifier); `_` compiles the value
+    /// and discards it; `.sym` defines an exported symbol; a plain symbol
+    /// defines a local (resolvable module-wide, but filtered from the
+    /// final namespace). Any other qualified label is an error. A failure
+    /// is recorded in `diags` at the value's range (an Assign carries no
+    /// source range of its own).
+    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, exported: ?*std.StringHashMapUnmanaged(void), def_order: ?*std.ArrayList(DefName), phase: Phase, assign: ast_mod.AST.Assign) !void {
         if (importChildren(assign.value)) |children| {
             if (phase != .collect) return;
-            try self.applyImport(io, wo, ro, scope, ast_index, assign.label, children);
+            // Only a plain local symbol can name an import binding.
+            switch (assign.label) {
+                .sym => |sym| try self.applyImport(io, wo, ro, scope, ast_index, sym, children),
+                else => return error.ImportNotExportable,
+            }
             return;
         }
-        switch (phase) {
-            .collect => {
-                // A def may not share a name with a module binding in this
-                // file; the import was collected earlier in source order.
-                if (scope.hasModule(assign.label)) return error.DuplicateSymbol;
-                try self.collectDefName(self.allocator, ast_index, macro_index, assign.label, assign.value);
+        switch (classifyLabel(assign.label)) {
+            .qualifier_error => return error.ExportQualifier,
+            .discard => {
+                // `_` compiles the value for its effects and binds nothing:
+                // it names no module symbol.
+                if (phase != .compile) return;
+                _ = self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, assign.value, ast_index) catch |e| {
+                    try errors.recordErr(diags, e, assign.value.beg, assign.value.end);
+                };
             },
-            .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, assign.label, assign.value),
+            .local, .@"export" => {
+                const name = ast_mod.AST.labelName(assign.label);
+                if (classifyLabel(assign.label) == .@"export" and phase == .collect) {
+                    if (exported) |ex| try ex.put(self.allocator, name, {});
+                }
+                switch (phase) {
+                    .collect => {
+                        // A def may not share a name with a module binding in
+                        // this file; the import was collected earlier in
+                        // source order.
+                        if (scope.hasModule(name)) return error.DuplicateSymbol;
+                        try self.collectDefName(self.allocator, ast_index, macro_index, def_order.?, name, assign.value, assign.beg, assign.end);
+                    },
+                    .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, name, assign.value),
+                }
+            },
         }
     }
 
@@ -498,6 +539,12 @@ pub const Compiler = struct {
             for (test_names.items) |name| self.allocator.free(name);
             test_names.deinit(self.allocator);
         }
+        // Script exports have no namespace to land in; the label kinds are
+        // still validated and the unused-local check still applies.
+        var exported: std.StringHashMapUnmanaged(void) = .empty;
+        defer exported.deinit(self.allocator);
+        var def_order: std.ArrayList(DefName) = .empty;
+        defer def_order.deinit(self.allocator);
 
         var preamble_diags = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
         defer preamble_diags.deinit();
@@ -521,14 +568,22 @@ pub const Compiler = struct {
         // are lowered into the values index and file scope, exactly like a
         // module, but ordinary expressions are skipped. A top-level assignment
         // is a def.
+        // Directive-only collect and compile passes: defs and import bindings
+        // are lowered into the values index and file scope, exactly like a
+        // module, but ordinary expressions are skipped. A top-level assignment
+        // is a def.
         for (ast.parsed.Body) |elem| switch (elem) {
             .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
-            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
         };
         for (ast.parsed.Body) |elem| switch (elem) {
             .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
-            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
         };
+
+        // A script's locals must each be read at least once; its final
+        // expression is the result and counts as their use.
+        try self.checkTopLevelLocals(diags, &ast_index, &exported, &def_order, ctx._asts.items[1..]);
 
         // The script's result is the last single expression: scanning from the
         // end, assignments and directives are skipped, but trailing comments
@@ -543,44 +598,123 @@ pub const Compiler = struct {
         return lazy_av;
     }
 
-    /// collectPreambleMacros records every `X = (#macro ...)` assignment of
-    /// the preamble as X -> define, so preamble macros (e.g. the `Maybe` type
-    /// constructor) are available globally before any package file is
-    /// compiled. `body` is the preamble's top-level Body. The returned
-    /// definitions reference the preamble AST directly, so the preamble AST
-    /// must outlive the returned table. The map's keys are slices into the
-    /// embedded pretext and are not owned.
-    fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AST.Body) !MacroIndex {
-        _ = self;
-        var table: MacroIndex = .init(alloc);
+/// DefName is one top-level definition's name and source range, recorded in
+/// the collect pass for the unused-local check.
+const DefName = struct {
+    name: []const u8,
+    beg: u32,
+    end: u32,
+};
 
-        for (body) |elem| {
-            const assign = switch (elem) {
-                .assign => |a| a,
-                .single => continue,
-            };
-            // Only `(#macro ...)` values are macro definitions.
-            const is_macro = switch (assign.value.parsed) {
-                .SExpr => |c| c.len > 0 and switch (c[0].parsed) {
-                    .Prim => |p| primFromName(p) == .macro,
-                    else => false,
-                },
-                else => false,
-            };
-            if (!is_macro) continue;
-            try table.put(assign.label, try macroDefn(assign.value));
+/// collectUsedNames returns every name referenced anywhere in the package's
+/// ASTs: each bare Symbol and each QSymbol's qualifier (a qualified symbol
+/// names an import binding through its qualifier; the qualifier's own name
+/// is the reference). Assignment labels are binder positions, not uses, and
+/// are skipped. The map is owned by `alloc`.
+fn collectUsedNames(alloc: std.mem.Allocator, asts: []const ast_mod.AST) !std.StringHashMapUnmanaged(void) {
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer used.deinit(alloc);
+
+    const Ctx = struct {
+        used: *std.StringHashMapUnmanaged(void),
+        alloc: std.mem.Allocator,
+
+        fn mark(c: *const @This(), name: []const u8) !void {
+            if (name.len == 0) return;
+            if (std.mem.eql(u8, name, "_")) return;
+            try c.used.put(c.alloc, name, {});
         }
-        return table;
-    }
 
-    /// collectDefName gathers one definition (from a top-level assignment) in
-    /// the collect pass.
-    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, name: []const u8, value: ast_mod.AST) anyerror!void {
+        fn walk(c: *@This(), node: ast_mod.AST) anyerror!void {
+            switch (node.parsed) {
+                .Symbol => |s| try c.mark(s),
+                .QSymbol => |q| try c.mark(q.qual),
+                .SExpr => |children| for (children) |ch| try c.walk(ch),
+                .Tuple => |children| for (children) |ch| try c.walk(ch),
+                .Array => |children| for (children) |ch| try c.walk(ch),
+                .Table => |table| for (table.rows) |pair| {
+                    try c.walk(pair.left);
+                    try c.walk(pair.right);
+                },
+                .Inputs => |rows| for (rows) |pair| {
+                    try c.walk(pair.left);
+                    try c.walk(pair.right);
+                },
+                .Lambda => |children| for (children) |ch| try c.walk(ch),
+                .Lazy => |children| for (children) |ch| try c.walk(ch),
+                .Body => |elems| for (elems) |elem| switch (elem) {
+                    // Assignment labels are definitions, not uses; the
+                    // label's value and later statements are walked.
+                    .assign => |a| try c.walk(a.value),
+                    .single => |expr| try c.walk(expr.*),
+                },
+                else => {},
+            }
+        }
+    };
+    var ctx = Ctx{ .used = &used, .alloc = alloc };
+    for (asts) |ast| try ctx.walk(ast);
+    return used;
+}
+
+/// checkTopLevelLocals diagnoses every non-exported top-level definition
+/// that no reference names: a module body's locals must each be used at
+/// least once (exports are exempt). `def_order` carries each definition's
+/// name and range from the collect pass; `asts` are the package's files.
+fn checkTopLevelLocals(self: *Self, diags: *Diagnostics, ast_index: *const AstIndex, exported: *const std.StringHashMapUnmanaged(void), def_order: *const std.ArrayList(DefName), asts: []const ast_mod.AST) !void {
+    _ = ast_index;
+    var used = try collectUsedNames(self.allocator, asts);
+    defer used.deinit(self.allocator);
+    for (def_order.items) |d| {
+        if (exported.contains(d.name)) continue;
+        if (std.mem.startsWith(u8, d.name, "test/")) continue;
+        if (used.contains(d.name)) continue;
+        const msg = try std.fmt.allocPrint(self.allocator, "local variable '{s}' is never used", .{d.name});
+        defer self.allocator.free(msg);
+        try diags.append(msg, d.beg, d.end);
+    }
+}
+
+/// collectPreambleMacros records every `X = (#macro ...)` assignment of
+/// the preamble as X -> define, so preamble macros (e.g. the `Maybe` type
+/// constructor) are available globally before any package file is
+/// compiled. `body` is the preamble's top-level Body. The returned
+/// definitions reference the preamble AST directly, so the preamble AST
+/// must outlive the returned table. The map's keys are slices into the
+/// embedded preamble and are not owned.
+fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AST.Body) !MacroIndex {
+    _ = self;
+    var table: MacroIndex = .init(alloc);
+
+    for (body) |elem| {
+        const assign = switch (elem) {
+            .assign => |a| a,
+            .single => continue,
+        };
+        // Only `(#macro ...)` values are macro definitions.
+        const is_macro = switch (assign.value.parsed) {
+            .SExpr => |c| c.len > 0 and switch (c[0].parsed) {
+                .Prim => |p| primFromName(p) == .macro,
+                else => false,
+            },
+            else => false,
+        };
+        if (!is_macro) continue;
+        try table.put(ast_mod.AST.labelName(assign.label), try macroDefn(assign.value));
+    }
+    return table;
+}
+
+    /// collectDefName gathers one definition (from a top-level assignment)
+    /// in the collect pass. The definition's name and range are recorded in
+    /// `def_order` for the unused-local check.
+    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, def_order: *std.ArrayList(DefName), name: []const u8, value: ast_mod.AST, beg: u32, end: u32) anyerror!void {
         _ = self;
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
         try ast_index.put(alloc, name, value);
+        try def_order.append(alloc, .{ .name = name, .beg = beg, .end = end });
 
         // A value whose SExpr head resolves to `#macro` defines a compile-time
         // macro: it is validated, stored in the macro table, and dropped from
@@ -745,8 +879,16 @@ pub const Compiler = struct {
             return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, macro_index, asts, dv.kind, null);
         }
         // A bare or qualified symbol is a reference: an imported alias, a
-        // locally defined value, or a builtin.
+        // locally defined value, or a builtin. `_` is never readable, and a
+        // `.sym` read (an export-namespace read) has no valid form: exports
+        // are reachable as plain names.
         if (node.parsed == .Symbol or node.parsed == .QSymbol) {
+            if (node.parsed == .Symbol and std.mem.eql(u8, node.parsed.Symbol, "_")) {
+                return error.ReadUnderscore;
+            }
+            if (node.parsed == .QSymbol and node.parsed.QSymbol.qual.len == 0) {
+                return error.ReadExport;
+            }
             var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
             const s = node.symbolName(&buf) orelse return error.UndefinedSymbol;
             if (scope.get(s)) |v| return v;
@@ -851,6 +993,17 @@ pub const Compiler = struct {
                 }
                 break :blk zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
             },
+            // A Body encodes flat like a Table: each statement's value in
+            // order (macro templates arrive here as bodies).
+            .Body => |elems| blk: {
+                var items: std.ArrayList(myc.AnyValue) = .empty;
+                defer items.deinit(self.allocator);
+                for (elems) |elem| switch (elem) {
+                    .assign => |a| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, a.value)),
+                    .single => |expr| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, expr.*)),
+                };
+                break :blk zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
+            },
             .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
             .CID => |cid| blk: {
                 const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
@@ -881,7 +1034,12 @@ fn lessThanPair(_: void, a: Pair, b: Pair) bool {
 // key. Each symbol key is posted to `wo`; values are already mycelium values.
 // The resolved main, if any, is stored under the empty key "" so Module.main
 // can load the entrypoint from the namespace.
-fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *const ValueIndex, main_av: ?myc.AnyValue) !NS {
+// buildNS marshals the compiled symbols into a marshallable NS, sorted by
+// key. Only a body's exports (`.name = value` labels, plus every `test/`
+// entry and the resolved main under the empty key "") are namespace
+// symbols: plain locals stay module-internal. Each symbol key is posted to
+// `wo`; values are already mycelium values.
+fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *const ValueIndex, main_av: ?myc.AnyValue, exported: *const std.StringHashMapUnmanaged(void)) !NS {
     var pairs: std.ArrayList(Pair) = .empty;
     defer pairs.deinit(alloc);
     if (main_av) |mv| {
@@ -889,7 +1047,9 @@ fn buildNS(io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, values_index: *c
     }
     var it = values_index.iterator();
     while (it.next()) |kv| {
-        try pairs.append(alloc, .{ .name = kv.key_ptr.*, .value = kv.value_ptr.* });
+        if (std.mem.startsWith(u8, kv.key_ptr.*, "test/") or exported.contains(kv.key_ptr.*)) {
+            try pairs.append(alloc, .{ .name = kv.key_ptr.*, .value = kv.value_ptr.* });
+        }
     }
     std.mem.sort(Pair, pairs.items, {}, lessThanPair);
 

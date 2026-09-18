@@ -25,7 +25,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
                 if (i != 0) try writer.writeAll(" ");
                 switch (elem) {
                     .assign => |a| {
-                        try writer.writeAll(a.label);
+                        try printLabel(writer, a.label);
                         try writer.writeAll(" = ");
                         try printNode(writer, a.value, false);
                     },
@@ -49,6 +49,16 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             }
             if (table.trailing_comma) try writer.writeByte(',');
             try writer.writeByte('}');
+        },
+        .Inputs => |rows| {
+            try writer.writeByte('(');
+            for (rows, 0..) |pair, i| {
+                if (i != 0) try writer.writeAll(", ");
+                try printNode(writer, pair.left, false);
+                try writer.writeAll(": ");
+                try printNode(writer, pair.right, false);
+            }
+            try writer.writeByte(')');
         },
         .CID => |cid| {
             try writer.writeByte('@');
@@ -102,5 +112,22 @@ fn printNodeList(writer: *std.Io.Writer, nodes: []const ast_mod.AST, separator: 
     for (nodes, 0..) |node, i| {
         if (i != 0) try writer.writeAll(separator);
         try printNode(writer, node, false);
+    }
+}
+
+/// printLabel writes an assignment label: a plain symbol, an export
+/// (`.sym`), or a qualified symbol (`qual.sym`).
+fn printLabel(writer: *std.Io.Writer, label: ast_mod.AST.AssignLabel) !void {
+    switch (label) {
+        .sym => |s| try writer.writeAll(s),
+        .qsym => |q| {
+            if (q.qual.len > 0) {
+                try writer.writeAll(q.qual);
+                try writer.writeByte('.');
+            } else {
+                try writer.writeByte('.');
+            }
+            try writer.writeAll(q.sym);
+        },
     }
 }

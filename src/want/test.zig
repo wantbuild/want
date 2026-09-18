@@ -215,7 +215,7 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     // program then unwrapped a zero-width value and the VM rejected it.
     const src =
         \\build = (#import "build")
-        \\\{ctx : build.Ctx} (#Port Empty Empty) { (build.ctxPort ctx "stdout") }
+        \\\(ctx: build.Ctx) (#Port Empty Empty) { (build.ctxPort ctx "stdout") }
     ;
     var json: std.Io.Writer.Allocating = .init(alloc);
     defer json.deinit();
@@ -479,7 +479,7 @@ test "module config parses the root WANT via spore evalScript" {
 
     // The script's final table is name-keyed: ModuleConfig marshals as an
     // annotated Distinct Struct.
-    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{ignore: [\"zig-cache/\", \".git/\"]}\n", null);
+    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{.ignore = [\"zig-cache/\", \".git/\"]}\n", null);
     defer cfg.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 2), cfg.ignore.len);
@@ -494,7 +494,7 @@ test "module config with no ignore entries parses to an empty list" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{ignore: []}\n", null);
+    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{.ignore = []}\n", null);
     defer cfg.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), cfg.ignore.len);
 }
@@ -529,7 +529,7 @@ test "Module.load parses the root WANT and filters planning files" {
 
     var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile(io, "WANT", 0o100644, "{ignore: [\"build/\"]}\n");
+    try w.putFile(io, "WANT", 0o100644, "{.ignore = [\"build/\"]}\n");
     try w.putFile(io, "build/app.want", 0o100644, "1\n");
     try w.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
     const root = try w.flush(io);

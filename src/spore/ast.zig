@@ -8,6 +8,7 @@ pub const AST = struct {
         Tuple,
         Array,
         Table,
+        Inputs,
         CID,
         Prim,
         Symbol,
@@ -28,6 +29,7 @@ pub const AST = struct {
         Tuple: Tuple,
         Array: Array,
         Table: Table,
+        Inputs: Inputs,
         CID: CID,
         Prim: Prim,
         Symbol: Symbol,
@@ -48,8 +50,11 @@ pub const AST = struct {
     pub const Number = []const u8;
 
     /// QSymbol is a qualified symbol `qual.sym`: `qual` is the part before the
-    /// single dot and `sym` is the part after it. A qualified symbol names a
-    /// value or type exported by an imported module.
+    /// single dot and `sym` is the part after it. In expression position a
+    /// qualified symbol names a value or type exported by an imported module.
+    /// As an assignment label, a QSymbol with an empty qualifier (`.sym`)
+    /// writes to the body's exported symbols; any other qualifier is a
+    /// compile error.
     pub const QSymbol = struct {
         qual: Symbol,
         sym: Symbol,
@@ -86,6 +91,11 @@ pub const AST = struct {
         trailing_comma: bool,
     };
 
+    /// Inputs is a Lambda's parameter list: `(name: Type, ...)`, like a
+    /// Table but paren-delimited with commas between inputs. An empty input
+    /// list is `()`.
+    pub const Inputs = []const Pair;
+
     /// Body is a sequence of statements: `{stmt...}` inside braces, or a
     /// whole file when parsed as a Body. Statements are evaluated in order.
     /// A statement is either a binding (`label = expr`) or a single
@@ -99,17 +109,47 @@ pub const AST = struct {
         single: *AST,
     };
 
+    /// AssignLabel is the left side of a `label = expr` binding: a plain
+    /// Symbol (a local, or `_` to discard the value) or a QSymbol (an
+    /// export when its qualifier is empty, an error otherwise).
+    pub const AssignLabel = union(enum) {
+        sym: Symbol,
+        qsym: QSymbol,
+    };
+
     /// Assign is a `label = expr` binding statement. Its value sees the
-    /// bindings earlier in the same Body.
+    /// bindings earlier in the same Body. `beg`/`end` cover the whole
+    /// statement (label through value), so diagnostics can point at it.
     pub const Assign = struct {
-        label: Symbol,
+        beg: u32,
+        end: u32,
+        label: AssignLabel,
         value: AST,
     };
 
-    /// Lambda is a `\args ret body` node holding exactly three child nodes:
-    /// the arguments table, the return type expression, and the body Body.
-    /// It compiles to a spore Proc and does not need to be wrapped in an
-    /// SExpr.
+    /// labelName returns the name the label's symbol part denotes: the bare
+    /// symbol itself, or a QSymbol's `sym` (a `.sym` export binds the local
+    /// name `sym` too).
+    pub fn labelName(label: AssignLabel) []const u8 {
+        return switch (label) {
+            .sym => |s| s,
+            .qsym => |q| q.sym,
+        };
+    }
+
+    /// isExportLabel reports whether the label writes to the body's exports:
+    /// a QSymbol with an empty qualifier (`.sym`).
+    pub fn isExportLabel(label: AssignLabel) bool {
+        return switch (label) {
+            .sym => false,
+            .qsym => |q| q.qual.len == 0,
+        };
+    }
+
+    /// Lambda is a `\inputs ret body` node holding exactly three child
+    /// nodes: the inputs list, the return type expression, and the body
+    /// Body. It compiles to a spore Proc and does not need to be wrapped in
+    /// an SExpr.
     pub const Lambda = *[3]AST;
 
     /// e.g. \Array[Bit, 32] { 123 }

@@ -104,10 +104,14 @@ Tables are comma separated lists of pairs, where a pair is expressed with a join
 Lambdas are used to build procedures and closures 
 ```
 // computes a + 2b
-\{a: B32, b: B32} B32 {
+\(a: B32, b: B32) B32 {
   (#add a (#add b b))
 }
 ```
+
+Lambda inputs are written `(name: Type, ...)` — a comma-separated list,
+surrounded by parens. An empty input list is `()`. The removed brace form
+`\{name: Type}` is a parse error.
 
 ### Lazy
 ```
@@ -138,33 +142,63 @@ Each statement in a body can either be:
 localVariable = 42
 ```
 
-2. Or an assignment to an exported variable.
+2. Or an assignment to an exported variable (a QSymbol with an empty
+   qualifier). The export is also bound as the local `exportedVariable`
+   (the locals are a superset of the exports).
 ```
 {
   .exportedVariable = 42
 }
 ```
 
-3. An unassigned expression.
+3. An assignment to `_`, which discards the value: `_` is not a valid
+   symbol, can never be read, and may be assigned more than once.
+```
+_ = (someproc 1 2 3)
+```
+
+4. An unassigned expression.
 ```
 (callee "arg1" 2)
 ```
 
+Writing to any other qualified symbol (`q.a = v`) is an error: imports bind
+read-only aliases, and only a body's own exports are writable. Reading `.a`
+has no form either — exports are reachable as plain names.
+
 Spore views each Body as having:
 1. A set of exports (which may be empty)
-2. A set of unassigned expressions
+2. A set of locals (a superset of the exports)
+3. A set of unassigned expressions
+
+Every local variable must be read at least once; exports and `_` are
+exempt. Lambda and Lazy bodies may contain exports, but they carry no
+meaning beyond the local binding.
+
+At file scope a plain assignment (`x = expr`) is a local of the module's
+body: resolvable while compiling, but only `.x = expr` writes to the
+module's exported namespace — and only exported symbols (plus `test/`
+entries and the main) appear in the final module namespace.
 
 Body's are used by some of the # primitives to specify data.
-e.g.
+Struct and TaggedUnion types are declared with bodies whose exports name
+the fields, and their values are bodies whose exports fill them:
 ```spore
-MyStructTheType  = (#Struct {fieldA: B32})
+MyStructTheType  = (#Struct {.fieldA = B32})
 myStructTheValue = (#typed MyStructTheType {
   temp1   = 41
   temp2   = 1
   .fieldA = (#add temp1 temp2)
 })
 ```
-Note how only the .fieldA is exported for use.
+Note how only the .fieldA is exported for use. The set of exported symbols
+must match the struct's fields exactly (every field exported exactly once;
+no extra exports). A TaggedUnion value body exports exactly one name: the
+active case. Bare expressions are not allowed in these bodies.
+
+Products are constructed from tuples `{a, b, c}` — table literals are not
+product values. A bare Sum value is a single-entry table with a numeral
+key naming the active case: `{0: "abc"}` or `{1: "abc"}`.
 
 ## Compiler
 The compiler produces modules from either a set of files, or a single in-memory script.

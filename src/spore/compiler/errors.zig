@@ -157,6 +157,38 @@ pub const CompileError = ParseError || error{
     /// MapElemMismatch is raised when a `#map` Proc's declared input type does
     /// not match the container's element type.
     MapElemMismatch,
+    /// ExportQualifier is raised when an assignment label writes to a
+    /// qualified namespace (`q.a = v`): only a body's own exports
+    /// (`.a = v`) are writable; imports bind read-only aliases.
+    ExportQualifier,
+    /// ReadUnderscore is raised when the discard symbol `_` is read: it can
+    /// only be assigned, never used as a value.
+    ReadUnderscore,
+    /// UnusedLocal is raised when a body's local variable is never read.
+    /// The diagnostic's message names the variable.
+    UnusedLocal,
+    /// ProductTupleOnly is raised when a product value is constructed with a
+    /// table: products are made with tuples `{a, b, c}`.
+    ProductTupleOnly,
+    /// StructExpectedBody is raised when a Struct value is not a body whose
+    /// exports name the fields.
+    StructExpectedBody,
+    /// UnionExpectedBody is raised when a TaggedUnion value is not a body
+    /// whose single export names the active case.
+    UnionExpectedBody,
+    /// StructBodyStatement is raised when a Struct or TaggedUnion value
+    /// body contains a bare expression: only assignments are valid there.
+    StructBodyStatement,
+    /// StructMissingField is raised when a Struct value body does not
+    /// export one of the struct's declared fields.
+    StructMissingField,
+    /// SumKeyNumeral is raised when a Sum literal's key is not a plain
+    /// numeral (`{0: v}`, `{1: v}`): the key is the active case's index.
+    SumKeyNumeral,
+    /// ImportNotExportable is raised when an import binding's label writes
+    /// to an export (`.sym = (#import "path")`): imports bind a local
+    /// qualifier symbol only.
+    ImportNotExportable,
 };
 
 /// recordErr appends a Diagnostic describing a CompileError to `diags`,
@@ -227,6 +259,16 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.MapArity => "map takes a container and a proc",
         error.MapUnsupportedContainer => "map supports only known-size arrays and lists",
         error.MapElemMismatch => "map proc's input type does not match the container's element type",
+        error.ExportQualifier => "cannot write to a qualified namespace; assign to plain names or to the exports with .name = value",
+        error.ReadUnderscore => "_ discards a value and cannot be read",
+        error.UnusedLocal => "local variable is never used",
+        error.ProductTupleOnly => "products are made with tuples {a, b, c}; table literals are not product values",
+        error.StructExpectedBody => "a struct value is a body whose exports name the fields: {.field = value}",
+        error.UnionExpectedBody => "a tagged union value is a body whose single export names the active case: {.case = value}",
+        error.StructBodyStatement => "a struct or tagged union value body holds assignments only; a bare expression has no field to fill",
+        error.StructMissingField => "struct value body does not export a declared field",
+        error.SumKeyNumeral => "a sum literal's key is the active case's index: {0: value}",
+        error.ImportNotExportable => "an import binds a local qualifier symbol; it cannot write to the exports",
         else => @errorName(e),
     };
 }

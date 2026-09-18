@@ -1,3 +1,6 @@
-T = (#Product)
+.T = (#Product)
 
-TestOutcome = (#TaggedUnion {pass: Unit, fail: AnyValue})
+.TestOutcome = (#TaggedUnion {
+    .pass = Unit
+    .fail = AnyValue
+})

@@ -18,8 +18,8 @@ test "builder builds a simple multi-file module" {
     // Build a wantfs.Root containing the sources.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a.sp", 0o100644, "Symbol1 = \"hello from a.sp\"\n");
-    try w.putFile(io, "b.sp", 0o100644, "Symbol2 = \"hello from b.sp\"\n");
+    try w.putFile(io, "a.sp", 0o100644, ".Symbol1 = \"hello from a.sp\"\n");
+    try w.putFile(io, "b.sp", 0o100644, ".Symbol2 = \"hello from b.sp\"\n");
     const root = try w.flush(io);
 
     // Set up the Builder backed by that Root.
@@ -45,7 +45,7 @@ test "JSONSource resolves stdlib packages" {
     try std.testing.expectEqual(@as(usize, 2), bits.len);
     try std.testing.expectEqualStrings("bits.sp", bits[0].name);
     try std.testing.expectEqualStrings(
-        "B8  = (#Array #Bit 8)\nB16 = (#Array #Bit 16)\nB32 = (#Array #Bit 32)\nB64 = (#Array #Bit 64)\n",
+        ".B8  = (#Array #Bit 8)\n.B16 = (#Array #Bit 16)\n.B32 = (#Array #Bit 32)\n.B64 = (#Array #Bit 64)\n",
         bits[0].contents,
     );
     try std.testing.expectEqualStrings("bits_test.sp", bits[1].name);
@@ -77,7 +77,7 @@ test "builder resolves imports and references alias definitions" {
     // module.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"bits\")\nB8 = bits.B8\nAlias = bits.B16\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -108,7 +108,7 @@ test "builder import binding symbol is user-chosen" {
     // module and `alias.B8` resolves to the bits package's B8.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"bits\")\nB8 = alias.B8\nB16 = alias.B16\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -131,8 +131,8 @@ test "builder compiles the ns stdlib package" {
     defer builder.deinit();
 
     const module = try buildExpectClean(&builder, &store, "ns");
-    // Entry, NS, getIdx and get are all defined.
-    try std.testing.expectEqual(@as(usize, 4), module.ns.len);
+    // Entry, NS and get are exported; getIdx stays module-local.
+    try std.testing.expectEqual(@as(usize, 3), module.ns.len);
 }
 
 test "lambda body calls an imported ns.get without a local alias" {
@@ -151,7 +151,7 @@ test "lambda body calls an imported ns.get without a local alias" {
     // module build.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"ns\")\nlookup = \\{ns: ns.NS, name: String} (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -174,8 +174,8 @@ test "builder rejects import cycles" {
 
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/a.sp", 0o100644, "b = (#import \"pkg/b.sp\")\nA = 1\n");
-    try w.putFile(io, "pkg/b.sp", 0o100644, "a = (#import \"pkg/a.sp\")\nB = 2\n");
+    try w.putFile(io, "pkg/a.sp", 0o100644, "b = (#import \"pkg/b.sp\")\n.A = 1\n");
+    try w.putFile(io, "pkg/b.sp", 0o100644, "a = (#import \"pkg/a.sp\")\n.B = 2\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -202,11 +202,11 @@ test "imported type alias resolves in a type position" {
     // resolve leaves x untyped and records an "undefined symbol" diag.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a/a.sp", 0o100644, "SomeType = (#Product B32)\n");
+    try w.putFile(io, "a/a.sp", 0o100644, ".SomeType = (#Product B32)\n");
     try w.putFile(io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++
-        "Use = (#List a.SomeType)\n" ++
-        "MountSrc = (#Sum { snapshot: a.SomeType, output: Unit })\n" ++
-        "f = \\{x: a.SomeType} B32 {(x 0)}\n");
+        ".Use = (#List a.SomeType)\n" ++
+        ".MountSrc = (#Sum { snapshot: a.SomeType, output: Unit })\n" ++
+        ".f = \\(x: a.SomeType) B32 {(x 0)}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -235,19 +235,17 @@ test "cross-package typed product compiles cleanly" {
     // descriptor's base + mark) must not integer-overflow.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "a/a.sp", 0o100644, "FS = (#Product)\n" ++
-        "MountSrc = (#Sum {procfs: Unit, sysfs: Unit, fs: FS})\n" ++
-        "Mount = (#Struct {dst: String, src: MountSrc})\n" ++
-        "CSpec = (#Struct {init: FS, args: (#List String), env: (#List String), wd: String, mounts: (#List Mount)})\n");
+    try w.putFile(io, "a/a.sp", 0o100644, ".FS = (#Product)\n" ++
+        ".MountSrc = (#Sum {procfs: Unit, sysfs: Unit, fs: FS})\n" ++
+        ".Mount = (#Struct {.dst = String .src = MountSrc})\n" ++
+        ".CSpec = (#Struct {.init = FS .args = (#List String) .env = (#List String) .wd = String .mounts = (#List Mount)})\n");
     try w.putFile(io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++
-        "rootfs = \\{img: a.FS} a.CSpec {\n" ++
-        "    {\n" ++
-        "        init   : img,\n" ++
-        "        args   : [\"umoci\"],\n" ++
-        "        env    : [\"PATH=/usr/bin\"],\n" ++
-        "        wd     : \"/\",\n" ++
-        "        mounts : [],\n" ++
-        "    }\n" ++
+        ".rootfs = \\(img: a.FS) a.CSpec {\n" ++
+        "    .init   = img\n" ++
+        "    .args   = [\"umoci\"]\n" ++
+        "    .env    = [\"PATH=/usr/bin\"]\n" ++
+        "    .wd     = \"/\"\n" ++
+        "    .mounts = []\n" ++
         "}\n");
     const root = try w.flush(io);
 
@@ -282,8 +280,8 @@ test "build_test includes _test.sp sources" {
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.startFile(io, "lib", 0o040000);
-    try w.putFile(io, "lib/a.sp", 0o100644, "X = 1\n");
-    try w.putFile(io, "lib/a_test.sp", 0o100644, "(#test \"a\" \\{} Unit {42})\n");
+    try w.putFile(io, "lib/a.sp", 0o100644, ".X = 1\n");
+    try w.putFile(io, "lib/a_test.sp", 0o100644, "(#test \"a\" \\() Unit {42})\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -320,7 +318,7 @@ test "builder evalScript evaluates the last expression" {
     var builder = spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "f = \\{} B8 {7}\n(f)\n");
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), ".f = \\() B8 {7}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 7), v);
 }
 
@@ -335,7 +333,7 @@ test "builder evalScript resolves stdlib imports" {
     var builder = spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "bits = (#import \"bits\")\nf = \\{} bits.B8 {9}\n(f)\n");
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "bits = (#import \"bits\")\n.f = \\() bits.B8 {9}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 9), v);
 }
 
@@ -370,7 +368,7 @@ test "builder build compiles a file path as a script" {
     // script mode, so its last expression becomes the module's `""` entry.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"bits\")\n\\{} bits.B8 {9}\n");
+    try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"bits\")\n\\() bits.B8 {9}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);

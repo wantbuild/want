@@ -232,11 +232,11 @@ pub const Capture = struct {
 /// body compilation to report as undefined symbols.
 pub const CaptureWalker = struct {
     alloc: std.mem.Allocator,
-    parent: *const Scope,
+    parent: *Scope,
     bound: std.StringHashMap(void),
     captures: std.ArrayList(Capture),
 
-    fn init(alloc: std.mem.Allocator, parent: *const Scope) CaptureWalker {
+    fn init(alloc: std.mem.Allocator, parent: *Scope) CaptureWalker {
         return .{
             .alloc = alloc,
             .parent = parent,
@@ -272,9 +272,10 @@ pub const CaptureWalker = struct {
                 for (elems) |elem| switch (elem) {
                     .assign => |a| {
                         try self.walkNode(a.value);
-                        if (!self.bound.contains(a.label) and n_added < added.len) {
-                            try self.bound.put(a.label, {});
-                            added[n_added] = a.label;
+                        const nm = ast_mod.AST.labelName(a.label);
+                        if (!self.bound.contains(nm) and n_added < added.len) {
+                            try self.bound.put(nm, {});
+                            added[n_added] = nm;
                             n_added += 1;
                         }
                     },
@@ -285,6 +286,7 @@ pub const CaptureWalker = struct {
                 }
             },
             .Table => |table| for (table.rows) |pair| try self.walkNode(pair.right),
+            .Inputs => |rows| for (rows) |pair| try self.walkNode(pair.right),
             // A nested lambda compiles to its own Proc value; its own body is
             // analyzed (against this scope) when it is compiled.
             .Lambda => {},
@@ -320,13 +322,13 @@ pub const CaptureWalker = struct {
 /// scope at the lambda's position; null means the lambda has no enclosing
 /// scope (a top-level definition), so it can never close over anything. The
 /// returned slice is owned by `alloc`.
-pub fn collectCaptures(alloc: std.mem.Allocator, lambda: ast_mod.AST.Lambda, parent: ?*const Scope) ![]Capture {
+pub fn collectCaptures(alloc: std.mem.Allocator, lambda: ast_mod.AST.Lambda, parent: ?*Scope) ![]Capture {
     const p = parent orelse return try alloc.alloc(Capture, 0);
     var w = CaptureWalker.init(alloc, p);
     defer w.deinit();
 
     // The lambda's own parameters shadow enclosing names.
-    for (lambda[0].parsed.Table.rows) |pair| {
+    for (lambda[0].parsed.Inputs) |pair| {
         switch (pair.left.parsed) {
             .Symbol => |s| try w.bound.put(s, {}),
             else => {},
@@ -456,6 +458,30 @@ pub fn resolveStructLayout(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, 
     return resolveStructLayoutDepth(alloc, io, wo, ro, file_scope, ast_index, node, 0);
 }
 
+/// typeFieldsFromBody extracts a Struct or TaggedUnion declaration's fields
+/// from its value: a Body whose exported symbols name the fields in order
+/// (`(#Struct {.a = String .b = String})`). Locals and bare statements have
+/// no meaning in a type declaration, and the removed `{name: Type}` table
+/// form is rejected, both with InvalidTypeExpr.
+fn typeFieldsFromBody(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, body: ast_mod.AST.Body) anyerror![]StructLayoutField {
+    var fields: std.ArrayList(StructLayoutField) = .empty;
+    errdefer fields.deinit(alloc);
+    for (body) |elem| switch (elem) {
+        .assign => |a| {
+            const export_name = switch (a.label) {
+                .qsym => |q| if (q.qual.len == 0) q.sym else return error.InvalidTypeExpr,
+                .sym => return error.InvalidTypeExpr,
+            };
+            try fields.append(alloc, .{
+                .name = export_name,
+                .ty = try resolveType(alloc, io, wo, ro, file_scope, ast_index, a.value),
+            });
+        },
+        .single => return error.InvalidTypeExpr,
+    };
+    return fields.toOwnedSlice(alloc);
+}
+
 pub fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, node: ast_mod.AST, depth: usize) anyerror!?StructLayout {
     if (depth >= max_type_alias_depth) return null;
     switch (node.parsed) {
@@ -480,20 +506,10 @@ pub fn resolveStructLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores
                 else => false,
             };
             if (!head) return null;
-            const table = switch (children[1].parsed) {
-                .Table => |t| t.rows,
+            const fields = switch (children[1].parsed) {
+                .Body => |elems| try typeFieldsFromBody(alloc, io, wo, ro, file_scope, ast_index, elems),
                 else => return error.InvalidTypeExpr,
             };
-            const fields = try alloc.alloc(StructLayoutField, table.len);
-            var i: usize = 0;
-            for (table) |pair| {
-                const nm = switch (pair.left.parsed) {
-                    .Symbol => |s| s,
-                    else => return error.InvalidTypeExpr,
-                };
-                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ro, file_scope, ast_index, pair.right) };
-                i += 1;
-            }
             return .{ .fields = fields };
         },
         else => return null,
@@ -553,20 +569,10 @@ pub fn resolveUnionLayoutDepth(alloc: std.mem.Allocator, io: std.Io, wo: stores.
                 else => false,
             };
             if (!head) return null;
-            const table = switch (children[1].parsed) {
-                .Table => |t| t.rows,
+            const fields = switch (children[1].parsed) {
+                .Body => |elems| try typeFieldsFromBody(alloc, io, wo, ro, file_scope, ast_index, elems),
                 else => return error.InvalidTypeExpr,
             };
-            const fields = try alloc.alloc(StructLayoutField, table.len);
-            var i: usize = 0;
-            for (table) |pair| {
-                const nm = switch (pair.left.parsed) {
-                    .Symbol => |s| s,
-                    else => return error.InvalidTypeExpr,
-                };
-                fields[i] = .{ .name = nm, .ty = try resolveType(alloc, io, wo, ro, file_scope, ast_index, pair.right) };
-                i += 1;
-            }
             return .{ .fields = fields };
         },
         else => return null,
@@ -777,46 +783,30 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             return .{ .ref = .{ .elem = try anyTypeFor(io, wo, elem) } };
         },
         .@"struct" => {
-            // A Struct's type expression is `(Struct {name: T, ...})`. The
+            // A Struct's type expression is `(Struct {.name = T, ...})`. The
             // resolved type is a Distinct whose base is the product of the
             // field types (in declaration order) and whose mark is the
             // StructDesc: field name -> index.
             if (children.len != 2) return error.InvalidTypeExpr;
-            const table = switch (children[1].parsed) {
-                .Table => |t| t.rows,
+            const fields = try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, switch (children[1].parsed) {
+                .Body => |elems| elems,
                 else => return error.InvalidTypeExpr,
-            };
-            var fields = try allocator.alloc(StructLayoutField, table.len);
+            });
             defer allocator.free(fields);
-            for (table, 0..) |pair, k| {
-                const nm = switch (pair.left.parsed) {
-                    .Symbol => |s| s,
-                    else => return error.InvalidTypeExpr,
-                };
-                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right) };
-            }
             const built = try buildStructType(io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
         },
         .@"union" => {
-            // A TaggedUnion's type expression is `(TaggedUnion {name: T, ...})`.
-            // The resolved type is a Distinct whose base is the Sum of the case
-            // types (in declaration order) and whose mark is the SumInfo:
-            // case name -> index.
+            // A TaggedUnion's type expression is `(TaggedUnion {.case = T,
+            // ...})`. The resolved type is a Distinct whose base is the Sum
+            // of the case types (in declaration order) and whose mark is the
+            // SumInfo: case name -> index.
             if (children.len != 2) return error.InvalidTypeExpr;
-            const table = switch (children[1].parsed) {
-                .Table => |t| t.rows,
+            const fields = try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, switch (children[1].parsed) {
+                .Body => |elems| elems,
                 else => return error.InvalidTypeExpr,
-            };
-            var fields = try allocator.alloc(StructLayoutField, table.len);
+            });
             defer allocator.free(fields);
-            for (table, 0..) |pair, k| {
-                const nm = switch (pair.left.parsed) {
-                    .Symbol => |s| s,
-                    else => return error.InvalidTypeExpr,
-                };
-                fields[k] = .{ .name = nm, .ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right) };
-            }
             const built = try buildUnionType(io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
         },
@@ -1014,42 +1004,94 @@ pub fn paramWidth(annot: ast_mod.AST) ?u16 {
     return null;
 }
 
+/// Binding is a body-scope entry: the compiled code, whether the usage
+/// check applies to it (only assignment labels are checked; parameters,
+/// captures, and compiler-introduced names are exempt), whether the
+/// binding has been read, and the binding statement's source range for
+/// unused diagnostics.
+pub const Binding = struct {
+    code: Code,
+    checked: bool,
+    used: bool = false,
+    beg: u32 = 0,
+    end: u32 = 0,
+};
+
 /// Scope is a compile-time symbol table threaded through body compilation.
 /// A body's assignment labels extend the scope; resolution walks the parent
-/// chain so an inner name shadows an outer one naturally.
+/// chain so an inner name shadows an outer one naturally. Reading a binding
+/// marks it used; reportUnused yields the checked-but-never-read names.
 pub const Scope = struct {
     allocator: std.mem.Allocator,
-    parent: ?*const Scope,
-    map: std.StringHashMap(Code),
+    parent: ?*Scope,
+    map: std.StringHashMap(Binding),
 
-    pub fn init(allocator: std.mem.Allocator, parent: ?*const Scope) Scope {
-        return .{ .allocator = allocator, .parent = parent, .map = std.StringHashMap(Code).init(allocator) };
+    pub fn init(allocator: std.mem.Allocator, parent: ?*Scope) Scope {
+        return .{ .allocator = allocator, .parent = parent, .map = std.StringHashMap(Binding).init(allocator) };
     }
     pub fn deinit(self: *Scope) void {
         var it = self.map.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.map.deinit();
     }
-    pub fn get(self: *const Scope, key: []const u8) ?Code {
-        var cur: ?*const Scope = self;
+    pub fn get(self: *Scope, key: []const u8) ?Code {
+        var cur: ?*Scope = self;
         while (cur) |s| {
-            if (s.map.get(key)) |b| return b;
+            if (s.map.getPtr(key)) |b| {
+                b.used = true;
+                return b.code;
+            }
             cur = s.parent;
         }
         return null;
     }
-    pub fn put(self: *Scope, key: []const u8, c: Code) !void {
+    pub fn put(self: *Scope, key: []const u8, c: Code, checked: bool, beg: u32, end: u32) !void {
         const gop = try self.map.getOrPut(key);
         if (gop.found_existing) {
-            gop.value_ptr.* = c;
+            gop.value_ptr.* = .{ .code = c, .checked = checked, .beg = beg, .end = end };
             return;
         }
         const owned = try self.allocator.dupe(u8, key);
         errdefer self.allocator.free(owned);
         gop.key_ptr.* = owned;
-        gop.value_ptr.* = c;
+        gop.value_ptr.* = .{ .code = c, .checked = checked, .beg = beg, .end = end };
+    }
+
+    /// reportUnused returns every checked binding that was never read, with
+    /// the binding statement's source range. The returned slice is owned by
+    /// `alloc`.
+    pub fn reportUnused(self: *const Scope, alloc: std.mem.Allocator) ![]const UnusedBinding {
+        var out: std.ArrayList(UnusedBinding) = .empty;
+        errdefer out.deinit(alloc);
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            const b = kv.value_ptr.*;
+            if (b.checked and !b.used) {
+                try out.append(alloc, .{ .name = kv.key_ptr.*, .beg = b.beg, .end = b.end });
+            }
+        }
+        return out.toOwnedSlice(alloc);
     }
 };
+
+/// UnusedBinding is a local variable that was bound but never read.
+pub const UnusedBinding = struct {
+    name: []const u8,
+    beg: u32,
+    end: u32,
+};
+
+/// LabelKind classifies an assignment label: `_` discards, a plain symbol
+/// binds a local, a `.sym` QSymbol writes to the exports, and any other
+/// qualified label is an error (only the export namespace is writable).
+pub const LabelKind = enum { discard, local, @"export", qualifier_error };
+
+pub fn classifyLabel(label: ast_mod.AST.AssignLabel) LabelKind {
+    return switch (label) {
+        .sym => |s| if (std.mem.eql(u8, s, "_")) .discard else .local,
+        .qsym => |q| if (q.qual.len == 0) .@"export" else .qualifier_error,
+    };
+}
 
 /// resolveHeadPrim returns the primitive an SExpr's head denotes. A primitive
 /// is only ever spelled as a `#name` token at the head of an SExpr — bare
@@ -1149,6 +1191,7 @@ pub fn substitute(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: [
         .Lambda => |children| .{ .Lambda = try mapLambda(alloc, params, args, children) },
         .Lazy => |children| .{ .Lazy = try mapLazy(alloc, params, args, children) },
         .Table => |table| .{ .Table = .{ .rows = try mapPairs(alloc, params, args, table.rows), .trailing_comma = table.trailing_comma } },
+        .Inputs => |rows| .{ .Inputs = try mapPairs(alloc, params, args, rows) },
         else => node.parsed,
     };
     return .{ .beg = node.beg, .end = node.end, .parsed = parsed };
@@ -1167,7 +1210,7 @@ pub fn mapBody(alloc: std.mem.Allocator, params: []const ast_mod.AST, args: []co
     const out = try alloc.alloc(ast_mod.AST.BodyElem, elems.len);
     for (elems, 0..) |elem, i| {
         out[i] = switch (elem) {
-            .assign => |a| .{ .assign = .{ .label = a.label, .value = try substitute(alloc, params, args, a.value) } },
+            .assign => |a| .{ .assign = .{ .beg = a.beg, .end = a.end, .label = a.label, .value = try substitute(alloc, params, args, a.value) } },
             .single => |node| blk: {
                 const boxed = try alloc.create(ast_mod.AST);
                 boxed.* = try substitute(alloc, params, args, node.*);
@@ -1225,6 +1268,13 @@ pub fn freeAST(alloc: std.mem.Allocator, node: ast_mod.AST) void {
                 freeAST(alloc, p.right);
             }
             alloc.free(table.rows);
+        },
+        .Inputs => |rows| {
+            for (rows) |p| {
+                freeAST(alloc, p.left);
+                freeAST(alloc, p.right);
+            }
+            alloc.free(rows);
         },
         else => {},
     }
