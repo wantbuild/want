@@ -221,31 +221,26 @@ pub const Parser = struct {
                 .parsed = .{ .Number = number },
             };
         }
-        // A leading `.` is a QSymbol with an empty qualifier: as an
+        // A leading `.` is a DotPair with an empty first segment: as an
         // assignment label it writes to the body's exports (`.sym = v`).
         // Any other position is a read, which the compiler rejects.
         if (ch == '.') {
             index.* += 1;
             const sym = try consumeSymbol(source, index);
-            if (std.mem.indexOfScalar(u8, sym, '.') != null) {
-                return error.InvalidQSymbol;
-            }
+            const parts = try self.splitDots(sym, true);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .parsed = .{ .QSymbol = .{ .qual = "", .sym = sym } },
+                .parsed = .{ .QSymbol = parts },
             };
         }
         const symbol = try self.parseSymbol(source, index, diags);
-        if (std.mem.indexOfScalar(u8, symbol, '.')) |dot| {
-            // A qualified symbol has exactly one dot: `qual.sym`.
-            if (std.mem.indexOfScalarPos(u8, symbol, dot + 1, '.') != null) {
-                return error.InvalidQSymbol;
-            }
+        if (std.mem.indexOfScalar(u8, symbol, '.') != null) {
+            const parts = try self.splitDots(symbol, false);
             return .{
                 .beg = @as(u32, @intCast(start)),
                 .end = @as(u32, @intCast(index.*)),
-                .parsed = .{ .QSymbol = .{ .qual = symbol[0..dot], .sym = symbol[dot + 1 ..] } },
+                .parsed = .{ .QSymbol = parts },
             };
         }
         return .{
@@ -253,6 +248,22 @@ pub const Parser = struct {
             .end = @as(u32, @intCast(index.*)),
             .parsed = .{ .Symbol = symbol },
         };
+    }
+
+    /// splitDots splits a symbol on `.` into a DotPair. When `leading_empty`
+    /// is set the symbol followed a leading `.`, so an empty first segment is
+    /// prepended (the export form `.sym`). Empty interior segments (e.g.
+    /// `a..b`) are rejected.
+    fn splitDots(self: *Self, symbol: []const u8, leading_empty: bool) ParseError!ast.AST.DotPair {
+        var parts = std.ArrayList([]const u8).empty;
+        defer parts.deinit(self.gpa());
+        if (leading_empty) try parts.append(self.gpa(), "");
+        var it = std.mem.splitScalar(u8, symbol, '.');
+        while (it.next()) |seg| {
+            if (seg.len == 0) return error.InvalidQSymbol;
+            try parts.append(self.gpa(), seg);
+        }
+        return parts.toOwnedSlice(self.gpa());
     }
 
     fn parseParenSExpr(self: *Self, source: []const u8, index: *usize, diags: *Diagnostics) ParseError!ast.AST {
@@ -774,7 +785,7 @@ pub const Parser = struct {
             error.UnexpectedToken => "unexpected token",
             error.ExpectedSymbol => "expected a symbol",
             error.InvalidSymbol => "invalid symbol",
-            error.InvalidQSymbol => "a qualified symbol may contain at most one '.'",
+            error.InvalidQSymbol => "a dot-separated name may not contain empty segments",
             error.ExpectedPrim => "expected a primitive",
             error.InvalidCidLength => "invalid cid: expected 64 hex digits",
             error.InvalidCid => "invalid cid",

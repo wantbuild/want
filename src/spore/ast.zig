@@ -49,27 +49,49 @@ pub const AST = struct {
     pub const String = []const u8;
     pub const Number = []const u8;
 
-    /// QSymbol is a qualified symbol `qual.sym`: `qual` is the part before the
-    /// single dot and `sym` is the part after it. In expression position a
-    /// qualified symbol names a value or type exported by an imported module.
-    /// As an assignment label, a QSymbol with an empty qualifier (`.sym`)
-    /// writes to the body's exported symbols; any other qualifier is a
-    /// compile error.
-    pub const QSymbol = struct {
-        qual: Symbol,
-        sym: Symbol,
-    };
+    /// DotPair is a dotted name: one or more symbols separated by `.`, e.g.
+    /// `alpha.beta`. In expression position it names something exported by an
+    /// imported module (via its first segments) or follows a chain of
+    /// symbolically named field accesses on a value (e.g. `st.field`). An
+    /// assignment label with an empty first segment (`.sym`) writes to the
+    /// body's exported symbols; any other qualified label is a compile error.
+    pub const DotPair = []const Symbol;
+    pub const QSymbol = DotPair;
 
-    /// The size of the buffer symbolName joins a QSymbol's `qual.sym` into.
+    /// The size of the buffer symbolName joins a DotPair into.
     pub const symbol_name_buf_len = 1024;
 
+    /// joinDotPair writes `parts` joined with `.` into `buf`, returning the
+    /// slice of `buf` used, or null if it does not fit. `buf` must outlive
+    /// the returned slice.
+    pub fn joinDotPair(parts: []const Symbol, buf: []u8) ?[]const u8 {
+        var len: usize = 0;
+        for (parts, 0..) |p, i| {
+            if (i != 0) {
+                if (len >= buf.len) return null;
+                buf[len] = '.';
+                len += 1;
+            }
+            if (len + p.len > buf.len) return null;
+            @memcpy(buf[len .. len + p.len], p);
+            len += p.len;
+        }
+        return buf[0..len];
+    }
+
+    /// isExportDotPair reports whether a DotPair is the export form `.sym`:
+    /// exactly two segments with an empty first segment.
+    pub fn isExportDotPair(parts: DotPair) bool {
+        return parts.len == 2 and parts[0].len == 0;
+    }
+
     /// symbolName returns the name a Symbol or QSymbol node denotes. A
-    /// QSymbol's joined `qual.sym` form is written into `buf`, which must
-    /// outlive the returned slice. Returns null for any other node.
+    /// QSymbol's joined dotted form is written into `buf`, which must outlive
+    /// the returned slice. Returns null for any other node.
     pub fn symbolName(self: AST, buf: []u8) ?[]const u8 {
         return switch (self.parsed) {
             .Symbol => |s| s,
-            .QSymbol => |q| std.fmt.bufPrint(buf, "{s}.{s}", .{ q.qual, q.sym }) catch null,
+            .QSymbol => |parts| joinDotPair(parts, buf),
             else => null,
         };
     }
@@ -128,21 +150,21 @@ pub const AST = struct {
     };
 
     /// labelName returns the name the label's symbol part denotes: the bare
-    /// symbol itself, or a QSymbol's `sym` (a `.sym` export binds the local
-    /// name `sym` too).
+    /// symbol itself, or a DotPair's last segment (a `.sym` export binds the
+    /// local name `sym` too).
     pub fn labelName(label: AssignLabel) []const u8 {
         return switch (label) {
             .sym => |s| s,
-            .qsym => |q| q.sym,
+            .qsym => |parts| parts[parts.len - 1],
         };
     }
 
     /// isExportLabel reports whether the label writes to the body's exports:
-    /// a QSymbol with an empty qualifier (`.sym`).
+    /// the export DotPair `.sym`.
     pub fn isExportLabel(label: AssignLabel) bool {
         return switch (label) {
             .sym => false,
-            .qsym => |q| q.qual.len == 0,
+            .qsym => |parts| isExportDotPair(parts),
         };
     }
 

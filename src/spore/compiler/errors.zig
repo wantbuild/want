@@ -132,6 +132,10 @@ pub const CompileError = ParseError || error{
     /// Distinct whose mark is not a name-index list (a StructDesc or
     /// SumInfo), so its fields cannot be named.
     NoFieldNames,
+    /// StaticIndexRequired is raised when a Product or Sum is called with a
+    /// non-literal index: the result type is the indexed field's declared
+    /// type, so the index must be statically known.
+    StaticIndexRequired,
     /// NotAProc is raised when a call site's head resolves to a value that is
     /// not a Proc (its descriptor is not a `.proc`), so it cannot be applied.
     NotAProc,
@@ -251,6 +255,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.ListSetUnsupported => "lists support only access; slot assignment is array-only",
         error.ListExpectedArray => "list expects an array literal",
         error.NoFieldNames => "type has no field names",
+        error.StaticIndexRequired => "a product or sum field index must be statically known",
         error.NotAProc => "not a proc",
         error.ApplyArgTypeMismatch => "argument type does not match the proc's declared parameter type",
         error.ExpectedProcType => "expected a proc with a statically-known type",

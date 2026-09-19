@@ -688,7 +688,7 @@ test "typed product literal widens numbers to field widths" {
     defer d.diags.deinit();
     // A Product value is a positional tuple (or a numeric-keyed table); the
     // fields widen to their declared widths.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {a: B8, b: B16}) {(#typed (#Product {a: B8, b: B16}) {7, 300})}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {7, 300})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -783,7 +783,7 @@ test "typed struct literal compiles order-independently" {
     defer d.diags.deinit();
     // The value names the fields out of declaration order; the compiler must
     // reorder them by the StructDesc name->index map.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {(#typed (#Struct {.x = B8 .y = B16}) {.y = 300 .x = 7})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {((#Struct {.x = B8 .y = B16}) {.y = 300 .x = 7})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -792,7 +792,7 @@ test "typed struct literal names an unknown field" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {(#typed (#Struct {.x = B8 .y = B16}) {.z = 7 .y = 8})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {((#Struct {.x = B8 .y = B16}) {.z = 7 .y = 8})}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -801,7 +801,7 @@ test "typed struct literal duplicates a field" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {(#typed (#Struct {.x = B8 .y = B16}) {.x = 7 .x = 8})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {((#Struct {.x = B8 .y = B16}) {.x = 7 .x = 8})}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("struct literal names a field more than once", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -811,7 +811,7 @@ test "typed struct literal omits a field" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {(#typed (#Struct {.x = B8 .y = B16}) {.x = 7})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {((#Struct {.x = B8 .y = B16}) {.x = 7})}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("struct value body does not export a declared field", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -825,7 +825,7 @@ test "struct type alias resolves in typed" {
     // struct layout so the typed literal is name-checked and reordered.
     const output = try compileSource(&d.store, &d.diags, ".Point = (#Struct {.x = B8 .y = B16})\n" ++
         ".P = Point\n" ++
-        ".f = \\() X {(#typed P {.y = 300 .x = 7})}\n");
+        ".f = \\() X {(P {.y = 300 .x = 7})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }
@@ -843,7 +843,7 @@ test "typed tagged union literal names an undeclared case" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {(#typed (#TaggedUnion {.a = B8 .b = B16}) {.z = 7})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {((#TaggedUnion {.a = B8 .b = B16}) {.z = 7})}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -853,7 +853,7 @@ test "typed tagged union literal must name exactly one case" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // Two named cases in the value is an error: a union literal selects one.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() () {(#typed (#TaggedUnion {.a = B8 .b = B16}) {.a = 7 .b = 8})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() () {((#TaggedUnion {.a = B8 .b = B16}) {.a = 7 .b = 8})}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a tagged union literal must name exactly one case", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -863,7 +863,7 @@ test "typed tagged union with a non-table value is rejected" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() () {(#typed (#TaggedUnion {.a = B8}) 7)}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() () {((#TaggedUnion {.a = B8}) 7)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a tagged union value is a body whose single export names the active case: {.case = value}", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -875,7 +875,7 @@ test "typed tagged union supports a case with a runtime width" {
     defer d.diags.deinit();
     // String has no statically-known width at the sum's layout level, but the
     // literal is laid out from its runtime size (like bare Sums).
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() () {(#typed (#TaggedUnion {.s = String}) {.s = \"hi\"})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() () {((#TaggedUnion {.s = String}) {.s = \"hi\"})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -896,7 +896,7 @@ test "enum table values are explicit" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, ".F = (#enum 3 {a: 0, b: 5})\n" ++
-        ".g = \\() F {(#typed (#enum 3 {a: 0, b: 5}) b)}\n");
+        ".g = \\() F {((#enum 3 {a: 0, b: 5}) b)}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
@@ -926,7 +926,7 @@ test "enum value out of range records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {(#typed (#enum 2 {a: 4, b: 0}) a)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {((#enum 2 {a: 4, b: 0}) a)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -934,7 +934,7 @@ test "enum with more variants than the width allows records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {(#typed (#enum 1 {a, b, c}) a)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {((#enum 1 {a, b, c}) a)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -942,7 +942,7 @@ test "enum width must be a number" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {(#typed (#enum x {a}) a)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {((#enum x {a}) a)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -971,7 +971,7 @@ test "typed tagged union alias resolves in typed" {
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, ".Shape = (#TaggedUnion {.c = B8 .s = B32})\n" ++
         ".S = Shape\n" ++
-        ".f = \\() () {(#typed S {.c = 7})}\n");
+        ".f = \\() () {(S {.c = 7})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }
@@ -986,21 +986,21 @@ test "call syntax on a list rejects assignment" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "call syntax rejects an unknown struct field" {
+test "dot syntax rejects an unknown struct field" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".S = (#Struct {.a = B8})\n.f = \\(x: S) AnyValue {(x c)}\n");
+    const output = try compileSource(&d.store, &d.diags, ".S = (#Struct {.a = B8})\n.f = \\(x: S) AnyValue {x.c}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("struct literal names an undeclared field", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
 
-test "call syntax rejects an unknown union case" {
+test "dot syntax rejects an unknown union case" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".U = (#TaggedUnion {.n = B8})\n.f = \\(x: U) AnyValue {(x c)}\n");
+    const output = try compileSource(&d.store, &d.diags, ".U = (#TaggedUnion {.n = B8})\n.f = \\(x: U) AnyValue {x.c}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a tagged union literal names an undeclared case", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
@@ -1021,9 +1021,21 @@ test "call syntax rejects a product index out of range" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(p: (#Product {a: B8, b: B32})) AnyValue {(p 2)}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\(p: (#Product B8 B32)) AnyValue {(p 2)}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("FieldOutOfRange", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
+}
+
+test "product call syntax requires a static index" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A product's result type is the indexed field's type, so the index must
+    // be statically known; a computed B32 index is an error.
+    const output = try compileSource(&d.store, &d.diags, ".f = \\(p: (#Product B8 B8), i: B32) AnyValue {(p (#add i i))}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a product or sum field index must be statically known", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
@@ -1035,7 +1047,7 @@ test "typed product literal infers list and numeric field types" {
     // a B8 field must accept a small integer. This exercises Bug 1: before
     // the fix, compileProductVals passed null as the expected type, so list
     // literals in product fields could not be inferred.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {a: (#List String), b: B8}) {(#typed (#Product {a: (#List String), b: B8}) {[\"hi\", \"yo\"], 42})}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#List String) B8) {((#Product (#List String) B8) {[\"hi\", \"yo\"], 42})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1045,7 +1057,7 @@ test "typed product literal with empty list field" {
     defer d.diags.deinit();
     // Empty list in a product field: for(1..0) overflowed usize with -1 in
     // compileListLiteral before Bug 2 fix.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {a: (#List String)}) {(#typed (#Product {a: (#List String)}) {[],})}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#List String)) {((#Product (#List String)) {[],})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1054,7 +1066,7 @@ test "typed product literal with nested list-of-product and empty list" {
     defer d.store.deinit();
     defer d.diags.deinit();
     _ = try compileSource(&d.store, &d.diags, ".Mount = (#Struct {.dst = String .src = B8})\n" ++
-        ".f = \\() (#Product {mounts: (#List Mount)}) {(#typed (#Product {mounts: (#List Mount)}) {[],})}\n");
+        ".f = \\() (#Product (#List Mount)) {((#Product (#List Mount)) {[],})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1068,7 +1080,7 @@ test "list literal accepts proc-call elements" {
     // type for a proc call.
     _ = try compileSource(&d.store, &d.diags, ".Mount = (#Struct {.dst = String .src = B8})\n" ++
         ".mkMount = \\(d : String) Mount { {.dst = d .src = 1} }\n" ++
-        ".f = \\() (#Product {mounts: (#List Mount)}) {(#typed (#Product {mounts: (#List Mount)}) {[(mkMount \"/a\"), (mkMount \"/b\")],})}\n");
+        ".f = \\() (#Product (#List Mount)) {((#Product (#List Mount)) {[(mkMount \"/a\"), (mkMount \"/b\")],})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1091,7 +1103,7 @@ test "a call argument whose static type disagrees with the callee's declared par
     // three B8 cells: the strict descriptor-driven matching rejects the last
     // argument's static type (B8 vs the declared B16) at compile time.
     _ = try compileSource(&d.store, &d.diags, ".g = \\(a: B8, b: B8, c: B16) B8 {a}\n" ++
-        ".f = \\() AnyValue {(g (#typed B8 1) (#typed B8 2) (#typed B8 3))}\n");
+        ".f = \\() AnyValue {(g (B8 1) (B8 2) (B8 3))}\n");
     try std.testing.expect(d.diags.count() > 0);
     var found = false;
     for (d.diags.items.items) |dd| {
@@ -1116,7 +1128,7 @@ test "cid literal coerces to a typed ref" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // In a #Ref position a CID literal coerces to the typed reference.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {r: (#Ref String)}) {(#typed (#Product {r: (#Ref String)}) {@0000000000000000000000000000000000000000000000000000000000000000,})}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#Ref String)) {((#Product (#Ref String)) {@0000000000000000000000000000000000000000000000000000000000000000,})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1126,7 +1138,7 @@ test "cid literal as a list element of typed refs" {
     defer d.diags.deinit();
     // A list of (#Ref String) whose elements are CID literals, exercising the
     // coercion through compileListLiteral's element typing.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {rs: (#List (#Ref String))}) {(#typed (#Product {rs: (#List (#Ref String))}) {[@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222],})}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#List (#Ref String))) {((#Product (#List (#Ref String))) {[@1111111111111111111111111111111111111111111111111111111111111111, @2222222222222222222222222222222222222222222222222222222222222222],})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1136,7 +1148,7 @@ test "cid literal coerces to a 256-bit #Array[#Bit]" {
     defer d.diags.deinit();
     // In a (Array Bit 256) position (a B256 hash field) a CID literal types
     // the constant directly as that bit array.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {hash: (#Array #Bit 256)}) {(#typed (#Product {hash: (#Array #Bit 256)}) {@0000000000000000000000000000000000000000000000000000000000000000,})}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product (#Array #Bit 256)) {((#Product (#Array #Bit 256)) {@0000000000000000000000000000000000000000000000000000000000000000,})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1146,7 +1158,7 @@ test "cid literal coerces to a B256 parameter" {
     defer d.diags.deinit();
     // A CID literal passed into a B256-typed parameter (the preamble alias for
     // Array[Bit, 256]) coerces to the 256-bit array.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\(h: B256) AnyValue {(#typed (#Product B256) {h,})}\n.g = \\() AnyValue {(f @1111111111111111111111111111111111111111111111111111111111111111)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(h: B256) AnyValue {((#Product B256) {h,})}\n.g = \\() AnyValue {(f @1111111111111111111111111111111111111111111111111111111111111111)}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1725,7 +1737,7 @@ test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
     // and sensor are B8, matching the request 7 and response 8). The product
     // field keeps the AnyValue cell intact (the apply input is dereffed by
     // the VM, so a bare AnyValue param would arrive as a Port).
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product {av : AnyValue})) AnyValue {(#interact (#unwrapAnyValue (#Port B8 B8) (#field p 0)) 7)}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#interact (#unwrapAnyValue (#Port B8 B8) (p 0)) 7)}\n", "f");
 
     const port_tok = myc.Port(void, void){ .token = 0xDEADBEEF };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -1750,7 +1762,7 @@ test "unwrapAnyValue packs a deref'd port into a #Sum case payload" {
     // their sums correctly. The result is dynamic (field's result type is not
     // tracked), so the def returns AnyValue and the test checks the resulting
     // Port value directly.
-    const proc_value = try r.compileSymbol(".g = \\(p: (#Product {av : AnyValue})) AnyValue {(#field (#typed (#Sum (#Port Unit Unit) B8) {0 : (#unwrapAnyValue (#Port Unit Unit) (#field p 0))}) 0)}\n", "g");
+    const proc_value = try r.compileSymbol(".g = \\(p: (#Product AnyValue)) AnyValue {(((#Sum (#Port Unit Unit) B8) {0 : (#unwrapAnyValue (#Port Unit Unit) (p 0))}) 0)}\n", "g");
 
     const port_tok = myc.Port(void, void){ .token = 0xCAFEBABE };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -1796,11 +1808,11 @@ test "concat of two Strings builds one flat String" {
     try expectValue(&r, result, myc.String, want);
 }
 
-test "#typed builds a product value from field literals" {
+test "type application builds a product value from field literals" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".f = \\() (#Product {a: String, b: String}) {(#typed (#Product {a: String, b: String}) {\"hi\", \"yo\"})}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\() (#Product String String) {((#Product String String) {\"hi\", \"yo\"})}\n", "f");
 
     // A zero-parameter proc takes the empty product as its input.
     const InputT = myc.Product(&.{});
@@ -1828,9 +1840,9 @@ test "a recursive countdown from 3 to 0 terminates" {
         \\.countdown = \(n: B8) B8 {
         \\    (#match n {
         \\        0 : 250,
-        \\        1 : (#apply self (#typed B8 0)),
-        \\        2 : (#apply self (#typed B8 1)),
-        \\        3 : (#apply self (#typed B8 2)),
+        \\        1 : (#apply self (B8 0)),
+        \\        2 : (#apply self (B8 1)),
+        \\        3 : (#apply self (B8 2)),
         \\    })
         \\}
         \\
@@ -1844,13 +1856,13 @@ test "a recursive countdown from 3 to 0 terminates" {
     }
 }
 
-test "#typed builds a tagged union value from a single-case literal" {
+test "type application builds a tagged union value from a single-case literal" {
     var r = Runner.init();
     defer r.deinit();
 
     // Construct {hi: 300} of (TaggedUnion {lo: B8, hi: B16}): payload 16 bits,
     // 1 tag bit set to 1 => a 17-bit value whose payload is 300.
-    const proc_value = try r.compileSymbol(".f = \\() (#TaggedUnion {.lo = B8 .hi = B16}) {(#typed (#TaggedUnion {.lo = B8 .hi = B16}) {.hi = 300})}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\() (#TaggedUnion {.lo = B8 .hi = B16}) {((#TaggedUnion {.lo = B8 .hi = B16}) {.hi = 300})}\n", "f");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -1890,7 +1902,7 @@ test "a value is crafted into a unit product" {
 
     // A B8 value checked against a one-field Product[B8] type is crafted
     // into the product.
-    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.f = \\(x: B8) AnyValue {(#typed (#Product B8) {x,})}\n", "f");
+    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.f = \\(x: B8) AnyValue {((#Product B8) {x,})}\n", "f");
 
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
     const result = try r.runProcSync(proc_value, args);
@@ -1906,7 +1918,7 @@ test "a value is crafted into a unit array" {
 
     // A B8 value checked against an Array[B8, 1] type is crafted into the
     // single-cell array.
-    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.g = \\(x: B8) AnyValue {(#typed (#Array B8 1) x)}\n", "g");
+    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.g = \\(x: B8) AnyValue {((#Array B8 1) x)}\n", "g");
 
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
     const result = try r.runProcSync(proc_value, args);
@@ -1920,7 +1932,7 @@ test "an array literal of bits crafts into #Array[#Bit, 8]" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".h = \\() AnyValue {(#typed (#Array #Bit 8) [1, 0, 1, 0, 1, 0, 1, 0])}\n", "h");
+    const proc_value = try r.compileSymbol(".h = \\() AnyValue {((#Array #Bit 8) [1, 0, 1, 0, 1, 0, 1, 0])}\n", "h");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -1957,7 +1969,7 @@ test "an array literal with a #List expected type compiles into a #List" {
 
     // An [a, b, c] literal compiles into a List(T) when the inferred/expected
     // type is (List T): here (List Byte).
-    const proc_value = try r.compileSymbol(".n = \\() AnyValue {(#typed (#List Byte) [1, 2, 3])}\n", "n");
+    const proc_value = try r.compileSymbol(".n = \\() AnyValue {((#List Byte) [1, 2, 3])}\n", "n");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -2033,7 +2045,7 @@ test "call syntax accesses product fields by index" {
     defer r.deinit();
 
     // (p idx) reads the idx-th field of a Product.
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product {a: B8, b: B32})) AnyValue {(p 1)}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(p: (#Product B8 B32)) AnyValue {(p 1)}\n", "f");
 
     const InputT = myc.Product(&.{ u8, u32 });
     const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
@@ -2065,12 +2077,12 @@ test "call syntax accesses a sum case and returns WHICH" {
     try expectValue(&r, which, u32, 1);
 }
 
-test "call syntax accesses struct fields by name" {
+test "dot syntax accesses struct fields by name" {
     var r = Runner.init();
     defer r.deinit();
 
-    // (x b) reads field b of a Struct.
-    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B32})\n.f = \\(x: S) AnyValue {(x b)}\n", "f");
+    // x.b reads field b of a Struct.
+    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B32})\n.f = \\(x: S) AnyValue {x.b}\n", "f");
 
     const InputT = myc.Product(&.{ u8, u32 });
     const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
@@ -2084,7 +2096,7 @@ test "an assignment-bound struct is accessed by field name" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".f = \\() AnyValue { s = (#typed (#Struct {.a = B8 .b = B32}) {.a = 1 .b = 42}) (s b) }\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\() AnyValue { s = ((#Struct {.a = B8 .b = B32}) {.a = 1 .b = 42}) s.b }\n", "f");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -2099,8 +2111,8 @@ test "an assignment-bound tagged union is accessed by case name and WHICH" {
     defer r.deinit();
 
     const src = ".U = (#TaggedUnion {.n = B8 .u = Unit})\n" ++
-        ".f = \\() AnyValue { t = (#typed U {.n = 42}) (t n) }\n" ++
-        ".g = \\() AnyValue { t = (#typed U {.n = 42}) (t) }\n";
+        ".f = \\() AnyValue { t = (U {.n = 42}) t.n }\n" ++
+        ".g = \\() AnyValue { t = (U {.n = 42}) (t) }\n";
     const proc_value = try r.compileSymbol(src, "f");
     const which_value = try r.compileSymbol(src, "g");
 
@@ -2114,6 +2126,37 @@ test "an assignment-bound tagged union is accessed by case name and WHICH" {
     try expectValue(&r, which, u32, 0);
 }
 
+test "dot syntax chains nested struct fields" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const src = ".Inner = (#Struct {.v = B32})\n" ++
+        ".Outer = (#Struct {.inner = Inner})\n" ++
+        ".f = \\(x: Outer) AnyValue { x.inner.v }\n";
+    const proc_value = try r.compileSymbol(src, "f");
+
+    const InnerT = myc.Product(&.{u32});
+    const OuterT = myc.Product(&.{InnerT});
+    const arg_val: OuterT = .{ .data = .{ .@"0" = InnerT{ .data = .{ .@"0" = @as(u32, 42) } } } };
+    const args = try myc.AnyValue.init(OuterT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, 42);
+}
+
+test "a top-level numeric typed constant compiles" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const src = ".n = (B8 1)\n.f = \\() AnyValue { n }\n";
+    const proc_value = try r.compileSymbol(src, "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, 1);
+}
+
 const ns_source =
     \\.Entry = (#Product String AnyValue)
     \\.NS = (#List Entry)
@@ -2123,11 +2166,11 @@ const ns_source =
     \\/// is returned. Otherwise the entry at i is checked: a match yields Just, and
     \\/// a miss recurses on i+1.
     \\.getIdx = \(ns: NS, i: B32, name: String) (Maybe AnyValue) {
-    \\    len = (#field (#uncraft ns) 1)
+    \\    len = ((#uncraft ns) 1)
     \\    (#match (#eq i len) {
-    \\        0: (#match (#eq name (#field (#listslot ns i) 0)) {
-    \\                0: (#apply self (#typed (#Product {ns: NS, i: B32, name: String}) {ns, (#add i 1), name})),
-    \\                1: {.just = (#field (#listslot ns i) 1)},
+    \\        0: (#match (#eq name ((#listslot ns i) 0)) {
+    \\                0: (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
+    \\                1: {.just = ((#listslot ns i) 1)},
     \\            }),
     \\        1: {.nothing = {}},
     \\    })
@@ -2387,7 +2430,7 @@ test "a table against a product records a diag" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // Products are made with tuples; a table literal is not a product value.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {a: B8, b: B16}) {(#typed (#Product {a: B8, b: B16}) {0: 7, 1: 300})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {0: 7, 1: 300})}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("products are made with tuples {a, b, c}; table literals are not product values", d.diags.items.items[0].msg);
@@ -2400,7 +2443,7 @@ test "a numeric-keyed table against a product compiles positionally" {
     defer d.diags.deinit();
     // Numeric keys are the ascending field indices 0..n-1: the values pack
     // in declaration order.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {a: B8, b: B16}) {(#typed (#Product {a: B8, b: B16}) {7, 300})}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {7, 300})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -2408,7 +2451,7 @@ test "a tuple with a mismatched arity against a product records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Product {a: B8, b: B16}) {(#typed (#Product {a: B8, b: B16}) {300, 7, 9})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {300, 7, 9})}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
@@ -2419,7 +2462,7 @@ test "a symbol-keyed value against a sum records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Sum B8 Unit) {(#typed (#Sum B8 Unit) {.x = 7})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Sum B8 Unit) {((#Sum B8 Unit) {.x = 7})}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a sum literal's key is the active case's index: {0: value}", d.diags.items.items[0].msg);
@@ -2430,7 +2473,7 @@ test "a numeric-keyed table against a struct records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n.f = \\() S {(#typed S {1, 2})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n.f = \\() S {(S {1, 2})}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("a struct value is a body whose exports name the fields: {.field = value}", d.diags.items.items[0].msg);
@@ -2441,7 +2484,7 @@ test "an untyped table records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue {(#typed AnyValue {0: 1})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue {(AnyValue {0: 1})}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
@@ -2454,9 +2497,9 @@ test "a bare symbol table at a struct-typed parameter compiles" {
     defer d.diags.deinit();
     // The declared parameter type anchors the literal: the fields are
     // matched by name, order-independently, and widened to the struct's
-    // layout — no #typed needed.
+    // layout — no type annotation needed.
     _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n" ++
-        ".f = \\(s: S) B8 {(s x)}\n" ++
+        ".f = \\(s: S) B8 {s.x}\n" ++
         ".g = \\() B8 {(f {.y = 2 .x = 1})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
@@ -2468,7 +2511,7 @@ test "a bare symbol table at a struct-typed def body compiles" {
     // A def body's bare table is typed by its declared struct return.
     _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n" ++
         ".mk = \\() S { {.y = 2 .x = 1} }\n" ++
-        ".f = \\() B8 { s = (mk) (s x) }\n");
+        ".f = \\() B8 { s = (mk) s.x }\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -2479,10 +2522,10 @@ test "a one-parameter proc with a product-typed parameter is callable" {
     // A proc whose single parameter is itself a multi-field Product is not
     // mistaken for a multi-parameter proc: the whole input descriptor is the
     // parameter's type.
-    _ = try compileSource(&d.store, &d.diags, ".CSpec = (#Product {a: B8, b: B16})\n" ++
+    _ = try compileSource(&d.store, &d.diags, ".CSpec = (#Product B8 B16)\n" ++
         ".f = \\(c: CSpec) B8 {(c 0)}\n" ++
         ".g = \\(c: CSpec) AnyValue {(f c)}\n" ++
-        ".h = \\() AnyValue {(f (#typed CSpec {1, 2}))}\n");
+        ".h = \\() AnyValue {(f (CSpec {1, 2}))}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -2681,11 +2724,11 @@ test "structs and tagged unions resolve from a foreign module" {
     var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, import_source);
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "b.sp", .contents = "a = (#import \"a\")\n" ++
-        ".getx = \\(p: a.Point) B8 {(p x)}\n" ++
-        ".mk = \\() a.Point {(#typed a.Point {.y = 2 .x = 1})}\n" ++
-        ".circle = \\() a.Shape {(#typed a.Shape {.circle = 7})}\n" ++
-        ".rad = \\(s: a.Shape) B16 {(s circle)}\n" ++
-        ".bad = \\(p: a.Point) B8 {(p zed)}\n" }};
+        ".getx = \\(p: a.Point) B8 {p.x}\n" ++
+        ".mk = \\() a.Point {(a.Point {.y = 2 .x = 1})}\n" ++
+        ".circle = \\() a.Shape {(a.Shape {.circle = 7})}\n" ++
+        ".rad = \\(s: a.Shape) B16 {s.circle}\n" ++
+        ".bad = \\(p: a.Point) B8 {p.zed}\n" }};
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &diags);
@@ -2880,7 +2923,7 @@ test "#map over an Array builds a concat tree" {
 
     const proc_value = try r.compileSymbol(
         \\.bump = \(x: B32) B32 { (#add x 1) }
-        \\.f = \(u: Unit) (#Array B32 3) { (#map (#typed (#Array B32 3) [1, 2, 3]) bump) }
+        \\.f = \(u: Unit) (#Array B32 3) { (#map ((#Array B32 3) [1, 2, 3]) bump) }
         \\
     , "f");
 
@@ -2898,7 +2941,7 @@ test "#map over a List loops and rebuilds the list in order" {
 
     const proc_value = try r.compileSymbol(
         \\.bump = \(x: B32) B32 { (#add x 1) }
-        \\.f = \(u: Unit) (#List B32) { (#map (#typed (#List B32) (#list [(#typed B32 1), (#typed B32 2), (#typed B32 3)])) bump) }
+        \\.f = \(u: Unit) (#List B32) { (#map ((#List B32) (#list [(B32 1), (B32 2), (B32 3)])) bump) }
         \\
     , "f");
 
@@ -2947,8 +2990,8 @@ test "#map builds the zig mirror urls from a base list" {
     // The mirrors.sp shape: a base-URL list mapped through a non-capturing
     // proc that appends "/" ++ tarballName (both defs, not captures).
     const proc_value = try r.compileSymbol(
-        \\.tarballName = (#typed String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz")
-        \\.mirrors = (#typed (#List String) ["https://a.example/zig", "https://b.example"])
+        \\.tarballName = (String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz")
+        \\.mirrors = ((#List String) ["https://a.example/zig", "https://b.example"])
         \\.urls = \() (#List String) { (#map mirrors \(m: String) String { (#concat (#concat m "/") tarballName) }) }
         \\
     , "urls");

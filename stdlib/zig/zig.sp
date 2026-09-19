@@ -35,7 +35,7 @@ latest = \(ctx: build.Ctx) build.FS {
     tool = (rootfs ctx dist)
     res = (linux.run ctx {
         .init   = (linux.initPath "/zig")
-        .args   = (#concat (#typed (#List String) ["/zig"]) args)
+        .args   = (#concat ((#List String) ["/zig"]) args)
         .env    = ["PATH=/usr/bin", "HOME=/root"]
         .wd     = "/"
         .mounts = [
@@ -48,7 +48,7 @@ latest = \(ctx: build.Ctx) build.FS {
         .stderr = (linux.stderr ctx)
         .stdout = (linux.stdout ctx)
     })
-    (#field res 0)
+    (res 0)
 }
 
 StdIO = (#Port Unit Unit)
@@ -96,5 +96,5 @@ StdIO = (#Port Unit Unit)
         .stderr = {.port = stderr}
         .stdout = {.port = stdout}
     })
-    (#field res 0)
+    (res 0)
 }

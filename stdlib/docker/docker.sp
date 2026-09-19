@@ -38,7 +38,7 @@ umoci = \(ctx: build.Ctx) build.FS {
         .stderr = (linux.outputLog)
         .stdout = (linux.outputLog)
     })
-    (#listslot (#field res 1) 0)
+    (#listslot (res 1) 0)
 }
 
 /// fileAtPath picks a single file out of a pulled image's root, returning it

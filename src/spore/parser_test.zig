@@ -49,7 +49,8 @@ test "parser table" {
         .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .CID } },
         .{ .source = "42", .expected = .{ .tag = .Number } },
         .{ .source = "alpha.beta", .expected = .{ .tag = .QSymbol } },
-        .{ .source = "alpha.beta.gamma", .expected = .{ .err = error.InvalidQSymbol } },
+        .{ .source = "alpha.beta.gamma", .expected = .{ .tag = .QSymbol } },
+        .{ .source = "alpha..beta", .expected = .{ .err = error.InvalidQSymbol } },
         .{ .source = "alpha_1", .expected = .{ .tag = .Symbol } },
     };
 

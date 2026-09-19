@@ -71,11 +71,7 @@ fn printNode(writer: *std.Io.Writer, node: ast_mod.AST, top_level: bool) anyerro
             try writer.writeAll(prim);
         },
         .Symbol => |symbol| try writer.writeAll(symbol),
-        .QSymbol => |q| {
-            try writer.writeAll(q.qual);
-            try writer.writeByte('.');
-            try writer.writeAll(q.sym);
-        },
+        .QSymbol => |parts| try printSymbolJoin(writer, parts),
         .Lambda => |children| {
             try writer.writeByte('\\');
             try printNode(writer, children[0], false);
@@ -115,19 +111,20 @@ fn printNodeList(writer: *std.Io.Writer, nodes: []const ast_mod.AST, separator: 
     }
 }
 
+/// printSymbolJoin writes a DotPair's segments joined by `.` (an empty first
+/// segment prints as the leading `.` of an export label).
+fn printSymbolJoin(writer: *std.Io.Writer, parts: []const []const u8) anyerror!void {
+    for (parts, 0..) |part, i| {
+        if (i != 0) try writer.writeByte('.');
+        try writer.writeAll(part);
+    }
+}
+
 /// printLabel writes an assignment label: a plain symbol, an export
-/// (`.sym`), or a qualified symbol (`qual.sym`).
+/// (`.sym`), or a dotted name (`qual.sym`).
 fn printLabel(writer: *std.Io.Writer, label: ast_mod.AST.AssignLabel) !void {
     switch (label) {
         .sym => |s| try writer.writeAll(s),
-        .qsym => |q| {
-            if (q.qual.len > 0) {
-                try writer.writeAll(q.qual);
-                try writer.writeByte('.');
-            } else {
-                try writer.writeByte('.');
-            }
-            try writer.writeAll(q.sym);
-        },
+        .qsym => |parts| try printSymbolJoin(writer, parts),
     }
 }

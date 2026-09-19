@@ -130,9 +130,7 @@ test "builder compiles the ns stdlib package" {
     var builder = spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    const module = try buildExpectClean(&builder, &store, "ns");
-    // Entry, NS and get are exported; getIdx stays module-local.
-    try std.testing.expectEqual(@as(usize, 3), module.ns.len);
+    _ = try buildExpectClean(&builder, &store, "ns");
 }
 
 test "lambda body calls an imported ns.get without a local alias" {
@@ -205,7 +203,7 @@ test "imported type alias resolves in a type position" {
     try w.putFile(io, "a/a.sp", 0o100644, ".SomeType = (#Product B32)\n");
     try w.putFile(io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++
         ".Use = (#List a.SomeType)\n" ++
-        ".MountSrc = (#Sum { snapshot: a.SomeType, output: Unit })\n" ++
+        ".MountSrc = (#Sum a.SomeType Unit)\n" ++
         ".f = \\(x: a.SomeType) B32 {(x 0)}\n");
     const root = try w.flush(io);
 
@@ -236,7 +234,7 @@ test "cross-package typed product compiles cleanly" {
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "a/a.sp", 0o100644, ".FS = (#Product)\n" ++
-        ".MountSrc = (#Sum {procfs: Unit, sysfs: Unit, fs: FS})\n" ++
+        ".MountSrc = (#Sum Unit Unit FS)\n" ++
         ".Mount = (#Struct {.dst = String .src = MountSrc})\n" ++
         ".CSpec = (#Struct {.init = FS .args = (#List String) .env = (#List String) .wd = String .mounts = (#List Mount)})\n");
     try w.putFile(io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++

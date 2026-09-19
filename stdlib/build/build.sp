@@ -25,9 +25,9 @@ mkTask = \(op: String, input: AnyValue) Task {
 .spawn = \(ctx: Ctx, op: String, input: AnyValue) AnyValue {
     m = (ns.get ctx "sys")
     (#match (#which m) {
-        0: (#interact (#unwrapAnyValue (#Port (#Product String AnyValue) AnyValue) (#field m 1))
+        0: (#interact (#unwrapAnyValue (#Port (#Product String AnyValue) AnyValue) (m 1))
                 (#uncraft (mkTask op input))),
-        1: (#interact (#unwrapAnyValue (#Port (#Product String AnyValue) AnyValue) (#field m 1))
+        1: (#interact (#unwrapAnyValue (#Port (#Product String AnyValue) AnyValue) (m 1))
                 (#uncraft (mkTask op input))),
     })
 }
@@ -38,5 +38,5 @@ mkTask = \(op: String, input: AnyValue) Task {
 /// be present in the context (the build context always binds sys/stdin/stdout/
 /// stderr).
 .ctxPort = \(ctx: Ctx, name: String) (#Port Unit Unit) {
-    (#unwrapAnyValue (#Port Unit Unit) (#field (ns.get ctx name) 1))
+    (#unwrapAnyValue (#Port Unit Unit) ((ns.get ctx name) 1))
 }

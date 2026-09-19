@@ -628,7 +628,7 @@ fn collectUsedNames(alloc: std.mem.Allocator, asts: []const ast_mod.AST) !std.St
         fn walk(c: *@This(), node: ast_mod.AST) anyerror!void {
             switch (node.parsed) {
                 .Symbol => |s| try c.mark(s),
-                .QSymbol => |q| try c.mark(q.qual),
+                .QSymbol => |parts| try c.mark(parts[0]),
                 .SExpr => |children| for (children) |ch| try c.walk(ch),
                 .Tuple => |children| for (children) |ch| try c.walk(ch),
                 .Array => |children| for (children) |ch| try c.walk(ch),
@@ -886,7 +886,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
             if (node.parsed == .Symbol and std.mem.eql(u8, node.parsed.Symbol, "_")) {
                 return error.ReadUnderscore;
             }
-            if (node.parsed == .QSymbol and node.parsed.QSymbol.qual.len == 0) {
+            if (node.parsed == .QSymbol and ast_mod.AST.isExportDotPair(node.parsed.QSymbol)) {
                 return error.ReadExport;
             }
             var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
@@ -913,13 +913,24 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                         defer freeAST(self.allocator, expanded);
                         break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expanded, asts);
                     }
-                    // A `(#typed T v)` value materializes the constant `v`
-                    // carrying T's descriptor, so an assignment like
-                    // `hash = (#typed B256 @...)` exports a properly typed
-                    // constant (usable in task tables).
+                    // A `(T v)` value materializes the constant `v` carrying T's
+                    // descriptor, so an assignment like `(B256 @...)` exports a
+                    // properly typed constant (usable in task tables).
                     const c = node.parsed.SExpr;
-                    if (c.len == 3 and c[0].parsed == .Prim and primFromName(c[0].parsed.Prim) == .typed) {
-                        break :blk try self.typedConst(zctx, io, wo, scope, asts, c[1], c[2]);
+                    if (c.len == 2) {
+                        // A bare `#Product`/`#Sum` head is a zero-argument
+                        // type constructor, not a type application.
+                        const bare_ctor = c[0].parsed == .Prim and switch (primFromName(c[0].parsed.Prim) orelse ._proc) {
+                            .Product, .Sum => true,
+                            else => false,
+                        };
+                        if (!bare_ctor) {
+                            const ty = resolveType(std.heap.page_allocator, io, wo, self.ro, scope, asts, c[0]) catch |e| switch (e) {
+                                error.InvalidTypeExpr => null,
+                                else => return e,
+                            };
+                            if (ty) |t| break :blk try self.typedConst(zctx, io, wo, t, c[1]);
+                        }
                     }
                 }
                 break :blk try self.encodeLiteral(zctx, io, wo, node);
@@ -927,13 +938,13 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
         };
     }
 
-    // typedConst materializes a `(#typed T v)` constant: T resolves to a
-    // static type and v is a literal whose natural encoding is re-tagged
-    // (or rebuilt) with T's descriptor. Supported literal forms: a String
-    // (any string type), a CID (a B256 hash: the 256 bits are the cid's
-    // bytes), and an Array of Strings (a List[String]).
-    fn typedConst(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, scope: *const FileScope, asts: *const AstIndex, ty_node: ast_mod.AST, v_node: ast_mod.AST) anyerror!myc.AnyValue {
-        const ty = try resolveType(std.heap.page_allocator, io, wo, self.ro, scope, asts, ty_node);
+    // typedConst materializes a `(T v)` constant: T is a static type and v is a
+    // literal whose natural encoding is re-tagged (or rebuilt) with T's
+    // descriptor. Supported literal forms: a String (any string type), a CID
+    // (a B256 hash: the 256 bits are the cid's bytes), an Array of Strings (a
+    // List[String]), and a Number (packed into a bit-string type at its
+    // width).
+    fn typedConst(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ty: myc.DynType, v_node: ast_mod.AST) anyerror!myc.AnyValue {
         switch (v_node.parsed) {
             .String => {
                 // The natural String value's descriptor is the string type;
@@ -945,6 +956,25 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                 const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
                 const blob_cid = try wo.post(io, std.mem.asBytes(&c));
                 const at = try anyTypeFor(io, wo, ty);
+                return myc.AnyValue{ .ref = .{ .cid = blob_cid }, ._type = at };
+            },
+            .Number => |s| {
+                // A numeric constant packed into its bit-string type (e.g.
+                // B8, B32, B256) at the type's width.
+                const at = try anyTypeFor(io, wo, ty);
+                var ht = myc.ManagedType.init(io, self.allocator, self.ro, at) catch return error.UnsupportedConst;
+                defer ht.deinit();
+                const size = ht.x.sizeOf(io, self.allocator, self.ro) catch return error.UnsupportedConst;
+                if (size == 0 or size > 64) return error.UnsupportedConst;
+                const v = std.fmt.parseInt(u64, s, 0) catch return error.UnsupportedConst;
+                const nbytes = (size + 7) / 8;
+                const buf = try std.heap.page_allocator.alloc(u8, nbytes);
+                defer std.heap.page_allocator.free(buf);
+                @memset(buf, 0);
+                var tmp: [8]u8 = undefined;
+                std.mem.writeInt(u64, &tmp, v, .little);
+                codegen.writeBitsConcat(buf, 0, size, tmp[0..]);
+                const blob_cid = try wo.post(io, buf);
                 return myc.AnyValue{ .ref = .{ .cid = blob_cid }, ._type = at };
             },
             .Array => |items| {

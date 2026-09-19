@@ -76,10 +76,8 @@ pub const Prim = enum {
     xor,
     add,
     eq,
-    field,
     listslot,
     list,
-    typed,
     loop,
     map,
 
@@ -129,10 +127,8 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "xor", Prim.xor },
         .{ "add", Prim.add },
         .{ "eq", Prim.eq },
-        .{ "field", Prim.field },
         .{ "listslot", Prim.listslot },
         .{ "list", Prim.list },
-        .{ "typed", Prim.typed },
         .{ "loop", Prim.loop },
         .{ "map", Prim.map },
         .{ "uncraft", Prim.uncraft },
@@ -303,16 +299,10 @@ pub const CaptureWalker = struct {
 
     fn walkSExpr(self: *CaptureWalker, children: []const ast_mod.AST) anyerror!void {
         if (children.len == 0) return;
-        const prim = resolveHeadPrim(children);
-        if (prim) |p| {
-            // A `#typed` type expression is not value-compiled; only the
-            // value argument is walked.
-            if (p == .typed and children.len == 3) {
-                return self.walkNode(children[2]);
-            }
-        }
         // The head of an application resolves at compile time (a module-level
-        // value), so only the arguments are walked as references.
+        // value), so only the arguments are walked as references. A type in
+        // head position (a type application `(T expr)`) is likewise not a
+        // value reference; only its value argument is walked.
         for (children[1..]) |c| try self.walkNode(c);
     }
 };
@@ -468,8 +458,8 @@ fn typeFieldsFromBody(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: s
     errdefer fields.deinit(alloc);
     for (body) |elem| switch (elem) {
         .assign => |a| {
-            const export_name = switch (a.label) {
-                .qsym => |q| if (q.qual.len == 0) q.sym else return error.InvalidTypeExpr,
+            const export_name: []const u8 = switch (a.label) {
+                .qsym => |parts| if (ast_mod.AST.isExportDotPair(parts)) parts[1] else return error.InvalidTypeExpr,
                 .sym => return error.InvalidTypeExpr,
             };
             try fields.append(alloc, .{
@@ -899,19 +889,12 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
     }
 }
 
-/// collectFields resolves each field type in a `(Product {...})`/`(Sum ...)`
-/// table and appends its serialized AnyType.
+/// collectFields resolves each positional field type in a `(Product T ...)` or
+/// `(Sum T ...)` and appends its serialized AnyType. Products and Sums are
+/// structural: their type expressions are positional, never name-keyed tables
+/// (named fields belong to `#Struct`/`#TaggedUnion`).
 pub fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, children: []const ast_mod.AST, out: *std.ArrayList(myc.AnyType)) anyerror!void {
     if (children.len == 1) return; // empty (Product)/(Sum)
-    // Fields are either a name-keyed table `(Product {a: T, ...})` (names
-    // are ignored for structural typing) or positional `(Sum A B, ...)`.
-    if (children[1].parsed == .Table) {
-        for (children[1].parsed.Table.rows) |pair| {
-            const ft = try resolveType(allocator, io, wo, ro, file_scope, ast_index, pair.right);
-            try out.append(allocator, try anyTypeFor(io, wo, ft));
-        }
-        return;
-    }
     for (children[1..]) |c| {
         const ft = try resolveType(allocator, io, wo, ro, file_scope, ast_index, c);
         try out.append(allocator, try anyTypeFor(io, wo, ft));
@@ -1093,14 +1076,14 @@ pub const UnusedBinding = struct {
 };
 
 /// LabelKind classifies an assignment label: `_` discards, a plain symbol
-/// binds a local, a `.sym` QSymbol writes to the exports, and any other
+/// binds a local, a `.sym` DotPair writes to the exports, and any other
 /// qualified label is an error (only the export namespace is writable).
 pub const LabelKind = enum { discard, local, @"export", qualifier_error };
 
 pub fn classifyLabel(label: ast_mod.AST.AssignLabel) LabelKind {
     return switch (label) {
         .sym => |s| if (std.mem.eql(u8, s, "_")) .discard else .local,
-        .qsym => |q| if (q.qual.len == 0) .@"export" else .qualifier_error,
+        .qsym => |parts| if (ast_mod.AST.isExportDotPair(parts)) .@"export" else .qualifier_error,
     };
 }
 

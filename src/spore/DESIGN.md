@@ -15,7 +15,7 @@ Below are some examples
 #import
 #test
 #list
-#product
+#match
 #loop
 ```
 
@@ -31,10 +31,14 @@ abc
 abc123
 ```
 
-A symbol with a single `.` is a qualified symbol (QSymbol), naming a value or type
-exported by an imported module. The part before the `.` is the symbol an
-import was bound to: `bits = (#import "bits")` makes `bits.b8Add` and
-`bits.NS` available. More than one `.` is a parse error.
+A name with one or more `.`s is a DotPair: a sequence of symbols separated
+by dots, e.g. `alpha.beta` or `alpha.beta.gamma`. Its first segments name an
+imported module and the segment after the module names one of its exports:
+`bits = (#import "bits")` makes `bits.b8Add` and `bits.NS` available. When
+the whole dotted name does not resolve to an import, its first segment is a
+value and each following segment names a field of a `#Struct` or the active
+case of a `#TaggedUnion`, e.g. `point.x` or `shape.circle`. Empty segments
+(`a..b`) are a parse error.
 
 ### SExpr
 SExpr are used for computation
@@ -45,8 +49,31 @@ SExpr are used for computation
 They are also used for compiler directives
 ```
 (#list 1 2 3 4)
-(#product 1 "" ) => {1, ""} :: (#Product Bit, String)
+(#match x {0: "a", 1: "b"})
 ```
+
+Types, products, sums, and arrays can be called.
+
+A type expression in head position applied to one argument sets that
+argument's expected type; a mismatch is an error:
+```
+(B8 1)                        // 1 as an 8-bit value
+((#Struct {.a = B8, .b = B16}) {.b = 2, .a = 1})
+(String "hello")
+((#Product B8 B16) {1, 2})
+```
+
+A value whose type is a Product, Sum, Array, or List is a function from
+`Size` to values: calling it reads the indexed field/case/slot.
+```
+(p 0)      // field 0 of the Product p
+(s 1)      // case 1 of the Sum s
+(xs i)     // element i of Array/List xs
+```
+A Product or Sum index must be statically known (the result carries the
+field/case's static type); an Array or List index may be dynamic. Symbolic
+`#Struct`/`#TaggedUnion` member access uses dots (`point.x`), not call
+syntax.
 
 ### Comments
 Comments start with `//` and extend to the next new line.
@@ -185,7 +212,7 @@ Struct and TaggedUnion types are declared with bodies whose exports name
 the fields, and their values are bodies whose exports fill them:
 ```spore
 MyStructTheType  = (#Struct {.fieldA = B32})
-myStructTheValue = (#typed MyStructTheType {
+myStructTheValue = (MyStructTheType {
   temp1   = 41
   temp2   = 1
   .fieldA = (#add temp1 temp2)
@@ -195,6 +222,7 @@ Note how only the .fieldA is exported for use. The set of exported symbols
 must match the struct's fields exactly (every field exported exactly once;
 no extra exports). A TaggedUnion value body exports exactly one name: the
 active case. Bare expressions are not allowed in these bodies.
+`myStructTheValue.fieldA` reads a field back out.
 
 Products are constructed from tuples `{a, b, c}` — table literals are not
 product values. A bare Sum value is a single-entry table with a numeral

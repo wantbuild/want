@@ -34,5 +34,5 @@ debian = (#import "linux/dist/debian")
         .stderr = (linux.stderr ctx)
         .stdout = (linux.stdout ctx)
     })
-    (#field res 0)
+    (res 0)
 }

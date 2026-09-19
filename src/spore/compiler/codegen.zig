@@ -437,7 +437,7 @@ pub const Gen = struct {
     /// compile a Lambda (a nested Proc) to a value.
     zctx: *zmyc.Ctx,
     /// asts resolves type-constructor symbols to their `def` ASTs, needed to
-    /// resolve named type expressions (e.g. a def'd `CSpec`) in `#typed`.
+    /// resolve named type expressions (e.g. a def'd `CSpec`) in a type application.
     asts: *const AstIndex,
     /// ro reads type descriptors (posted to the store during compilation)
     /// when sizing craft exemplars.
@@ -720,7 +720,7 @@ fn compileBinding(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .@"export" => {
             // A `.sym` export binds the local `sym` (checked=false: exports
             // do not need to be used). Exports of `_` are meaningless.
-            const nm = assign.label.qsym.sym;
+            const nm = ast_mod.AST.labelName(assign.label);
             if (std.mem.eql(u8, nm, "_")) return error.ExportQualifier;
             const res = try compileAST(io, wo, gen, scope, diags, assign.value, exp);
             try scope.put(nm, res, false, assign.beg, assign.end);
@@ -1094,10 +1094,25 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     const code = try switch (node.parsed) {
         .Number => |s| compileNumber(io, wo, gen, diags, node, s, expected),
         .Symbol => |s| compileSymbolRef(io, wo, gen, scope, diags, node, s, expected),
-        // A qualified symbol (`ns.get`) resolves under its joined name.
-        .QSymbol => blk: {
+        // A dotted name resolves as a whole first (an imported module's
+        // symbol, e.g. `ns.get`, or a type alias); failing that, its first
+        // segment is a value and the rest are symbolically named field/case
+        // accesses.
+        .QSymbol => |parts| blk: {
             var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
-            const s = node.symbolName(&buf) orelse return error.UndefinedSymbol;
+            if (node.symbolName(&buf)) |s| {
+                if (scope.get(s) != null or gen.file_scope.get(s) != null or
+                    gen.values.get(s) != null or gen.builtins.get(s) != null or
+                    std.mem.eql(u8, s, "self"))
+                {
+                    break :blk try compileSymbolRef(io, wo, gen, scope, diags, node, s, expected);
+                }
+            }
+            if (parts.len >= 2) {
+                break :blk try compileDotAccess(io, wo, gen, scope, diags, node, parts, expected);
+            }
+            var buf2: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+            const s = node.symbolName(&buf2) orelse return error.UndefinedSymbol;
             break :blk try compileSymbolRef(io, wo, gen, scope, diags, node, s, expected);
         },
         .SExpr => |children| compileSExpr(io, wo, gen, scope, diags, node, children, expected),
@@ -1212,11 +1227,11 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     // `_` only ever appears as an assignment label: it discards a value and
     // can never be read.
     if (std.mem.eql(u8, s, "_")) return error.ReadUnderscore;
-    // A `.sym` read (a QSymbol with an empty qualifier) reaches here under
+    // A `.sym` read (an export DotPair) reaches here under
     // its joined ".sym" name. Exports are reachable as plain names (a
     // body's exports are also locals), so reading the export namespace has
     // no valid form.
-    if (node.parsed == .QSymbol and node.parsed.QSymbol.qual.len == 0) {
+    if (node.parsed == .QSymbol and ast_mod.AST.isExportDotPair(node.parsed.QSymbol)) {
         return error.ReadExport;
     }
     const b = scope.get(s) orelse {
@@ -1669,7 +1684,7 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .product = fields } }, expected, node);
 }
 
-/// compileStructLiteral compiles a Struct typed value: `(#typed (Struct
+/// compileStructLiteral compiles a Struct typed value: `((#Struct
 /// {.a = T, ...}) {.a = value, ...})`. The value is a Body whose exported
 /// symbols name the fields, matched order-independently against the struct's
 /// layout; each export's value is compiled against its field's declared
@@ -1701,7 +1716,7 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
                 .qualifier_error => return error.ExportQualifier,
                 .local => try locals.append(gen.alloc, a),
                 .@"export" => {
-                    const nm = a.label.qsym.sym;
+                    const nm = ast_mod.AST.labelName(a.label);
                     if (std.mem.eql(u8, nm, "_")) return error.ExportQualifier;
                     var idx: ?usize = null;
                     for (layout.fields, 0..) |f, k| {
@@ -1750,8 +1765,8 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
 }
 
-/// compileUnionLiteral compiles a TaggedUnion typed value: `(#typed
-/// (TaggedUnion {.a = T, ...}) {.case = value})`. The value is a Body with
+/// compileUnionLiteral compiles a TaggedUnion typed value: `((#TaggedUnion
+/// {.a = T, ...}) {.case = value})`. The value is a Body with
 /// exactly one export naming the active case; the payload is compiled
 /// against that case's declared type (the body's locals may feed it). The
 /// sum is assembled as [payload zero-padded to the widest case][tag] and
@@ -1780,7 +1795,7 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
                 .qualifier_error => return error.ExportQualifier,
                 .local => try locals.append(gen.alloc, a),
                 .@"export" => {
-                    const nm = a.label.qsym.sym;
+                    const nm = ast_mod.AST.labelName(a.label);
                     if (std.mem.eql(u8, nm, "_")) return error.ExportQualifier;
                     n_exports += 1;
                     var matched = false;
@@ -1843,7 +1858,7 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
 }
 
-/// compileSumLiteral compiles a bare Sum typed literal: `(#typed (Sum
+/// compileSumLiteral compiles a bare Sum typed literal: `((#Sum
 /// T0 T1 ...) {k: value})`. The single pair's key is a numeral case index
 /// (`{0: value}`, `{1: value}`) selecting the active case. It lowers to a
 /// single MAKE_SUM: the sum's descriptor is the (statically known) type
@@ -1883,12 +1898,68 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     return conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, value);
 }
 
+/// compileTypeApp recognizes and lowers a type application `(T expr)`: a type
+/// expression T in head position applied to a single argument. T resolves to
+/// a mycelium type and `expr` is compiled against it; a Struct or TaggedUnion
+/// T compiles its argument as a name-keyed body literal (its fields), and a
+/// bare Sum T as an index-keyed table literal. Returns null when the head is
+/// not a type (so the caller falls back to call/container handling).
+fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!?Code {
+    if (children.len != 2) return null;
+    // A bare `#Product`/`#Sum` head is a zero-argument type constructor, not a
+    // type applied to an argument; `(Product B8)` is the one-field product
+    // type, so `((#Product B8) v)` is the application form.
+    if (children[0].parsed == .Prim) {
+        switch (sc.primFromName(children[0].parsed.Prim) orelse return null) {
+            .Product, .Sum => return null,
+            else => {},
+        }
+    }
+    // A head that names a local binding is a value call, never a type.
+    switch (children[0].parsed) {
+        .Symbol => |s| if (scope.get(s) != null) return null,
+        else => {},
+    }
+    // A macro-headed type expression (e.g. `(Maybe AnyValue)`, where Maybe is
+    // the preamble `(TaggedUnion {nothing: Unit, just: elem})` macro) expands
+    // before layout/type resolution.
+    var expanded: ?ast_mod.AST = null;
+    defer if (expanded) |e| freeAST(gen.alloc, e);
+    const type_expr = if (try expandMacro(gen.alloc, gen.macros, children[0])) |e| blk: {
+        expanded = e;
+        break :blk e;
+    } else children[0];
+    // A Struct type compiles its value as a name-keyed body literal.
+    if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
+        defer std.heap.page_allocator.free(layout.fields);
+        return try compileStructLiteral(io, wo, gen, scope, diags, children[1], layout, expected);
+    }
+    // A TaggedUnion compiles its value as a single-case, name-keyed body.
+    if (try resolveUnionLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
+        defer std.heap.page_allocator.free(layout.fields);
+        return try compileUnionLiteral(io, wo, gen, scope, diags, children[1], layout, expected);
+    }
+    const ty = resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr) catch |e| switch (e) {
+        error.InvalidTypeExpr => return null,
+        else => return e,
+    };
+    // A bare Sum compiles its value as a single-case, index-keyed table.
+    if (ty == .sum) {
+        return try compileSumLiteral(io, wo, gen, scope, diags, children[1], ty.sum, expected);
+    }
+    const result = try compileAST(io, wo, gen, scope, diags, children[1], ty);
+    return try conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
 /// compileSExpr lowers an SExpr: a primitive form at the head (`match`,
 /// `cond`, `condNot`, `concat`, `unite`, `xor`), or a function application. Primitives are only handled at the head of an
 /// SExpr; a primitive is never a symbol, so one in any other position is
 /// rejected by compileAST. `expected` threads the desired mycelium type to
 /// forms that can be checked against it.
 pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    // A type expression in head position applied to one argument, `(T expr)`,
+    // sets `expr`'s expected type to T (replacing the removed `#typed`).
+    if (try compileTypeApp(io, wo, gen, scope, diags, node, children, expected)) |code| return code;
     const prim = resolveHeadPrim(children);
     if (prim) |p| {
         switch (p) {
@@ -2000,54 +2071,6 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // map(container, fn) applies fn to every element of a known-size
             // Array (a concat tree) or a List (a loop).
             .map => return compileMap(io, wo, gen, scope, diags, node, children, expected),
-            // field(prod, i) evaluates to the i-th field of a Product.
-            .field => {
-                if (children.len != 3) return error.UnsupportedBody;
-                const prod = try compileAST(io, wo, gen, scope, diags, children[1], null);
-                // A numeric index emits as an indexConst SIZE_LITERAL (the
-                // constant rides in the literal payload), which the mvm
-                // analyzer's staticIndexValue resolves — so a FIELD on a
-                // statically-known container yields a statically-known field
-                // type. A compiled data-const index read would be opaque to
-                // the analyzer, hiding that type from downstream consumers
-                // (e.g. a CONCAT operand).
-                const si: ?u32 = switch (children[2].parsed) {
-                    .Number => |n| std.fmt.parseInt(u32, n, 0) catch null,
-                    else => null,
-                };
-                const idx_node = if (si) |v|
-                    try gen.pb.indexConst(v)
-                else
-                    (try compileAST(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 32))).node;
-                // A Distinct operand (a Struct/TaggedUnion spelled through
-                // a primitive field form) is UNCRAFTed to its base first,
-                // so FIELD sees a statically-known container.
-                const prod_node = if (prod.ty) |t| (if (t == .distinct) try gen.pb.uncraft(prod.node) else prod.node) else prod.node;
-                var result: Code = .{ .node = try gen.pb.field(prod_node, idx_node) };
-                // A statically-known container yields a statically-known
-                // field/case type (numeric index against a product, sum, or
-                // a Distinct's base).
-                if (prod.ty) |pt| {
-                    if (si) |siv| {
-                        const base: myc.DynType = switch (pt) {
-                            .distinct => |d| try gen.loadDynType(io, wo, d.base),
-                            else => pt,
-                        };
-                        const fields: ?[]align(1) const myc.AnyType = switch (base) {
-                            .product => |fs| fs,
-                            .sum => |cs| cs,
-                            else => null,
-                        };
-                        if (fields) |fs| {
-                            if (siv < fs.len) {
-                                const ft = try gen.loadDynType(io, wo, fs[siv]);
-                                result = .{ .node = result.node, .bits = dynTypeBits(ft), .ty = ft };
-                            }
-                        }
-                    }
-                }
-                return conform(io, wo, gen, scope, diags, result, expected, node);
-            },
             // listslot(list, idx) evaluates to the idx-th element of a List.
             .listslot => {
                 if (children.len != 3) return error.UnsupportedBody;
@@ -2084,40 +2107,6 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 }
                 const crafted = try gen.buildListValue(io, wo, bits, items.len, elem_at);
                 return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .list = .{ .elem = elem_at } } }, expected, node);
-            },
-            // typed(T, expr) compiles `expr` with expected type T, where T is
-            // a type expression known at compile time.
-            .typed => {
-                if (children.len != 3) return error.UnsupportedBody;
-                // A macro-headed type expression (e.g. `(Maybe AnyValue)`,
-                // where Maybe is the preamble `(Sum elem Unit)` macro)
-                // expands before layout/type resolution.
-                var expanded: ?ast_mod.AST = null;
-                defer if (expanded) |e| freeAST(gen.alloc, e);
-                const type_expr = if (try expandMacro(gen.alloc, gen.macros, children[1])) |e| blk: {
-                    expanded = e;
-                    break :blk e;
-                } else children[1];
-                // A Struct type compiles its value as a name-keyed literal
-                // matched order-independently against the struct layout.
-                if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
-                    defer std.heap.page_allocator.free(layout.fields);
-                    return compileStructLiteral(io, wo, gen, scope, diags, children[2], layout, expected);
-                }
-                // A TaggedUnion compiles its value as a single-case, name-keyed
-                // literal (the name selects the active case).
-                if (try resolveUnionLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
-                    defer std.heap.page_allocator.free(layout.fields);
-                    return compileUnionLiteral(io, wo, gen, scope, diags, children[2], layout, expected);
-                }
-                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr);
-                // A bare Sum compiles its value as a single-case, index-keyed
-                // literal (the numeric key selects the active case).
-                if (ty == .sum) {
-                    return compileSumLiteral(io, wo, gen, scope, diags, children[2], ty.sum, expected);
-                }
-                const result = try compileAST(io, wo, gen, scope, diags, children[2], ty);
-                return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // uncraft(x) deconstructs a crafted value: a Distinct drops
             // its mark, a List becomes Product[Ref[Array[T, n]], B32].
@@ -2950,12 +2939,25 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         return compileAST(io, wo, gen, scope, diags, expanded, expected);
     }
     if (children.len < 1) return error.UnsupportedBody;
+    // A head that is not a plain/qualified symbol is an arbitrary expression
+    // whose value is called: a Product/Sum/Array/List in head position reads a
+    // field/case/slot (e.g. `((#uncraft ns) 0)`), replacing the old `#field`.
+    switch (children[0].parsed) {
+        .Symbol, .QSymbol => {},
+        else => {
+            if (children.len >= 2) {
+                const head_code = try compileAST(io, wo, gen, scope, diags, children[0], null);
+                if (try compileContainerCall(io, wo, gen, scope, diags, node, children, head_code, expected)) |code| return code;
+            }
+            return error.NotAProc;
+        },
+    }
     // The call head may be a bare or qualified symbol (`ns.get`).
     var head_buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
     const head = switch (children[0].parsed) {
         .Symbol => |s| s,
         .QSymbol => children[0].symbolName(&head_buf) orelse return error.UnsupportedBody,
-        else => return error.UnsupportedBody,
+        else => unreachable,
     };
     if (scope.get(head)) |callee_code| {
         if (try compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
@@ -3215,28 +3217,26 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
                 return try compileWhichCall(io, wo, gen, scope, diags, node, children, callee, expected);
             }
             if (children.len != 2) return error.UnsupportedBody;
-            // A numeric literal index resolves statically (typed
-            // result); a dynamic B32 index expression has a dynamic
-            // result. Sums fault at runtime when the case is inactive.
-            if (children[1].parsed == .Number) {
-                const v = try std.fmt.parseInt(u16, children[1].parsed.Number, 0);
-                const fields: []align(1) const myc.AnyType = switch (cont) {
-                    .product => |fs| fs,
-                    .sum => |cs| cs,
-                    else => unreachable,
-                };
-                if (v >= fields.len) return error.FieldOutOfRange;
-                return fieldAccessCode(io, wo, gen, scope, diags, node, callee, fields[v], @intCast(v), expected);
-            }
-            const idx = try compileAST(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 32));
-            const field_node = try gen.pb.field(callee.node, idx.node);
-            const code = Code{ .node = field_node, .bits = null, .ty = null };
-            return (try conform(io, wo, gen, scope, diags, code, expected, node));
+            // A Product or Sum field/case index must be statically known:
+            // the result's type is the indexed field's declared type. Sums
+            // fault at runtime when the case is not active.
+            const v = switch (children[1].parsed) {
+                .Number => |n| try std.fmt.parseInt(u16, n, 0),
+                else => return error.StaticIndexRequired,
+            };
+            const fields: []align(1) const myc.AnyType = switch (cont) {
+                .product => |fs| fs,
+                .sum => |cs| cs,
+                else => unreachable,
+            };
+            if (v >= fields.len) return error.FieldOutOfRange;
+            return fieldAccessCode(io, wo, gen, scope, diags, node, callee, fields[v], @intCast(v), expected);
         },
         .distinct => {
             // A Distinct is a Struct (Product base + StructDesc mark) or
-            // a TaggedUnion (Sum base + SumInfo mark). The mark resolves
-            // field/case names to indices at compile time.
+            // a TaggedUnion (Sum base + SumInfo mark). Symbolic field/case
+            // names use dot syntax (`st.field`); call syntax takes a
+            // statically-known numeric index.
             const base = try gen.loadDynType(io, wo, cont.distinct.base);
             const fields: []align(1) const myc.AnyType = switch (base) {
                 .product => |fs| fs,
@@ -3249,9 +3249,11 @@ pub fn compileContainerCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
                 return try compileWhichCall(io, wo, gen, scope, diags, node, children, callee, expected);
             }
             if (children.len != 2) return error.UnsupportedBody;
-            const unknown: anyerror = if (base == .sum) error.UnionUnknownCase else error.StructUnknownField;
-            const si = try resolveNameIndex(io, gen, cont.distinct, children[1], unknown);
-            if (si >= fields.len) return unknown;
+            const si = switch (children[1].parsed) {
+                .Number => |n| try std.fmt.parseInt(u16, n, 0),
+                else => return error.StaticIndexRequired,
+            };
+            if (si >= fields.len) return error.FieldOutOfRange;
             // The operand's static type is the Distinct; UNCRAFT it to its
             // base Product/Sum first (mirroring opField), so FIELD sees a
             // statically-known container.
@@ -3273,20 +3275,46 @@ pub fn fieldAccessCode(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
     return (try conform(io, wo, gen, scope, diags, code, expected, node));
 }
 
-/// resolveNameIndex resolves a field/case *name symbol* against a
-/// Struct/TaggedUnion Distinct's myccanon TypeInfo mark, returning the
-/// field/case's index. An unknown (or non-symbol) name raises `unknown`.
-fn resolveNameIndex(io: std.Io, gen: *Gen, dt: myc.DistinctType, name_ast: ast_mod.AST, unknown: anyerror) !u32 {
-    const name = switch (name_ast.parsed) {
-        .Symbol => |s| s,
-        else => return error.ExpectedSymbol,
-    };
+/// resolveMemberIndex resolves a field/case name against a Struct/TaggedUnion
+/// Distinct's myccanon TypeInfo mark, returning its index. An unknown name
+/// raises `unknown`; a Distinct whose mark is not a TypeInfo (so its fields
+/// cannot be named) raises NoFieldNames.
+fn resolveMemberIndex(io: std.Io, gen: *Gen, dt: myc.DistinctType, name: []const u8, unknown: anyerror) !u32 {
     const info = myccanon.getTypeInfo(io, gen.alloc, gen.ro, dt) catch |e| switch (e) {
         error.WrongTypeForTypeInfo => return error.NoFieldNames,
         else => return e,
     };
     defer myccanon.freeTypeInfo(gen.alloc, info);
     return info.fieldIndex(name) orelse unknown;
+}
+
+/// compileDotAccess lowers a dotted value expression `base.field.field...`
+/// where `base` is a value and each following segment symbolically names a
+/// field of a Struct or a case of a TaggedUnion. Each access resolves the
+/// name to a static index against the Distinct's TypeInfo mark and lowers to
+/// a plain FIELD, so the result carries the member's static type. The base
+/// resolves under its plain symbol name (a local, def, imported value, or
+/// builtin); the joined name was already tried by the caller.
+pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, parts: ast_mod.AST.DotPair, expected: ?myc.DynType) anyerror!Code {
+    const base_node = ast_mod.AST{ .beg = node.beg, .end = node.end, .parsed = .{ .Symbol = parts[0] } };
+    var cur = try compileSymbolRef(io, wo, gen, scope, diags, base_node, parts[0], null);
+    for (parts[1..]) |seg| {
+        const t = cur.ty orelse return error.NoFieldNames;
+        if (t != .distinct) return error.NoFieldNames;
+        const base_ty = try gen.loadDynType(io, wo, t.distinct.base);
+        const fields: []align(1) const myc.AnyType = switch (base_ty) {
+            .product => |fs| fs,
+            .sum => |cs| cs,
+            else => return error.NoFieldNames,
+        };
+        const unknown: anyerror = if (base_ty == .sum) error.UnionUnknownCase else error.StructUnknownField;
+        const si = try resolveMemberIndex(io, gen, t.distinct, seg, unknown);
+        if (si >= fields.len) return unknown;
+        // FIELD sees a statically-known Product/Sum: UNCRAFT the Distinct.
+        const base_code = Code{ .node = try gen.pb.uncraft(cur.node), .ty = base_ty };
+        cur = (try fieldAccessCode(io, wo, gen, scope, diags, node, base_code, fields[si], si, null)) orelse return error.NoFieldNames;
+    }
+    return conform(io, wo, gen, scope, diags, cur, expected, node);
 }
 
 /// compileWhichCall lowers a zero-argument call on a Sum-typed (or

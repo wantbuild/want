@@ -10,19 +10,19 @@
 .version = "0.17.0-dev.2131+d08989840"
 
 /// hash is the sha256 of the x86_64-linux tarball for `version`.
-hash = (#typed B256 @e603f7b256d78d1f3899e83624b609b5cb04652c3641094892313769551587b0)
+hash = (B256 @e603f7b256d78d1f3899e83624b609b5cb04652c3641094892313769551587b0)
 
 /// topDir is the directory the tarball unpacks into.
-topDir = (#typed String "zig-x86_64-linux-0.17.0-dev.2131+d08989840")
+topDir = (String "zig-x86_64-linux-0.17.0-dev.2131+d08989840")
 
 /// tarballName is the x86_64-linux tarball's file name, shared by every mirror.
-tarballName = (#typed String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz")
+tarballName = (String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz")
 
 /// mirrors are the community mirror base URLs, in the order the download tries
 /// them. These are the mirrors listed at
 /// https://ziglang.org/download/community-mirrors.txt with the tarball's file
 /// name removed, so the URL for a mirror is {mirror}/{tarballName}.
-mirrors = (#typed (#List String) [
+mirrors = ((#List String) [
     "https://pkg.hexops.org/zig",
     "https://zigmirror.hryx.net/zig",
     "https://zig.linus.dev/zig",
