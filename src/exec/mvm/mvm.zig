@@ -207,8 +207,11 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
             const result = try child.await();
             break :sys_blk switch (result) {
                 .ok => |ok| ok_blk: {
-                    // The child's result lives in the shared system store; copy it
-                    // into the VM's store so the response is readable from there.
+                    // Make the result readable to the VM. `store` is the VM's
+                    // read-through writable view, so this copies only blobs the
+                    // VM reader cannot already see; a result the child posted
+                    // into the shared system store is a no-op (the reader falls
+                    // back to that store) instead of a deep copy of the value.
                     try ok.sync(io, jc.allocator, jc.store.ro(), store.wo());
                     break :ok_blk ok;
                 },

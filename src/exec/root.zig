@@ -268,16 +268,12 @@ pub const Executor = struct {
     }
 };
 
-// shouldCache reports whether results for op `op` should be cached. Only
-// download ops are cached for now: a download is a pure function of its
-// (urls, hash, algo) input and is content-verified, so replaying a cached
-// result is safe and skips the network fetch.
+// shouldCache reports whether results for op `op` should be cached. Every op
+// is cacheable except want.build, which is still under development and is left
+// uncached so each invocation recomputes it.
 pub fn shouldCache(op: []const u8) bool {
-    for (download.Executor.op_names) |name| {
-        if (std.mem.eql(u8, op, name)) return true;
-    }
-    if (std.mem.eql(u8, op, "want.pick")) return true;
-    return false;
+    if (std.mem.eql(u8, op, "want.build")) return false;
+    return true;
 }
 
 // opName resolves the task's op name bytes into `buf`. Best-effort: an

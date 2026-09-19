@@ -59,6 +59,17 @@ pub const Executor = struct {
         const io = jc.io;
         const ro = jc.store.ro();
 
+        // The container rootfs and the staging dirs seeded from snapshot
+        // mounts (sync-in) or captured from output mounts (sync-out) are
+        // scratch: they live only for the duration of the container run. Drop
+        // them on the way out, success or failure, so repeated runs do not
+        // accumulate whole rootfs copies in the runtime directory.
+        defer {
+            jc.job.dir.deleteTree(io, "rootfs") catch {};
+            jc.job.dir.deleteTree(io, "sync-in") catch {};
+            jc.job.dir.deleteTree(io, "sync-out") catch {};
+        }
+
         // Resolve the main payload: the memfd variant reads the executable's
         // bytes out of the wantfs root (spawn copies them into a memfd); the
         // path variant is passed through and exec'd inside the container root.

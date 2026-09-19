@@ -45,6 +45,10 @@ pub const VM = struct {
     arena: std.heap.ArenaAllocator,
     mem: stores.Mem,
     ro: stores.RO,
+    /// rw_overlay backs writable(): reads fall through to the VM reader so a
+    /// value the VM can already see need not be posted into `mem`. Rebuilt by
+    /// every writable() call because it holds a pointer to `mem`.
+    rw_overlay: stores.OverlayRW = undefined,
 
     io_handler: ?io_mod.IOHandler = null,
 
@@ -119,6 +123,19 @@ pub const VM = struct {
             .hashFn = roHash,
             .existsFn = roExists,
         };
+    }
+
+    /// writable returns the VM's store as a read-through view: posts go to the
+    /// VM's memory store, reads fall back to the VM reader. Host callbacks
+    /// receive this view so that syncing a result into the VM is a no-op for
+    /// every blob the reader already sees (e.g. a result the child job posted
+    /// into the shared system store), while a blob the reader cannot see is
+    /// still copied into `mem`. That preserves the guarantee that any value
+    /// handed to the VM is readable through the reader. The overlay is rebuilt
+    /// per call because it holds a pointer into `self`.
+    pub fn writable(self: *VM) stores.RW {
+        self.rw_overlay = .{ .a = self.mem.rw(), .b = self.reader() };
+        return self.rw_overlay.rw();
     }
 
     fn store(self: *VM) stores.RO {
@@ -514,12 +531,12 @@ pub const VM = struct {
 
                     const val_bytes = self.getReg(frame, inst.arg1.reg);
                     const value_cid = try self.postData(val_bytes);
-                    try inst.aux_type.sync(self.io, self.allocator, self.reader(), self.mem.rw().wo());
+                    try inst.aux_type.sync(self.io, self.allocator, self.reader(), self.writable().wo());
                     const any_value = myc.AnyValue{
                         ._type = inst.aux_type,
                         .ref = .{ .cid = value_cid },
                     };
-                    const result = try handler.interact(handler.ctx, port, any_value, self.mem.rw());
+                    const result = try handler.interact(handler.ctx, port, any_value, self.writable());
                     frame.interact_out_type = result;
                     if (inst.aux2 == 1) {
                         // The port's sensor is AnyValue, so the response
@@ -772,8 +789,8 @@ pub const VM = struct {
                 else
                     frame.bytecode.out_type;
                 if (out_type.ref.cid != 0) {
-                    _ = stores.copy(self.io, self.reader(), self.mem.rw().wo(), out_type.ref.cid) catch {};
-                    out_type.sync(self.io, self.allocator, self.reader(), self.mem.rw().wo()) catch {};
+                    _ = stores.copy(self.io, self.reader(), self.writable().wo(), out_type.ref.cid) catch {};
+                    out_type.sync(self.io, self.allocator, self.reader(), self.writable().wo()) catch {};
                 }
                 const cid = try self.postData(out_bytes);
                 self.data_stack.shrinkRetainingCapacity(frame.frame_base);
