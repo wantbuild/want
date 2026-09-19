@@ -131,6 +131,13 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
                 // and closed, so closeExtraFds does not reap it.
                 try shim_fds.append(alloc, shim_fd);
             },
+            .overlay => |ofd| {
+                const shim_fd = try shimFdFor(&relocated, @intCast(ofd), main_fd);
+                try mounts.append(alloc, .{ .dst = mc.dst, .src = .{ .overlay = @intCast(shim_fd) } });
+                // Keep the lower directory open until the shim has mounted the
+                // overlay; the shim closes it immediately after the mount.
+                try shim_fds.append(alloc, shim_fd);
+            },
             else => try mounts.append(alloc, mc),
         }
     }

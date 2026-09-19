@@ -16,6 +16,12 @@ pub const MountConfig = struct {
         /// tmpfs. The referenced fd names an inherited fd presented to the
         /// shim by the spawning process.
         seeded: ShimFD,
+        /// overlay mounts an overlayfs at dst whose lower (read-only) layer is
+        /// the directory at the referenced (inherited) ShimFD. The shim owns a
+        /// writable upper/work pair so the container never modifies the base
+        /// directory, which stays read-only. The fd names an inherited fd
+        /// presented to the shim by the spawning process.
+        overlay: ShimFD,
     },
 };
 

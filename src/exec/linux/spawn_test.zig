@@ -235,6 +235,98 @@ test "spawn seeded mount copies staging dir into container" {
     try std.testing.expectEqualStrings("copy-in-ok\n", written);
 }
 
+test "spawn overlay mount serves a read-only lower and isolates writes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Read-only lower (base) directory: the container must see its contents and
+    // must not be able to modify it.
+    var lower = std.testing.tmpDir(.{ .iterate = true });
+    defer lower.cleanup();
+    try lower.dir.writeFile(io, .{ .sub_path = "src.txt", .data = "overlay-lower\n" });
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const tmp_abs = try tmpDirAbsolute(alloc, &tmp);
+    defer alloc.free(tmp_abs);
+
+    const host_out = try std.mem.concat(alloc, u8, &.{ tmp_abs, "/out" });
+    defer alloc.free(host_out);
+    try std.Io.Dir.cwd().createDirPath(io, host_out);
+
+    var rootfs = std.testing.tmpDir(.{ .iterate = true });
+    defer rootfs.cleanup();
+
+    // Read a file through the overlay into a host_rw mount.
+    {
+        var argv = [_][]const u8{ "payload", "cat", "/ov/src.txt", "/rw/copied.txt" };
+        const mounts = [_]linux_cfg.MountConfig{
+            .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
+            .{ .dst = "/ov", .src = .{ .overlay = @intCast(lower.dir.handle) } },
+        };
+        const cfg = spawn_mod.SpawnConfig{
+            .main = .{ .memfd = payload_binary },
+            .args = argv[0..],
+            .env = &.{},
+            .root = rootfs.dir,
+            .mounts = mounts[0..],
+            .network = &.{},
+            .wd = "/",
+            .fds = &.{ .closed, .closed, .closed },
+        };
+        var child = try spawn_mod.spawn(io, alloc, cfg);
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.Unexpected,
+        }
+        const copied = try std.mem.concat(alloc, u8, &.{ host_out, "/copied.txt" });
+        defer alloc.free(copied);
+        var out_buf: [64]u8 = undefined;
+        try std.testing.expectEqualStrings("overlay-lower\n", try std.Io.Dir.cwd().readFile(io, copied, &out_buf));
+    }
+
+    // Write a new file into the overlay: it must land in the ephemeral upper
+    // layer (copy-up), not in the read-only lower.
+    {
+        var argv = [_][]const u8{ "payload", "/ov/new.txt" };
+        const mounts = [_]linux_cfg.MountConfig{
+            .{ .dst = "/ov", .src = .{ .overlay = @intCast(lower.dir.handle) } },
+        };
+        const cfg = spawn_mod.SpawnConfig{
+            .main = .{ .memfd = payload_binary },
+            .args = argv[0..],
+            .env = &.{},
+            .root = rootfs.dir,
+            .mounts = mounts[0..],
+            .network = &.{},
+            .wd = "/",
+            .fds = &.{ .closed, .closed, .closed },
+        };
+        var child = try spawn_mod.spawn(io, alloc, cfg);
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.Unexpected,
+        }
+    }
+
+    // The lower directory is unchanged: only the original file, same bytes.
+    var names = std.ArrayList([]const u8).empty;
+    defer {
+        for (names.items) |n| alloc.free(n);
+        names.deinit(alloc);
+    }
+    var it = lower.dir.iterate();
+    while (try it.next(io)) |ent| try names.append(alloc, try alloc.dupe(u8, ent.name));
+    try std.testing.expectEqual(@as(usize, 1), names.items.len);
+    try std.testing.expectEqualStrings("src.txt", names.items[0]);
+    var lower_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("overlay-lower\n", try lower.dir.readFile(io, "src.txt", &lower_buf));
+}
+
 test "spawn outputs into host_rw mount" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 

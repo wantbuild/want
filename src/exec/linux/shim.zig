@@ -93,8 +93,17 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
 
     try closeExtraFds(io, cfg);
 
+    // Capture the container root's absolute host path before mounting anything.
+    // Overlay mounts and the final root entry resolve it by path. realPath
+    // needs a real dir handle: the cwd() pseudo-fd (AT_FDCWD) is not resolvable
+    // through fcntl(F_GETPATH).
     const root = ".";
-    try mountRootfsForConfig(io, alloc, root, cfg.mounts);
+    var root_dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer root_dir.close(io);
+    var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs_len = try std.Io.Dir.realPath(root_dir, io, &abs_buf);
+    const abs_root = abs_buf[0..abs_len];
+    try mountRootfsForConfig(io, alloc, root, abs_root, cfg.mounts);
 
     try enterRoot(root);
     // now mount everything that needs to be after the container.
@@ -127,10 +136,99 @@ pub fn setupNamespaces(io: std.Io) !void {
     try unshareRemainingNamespaces();
 }
 
-pub fn mountRootfsForConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, mounts: []const MountConfig) !void {
+pub fn mountRootfsForConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, abs_root: []const u8, mounts: []const MountConfig) !void {
     try std.Io.Dir.cwd().createDirPath(io, root);
     try mountTmpfsRoot(root);
+    // Step into the fresh tmpfs. A cwd's mount pointer does not cross a mount
+    // stacked on its own dentry, so without this the relative mount paths below
+    // (and the final root) would land on the directory underneath the tmpfs.
+    try chdirPath(abs_root);
+    // Overlay mounts must be established before any other before-enter mount:
+    // a mount nested under an overlay's destination would otherwise land on the
+    // underlying tmpfs and be hidden by the overlay.
+    try applyOverlayMounts(io, alloc, root, abs_root, mounts);
+    // If a "/" overlay was stacked, step into it so the mounts below and the
+    // final root land in the merged tree rather than under it.
+    try chdirPath(abs_root);
     try applyMountConfigsBeforeEnter(io, alloc, root, mounts);
+}
+
+fn chdirPath(path: []const u8) !void {
+    const z = try std.heap.page_allocator.dupeSentinel(u8, path, 0);
+    defer std.heap.page_allocator.free(z);
+    try checkSyscall(linux.chdir(z.ptr));
+}
+
+// applyOverlayMounts establishes every `.overlay` mount. Each overlay uses the
+// read-only directory named by an inherited fd as its lower layer; the writable
+// upper and work directories live on the tmpfs mounted at the destination (the
+// root tmpfs for "/"), so the base directory is never modified. The lower fd is
+// closed once the overlay is mounted so the payload never inherits it.
+fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, abs_root: []const u8, mounts: []const MountConfig) !void {
+    for (mounts) |mount_cfg| {
+        const lower_fd: i32 = switch (mount_cfg.src) {
+            .overlay => |fd| @intCast(fd),
+            else => continue,
+        };
+        try validateDestination(mount_cfg.dst);
+
+        const dst_in_root = try std.mem.concat(alloc, u8, &.{ root, mount_cfg.dst });
+        defer alloc.free(dst_in_root);
+
+        // Upper/work option paths are resolved at mount time, before chroot, so
+        // they must be absolute host paths.
+        const abs_dst = if (std.mem.eql(u8, mount_cfg.dst, "/"))
+            try alloc.dupe(u8, abs_root)
+        else
+            try std.mem.concat(alloc, u8, &.{ abs_root, mount_cfg.dst });
+        defer alloc.free(abs_dst);
+
+        try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+        // For "/" the root tmpfs (mountTmpfsRoot) is already in place; any other
+        // destination gets its own tmpfs so the upper layer is bounded.
+        if (!std.mem.eql(u8, mount_cfg.dst, "/")) {
+            try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, "size=1g,mode=755");
+        }
+
+        const upper = try std.mem.concat(alloc, u8, &.{ abs_dst, "/.upper" });
+        defer alloc.free(upper);
+        const work = try std.mem.concat(alloc, u8, &.{ abs_dst, "/.work" });
+        defer alloc.free(work);
+        try std.Io.Dir.cwd().createDirPath(io, upper);
+        try std.Io.Dir.cwd().createDirPath(io, work);
+
+        // The lower fd was opened by the spawning process, outside this user
+        // namespace. overlayfs rejects a lower layer whose fd was opened by a
+        // process in a different user namespace (EINVAL), so re-open the same
+        // directory here and use the fresh fd. The `/` snapshot's fd references
+        // the readonly overlay lower in the executor's runtime dir, so the path
+        // is always resolvable before chroot.
+        var proc_buf: [64]u8 = undefined;
+        const proc_path = try std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{lower_fd});
+        const proc_z = try std.heap.page_allocator.dupeSentinel(u8, proc_path, 0);
+        defer std.heap.page_allocator.free(proc_z);
+        var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const link_n = linux.readlinkat(linux.AT.FDCWD, proc_z.ptr, &link_buf, link_buf.len);
+        try checkSyscall(link_n);
+        const lower_fd2 = try openatFd(linux.AT.FDCWD, link_buf[0..@intCast(link_n)], .{
+            .ACCMODE = .RDONLY,
+            .DIRECTORY = true,
+        });
+
+        // lowerdir names the fresh fd via /proc/self/fd (this process's fd
+        // table); userxattr is required because the upper is tmpfs and we lack
+        // CAP_SYS_ADMIN over the trusted.* xattr namespace in a user namespace.
+        const data = try std.fmt.allocPrint(
+            alloc,
+            "lowerdir=/proc/self/fd/{d},upperdir={s},workdir={s},userxattr",
+            .{ lower_fd2, upper, work },
+        );
+        defer alloc.free(data);
+        try mountRaw("overlay", dst_in_root, "overlay", 0, data);
+
+        closeFd(lower_fd2);
+        closeFd(lower_fd);
+    }
 }
 
 fn unshareUserNamespace() !void {

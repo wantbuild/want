@@ -106,6 +106,16 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Ro
                 const type_bits = info.mode & 0o170000;
                 if (type_bits == 0o040000 or (type_bits == 0 and std.mem.endsWith(u8, path, "/"))) {
                     try dir.createDirPath(io, path);
+                    // Set the recorded mode explicitly: createDirPath's default
+                    // is masked by the caller's umask, which would make the
+                    // materialized tree (and any on-disk cache of it) depend on
+                    // the process that happened to materialize it. Skip a zero
+                    // mode so the directory stays traversable while its children
+                    // are created.
+                    const perms = info.mode & 0o7777;
+                    if (perms != 0) {
+                        try dir.setFilePermissions(io, path, .fromMode(perms), .{});
+                    }
                     continue;
                 }
                 if (type_bits == 0o120000) {
@@ -120,6 +130,10 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Ro
                 cur_file = try dir.createFile(io, path, .{
                     .permissions = .fromMode(info.mode & 0o7777),
                 });
+                // open(2) masks the creation mode with the process umask; set
+                // the exact recorded mode so a cached materialization is
+                // independent of which process created it.
+                try cur_file.?.setPermissions(io, .fromMode(info.mode & 0o7777));
                 cur_end_at = 0;
             },
             .extent => |ext| {

@@ -37,7 +37,6 @@ pub const Executor = struct {
     }
 
     pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
-        _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -51,11 +50,11 @@ pub const Executor = struct {
             task,
         );
         return switch (taskUnion) {
-            .cspawn => |t| try Executor.cspawn(jc, alloc, t),
+            .cspawn => |t| try self.cspawn(jc, alloc, t),
         };
     }
 
-    fn cspawn(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: CSpawnTask) !sys.Result {
+    fn cspawn(self: *Executor, jc: *sys.JobCtx, alloc: std.mem.Allocator, task: CSpawnTask) !sys.Result {
         const io = jc.io;
         const ro = jc.store.ro();
 
@@ -94,11 +93,12 @@ pub const Executor = struct {
         var fds: std.ArrayList(spawn_mod.FDConfig) = .empty;
         defer fds.deinit(alloc);
 
-        // Staging dirs opened for sync; kept open for the container run.
-        var sync_dirs: std.ArrayList(std.Io.Dir) = .empty;
+        // Cached snapshot base dirs opened for overlay mounting; kept open for
+        // the container run so the shim's inherited fd stays valid.
+        var overlay_dirs: std.ArrayList(std.Io.Dir) = .empty;
         defer {
-            for (sync_dirs.items) |*d| d.close(io);
-            sync_dirs.deinit(alloc);
+            for (overlay_dirs.items) |*d| d.close(io);
+            overlay_dirs.deinit(alloc);
         }
 
         // Output staging dirs to import into wantfs after the child exits,
@@ -111,7 +111,6 @@ pub const Executor = struct {
             output_dirs.deinit(alloc);
         }
 
-        var sync_in_count: u32 = 0;
         var sync_out_count: u32 = 0;
 
         for (task.mounts) |m| {
@@ -122,11 +121,9 @@ pub const Executor = struct {
                 .cgroup2fs => .{ .dst = m.dst, .src = .cgroup2fs },
                 .devpts => .{ .dst = m.dst, .src = .devpts },
                 .snapshot => |root| blk: {
-                    const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-in", sync_in_count);
-                    sync_in_count += 1;
-                    try sync_dirs.append(alloc, dir);
-                    try wantfs.materialize(io, alloc, ro, root, dir);
-                    break :blk .{ .dst = m.dst, .src = .{ .seeded = @intCast(dir.handle) } };
+                    const dir = try snapshotCacheDir(io, alloc, self.runtime_dir, ro, root);
+                    try overlay_dirs.append(alloc, dir);
+                    break :blk .{ .dst = m.dst, .src = .{ .overlay = @intCast(dir.handle) } };
                 },
                 .output => blk: {
                     const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-out", sync_out_count);
@@ -263,6 +260,60 @@ fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     const n = try std.Io.Dir.realPath(dir, io, &buf);
     const out = try alloc.dupe(u8, buf[0..n]);
     return out;
+}
+
+// snapshotCacheDir returns an open directory holding the materialized contents
+// of `root`, cached under the executor's runtime dir keyed by the root's
+// content hash. The first caller materializes into a temporary directory and
+// atomically renames it into place; a caller that loses a race (in this process
+// or another) opens the winner's directory. The returned directory is the
+// read-only lower layer of an overlayfs mount: once published, nothing writes
+// to it again.
+fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Dir, ro: stores.RO, root: wantfs.Root) !std.Io.Dir {
+    // Hash the Root value itself, not its contents: every field is a content-
+    // addressed reference, so equal trees produce equal Root bytes. The Null
+    // store computes the hash without writing anything.
+    const av = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, io, stores.Null.wo(), root);
+    var key_buf: [64]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buf, "{x:0>64}", .{av.ref.cid});
+
+    const cache_path = "snapshots/v1";
+    try runtime_dir.createDirPath(io, cache_path);
+    var snaps = try runtime_dir.openDir(io, cache_path, .{});
+    defer snaps.close(io);
+
+    if (snaps.statFile(io, key, .{})) |_| {
+        return snaps.openDir(io, key, .{});
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    var tmp_buf: [64]u8 = undefined;
+    var nonce_bytes: [8]u8 = undefined;
+    std.Io.random(io, &nonce_bytes);
+    const nonce = std.mem.readInt(u64, &nonce_bytes, .little);
+    const tmp = try std.fmt.bufPrint(&tmp_buf, ".tmp-{x}", .{nonce});
+    try snaps.createDirPath(io, tmp);
+    errdefer snaps.deleteTree(io, tmp) catch {};
+
+    {
+        var tmp_dir = try snaps.openDir(io, tmp, .{});
+        defer tmp_dir.close(io);
+        try wantfs.materialize(io, alloc, ro, root, tmp_dir);
+    }
+
+    snaps.rename(tmp, snaps, key, io) catch |err| switch (err) {
+        // Another materializer published the entry first; discard ours and use
+        // theirs. Directory-exists means complete: rename only happens after a
+        // full materialization.
+        error.DirNotEmpty, error.IsDir => {
+            snaps.deleteTree(io, tmp) catch {};
+            return snaps.openDir(io, key, .{});
+        },
+        else => return err,
+    };
+    return snaps.openDir(io, key, .{});
 }
 
 // CSpawnResult is the result of a cspawn: the payload's exit code plus the

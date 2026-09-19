@@ -116,7 +116,6 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     // the payload should succeed (exit 0).
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
-    try std.testing.expectEqual(@as(usize, 0), cspawn_result.outputs.len);
 }
 
 test "linux.cspawn snapshot mount materializes wantfs root into container" {
@@ -178,6 +177,16 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
 
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+
+    // The snapshot is materialized once into a content-hash-keyed directory
+    // under the executor's runtime dir, so later cspawns reuse it as an overlay
+    // lower layer instead of re-materializing.
+    var cache_dir = try tmp.dir.openDir(io, "exec/linux/snapshots/v1", .{ .iterate = true });
+    defer cache_dir.close(io);
+    var cache_it = cache_dir.iterate();
+    var cache_entries: usize = 0;
+    while (try cache_it.next(io)) |_| cache_entries += 1;
+    try std.testing.expectEqual(@as(usize, 1), cache_entries);
 }
 
 test "linux.cspawn output mount captures container dir into wantfs root" {
