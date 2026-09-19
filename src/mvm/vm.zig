@@ -64,6 +64,10 @@ pub const VM = struct {
 
     translation_cache: *cache.TranslationCache,
     checker: old_vm.VM,
+    /// analyzer caches program analysis so a program is never analyzed twice.
+    /// It owns the descriptors minted while analyzing, independent of the VM's
+    /// reset-able scratch store.
+    analyzer: myc.Analyzer,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, s: stores.RO) VM {
         const tcache = gpa.create(cache.TranslationCache) catch unreachable;
@@ -79,6 +83,7 @@ pub const VM = struct {
             .result_value = null,
             .translation_cache = tcache,
             .checker = old_vm.VM.init(gpa, io, s),
+            .analyzer = myc.Analyzer.init(gpa),
         };
     }
 
@@ -92,6 +97,7 @@ pub const VM = struct {
         self.mem.deinit();
         self.arena.deinit();
         self.checker.deinit();
+        self.analyzer.deinit();
     }
 
     pub fn reset(self: *VM) void {
@@ -857,12 +863,13 @@ pub const VM = struct {
                 return cached;
             }
         }
-        // mycelium.analyze is the source of truth for per-node types (and
-        // conds/known_at/effects); a failure means the program is invalid.
-        const infos = try self.arena.allocator().alloc(myc.NodeInfo, prog.nodes.len);
-        try myc.analyze(self.io, self.arena.allocator(), self.analysisStore(), ctx, prog.data, prog.nodes, infos);
-        var bc = try bytecode.compile(self.allocator, prog, &self.checker, infos);
-        bc.infos = infos;
+        // mycelium's analyzer is the source of truth for per-node types (and
+        // conds/known_at/effects); the analyzer caches the result so the same
+        // program is never analyzed twice. A failure means the program is
+        // invalid.
+        const info = try self.analyzer.analyze(self.io, self.analysisStore(), ctx, any_prog);
+        var bc = try bytecode.compile(self.allocator, prog, &self.checker, info.nodes);
+        bc.infos = info.nodes;
         if (any_prog.ref.cid != 0) {
             return try self.translation_cache.put(key, bc);
         } else {
@@ -886,6 +893,12 @@ pub const VM = struct {
             else => return err,
         }
         if (self.checker.mem.ro().get(self.io, cid, buf)) |n| {
+            return buf[0..n];
+        } else |err| switch (err) {
+            error.BlobNotFound, error.EndOfStream => {},
+            else => return err,
+        }
+        if (self.analyzer.memRO().get(self.io, cid, buf)) |n| {
             return buf[0..n];
         } else |err| switch (err) {
             error.BlobNotFound, error.EndOfStream => {},
@@ -1006,6 +1019,13 @@ fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
         error.EndOfStream => return 0,
         else => return err,
     }
+    if (self.analyzer.memRO().get(io, cid, buf)) |n| {
+        return n;
+    } else |err| switch (err) {
+        error.BlobNotFound => {},
+        error.EndOfStream => return 0,
+        else => return err,
+    }
     return self.ro.get(io, cid, buf) catch |err| switch (err) {
         error.EndOfStream => 0,
         else => err,
@@ -1021,6 +1041,7 @@ fn roExists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool
     if (try self.mem.ro().exists(io, cids)) return true;
     if (try self.translation_cache.mem.ro().exists(io, cids)) return true;
     if (try self.checker.mem.ro().exists(io, cids)) return true;
+    if (try self.analyzer.memRO().exists(io, cids)) return true;
     return self.ro.exists(io, cids);
 }
 

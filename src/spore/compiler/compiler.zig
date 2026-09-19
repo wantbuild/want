@@ -176,6 +176,10 @@ pub const Compiler = struct {
     /// ro is the current compilation's read side of the store; Gen uses it
     /// to size craft exemplars. Set at the start of compile/compileSnippet.
     ro: stores.RO = undefined,
+    /// analyzer is the compilation's program-analysis cache: every emitted
+    /// program is validated through it, so a program compiled more than once
+    /// (e.g. an imported module) is analyzed only once.
+    analyzer: myc.Analyzer,
 
     pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, import_source: ModuleImporter) Self {
         return .{
@@ -183,11 +187,13 @@ pub const Compiler = struct {
             .parser = Parser.init(std.heap.ArenaAllocator.init(allocator)),
             .preamble = preamble_text,
             .import_source = import_source,
+            .analyzer = myc.Analyzer.init(allocator),
         };
     }
 
     pub fn deinit(self: *Self) void {
         self.parser.deinit();
+        self.analyzer.deinit();
     }
 
     // Compile parses the package files and produces a marshallable Module
@@ -590,7 +596,7 @@ pub const Compiler = struct {
         // and whitespace are disallowed.
         const expr = try scriptResultNode(ast, diags);
 
-        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, expr, &values_index, &builtins, &scope, &macro_index, &ast_index) catch |e| {
+        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, expr, &values_index, &builtins, &scope, &macro_index, &ast_index, &self.analyzer) catch |e| {
             if (diags.count() > 0) return error.CompileFailed;
             return e;
         };
@@ -876,7 +882,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     // other node is treated as a structural literal.
     fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
         if (try lambdaDirectiveValue(node)) |dv| {
-            return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, macro_index, asts, dv.kind, null);
+            return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, macro_index, asts, dv.kind, null, &self.analyzer);
         }
         // A bare or qualified symbol is a reference: an imported alias, a
         // locally defined value, or a builtin. `_` is never readable, and a
@@ -903,7 +909,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                 if (builtins.get(s)) |v| break :blk v;
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, macro_index, asts, .auto, null),
+            .Lambda => |lambda| try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`

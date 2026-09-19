@@ -632,3 +632,96 @@ test "check CRAFT into an AnyType target accepts a descriptor payload" {
         try std.testing.expectError(error.CraftPayloadNotAnyValue, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
     }
 }
+
+test "Analyzer caches program analyses by (program, input)" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+
+    const bit_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = bit_at } };
+
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = mycelium.Builder.init(fba.allocator());
+    defer b.deinit();
+    _ = try b.input();
+    _ = try b.identity(0);
+    const data = try bitData(rw);
+    const aprog = try b.flush(std.testing.io, rw.wo(), data);
+
+    var analyzer = analyze.Lyzer.init(allocator);
+    defer analyzer.deinit();
+
+    // A second analysis of the same (program, input) returns the cached entry.
+    const first = try analyzer.analyze(std.testing.io, rw, ctx, aprog);
+    const second = try analyzer.analyze(std.testing.io, rw, ctx, aprog);
+    try std.testing.expect(first == second);
+    try std.testing.expectEqual(@as(usize, 2), first.nodes.len);
+
+    var fail: analyze.CheckFail = undefined;
+    const checked = try analyzer.checkReport(std.testing.io, rw, ctx, aprog, &fail);
+    try std.testing.expect(checked == first);
+}
+
+test "Analyzer records calls_into and evicts callers" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+
+    const bit_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
+
+    // Program A: `\(x: Bit) Bit {x}` — the identity proc.
+    var abuf: [4096]u8 = undefined;
+    var afba = std.heap.FixedBufferAllocator.init(&abuf);
+    var ab = mycelium.Builder.init(afba.allocator());
+    defer ab.deinit();
+    _ = try ab.input();
+    _ = try ab.identity(0);
+    const aprog = try ab.flush(std.testing.io, rw.wo(), try bitData(rw));
+
+    // A Proc value carrying A, typed Proc[Bit, Bit].
+    const PT = mycelium.Proc(mycelium.Bit, mycelium.Bit);
+    const proc_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .proc = .{ .in = bit_at, .out = bit_at } });
+    const proc_ref = try mycelium.post(PT, std.testing.io, rw.wo(), PT{ .prog = aprog });
+
+    // Program B's data is Product[Proc[Bit,Bit]] holding that Proc. A
+    // one-field product's bits are exactly its field's bits, so the value blob
+    // is the Proc blob and the data descriptor is the product of proc_at.
+    const fields = [_]mycelium.AnyType{proc_at};
+    const prod_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &fields });
+    const b_data = mycelium.AnyValue{ .ref = .{ .cid = proc_ref.cid }, ._type = prod_at };
+
+    var bbuf: [4096]u8 = undefined;
+    var bfba = std.heap.FixedBufferAllocator.init(&bbuf);
+    var bb = mycelium.Builder.init(bfba.allocator());
+    defer bb.deinit();
+    const d = try bb.data();
+    const z = try bb.zero();
+    const f = try bb.field(d, z);
+    _ = try bb.identity(f);
+    const bprog = try bb.flush(std.testing.io, rw.wo(), b_data);
+
+    var analyzer = analyze.Lyzer.init(allocator);
+    defer analyzer.deinit();
+
+    const ctx_b: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = proc_at } };
+    const b_info = try analyzer.analyze(std.testing.io, rw, ctx_b, bprog);
+    // B references A, and A was analyzed (and cached) as a side effect.
+    try std.testing.expectEqual(@as(usize, 1), b_info.calls_into.len);
+    try std.testing.expectEqual(aprog.ref.cid, b_info.calls_into[0]);
+
+    const a_key = analyze.ProgKey{ .prog = aprog.ref.cid, .in = bit_at.ref.cid };
+    const b_key = analyze.ProgKey{ .prog = bprog.ref.cid, .in = bit_at.ref.cid };
+    try std.testing.expect(analyzer.cache.contains(a_key));
+    try std.testing.expect(analyzer.cache.contains(b_key));
+    try std.testing.expect(analyzer.rcs.contains(aprog.ref.cid));
+
+    // Evicting A must also evict B, which calls into it, and leave no edges.
+    analyzer.evict(aprog.ref.cid);
+    try std.testing.expect(!analyzer.cache.contains(a_key));
+    try std.testing.expect(!analyzer.cache.contains(b_key));
+    try std.testing.expectEqual(@as(usize, 0), analyzer.rcs.count());
+}

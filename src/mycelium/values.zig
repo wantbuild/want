@@ -447,6 +447,13 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         try stores.copy(io, alloc, src, dst, self.ref.cid, sk);
     }
 
+    /// payloadBytes returns the size of the data that self.ref points to in bytes.
+    pub fn payloadBytes(self: AnyProg) u32 {
+        const data_bytes: u32 = if (self.has_data) @bitSizeOf(AnyValue) / 8 else 0;
+        const code_bytes: u32 = @intCast(4 * self.len);
+        return code_bytes + data_bytes;
+    }
+
     pub fn isValue() isValuePrivate {
         return .{};
     }

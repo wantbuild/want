@@ -3,6 +3,494 @@ const stores = @import("stores");
 
 const myc = @import("mycelium.zig");
 
+/// ProgKey identifies one program's analysis: the program blob plus the
+/// context it is analyzed under. The context matters because INPUT nodes are
+/// typed by the proc's declared input descriptor (see ProgCtx); a lazy has no
+/// input, so its key uses cid 0.
+pub const ProgKey = struct {
+    prog: stores.CID,
+    in: stores.CID,
+};
+
+pub const ProgInfo = struct {
+    key: ProgKey,
+    input: Prog,
+    nodes: []const NodeInfo,
+    /// calls_into are all the programs referenced by this program. They are
+    /// the callees discovered in the program's constant data; the reverse
+    /// edges (which callers reference a callee) live in Lyzer.rcs so an
+    /// eviction can walk back up the call graph.
+    calls_into: []const stores.CID,
+    /// arena owns this analysis: input.nodes, nodes, calls_into, and every
+    /// transient allocation made while analyzing. It is deinitialized by
+    /// Lyzer.evict (or deinit).
+    arena: std.heap.ArenaAllocator,
+};
+
+// Prog is the data and instruction stream for a program, loaded into memory.
+const Prog = struct {
+    ctx: ProgCtx,
+    data: ?myc.AnyValue,
+    nodes: []const myc.I,
+};
+
+const outer = @This();
+
+/// progIn returns the cid that identifies a context's input side: the proc's
+/// declared input descriptor, or 0 for a lazy (which has no input).
+fn progIn(ctx: ProgCtx) stores.CID {
+    return switch (ctx) {
+        .proc => |p| p.in.ref.cid,
+        .lazy => 0,
+    };
+}
+
+/// Callee is a program referenced by another program, together with the
+/// context its Proc/Lazy value declares it should be analyzed under.
+const Callee = struct {
+    aprog: myc.AnyProg,
+    ctx: ProgCtx,
+};
+
+/// Lyzer is a cache of mycelium program analyses. It owns the memory for every
+/// analysis it produces and a private store for the descriptors minted while
+/// analyzing, so a cached ProgInfo stays valid for the analyzer's lifetime
+/// regardless of what happens to the store the program came from.
+///
+/// Analysis is recursive: analyzing a program also analyzes the programs its
+/// constant data references, so the whole statically-visible call graph is
+/// cached in one pass. `rcs` (reverse calls) maps each callee program to the
+/// cached programs that call into it, which is what lets evict remove a
+/// callee and everything that depends on it without leaving stale edges.
+pub const Lyzer = struct {
+    a: std.mem.Allocator,
+    mem: stores.Mem,
+    cache: std.AutoHashMapUnmanaged(ProgKey, *ProgInfo),
+    /// rcs maps a callee program's cid to the caller keys that reference it.
+    rcs: std.AutoHashMapUnmanaged(stores.CID, std.ArrayListUnmanaged(ProgKey)),
+    /// rw_overlay backs readStore; it must live at a stable address because
+    /// the RO/RW values it hands out point back at it.
+    rw_overlay: stores.OverlayRW = undefined,
+
+    pub fn init(a: std.mem.Allocator) Lyzer {
+        return .{
+            .a = a,
+            .mem = stores.Mem.init(a),
+            .cache = .{},
+            .rcs = .{},
+        };
+    }
+
+    pub fn deinit(self: *Lyzer) void {
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            const info = entry.value_ptr.*;
+            info.arena.deinit();
+            self.a.destroy(info);
+        }
+        self.cache.deinit(self.a);
+
+        var rit = self.rcs.iterator();
+        while (rit.next()) |entry| entry.value_ptr.deinit(self.a);
+        self.rcs.deinit(self.a);
+
+        self.mem.deinit();
+    }
+
+    /// store returns the store analysis runs against: descriptors minted during
+    /// analysis are posted to the analyzer's private mem, and reads fall
+    /// through to `s`.
+    fn readStore(self: *Lyzer, s: stores.RO) stores.RW {
+        self.rw_overlay = .{ .a = self.mem.rw(), .b = s };
+        return self.rw_overlay.rw();
+    }
+
+    /// memRO exposes the analyzer's private descriptor store, so callers whose
+    /// later processing (e.g. the mvm's bytecode compiler) must load a cached
+    /// analysis' descriptors can read them back.
+    pub fn memRO(self: *Lyzer) stores.RO {
+        return self.mem.ro();
+    }
+
+    fn loadProg(self: *Lyzer, io: std.Io, s: stores.RO, ctx: ProgCtx, anyprog: myc.AnyProg, a: std.mem.Allocator) !Prog {
+        _ = self;
+        const buf_size = anyprog.payloadBytes();
+        const buf = try a.alloc(u8, buf_size);
+        const n = s.get(io, anyprog.ref.cid, buf) catch |e| switch (e) {
+            error.EndOfStream => return error.ShortProg,
+            else => return e,
+        };
+        if (n < buf_size) return error.ShortProg;
+
+        const data: ?myc.AnyValue = if (anyprog.has_data) blk: {
+            var av: myc.AnyValue = undefined;
+            const dst: *[myc.ANY_VALUE_BYTES]u8 = @ptrCast(&av);
+            @memcpy(dst, buf[0..myc.ANY_VALUE_BYTES]);
+            break :blk av;
+        } else null;
+
+        const base: usize = if (anyprog.has_data) myc.ANY_VALUE_BYTES else 0;
+        const slots = try a.alloc(myc.I, anyprog.len);
+        for (slots, 0..) |*node, k| {
+            const off = base + k * @sizeOf(u32);
+            node.* = myc.Builder.decode(std.mem.readInt(u32, buf[off..][0..4], .little));
+        }
+        return .{ .ctx = ctx, .data = data, .nodes = slots };
+    }
+
+    /// analyze returns the cached analysis for `aprog` under `pctx`, loading,
+    /// analyzing, and caching it (and every program it calls into) on first
+    /// use. The returned ProgInfo is owned by the analyzer and stays valid
+    /// until it is evicted or the analyzer is deinitialized.
+    pub fn analyze(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
+        const key = ProgKey{ .prog = aprog.ref.cid, .in = progIn(pctx) };
+        if (self.cache.get(key)) |info| return info;
+
+        const info = try self.a.create(ProgInfo);
+        info.arena = std.heap.ArenaAllocator.init(self.a);
+        var inserted = false;
+        errdefer {
+            if (inserted) {
+                self.evict(key.prog);
+            } else {
+                info.arena.deinit();
+                self.a.destroy(info);
+            }
+        }
+        const aa = info.arena.allocator();
+
+        const prog = try self.loadProg(io, s.ro(), pctx, aprog, aa);
+        const infos = try aa.alloc(NodeInfo, prog.nodes.len);
+        try outer.analyze(io, aa, self.readStore(s.ro()), pctx, prog.data, prog.nodes, infos);
+
+        info.key = key;
+        info.input = prog;
+        info.nodes = infos;
+        info.calls_into = &.{};
+
+        // Insert before walking the callees so a self-recursive (or mutually
+        // recursive) program resolves to this entry instead of looping.
+        try self.cache.put(self.a, key, info);
+        inserted = true;
+
+        // Analyze everything this program references, and record both
+        // directions of each call edge.
+        var callees: std.ArrayListUnmanaged(Callee) = .empty;
+        defer callees.deinit(aa);
+        try self.collectCallees(io, s.ro(), aa, prog.data, &callees);
+
+        var seen: std.AutoHashMapUnmanaged(stores.CID, void) = .empty;
+        defer seen.deinit(aa);
+        var unique: std.ArrayListUnmanaged(Callee) = .empty;
+        defer unique.deinit(aa);
+        for (callees.items) |c| {
+            if (c.aprog.ref.cid == 0) continue;
+            const gop = try seen.getOrPut(aa, c.aprog.ref.cid);
+            if (gop.found_existing) continue;
+            try unique.append(aa, c);
+        }
+
+        if (unique.items.len > 0) {
+            const cids = try aa.alloc(stores.CID, unique.items.len);
+            for (unique.items, 0..) |c, i| cids[i] = c.aprog.ref.cid;
+            info.calls_into = cids;
+        }
+        // Analyze the referenced programs and record the reverse edges. A
+        // referenced value that does not stand on its own as analyzable
+        // mycelium (an accelerator's internal program, for instance) is left
+        // uncached: the caller's own types do not depend on it, so this is not
+        // an error, and it has no cached analysis to evict.
+        for (unique.items) |c| {
+            _ = self.analyze(io, s, c.ctx, c.aprog) catch continue;
+            try self.addCaller(c.aprog.ref.cid, key);
+        }
+        return info;
+    }
+
+    /// addCaller records that `caller` calls into the program `callee`.
+    fn addCaller(self: *Lyzer, callee: stores.CID, caller: ProgKey) !void {
+        const gop = try self.rcs.getOrPut(self.a, callee);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(self.a, caller);
+    }
+
+    /// evict removes the cached analysis for every context of program `prog`,
+    /// together with every cached program that calls into it (transitively),
+    /// so no cached analysis is left holding an edge to a missing entry. It is
+    /// safe on cyclic call graphs (including direct recursion).
+    pub fn evict(self: *Lyzer, prog: stores.CID) void {
+        var stack: std.ArrayListUnmanaged(ProgKey) = .empty;
+        defer stack.deinit(self.a);
+        var visited: std.AutoHashMapUnmanaged(ProgKey, void) = .empty;
+        defer visited.deinit(self.a);
+
+        // Seed with every context of the requested program.
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            if (entry.key_ptr.prog == prog) stack.append(self.a, entry.key_ptr.*) catch {};
+        }
+
+        while (stack.pop()) |k| {
+            const gop = visited.getOrPut(self.a, k) catch continue;
+            if (gop.found_existing) continue;
+            const info = self.cache.get(k) orelse continue;
+
+            // Callers depend on this entry: queue them, then drop the reverse
+            // edge list for this program.
+            if (self.rcs.getPtr(k.prog)) |callers| {
+                for (callers.items) |caller| stack.append(self.a, caller) catch {};
+                callers.deinit(self.a);
+                _ = self.rcs.remove(k.prog);
+            }
+            // Drop this entry's forward edges so the callees' reverse lists do
+            // not keep referring to the entry being freed.
+            for (info.calls_into) |callee| {
+                const list = self.rcs.getPtr(callee) orelse continue;
+                removeCaller(list, k);
+                if (list.items.len == 0) {
+                    list.deinit(self.a);
+                    _ = self.rcs.remove(callee);
+                }
+            }
+
+            _ = self.cache.remove(k);
+            info.arena.deinit();
+            self.a.destroy(info);
+        }
+    }
+
+    /// check analyzes the program (caching the result on first use) and then
+    /// runs the post-analysis validation, returning the analysis.
+    pub fn check(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
+        const info = try self.analyze(io, s, pctx, aprog);
+        var tmp = std.heap.ArenaAllocator.init(self.a);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        const rw = self.readStore(s.ro());
+        try outer.check(io, a, rw, pctx, info.input.data, info.input.nodes, info.nodes);
+        try outer.assertNoOpaque(io, a, rw, info.input.nodes, info.nodes);
+        return info;
+    }
+
+    /// checkReport is `check` with diagnostics: it fills `fail` with the first
+    /// rejected node, exactly like the free checkReport, but reuses a cached
+    /// analysis instead of re-analyzing.
+    pub fn checkReport(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg, fail: *CheckFail) !*const ProgInfo {
+        const info = self.analyze(io, s, pctx, aprog) catch |e| {
+            fail.* = .{ .err = e };
+            return e;
+        };
+        var tmp = std.heap.ArenaAllocator.init(self.a);
+        defer tmp.deinit();
+        const a = tmp.allocator();
+        const rw = self.readStore(s.ro());
+        try outer.reportCheck(io, a, rw, pctx, info.input.data, info.input.nodes, info.nodes, fail);
+        return info;
+    }
+
+    /// collectCallees decodes a program's constant data and appends every
+    /// program it references (the Proc/Lazy values embedded in it) to `out`.
+    /// The walk is structural: it follows the data value's type and bit
+    /// layout, so a Proc nested inside a product/array/sum (or behind a Ref)
+    /// is found too.
+    fn collectCallees(self: *Lyzer, io: std.Io, s: stores.RO, aa: std.mem.Allocator, data: ?myc.AnyValue, out: *std.ArrayListUnmanaged(Callee)) !void {
+        _ = self;
+        const av = data orelse return;
+        if (av.ref.cid == 0) return;
+        var mt = try myc.ManagedType.init(io, aa, s, av._type);
+        defer mt.deinit();
+        const n_bits = try mt.x.sizeOf(io, aa, s);
+        if (n_bits == 0) return;
+        const buf = try aa.alloc(u8, (n_bits + 7) / 8);
+        _ = s.get(io, av.ref.cid, buf) catch return;
+        var tmp = std.heap.ArenaAllocator.init(aa);
+        defer tmp.deinit();
+        try walkCallees(io, tmp.allocator(), aa, s, mt.x, buf, out, 0);
+    }
+};
+
+/// removeCaller removes `k` from a reverse-edge list, if present.
+fn removeCaller(list: *std.ArrayListUnmanaged(ProgKey), k: ProgKey) void {
+    for (list.items, 0..) |item, i| {
+        if (item.prog == k.prog and item.in == k.in) {
+            _ = list.swapRemove(i);
+            return;
+        }
+    }
+}
+
+/// The remaining helpers extract concrete values out of a bit-packed mycelium
+/// value given its type, which is how collectCallees finds embedded programs.
+/// readBitsValue copies `bit_count` little-endian bits at `bit_off` into `dst`.
+fn readBitsValue(value: []const u8, bit_off: usize, bit_count: usize, dst: []u8) void {
+    @memset(dst, 0);
+    var i: usize = 0;
+    while (i < bit_count) : (i += 1) {
+        const si = bit_off + i;
+        if (si / 8 >= value.len) break;
+        const bit = (value[si / 8] >> @intCast(si % 8)) & 1;
+        dst[i / 8] |= @as(u8, bit) << @intCast(i % 8);
+    }
+}
+
+/// readBitsAlloc returns a fresh byte buffer holding `bit_count` bits of
+/// `value` at `bit_off`, or an empty slice when the bits lie outside `value`.
+fn readBitsAlloc(a: std.mem.Allocator, value: []const u8, bit_off: usize, bit_count: usize) ![]const u8 {
+    if (bit_count == 0) return &.{};
+    if (bit_off + bit_count > value.len * 8) return &.{};
+    const out = try a.alloc(u8, (bit_count + 7) / 8);
+    readBitsValue(value, bit_off, bit_count, out);
+    return out;
+}
+
+/// readCid reads the 256-bit Ref at the start of a value.
+fn readCid(value: []const u8) stores.CID {
+    var c: stores.CID = 0;
+    readBitsValue(value, 0, 256, std.mem.asBytes(&c));
+    return c;
+}
+
+/// readUint reads up to 64 little-endian bits at `bit_off`.
+fn readUint(value: []const u8, bit_off: usize, bit_count: usize) u64 {
+    var x: u64 = 0;
+    const n = (bit_count + 7) / 8;
+    readBitsValue(value, bit_off, bit_count, std.mem.asBytes(&x)[0..n]);
+    return x;
+}
+
+/// anyProgFromBits reads an AnyProg (the payload of a Proc or Lazy value) from
+/// the bit-packed bytes at `bit_off`.
+fn anyProgFromBits(value: []const u8, bit_off: usize) myc.AnyProg {
+    var ap: myc.AnyProg = std.mem.zeroes(myc.AnyProg);
+    const n = @bitSizeOf(myc.AnyProg) / 8;
+    readBitsValue(value, bit_off, @bitSizeOf(myc.AnyProg), std.mem.asBytes(&ap)[0..n]);
+    return ap;
+}
+
+/// plausibleProg reports whether an AnyProg parsed out of a value could
+/// actually name a program blob: its instruction count must fit in a program
+/// blob. It guards the walk against misreading a non-Proc value as a Ref.
+fn plausibleProg(ap: myc.AnyProg) bool {
+    return ap.len <= stores.MAX_BLOB_SIZE / @sizeOf(u32);
+}
+
+/// walkCallees recursively walks one typed value and appends every referenced
+/// program to `out`. `depth` bounds the walk so a self-referential value
+/// (e.g. a Ref cycle) cannot recurse forever.
+fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: stores.RO, ty: myc.DynType, value: []const u8, out: *std.ArrayListUnmanaged(Callee), depth: u32) anyerror!void {
+    if (depth > 32) return;
+    switch (ty) {
+        .proc => |p| {
+            if (value.len * 8 < myc.PROC_BITS) return;
+            const ap = anyProgFromBits(value, 0);
+            if (!plausibleProg(ap)) return;
+            try out.append(out_a, .{ .aprog = ap, .ctx = .{ .proc = p } });
+        },
+        .lazy => |l| {
+            if (value.len * 8 < myc.LAZY_BITS) return;
+            const ap = anyProgFromBits(value, 0);
+            if (!plausibleProg(ap)) return;
+            try out.append(out_a, .{ .aprog = ap, .ctx = .{ .lazy = l } });
+        },
+        .product => |fields| {
+            var off: usize = 0;
+            for (fields) |f| {
+                if (f.ref.cid == 0) continue;
+                var ft = try myc.ManagedType.init(io, a, s, f);
+                defer ft.deinit();
+                const b = try ft.x.sizeOf(io, a, s);
+                if (b > 0) {
+                    const sub = try readBitsAlloc(a, value, off, b);
+                    try walkCallees(io, a, out_a, s, ft.x, sub, out, depth + 1);
+                }
+                off += b;
+            }
+        },
+        .array => |arr| {
+            var et = try myc.ManagedType.init(io, a, s, arr.elem);
+            defer et.deinit();
+            const es = try et.x.sizeOf(io, a, s);
+            if (es == 0) return;
+            for (0..arr.len) |i| {
+                if ((i + 1) * es > value.len * 8) return;
+                const sub = try readBitsAlloc(a, value, i * es, es);
+                try walkCallees(io, a, out_a, s, et.x, sub, out, depth + 1);
+            }
+        },
+        .sum => |cases| {
+            if (cases.len == 0) return;
+            var max_bits: usize = 0;
+            for (cases) |c| {
+                if (c.ref.cid == 0) continue;
+                var ct = try myc.ManagedType.init(io, a, s, c);
+                defer ct.deinit();
+                max_bits = @max(max_bits, try ct.x.sizeOf(io, a, s));
+            }
+            const tag_bits: usize = if (cases.len <= 1) 0 else std.math.log2_int_ceil(usize, cases.len);
+            const tag: usize = if (tag_bits == 0) 0 else @intCast(readUint(value, max_bits, tag_bits));
+            if (tag >= cases.len) return;
+            var ct = try myc.ManagedType.init(io, a, s, cases[tag]);
+            defer ct.deinit();
+            const cb = try ct.x.sizeOf(io, a, s);
+            if (cb > 0) {
+                const sub = try readBitsAlloc(a, value, 0, cb);
+                try walkCallees(io, a, out_a, s, ct.x, sub, out, depth + 1);
+            }
+        },
+        .distinct => |d| {
+            var bt = try myc.ManagedType.init(io, a, s, d.base);
+            defer bt.deinit();
+            try walkCallees(io, a, out_a, s, bt.x, value, out, depth + 1);
+        },
+        .tree => |t| {
+            var bt = try myc.ManagedType.init(io, a, s, t.node);
+            defer bt.deinit();
+            try walkCallees(io, a, out_a, s, bt.x, value, out, depth + 1);
+        },
+        .ref => |r| {
+            const cid = readCid(value);
+            if (cid == 0) return;
+            var et = try myc.ManagedType.init(io, a, s, r.elem);
+            defer et.deinit();
+            const b = try et.x.sizeOf(io, a, s);
+            if (b == 0) return;
+            const buf = try a.alloc(u8, (b + 7) / 8);
+            _ = s.get(io, cid, buf) catch return;
+            try walkCallees(io, a, out_a, s, et.x, buf, out, depth + 1);
+        },
+        .list => |l| {
+            const cid = readCid(value);
+            const len: myc.Size = @intCast(readUint(value, 256, 32));
+            if (cid == 0 or len == 0) return;
+            const arr: myc.DynType = .{ .array = .{ .elem = l.elem, .len = len } };
+            var et = try myc.ManagedType.init(io, a, s, l.elem);
+            defer et.deinit();
+            const es = try et.x.sizeOf(io, a, s);
+            const total = (es * len + 7) / 8;
+            const buf = try a.alloc(u8, total);
+            _ = s.get(io, cid, buf) catch return;
+            try walkCallees(io, a, out_a, s, arr, buf, out, depth + 1);
+        },
+        .any_value => {
+            if (value.len < myc.ANY_VALUE_BYTES) return;
+            var av: myc.AnyValue = std.mem.zeroes(myc.AnyValue);
+            const dst: *[myc.ANY_VALUE_BYTES]u8 = @ptrCast(&av);
+            @memcpy(dst, value[0..myc.ANY_VALUE_BYTES]);
+            if (av.ref.cid == 0) return;
+            var vt = try myc.ManagedType.init(io, a, s, av._type);
+            defer vt.deinit();
+            const b = try vt.x.sizeOf(io, a, s);
+            if (b == 0) return;
+            const buf = try a.alloc(u8, (b + 7) / 8);
+            _ = s.get(io, av.ref.cid, buf) catch return;
+            try walkCallees(io, a, out_a, s, vt.x, buf, out, depth + 1);
+        },
+        // A bare AnyProg carries no Proc/Lazy descriptor, so there is no
+        // context to analyze it under; AnyType/leaf types reference no program.
+        .any_prog, .any_type, .bit, .type2, .port, .opaque_ => {},
+    }
+}
+
 /// Cond is a condition node.
 /// gate must point to a Node of type Bit
 pub const Cond = packed struct(u32) {
@@ -64,7 +552,7 @@ pub const ProgCtx = union(enum) {
 };
 
 /// analyze performs static analysis on prog, and writes information to infos.
-pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, prog: []const myc.I, infos: []NodeInfo) !void {
+pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: ?myc.AnyValue, prog: []const myc.I, infos: []NodeInfo) !void {
     if (prog.len != infos.len) return error.LengthMismatch;
     for (prog, 0..) |_, i| {
         infos[i] = .{
@@ -98,7 +586,7 @@ pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
 /// check runs post-analysis validation over the computed NodeInfos: any
 /// well-formedness constraint that analyze does not enforce as it fills
 /// the infos in. It reports the first violation it finds as an error.
-pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo) !void {
+pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo) !void {
     if (prog.len != infos.len) return error.LengthMismatch;
     try checkResult(io, a, rw, ctx, infos);
     for (prog, 0..) |ix, i| try checkOne(io, a, rw, data, prog, infos, ix, i);
@@ -120,7 +608,7 @@ fn checkResult(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, in
 }
 
 /// checkOne runs check's per-instruction constraints on node `i`.
-fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, ix: myc.I, i: usize) !void {
+fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, ix: myc.I, i: usize) !void {
     switch (ix) {
         .i1 => |inst| switch (inst.op) {
             // WHICH extracts the active case index of a Sum.
@@ -422,7 +910,7 @@ pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTyp
 /// `nodes`. Argument types are resolved through `infos`, which must
 /// already hold entries for every node the instruction references
 /// (arguments always reference earlier nodes).
-fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, infos: []const NodeInfo, nodes: []const myc.I, i: u32) !myc.DynType {
+fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, maybe_data: ?myc.AnyValue, infos: []const NodeInfo, nodes: []const myc.I, i: u32) !myc.DynType {
     const ix = nodes[i];
     const ty: myc.DynType = switch (ix) {
         .i0 => |inst| switch (inst.class) {
@@ -434,7 +922,8 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
                 .SIZE_TYPE => myc.DynType{ .type2 = myc.Type2.Array },
                 // DATA evaluates to the program data; its type is the
                 // descriptor carried by the data AnyValue.
-                .DATA => try loadType(io, a, rw, data._type),
+                // If the program carries no data, then evaluate to the Empty type.
+                .DATA => if (maybe_data) |data| try loadType(io, a, rw, data._type) else .{ .sum = &.{} },
                 // INPUT is the input to the procedure; it is invalid in
                 // a lazy context, which has no input.
                 .INPUT => switch (ctx) {
@@ -533,7 +1022,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
                     .sum => |cs| cs,
                     else => return error.FieldNonProductSum,
                 };
-                const idx = constIndex(io, rw, data, nodes, try rel(i, inst.arg1)) orelse return error.IndexNotConstant;
+                const idx = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.IndexNotConstant;
                 if (idx >= fields.len) return error.OutOfRange;
                 break :blk try loadType(io, a, rw, fields[@intCast(idx)]);
             },
@@ -586,16 +1075,16 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
             .SECTION => blk: {
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .array) return error.SectionNonArray;
-                const beg = constIndex(io, rw, data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
-                const end = constIndex(io, rw, data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
+                const beg = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
+                const end = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
                 if (beg > end or end > t.array.len) return error.OutOfRange;
                 break :blk myc.DynType{ .array = .{ .elem = t.array.elem, .len = end - beg } };
             },
             .LIST_SECTION => blk: {
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .list) return error.SectionNonList;
-                const beg = constIndex(io, rw, data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
-                const end = constIndex(io, rw, data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
+                const beg = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg1)) orelse return error.SectionNotConstant;
+                const end = constIndex(io, rw, maybe_data, nodes, try rel(i, inst.arg2)) orelse return error.SectionNotConstant;
                 if (beg > end) return error.OutOfRange;
                 break :blk myc.DynType{ .array = .{ .elem = t.list.elem, .len = end - beg } };
             },
@@ -952,12 +1441,12 @@ const StaticIndex = struct {
 /// SIZE_LITERAL, ZERO/ONE), the DATA constant (its value bytes read as a
 /// u32), or the least-significant-first CONCAT chain of 4-bit literals that
 /// Builder.indexConst emits, following IDENTITY aliases.
-pub fn constIndex(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, abs: usize) ?u32 {
+pub fn constIndex(io: std.Io, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, abs: usize) ?u32 {
     const idx = constIndexBits(io, rw, data, prog, abs) orelse return null;
     return idx.value;
 }
 
-fn constIndexBits(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const myc.I, abs: usize) ?StaticIndex {
+fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []const myc.I, abs: usize) ?StaticIndex {
     const ix = prog[abs];
     return switch (ix) {
         .i0 => |inst| switch (inst.class) {
@@ -967,7 +1456,8 @@ fn constIndexBits(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const m
                 // The program data's value bytes read as the u32 constant
                 // at bit 0 (mirroring mvm's own static-index folding).
                 .DATA => blk: {
-                    if (data.ref.cid == 0) break :blk null;
+                    const data = maybe_data orelse break :blk null;
+                    if (data.ref.cid == 0) break :blk null; // TODO: remove
                     var buf: [4]u8 = .{ 0, 0, 0, 0 };
                     _ = rw.ro().get(io, data.ref.cid, &buf) catch break :blk null;
                     break :blk .{ .value = std.mem.readInt(u32, &buf, .little), .bits = 32 };
@@ -982,13 +1472,13 @@ fn constIndexBits(io: std.Io, rw: stores.RW, data: myc.AnyValue, prog: []const m
             _ => null,
         },
         .i1 => |inst| switch (inst.op) {
-            .IDENTITY => constIndexBits(io, rw, data, prog, abs - 1 - inst.arg0),
+            .IDENTITY => constIndexBits(io, rw, maybe_data, prog, abs - 1 - inst.arg0),
             else => null,
         },
         .i2 => |inst| switch (inst.op) {
             .CONCAT => blk: {
-                const lo = constIndexBits(io, rw, data, prog, abs - 1 - inst.arg0) orelse break :blk null;
-                const hi = constIndexBits(io, rw, data, prog, abs - 1 - inst.arg1) orelse break :blk null;
+                const lo = constIndexBits(io, rw, maybe_data, prog, abs - 1 - inst.arg0) orelse break :blk null;
+                const hi = constIndexBits(io, rw, maybe_data, prog, abs - 1 - inst.arg1) orelse break :blk null;
                 if (lo.bits + hi.bits > 32) break :blk null;
                 break :blk .{
                     .value = lo.value | (hi.value << @intCast(lo.bits)),
@@ -1078,13 +1568,24 @@ pub fn opName(ix: myc.I) []const u8 {
 /// reporting the first rejected node (index, op name, error) in `fail`. It is
 /// the single diagnostic entry point for compiler frontends that validate
 /// programs they just emitted.
-pub fn checkReport(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: myc.AnyValue, prog: []const myc.I, infos: []NodeInfo, fail: *CheckFail) !void {
+pub fn checkReport(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: ?myc.AnyValue, prog: []const myc.I, infos: []NodeInfo, fail: *CheckFail) !void {
     if (prog.len != infos.len) return error.LengthMismatch;
     fail.* = .{};
     analyze(io, a, rw, ctx, data, prog, infos) catch |e| {
         fail.* = .{ .err = e };
         return e;
     };
+    try reportCheck(io, a, rw, ctx, data, prog, infos, fail);
+}
+
+/// reportCheck runs the post-analysis validation (result shape, per-node
+/// constraints, and the Opaque rejection) over infos that have already been
+/// computed, reporting the first rejected node in `fail`. It is checkReport
+/// without the analysis pass, so a caller holding a cached analysis (the
+/// Analyzer) can still produce the same diagnostics without re-analyzing.
+pub fn reportCheck(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, fail: *CheckFail) !void {
+    if (prog.len != infos.len) return error.LengthMismatch;
+    fail.* = .{};
     checkResult(io, a, rw, ctx, infos) catch |e| {
         fail.* = .{ .err = e };
         return e;

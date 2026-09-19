@@ -454,6 +454,10 @@ pub const Gen = struct {
     /// ro reads type descriptors (posted to the store during compilation)
     /// when sizing craft exemplars.
     ro: stores.RO,
+    /// analyzer is the compilation's shared program-analysis cache; every
+    /// emitted program is validated through it, so an identical program (e.g.
+    /// a shared import compiled more than once) is analyzed only once.
+    analyzer: *myc.Analyzer,
     /// ret_ty is the lambda's resolved return type, used to normalize a
     /// recursion's result (live and dead arms) into the declared return shape
     /// by crafting. null when the declared return type does not resolve.
@@ -472,8 +476,8 @@ pub const Gen = struct {
     /// index that addConst emits per constant.
     consts: std.ArrayList(Const) = .empty,
 
-    fn init(alloc: std.mem.Allocator, pb: *myc.Builder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO) Gen {
-        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .file_scope = file_scope, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro };
+    fn init(alloc: std.mem.Allocator, pb: *myc.Builder, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, zctx: *zmyc.Ctx, asts: *const AstIndex, ro: stores.RO, analyzer: *myc.Analyzer) Gen {
+        return .{ .alloc = alloc, .pb = pb, .values = values, .builtins = builtins, .file_scope = file_scope, .macros = macros, .zctx = zctx, .asts = asts, .ro = ro, .analyzer = analyzer };
     }
 
     fn deinit(self: *Gen) void {
@@ -704,16 +708,6 @@ pub fn writeBitsConcat(out: []u8, bit_off: myc.Size, count: myc.Size, src: []con
     }
 }
 
-/// decodeProgram decodes a builder's emitted slots back into a []myc.I,
-/// mirroring VM.loadProg (src/mvm/vm.zig). `data` is the program's constants
-/// AnyValue, so the analyzer can read store-backed constants out of it.
-pub fn decodeProgram(alloc: std.mem.Allocator, pb: *myc.Builder, data: myc.AnyValue) !vm.Prog {
-    const nodes = try alloc.alloc(myc.I, pb.n);
-    errdefer alloc.free(nodes);
-    for (0..pb.n) |k| nodes[k] = myc.Builder.decode(pb.buf[k]);
-    return vm.Prog{ .data = data, .nodes = nodes };
-}
-
 /// lastSingleIndex returns the index of the Body's last single expression, or
 /// null when the body has none (only assignments).
 fn lastSingleIndex(body: ast_mod.AST.Body) ?usize {
@@ -801,7 +795,7 @@ const AnalysisStore = struct {
 /// diagnosed. The program's constants product is built after the body
 /// compiles, then the program is validated by mycelium's checker against
 /// `ctx`. `diag_beg`/`diag_end` locate an internal-checker diagnostic.
-pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.AST.Body, expected: ?myc.DynType, ctx: myc.ProgCtx, check_alloc: std.mem.Allocator, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.AST.Body, expected: ?myc.DynType, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
     // A body that holds only assignments can still be a value: a Struct or
     // TaggedUnion value body typed by the expected Distinct (its exports
     // name the fields).
@@ -815,13 +809,13 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
                         .product => |fs| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, fs, StructLayout)) |layout| {
                                 defer std.heap.page_allocator.free(layout.fields);
-                                return finishBodyProgram(io, wo, gen, diags, try compileStructLiteral(io, wo, gen, scope, diags, body_node, layout, null), false, ctx, check_alloc, diag_beg, diag_end);
+                                return finishBodyProgram(io, wo, gen, diags, try compileStructLiteral(io, wo, gen, scope, diags, body_node, layout, null), false, ctx, diag_beg, diag_end);
                             }
                         },
                         .sum => |cases| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, cases, UnionLayout)) |layout| {
                                 defer std.heap.page_allocator.free(layout.fields);
-                                return finishBodyProgram(io, wo, gen, diags, try compileUnionLiteral(io, wo, gen, scope, diags, body_node, layout, null), false, ctx, check_alloc, diag_beg, diag_end);
+                                return finishBodyProgram(io, wo, gen, diags, try compileUnionLiteral(io, wo, gen, scope, diags, body_node, layout, null), false, ctx, diag_beg, diag_end);
                             }
                         },
                         else => {},
@@ -864,13 +858,13 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
     }
     // A body's locals must each be read at least once.
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
-    return finishBodyProgram(io, wo, gen, diags, last, had_error, ctx, check_alloc, diag_beg, diag_end);
+    return finishBodyProgram(io, wo, gen, diags, last, had_error, ctx, diag_beg, diag_end);
 }
 
 /// finishBodyProgram re-emits `last` as the program's final node when
 /// needed, builds the constants product, walks the program through mvm's
 /// static analyzer, and flushes the program.
-fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, last: ?Code, had_error: bool, ctx: myc.ProgCtx, check_alloc: std.mem.Allocator, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, last: ?Code, had_error: bool, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
     // The program's result is its final node. When the body's result is a
     // node emitted before the last one (e.g. a body that is just a captured
     // variable or a value bound after the result), re-emit it so it is the
@@ -883,24 +877,22 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 
     const data = try gen.finalData(gen.zctx, io, wo);
 
+    // Flush the program so it exists in the store under its content address;
+    // the analyzer loads and caches it by that address, then validates it.
+    const anyprog = try gen.pb.flush(io, wo, data);
+
     // Static analysis: every compiled program is validated by mycelium's
-    // checker (myc.checkReport runs analyze + check + the Opaque rejection).
-    // A rejection means the codegen produced a program the checker cannot
-    // walk — an internal compiler error — so it is diagnosed and this def's
-    // compile fails. A body whose expressions failed to compile produces a
-    // partial program; the per-expression diagnostics already explain it, so
-    // there is nothing meaningful to validate.
-    const check_prog = try decodeProgram(gen.alloc, gen.pb, data);
-    defer gen.alloc.free(check_prog.nodes);
-    var analysis_store = AnalysisStore{ .ro = gen.ro, .wo = gen.zctx.wo };
-    const rw = analysis_store.rw();
-    // A body whose expressions failed to compile produces a partial program;
-    // the per-expression diagnostics already explain it, so there is nothing
-    // meaningful to validate.
-    if (check_prog.nodes.len > 0 and !had_error) {
-        const infos = try check_alloc.alloc(myc.NodeInfo, check_prog.nodes.len);
+    // checker through the compilation-wide analyzer cache (analyze + check +
+    // the Opaque rejection). A rejection means the codegen produced a program
+    // the checker cannot walk — an internal compiler error — so it is
+    // diagnosed and this def's compile fails. A body whose expressions failed
+    // to compile produces a partial program; the per-expression diagnostics
+    // already explain it, so there is nothing meaningful to validate.
+    if (anyprog.len > 0 and !had_error) {
+        var analysis_store = AnalysisStore{ .ro = gen.ro, .wo = gen.zctx.wo };
+        const rw = analysis_store.rw();
         var fail: myc.CheckFail = undefined;
-        myc.checkReport(io, check_alloc, rw, ctx, check_prog.data, check_prog.nodes, infos, &fail) catch |e| {
+        _ = gen.analyzer.checkReport(io, rw, ctx, anyprog, &fail) catch |e| {
             if (e == error.OutOfMemory) return error.OutOfMemory;
             const msg = try std.fmt.allocPrint(gen.alloc, "internal compiler error: node {d} ({s}): {s}", .{ fail.node, fail.op, @errorName(fail.err) });
             defer gen.alloc.free(msg);
@@ -909,7 +901,7 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
         };
     }
 
-    return try gen.pb.flush(io, wo, data);
+    return anyprog;
 }
 
 /// compileScriptProgram lowers a script's final expression to a Lazy value:
@@ -920,12 +912,12 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 /// output descriptor is exactly `MT` (matching
 /// `unwrapAnyValue(myc.Lazy(MT))`), letting the compiler infer literals whose
 /// type is only known from context.
-pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, node: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex) anyerror!myc.AnyValue {
+pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, node: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
     defer pb.deinit();
-    var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro);
+    var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro, analyzer);
     defer gen.deinit();
 
     var scope = Scope.init(alloc, null);
@@ -942,10 +934,7 @@ pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io
     const out_at = if (expected) |et| try anyTypeFor(io, wo, et) else try anyTypeFor(io, wo, .{ .any_value = .{} });
     const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
 
-    var check_arena = std.heap.ArenaAllocator.init(gen.alloc);
-    defer check_arena.deinit();
-    const check_alloc = check_arena.allocator();
-    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body[0..], expected, ctx, check_alloc, node.beg, node.end);
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body[0..], expected, ctx, node.beg, node.end);
 
     return makeLazyValue(T, zctx, io, anyprog);
 }
@@ -979,7 +968,7 @@ pub fn makeLazyValue(comptime T: type, zctx: *zmyc.Ctx, io: std.Io, anyprog: myc
 /// selects the closure/proc shape (see LambdaKind); `parent` is the scope
 /// at the lambda's position, used to determine which enclosing-scope
 /// variables the lambda closes over.
-pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*Scope) anyerror!myc.AnyValue {
+pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, lambda: ast_mod.AST.Lambda, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*Scope, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
     const params = lambda[0].parsed.Inputs;
     const n = params.len;
     // The body's expected type: the simple expected type (bit widths,
@@ -997,7 +986,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
         .auto => captures.len > 0,
     };
     inline for (0..MaxParams + 1) |k| {
-        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, k, params, expected orelse ret_ty, ret_ty, lambda[2], values, builtins, file_scope, macros, asts, closure, captures);
+        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, k, params, expected orelse ret_ty, ret_ty, lambda[2], values, builtins, file_scope, macros, asts, closure, captures, analyzer);
     }
     return error.TooManyParameters;
 }
@@ -1013,12 +1002,12 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
 /// program's result. Each top-level body expression is compiled
 /// independently: a failed one is recorded in `diags` and skipped so
 /// later expressions still compile.
-pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture) anyerror!myc.AnyValue {
+pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, comptime n: usize, params: []const ast_mod.AST.Pair, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
     defer pb.deinit();
-    var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro);
+    var gen = Gen.init(alloc, pb, values, builtins, file_scope, macros, zctx, asts, ro, analyzer);
     gen.ret_ty = ret_ty;
     if (!closure and n >= 2) {
         gen.input_flat = flatParamType(io, wo, gen.ro, gen.file_scope, asts, params);
@@ -1085,19 +1074,12 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     const in_at = try declaredInputAt(io, wo, gen.ro, gen.file_scope, asts, params, closure, captures);
     const out_at = try lambdaOutType(io, wo, ret_ty, expected);
     const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
-    // Static analysis: every compiled function is validated by mycelium's
-    // checker (myc.checkReport). A rejection means the codegen produced a
-    // program the checker cannot walk — an internal compiler error — so it
-    // is diagnosed and this def's compile fails.
-    var check_arena = std.heap.ArenaAllocator.init(gen.alloc);
-    defer check_arena.deinit();
-    const check_alloc = check_arena.allocator();
     // When neither the simple expected type nor the resolved return type
     // constrains the body (AnyValue, Unit, unknown), the declared out falls
     // back to AnyValue; pass it as the body's expected type so a concrete
     // result is erased into a real AnyValue cell.
     const body_expected: ?myc.DynType = expected orelse ret_ty orelse .{ .any_value = .{} };
-    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body.parsed.Body, body_expected, ctx, check_alloc, body.beg, body.end);
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body.parsed.Body, body_expected, ctx, body.beg, body.end);
 
     return makeProcValue(io, wo, in_at, out_at, anyprog, if (closure) 0 else proc_input_flag);
 }
@@ -1372,7 +1354,7 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
             },
         }
     }
-    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, kind, scope);
+    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, kind, scope, gen.analyzer);
     return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
 }
 
@@ -2551,7 +2533,7 @@ fn compileProcOperand(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
     // already carries a real Proc descriptor.
     var base: ?myc.AnyValue = null;
     switch (node.parsed) {
-        .Lambda => |lambda| base = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, .proc, scope),
+        .Lambda => |lambda| base = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, .proc, scope, gen.analyzer),
         .Symbol, .QSymbol => {
             if (sym_name) |s| {
                 if (scope.get(s) == null) {
@@ -2667,7 +2649,7 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, ou
     defer outer.alloc.destroy(pb);
     pb.* = myc.Builder.init(outer.alloc);
     defer pb.deinit();
-    var ng = Gen.init(outer.alloc, pb, outer.values, outer.builtins, outer.file_scope, outer.macros, outer.zctx, outer.asts, outer.ro);
+    var ng = Gen.init(outer.alloc, pb, outer.values, outer.builtins, outer.file_scope, outer.macros, outer.zctx, outer.asts, outer.ro, outer.analyzer);
     ng.ret_ty = out_ty;
     defer ng.deinit();
 
@@ -2678,24 +2660,17 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, ou
     }
 
     const data = try ng.finalData(ng.zctx, io, wo);
+    const anyprog = try pb.flush(io, wo, data);
 
-    var arena = std.heap.ArenaAllocator.init(ng.alloc);
-    defer arena.deinit();
-    const ca = arena.allocator();
     const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
-
-    const check_prog = try decodeProgram(ng.alloc, pb, data);
-    defer ng.alloc.free(check_prog.nodes);
     var analysis_store = AnalysisStore{ .ro = ng.ro, .wo = ng.zctx.wo };
     const rw = analysis_store.rw();
-    const infos = try ca.alloc(myc.NodeInfo, check_prog.nodes.len);
     var fail: myc.CheckFail = undefined;
-    myc.checkReport(io, ca, rw, ctx, check_prog.data, check_prog.nodes, infos, &fail) catch |e| {
+    _ = ng.analyzer.checkReport(io, rw, ctx, anyprog, &fail) catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
         return e;
     };
 
-    const anyprog = try pb.flush(io, wo, data);
     return try makeProcValue(io, wo, in_at, out_at, anyprog, proc_input_flag);
 }
 
