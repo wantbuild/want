@@ -100,7 +100,7 @@ test "sync copies a value's dependencies" {
     const ref_pointee = try values.post(u32, std.testing.io, src.wo(), 42);
     const sum_pointee = try values.post(u32, std.testing.io, src.wo(), 7);
     const product_pointee = try values.post(u32, std.testing.io, src.wo(), 99);
-    const prog_cid = try src.wo().post(std.testing.io, "prog-bytes");
+    const prog_cid = try src.wo().post(std.testing.io, 0, "prog-bytes");
     const any_type = try mycelium.AnyType.init(mycelium.BitType, std.testing.io, src.wo(), .{});
     const any_value = try mycelium.AnyValue.init(u8, std.testing.io, src.wo(), 42);
 
@@ -136,7 +136,7 @@ test "sync chains from src through dst1 to dst2" {
     const ref_pointee = try values.post(u32, std.testing.io, src.wo(), 42);
     const sum_pointee = try values.post(u32, std.testing.io, src.wo(), 7);
     const product_pointee = try values.post(u32, std.testing.io, src.wo(), 99);
-    const prog_cid = try src.wo().post(std.testing.io, "prog-bytes");
+    const prog_cid = try src.wo().post(std.testing.io, 0, "prog-bytes");
     const any_type = try mycelium.AnyType.init(mycelium.BitType, std.testing.io, src.wo(), .{});
     const any_value = try mycelium.AnyValue.init(u8, std.testing.io, src.wo(), 42);
 
@@ -151,7 +151,7 @@ test "sync chains from src through dst1 to dst2" {
     const Info = mycelium.Product(&.{u32});
     const MVal = mycelium.Sum(&.{ Info, mycelium.List(u8) });
     const MEntry = mycelium.Product(&.{ MKey, MVal });
-    const extent = mycelium.List(u8){ .ref = .{ .cid = try src.wo().post(std.testing.io, "beta-bytes") }, .len = 10 };
+    const extent = mycelium.List(u8){ .ref = .{ .cid = try src.wo().post(std.testing.io, 0, "beta-bytes") }, .len = 10 };
     const entries = [_]MEntry{
         .{ .data = .{
             .@"0" = MKey{ .data = .{ .@"0" = try mycelium.String.init(std.testing.io, src.wo(), "alpha"), .@"1" = 0, .@"2" = 0, .@"3" = 0 } },
@@ -508,7 +508,10 @@ test "check CRAFT into an AnyValueType target" {
         const cell_fields = [_]mycelium.AnyType{ ref_at, ref_at, t2_field_at };
         const cell_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &cell_fields });
         var cell_zeros: [68]u8 = @splat(0);
-        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &cell_zeros) } };
+        // REFS-POSSIBLE: these 68 zero bytes are a Product{Ref, Ref, Type2}
+        // cell blob; the Ref fields are present (zero-valued), so the 0 salt
+        // is not provably correct (the rule would key it by cell_at's cid).
+        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, 0, &cell_zeros) } };
 
         var buf: [4096]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
@@ -531,7 +534,10 @@ test "check CRAFT into an AnyValueType target" {
         const cell_fields = [_]mycelium.AnyType{ ref_at, ref_other_at, t2_field_at };
         const cell_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &cell_fields });
         var cell_zeros: [68]u8 = @splat(0);
-        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &cell_zeros) } };
+        // REFS-POSSIBLE: these 68 zero bytes are a Product{Ref, Ref, Type2}
+        // cell blob; the Ref fields are present (zero-valued), so the 0 salt
+        // is not provably correct (the rule would key it by cell_at's cid).
+        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, 0, &cell_zeros) } };
 
         var buf: [4096]u8 = undefined;
         var fba = std.heap.FixedBufferAllocator.init(&buf);
@@ -587,7 +593,10 @@ test "check CRAFT into an AnyType target accepts a descriptor payload" {
     const desc_fields = [_]mycelium.AnyType{ ref_field_at, t2_field_at };
     const desc_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &desc_fields });
     var desc_zeros: [36]u8 = @splat(0);
-    const desc_data: mycelium.AnyValue = .{ ._type = desc_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, &desc_zeros) } };
+    // REFS-POSSIBLE: these 36 zero bytes are a Product{Ref, Type2}
+    // descriptor-payload blob; the Ref field is present (zero-valued), so
+    // the 0 salt is not provably correct.
+    const desc_data: mycelium.AnyValue = .{ ._type = desc_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, 0, &desc_zeros) } };
 
     // Positive: CRAFT(AnyType, descriptor) is accepted.
     {

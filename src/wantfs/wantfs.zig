@@ -186,8 +186,8 @@ pub const MemFS = struct {
     }
 };
 
-
-pub const WireIndex = struct {    entries: []const WireEntry,
+pub const WireIndex = struct {
+    entries: []const WireEntry,
     // first is the key of the first entry.
     first: WireKey,
 
@@ -201,6 +201,10 @@ pub const MIndex = zmyc.assertType(packed struct {
     item_count: u32,
     byte_count: u32,
 });
+
+/// MRoot is the mycelium type for a Root: Root's marshaled form, used as the
+/// fs Proc's out type on the wire.
+pub const MRoot = zmyc.typeOfMarshal(Root);
 
 pub const FilterFn = fn (ent: Entry) bool;
 
@@ -484,6 +488,11 @@ pub fn readFileAlloc(io: std.Io, a: std.mem.Allocator, ro: stores.RO, root: Root
         off += ext.len;
     }
     return out;
+}
+
+pub fn postBytes(io: std.Io, w: stores.WO, data: []const u8) !stores.CID {
+    const list = try myc.String.init(io, w, data);
+    return list.ref.cid;
 }
 
 /// Writer accumulates a filesystem tree as a sequence of entries and produces

@@ -24,45 +24,44 @@ pub const Mem = struct {
     pub fn rw(self: *Mem) stores.RW {
         return stores.RW{
             .ptr = self,
-            .getFn = get,
-            .postFn = post,
+            .getFn = getFn,
+            .postFn = postFn,
             .hashFn = stores.hash,
-            .existsFn = exists,
+            .existsFn = existsFn,
         };
     }
 
     pub fn ro(self: *Mem) stores.RO {
         return stores.RO{
             .ptr = self,
-            .getFn = get,
+            .getFn = getFn,
             .hashFn = stores.hash,
-            .existsFn = exists,
+            .existsFn = existsFn,
         };
     }
 
     pub fn wo(self: *Mem) stores.WO {
         return stores.WO{
             .ptr = self,
-            .postFn = post,
+            .postFn = postFn,
             .hashFn = stores.hash,
-            .existsFn = exists,
+            .existsFn = existsFn,
         };
     }
 
     pub fn rwd(self: *Mem) stores.RWD {
         return stores.RWD{
             .ptr = self,
-            .getFn = get,
-            .postFn = post,
+            .getFn = getFn,
+            .postFn = postFn,
             .hashFn = stores.hash,
-            .existsFn = exists,
-            .deleteFn = delete,
+            .existsFn = existsFn,
+            .deleteFn = deleteFn,
         };
     }
 
-    fn get(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
+    pub fn get(self: *Mem, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
         _ = io;
-        const self: *Mem = @ptrCast(@alignCast(ptr));
         if (self.blobs.get(cid)) |blob| {
             const n = @min(buf.len, blob.len);
             @memcpy(buf[0..n], blob[0..n]);
@@ -71,33 +70,53 @@ pub const Mem = struct {
         return error.BlobNotFound;
     }
 
-    fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
-        _ = io;
-        const self: *Mem = @ptrCast(@alignCast(ptr));
-        const cid = stores.hash(data);
+    /// put stores `data` under `cid` as-is, without hashing. It exists for
+    /// the read-through cache's fast layer, which warms blobs read from the
+    /// slow layer at their existing CIDs; the CID is trusted, not derived.
+    pub fn put(self: *Mem, cid: stores.CID, data: []const u8) !void {
         const gop = try self.blobs.getOrPut(cid);
         if (!gop.found_existing) {
             gop.value_ptr.* = try self.allocator.dupe(u8, data);
         }
-        return cid;
     }
 
-    fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+    pub fn exists(self: *Mem, io: std.Io, cids: []const stores.CID) anyerror!bool {
         _ = io;
-        const self: *Mem = @ptrCast(@alignCast(ptr));
         for (cids) |cid| {
             if (!self.blobs.contains(cid)) return false;
         }
         return true;
     }
 
-    fn delete(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!void {
+    pub fn delete(self: *Mem, io: std.Io, cids: []const stores.CID) anyerror!void {
         _ = io;
-        const self: *Mem = @ptrCast(@alignCast(ptr));
         for (cids) |cid| {
             if (self.blobs.fetchRemove(cid)) |kv| {
                 self.allocator.free(kv.value);
             }
         }
+    }
+
+    fn getFn(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
+        const self: *Mem = @ptrCast(@alignCast(ptr));
+        return self.get(io, cid, buf);
+    }
+
+    fn postFn(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
+        _ = io;
+        const self: *Mem = @ptrCast(@alignCast(ptr));
+        const cid = stores.hash(key, data);
+        try self.put(cid, data);
+        return cid;
+    }
+
+    fn existsFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
+        const self: *Mem = @ptrCast(@alignCast(ptr));
+        return self.exists(io, cids);
+    }
+
+    fn deleteFn(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!void {
+        const self: *Mem = @ptrCast(@alignCast(ptr));
+        return self.delete(io, cids);
     }
 };

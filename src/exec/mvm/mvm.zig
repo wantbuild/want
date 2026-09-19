@@ -8,7 +8,7 @@ const mvm = @import("mvm");
 
 const identity_cid = blk: {
     @setEvalBranchQuota(2_000_000);
-    break :blk stores.hash("mvm.identity");
+    break :blk stores.hash(0, "mvm.identity");
 };
 
 /// NSEntry maps a symbol in a namespace to its value.
@@ -172,8 +172,11 @@ fn sameType(a: myc.AnyType, b: myc.AnyType) bool {
 fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.AnyType, anyprog: myc.AnyProg) !myc.AnyValue {
     const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{ .in = in_at, .out = out_at });
     const PT = myc.Proc(anyopaque, anyopaque);
-    const ref = try myc.post(PT, io, wo, PT{ .prog = anyprog });
-    return .{ ._type = proc_at, .ref = .{ .cid = ref.cid } };
+    const val = PT{ .prog = anyprog };
+    // The value blob is keyed by the cid of posting the value's type
+    // descriptor (values.storeKey), matching the erased sync's recovery.
+    const cid = try wo.post(io, proc_at.ref.cid, std.mem.asBytes(&val)[0 .. myc.ANY_PROG_BITS / 8]);
+    return .{ ._type = proc_at, .ref = .{ .cid = cid } };
 }
 
 /// interactFn is the IOHandler callback built from a JobCtx + System. The sys
@@ -282,7 +285,7 @@ test "mvm.apply Task marshals and unmarshals" {
     // posted (empty) value blob — no zero CIDs.
     const prog_data: myc.AnyValue = .{
         ._type = try myc.AnyType.initDyn(std.testing.io, store.wo(), .{ .opaque_ = .{} }),
-        .ref = .{ .cid = try store.wo().post(std.testing.io, &.{}) },
+        .ref = .{ .cid = try store.wo().post(std.testing.io, 0, &.{}) },
     };
     const prog = try builder.flush(std.testing.io, store.wo(), prog_data);
     const in_av = try zigcelium.makeAnyValue(NS, std.testing.io, store.wo(), ns);

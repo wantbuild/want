@@ -16,7 +16,7 @@ export fn _start() void {
 
     // Exercise post
     const data = "test_data";
-    const cid = h.post(data) catch unreachable;
+    const cid = h.post(0, data) catch unreachable;
 
     // Exercise get
     var buf: [32]u8 = @splat(0);

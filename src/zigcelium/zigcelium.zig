@@ -491,8 +491,7 @@ fn sliceElem(comptime MT: type, blob: []const u8, i: usize) MT {
 /// canonical Mycelium `String` (a `List` of bytes) referring to it.
 fn marshalString(io: std.Io, wo: stores.WO, str: []const u8) !values.String {
     if (str.len > std.math.maxInt(u32)) return error.StringTooLong;
-    const cid = try wo.post(io, str);
-    return .{ .ref = .{ .cid = cid }, .len = @intCast(str.len) };
+    return myc.String.init(io, wo, str);
 }
 
 /// marshalListCtx marshals each element of `xs` via `marshalCtx` and
@@ -555,9 +554,10 @@ pub fn deriveAnyType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.A
             });
         },
         .void => {
-            const P0 = myc.ProductType(0);
-            const v: P0 = .{ .fields = myc.Array(myc.AnyType, 0).init([0]myc.AnyType{}) };
-            return myc.AnyType.init(P0, io, wo, v);
+            // Route through dyn.Type.post so the empty-product descriptor
+            // salts the same way the spore compile's void typing does
+            // (values.post's storeKey would key this ref-less type with 0).
+            return myc.AnyType.initDyn(io, wo, .{ .product = &.{} });
         },
         .array => |a| {
             const elem_at = try deriveAnyType(a.child, io, wo);
@@ -571,7 +571,7 @@ pub fn deriveAnyType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.A
             const Desc = if (p.size == .slice) myc.ListType else myc.RefType;
             return myc.AnyType.init(Desc, io, wo, .{ .elem = elem_at });
         },
-        .@"opaque" => return .{ .ref = .{ .cid = try wo.post(io, &.{}) }, .type2 = myc.Type2.Opaque },
+        .@"opaque" => return .{ .ref = .{ .cid = try wo.post(io, 0, &.{}) }, .type2 = myc.Type2.Opaque },
         .@"struct", .@"union" => {
             if (comptime myc.isValue(T)) return deriveValueType(T, io, wo);
             @compileError("deriveAnyType: unsupported type " ++ @typeName(T) ++ "; pass the marshaled type, e.g. typeOfMarshal(T)");
@@ -646,8 +646,14 @@ fn deriveSumProduct(comptime Desc: type, comptime fields: []const type, io: std.
     inline for (fields, 0..) |f, i| {
         children[i] = try deriveAnyType(f, io, wo);
     }
-    const v: Desc = .{ .fields = myc.Array(myc.AnyType, n).init(children) };
-    return myc.AnyType.init(Desc, io, wo, v);
+    // Post through the dyn path so the payload's salt matches dyn.Type.post
+    // (the Type(n) descriptor types hold children in packed slots, which
+    // storeKey cannot see refs through).
+    const dt: myc.DynType = if (Desc == myc.SumType(n))
+        .{ .sum = children[0..] }
+    else
+        .{ .product = children[0..] };
+    return myc.AnyType.initDyn(io, wo, dt);
 }
 
 // ---------------------------------------------------------------------------

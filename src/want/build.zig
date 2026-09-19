@@ -131,7 +131,7 @@ pub const Module = struct {
 
 // Work is something to compute.
 pub const Work = union(enum) {
-    fs: myc.Proc(myccanon.NS, wantfs.Root),
+    fs: myc.Proc(myccanon.NS, wantfs.MRoot),
 };
 
 /// Target is something we are trying to build.

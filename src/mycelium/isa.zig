@@ -683,7 +683,9 @@ pub const Builder = struct {
         const buf = try self.arena.allocator().alloc(u8, total);
         @memcpy(buf[0..av_size], std.mem.asBytes(&prog_data)[0..av_size]);
         @memcpy(buf[av_size..total], std.mem.sliceAsBytes(self.buf[0..n]));
-        const ref_cid = try s.post(io, buf);
+        const values = @import("values.zig");
+        const sk = try values.AnyProg.progStoreKey(@intCast(n), io, s);
+        const ref_cid = try s.post(io, sk, buf);
         return myc.AnyProg{
             .ref = .{ .cid = ref_cid },
             .len = @intCast(n),

@@ -28,6 +28,7 @@ pub fn Array(comptime T: type, n: comptime_int) type {
 
         pub const elem = T;
         pub const len: u32 = n;
+        pub const hasRefs: bool = elem.hasRefs;
 
         /// mtype computes the mycelium type
         pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
@@ -75,6 +76,7 @@ pub fn Ref(comptime T: type) type {
         cid: u256,
 
         pub const elem = T;
+        pub const is_ref = true;
 
         pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .ref = types.Ref{ .elem = try anyTypeOf(T, io, s) } };
@@ -87,7 +89,7 @@ pub fn Ref(comptime T: type) type {
         pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
             const val = try load(elem, io, src, self);
             try sync_value(elem, io, alloc, src, dst, val);
-            try stores.copy(io, src, dst, self.cid);
+            try stores.copy(io, alloc, src, dst, self.cid, try storeKey(elem, io, dst));
         }
 
         pub fn isValue() isValuePrivate {
@@ -290,7 +292,20 @@ pub fn List(comptime T: type) type {
                     }
                 }
             }
-            const cid = try wo.post(io, buf.items);
+            // The data blob is an Array(T, len) value: it is keyed by the cid
+            // of posting that type when the elements carry refs, else 0.
+            // REFS-POSSIBLE: hasRefs(T) is a structural field scan; a
+            // packed-slot element type (e.g. values.Array(Ref(u32), n))
+            // hides its Refs inside an integer field, so such a list would
+            // post ref-containing data under the 0 salt.
+            const sk: stores.CID = if (hasRefs(T)) blk: {
+                const at = try AnyType.init(types.Array, io, wo, .{
+                    .elem = try anyTypeOf(T, io, wo),
+                    .len = @intCast(items.len),
+                });
+                break :blk at.ref.cid;
+            } else 0;
+            const cid = try wo.post(io, sk, buf.items);
             return .{ .ref = .{ .cid = cid }, .len = @intCast(items.len) };
         }
 
@@ -377,6 +392,17 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
     len: u31,
     has_data: bool,
 
+    /// progStoreKey returns the salt for a prog blob. A prog with data is a
+    /// Product(AnyValue, Array[u32, n]) value, keyed by the cid of posting
+    /// that type; a data-less prog blob is keyed by 0.
+    pub fn progStoreKey(n: u32, io: std.Io, s: stores.WO) anyerror!stores.CID {
+        const u32_at = try anyTypeOf(u32, io, s);
+        const arr_at = try AnyType.init(types.Array, io, s, .{ .elem = u32_at, .len = n });
+        var ats = [_]AnyType{ try anyTypeOf(AnyValue, io, s), arr_at };
+        const at = try AnyType.initDyn(io, s, .{ .product = ats[0..] });
+        return at.ref.cid;
+    }
+
     pub fn init(io: std.Io, wo: stores.WO, data: AnyValue, nodes: []const isa.I) !AnyProg {
         const av_size = @bitSizeOf(AnyValue) / 8;
         const total = av_size + nodes.len * @sizeOf(u32);
@@ -387,7 +413,8 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
             @memcpy(buf[av_size + k * @sizeOf(u32) ..][0..@sizeOf(u32)], std.mem.asBytes(&c));
         }
 
-        const ref_cid = try wo.post(io, buf[0..total]);
+        const store_key = try progStoreKey(@intCast(nodes.len), io, wo);
+        const ref_cid = try wo.post(io, store_key, buf[0..total]);
 
         return .{
             .ref = .{ .cid = ref_cid },
@@ -414,7 +441,10 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
             @memcpy(asBytes(AnyValue, &av), &av_bytes);
             try av.sync(io, alloc, src, dst);
         }
-        try stores.copy(io, src, dst, self.ref.cid);
+        // The prog blob is keyed by the cid of posting its Product type when
+        // it has data, else 0.
+        const sk: stores.CID = if (self.has_data) try progStoreKey(self.len, io, dst) else 0;
+        try stores.copy(io, alloc, src, dst, self.ref.cid, sk);
     }
 
     pub fn isValue() isValuePrivate {
@@ -456,7 +486,25 @@ pub const AnyType = packed struct {
         var x = try dyn.ManType.init(io, alloc, src, self);
         defer x.deinit();
         try x.sync(io, alloc, src, dst);
-        try stores.copy(io, src, dst, self.ref.cid);
+        // The payload's salt is the one its poster used (see dyn.Type.post):
+        // the cid of the Type2 tag blob for kinds whose descriptor payload
+        // types carry refs, the Type(n)-dependent cid for sums/products, and
+        // 0 for kinds whose payload types are ref-less (bit, type2, any_*,
+        // opaque).
+        const sk: stores.CID = switch (x.x) {
+            .sum => |elems| stores.hash(0, std.mem.asBytes(&types.Type2.Sum(@intCast(elems.len)))),
+            .product => |elems| stores.hash(0, std.mem.asBytes(&types.Type2.Product(@intCast(elems.len)))),
+            .array => stores.hash(0, std.mem.asBytes(&types.Type2.Array)),
+            .ref => stores.hash(0, std.mem.asBytes(&types.Type2.Ref)),
+            .list => stores.hash(0, std.mem.asBytes(&types.Type2.List)),
+            .lazy => stores.hash(0, std.mem.asBytes(&types.Type2.Lazy)),
+            .proc => stores.hash(0, std.mem.asBytes(&types.Type2.Proc)),
+            .tree => stores.hash(0, std.mem.asBytes(&types.Type2.Tree)),
+            .port => stores.hash(0, std.mem.asBytes(&types.Type2.Port)),
+            .distinct => stores.hash(0, std.mem.asBytes(&types.Type2.Distinct)),
+            else => 0,
+        };
+        try stores.copy(io, alloc, src, dst, self.ref.cid, sk);
     }
 
     // isSelf returns true if this type is a self reference.
@@ -492,7 +540,10 @@ pub const AnyValue = packed struct {
         var val = try dyn.ManValue.init(io, alloc, src, self);
         defer val.deinit();
         try val.sync(io, alloc, src, dst);
-        try stores.copy(io, src, dst, self.ref.cid);
+        // The value blob is keyed by the cid of posting its type when the
+        // value contains refs, else 0.
+        const sk: stores.CID = if (try val.x.mtype.containsRefs(io, alloc, src)) self._type.ref.cid else 0;
+        try stores.copy(io, alloc, src, dst, self.ref.cid, sk);
     }
 
     pub fn isValue() isValuePrivate {
@@ -526,10 +577,12 @@ fn assertBitSize(comptime T: type, comptime bits: comptime_int) void {
 // used for structs and unions which are already mycelium values.
 pub const isValuePrivate = struct {};
 
+const Type2 = @import("type2.zig").Type2;
 /// isValue returns true if this zig type was created by
 /// one of the functions in this file.
 pub inline fn isValue(T: type) bool {
-    if (T == anyopaque or T == Opaque) return true;
+    if (T == Type2) return true;
+    if (T == Opaque) return true;
     return switch (@typeInfo(T)) {
         .int => true,
         .array => |arr| isValue(arr.child),
@@ -606,14 +659,34 @@ fn divCeil(x: comptime_int, q: comptime_int) comptime_int {
     return ret;
 }
 
+/// storeKey computes the CID used for the keyed hash.
+/// for types which do not contain refs, the storeKey is 0.
+/// for types that do contain refs, the storeKey is the Ref from posting that type as a value.
+fn storeKey(T: type, io: std.Io, wo: stores.WO) anyerror!stores.CID {
+    checkIsValue(T);
+    // REFS-POSSIBLE: hasRefs is a structural field scan; packed-slot types
+    // (e.g. values.Array(Ref(u32), n)) hide Refs inside an integer field and
+    // would be keyed 0 here despite containing Refs.
+    if (!hasRefs(T)) return 0;
+    const mt: dyn.Type = try dynTypeOf(T, io, wo);
+    const at = try mt.toAnyType(io, wo);
+    return at.ref.cid;
+}
+
 // post writes a mycelium Value to the store. Content-addressing (CIDs)
 // is deterministic because mycelium value types are packed (no padding)
 // and the high bits of the final byte are masked off by asBytes.
 pub fn post(T: type, io: std.Io, s: stores.WO, x: T) !Ref(T) {
     if (!isValue(T)) return error.NotAMyceliumValue;
     var x2 = x;
-    const cid = try s.post(io, @as([]u8, asBytes(T, &x2)));
+    const sk = try storeKey(T, io, s);
+    const cid = try s.post(io, sk, @as([]u8, asBytes(T, &x2)));
     return Ref(T){ .cid = cid };
+}
+
+pub fn postCID(T: type, io: std.Io, s: stores.WO, x: T) !CID {
+    const ref = try post(T, io, s, x);
+    return ref.cid;
 }
 
 // load retrieves a mycelium Value from the store.
@@ -797,4 +870,34 @@ fn childTypesOf(comptime T: type) []const type {
         },
         else => &.{},
     };
+}
+
+/// hasRefs returns true if the zig type T has Refs in it.
+fn hasRefs(comptime T: type) bool {
+    if (T == Type2) return false;
+    const tinfo = @typeInfo(T);
+    switch (tinfo) {
+        .pointer => |x| {
+            if (hasRefs(x.child)) return true;
+        },
+        .optional => |x| {
+            if (hasRefs(x.child)) return true;
+        },
+        .array => |x| {
+            if (hasRefs(x.child)) return true;
+        },
+        .@"union" => |x| {
+            inline for (x.field_types) |ft| {
+                if (hasRefs(ft)) return true;
+            }
+        },
+        .@"struct" => |x| {
+            if (@hasDecl(T, "is_ref") and T.is_ref) return true;
+            inline for (x.field_types) |ft| {
+                if (hasRefs(ft)) return true;
+            }
+        },
+        else => {},
+    }
+    return false;
 }

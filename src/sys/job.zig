@@ -499,7 +499,11 @@ pub const JobCtx = struct {
     }
 
     pub fn post(self: *JobCtx, data: []const u8) !stores.CID {
-        return try self.store.post(self.io, data);
+        // REFS-POSSIBLE: callers post guest-controlled raw bytes
+        // (exec/wasm/syscall.zig hostPost) that can contain Refs; only the
+        // op_name caller provably posts ref-less String data, so the 0 salt
+        // cannot be proven correct for every caller.
+        return try self.store.post(self.io, 0, data);
     }
 
     pub fn get(self: *JobCtx, cid: stores.CID, buf: []u8) !u32 {

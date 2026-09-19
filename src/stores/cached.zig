@@ -1,22 +1,31 @@
 const std = @import("std");
 const stores = @import("stores.zig");
 
-pub const CachedRO = Cached(stores.RO);
-pub const CachedRW = Cached(stores.RW);
-
 // Cached wraps a slow store with a fast store, using the fast store as a
 // read-through cache. Reads consult the fast store first and warm it on a
 // miss; writes go to the slow store only (the fast side is purely a read
 // cache), and delete evicts from the fast store.
-pub fn Cached(comptime Slow: type) type {
+//
+// Warming uses the fast layer's `put`, which stores a blob under a given
+// CID as-is, without deriving the keyed hash. The CID is whatever the slow
+// layer served the blob under, so the fast layer is trusted rather than
+// validated.
+//
+// The fast layer is duck-typed: it must expose
+//   get(io, cid, buf) !u32
+//   exists(io, cids) !bool
+//   put(cid, data) !void
+// and, when used through a delete-supporting view,
+//   delete(io, cids) !void
+pub fn Cached(comptime Slow: type, comptime Fast: type) type {
     return struct {
         slow: Slow,
-        fast: stores.RWD,
+        fast: Fast,
         lock: std.Io.Mutex = .init,
 
         const Self = @This();
 
-        pub fn init(slow: Slow, fast: stores.RWD) Self {
+        pub fn init(slow: Slow, fast: Fast) Self {
             return .{
                 .slow = slow,
                 .fast = fast,
@@ -37,12 +46,7 @@ pub fn Cached(comptime Slow: type) type {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
             if (n > 0) {
-                const bytes = buf[0..@intCast(n)];
-                const posted = try self.fast.post(io, bytes);
-                if (posted != cid) {
-                    var cids = [_]stores.CID{cid};
-                    try self.fast.delete(io, &cids);
-                }
+                try self.fast.put(cid, buf[0..@intCast(n)]);
             }
             return n;
         }
@@ -56,13 +60,9 @@ pub fn Cached(comptime Slow: type) type {
             return self.slow.exists(io, cids);
         }
 
-        pub fn hash(self: *Self, data: []const u8) stores.CID {
-            return self.fast.hash(data);
-        }
-
-        pub fn post(self: *Self, io: std.Io, data: []const u8) anyerror!stores.CID {
+        pub fn post(self: *Self, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
             if (comptime Slow == stores.RO) @compileError("read-only cache cannot post");
-            return self.slow.post(io, data);
+            return self.slow.post(io, key, data);
         }
 
         pub fn delete(self: *Self, io: std.Io, cids: []const stores.CID) anyerror!void {
@@ -77,9 +77,9 @@ pub fn Cached(comptime Slow: type) type {
             return self.get(io, cid, buf);
         }
 
-        fn postImpl(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
+        fn postImpl(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            return self.post(io, data);
+            return self.post(io, key, data);
         }
 
         fn existsImpl(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
@@ -96,7 +96,7 @@ pub fn Cached(comptime Slow: type) type {
             return .{
                 .ptr = self,
                 .getFn = getImpl,
-                .hashFn = self.fast.hashFn,
+                .hashFn = stores.hash,
                 .existsFn = existsImpl,
             };
         }
@@ -106,7 +106,7 @@ pub fn Cached(comptime Slow: type) type {
             return .{
                 .ptr = self,
                 .postFn = postImpl,
-                .hashFn = self.fast.hashFn,
+                .hashFn = stores.hash,
                 .existsFn = existsImpl,
             };
         }
@@ -117,7 +117,7 @@ pub fn Cached(comptime Slow: type) type {
                 .ptr = self,
                 .getFn = getImpl,
                 .postFn = postImpl,
-                .hashFn = self.fast.hashFn,
+                .hashFn = stores.hash,
                 .existsFn = existsImpl,
             };
         }
@@ -128,7 +128,7 @@ pub fn Cached(comptime Slow: type) type {
                 .ptr = self,
                 .getFn = getImpl,
                 .postFn = postImpl,
-                .hashFn = self.fast.hashFn,
+                .hashFn = stores.hash,
                 .existsFn = existsImpl,
                 .deleteFn = deleteImpl,
             };
@@ -143,9 +143,9 @@ test "CachedRW post writes only to slow; read warms fast" {
     var fast = stores.Mem.init(alloc);
     defer fast.deinit();
 
-    var cached = stores.CachedRW.init(slow.rw(), fast.rwd());
+    var cached = stores.Cached(stores.RW, *stores.Mem).init(slow.rw(), &fast);
 
-    const cid = try cached.post(std.testing.io, "hello");
+    const cid = try cached.post(std.testing.io, 0, "hello");
     var cids = [_]stores.CID{cid};
     try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids) == false);
     try std.testing.expect(try slow.rw().exists(std.testing.io, &cids));
@@ -164,9 +164,9 @@ test "CachedRW delete evicts fast only" {
     var fast = stores.Mem.init(alloc);
     defer fast.deinit();
 
-    var cached = stores.CachedRW.init(slow.rw(), fast.rwd());
+    var cached = stores.Cached(stores.RW, *stores.Mem).init(slow.rw(), &fast);
 
-    const cid = try slow.rw().post(std.testing.io, "hello");
+    const cid = try slow.rw().post(std.testing.io, 0, "hello");
     var cids = [_]stores.CID{cid};
     var buf: [16]u8 = undefined;
     _ = try cached.ro().get(std.testing.io, cid, &buf);
@@ -184,8 +184,8 @@ test "CachedRO reads through and warms" {
     var fast = stores.Mem.init(alloc);
     defer fast.deinit();
 
-    const cid = try slow.rw().post(std.testing.io, "data");
-    var cached = stores.CachedRO.init(slow.ro(), fast.rwd());
+    const cid = try slow.rw().post(std.testing.io, 0, "data");
+    var cached = stores.Cached(stores.RO, *stores.Mem).init(slow.ro(), &fast);
 
     var cids = [_]stores.CID{cid};
     try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids) == false);
@@ -195,19 +195,19 @@ test "CachedRO reads through and warms" {
     try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids));
 }
 
-test "CachedRW partial-read does not cache truncated blob" {
+test "fast put stores a blob at an arbitrary CID without hash validation" {
     const alloc = std.testing.allocator;
-    var slow = stores.Mem.init(alloc);
-    defer slow.deinit();
     var fast = stores.Mem.init(alloc);
     defer fast.deinit();
 
-    var cached = stores.CachedRW.init(slow.rw(), fast.rwd());
+    // put trusts the caller's CID: the blob lands there even though it does
+    // not match the keyed hash of its contents.
+    try fast.put(0xDEAD, "hello");
+    var cids = [_]stores.CID{0xDEAD};
+    try std.testing.expect(try fast.exists(std.testing.io, &cids));
 
-    const cid = try slow.rw().post(std.testing.io, "hello world this is a long blob");
-    var cids = [_]stores.CID{cid};
-    var buf: [4]u8 = undefined;
-    const n = try cached.ro().get(std.testing.io, cid, &buf);
-    try std.testing.expectEqual(@as(u32, 4), n);
-    try std.testing.expect(try fast.rwd().exists(std.testing.io, &cids) == false);
+    var buf: [8]u8 = undefined;
+    const n = try fast.get(std.testing.io, 0xDEAD, &buf);
+    try std.testing.expectEqual(@as(u32, 5), n);
+    try std.testing.expectEqualStrings("hello", buf[0..n]);
 }

@@ -157,7 +157,7 @@ pub const Harness = struct {
         const out_ptr: [*]u8 = @ptrCast(&out);
         const err = sys_inspect(job_id, out_ptr);
         if (err != 0) return error.SyscallFailed;
-        return @enumFromInt(out);
+        return @fromBackingInt(@intCast(out));
     }
 
     pub fn isDone(self: *Harness, job_id: JobID) !bool {
@@ -194,8 +194,9 @@ pub const Harness = struct {
         }
     }
 
-    pub fn post(self: *Harness, data: []const u8) !CID {
+    pub fn post(self: *Harness, key: stores.CID, data: []const u8) !CID {
         _ = self;
+        _ = key; // TODO: need to send key over syscall.
         var cid: CID = undefined;
         const out_cid_ptr: [*]u8 = @ptrCast(std.mem.asBytes(&cid));
         const err = sys_post(data.ptr, @intCast(data.len), out_cid_ptr);
@@ -243,10 +244,10 @@ fn storeGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u3
     return self.get(cid, buf);
 }
 
-fn storePost(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
+fn storePost(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
     _ = io;
     const self: *Harness = @ptrCast(@alignCast(ptr));
-    return self.post(data);
+    return self.post(key, data);
 }
 
 fn storeExists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

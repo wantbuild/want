@@ -954,7 +954,11 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
             .CID => |cid| {
                 // A 256-bit constant: the value's blob is the cid's bytes.
                 const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
-                const blob_cid = try wo.post(io, std.mem.asBytes(&c));
+                // REFS-POSSIBLE: when the constant is typed as a Ref (the
+                // non-B256 branch below), these 32 bytes ARE the Ref's
+                // value, so the blob contains a Ref and the 0 salt is not
+                // provably correct; the Array[Bit,256] branch is ref-less.
+                const blob_cid = try wo.post(io, 0, std.mem.asBytes(&c));
                 const at = try anyTypeFor(io, wo, ty);
                 return myc.AnyValue{ .ref = .{ .cid = blob_cid }, ._type = at };
             },
@@ -974,7 +978,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                 var tmp: [8]u8 = undefined;
                 std.mem.writeInt(u64, &tmp, v, .little);
                 codegen.writeBitsConcat(buf, 0, size, tmp[0..]);
-                const blob_cid = try wo.post(io, buf);
+                const blob_cid = try wo.post(io, 0, buf);
                 return myc.AnyValue{ .ref = .{ .cid = blob_cid }, ._type = at };
             },
             .Array => |items| {
@@ -1037,7 +1041,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
             .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
             .CID => |cid| blk: {
                 const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
-                break :blk zmyc.makeAnyValueCtx(zctx, myc.Ref(anyopaque), io, myc.Ref(anyopaque){ .cid = c });
+                break :blk zmyc.makeAnyValueCtx(zctx, myc.Ref(myc.Opaque), io, myc.Ref(myc.Opaque){ .cid = c });
             },
             else => error.UnsupportedExpr,
         };

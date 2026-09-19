@@ -118,7 +118,7 @@ fn typeValue(r: *Runner, comptime T: type) !myc.AnyValue {
 /// type descriptor and value blob are posted, so no zero CIDs exist.
 fn emptyAv(wo: stores.WO) !myc.AnyValue {
     const at = try myc.AnyType.initDyn(std.testing.io, wo, .{ .opaque_ = .{} });
-    const cid = try wo.post(std.testing.io, &.{});
+    const cid = try wo.post(std.testing.io, 0, &.{});
     return .{ ._type = at, .ref = .{ .cid = cid } };
 }
 
@@ -180,7 +180,7 @@ fn testEvalIdentity() !void {
     const prog = try builder.flush(std.testing.io, mem.rw().wo(), data);
 
     const proc: myc.Proc(myc.AnyValue, myc.AnyValue) = .{ .prog = prog };
-    const args_cid = try mem.rw().wo().post(std.testing.io, "identity-data");
+    const args_cid = try mem.rw().wo().post(std.testing.io, 0, "identity-data");
     const args: myc.AnyValue = .{ ._type = (try emptyAv(mem.rw().wo()))._type, .ref = .{ .cid = args_cid } };
 
     const result = try root.doApply(myc.AnyValue, myc.AnyValue, std.testing.io, allocator, ro, wo, proc, args);
@@ -880,7 +880,7 @@ fn testInteract() !void {
     const result = try r.apply(myc.AnyValue, u8, prog, empty_av);
     // The handler saw the port token and the value (5), and returned 6.
     try std.testing.expectEqual(@as(u256, 0xABCD), handler.port.token);
-    const want_cid = try r.mem.wo().post(std.testing.io, &[_]u8{5});
+    const want_cid = try r.mem.wo().post(std.testing.io, 0, &[_]u8{5});
     try std.testing.expectEqual(want_cid, handler.value.ref.cid);
     try expectValue(&r, result, u8, @as(u8, 6));
 }
@@ -908,19 +908,15 @@ fn testProc() !void {
     const result = try r.apply(myc.AnyProg, myc.AnyValue, prog, inner_prog);
 
     // Build the expected Proc(u8,u8) value by hand: type = Proc descriptor of
-    // (u8, u8); data = the AnyProg bytes.
+    // (u8, u8), posted through the mycelium path; data = the AnyProg bytes
+    // keyed by the type's cid (values.storeKey).
     const wo = r.mem.wo();
     const u8_ty = (try myc.AnyValue.init(u8, std.testing.io, wo, @as(u8, 0)))._type;
-    const AT = @bitSizeOf(myc.AnyType) / 8;
-    const a = std.mem.asBytes(&u8_ty)[0..AT];
-    var desc: [2 * AT]u8 = undefined;
-    @memcpy(desc[0..AT], a);
-    @memcpy(desc[AT..], a);
-    const desc_ref = try wo.post(std.testing.io, desc[0..]);
-    const data_ref = (try myc.post(myc.AnyProg, std.testing.io, wo, inner_prog)).cid;
+    const proc_at = try myc.AnyType.init(myc.ProcType, std.testing.io, wo, .{ .in = u8_ty, .out = u8_ty });
+    const data_ref = try wo.post(std.testing.io, proc_at.ref.cid, std.mem.asBytes(&inner_prog)[0 .. myc.ANY_PROG_BITS / 8]);
 
     try std.testing.expectEqual(myc.Type2.Proc.code, result._type.type2.code);
-    try std.testing.expectEqual(desc_ref, result._type.ref.cid);
+    try std.testing.expectEqual(proc_at.ref.cid, result._type.ref.cid);
     try std.testing.expectEqual(data_ref, result.ref.cid);
 }
 

@@ -293,7 +293,7 @@ test "assertType returns marshalable types unchanged" {
 
 const WantValue = union(enum(u16)) {
     info: struct { mode: u32 },
-    extent: struct { ref: mycelium.Ref(anyopaque), len: u32 },
+    extent: struct { ref: mycelium.Ref(mycelium.Opaque), len: u32 },
 };
 
 test "union with ref field roundtrip" {

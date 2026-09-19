@@ -2216,10 +2216,21 @@ fn nsMaybeType(r: *Runner) !myc.AnyType {
 
 /// nsMaybeWant rebuilds the compiled Maybe value+descriptor pair for an
 /// expectation: the base Sum (nothing = case 0, just = case 1) bytes under
-/// the Distinct descriptor.
+/// the Distinct descriptor, keyed by the Distinct's own type cid
+/// (values.storeKey) — the salt the erased cell's readers derive.
 fn nsMaybeWant(r: *Runner, comptime P: type, comptime active: usize, payload: P) !myc.AnyValue {
     const Base = myc.Sum(&.{ myc.Unit, myc.AnyValue });
-    const cid = (try myc.post(Base, r.io(), r.wo(), Base.init(P, active, payload))).cid;
+    const sk = (try nsMaybeType(r)).ref.cid;
+    const nbytes = (@bitSizeOf(Base) + 7) / 8;
+    var buf: [nbytes]u8 = @splat(0);
+    const src = std.mem.asBytes(&Base.init(P, active, payload));
+    @memcpy(buf[0..@min(src.len, nbytes)], src[0..@min(src.len, nbytes)]);
+    // Mask the trailing padding bits (beyond the Sum's bit size) that the
+    // struct's memory representation carries but the VM's bit-packed bytes
+    // do not.
+    const rem = @bitSizeOf(Base) % 8;
+    if (rem != 0) buf[nbytes - 1] &= @as(u8, (1 << @intCast(rem)) - 1);
+    const cid = try r.wo().post(r.io(), sk, buf[0..nbytes]);
     return .{ ._type = try nsMaybeType(r), .ref = .{ .cid = cid } };
 }
 

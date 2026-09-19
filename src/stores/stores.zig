@@ -10,18 +10,17 @@ pub const MAX_BLOB_SIZE = 1 << 22;
 /// store on this error only; any other error is surfaced to the caller.
 pub const BlobNotFound = error.BlobNotFound;
 
-pub fn hash(data: []const u8) CID {
+pub fn hash(salt: CID, data: []const u8) CID {
     @setEvalBranchQuota(1_000_000);
-    const salt: [32]u8 = @splat(0);
     var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(data, &digest, .{ .key = salt });
+    std.crypto.hash.Blake3.hash(data, &digest, .{ .key = @bitCast(salt) });
     return @bitCast(digest);
 }
 
-pub const HashFn = *const fn (data: []const u8) CID;
+pub const HashFn = *const fn (salt: CID, data: []const u8) CID;
 pub const GetFn = *const fn (ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32;
 pub const ExistsFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool;
-pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, buf: []const u8) anyerror!CID;
+pub const PostFn = *const fn (ptr: *anyopaque, io: std.Io, key: CID, buf: []const u8) anyerror!CID;
 pub const DeleteFn = *const fn (ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!void;
 
 pub const RO = struct {
@@ -37,8 +36,8 @@ pub const RO = struct {
         return self.getFn(self.ptr, io, cid, buf);
     }
 
-    pub fn hash(self: RO, data: []const u8) CID {
-        return self.hashFn(data);
+    pub fn hash(self: RO, key: CID, data: []const u8) CID {
+        return self.hashFn(key, data);
     }
 
     pub fn exists(self: RO, io: std.Io, cids: []const CID) !bool {
@@ -53,16 +52,16 @@ pub const RW = struct {
     hashFn: HashFn,
     existsFn: ExistsFn,
 
-    pub fn post(self: RW, io: std.Io, data: []const u8) !CID {
-        return self.postFn(self.ptr, io, data);
+    pub fn post(self: RW, io: std.Io, key: CID, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, key, data);
     }
 
     pub fn get(self: RW, io: std.Io, cid: CID, buf: []u8) !u32 {
         return self.getFn(self.ptr, io, cid, buf);
     }
 
-    pub fn hash(self: RW, data: []const u8) CID {
-        return self.hashFn(data);
+    pub fn hash(self: RO, key: CID, data: []const u8) CID {
+        return self.hashFn(key, data);
     }
 
     pub fn exists(self: RW, io: std.Io, cids: []const CID) !bool {
@@ -94,12 +93,12 @@ pub const WO = struct {
     hashFn: HashFn,
     existsFn: ExistsFn,
 
-    pub fn post(self: WO, io: std.Io, data: []const u8) !CID {
-        return self.postFn(self.ptr, io, data);
+    pub fn post(self: WO, io: std.Io, key: CID, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, key, data);
     }
 
-    pub fn hash(self: WO, data: []const u8) CID {
-        return self.hashFn(data);
+    pub fn hash(self: WO, key: CID, data: []const u8) CID {
+        return self.hashFn(key, data);
     }
 
     pub fn exists(self: WO, io: std.Io, cids: []const CID) anyerror!bool {
@@ -133,12 +132,12 @@ pub const RWD = struct {
         return self.getFn(self.ptr, io, cid, buf);
     }
 
-    pub fn post(self: RWD, io: std.Io, data: []const u8) !CID {
-        return self.postFn(self.ptr, io, data);
+    pub fn post(self: RWD, io: std.Io, key: CID, data: []const u8) !CID {
+        return self.postFn(self.ptr, io, key, data);
     }
 
-    pub fn hash(self: RWD, data: []const u8) CID {
-        return self.hashFn(data);
+    pub fn hash(self: RO, key: CID, data: []const u8) CID {
+        return self.hashFn(key, data);
     }
 
     pub fn exists(self: RWD, io: std.Io, cids: []const CID) !bool {
@@ -169,18 +168,24 @@ pub const RWD = struct {
 };
 
 // copy copies a single blob from ro to wo.
-pub fn copy(io: std.Io, ro: RO, wo: WO, cid: CID) anyerror!void {
+// copy uses a for scratch memory during the call
+pub fn copy(io: std.Io, a: std.mem.Allocator, src: RO, dst: WO, cid: CID, key: CID) anyerror!void {
     var cids = [_]CID{cid};
-    if (!try wo.exists(io, &cids)) {
-        var buf: [MAX_BLOB_SIZE]u8 = undefined;
-        const n = try ro.get(io, cid, &buf);
-        _ = try wo.post(io, buf[0..n]);
+    if (!try dst.exists(io, &cids)) {
+        // Heap-allocated so recursive sync descents do not stack-overflow on
+        // MAX_BLOB_SIZE frames.
+        const buf = try a.alloc(u8, MAX_BLOB_SIZE);
+        defer a.free(buf);
+        const n = try src.get(io, cid, buf);
+        const cid2 = try dst.post(io, key, buf[0..n]);
+        if (cid != cid2) {
+            return error.CIDChanged;
+        }
     }
 }
 
 pub const Mem = @import("mem.zig").Mem;
-pub const CachedRO = @import("cached.zig").CachedRO;
-pub const CachedRW = @import("cached.zig").CachedRW;
+pub const Cached = @import("cached.zig").Cached;
 
 // Null is a stateless, comptime-usable write-only store. `post` only computes
 // the content hash (discarding the data) and `exists` always reports the blob
@@ -195,10 +200,10 @@ pub const Null = struct {
         };
     }
 
-    fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!CID {
+    fn post(ptr: *anyopaque, io: std.Io, key: CID, data: []const u8) anyerror!CID {
         _ = ptr;
         _ = io;
-        return hash(data);
+        return hash(key, data);
     }
 
     fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
@@ -323,9 +328,9 @@ pub const OverlayRW = struct {
         return self.b.get(io, cid, buf);
     }
 
-    pub fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!CID {
+    pub fn post(ptr: *anyopaque, io: std.Io, key: CID, data: []const u8) anyerror!CID {
         const self: *OverlayRW = @ptrCast(@alignCast(ptr));
-        return self.a.post(io, data);
+        return self.a.post(io, key, data);
     }
 
     pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
@@ -344,19 +349,19 @@ test {
 test "Null wo is comptime-usable: post computes hash, exists is always true" {
     const wo = Null.wo();
 
-    const expected = comptime hash("hello");
-    const got = try wo.post(std.testing.io, "hello");
+    const expected = comptime hash(0, "hello");
+    const got = try wo.post(std.testing.io, 0, "hello");
     try std.testing.expectEqual(expected, got);
 
-    const cid = try wo.post(std.testing.io, "world");
+    const cid = try wo.post(std.testing.io, 0, "world");
     var cids = [_]CID{ cid, 0, std.math.maxInt(CID) };
     try std.testing.expect(try wo.exists(std.testing.io, &cids));
 
-    try std.testing.expectEqual(expected, wo.hash("hello"));
+    try std.testing.expectEqual(expected, wo.hash(0, "hello"));
 
     const ct = comptime blk: {
         const n = Null.wo();
-        const c = try n.post(std.testing.io, "hello");
+        const c = try n.post(std.testing.io, 0, "hello");
         var cs = [_]CID{ c, 0 };
         break :blk .{ c, try n.exists(std.testing.io, &cs) };
     };
@@ -400,7 +405,7 @@ test "multi-store views fall through on BlobNotFound and surface other errors" {
     const io = std.testing.io;
     var mem = Mem.init(std.testing.allocator);
     defer mem.deinit();
-    const cid = try mem.rw().post(io, "hello");
+    const cid = try mem.rw().post(io, 0, "hello");
     var buf: [8]u8 = undefined;
 
     // A miss in the first store falls through to the second.
@@ -431,7 +436,7 @@ test "OverlayRW writes to a, reads fall through to b" {
 
     // A blob that lives only in the fallback: exists is satisfied by b and
     // get reads it through.
-    const in_b = try b.rw().post(io, "fallback");
+    const in_b = try b.rw().post(io, 0, "fallback");
     var ov = OverlayRW{ .a = a.rw(), .b = b.ro() };
     var cids = [_]CID{in_b};
     try std.testing.expect(try ov.rw().exists(io, &cids));
@@ -441,7 +446,7 @@ test "OverlayRW writes to a, reads fall through to b" {
     try std.testing.expectEqualStrings("fallback", buf[0..n]);
 
     // Posts land in a, not b.
-    const posted = try ov.rw().post(io, "local");
+    const posted = try ov.rw().post(io, 0, "local");
     var pcids = [_]CID{posted};
     try std.testing.expect(try a.ro().exists(io, &pcids));
     try std.testing.expect(!try b.ro().exists(io, &pcids));

@@ -31,7 +31,7 @@ pub const PlanTask = struct {
 /// from the build context namespace (myccanon.NS) to a wantfs layer rooted at
 /// the repo base.
 pub const Work = union(enum) {
-    fs: myc.Proc(myccanon.NS, wantfs.Root),
+    fs: myc.Proc(myccanon.NS, wantfs.MRoot),
 };
 
 /// Target is one build target: the wire form of want.Target. dst is the
@@ -128,7 +128,7 @@ pub const Executor = struct {
             if (entry.key.end_at != 0) continue;
             try targets.append(.{
                 .dst = try alloc.dupe(u8, entry.key.path),
-                .src = .{ .fs = std.mem.zeroes(myc.Proc(myccanon.NS, wantfs.Root)) },
+                .src = .{ .fs = std.mem.zeroes(myc.Proc(myccanon.NS, wantfs.MRoot)) },
             });
         }
 

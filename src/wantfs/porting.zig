@@ -56,7 +56,7 @@ pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Root {
     while (true) {
         const n = try reader.readSliceShort(&buf);
         if (n == 0) break;
-        const cid = try dst.post(io, buf[0..n]);
+        const cid = try wantfs.postBytes(io, dst, buf[0..n]);
         end_at += n;
         byte_count += n;
         try entries.append(std.heap.page_allocator, .{
@@ -437,7 +437,7 @@ pub const Importer = struct {
     fn post(self: *Importer, io: std.Io, data: []const u8) !stores.CID {
         self.post_lock.lockUncancelable(io);
         defer self.post_lock.unlock(io);
-        return self.wo.post(io, data);
+        return wantfs.postBytes(io, self.wo, data);
     }
 
     /// cacheHit reports whether the cache holds an entry for `key` recorded

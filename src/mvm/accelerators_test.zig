@@ -231,6 +231,6 @@ const AV_BYTES = myc.ANY_VALUE_BYTES;
 /// type descriptor and value blob are posted, so no zero CIDs exist.
 fn emptyAv(wo: stores.WO) !myc.AnyValue {
     const at = try myc.AnyType.initDyn(std.testing.io, wo, .{ .opaque_ = .{} });
-    const cid = try wo.post(std.testing.io, &.{});
+    const cid = try wo.post(std.testing.io, 0, &.{});
     return .{ ._type = at, .ref = .{ .cid = cid } };
 }

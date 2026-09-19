@@ -246,7 +246,13 @@ pub fn structAnyType(io: std.Io, wo: stores.WO, comptime kind: enum { product, s
         const fb = std.mem.asBytes(&f);
         @memcpy(buf[i * anyTypeBytes ..][0..anyTypeBytes], fb[0..anyTypeBytes]);
     }
-    const cid = try wo.post(io, buf);
+    // The descriptor payload is keyed by the cid of posting its Type2 tag
+    // (see dyn.Type.post's sum/product path).
+    const sk = stores.hash(0, std.mem.asBytes(&switch (kind) {
+        .product => myc.Type2.Product(@intCast(n)),
+        .sum => myc.Type2.Sum(@intCast(n)),
+    }));
+    const cid = try wo.post(io, sk, buf);
     return .{
         .ref = .{ .cid = cid },
         .type2 = switch (kind) {
@@ -272,7 +278,9 @@ pub fn distinctAnyType(io: std.Io, wo: stores.WO, d: myc.DistinctType) !myc.AnyT
     const buf = try std.heap.page_allocator.alloc(u8, distinctTypeBytes);
     defer std.heap.page_allocator.free(buf);
     @memcpy(buf, std.mem.asBytes(&d)[0..distinctTypeBytes]);
-    const cid = try wo.post(io, buf);
+    // The descriptor payload is keyed by the cid of posting its Type2 tag.
+    const sk = stores.hash(0, std.mem.asBytes(&myc.Type2.Distinct));
+    const cid = try wo.post(io, sk, buf);
     return .{ .ref = .{ .cid = cid }, .type2 = myc.Type2.Distinct };
 }
 /// byteType returns the mycelium type of a Byte (Array[Bit, 8]).
@@ -292,8 +300,12 @@ pub fn byteType(io: std.Io, dst: stores.WO) !myc.DynType {
 pub fn makeProcValue(io: std.Io, wo: stores.WO, input_at: myc.AnyType, out_at: myc.AnyType, anyprog: myc.AnyProg, flag: u24) !myc.AnyValue {
     const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{ .in = input_at, .out = out_at });
     const PT = myc.Proc(anyopaque, anyopaque);
-    const ref = try myc.post(PT, io, wo, PT{ .prog = anyprog });
-    var v = myc.AnyValue{ .ref = .{ .cid = ref.cid }, ._type = proc_at };
+    const val = PT{ .prog = anyprog };
+    // The value blob is keyed by the cid of posting the value's type
+    // descriptor (values.storeKey); values.post(PT) would key by PT's own
+    // opaque-parameterized descriptor, which the erased sync cannot recover.
+    const cid = try wo.post(io, proc_at.ref.cid, std.mem.asBytes(&val)[0 .. myc.ANY_PROG_BITS / 8]);
+    var v = myc.AnyValue{ .ref = .{ .cid = cid }, ._type = proc_at };
     v._type.type2.data = flag;
     return v;
 }
@@ -528,7 +540,7 @@ pub const Gen = struct {
     fn craftExemplar(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.Builder.Node {
         // Bit's descriptor is empty; post the empty blob so type-closure
         // reads succeed for comptime-derived descriptors.
-        _ = try wo.post(io, &.{});
+        _ = try wo.post(io, 0, &.{});
         var ht = try myc.ManagedType.init(io, self.alloc, self.ro, at);
         defer ht.deinit();
         const bits = try ht.x.sizeOf(io, self.alloc, self.ro);
@@ -550,7 +562,7 @@ pub const Gen = struct {
         switch (ty) {
             .any_value => {
                 const unit_at = try anyTypeFor(io, wo, .{ .product = &.{} });
-                const empty = try wo.post(io, &.{});
+                const empty = try wo.post(io, 0, &.{});
                 const av = myc.AnyValue{ .ref = .{ .cid = empty }, ._type = unit_at };
                 writeBitsConcat(buf, bit_off, myc.ANY_VALUE_BITS, tightBytes(myc.AnyValue, &av));
             },
@@ -624,7 +636,13 @@ pub const Gen = struct {
             writeBitsConcat(value, bit_off, sizes[i], self.consts.items[i].bytes);
             bit_off += sizes[i];
         }
-        const cid = try wo.post(io, value);
+        // The DATA product is keyed by its own type descriptor (values.storeKey)
+        // when its constants carry refs, else 0 — matching the erased-cell
+        // sync's salt derivation for the value's type.
+        var dht = try myc.ManagedType.init(io, self.alloc, self.ro, prod_type);
+        defer dht.deinit();
+        const dsk: stores.CID = if (try dht.x.containsRefs(io, self.alloc, self.ro)) prod_type.ref.cid else 0;
+        const cid = try wo.post(io, dsk, value);
         return .{ .ref = .{ .cid = cid }, ._type = prod_type };
     }
 
@@ -632,7 +650,7 @@ pub const Gen = struct {
     /// store, copying slice-backed variants (product/sum field lists) into
     /// the compile allocator so the result outlives the loader's arena.
     pub fn loadDynType(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.DynType {
-        _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+        _ = try wo.post(io, 0, &.{}); // Bit's empty descriptor blob
         var ht = myc.ManagedType.init(io, self.alloc, self.ro, at) catch return error.CannotInfer;
         defer ht.deinit();
         // The loaded structure outlives the loader's arena; allocate from
@@ -654,8 +672,14 @@ pub const Gen = struct {
     /// buildListValue assembles a mycelium List from concatenated element
     /// bits: post the bits as one blob (a Ref to the packed element array),
     /// then craft a {ref, len} List value naming that blob.
-    pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.Builder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.Builder.Node {
-        const ref = try self.pb.postRef(bits);
+pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.Builder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.Builder.Node {
+    // Re-type the packed element bits as their Array[elem, len] shape before
+    // POSTing: the blob's salt derives from the posted value's own type
+    // (values.storeKey), and the sync reads list data as Array[elem, len].
+    const arr_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = elem_at, .len = @intCast(len) } });
+    const arr_exemplar = try self.craftExemplar(io, wo, arr_at);
+    const arr_node = try self.pb.craft(arr_exemplar, bits);
+    const ref = try self.pb.postRef(arr_node);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
         const ref_unit = try wrapCellAsUnit(io, wo, self, ref, .{ .ref = .{ .elem = elem_at } });
         const len_unit = try wrapCellAsUnit(io, wo, self, len_node, try bitWidthTy(io, wo, 32));
@@ -755,12 +779,12 @@ const AnalysisStore = struct {
         const self: *AnalysisStore = @ptrCast(@alignCast(ptr));
         return self.ro.get(io, cid, buf);
     }
-    fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
+    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
         const self: *AnalysisStore = @ptrCast(@alignCast(ptr));
-        return self.wo.post(io, data);
+        return self.wo.post(io, key, data);
     }
-    fn hash(data: []const u8) stores.CID {
-        return stores.hash(data);
+    fn hash(salt: stores.CID, data: []const u8) stores.CID {
+        return stores.hash(salt, data);
     }
     fn exists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {
         const self: *AnalysisStore = @ptrCast(@alignCast(ptr));
@@ -1406,7 +1430,7 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
     };
     // Load the inner leaf's dynamic structure to compare with the
     // result's static type.
-    _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+    _ = try wo.post(io, 0, &.{}); // Bit's empty descriptor blob
     var ht = myc.ManagedType.init(io, gen.alloc, gen.ro, inner) catch return null;
     defer ht.deinit();
     if (!typesMatch(got, ht.x)) return null;
@@ -1494,7 +1518,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             if (items.len != arr.len) return error.CannotInfer;
             // Elements are compiled against the array's element type so
             // their widths match the layout (e.g. Bits in Array[Bit, n]).
-            _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+            _ = try wo.post(io, 0, &.{}); // Bit's empty descriptor blob
             var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, arr.elem) catch return error.CannotInfer;
             defer elem_ht.deinit();
             var bits: ?myc.Builder.Node = if (items.len == 0) try gen.imm(io, wo, 0, 0) else null;
@@ -1513,7 +1537,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
         },
         .list => |l| {
-            _ = try wo.post(io, &.{}); // Bit's empty descriptor blob
+            _ = try wo.post(io, 0, &.{}); // Bit's empty descriptor blob
             var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, l.elem) catch return error.CannotInfer;
             defer elem_ht.deinit();
             var bits: ?myc.Builder.Node = null;

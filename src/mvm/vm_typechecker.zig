@@ -16,7 +16,7 @@ const AT_BYTES = @bitSizeOf(myc.AnyType) / 8;
 const AV_BYTES = myc.ANY_VALUE_BYTES;
 
 /// LIST_BYTES is the packed byte length of a mycelium List value (288 bits).
-const LIST_BYTES = @bitSizeOf(myc.List(anyopaque)) / 8;
+const LIST_BYTES = @bitSizeOf(myc.List(myc.Opaque)) / 8;
 
 /// PROC_BYTES is the packed byte length of a mycelium Proc value, equal to
 /// its AnyProg payload (288 bits).
@@ -118,7 +118,7 @@ pub const VM = struct {
         if (try accelerators.Accels.lookup(proc.prog)) |acc| {
             const arg_val = try self.loadAnyValue(args);
             const res = try acc.f(self, arg_val);
-            const cid = try self.postData(res.data);
+            const cid = try self.postValue(res.data, res._type);
             return myc.AnyValue{ ._type = try self.anyType(res._type), .ref = .{ .cid = cid } };
         }
         const prog = try self.loadProg(proc.prog);
@@ -150,8 +150,30 @@ pub const VM = struct {
         return null;
     }
 
-    fn postData(self: *VM, data: []const u8) !stores.CID {
-        return self.mem.rw().post(self.io, data);
+    fn postData(self: *VM, data: []const u8, key: stores.CID) !stores.CID {
+        return self.mem.rw().post(self.io, key, data);
+    }
+
+    /// postValue posts `data` as the blob of a value of type `ty`, keying the
+    /// hash by the type's cid when the value can carry refs (see
+    /// values.storeKey).
+    fn postValue(self: *VM, data: []const u8, ty: myc.DynType) !stores.CID {
+        const at = try self.anyType(ty);
+        const sk: stores.CID = if (try ty.containsRefs(self.io, self.aa(), self.reader())) at.ref.cid else 0;
+        return self.postData(data, sk);
+    }
+
+    /// postListData posts a list's packed element data: keyed 0 for ref-less
+    /// element types, else by the cid of posting the Array[elem, len] type
+    /// (values.storeKey for the data blob's array shape).
+    fn postListData(self: *VM, data: []const u8, elem_at: myc.AnyType, len: u32) !stores.CID {
+        var mt = try self.heapType(elem_at);
+        defer mt.deinit();
+        const sk: stores.CID = if (try mt.x.containsRefs(self.io, self.aa(), self.reader())) blk: {
+            const at = try self.arrayType(elem_at, len);
+            break :blk at.ref.cid;
+        } else 0;
+        return self.postData(data, sk);
     }
 
     pub fn loadProg(self: *VM, any_prog: myc.AnyProg) anyerror!Prog {
@@ -205,7 +227,7 @@ pub const VM = struct {
         var rf: Frame = .{ .prog = prog, .args = args, .results = results, .done = done };
         const final_val = try self.evalNode(&rf, prog.nodes.len - 1, true);
 
-        const cid = try self.postData(final_val.data);
+        const cid = try self.postValue(final_val.data, final_val._type);
         return myc.AnyValue{ ._type = try self.anyType(final_val._type), .ref = .{ .cid = cid } };
     }
 
@@ -616,7 +638,7 @@ pub const VM = struct {
         const proc = decodeProc(proc_val);
         const input_val = try self.resolve(rf, i, inst.arg1, effects);
 
-        const input_cid = try self.postData(input_val.data);
+                const input_cid = try self.postValue(input_val.data, input_val._type);
         const input_any_val = myc.AnyValue{ ._type = try self.anyType(input_val._type), .ref = .{ .cid = input_cid } };
 
         const res_any = try self._apply(proc, input_any_val);
@@ -663,7 +685,7 @@ pub const VM = struct {
         @memset(buf, 0);
         writeBits(buf, 0, list.len * e, old, 0);
         writeBits(buf, list.len * e, e, x.data, 0);
-        const new_ref = try self.mem.rw().post(self.io, buf);
+        const new_ref = try self.postListData(buf, elem_ty, list.len + 1);
         const data = try self.makeListData(new_ref, list.len + 1);
         return Value{ ._type = l._type, .data = data };
     }
@@ -694,7 +716,7 @@ pub const VM = struct {
             try buf.appendSlice(self.aa(), blob[0..blob_bytes]);
             total_len += l.len;
         }
-        const new_ref = try self.mem.rw().post(self.io, buf.items);
+        const new_ref = try self.postListData(buf.items, elem_ty, total_len);
         const data = try self.makeListData(new_ref, total_len);
         return Value{ ._type = try self.dyn(arr.elem), .data = data };
     }
@@ -747,7 +769,7 @@ pub const VM = struct {
         var port: myc.Port(void, void) = undefined;
         @memcpy(std.mem.asBytes(&port), port_val.data[0..32]);
 
-        const value_cid = try self.postData(value_val.data);
+        const value_cid = try self.postValue(value_val.data, value_val._type);
         const any_value = myc.AnyValue{ ._type = try self.anyType(value_val._type), .ref = .{ .cid = value_cid } };
 
         const result = try handler.interact(handler.ctx, port, any_value, self.mem.rw());
@@ -759,7 +781,11 @@ pub const VM = struct {
         const x = try self.resolve(rf, i, inst.arg0, effects);
         const ty = try self.refType(try self.anyType(x._type));
         if (!effects) return self.zeroValue(try self.dyn(ty));
-        const cid = try self.mem.rw().post(self.io, x.data);
+        // The blob's salt is derived from the posted value's own type
+        // (values.storeKey), not from the result Ref's descriptor.
+        const x_at = try self.anyType(x._type);
+        const sk: stores.CID = if (try x._type.containsRefs(self.io, self.aa(), self.reader())) x_at.ref.cid else 0;
+        const cid = try self.mem.rw().post(self.io, sk, x.data);
         const data = try self.aa().alloc(u8, 32);
         @memcpy(data[0..32], std.mem.asBytes(&cid));
         return .{ ._type = try self.dyn(ty), .data = data };
@@ -872,7 +898,7 @@ pub const VM = struct {
         const n = end - start;
         const e = try self.bitSizeType(a.elem);
         const bits = try self.sliceBits(arr.data, start * e, n * e);
-        const new_ref = try self.mem.rw().post(self.io, bits);
+        const new_ref = try self.postListData(bits, a.elem, n);
         const data = try self.makeListData(new_ref, n);
         const ty = try self.listType(a.elem);
         return .{ ._type = try self.dyn(ty), .data = data };
@@ -893,7 +919,7 @@ pub const VM = struct {
         const e = try self.bitSizeType(elem_ty);
         const blob = try self.readBlob(list.ref);
         const bits = try self.sliceBits(blob, start * e, n * e);
-        const new_ref = try self.mem.rw().post(self.io, bits);
+        const new_ref = try self.postListData(bits, elem_ty, n);
         const data = try self.makeListData(new_ref, n);
         return .{ ._type = l._type, .data = data };
     }
@@ -1171,16 +1197,18 @@ pub const VM = struct {
         for (fields, 0..) |f, k| {
             @memcpy(buf[k * AT_BYTES ..][0..AT_BYTES], anyTypeBytes(f));
         }
-        const ref = try self.mem.rw().post(self.io, buf);
+        const sk = stores.hash(0, std.mem.asBytes(&myc.Type2.Product(@intCast(fields.len))));
+        const ref = try self.mem.rw().post(self.io, sk, buf);
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Product(@intCast(fields.len)) };
     }
 
     /// arrayType builds an Array descriptor of n elements of type `elem`.
-    fn arrayType(self: *VM, elem: myc.AnyType, n: u32) !myc.AnyType {
+    pub fn arrayType(self: *VM, elem: myc.AnyType, n: u32) !myc.AnyType {
         const buf = try self.aa().alloc(u8, AT_BYTES + 4);
         @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
         @memcpy(buf[AT_BYTES..], std.mem.asBytes(&n));
-        const ref = try self.mem.rw().post(self.io, buf);
+        const sk = stores.hash(0, std.mem.asBytes(&myc.Type2.Array));
+        const ref = try self.mem.rw().post(self.io, sk, buf);
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Array };
     }
 
@@ -1188,7 +1216,8 @@ pub const VM = struct {
     fn listType(self: *VM, elem: myc.AnyType) !myc.AnyType {
         const buf = try self.aa().alloc(u8, AT_BYTES);
         @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
-        const ref = try self.mem.rw().post(self.io, buf);
+        const sk = stores.hash(0, std.mem.asBytes(&myc.Type2.List));
+        const ref = try self.mem.rw().post(self.io, sk, buf);
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.List };
     }
 
@@ -1196,7 +1225,8 @@ pub const VM = struct {
     fn refType(self: *VM, elem: myc.AnyType) !myc.AnyType {
         const buf = try self.aa().alloc(u8, AT_BYTES);
         @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
-        const ref = try self.mem.rw().post(self.io, buf);
+        const sk = stores.hash(0, std.mem.asBytes(&myc.Type2.Ref));
+        const ref = try self.mem.rw().post(self.io, sk, buf);
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Ref };
     }
 
@@ -1472,9 +1502,9 @@ fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
     };
 }
 
-fn roHash(ptr: *anyopaque, data: []const u8) stores.CID {
+fn roHash(ptr: *anyopaque, salt: stores.CID, data: []const u8) stores.CID {
     const self: *VM = @ptrCast(@alignCast(ptr));
-    return self.ro.hash(data);
+    return self.ro.hash(salt, data);
 }
 
 fn roExists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

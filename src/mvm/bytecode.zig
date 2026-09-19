@@ -436,9 +436,34 @@ pub fn compile(
                     .PANIC => .PANIC,
                     .WHICH => .WHICH,
                 };
-                inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
+inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
+                if (inst.op == .POST) {
+                    // The posted blob's salt derives from the posted value's
+                    // own type (values.storeKey); record it so the runtime
+                    // POST can key the hash. The raw node's analyze type is
+                    // used (not the aliased one): a CRAFT arg aliases to its
+                    // value here, whose type is the packed composite, while
+                    // the craft's analyze type names the crafted shape the
+                    // readers key on.
+                    inst_out.aux_type = type_checker.anyType(types[ui - 1 - inst.arg0]) catch try type_checker.anyType(.{ .opaque_ = .{} });
+                }
                 if (inst.op == .PANIC) {
                     inst_out.aux_type = type_checker.anyType(types[a0]) catch try type_checker.anyType(.{ .opaque_ = .{} });
+                }
+                if (inst.op == .LIST_CONCAT) {
+                    // The data blob holds the inner lists' elements: its salt
+                    // keys off the innermost element type.
+                    switch (types[a0]) {
+                        .array => |a| blk: {
+                            var lmt = type_checker.heapType(a.elem) catch break :blk;
+                            defer lmt.deinit();
+                            switch (lmt.x) {
+                                .list => |l| inst_out.aux_type = l.elem,
+                                else => {},
+                            }
+                        },
+                        else => {},
+                    }
                 }
                 if (inst.op == .EVAL) {
                     inst_out.callee_ctx = .{ .lazy = types[a0].lazy };
@@ -510,7 +535,6 @@ pub fn compile(
                     };
                     inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                     inst_out.arg1 = .{ .reg = a1, .loc = locs[a1] };
-
                     if (inst.op == .SLOT) {
                         switch (types[a0]) {
                             .array => |a| inst_out.aux = @intCast(type_checker.bitSizeType(a.elem) catch 0),
@@ -519,6 +543,11 @@ pub fn compile(
                     } else if (inst.op == .LIST_SLOT) {
                         switch (types[a0]) {
                             .list => |l| inst_out.aux = @intCast(type_checker.bitSizeType(l.elem) catch 0),
+                            else => {},
+                        }
+                    } else if (inst.op == .LIST_APPEND) {
+                        switch (types[a0]) {
+                            .list => |l| inst_out.aux_type = l.elem,
                             else => {},
                         }
                     } else if (inst.op == .MUX) {
@@ -619,12 +648,18 @@ pub fn compile(
                     }
                 } else if (inst.op == .SET_SLOT or inst.op == .SECTION or inst.op == .ARRAY_SLICE) {
                     switch (types[a0]) {
-                        .array => |a| inst_out.aux = @intCast(type_checker.bitSizeType(a.elem) catch 0),
+                        .array => |a| {
+                            inst_out.aux = @intCast(type_checker.bitSizeType(a.elem) catch 0);
+                            inst_out.aux_type = a.elem;
+                        },
                         else => {},
                     }
                 } else if (inst.op == .LIST_SECTION or inst.op == .LIST_SLICE) {
                     switch (types[a0]) {
-                        .list => |l| inst_out.aux = @intCast(type_checker.bitSizeType(l.elem) catch 0),
+                        .list => |l| {
+                            inst_out.aux = @intCast(type_checker.bitSizeType(l.elem) catch 0);
+                            inst_out.aux_type = l.elem;
+                        },
                         else => {},
                     }
                 } else if (inst.op == .SET_FIELD) {

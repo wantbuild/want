@@ -114,7 +114,7 @@ pub fn appendData(self: *@This(), io: std.Io, data: []const u8) !void {
     var offset: usize = 0;
     while (offset < data.len) {
         const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
-        const cid = try self.dst.post(io, data[offset .. offset + n]);
+        const cid = try wantfs.postBytes(io, self.dst, data[offset .. offset + n]);
         end_at += n;
         self.byte_count += n;
         try self.push(io, .{

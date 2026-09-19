@@ -615,7 +615,7 @@ test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
 test "planFromWire converts dst paths into PathSets" {
     const alloc = std.testing.allocator;
 
-    const zero_proc = myc.Proc(myccanon.NS, wantfs.Root) {
+    const zero_proc = myc.Proc(myccanon.NS, wantfs.MRoot) {
         .prog = std.mem.zeroes(myc.AnyProg),
     };
     const wire_plan = sys_mod.exec.want_exec.Plan{ .targets = &.{

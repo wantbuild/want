@@ -58,7 +58,7 @@ fn buildOpRoutes() [op_route_count]OpRoute {
     var i: usize = 0;
     for (sub_executors) |e| {
         for (e.Exec.op_names) |name| {
-            routes[i] = .{ .cid = stores.hash(name), .kind = e.kind };
+            routes[i] = .{ .cid = stores.hash(0, name), .kind = e.kind };
             i += 1;
         }
     }

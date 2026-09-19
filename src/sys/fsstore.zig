@@ -42,9 +42,9 @@ pub const FSStore = struct {
         return @intCast(n);
     }
 
-    fn post(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
+    fn post(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
         const self: *FSStore = @ptrCast(@alignCast(ptr));
-        const cid = stores.hash(data);
+        const cid = stores.hash(key, data);
         const name = fileName(cid);
 
         // Blobs are content-addressed and immutable, so an already-present
@@ -82,7 +82,7 @@ pub const FSStore = struct {
         return true;
     }
 
-    fn hash(data: []const u8) stores.CID {
-        return stores.hash(data);
+    fn hash(salt: stores.CID, data: []const u8) stores.CID {
+        return stores.hash(salt, data);
     }
 };

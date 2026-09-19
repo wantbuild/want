@@ -160,7 +160,7 @@ pub const VM = struct {
             if (res._type.ref.cid != 0) {
                 try res.sync(self.io, self.allocator, self.reader(), dst);
             } else {
-                try stores.copy(self.io, self.reader(), dst, res.ref.cid);
+                try stores.copy(self.io, self.allocator, self.reader(), dst, res.ref.cid, 0);
             }
         }
         if (res._type.ref.cid != 0) {
@@ -225,7 +225,7 @@ pub const VM = struct {
         if (try accelerators.Accels.lookup(any_prog)) |acc| {
             const arg_val = try self.checker.loadAnyValue(args_av);
             const res = try acc.f(&self.checker, arg_val);
-            const cid = try self.postData(res.data);
+            const cid = try self.postValueDyn(res.data, res._type);
             self.result_value = myc.AnyValue{ ._type = try self.checker.anyType(res._type), .ref = .{ .cid = cid } };
             self.state = .Halted;
             return;
@@ -371,7 +371,10 @@ pub const VM = struct {
                 },
                 .POST => {
                     const v = self.getReg(frame, inst.arg0.reg);
-                    const cid = try self.postData(v);
+                    // The blob's salt derives from the posted value's own
+                    // type (values.storeKey), recorded in aux_type at
+                    // compile time.
+                    const cid = try self.postValue(v, inst.aux_type);
                     try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
                 },
                 .LOAD => {
@@ -391,7 +394,7 @@ pub const VM = struct {
                         try buf.appendSlice(self.arena.allocator(), blob);
                         total_len += l.len;
                     }
-                    const new_ref = try self.postData(buf.items);
+                    const new_ref = try self.postListData(buf.items, inst.aux_type, total_len);
                     const out = try self.makeListData(new_ref, total_len);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
@@ -408,7 +411,7 @@ pub const VM = struct {
                 },
                 .PANIC => {
                     const x_bytes = self.getReg(frame, inst.arg0.reg);
-                    const cid = try self.postData(x_bytes);
+                    const cid = try self.postValue(x_bytes, inst.aux_type);
                     const fault = myc.AnyValue{ ._type = inst.aux_type, .ref = .{ .cid = cid } };
                     self.panic(fault);
                     steps += 1;
@@ -511,7 +514,7 @@ pub const VM = struct {
                         try self.setReg(frame, inst.dest_reg, res.data);
                     } else {
                         const input_bytes = self.getReg(frame, inst.arg1.reg);
-                        const input_cid = try self.postData(input_bytes);
+                        const input_cid = try self.postValue(input_bytes, inst.aux_type);
                         const input_av = myc.AnyValue{ ._type = inst.aux_type, .ref = .{ .cid = input_cid } };
                         const callee_prog = try self.loadProg(proc.prog);
                         const callee_ctx = inst.callee_ctx orelse return error.MissingCalleeContext;
@@ -530,7 +533,7 @@ pub const VM = struct {
                     @memcpy(std.mem.asBytes(&port), port_val[0..32]);
 
                     const val_bytes = self.getReg(frame, inst.arg1.reg);
-                    const value_cid = try self.postData(val_bytes);
+                    const value_cid = try self.postValue(val_bytes, inst.aux_type);
                     try inst.aux_type.sync(self.io, self.allocator, self.reader(), self.writable().wo());
                     const any_value = myc.AnyValue{
                         ._type = inst.aux_type,
@@ -587,7 +590,7 @@ pub const VM = struct {
                     @memset(buf, 0);
                     writeBits(buf, 0, list.len * e, old, 0);
                     writeBits(buf, list.len * e, e, x, 0);
-                    const new_ref = try self.postData(buf);
+                    const new_ref = try self.postListData(buf, inst.aux_type, list.len + 1);
                     const out = try self.makeListData(new_ref, list.len + 1);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
@@ -643,7 +646,7 @@ pub const VM = struct {
                     const n = end - start;
                     const e = inst.aux;
                     const bits = try sliceBits(self.arena.allocator(), arr, start * e, n * e);
-                    const new_ref = try self.postData(bits);
+                    const new_ref = try self.postListData(bits, inst.aux_type, n);
                     const out = try self.makeListData(new_ref, n);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
@@ -657,7 +660,7 @@ pub const VM = struct {
                     const e = inst.aux;
                     const blob = try self.readBlob(list.ref);
                     const bits = try sliceBits(self.arena.allocator(), blob, start * e, n * e);
-                    const new_ref = try self.postData(bits);
+                    const new_ref = try self.postListData(bits, inst.aux_type, n);
                     const out = try self.makeListData(new_ref, n);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
@@ -789,10 +792,9 @@ pub const VM = struct {
                 else
                     frame.bytecode.out_type;
                 if (out_type.ref.cid != 0) {
-                    _ = stores.copy(self.io, self.reader(), self.writable().wo(), out_type.ref.cid) catch {};
                     out_type.sync(self.io, self.allocator, self.reader(), self.writable().wo()) catch {};
                 }
-                const cid = try self.postData(out_bytes);
+                const cid = try self.postValue(out_bytes, out_type);
                 self.data_stack.shrinkRetainingCapacity(frame.frame_base);
                 self.result_value = myc.AnyValue{
                     ._type = out_type,
@@ -905,8 +907,44 @@ pub const VM = struct {
         return try self.arena.allocator().dupe(u8, data);
     }
 
-    fn postData(self: *VM, data: []const u8) !stores.CID {
-        return self.mem.rw().post(self.io, data);
+    fn postData(self: *VM, data: []const u8, key: stores.CID) !stores.CID {
+        return self.mem.rw().post(self.io, key, data);
+    }
+
+    /// postListData posts a list's packed element data: keyed 0 for ref-less
+    /// element types, else by the cid of posting the Array[elem, len] type
+    /// (values.storeKey for the data blob's array shape). `elem_at` is the
+    /// element type the compile pass recorded in the instruction's aux_type.
+    fn postListData(self: *VM, data: []const u8, elem_at: myc.AnyType, len: u32) !stores.CID {
+        var mt = try self.checker.heapType(elem_at);
+        defer mt.deinit();
+        const sk: stores.CID = if (try mt.x.containsRefs(self.io, self.allocator, self.reader())) blk: {
+            const at = try self.checker.arrayType(elem_at, len);
+            break :blk at.ref.cid;
+        } else 0;
+        return self.postData(data, sk);
+    }
+
+    /// postValue posts `data` as the blob of a value whose type descriptor is
+    /// `ty` (an AnyType), keying the hash by the type's cid when the value can
+    /// carry refs (see values.storeKey).
+    fn postValue(self: *VM, data: []const u8, ty: myc.AnyType) !stores.CID {
+        const sk: stores.CID = blk: {
+            var mt = self.checker.heapType(ty) catch break :blk 0;
+            defer mt.deinit();
+            if (!try mt.x.containsRefs(self.io, self.allocator, self.reader())) break :blk 0;
+            break :blk ty.ref.cid;
+        };
+        return self.postData(data, sk);
+    }
+
+    /// postValueDyn is postValue for an erased runtime type.
+    fn postValueDyn(self: *VM, data: []const u8, ty: myc.DynType) !stores.CID {
+        const sk: stores.CID = if (try ty.containsRefs(self.io, self.arena.allocator(), self.reader())) blk: {
+            const at = try self.checker.anyType(ty);
+            break :blk at.ref.cid;
+        } else 0;
+        return self.postData(data, sk);
     }
 
     fn readBlob(self: *VM, cid: stores.CID) ![]u8 {
@@ -938,9 +976,9 @@ pub const VM = struct {
     }
 };
 
-fn vmPost(ptr: *anyopaque, io: std.Io, data: []const u8) anyerror!stores.CID {
+fn vmPost(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
     const self: *VM = @ptrCast(@alignCast(ptr));
-    return self.mem.wo().post(io, data);
+    return self.mem.wo().post(io, key, data);
 }
 
 fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
@@ -974,8 +1012,8 @@ fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
     };
 }
 
-fn roHash(data: []const u8) stores.CID {
-    return stores.hash(data);
+fn roHash(salt: stores.CID, data: []const u8) stores.CID {
+    return stores.hash(salt, data);
 }
 
 fn roExists(ptr: *anyopaque, io: std.Io, cids: []const stores.CID) anyerror!bool {

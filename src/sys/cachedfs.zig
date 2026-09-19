@@ -11,7 +11,7 @@ const FSStore = @import("fsstore.zig").FSStore;
 pub const CachedFS = struct {
     fsstore: FSStore,
     cache: stores.Mem,
-    cached: stores.CachedRW,
+    cached: stores.Cached(stores.RW, *stores.Mem),
 
     pub fn init(allocator: std.mem.Allocator, dir: std.Io.Dir) CachedFS {
         return .{
@@ -24,7 +24,7 @@ pub const CachedFS = struct {
     // link wires the cached views at the struct's final address. It must
     // only be called once the CachedFS no longer moves in memory.
     pub fn link(self: *CachedFS) void {
-        self.cached = stores.CachedRW.init(self.fsstore.rw(), self.cache.rwd());
+        self.cached = stores.Cached(stores.RW, *stores.Mem).init(self.fsstore.rw(), &self.cache);
     }
 
     pub fn deinit(self: *CachedFS, io: std.Io) void {

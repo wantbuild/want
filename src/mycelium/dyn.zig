@@ -95,15 +95,21 @@ pub const Type = union(enum) {
                     var a = at;
                     @memcpy(buf[i * tight ..][0..tight], values.asBytes(values.AnyType, &a));
                 }
-                return try dst.post(io, buf[0..total]);
+                // compute the storeKey, which is the cid of the
+                const sk: stores.CID = switch (self) {
+                    .sum => try values.postCID(Type2, io, dst, Type2.Sum(@intCast(x.len))),
+                    .product => try values.postCID(Type2, io, dst, Type2.Product(@intCast(x.len))),
+                    else => unreachable,
+                };
+                return try dst.post(io, sk, buf[0..total]);
             },
             .type2 => |x| {
-                var x2 = x;
-                return try dst.post(io, values.asBytes(types.Type2, &x2));
+                const ref = try values.post(Type2, io, dst, x);
+                return ref.cid;
             },
             .opaque_ => {
                 // the opaque type descriptor carries no bits.
-                return try dst.post(io, &[_]u8{});
+                return try dst.post(io, 0, &[_]u8{});
             },
             inline else => |x| {
                 const ref = try values.post(@TypeOf(x), io, dst, x);
@@ -141,12 +147,21 @@ pub const Type = union(enum) {
     }
 
     /// containsRefs reports whether a value of this type can reference blobs
-    /// outside its own inline representation. Types whose payload sync is a
-    /// no-op (bits, type2, opaque, prog, ports, &c) and arrays of such scalars
-    /// cannot, so list/array element-wise syncing can skip them entirely.
+    /// outside its own inline representation. It mirrors the comptime
+    /// hasRefs(T) field scan: ref/list/any_* values carry a Ref field, and
+    /// sums/products/arrays recurse into their element types.
     pub fn containsRefs(self: Type, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!bool {
         return switch (self) {
-            .ref, .list, .sum, .product, .any_value => true,
+            .ref, .list, .lazy, .proc, .any_prog, .any_type, .any_value => true,
+            .sum, .product => |elems| blk: {
+                for (elems) |e| {
+                    if (e.ref.cid == 0) continue;
+                    var e_ty = try ManType.init(io, alloc, s, e);
+                    defer e_ty.deinit();
+                    if (try e_ty.x.containsRefs(io, alloc, s)) break :blk true;
+                }
+                break :blk false;
+            },
             .array => |a| blk: {
                 var elem_ty = try ManType.init(io, alloc, s, a.elem);
                 defer elem_ty.deinit();
@@ -289,7 +304,13 @@ pub const Value = struct {
         defer alloc.free(buf);
         const n = try src.get(io, list.ref.cid, buf);
         try syncArray(io, alloc, src, dst, arrType.array, buf[0..n]);
-        try stores.copy(io, src, dst, list.ref.cid);
+        // The data blob is keyed by the cid of posting its Array type when
+        // the elements carry refs, else 0.
+        const sk: stores.CID = if (try arrType.containsRefs(io, alloc, src)) blk: {
+            const at = try arrType.toAnyType(io, dst);
+            break :blk at.ref.cid;
+        } else 0;
+        try stores.copy(io, alloc, src, dst, list.ref.cid, sk);
     }
 
     fn syncArray(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, a: types.Array, value: []const u8) anyerror!void {
@@ -594,8 +615,11 @@ fn loadCID(comptime T: type, io: std.Io, s: stores.RO, cid: stores.CID) !T {
 
 /// loadAlloc loads bytes with an allocator
 fn loadAlloc(io: std.Io, s: stores.RO, alloc: std.mem.Allocator, cid: stores.CID) ![]u8 {
-    var stack: [stores.MAX_BLOB_SIZE]u8 = undefined;
-    const n = try s.get(io, cid, &stack);
+    // Heap-allocated so recursive value syncs do not stack-overflow on
+    // MAX_BLOB_SIZE frames.
+    const stack = try alloc.alloc(u8, stores.MAX_BLOB_SIZE);
+    defer alloc.free(stack);
+    const n = try s.get(io, cid, stack);
     const buf = try alloc.alloc(u8, n);
     @memcpy(buf, stack[0..n]);
     return buf;
