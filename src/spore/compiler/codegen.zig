@@ -594,6 +594,41 @@ pub const Gen = struct {
             },
             .distinct => |d| try self.writeZeroValue(io, wo, d.base, buf, bit_off, depth + 1),
             .tree => |t| try self.writeZeroValue(io, wo, t.node, buf, bit_off, depth + 1),
+            // A Ref names a real posted value of its element type, keyed the
+            // same way a real value of that type would be.
+            .ref => |r| {
+                const pt = self.loadDynType(io, wo, r.elem) catch return;
+                const pbits = pt.sizeOf(io, self.alloc, self.ro) catch return;
+                const pbuf = try self.alloc.alloc(u8, (pbits + 7) / 8);
+                defer self.alloc.free(pbuf);
+                @memset(pbuf, 0);
+                try self.writeZeroValue(io, wo, r.elem, pbuf, 0, depth + 1);
+                const refs = pt.containsRefs(io, self.alloc, self.ro) catch false;
+                const dsk: stores.CID = if (refs) r.elem.ref.cid else 0;
+                const cid = try wo.post(io, dsk, pbuf);
+                const zero: myc.Ref(myc.Opaque) = .{ .cid = cid };
+                writeBitsConcat(buf, bit_off, myc.REF_BITS, tightBytes(myc.Ref(myc.Opaque), &zero));
+            },
+            // An empty list names a posted empty element-data blob, keyed the
+            // same way its Array[elem, 0] shape would be; leaving the ref zero
+            // would be an invalid List value.
+            .list => |l| {
+                const et = self.loadDynType(io, wo, l.elem) catch return;
+                const refs = et.containsRefs(io, self.alloc, self.ro) catch false;
+                const dsk: stores.CID = if (refs)
+                    (try anyTypeFor(io, wo, .{ .array = .{ .elem = l.elem, .len = 0 } })).ref.cid
+                else
+                    0;
+                const empty = try wo.post(io, dsk, &.{});
+                const zero: myc.List(myc.Opaque) = .{ .ref = .{ .cid = empty }, .len = 0 };
+                writeBitsConcat(buf, bit_off, myc.LIST_BITS, tightBytes(myc.List(myc.Opaque), &zero));
+            },
+            // A data-less program still names a posted (empty) prog blob.
+            .lazy, .proc, .any_prog => {
+                const empty = try wo.post(io, 0, &.{});
+                const zero: myc.AnyProg = .{ .ref = .{ .cid = empty }, .len = 0, .has_data = false };
+                writeBitsConcat(buf, bit_off, myc.ANY_PROG_BITS, tightBytes(myc.AnyProg, &zero));
+            },
             // The zero tag selects case 0, whose payload follows the tag bits.
             .sum => |cases| {
                 if (cases.len == 0) return;

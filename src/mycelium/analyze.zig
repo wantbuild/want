@@ -184,7 +184,6 @@ pub const Lyzer = struct {
         var unique: std.ArrayListUnmanaged(Callee) = .empty;
         defer unique.deinit(aa);
         for (callees.items) |c| {
-            if (c.aprog.ref.cid == 0) continue;
             const gop = try seen.getOrPut(aa, c.aprog.ref.cid);
             if (gop.found_existing) continue;
             try unique.append(aa, c);
@@ -296,7 +295,6 @@ pub const Lyzer = struct {
     fn collectCallees(self: *Lyzer, io: std.Io, s: stores.RO, aa: std.mem.Allocator, data: ?myc.AnyValue, out: *std.ArrayListUnmanaged(Callee)) !void {
         _ = self;
         const av = data orelse return;
-        if (av.ref.cid == 0) return;
         var mt = try myc.ManagedType.init(io, aa, s, av._type);
         defer mt.deinit();
         const n_bits = try mt.x.sizeOf(io, aa, s);
@@ -395,7 +393,6 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
         .product => |fields| {
             var off: usize = 0;
             for (fields) |f| {
-                if (f.ref.cid == 0) continue;
                 var ft = try myc.ManagedType.init(io, a, s, f);
                 defer ft.deinit();
                 const b = try ft.x.sizeOf(io, a, s);
@@ -421,7 +418,6 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
             if (cases.len == 0) return;
             var max_bits: usize = 0;
             for (cases) |c| {
-                if (c.ref.cid == 0) continue;
                 var ct = try myc.ManagedType.init(io, a, s, c);
                 defer ct.deinit();
                 max_bits = @max(max_bits, try ct.x.sizeOf(io, a, s));
@@ -449,7 +445,6 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
         },
         .ref => |r| {
             const cid = readCid(value);
-            if (cid == 0) return;
             var et = try myc.ManagedType.init(io, a, s, r.elem);
             defer et.deinit();
             const b = try et.x.sizeOf(io, a, s);
@@ -461,7 +456,7 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
         .list => |l| {
             const cid = readCid(value);
             const len: myc.Size = @intCast(readUint(value, 256, 32));
-            if (cid == 0 or len == 0) return;
+            if (len == 0) return;
             const arr: myc.DynType = .{ .array = .{ .elem = l.elem, .len = len } };
             var et = try myc.ManagedType.init(io, a, s, l.elem);
             defer et.deinit();
@@ -476,7 +471,6 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
             var av: myc.AnyValue = std.mem.zeroes(myc.AnyValue);
             const dst: *[myc.ANY_VALUE_BYTES]u8 = @ptrCast(&av);
             @memcpy(dst, value[0..myc.ANY_VALUE_BYTES]);
-            if (av.ref.cid == 0) return;
             var vt = try myc.ManagedType.init(io, a, s, av._type);
             defer vt.deinit();
             const b = try vt.x.sizeOf(io, a, s);
@@ -879,7 +873,6 @@ pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTyp
         .sum => |elems| blk: {
             var max_bits: myc.Size = 0;
             for (elems) |e| {
-                if (e.ref.cid == 0) return error.UnknownSize;
                 const e_ty = try loadType(io, a, rw, e);
                 max_bits = @max(max_bits, try knownSize(io, a, rw, e_ty));
             }
@@ -888,7 +881,6 @@ pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTyp
         .product => |elems| blk: {
             var total: myc.Size = 0;
             for (elems) |e| {
-                if (e.ref.cid == 0) return error.UnknownSize;
                 const e_ty = try loadType(io, a, rw, e);
                 const s = try knownSize(io, a, rw, e_ty);
                 total = std.math.add(myc.Size, total, s) catch return error.UnknownSize;
@@ -919,7 +911,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 // ROOT evaluates to the Type2 descriptor of Type2.
                 .ROOT => myc.DynType{ .type2 = myc.Type2._Type2 },
                 // SIZE_TYPE evaluates to the Array[Bit, 32] descriptor.
-                .SIZE_TYPE => myc.DynType{ .type2 = myc.Type2.Array },
+                .SIZE_TYPE => myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } },
                 // DATA evaluates to the program data; its type is the
                 // descriptor carried by the data AnyValue.
                 // If the program carries no data, then evaluate to the Empty type.
@@ -1457,7 +1449,6 @@ fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []
                 // at bit 0 (mirroring mvm's own static-index folding).
                 .DATA => blk: {
                     const data = maybe_data orelse break :blk null;
-                    if (data.ref.cid == 0) break :blk null; // TODO: remove
                     var buf: [4]u8 = .{ 0, 0, 0, 0 };
                     _ = rw.ro().get(io, data.ref.cid, &buf) catch break :blk null;
                     break :blk .{ .value = std.mem.readInt(u32, &buf, .little), .bits = 32 };
@@ -1504,7 +1495,6 @@ pub fn isConcrete(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTy
         },
         .sum => |es| blk: {
             for (es) |e| {
-                if (e.ref.cid == 0) break :blk false;
                 const et = loadType(io, a, rw, e) catch break :blk false;
                 if (!isConcrete(io, a, rw, et)) break :blk false;
             }
@@ -1512,7 +1502,6 @@ pub fn isConcrete(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTy
         },
         .product => |es| blk: {
             for (es) |e| {
-                if (e.ref.cid == 0) break :blk false;
                 const et = loadType(io, a, rw, e) catch break :blk false;
                 if (!isConcrete(io, a, rw, et)) break :blk false;
             }

@@ -412,7 +412,7 @@ pub fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, r
     // imported module exports it as a value whose dynamic type is an AnyType,
     // wrapping the resolved descriptor. Unwrap that value to recover the type.
     if (file_scope.get(s)) |v| {
-        if (v._type.type2.code == .ANY_TYPE and v.ref.cid != 0) {
+        if (v._type.type2.code == .ANY_TYPE) {
             var buf: [anyTypeBytes]u8 = undefined;
             const n = try ro.get(io, v.ref.cid, &buf);
             if (n == anyTypeBytes) {
@@ -641,7 +641,7 @@ fn buildEnumTypeN(comptime n: comptime_int, io: std.Io, wo: stores.WO, layout: E
 /// `s` is absent or not an AnyType-carrying value.
 fn fileScopeAnyType(io: std.Io, ro: stores.RO, file_scope: *const FileScope, s: []const u8) !?myc.AnyType {
     const v = file_scope.get(s) orelse return null;
-    if (v._type.type2.code != .ANY_TYPE or v.ref.cid == 0) return null;
+    if (v._type.type2.code != .ANY_TYPE) return null;
     var buf: [anyTypeBytes]u8 = undefined;
     const n = try ro.get(io, v.ref.cid, &buf);
     if (n != anyTypeBytes) return null;

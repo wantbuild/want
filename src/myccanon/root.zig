@@ -43,7 +43,7 @@ pub fn nsList(io: std.Io, s: stores.RO, alloc: std.mem.Allocator, ns: NS) ![]NSE
 
 /// makeNS creates an NS from a list of NSEntry
 pub fn makeNS(io: std.Io, s: stores.WO, ents: []const NSEntry) !NS {
-    return zmyc.marshal([]NSEntry, io, s, ents);
+    return zmyc.marshal([]const NSEntry, io, s, ents);
 }
 
 /// FieldInfo describes a field in a Struct or TaggedUnion

@@ -155,7 +155,6 @@ pub const Type = union(enum) {
             .ref, .list, .lazy, .proc, .any_prog, .any_type, .any_value => true,
             .sum, .product => |elems| blk: {
                 for (elems) |e| {
-                    if (e.ref.cid == 0) continue;
                     var e_ty = try ManType.init(io, alloc, s, e);
                     defer e_ty.deinit();
                     if (try e_ty.x.containsRefs(io, alloc, s)) break :blk true;
@@ -192,7 +191,6 @@ pub const Type = union(enum) {
             .sum => |elems| blk: {
                 var max_bits: myc.Size = 0;
                 for (elems) |e| {
-                    if (e.ref.cid == 0) continue;
                     var e_ty = try ManType.init(io, alloc, s, e);
                     defer e_ty.deinit();
                     max_bits = @max(max_bits, try e_ty.x.sizeOf(io, alloc, s));
@@ -207,7 +205,6 @@ pub const Type = union(enum) {
             .product => |elems| blk: {
                 var total: myc.Size = 0;
                 for (elems) |e| {
-                    if (e.ref.cid == 0) continue;
                     var e_ty = try ManType.init(io, alloc, s, e);
                     defer e_ty.deinit();
                     total += try e_ty.x.sizeOf(io, alloc, s);
@@ -295,7 +292,6 @@ pub const Value = struct {
     }
 
     fn syncList(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, lt: types.List, list: List) anyerror!void {
-        if (list.ref.cid == 0) return;
         var cids = [_]stores.CID{list.ref.cid};
         if (try dst.exists(io, &cids)) return;
         const arrType = Type{ .array = .{ .elem = lt.elem, .len = list.len } };
@@ -329,7 +325,6 @@ pub const Value = struct {
     fn syncSum(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, elems: Type.Sum, value: []const u8) anyerror!void {
         var max_bits: usize = 0;
         for (elems) |e| {
-            if (e.ref.cid == 0) continue;
             var e_ty = try ManType.init(io, alloc, src, e);
             defer e_ty.deinit();
             max_bits = @max(max_bits, try e_ty.x.sizeOf(io, alloc, src));
@@ -348,7 +343,6 @@ pub const Value = struct {
     fn syncProduct(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, elems: Type.Product, value: []const u8) anyerror!void {
         var off: usize = 0;
         for (elems) |e| {
-            if (e.ref.cid == 0) continue;
             var e_ty = try ManType.init(io, alloc, src, e);
             defer e_ty.deinit();
             const b = try e_ty.x.sizeOf(io, alloc, src);
@@ -383,11 +377,10 @@ pub const Value = struct {
         switch (ty) {
             .ref => |r| {
                 const cid: stores.CID = readBits(value, 0, 256);
-                if (cid != 0) try Value.syncRef(io, alloc, src, dst, r, cid);
+                try Value.syncRef(io, alloc, src, dst, r, cid);
             },
             .list => |l| {
                 const cid: stores.CID = readBits(value, 0, 256);
-                if (cid == 0) return;
                 const len: u32 = @intCast(readBits(value, 256, 32));
                 try Value.syncList(io, alloc, src, dst, l, .{ .ref = .{ .cid = cid }, .len = len });
             },

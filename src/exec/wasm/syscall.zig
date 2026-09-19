@@ -133,7 +133,7 @@ fn hostTask(caller: *zwasm.Caller, op_name_ptr: u32, max_op_name_len: u32, out_o
     if (task.op_name.len > 0) {
         if (jc.job.system.op_names.get(task.op_name)) |name| {
             op_name_slice = name;
-        } else if (task.op_name.ref.cid != 0) {
+        } else {
             if (jc.get(task.op_name.ref.cid, &op_name_buf)) |read_len| {
                 const actual_len = @min(read_len, task.op_name.len);
                 op_name_slice = op_name_buf[0..actual_len];

@@ -298,7 +298,6 @@ test "analyze + check infers node info (table)" {
     const ref_bit: mycelium.DynType = .{ .ref = .{ .elem = bit_at } };
     const list_bit: mycelium.DynType = .{ .list = .{ .elem = bit_at } };
     const t2_root: mycelium.DynType = .{ .type2 = mycelium.Type2._Type2 };
-    const t2_array: mycelium.DynType = .{ .type2 = mycelium.Type2.Array };
     const arr2: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 2 } };
     const arr3: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 3 } };
     const arr4: mycelium.DynType = .{ .array = .{ .elem = bit_at, .len = 4 } };
@@ -376,7 +375,7 @@ test "analyze + check infers node info (table)" {
         list_bit, // 23 ARRAY_SLICE
         list_bit, // 24 LIST_SLICE
         t2_root, // 25 ROOT
-        t2_array, // 26 SIZE_TYPE
+        b32, // 26 SIZE_TYPE
         bit, // 27 IDENTITY (the result)
     };
     try std.testing.expectEqual(expected.len, infos.len);

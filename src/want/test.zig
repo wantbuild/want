@@ -276,7 +276,7 @@ test "assembleCtx interns the well-known build-context ports" {
     const rw = system.fsstore.rw();
     const ns = try want.assembleCtx(std.testing.io, &system, rw.wo());
 
-    const entries = try mvm.ns_marshaller.unmarshal([]mvm.NSEntry, alloc, std.testing.io, rw.ro(), ns);
+    const entries = try myccanon.nsList(std.testing.io, rw.ro(), alloc, ns);
     defer alloc.free(entries);
 
     try std.testing.expectEqual(@as(usize, 6), entries.len);

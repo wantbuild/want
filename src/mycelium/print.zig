@@ -43,7 +43,6 @@ pub const Printer = struct {
     }
 
     pub fn print(self: *Printer, av: values.AnyValue) !void {
-        if (av.ref.cid == 0) return self.w.writeAll("<null>");
         const data = try self.loadBlob(av.ref.cid);
         defer self.alloc.free(data);
         try self.printValue(av._type, data, 0);
@@ -164,7 +163,6 @@ pub const Printer = struct {
 
     fn printRef(self: *Printer, r: types.Ref, data: []const u8, depth: usize) anyerror!void {
         const cid = readCID(data);
-        if (cid == 0 or r.elem.ref.cid == 0) return self.w.print("@<{x}>", .{cid});
         const pointee = try self.loadBlob(cid);
         defer self.alloc.free(pointee);
         try self.printValue(r.elem, pointee, depth);
@@ -172,7 +170,6 @@ pub const Printer = struct {
 
     fn printAnyValueInner(self: *Printer, data: []const u8, depth: usize) anyerror!void {
         const cid = readCID(data);
-        if (cid == 0) return self.w.writeAll("<null>");
         const at = readAnyType(data[any_value_type_off..]);
         const inner = try self.loadBlob(cid);
         defer self.alloc.free(inner);

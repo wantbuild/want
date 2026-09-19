@@ -729,8 +729,8 @@ inline fn hasSync(comptime T: type) bool {
 
 const dyn = @import("dyn.zig");
 
-// type2Of returns the Type2 tag for a comptime type T, suitable for
-// building a structural values.AnyType (with ref.cid = 0).
+// type2Of returns the Type2 tag for a comptime type T, used to tag the
+// AnyType descriptor that AnyType.init posts for T.
 fn type2Of(comptime T: type) types.Type2 {
     if (T == anyopaque) return types.Type2.Opaque;
     if (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") {

@@ -63,12 +63,21 @@ pub const Instruction = struct {
     /// analyzed node types.
     aux: u32 = 0,
     aux2: u32 = 0,
-    aux_type: myc.AnyType = .{ .type2 = myc.Type2.Opaque, .ref = .{ .cid = 0 } },
+    /// aux_type is the type of the value this instruction carries as an
+    /// AnyValue/cell (POST, PANIC, APPLY, INTERACT, list data). It is null for
+    /// instructions that carry no such value; readers use auxType().
+    aux_type: ?myc.AnyType = null,
     field_sizes: []const u32 = &.{},
     is_sum: bool = false,
     /// callee_ctx is the ProgCtx a nested APPLY/EVAL compiles its callee
     /// with: the callee value's own Proc{in, out} (or Lazy{out}) type.
     callee_ctx: ?myc.ProgCtx = null,
+
+    /// auxType returns the instruction's carried value type, or an error if the
+    /// instruction does not carry one.
+    pub fn auxType(self: Instruction) !myc.AnyType {
+        return self.aux_type orelse error.MissingAuxType;
+    }
 };
 
 pub const BytecodeProg = struct {
@@ -452,17 +461,18 @@ inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                 }
                 if (inst.op == .LIST_CONCAT) {
                     // The data blob holds the inner lists' elements: its salt
-                    // keys off the innermost element type.
-                    switch (types[a0]) {
-                        .array => |a| blk: {
-                            var lmt = type_checker.heapType(a.elem) catch break :blk;
+                    // keys off the innermost element type. Fall back to Opaque
+                    // when the operand's type does not expose a list element.
+                    inst_out.aux_type = type_checker.anyType(.{ .opaque_ = .{} }) catch null;
+                    if (types[a0] == .array) {
+                        if (type_checker.heapType(types[a0].array.elem)) |m| {
+                            var lmt = m;
                             defer lmt.deinit();
                             switch (lmt.x) {
                                 .list => |l| inst_out.aux_type = l.elem,
                                 else => {},
                             }
-                        },
-                        else => {},
+                        } else |_| {}
                     }
                 }
                 if (inst.op == .EVAL) {

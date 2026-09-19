@@ -5,6 +5,7 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const spore = @import("spore");
 const zigcelium = @import("zigcelium");
+const myccanon = @import("myccanon");
 const pathset = @import("pathset.zig");
 
 const buildm = @import("build.zig");
@@ -20,7 +21,6 @@ pub const PathSet = pathset.PathSet;
 pub const Pipeline = @import("pipeline.zig").Pipeline;
 
 const spore_exec = sys.exec.spore;
-const mvm_exec = sys.exec.mvm;
 
 // StdLib is the want standard library: a JSONSource whose keys are package
 // paths relative to the top-level stdlib/ (e.g. "build/build.sp") and whose
@@ -63,7 +63,7 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
 /// current working directory, so scripts can bind-mount it into containers.
 /// The spore side marshals the same shape (`ns.NS` is
 /// `List (Product String AnyValue)`).
-pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm_exec.NS {
+pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !myccanon.NS {
     // The cwd port binds the current working directory by its absolute host
     // path, so containers can bind-mount it (the shim resolves host_ro/host_rw
     // mounts against the host filesystem before entering the container).
@@ -81,7 +81,7 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm_exec.NS {
         // ignore-stdio (e.g. zig's linker driver) can bind it at /dev/null.
         .{ .key = "devnull", .port = .{ .host_rw = "/dev/null" } },
     };
-    var entries: [known.len]mvm_exec.NSEntry = undefined;
+    var entries: [known.len]myccanon.NSEntry = undefined;
     for (known, 0..) |k, i| {
         const myc_port = try bsys.add_port(k.port);
         // AnyValue.init (not makeAnyValue) so the Port descriptor closure is
@@ -91,9 +91,9 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !mvm_exec.NS {
             .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, myc_port),
         };
     }
-    // The namespace entries marshal plain (mvm.ns_marshaller) so the value's
-    // descriptor matches the spore stdlib's ns.NS exactly.
-    return try mvm_exec.ns_marshaller.marshal([]mvm_exec.NSEntry, io, wo, entries[0..]);
+    // The namespace entries marshal as myccanon's canonical NS shape so the
+    // value's descriptor matches the spore stdlib's ns.NS exactly.
+    return try myccanon.makeNS(io, wo, entries[0..]);
 }
 
 /// wantStdLibRoot renders the embedded want stdlib (StdLib) into a wantfs.Root
@@ -144,7 +144,7 @@ pub fn run(io: std.Io, bsys: *sys.System, path: []const u8) !void {
     const wo = v.snap.wo();
 
     const stdlib_root = try wantStdLibRoot(allocator, io, wo);
-    const task = spore_exec.Task{
+    const task = spore_exec.RunTask{
         .srcs = &.{
             .{ .prefix = "_/", .root = v.snap.root() },
             .{ .prefix = "", .root = stdlib_root },

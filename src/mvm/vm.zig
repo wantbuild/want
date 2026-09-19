@@ -162,16 +162,7 @@ pub const VM = struct {
         if (self.state == .Panicking) return error.Panic;
         if (self.state != .Halted) return error.NotHalted;
         const res = self.result_value orelse return error.NoResult;
-        if (res.ref.cid != 0) {
-            if (res._type.ref.cid != 0) {
-                try res.sync(self.io, self.allocator, self.reader(), dst);
-            } else {
-                try stores.copy(self.io, self.allocator, self.reader(), dst, res.ref.cid, 0);
-            }
-        }
-        if (res._type.ref.cid != 0) {
-            try res._type.sync(self.io, self.allocator, self.reader(), dst);
-        }
+        try res.sync(self.io, self.allocator, self.reader(), dst);
         if (Out == myc.AnyValue) {
             return res;
         } else if (Out == void or Out == myc.Unit) {
@@ -380,7 +371,7 @@ pub const VM = struct {
                     // The blob's salt derives from the posted value's own
                     // type (values.storeKey), recorded in aux_type at
                     // compile time.
-                    const cid = try self.postValue(v, inst.aux_type);
+                    const cid = try self.postValue(v, try inst.auxType());
                     try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
                 },
                 .LOAD => {
@@ -395,12 +386,12 @@ pub const VM = struct {
                     var buf: std.ArrayListUnmanaged(u8) = .empty;
                     var total_len: u32 = 0;
                     for (0..n) |k| {
-                        const l = decodeList(ls[k * list_bytes .. (k + 1) * list_bytes]);
+                        const l = try decodeList(ls[k * list_bytes .. (k + 1) * list_bytes]);
                         const blob = try self.readBlob(l.ref);
                         try buf.appendSlice(self.arena.allocator(), blob);
                         total_len += l.len;
                     }
-                    const new_ref = try self.postListData(buf.items, inst.aux_type, total_len);
+                    const new_ref = try self.postListData(buf.items, try inst.auxType(), total_len);
                     const out = try self.makeListData(new_ref, total_len);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
@@ -417,8 +408,9 @@ pub const VM = struct {
                 },
                 .PANIC => {
                     const x_bytes = self.getReg(frame, inst.arg0.reg);
-                    const cid = try self.postValue(x_bytes, inst.aux_type);
-                    const fault = myc.AnyValue{ ._type = inst.aux_type, .ref = .{ .cid = cid } };
+                    const at = try inst.auxType();
+                    const cid = try self.postValue(x_bytes, at);
+                    const fault = myc.AnyValue{ ._type = at, .ref = .{ .cid = cid } };
                     self.panic(fault);
                     steps += 1;
                     break;
@@ -520,8 +512,9 @@ pub const VM = struct {
                         try self.setReg(frame, inst.dest_reg, res.data);
                     } else {
                         const input_bytes = self.getReg(frame, inst.arg1.reg);
-                        const input_cid = try self.postValue(input_bytes, inst.aux_type);
-                        const input_av = myc.AnyValue{ ._type = inst.aux_type, .ref = .{ .cid = input_cid } };
+                        const at = try inst.auxType();
+                        const input_cid = try self.postValue(input_bytes, at);
+                        const input_av = myc.AnyValue{ ._type = at, .ref = .{ .cid = input_cid } };
                         const callee_prog = try self.loadProg(proc.prog);
                         const callee_ctx = inst.callee_ctx orelse return error.MissingCalleeContext;
                         const callee_bc = try self.getOrCompile(proc.prog, callee_prog, callee_ctx);
@@ -539,10 +532,11 @@ pub const VM = struct {
                     @memcpy(std.mem.asBytes(&port), port_val[0..32]);
 
                     const val_bytes = self.getReg(frame, inst.arg1.reg);
-                    const value_cid = try self.postValue(val_bytes, inst.aux_type);
-                    try inst.aux_type.sync(self.io, self.allocator, self.reader(), self.writable().wo());
+                    const at = try inst.auxType();
+                    const value_cid = try self.postValue(val_bytes, at);
+                    try at.sync(self.io, self.allocator, self.reader(), self.writable().wo());
                     const any_value = myc.AnyValue{
-                        ._type = inst.aux_type,
+                        ._type = at,
                         .ref = .{ .cid = value_cid },
                     };
                     const result = try handler.interact(handler.ctx, port, any_value, self.writable());
@@ -572,7 +566,7 @@ pub const VM = struct {
                 },
                 .LIST_SLOT => {
                     const l_data = self.getReg(frame, inst.arg0.reg);
-                    const list = decodeList(l_data);
+                    const list = try decodeList(l_data);
                     const slot = readU32(self.getReg(frame, inst.arg1.reg));
                     const e = inst.aux;
                     if (slot >= list.len) {
@@ -587,7 +581,7 @@ pub const VM = struct {
                 },
                 .LIST_APPEND => {
                     const l_data = self.getReg(frame, inst.arg0.reg);
-                    const list = decodeList(l_data);
+                    const list = try decodeList(l_data);
                     const x = self.getReg(frame, inst.arg1.reg);
                     const old = try self.readBlob(list.ref);
                     const e = x.len * 8;
@@ -596,7 +590,7 @@ pub const VM = struct {
                     @memset(buf, 0);
                     writeBits(buf, 0, list.len * e, old, 0);
                     writeBits(buf, list.len * e, e, x, 0);
-                    const new_ref = try self.postListData(buf, inst.aux_type, list.len + 1);
+                    const new_ref = try self.postListData(buf, try inst.auxType(), list.len + 1);
                     const out = try self.makeListData(new_ref, list.len + 1);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
@@ -614,12 +608,10 @@ pub const VM = struct {
                     try self.setReg(frame, inst.dest_reg, data);
                 },
                 .PROC => {
-                    const inv = self.getReg(frame, inst.arg0.reg);
-                    const outv = self.getReg(frame, inst.arg1.reg);
+                    // The Proc value is the AnyProg operand; its type is the
+                    // program's compiled out_type, so no descriptor needs to be
+                    // rebuilt here.
                     const pv = self.getReg(frame, inst.arg2.reg);
-                    const in_ty = decodeAnyType(inv);
-                    const out_ty = decodeAnyType(outv);
-                    _ = try myc.post(myc.ProcType, self.io, self.mem.wo(), myc.ProcType{ .in = in_ty, .out = out_ty });
                     try self.setReg(frame, inst.dest_reg, pv);
                 },
                 .SECTION => {
@@ -634,7 +626,7 @@ pub const VM = struct {
                 },
                 .LIST_SECTION => {
                     const l_data = self.getReg(frame, inst.arg0.reg);
-                    const list = decodeList(l_data);
+                    const list = try decodeList(l_data);
                     const start = readU32(self.getReg(frame, inst.arg1.reg));
                     const end = readU32(self.getReg(frame, inst.arg2.reg));
                     if (end < start or end > list.len) return error.OutOfRange;
@@ -652,13 +644,13 @@ pub const VM = struct {
                     const n = end - start;
                     const e = inst.aux;
                     const bits = try sliceBits(self.arena.allocator(), arr, start * e, n * e);
-                    const new_ref = try self.postListData(bits, inst.aux_type, n);
+                    const new_ref = try self.postListData(bits, try inst.auxType(), n);
                     const out = try self.makeListData(new_ref, n);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
                 .LIST_SLICE => {
                     const l_data = self.getReg(frame, inst.arg0.reg);
-                    const list = decodeList(l_data);
+                    const list = try decodeList(l_data);
                     const start = readU32(self.getReg(frame, inst.arg1.reg));
                     const end = readU32(self.getReg(frame, inst.arg2.reg));
                     if (end < start or end > list.len) return error.OutOfRange;
@@ -666,7 +658,7 @@ pub const VM = struct {
                     const e = inst.aux;
                     const blob = try self.readBlob(list.ref);
                     const bits = try sliceBits(self.arena.allocator(), blob, start * e, n * e);
-                    const new_ref = try self.postListData(bits, inst.aux_type, n);
+                    const new_ref = try self.postListData(bits, try inst.auxType(), n);
                     const out = try self.makeListData(new_ref, n);
                     try self.setReg(frame, inst.dest_reg, out);
                 },
@@ -797,9 +789,7 @@ pub const VM = struct {
                     (frame.last_out_type orelse frame.bytecode.out_type)
                 else
                     frame.bytecode.out_type;
-                if (out_type.ref.cid != 0) {
-                    out_type.sync(self.io, self.allocator, self.reader(), self.writable().wo()) catch {};
-                }
+                try out_type.sync(self.io, self.allocator, self.reader(), self.writable().wo());
                 const cid = try self.postValue(out_bytes, out_type);
                 self.data_stack.shrinkRetainingCapacity(frame.frame_base);
                 self.result_value = myc.AnyValue{
@@ -858,10 +848,8 @@ pub const VM = struct {
             .lazy => 0,
         };
         const key = cache.CacheKey{ .prog = any_prog.ref.cid, .in = in_cid };
-        if (any_prog.ref.cid != 0) {
-            if (self.translation_cache.get(key)) |cached| {
-                return cached;
-            }
+        if (self.translation_cache.get(key)) |cached| {
+            return cached;
         }
         // mycelium's analyzer is the source of truth for per-node types (and
         // conds/known_at/effects); the analyzer caches the result so the same
@@ -870,13 +858,7 @@ pub const VM = struct {
         const info = try self.analyzer.analyze(self.io, self.analysisStore(), ctx, any_prog);
         var bc = try bytecode.compile(self.allocator, prog, &self.checker, info.nodes);
         bc.infos = info.nodes;
-        if (any_prog.ref.cid != 0) {
-            return try self.translation_cache.put(key, bc);
-        } else {
-            const ptr = try self.arena.allocator().create(bytecode.BytecodeProg);
-            ptr.* = bc;
-            return ptr;
-        }
+        return try self.translation_cache.put(key, bc);
     }
 
     fn loadData(self: *VM, cid: stores.CID, buf: []u8) anyerror!?[]const u8 {
@@ -996,7 +978,6 @@ fn vmPost(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerr
 
 fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
     const self: *VM = @ptrCast(@alignCast(ptr));
-    if (cid == 0) return error.BlobNotFound;
 
     if (self.mem.ro().get(io, cid, buf)) |n| {
         return n;
@@ -1058,31 +1039,10 @@ fn readU32(data: []const u8) u32 {
     return x;
 }
 
-fn readType2(data: []const u8) myc.Type2 {
-    var t2: myc.Type2 = undefined;
-    @memset(std.mem.asBytes(&t2), 0);
-    @memcpy(std.mem.asBytes(&t2)[0..@min(data.len, @sizeOf(myc.Type2))], data[0..@min(data.len, @sizeOf(myc.Type2))]);
-    return t2;
-}
-
-fn decodeAnyType(data: []const u8) myc.AnyType {
-    if (data.len >= 36) {
-        return myc.AnyType{
-            .ref = .{ .cid = readCID(data[0..32]) },
-            .type2 = readType2(data[32..36]),
-        };
-    } else {
-        return myc.AnyType{
-            .ref = .{ .cid = 0 },
-            .type2 = readType2(data),
-        };
-    }
-}
-
 const DecodedList = struct { ref: stores.CID, len: u32 };
 
-fn decodeList(data: []const u8) DecodedList {
-    if (data.len < 36) return .{ .ref = 0, .len = 0 };
+fn decodeList(data: []const u8) !DecodedList {
+    if (data.len < 36) return error.ShortList;
     return .{ .ref = readCID(data[0..32]), .len = readU32(data[32..36]) };
 }
 

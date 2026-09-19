@@ -117,14 +117,16 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     var v = try view(io, bsys, path);
     defer v.deinit(bsys.alloc);
 
-    const task = spore_exec.Task{
-        .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
-        .path = v.target,
-    };
     const spawned = if (std.mem.eql(u8, path, "./..."))
-        try spore_exec.spawnRunAllTests(io, bsys, v.snap.ro, v.snap.wo(), task)
+        try spore_exec.spawnRunAllTests(io, bsys, v.snap.ro, v.snap.wo(), .{
+            .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
+            .path = v.target,
+        })
     else
-        try spore_exec.spawnRunTests(io, bsys, v.snap.ro, v.snap.wo(), task);
+        try spore_exec.spawnRunTests(io, bsys, v.snap.ro, v.snap.wo(), .{
+            .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
+            .path = v.target,
+        });
     const job = spawned[1];
     const result = try job.await();
 
@@ -206,9 +208,11 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     var v = try view(io, bsys, path);
     defer v.deinit(bsys.alloc);
 
-    const task = spore_exec.Task{
+    const ns = try spore_exec.emptyNS(io, v.snap.wo());
+    const task = spore_exec.RunTask{
         .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
         .path = v.target,
+        .ns = ns,
     };
     const spawned = try spore_exec.spawnRun(io, bsys, v.snap.ro, v.snap.wo(), task);
     const job = spawned[1];

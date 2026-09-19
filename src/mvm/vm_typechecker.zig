@@ -1170,7 +1170,6 @@ pub const VM = struct {
     /// craftType interprets a node value that evaluates to a type (either an
     /// AnyType or a Type2) into a concrete AnyType descriptor.
     fn craftType(self: *VM, t: Value) !myc.AnyType {
-        _ = self;
         return switch (t._type) {
             .any_type => blk: {
                 if (t.data.len < AT_BYTES) return error.InvalidDataLength;
@@ -1183,7 +1182,7 @@ pub const VM = struct {
                 if (t.data.len < @sizeOf(myc.Type2)) return error.InvalidDataLength;
                 var t2: myc.Type2 = undefined;
                 @memcpy(std.mem.asBytes(&t2), t.data[0..@sizeOf(myc.Type2)]);
-                break :blk myc.AnyType{ .ref = .{ .cid = 0 }, .type2 = t2 };
+                break :blk try self.anyType(.{ .type2 = t2 });
             },
             else => error.NotAType,
         };
@@ -1297,24 +1296,17 @@ pub const VM = struct {
 
     /// dyn converts an AnyType descriptor into its runtime dyn.Type form,
     /// deep-copying any product/sum field slices into the arena so the value
-    /// outlives the temporary ManType arena. A zero-ref descriptor (a SELF
-    /// marker or the Opaque placeholder) carries only its type code.
+    /// outlives the temporary ManType arena.
     fn dyn(self: *VM, at: myc.AnyType) !myc.DynType {
-        if (at.ref.cid == 0) return .{ .type2 = at.type2 };
         var ht = try self.heapType(at);
         defer ht.deinit();
         return dupDyn(self.arena.allocator(), ht.x);
     }
 
     /// anyType converts a runtime dyn.Type back into an AnyType descriptor,
-    /// posting its payload to the VM's writable store. A bare `.type2` (e.g. a
-    /// SELF marker) carries no payload and is returned as a zero-ref
-    /// descriptor.
+    /// posting its payload to the VM's writable store.
     pub fn anyType(self: *VM, ty: myc.DynType) !myc.AnyType {
-        return switch (ty) {
-            .type2 => |t2| myc.AnyType{ .ref = .{ .cid = 0 }, .type2 = t2 },
-            else => myc.AnyType.initDyn(self.io, self.mem.rw().wo(), ty),
-        };
+        return myc.AnyType.initDyn(self.io, self.mem.rw().wo(), ty);
     }
 
     /// dupDyn deep-copies a dyn.Type into `allocator`, so the product/sum
@@ -1490,7 +1482,6 @@ fn writeBits(out: []u8, bit_off: usize, count: usize, src: []const u8, src_off: 
 
 fn roGet(ptr: *anyopaque, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
     const self: *VM = @ptrCast(@alignCast(ptr));
-    if (cid == 0) return error.BlobNotFound;
     if (self.ro.get(io, cid, buf)) |n| return n else |err| switch (err) {
         error.BlobNotFound => {},
         error.EndOfStream => return 0,
