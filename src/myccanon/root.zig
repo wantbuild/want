@@ -135,6 +135,43 @@ pub fn freeTypeInfo(alloc: std.mem.Allocator, info: TypeInfo) void {
     alloc.free(info.fields);
 }
 
+/// ClosureInfo is the mark of a Closure Distinct. Its `kind` is always the
+/// string "closure", which keeps closure marks from colliding with any other
+/// structurally-typed mark (struct, tagged union, enum).
+pub const ClosureInfo = struct {
+    kind: []const u8,
+};
+
+const MycClosureInfo = zmyc.typeOfMarshal(ClosureInfo);
+
+/// computeClosureMark derives the canonical closure mark AnyType through the
+/// same path annotatedClosureType uses, so recognizers can compare a mark's
+/// `_type` against a cached descriptor.
+fn computeClosureMark(io: std.Io, s: stores.WO) !myc.AnyType {
+    const infom = try zmyc.marshal(ClosureInfo, io, s, .{ .kind = "closure" });
+    const av = try myc.AnyValue.init(MycClosureInfo, io, s, infom);
+    return av._type;
+}
+
+var ANYTYPE_CLOSURE: myc.Once(myc.AnyType, computeClosureMark) = .{};
+
+/// annotatedClosureType produces a DistinctType that represents a closure: a
+/// Distinct whose base is `Product[Ctx, Proc[Product[Ctx, In], Out]]` and
+/// whose mark carries the `"closure"` kind.
+pub fn annotatedClosureType(io: std.Io, s: stores.WO, base: myc.AnyType) !myc.DistinctType {
+    const infom = try zmyc.marshal(ClosureInfo, io, s, .{ .kind = "closure" });
+    const mark = try myc.AnyValue.init(MycClosureInfo, io, s, infom);
+    return .{ .base = base, .mark = mark };
+}
+
+/// isClosure reports whether `x` is a Closure: a Distinct whose base is a
+/// Product and whose mark carries the closure kind.
+pub fn isClosure(x: myc.DistinctType) !bool {
+    if (x.base.type2.code != .PRODUCT) return false;
+    const canon = try ANYTYPE_CLOSURE.get();
+    return x.mark._type == canon;
+}
+
 /// enum_max_width is the widest enum base the annotation supports: enum values
 /// are stored and returned as u32, so a base wider than 32 bits is not
 /// representable.

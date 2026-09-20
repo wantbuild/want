@@ -20,6 +20,8 @@ pub const StructLayout = sc.StructLayout;
 pub const StructLayoutField = sc.StructLayoutField;
 pub const UnionLayout = sc.UnionLayout;
 pub const collectCaptures = sc.collectCaptures;
+pub const buildClosureType = sc.buildClosureType;
+pub const ClosureParts = sc.ClosureParts;
 pub const resolveType = sc.resolveType;
 pub const resolveStructLayout = sc.resolveStructLayout;
 pub const resolveUnionLayout = sc.resolveUnionLayout;
@@ -97,15 +99,16 @@ pub const MaxParams = 32;
 /// type2.data is otherwise unused for PROC types.
 pub const proc_input_flag: u24 = 1;
 
-/// LambdaKind selects how a Lambda is compiled:
+/// LambdaKind selects how a Lambda is compiled (an internal knob; the
+/// `#proc`/`#closure` directives were removed):
 ///
 ///   * `.auto` — compile a closure only when the lambda closes over any
 ///     enclosing-scope variable; otherwise compile a plain proc.
 ///   * `.closure` — always compile a closure (Product[Ctx, In] input), even
-///     when the closure context is Unit.
+///     when the closure context is empty; used to auto-wrap a non-capturing
+///     lambda in a closure-typed position.
 ///   * `.proc` — always compile a plain proc (In-only input); a lambda that
-///     closes over enclosing-scope variables is an error, since those cannot
-///     be closed over at compile time.
+///     closes over enclosing-scope variables is an error.
 pub const LambdaKind = enum { auto, closure, proc };
 
 /// numWidth returns the smallest bit width that can hold `v`: 1 bit for 0/1,
@@ -386,7 +389,9 @@ pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const F
         // known, so the binding checks against typed slots instead of being
         // rejected as untyped. A Proc binding in particular lets `#loop`/`#map`
         // take a runtime proc value whose descriptor is known at compile time.
-        .port, .proc, .ref, .lazy => .{ .node = node, .bits = null, .ty = ty },
+        // AnyValue and opaque are real types too: a captured variable of one
+        // of these types has a known (if erased) layout.
+        .port, .proc, .ref, .lazy, .any_value, .opaque_ => .{ .node = node, .bits = null, .ty = ty },
         else => .{ .node = node, .bits = null, .ty = null },
     };
 }
@@ -467,6 +472,12 @@ pub const Gen = struct {
     /// into this flat product so the callee's FIELD parameter bindings (which
     /// index the input flat) resolve correctly for 3+ parameters.
     input_flat: ?myc.AnyType = null,
+    /// implicit_anyvalue allows the Unit/unconstrained-return convention: a
+    /// lambda with no resolved return type (Unit) has an AnyValue output, and
+    /// its body's concrete result is erased into it. An explicitly declared
+    /// `AnyValue` return is strict: a concrete result must be wrapped with
+    /// `#anyValue`.
+    implicit_anyvalue: bool = false,
     /// consts holds the raw value bytes and types of the compile-time
     /// constants a body references (referenced Proc values, string literals,
     /// type descriptors). They are packed into the program's data product so a
@@ -1110,9 +1121,11 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     const out_at = try lambdaOutType(io, wo, ret_ty, expected);
     const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
     // When neither the simple expected type nor the resolved return type
-    // constrains the body (AnyValue, Unit, unknown), the declared out falls
-    // back to AnyValue; pass it as the body's expected type so a concrete
-    // result is erased into a real AnyValue cell.
+    // constrains the body (Unit, unknown), the declared out falls back to
+    // AnyValue and the body's concrete result is erased (the Unit convention).
+    // An explicitly declared `AnyValue` passes a non-null `expected`, so its
+    // body is strict and requires `#anyValue` for concrete results.
+    gen.implicit_anyvalue = (expected == null and ret_ty == null);
     const body_expected: ?myc.DynType = expected orelse ret_ty orelse .{ .any_value = .{} };
     const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body.parsed.Body, body_expected, ctx, body.beg, body.end);
 
@@ -1374,8 +1387,121 @@ pub fn compileEnumValue(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
 /// proc shape (see LambdaKind); the current scope is the lambda's
 /// enclosing scope for capture analysis. Only an `any` or Proc expected
 /// type is compatible.
+/// ClosurePartsAt is the compile-time decomposition of a closure's Distinct
+/// type: the context type, the user-visible input `In`, the output, and the
+/// inner proc's full input `Product[Ctx, In]`.
+pub const ClosurePartsAt = struct {
+    ctx_at: myc.AnyType,
+    in_at: myc.AnyType,
+    out_at: myc.AnyType,
+    proc_in_at: myc.AnyType,
+    ctx_ty: myc.DynType,
+    in_ty: myc.DynType,
+    out_ty: myc.DynType,
+};
+
+/// closurePartsAt decomposes a closure Distinct type into its parts, or null
+/// when `d` is not a closure.
+pub fn closurePartsAt(io: std.Io, wo: stores.WO, gen: *Gen, d: myc.DistinctType) !?ClosurePartsAt {
+    if (!try myccanon.isClosure(d)) return null;
+    const base = try gen.loadDynType(io, wo, d.base);
+    const base_fs = switch (base) {
+        .product => |fs| fs,
+        else => return null,
+    };
+    if (base_fs.len != 2) return null;
+    const ctx_at = base_fs[0];
+    const proc_at = base_fs[1];
+    const pd = try gen.loadDynType(io, wo, proc_at);
+    const p = switch (pd) {
+        .proc => |p| p,
+        else => return null,
+    };
+    const pin = try gen.loadDynType(io, wo, p.in);
+    const pin_fs = switch (pin) {
+        .product => |fs| fs,
+        else => return null,
+    };
+    if (pin_fs.len != 2) return null;
+    return .{
+        .ctx_at = ctx_at,
+        .in_at = pin_fs[1],
+        .out_at = p.out,
+        .proc_in_at = p.in,
+        .ctx_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, ctx_at),
+        .in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pin_fs[1]),
+        .out_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, p.out),
+    };
+}
+
+/// isClosureType reports whether a static spore type is a closure Distinct.
+pub fn isClosureType(io: std.Io, gen: *Gen, ty: ?myc.DynType) bool {
+    _ = io;
+    _ = gen;
+    const t = ty orelse return false;
+    if (t != .distinct) return false;
+    return myccanon.isClosure(t.distinct) catch false;
+}
+
+/// buildCtxNode packs a lambda's captured values into its Ctx value: the
+/// single capture cell for one capture, a Product of the capture cells for
+/// several, or the empty product for a forced closure with none. Captures
+/// must have statically-known types (spore is statically typed).
+pub fn buildCtxNode(io: std.Io, wo: stores.WO, gen: *Gen, ctx_at: myc.AnyType, captures: []const Capture) anyerror!myc.Builder.Node {
+    if (captures.len == 0) {
+        const ex = try gen.craftExemplar(io, wo, ctx_at);
+        return gen.pb.craft(ex, try gen.imm(io, wo, 0, 0));
+    }
+    if (captures.len == 1) {
+        const c = captures[0];
+        _ = c.code.ty orelse return error.CaptureTypeUnknown;
+        const ex = try gen.craftExemplar(io, wo, ctx_at);
+        return gen.pb.craft(ex, c.code.node);
+    }
+    var acc: ?myc.Builder.Node = null;
+    for (captures) |c| {
+        const ct = c.code.ty orelse return error.CaptureTypeUnknown;
+        const unit = try wrapCellAsUnit(io, wo, gen, c.code.node, ct);
+        acc = if (acc) |a| try gen.pb.concat(a, unit) else unit;
+    }
+    const ex = try gen.craftExemplar(io, wo, ctx_at);
+    return gen.pb.craft(ex, acc.?);
+}
+
+/// buildClosureValue builds a closure value from a compiled (closure-shaped)
+/// proc and its captures: a Distinct value whose base is `Product[Ctx,
+/// Proc[Product[Ctx, In], Out]]`. The captures are bound at creation time.
+pub fn buildClosureValue(io: std.Io, wo: stores.WO, gen: *Gen, proc_value: myc.AnyValue, captures: []const Capture) anyerror!Code {
+    const proc_dyn = try gen.loadDynType(io, wo, proc_value._type);
+    if (std.meta.activeTag(proc_dyn) != .proc) return error.ExpectedProcType;
+    const in_dyn = try gen.loadDynType(io, wo, proc_dyn.proc.in);
+    const in_fs = switch (in_dyn) {
+        .product => |fs| fs,
+        else => return error.ExpectedProcType,
+    };
+    if (in_fs.len != 2) return error.ExpectedProcType;
+    const ctx_at = in_fs[0];
+    const inner_in_at = in_fs[1];
+    const out_at = proc_dyn.proc.out;
+
+    const ctx_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, ctx_at);
+    const ctx_node = try buildCtxNode(io, wo, gen, ctx_at, captures);
+    const proc_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, proc_value._type);
+    const proc_node = try gen.refConst(io, proc_value);
+    const pair_bits = try gen.pb.concat(
+        try wrapCellAsUnit(io, wo, gen, ctx_node, ctx_ty),
+        try wrapCellAsUnit(io, wo, gen, proc_node, proc_ty),
+    );
+    const built = try buildClosureType(io, wo, inner_in_at, out_at, ctx_at);
+    const exemplar = try gen.craftExemplar(io, wo, built.at);
+    return .{ .node = try gen.pb.craft(exemplar, pair_bits), .ty = .{ .distinct = built.d } };
+}
+
 pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, lambda: ast_mod.AST.Lambda, expected: ?myc.DynType, kind: LambdaKind) anyerror!Code {
-    _ = .{ io, wo, diags, node };
+    _ = node;
+    // An expected closure type forces the closure shape even with no captures
+    // (the context is then the empty product).
+    const want_closure = isClosureType(io, gen, expected);
     if (expected) |exp| {
         switch (classifyExpected(exp)) {
             .any => {},
@@ -1383,14 +1509,22 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
                 return error.CannotInfer;
             },
             .other => {
-                if (std.meta.activeTag(exp) != .proc) {
+                const is_proc = std.meta.activeTag(exp) == .proc;
+                if (!is_proc and !want_closure) {
                     return error.CannotInfer;
                 }
             },
         }
     }
-    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, kind, scope, gen.analyzer);
-    return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = .{ .proc = .{ .in = std.mem.zeroes(myc.AnyType), .out = std.mem.zeroes(myc.AnyType) } } };
+    const captures = try collectCaptures(gen.alloc, lambda, scope);
+    defer gen.alloc.free(captures);
+    const actual_kind: LambdaKind = if (kind == .closure or want_closure) .closure else kind;
+    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, actual_kind, scope, gen.analyzer);
+    if (captures.len > 0 or actual_kind == .closure) {
+        return buildClosureValue(io, wo, gen, proc_value, captures);
+    }
+    const proc_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, proc_value._type);
+    return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = proc_ty };
 }
 
 /// conform checks a compiled Code against an expected type, returning the
@@ -1403,13 +1537,15 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
 pub fn conform(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, result: Code, expected: ?myc.DynType, node: ast_mod.AST) anyerror!Code {
     _ = .{ scope, diags, node };
     const exp = expected orelse return result;
-    // An expected AnyValue requires a real erased cell: there is no implicit
-    // conversion. A concrete result is lowered (POST + tag + CRAFT) into a
-    // 544-bit AnyValue cell; a result that is already erased (AnyValue, opaque)
-    // is acceptable as-is.
+    // There is no implicit conversion to AnyValue, except under the Unit
+    // convention (a lambda with no resolved return type): a concrete value
+    // used where an explicitly-declared AnyValue is expected must be wrapped
+    // with `#anyValue`. A result that is already erased (AnyValue, opaque,
+    // AnyType) is acceptable.
     if (std.meta.activeTag(exp) == .any_value) {
         if (result.ty) |got| {
             if (classifyExpected(got) == .any) return result;
+            if (!gen.implicit_anyvalue) return error.AnyValueRequired;
             const cell = try anyValueCell(io, wo, gen, result);
             return .{ .node = cell, .ty = .{ .any_value = .{} } };
         }
@@ -2244,6 +2380,45 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const result: Code = .{ .node = try gen.pb.anyValueUnwrap(type_node, av.node), .bits = dynTypeBits(ty), .ty = ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
+            // anyValue(x) => AnyValue: explicitly erase `x` into an AnyValue
+            // cell (value ref + type descriptor). There is no implicit
+            // conversion to AnyValue; a value used where AnyValue is expected
+            // must be wrapped with this primitive. Wrapping is unconditional:
+            // an AnyValue input produces a nested AnyValue-of-AnyValue cell.
+            .anyValue => {
+                if (children.len != 2) return error.UnsupportedBody;
+                const x = try compileAST(io, wo, gen, scope, diags, children[1], null);
+                if (x.ty == null) return error.CannotInfer;
+                const cell = try anyValueCell(io, wo, gen, x);
+                const result: Code = .{ .node = cell, .bits = null, .ty = .{ .any_value = .{} } };
+                return conform(io, wo, gen, scope, diags, result, expected, node);
+            },
+            // anyType(T) => AnyType: box the type descriptor of T. A value of
+            // mycelium type AnyType *is* a type descriptor (a Ref to the
+            // descriptor payload plus a Type2 code), so this is a compile-time
+            // constant. `#unwrapAnyType` recovers the descriptor at runtime.
+            .anyType => {
+                if (children.len != 2) return error.UnsupportedBody;
+                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, children[1]);
+                const at = try anyTypeFor(io, wo, ty);
+                const box_ty: myc.DynType = .{ .any_type = .{} };
+                const box_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, box_ty));
+                const result: Code = .{ .node = box_node, .bits = null, .ty = box_ty };
+                return conform(io, wo, gen, scope, diags, result, expected, node);
+            },
+            // unwrapAnyType(T, box) => the type descriptor T carried by `box`,
+            // as a runtime value of T's Type2 kind. Panics at runtime on a
+            // mismatch. This is a type-level unwrap: its result is the type
+            // descriptor itself, not a value of type T.
+            .unwrapAnyType => {
+                if (children.len != 3) return error.UnsupportedBody;
+                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, children[1]);
+                const t2 = ty.mtype();
+                const type_node = try gen.craftExemplar(io, wo, try anyTypeFor(io, wo, .{ .type2 = t2 }));
+                const box = try compileAST(io, wo, gen, scope, diags, children[2], null);
+                const result: Code = .{ .node = try gen.pb.anyTypeUnwrap(type_node, box.node), .bits = null, .ty = .{ .type2 = t2 } };
+                return conform(io, wo, gen, scope, diags, result, expected, node);
+            },
             // apply(proc, input) => output. When the callee is the self
             // op (a recursion), the result has the enclosing lambda's
             // return type; the input is compiled at its natural width
@@ -2299,38 +2474,6 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             ._const => {
                 if (children.len != 2) return error.UnsupportedBody;
                 return compileAST(io, wo, gen, scope, diags, children[1], expected);
-            },
-            // (#proc <lambda>) compiles the lambda as a proc: an In-only
-            // input, no closure-context parameter. The lambda must not
-            // close over any enclosing-scope variable: those cannot be
-            // closed over at compile time, so a capturing lambda is an
-            // error. The 3-argument form is the mycelium-level
-            // proc(in_ty, out_ty, anyprog) constructor.
-            ._proc => {
-                if (children.len == 2) {
-                    const lambda = switch (children[1].parsed) {
-                        .Lambda => |l| l,
-                        else => return error.ExpectedLambdaValue,
-                    };
-                    return compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected, .proc);
-                }
-                if (children.len != 4) return error.UnsupportedBody;
-                const in_ty = try compileAST(io, wo, gen, scope, diags, children[1], null);
-                const out_ty = try compileAST(io, wo, gen, scope, diags, children[2], null);
-                const prog = try compileAST(io, wo, gen, scope, diags, children[3], null);
-                const result: Code = .{ .node = try gen.pb.procSep(in_ty.node, out_ty.node, prog.node) };
-                return conform(io, wo, gen, scope, diags, result, expected, node);
-            },
-            // (#closure <lambda>) always compiles the lambda as a closure:
-            // a Product[Ctx, In] input with the closure context as the
-            // first parameter, even when the context is Unit.
-            .closure => {
-                if (children.len != 2) return error.UnsupportedBody;
-                const lambda = switch (children[1].parsed) {
-                    .Lambda => |l| l,
-                    else => return error.ExpectedLambdaValue,
-                };
-                return compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, expected, .closure);
             },
             else => return error.UnsupportedBody,
         }
@@ -2562,60 +2705,107 @@ fn compileProcOperand(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
     const out_ty: ?myc.DynType = if (ret_ast) |r| try resolveProcOut(io, wo, gen, r) else null;
     const out_at: ?myc.AnyType = if (out_ty) |t| try anyTypeFor(io, wo, t) else null;
 
-    // Resolve the operand to a Proc value when it is a lambda literal or a
-    // named proc (a def, builtin, or imported symbol). A scope binding (a
-    // runtime proc-typed parameter) is left to compileAST: its annotation
-    // already carries a real Proc descriptor.
-    var base: ?myc.AnyValue = null;
+    // Resolve the operand to a Proc or closure value when it is a lambda
+    // literal or a named proc (a def, builtin, or imported symbol). A scope
+    // binding (a runtime proc/closure-typed parameter) is left to compileAST:
+    // its annotation already carries a real descriptor.
     switch (node.parsed) {
-        .Lambda => |lambda| base = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, .proc, scope, gen.analyzer),
+        .Lambda => |lambda| {
+            const code = try compileLambdaExpr(io, wo, gen, scope, diags, node, lambda, null, .auto);
+            const at = try anyTypeFor(io, wo, code.ty orelse return error.ExpectedProcType);
+            return .{ .node = code.node, .at = at, .out_at = out_at, .out_ty = out_ty };
+        },
         .Symbol, .QSymbol => {
+            var base: ?myc.AnyValue = null;
             if (sym_name) |s| {
                 if (scope.get(s) == null) {
                     base = gen.builtins.get(s) orelse gen.values.get(s);
                     if (base == null) {
                         if (gen.file_scope.get(s)) |v| {
-                            if (v._type.type2.code == .PROC) base = v;
+                            if (v._type.type2.code == .PROC or v._type.type2.code == .DISTINCT) base = v;
                         }
                     }
                 }
             }
+            if (base) |b| {
+                const corrected = try procWithOut(io, wo, gen, b, out_at);
+                return .{ .node = try gen.refConst(io, corrected), .at = corrected._type, .out_at = out_at, .out_ty = out_ty };
+            }
         },
         else => {},
-    }
-    if (base) |b| {
-        const corrected = try procWithOut(io, wo, gen, b, out_at);
-        return .{ .node = try gen.refConst(io, corrected), .at = corrected._type, .out_at = out_at, .out_ty = out_ty };
     }
 
     const code = try compileAST(io, wo, gen, scope, diags, node, null);
     const ty = code.ty orelse return error.ExpectedProcType;
-    if (std.meta.activeTag(ty) != .proc) return error.ExpectedProcType;
+    const tag = std.meta.activeTag(ty);
+    if (tag != .proc and !(tag == .distinct and try myccanon.isClosure(ty.distinct))) return error.ExpectedProcType;
     return .{ .node = code.node, .at = try anyTypeFor(io, wo, ty), .out_at = out_at, .out_ty = out_ty };
 }
 
-/// ProcParts is a Proc descriptor's in/out, as both AnyType descriptors and
-/// their resolved static types. An operand's out override (when present)
-/// replaces the descriptor's out before conversion.
+/// ProcParts is a Proc or closure operand decomposed for `#loop`/`#map`: the
+/// user-visible input `In` and output, plus whether the operand is a closure
+/// (whose bound context must be supplied at each application). For a closure
+/// `in_at`/`in_ty` describe the user In, not the inner proc's
+/// `Product[Ctx, In]`.
 const ProcParts = struct {
     in_at: myc.AnyType,
     out_at: myc.AnyType,
     in_ty: myc.DynType,
     out_ty: myc.DynType,
+    closure: bool = false,
+    ctx_at: ?myc.AnyType = null,
+    ctx_ty: ?myc.DynType = null,
 };
 
 fn procParts(io: std.Io, wo: stores.WO, gen: *Gen, op: ProcOperand) anyerror!ProcParts {
     const dyn = try gen.loadDynType(io, wo, op.at);
-    if (std.meta.activeTag(dyn) != .proc) return error.ExpectedProcType;
-    const p = dyn.proc;
-    const out_at = op.out_at orelse p.out;
-    const out_ty = op.out_ty orelse try typeFromAnyType(std.heap.page_allocator, io, gen.ro, out_at);
-    return .{
-        .in_at = p.in,
-        .out_at = out_at,
-        .in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, p.in),
-        .out_ty = out_ty,
-    };
+    switch (dyn) {
+        .proc => |p| {
+            const out_at = op.out_at orelse p.out;
+            const out_ty = op.out_ty orelse try typeFromAnyType(std.heap.page_allocator, io, gen.ro, out_at);
+            return .{
+                .in_at = p.in,
+                .out_at = out_at,
+                .in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, p.in),
+                .out_ty = out_ty,
+            };
+        },
+        .distinct => |d| {
+            if (!try myccanon.isClosure(d)) return error.ExpectedProcType;
+            const parts = (try closurePartsAt(io, wo, gen, d)) orelse return error.ExpectedProcType;
+            return .{
+                .in_at = parts.in_at,
+                .out_at = parts.out_at,
+                .in_ty = parts.in_ty,
+                .out_ty = parts.out_ty,
+                .closure = true,
+                .ctx_at = parts.ctx_at,
+                .ctx_ty = parts.ctx_ty,
+            };
+        },
+        else => return error.ExpectedProcType,
+    }
+}
+
+/// applyOperand applies a compiled `#loop`/`#map` operand to `arg` in a fresh
+/// Gen (the recursion engines): a bare proc takes `arg` as its In; a closure
+/// takes `Product[Ctx, arg]`, using the engine input's field 0 when it is a
+/// closure value.
+pub fn applyOperand(ng: *Gen, io: std.Io, wo: stores.WO, fn_node: myc.Builder.Node, fn_at: myc.AnyType, arg: myc.Builder.Node) anyerror!myc.Builder.Node {
+    const dyn = try ng.loadDynType(io, wo, fn_at);
+    if (std.meta.activeTag(dyn) == .proc) return ng.pb.apply(fn_node, arg);
+    if (std.meta.activeTag(dyn) != .distinct or !try myccanon.isClosure(dyn.distinct)) return error.ExpectedProcType;
+    const parts = (try closurePartsAt(io, wo, ng, dyn.distinct)) orelse return error.ExpectedProcType;
+    // Unpack the closure value: field 0 is the bound context, field 1 the proc.
+    const base = try ng.pb.uncraft(fn_node);
+    const ctx_cell = try ng.pb.field(base, try ng.pb.indexConst(0));
+    const proc_cell = try ng.pb.field(base, try ng.pb.indexConst(1));
+    const ctx_unit = try wrapCellAsUnit(io, wo, ng, ctx_cell, parts.ctx_ty);
+    const arg_unit = try wrapCellAsUnit(io, wo, ng, arg, parts.in_ty);
+    const joined = try ng.pb.concat(ctx_unit, arg_unit);
+    const exemplar = try ng.craftExemplar(io, wo, parts.proc_in_at);
+    const input = try ng.pb.craft(exemplar, joined);
+    return ng.pb.apply(proc_cell, input);
 }
 
 /// concatTree bit-joins nodes left-to-right as a balanced binary tree, so the
@@ -2712,18 +2902,18 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, ou
 /// loopRecurBody emits `state := cond(shouldRun(state), self(transition(state)), state)`
 /// for a loop engine whose input is { shouldRun, transition, state }.
 fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.Builder.Node {
+    const in_dyn = try ng.loadDynType(io, wo, in_at);
     const should_run = try ng.pb.field(input, try ng.pb.indexConst(0));
     const transition = try ng.pb.field(input, try ng.pb.indexConst(1));
     const state = try ng.pb.field(input, try ng.pb.indexConst(2));
-    const gate = try ng.pb.apply(should_run, state);
+    const gate = try applyOperand(ng, io, wo, should_run, in_dyn.product[0], state);
     // Guard the transition apply on the gate: a transition must not run (nor a
     // partial transition fault) once shouldRun is false.
-    const next = try ng.pb.cond(gate, try ng.pb.apply(transition, state));
+    const next = try ng.pb.cond(gate, try applyOperand(ng, io, wo, transition, in_dyn.product[1], state));
     // A proc descriptor's out may be AnyValue (e.g. a bare B32 return), so
     // re-craft the transition result to T before it is CONCAT'd.
     const t_ex = try ng.craftExemplar(io, wo, out_at);
     const next_t = try ng.pb.craft(t_ex, next);
-    const in_dyn = try ng.loadDynType(io, wo, in_at);
     const sr_unit = try wrapUnitAt(io, wo, ng, should_run, in_dyn.product[0]);
     const tr_unit = try wrapUnitAt(io, wo, ng, transition, in_dyn.product[1]);
     const pair = try ng.pb.concat(sr_unit, tr_unit);
@@ -2744,6 +2934,7 @@ fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, i
 /// { mapFn, src, out, i }: it appends mapFn(src[i]) to `out` and advances i
 /// while i != len(src).
 fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.Builder.Node {
+    const in_dyn = try ng.loadDynType(io, wo, in_at);
     const map_fn = try ng.pb.field(input, try ng.pb.indexConst(0));
     const src = try ng.pb.field(input, try ng.pb.indexConst(1));
     const out = try ng.pb.field(input, try ng.pb.indexConst(2));
@@ -2754,7 +2945,7 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     // Guard the mapping apply on !done: on the final iteration `elem` is the
     // out-of-range zero cell, and applying the proc to it could fault (e.g. a
     // string concat dereferencing a null ref).
-    const mapped = try ng.pb.condNot(done, try ng.pb.apply(map_fn, elem));
+    const mapped = try ng.pb.condNot(done, try applyOperand(ng, io, wo, map_fn, in_dyn.product[0], elem));
     // Re-craft the mapped element to F: the proc descriptor's out may be
     // AnyValue, which LIST_APPEND/CONCAT cannot size statically.
     const list_dyn = try ng.loadDynType(io, wo, out_at);
@@ -2763,7 +2954,6 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     const mapped_t = try ng.pb.craft(f_ex, mapped);
     const out2 = try ng.pb.listAppend(out, mapped_t);
     const i_next = try add32Node(ng, io, wo, i, try ng.imm(io, wo, 32, 1));
-    const in_dyn = try ng.loadDynType(io, wo, in_at);
     const fn_unit = try wrapUnitAt(io, wo, ng, map_fn, in_dyn.product[0]);
     const src_unit = try wrapUnitAt(io, wo, ng, src, in_dyn.product[1]);
     const out_unit = try wrapUnitAt(io, wo, ng, out2, out_at);
@@ -2893,7 +3083,7 @@ fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     var k: u32 = 0;
     while (k < n) : (k += 1) {
         const slot = try gen.pb.slot(container.node, try gen.pb.indexConst(k));
-        const res = try gen.pb.apply(map_fn.node, slot);
+        const res = try applyOperand(gen, io, wo, map_fn.node, map_fn.at, slot);
         // Wrap each element in a unit Product so CONCAT joins Products, and
         // the final CRAFT flattens the resulting tree into Array[F, n].
         nodes[k] = try wrapCellAsUnit(io, wo, gen, try gen.pb.craft(f_ex, res), fp.out_ty);
@@ -2965,6 +3155,85 @@ fn erasureParam(ty: myc.DynType) bool {
 /// the head resolves to an Array or List binding, the call is a container
 /// access/assignment instead (see compileContainerCall). The result of a
 /// Proc apply is dynamic, so only an `any` expected type is provable.
+/// compileClosureApply lowers a call of a closure value: it extracts the
+/// stored context and inner proc from the closure's `Product[Ctx, Proc]` base,
+/// packs the user arguments as `In`, and applies the proc to
+/// `Product[Ctx, In]`. The context bound at closure creation is used, so a
+/// closure may be called anywhere it is passed or returned.
+pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, closure_node: myc.Builder.Node, parts: ClosurePartsAt, expected: ?myc.DynType) anyerror!Code {
+    const nargs = children.len - 1;
+    if (nargs > MaxParams) return error.TooManyParameters;
+
+    // The closure's user-visible input is `In`. A single parameter's In is the
+    // parameter cell itself; a multi-parameter In is the product of params.
+    var arg_types: []align(1) const myc.AnyType = undefined;
+    var arg_single: [1]myc.AnyType align(1) = undefined;
+    const fields: []align(1) const myc.AnyType = switch (parts.in_ty) {
+        .product => |fs| fs,
+        else => blk: {
+            arg_single[0] = parts.in_at;
+            break :blk arg_single[0..];
+        },
+    };
+    if (fields.len != nargs) return error.TooManyParameters;
+    arg_types = fields;
+
+    var nodes: [MaxParams]myc.Builder.Node = undefined;
+    for (children[1..], 0..) |arg, i| {
+        const field_ty = try gen.loadDynType(io, wo, arg_types[i]);
+        // An AnyValue/opaque slot is not a hint: compiling the argument against
+        // it would implicitly erase a literal. Compile at the natural type and
+        // require an explicit `#anyValue` below.
+        const arg_exp: ?myc.DynType = if (erasureParam(field_ty)) null else field_ty;
+        var a = try compileArgSoft(io, wo, gen, scope, diags, arg, arg_exp);
+        if (erasureParam(field_ty)) {
+            if (a.ty) |at| {
+                // No implicit erasure: a concrete value must be wrapped with
+                // `#anyValue` before it reaches an AnyValue slot.
+                if (!erasureParam(at)) return error.AnyValueRequired;
+            } else {
+                a.node = try wrapCellAsUnit(io, wo, gen, a.node, .{ .any_value = .{} });
+            }
+        } else if (a.ty) |at| {
+            if (!typesMatch(at, field_ty)) return error.ApplyArgTypeMismatch;
+        }
+        nodes[i] = a.node;
+    }
+
+    // Build the flat In value.
+    const in_node = if (nargs == 1) nodes[0] else if (nargs == 0) blk: {
+        const ex = try gen.craftExemplar(io, wo, parts.in_at);
+        break :blk try gen.pb.craft(ex, try gen.imm(io, wo, 0, 0));
+    } else blk: {
+        var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, nodes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnit(io, wo, gen, nodes[1], try gen.loadDynType(io, wo, arg_types[1])));
+        for (2..nargs) |i| acc = try gen.pb.concat(acc, try wrapCellAsUnit(io, wo, gen, nodes[i], try gen.loadDynType(io, wo, arg_types[i])));
+        break :blk acc;
+    };
+
+    // Extract the bound context and the inner proc from the closure value.
+    const base = try gen.pb.uncraft(closure_node);
+    const ctx_cell = try gen.pb.field(base, try gen.pb.indexConst(0));
+    const proc_cell = try gen.pb.field(base, try gen.pb.indexConst(1));
+
+    // Input = Product[Ctx, In].
+    const ctx_unit = try wrapCellAsUnit(io, wo, gen, ctx_cell, parts.ctx_ty);
+    const in_unit = try wrapCellAsUnit(io, wo, gen, in_node, parts.in_ty);
+    const joined = try gen.pb.concat(ctx_unit, in_unit);
+    const exemplar = try gen.craftExemplar(io, wo, parts.proc_in_at);
+    const input = try gen.pb.craft(exemplar, joined);
+
+    const result: Code = .{
+        .node = try gen.pb.apply(proc_cell, input),
+        .bits = dynTypeBits(parts.out_ty),
+        .ty = parts.out_ty,
+    };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+/// compileApply lowers `(f a b)` into an APPLY of the referenced Proc or
+/// closure. When the head resolves to an Array or List binding, the call is a
+/// container access/assignment instead (see compileContainerCall). The result
+/// of a Proc apply is dynamic, so only an `any` expected type is provable.
 pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
     // A macro call in expression position expands to its body, which is
     // then compiled normally (so nested macro calls and prim forms expand).
@@ -2981,6 +3250,10 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         else => {
             if (children.len >= 2) {
                 const head_code = try compileAST(io, wo, gen, scope, diags, children[0], null);
+                if (isClosureType(io, gen, head_code.ty)) {
+                    const parts = (try closurePartsAt(io, wo, gen, head_code.ty.?.distinct)) orelse return error.NotAProc;
+                    return compileClosureApply(io, wo, gen, scope, diags, node, children, head_code.node, parts, expected);
+                }
                 if (try compileContainerCall(io, wo, gen, scope, diags, node, children, head_code, expected)) |code| return code;
             }
             return error.NotAProc;
@@ -2994,6 +3267,10 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         else => unreachable,
     };
     if (scope.get(head)) |callee_code| {
+        if (isClosureType(io, gen, callee_code.ty)) {
+            const parts = (try closurePartsAt(io, wo, gen, callee_code.ty.?.distinct)) orelse return error.NotAProc;
+            return compileClosureApply(io, wo, gen, scope, diags, node, children, callee_code.node, parts, expected);
+        }
         if (try compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
     }
     // Resolve the callee as a plain function: a primitive/def'd Proc in
@@ -3004,7 +3281,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     var callee: ?myc.AnyValue = gen.builtins.get(head) orelse gen.values.get(head);
     if (callee == null) {
         if (gen.file_scope.get(head)) |v| {
-            if (v._type.type2.code == .PROC) callee = v;
+            if (v._type.type2.code == .PROC or v._type.type2.code == .DISTINCT) callee = v;
         }
     }
     if (callee == null) return error.UndefinedSymbol;
@@ -3015,6 +3292,10 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // package (whose AST is unavailable here) carries the same descriptor,
     // so cross-package call sites pack arguments against it too.
     const callee_dyn = try gen.loadDynType(io, wo, callee_v._type);
+    if (std.meta.activeTag(callee_dyn) == .distinct and try myccanon.isClosure(callee_dyn.distinct)) {
+        const parts = (try closurePartsAt(io, wo, gen, callee_dyn.distinct)) orelse return error.NotAProc;
+        return compileClosureApply(io, wo, gen, scope, diags, node, children, try gen.refConst(io, callee_v), parts, expected);
+    }
     if (callee_dyn != .proc) return error.NotAProc;
     const pd = callee_dyn.proc;
     const out_ty: ?myc.DynType = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pd.out);
@@ -3035,12 +3316,13 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     var args: [MaxParams]myc.Builder.Node = undefined;
     var arg_codes: [MaxParams]Code = undefined;
     for (children[1..], 0..) |arg, i| {
-        const preferred: ?myc.DynType = if (param_types) |pts| (if (i < pts.len) pts[i] else null) else null;
-        var a = try compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
+        const preferred: ?myc.DynType = if (param_types) |pts| (if (i < pts.len and !erasureParam(pts[i] orelse .{ .opaque_ = .{} })) pts[i] else null) else null;
+        const a = try compileArgSoft(io, wo, gen, scope, diags, arg, preferred);
         if (param_types) |pts| {
             if (i < pts.len and (pts[i] orelse null) != null and erasureParam(pts[i].?)) {
+                // No implicit erasure into an AnyValue parameter.
                 if (a.ty) |at| {
-                    if (!erasureParam(at)) a.node = try eraseToAnyValue(io, wo, gen, a);
+                    if (!erasureParam(at)) return error.AnyValueRequired;
                 }
             }
         }
@@ -3158,15 +3440,20 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     var nodes: [MaxParams]myc.Builder.Node = undefined;
     for (children[1..], 0..) |arg, i| {
         const field_ty = try gen.loadDynType(io, wo, arg_types[i]);
-        var a = try compileArgSoft(io, wo, gen, scope, diags, arg, field_ty);
+        // An AnyValue/opaque slot is not a hint: compiling the argument against
+        // it would implicitly erase a literal. Compile at the natural type and
+        // require an explicit `#anyValue` below.
+        const arg_exp: ?myc.DynType = if (erasureParam(field_ty)) null else field_ty;
+        var a = try compileArgSoft(io, wo, gen, scope, diags, arg, arg_exp);
         if (erasureParam(field_ty)) {
-            // AnyValue/opaque slot: a statically-known concrete value is
-            // erased into a real AnyValue cell (post + type tag); an argument
-            // with no statically-known type (an untyped binding, itself an
-            // AnyValue cell by the caller's declaration) is wrapped into a
-            // unit Product[AnyValue] so it is a strict CONCAT operand.
+            // AnyValue/opaque slot: there is no implicit erasure, so a
+            // statically-known concrete value is an error and must be wrapped
+            // with `#anyValue` at the call site. An argument with no
+            // statically-known type (an untyped binding, itself an AnyValue
+            // cell by the caller's declaration) is wrapped into a unit
+            // Product[AnyValue] so it is a strict CONCAT operand.
             if (a.ty) |at| {
-                if (!erasureParam(at)) a.node = try eraseToAnyValue(io, wo, gen, a);
+                if (!erasureParam(at)) return error.AnyValueRequired;
             } else {
                 a.node = try wrapCellAsUnit(io, wo, gen, a.node, .{ .any_value = .{} });
             }
@@ -3410,24 +3697,14 @@ pub fn compileSlotCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
 }
 
 /// calleeLambda looks up a symbol's AST definition and returns the Lambda
-/// node when the value is a bare Lambda, `(#proc Lambda)`, or
-/// `(#closure Lambda)`. Returns null when the symbol is not defined,
-/// defined as something else, or the SExpr head is not #proc/#closure.
+/// node when the value is a bare Lambda. Returns null when the symbol is not
+/// defined or is defined as something else.
 pub fn calleeLambda(asts: *const AstIndex, head: []const u8) ?ast_mod.AST.Lambda {
     const def = asts.get(head) orelse return null;
     return switch (def.parsed) {
         .Lambda => |l| l,
-        .SExpr => |children| blk: {
-            if (children.len >= 2) {
-                switch (children[1].parsed) {
-                    .Lambda => |l| break :blk l,
-                    else => break :blk null,
-                }
-            }
-            break :blk null;
-        },
         else => null,
-    } orelse return null;
+    };
 }
 
 /// calleeParamTypes resolves the declared parameter types of a def'd

@@ -50,7 +50,7 @@ mkPickTask = \(root: FS, path: String) PickTask {
 /// becomes the new root.
 .pick = \(ctx: Ctx, root: FS, path: String) FS {
     (#unwrapAnyValue FS (spawn ctx "want.pick"
-        (mkPickTask root path)))
+        (#anyValue (mkPickTask root path))))
 }
 
 /// fileAt picks the single file at path out of an FS, returning it as a flat

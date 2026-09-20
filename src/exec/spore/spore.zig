@@ -1069,7 +1069,7 @@ test "spore.run executes a lambda with a parameter" {
     // B8 is used here because the spore.run op's exec path has a CID mismatch
     // for 32+ bit type descriptors between the VM's internal store and
     // deriveAnyType. B8 inference works and proves the mechanism is sound.
-    try runSnippet.run(tmp, ".id = \\(x: B8) B8 {x}\n.f = \\() AnyValue {(id 5)}\nf\n", u8, @as(u8, 5));
+    try runSnippet.run(tmp, ".id = \\(x: B8) B8 {x}\n.f = \\() AnyValue {(#anyValue (id 5))}\nf\n", u8, @as(u8, 5));
 }
 
 test "spore.run assignments bind multiple variables and returns the named one" {
@@ -1108,7 +1108,7 @@ test "spore.run reads a regular input parameter" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // id(a) returns its B8 parameter, so run's call id(5) yields 5 as u8.
-    try runSnippet.run(tmp, ".id = \\(a: B8) B8 {a}\n.f = \\() AnyValue {(id 5)}\nf\n", u8, @as(u8, 5));
+    try runSnippet.run(tmp, ".id = \\(a: B8) B8 {a}\n.f = \\() AnyValue {(#anyValue (id 5))}\nf\n", u8, @as(u8, 5));
 }
 
 // failingImport is a ModuleImporter that rejects every import: the tests
@@ -1145,7 +1145,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
     defer diags.deinit();
     var compiler = spore.Compiler.init(alloc, spore.preamble, failing_importer);
     defer compiler.deinit();
-    const files = [_]spore.File{.{ .name = "a.sp", .contents = ".m = \\() AnyValue {(#list [\"ab\", \"cd\"])}\n" }};
+    const files = [_]spore.File{.{ .name = "a.sp", .contents = ".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n" }};
     const mod = try compiler.compile(std.testing.io, src.wo(), src.ro(), files[0..], &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 

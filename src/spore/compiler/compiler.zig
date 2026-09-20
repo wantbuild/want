@@ -33,7 +33,6 @@ const resolveType = sc.resolveType;
 const classifyLabel = sc.classifyLabel;
 
 const anyTypeFor = codegen.anyTypeFor;
-const LambdaKind = codegen.LambdaKind;
 const compileLambda = codegen.compileLambda;
 
 const spore = @import("../root.zig");
@@ -80,30 +79,6 @@ const CompileCtx = struct {
         self._slices.deinit(allocator);
     }
 };
-
-/// lambdaDirectiveValue recognizes a `(#proc <lambda>)` / `(#closure
-/// <lambda>)` directive value: an SExpr whose head resolves to the matching
-/// primitive and whose single argument is a Lambda. It returns null for any
-/// other node, and ExpectedLambdaValue when the head matches but the
-/// argument is not a Lambda.
-fn lambdaDirectiveValue(node: ast_mod.AST) anyerror!?struct { kind: LambdaKind, lambda: ast_mod.AST.Lambda } {
-    const children = switch (node.parsed) {
-        .SExpr => |c| c,
-        else => return null,
-    };
-    if (children.len != 2) return null;
-    const p = resolveHeadPrim(children) orelse return null;
-    const kind: LambdaKind = switch (p) {
-        ._proc => .proc,
-        .closure => .closure,
-        else => return null,
-    };
-    const lambda = switch (children[1].parsed) {
-        .Lambda => |l| l,
-        else => return error.ExpectedLambdaValue,
-    };
-    return .{ .kind = kind, .lambda = lambda };
-}
 
 /// isDirective reports whether a top-level node is a directive the compiler
 /// processes (tests) rather than an expression. A real import is a file-scope
@@ -877,13 +852,10 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
 
     // toAnyValue converts a definition's value node into a mycelium value. A
     // bare symbol is resolved as a reference (imported alias, a locally
-    // defined value, or a builtin); a Lambda compiles to a Proc (bare, or
-    // wrapped in a #proc/#closure directive that selects the shape); any
-    // other node is treated as a structural literal.
+    // defined value, or a builtin); a Lambda compiles to a Proc (a top-level
+    // lambda has no enclosing scope, so it never captures); any other node is
+    // treated as a structural literal.
     fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
-        if (try lambdaDirectiveValue(node)) |dv| {
-            return try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, dv.lambda, values_index, builtins, scope, macro_index, asts, dv.kind, null, &self.analyzer);
-        }
         // A bare or qualified symbol is a reference: an imported alias, a
         // locally defined value, or a builtin. `_` is never readable, and a
         // `.sym` read (an export-namespace read) has no valid form: exports
@@ -926,7 +898,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                     if (c.len == 2) {
                         // A bare `#Product`/`#Sum` head is a zero-argument
                         // type constructor, not a type application.
-                        const bare_ctor = c[0].parsed == .Prim and switch (primFromName(c[0].parsed.Prim) orelse ._proc) {
+                        const bare_ctor = c[0].parsed == .Prim and switch (primFromName(c[0].parsed.Prim) orelse .apply) {
                             .Product, .Sum => true,
                             else => false,
                         };

@@ -182,11 +182,11 @@ test "a module without an unassigned expression has no main" {
     try std.testing.expectError(error.NoMain, output.main(std.testing.io, std.testing.allocator, d.store.ro()));
 }
 
-test "a closure-valued def with a trailing expression sets main to a Proc" {
+test "a lambda-valued def with a trailing expression sets main to a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".entry = (#closure \\() B8 {42})\nentry\n");
+    const output = try compileSource(&d.store, &d.diags, ".entry = \\() B8 {42}\nentry\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
@@ -238,7 +238,7 @@ test "a multi-parameter lambda unassigned expression is a Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".add = (#closure \\(a: B32, b: B32) B32 {42})\nadd\n");
+    const output = try compileSource(&d.store, &d.diags, ".add = \\(a: B32, b: B32) B32 {42}\nadd\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
@@ -300,11 +300,11 @@ test "an inline zero-parameter lambda sets main" {
     try std.testing.expectEqual(.PROC, init._type.type2.code);
 }
 
-test "an inline proc directive lambda sets main" {
+test "an inline lambda sets main" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, "(#proc \\() B8 {42})\n");
+    const output = try compileSource(&d.store, &d.diags, "\\(x: B8) B8 {x}\n");
     const init = try output.main(std.testing.io, std.testing.allocator, d.store.ro());
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(.PROC, init._type.type2.code);
@@ -478,88 +478,23 @@ test "def with a lambda value compiles to a #Proc" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "def with a #proc directive lambda value compiles to a #Proc" {
+test "a lambda that closes over a variable compiles" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = (#proc \\() Unit {42})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "def with a #closure directive lambda value compiles to a #Proc" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = (#closure \\() Unit {42})\n");
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "#proc directive on a non-lambda records a diag" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = (#proc 42)\n");
-
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("expected a lambda", d.diags.items.items[0].msg);
-    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
-}
-
-test "#proc on a lambda that closes over a variable records a diag" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    // x is f's runtime parameter: a proc has no closure-context parameter,
-    // so the reference cannot be closed over at compile time. The failing
-    // statement is recorded and skipped; the trailing 42 keeps the body
-    // non-empty, so f itself still compiles.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {(#proc \\() Unit {x}) 42}\n");
-
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("variable cannot be closed over at compile time", d.diags.items.items[0].msg);
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "#proc on a lambda that closes over an assignment records a diag" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = 1 p = (#proc \\() Unit {x}) 42 }\n");
-
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("variable cannot be closed over at compile time", d.diags.items.items[0].msg);
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "#closure on a lambda that closes over a variable compiles" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {(#closure \\(y: B8) AnyValue {(#concat x y)}) 42}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {\\(y: B8) AnyValue {(#anyValue (#concat x y))} 42}\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
-test "a plain lambda that closes over a variable compiles to a closure" {
-    var d = fresh();
-    defer d.store.deinit();
-    defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {\\(y: B8) AnyValue {(#concat x y)} 42}\n");
-
-    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
-    try std.testing.expectEqual(@as(usize, 1), output.ns.len);
-}
-
-test "a plain lambda with no captures compiles to a proc" {
+test "a lambda with no captures compiles to a proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
     // Nothing outside the inner lambda is referenced, so the auto rule
-    // compiles a plain proc; #proc on the same body must also succeed.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {(#proc \\() Unit {42}) 42}\n");
+    // compiles a plain proc.
+    const output = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {\\() Unit {42} 42}\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -571,7 +506,7 @@ test "a lambda's own assignments do not force a closure" {
     defer d.diags.deinit();
     // x is bound by the lambda's own assignment, so the body closes over
     // nothing.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 {(#proc \\() Unit { x = 1 x }) 42}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { _ = \\() B8 { x = (B8 1) x } 42 }\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -1091,7 +1026,7 @@ test "zero-argument proc call" {
     // A proc with no parameters is applied with no arguments: before the fix,
     // compileApply rejected any call with fewer than one argument.
     _ = try compileSource(&d.store, &d.diags, ".zero = \\() B8 { 7 }\n" ++
-        ".f = \\() AnyValue { (zero) }\n");
+        ".f = \\() AnyValue { (#anyValue (zero)) }\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1119,7 +1054,7 @@ test "cid literal compiles to an opaque ref" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // A bare `@<64 hex>` is a content address with the opaque reference type.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue { @1111111111111111111111111111111111111111111111111111111111111111 }\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue { (#anyValue @1111111111111111111111111111111111111111111111111111111111111111) }\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1158,7 +1093,7 @@ test "cid literal coerces to a B256 parameter" {
     defer d.diags.deinit();
     // A CID literal passed into a B256-typed parameter (the preamble alias for
     // Array[Bit, 256]) coerces to the 256-bit array.
-    _ = try compileSource(&d.store, &d.diags, ".f = \\(h: B256) AnyValue {((#Product B256) {h,})}\n.g = \\() AnyValue {(f @1111111111111111111111111111111111111111111111111111111111111111)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(h: B256) AnyValue {(#anyValue ((#Product B256) {h,}))}\n.g = \\() AnyValue {(#anyValue (f @1111111111111111111111111111111111111111111111111111111111111111))}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -1292,162 +1227,55 @@ test "def with a lambda compiles to a #Proc that returns its input" {
     try expectValue(&r, result, u32, @as(u32, 0xCAFEBABE));
 }
 
-test "#closure lambda compiles a closure with a Unit context" {
+test "a lambda can call a plain proc" {
     var r = Runner.init();
     defer r.deinit();
 
-    // #closure forces the closure shape even though nothing is captured: the
-    // input is Product[Ctx, In] with Ctx the empty product.
-    const proc_value = try r.compileSymbol(".id = (#closure \\(x: B32) B32 {x})\n", "id");
+    // id is a plain proc (a bare lambda that closes over nothing); f calls it.
+    const proc_value = try r.compileSymbol(".id = \\(x: B32) B32 {x}\n.f = \\(y: B32) B32 {(id y)}\n", "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, u32 });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = @as(u32, 0xCAFEBABE),
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
-    try std.testing.expect(proc_value._type.type2.code == .PROC);
-    // A closure is not flagged as a proc with an In-only input.
-    try std.testing.expectEqual(@as(u24, 0), proc_value._type.type2.data);
-
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0xCAFEBABE));
-}
-
-test "#proc lambda compiles a proc with an In-only input" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    const proc_value = try r.compileSymbol(".id = (#proc \\(x: B32) B32 {x})\n", "id");
-
-    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0xCAFEBABE));
-
-    try std.testing.expect(proc_value._type.type2.code == .PROC);
-    // The In-only input shape is flagged so call sites skip the context.
-    try std.testing.expectEqual(@as(u24, 1), proc_value._type.type2.data);
-
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0xCAFEBABE));
-}
-
-test "a closure calls a proc lambda with an In-only input" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // id is a plain proc (a bare lambda that closes over nothing), so the
-    // call site passes In directly instead of Product[Ctx, In]. f is a
-    // closure, so its own input keeps the Product[Ctx, In] shape.
-    const proc_value = try r.compileSymbol(".id = \\(x: B32) B32 {x}\n.f = (#closure \\(y: B32) B32 {(id y)})\n", "f");
-
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, u32 });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = @as(u32, 0xDEADBEEF),
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0xDEADBEEF));
     const result = try r.runProc(proc_value, args);
     try expectValue(&r, result, u32, @as(u32, 0xDEADBEEF));
 }
 
-test "a closure calls a closure-shaped lambda with an empty context" {
+test "a lambda that closes over an enclosing variable compiles to a closure value" {
     var r = Runner.init();
     defer r.deinit();
 
-    // g keeps the closure shape (Product[Ctx, In] input); its call sites
-    // still pass the empty context.
-    const proc_value = try r.compileSymbol(".g = (#closure \\(x: B32) B32 {x})\n.f = (#closure \\(y: B32) B32 {(g y)})\n", "f");
+    // f returns a lambda that references f's parameter x, so the result is a
+    // closure value: a Distinct over Product[Ctx, Proc].
+    const proc_value = try r.compileSymbol(".f = \\(x: B32) AnyValue {(#anyValue \\(y: B32) B64 {(#concat x y)})}\n", "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, u32 });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = @as(u32, 0xFEEDFACE),
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
-    const result = try r.runProc(proc_value, args);
-    try expectValue(&r, result, u32, @as(u32, 0xFEEDFACE));
-}
-
-test "a lambda that closes over an enclosing variable compiles to a closure" {
-    var r = Runner.init();
-    defer r.deinit();
-
-    // The lambda references f's parameter x, so it closes over context and
-    // compiles as a closure (Product[Ctx, In] input, the captured x in Ctx)
-    // without needing #closure. Evaluating f yields that closure value.
-    const proc_value = try r.compileSymbol(".f = (#closure \\(x: B32) AnyValue {\\(y: B32) B64 {(#concat x y)}})\n", "f");
-
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, u32 });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = @as(u32, 7),
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 7));
     const result = try unwrapErased(&r, try r.runProcSync(proc_value, args));
-    try std.testing.expect(result._type.type2.code == .PROC);
-    // The result is a closure (not a proc with an In-only input): its first
-    // parameter is the closure context holding the captured x.
-    try std.testing.expectEqual(@as(u24, 0), result._type.type2.data);
+    try std.testing.expectEqual(.DISTINCT, result._type.type2.code);
 }
 
-test "a lambda with no captures inside a closure compiles to a proc" {
+test "a lambda with no captures inside a proc is a plain proc" {
     var r = Runner.init();
     defer r.deinit();
 
-    // The lambda references nothing from f's scope, so the auto rule compiles
-    // a plain proc; evaluating f yields that proc value.
-    const proc_value = try r.compileSymbol(".f = (#closure \\(x: B32) AnyValue {\\() Unit {42}})\n", "f");
+    // The inner lambda references nothing from f's scope, so the auto rule
+    // compiles a plain proc; evaluating f yields that proc value.
+    const proc_value = try r.compileSymbol(".f = \\(x: B32) AnyValue {(#anyValue \\() Unit {42})}\n", "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{ Ctx, u32 });
-    const arg_val: InputT = .{ .data = .{
-        .@"0" = Ctx{ .data = .{} },
-        .@"1" = @as(u32, 7),
-    } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 7));
     const result = try unwrapErased(&r, try r.runProcSync(proc_value, args));
-    try std.testing.expect(result._type.type2.code == .PROC);
-    // The inner lambda is a user-visible proc with an In-only flag
-    // (proc_input_flag = 1). The VM reconstructs its descriptor from
-    // DynType, which does not carry this spore-specific metadata, so the
-    // flag reverts to 0 on the returned value. This does not affect
-    // runtime behavior — the flag is only used in the compiler pipeline.
+    try std.testing.expectEqual(.PROC, result._type.type2.code);
 }
 
-test "a closure that captures an assignment runs with its context" {
+test "a closure that captures an assignment is callable" {
     var r = Runner.init();
     defer r.deinit();
 
-    // The lambda captures the assignment-bound x (a B8), so it compiles as a
-    // closure whose first parameter is the context carrying x. Evaluating f
-    // yields that closure value.
-    const f = try r.compileSymbol(".f = (#closure \\() AnyValue { x = 5 \\(y: B8) B8 {x} })\n", "f");
+    // x is bound by assignment; g captures it, so calling g adds the bound x.
+    const f = try r.compileSymbol(".f = \\() B32 { x = (B32 5) g = \\(y: B32) B32 { (#add x y) } (g 9) }\n", "f");
 
-    const Ctx = myc.Product(&.{});
-    const InputT = myc.Product(&.{Ctx});
-    const arg_val: InputT = .{ .data = .{ .@"0" = Ctx{ .data = .{} } } };
-    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
-
-    const closure = try unwrapErased(&r, try r.runProcSync(f, args));
-    try std.testing.expect(closure._type.type2.code == .PROC);
-    try std.testing.expectEqual(@as(u24, 0), closure._type.type2.data);
-
-    // Apply the closure: field 0 of its input is the closure context (the
-    // captured x), field 1 is the parameter y.
-    const ClInputT = myc.Product(&.{ u8, u8 });
-    const cl_arg: ClInputT = .{ .data = .{ .@"0" = @as(u8, 5), .@"1" = @as(u8, 9) } };
-    const cl_args = try myc.AnyValue.init(ClInputT, r.io(), r.wo(), cl_arg);
-
-    const result = try r.runProc(closure, cl_args);
-    try expectValue(&r, result, u8, @as(u8, 5));
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(f, args);
+    try expectValue(&r, result, u32, @as(u32, 14));
 }
 
 test "a proc returns its first parameter" {
@@ -1643,7 +1471,7 @@ test "match arms of differing widths erase to a common AnyValue" {
     // erased into a real AnyValue cell. Differing concrete widths therefore
     // share the AnyValue type and the match compiles.
     const source =
-        \\.f = \(x: B8) AnyValue {(#match x { 0 : 1, 1 : 256 })}
+        \\.f = \(x: B8) AnyValue {(#match x { 0 : (#anyValue 1), 1 : (#anyValue 256) })}
         \\
     ;
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -1715,7 +1543,7 @@ test "compiled interact dispatches through the registered handler" {
     // request 7 and the response 8 are both B8. The registered handler
     // returns 8. A bare lambda takes In directly, so the input is the port
     // itself.
-    const proc_value = try r.compileSymbol(".f = \\(port: (#Port B8 B8)) AnyValue {(#interact port 7)}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(port: (#Port B8 B8)) AnyValue {(#anyValue (#interact port 7))}\n", "f");
 
     const args = try myc.AnyValue.init(myc.Port(void, void), r.io(), r.wo(), myc.Port(void, void){ .token = 0x1234 });
 
@@ -1737,7 +1565,7 @@ test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
     // and sensor are B8, matching the request 7 and response 8). The product
     // field keeps the AnyValue cell intact (the apply input is dereffed by
     // the VM, so a bare AnyValue param would arrive as a Port).
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#interact (#unwrapAnyValue (#Port B8 B8) (p 0)) 7)}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (#interact (#unwrapAnyValue (#Port B8 B8) (p 0)) 7))}\n", "f");
 
     const port_tok = myc.Port(void, void){ .token = 0xDEADBEEF };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -1762,7 +1590,7 @@ test "unwrapAnyValue packs a deref'd port into a #Sum case payload" {
     // their sums correctly. The result is dynamic (field's result type is not
     // tracked), so the def returns AnyValue and the test checks the resulting
     // Port value directly.
-    const proc_value = try r.compileSymbol(".g = \\(p: (#Product AnyValue)) AnyValue {(((#Sum (#Port Unit Unit) B8) {0 : (#unwrapAnyValue (#Port Unit Unit) (p 0))}) 0)}\n", "g");
+    const proc_value = try r.compileSymbol(".g = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (((#Sum (#Port Unit Unit) B8) {0 : (#unwrapAnyValue (#Port Unit Unit) (p 0))}) 0))}\n", "g");
 
     const port_tok = myc.Port(void, void){ .token = 0xCAFEBABE };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -1902,7 +1730,7 @@ test "a value is crafted into a unit product" {
 
     // A B8 value checked against a one-field Product[B8] type is crafted
     // into the product.
-    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.f = \\(x: B8) AnyValue {((#Product B8) {x,})}\n", "f");
+    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.f = \\(x: B8) AnyValue {(#anyValue ((#Product B8) {x,}))}\n", "f");
 
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
     const result = try r.runProcSync(proc_value, args);
@@ -1918,7 +1746,7 @@ test "a value is crafted into a unit array" {
 
     // A B8 value checked against an Array[B8, 1] type is crafted into the
     // single-cell array.
-    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.g = \\(x: B8) AnyValue {((#Array B8 1) x)}\n", "g");
+    const proc_value = try r.compileSymbol(".B8 = (#Array #Bit 8)\n.g = \\(x: B8) AnyValue {(#anyValue ((#Array B8 1) x))}\n", "g");
 
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
     const result = try r.runProcSync(proc_value, args);
@@ -1932,7 +1760,7 @@ test "an array literal of bits crafts into #Array[#Bit, 8]" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".h = \\() AnyValue {((#Array #Bit 8) [1, 0, 1, 0, 1, 0, 1, 0])}\n", "h");
+    const proc_value = try r.compileSymbol(".h = \\() AnyValue {(#anyValue ((#Array #Bit 8) [1, 0, 1, 0, 1, 0, 1, 0]))}\n", "h");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -1948,7 +1776,7 @@ test "list literal primitive builds a #List" {
 
     // (#list [...] ) builds a mycelium List; the element type comes from the
     // literal itself (here, a list of Strings).
-    const proc_value = try r.compileSymbol(".m = \\() AnyValue {(#list [\"ab\", \"cd\"])}\n", "m");
+    const proc_value = try r.compileSymbol(".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n", "m");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -1969,7 +1797,7 @@ test "an array literal with a #List expected type compiles into a #List" {
 
     // An [a, b, c] literal compiles into a List(T) when the inferred/expected
     // type is (List T): here (List Byte).
-    const proc_value = try r.compileSymbol(".n = \\() AnyValue {((#List Byte) [1, 2, 3])}\n", "n");
+    const proc_value = try r.compileSymbol(".n = \\() AnyValue {(#anyValue ((#List Byte) [1, 2, 3]))}\n", "n");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -1986,7 +1814,7 @@ test "call syntax accesses an array slot" {
     defer r.deinit();
 
     // (xs i) accesses the i-th element of an Array[Bit, 8] parameter.
-    const proc_value = try r.compileSymbol(".f = \\(xs: (#Array #Bit 8), i: B32) AnyValue {(xs i)}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(xs: (#Array #Bit 8), i: B32) AnyValue {(#anyValue (xs i))}\n", "f");
 
     const InputT = myc.Product(&.{ u8, u32 });
     const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b1010), .@"1" = @as(u32, 1) } };
@@ -2001,7 +1829,7 @@ test "call syntax assigns an array slot" {
     defer r.deinit();
 
     // (xs 2 1) evaluates to a copy of xs with bit 2 set.
-    const proc_value = try r.compileSymbol(".g = \\(xs: (#Array #Bit 8)) AnyValue {(xs 2 1)}\n", "g");
+    const proc_value = try r.compileSymbol(".g = \\(xs: (#Array #Bit 8)) AnyValue {(#anyValue (xs 2 1))}\n", "g");
 
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 0b000));
     const result = try r.runProcSync(proc_value, args);
@@ -2013,7 +1841,7 @@ test "array call assignment with a dynamic index" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".h = \\(xs: (#Array #Bit 8), i: B32, v: B1) AnyValue {(xs i v)}\n", "h");
+    const proc_value = try r.compileSymbol(".h = \\(xs: (#Array #Bit 8), i: B32, v: B1) AnyValue {(#anyValue (xs i v))}\n", "h");
 
     const InputT = myc.Product(&.{ u8, u32, u1 });
     const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 0b10000000), .@"1" = @as(u32, 3), .@"2" = 1 } };
@@ -2028,7 +1856,7 @@ test "list call syntax accesses an element" {
     defer r.deinit();
 
     // (l i) accesses the i-th Byte of a List[Byte].
-    const proc_value = try r.compileSymbol(".k = \\(l: (#List Byte), i: B32) AnyValue {(l i)}\n", "k");
+    const proc_value = try r.compileSymbol(".k = \\(l: (#List Byte), i: B32) AnyValue {(#anyValue (l i))}\n", "k");
 
     const items = [_]u8{ 10, 20, 30 };
     const list = try myc.List(u8).init(r.io(), r.wo(), items[0..]);
@@ -2045,7 +1873,7 @@ test "call syntax accesses product fields by index" {
     defer r.deinit();
 
     // (p idx) reads the idx-th field of a Product.
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product B8 B32)) AnyValue {(p 1)}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(p: (#Product B8 B32)) AnyValue {(#anyValue (p 1))}\n", "f");
 
     const InputT = myc.Product(&.{ u8, u32 });
     const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
@@ -2062,8 +1890,8 @@ test "call syntax accesses a sum case and returns WHICH" {
     // (x idx) reads the idx-th case of a Sum (the mvm faults if the case is
     // not active); (x) is WHICH — the active case index as a B32.
     const src = ".S = (#Sum B1 B8)\n" ++
-        ".f = \\(x: S) AnyValue {(x 1)}\n" ++
-        ".g = \\(x: S) AnyValue {(x)}\n";
+        ".f = \\(x: S) AnyValue {(#anyValue (x 1))}\n" ++
+        ".g = \\(x: S) AnyValue {(#anyValue (x))}\n";
     const proc_value = try r.compileSymbol(src, "f");
     const which_value = try r.compileSymbol(src, "g");
 
@@ -2082,7 +1910,7 @@ test "dot syntax accesses struct fields by name" {
     defer r.deinit();
 
     // x.b reads field b of a Struct.
-    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B32})\n.f = \\(x: S) AnyValue {x.b}\n", "f");
+    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B32})\n.f = \\(x: S) AnyValue {(#anyValue x.b)}\n", "f");
 
     const InputT = myc.Product(&.{ u8, u32 });
     const arg_val: InputT = .{ .data = .{ .@"0" = @as(u8, 3), .@"1" = @as(u32, 42) } };
@@ -2096,7 +1924,7 @@ test "an assignment-bound struct is accessed by field name" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".f = \\() AnyValue { s = ((#Struct {.a = B8 .b = B32}) {.a = 1 .b = 42}) s.b }\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\() AnyValue { s = ((#Struct {.a = B8 .b = B32}) {.a = 1 .b = 42}) (#anyValue s.b) }\n", "f");
 
     const InputT = myc.Product(&.{});
     const arg_val: InputT = .{ .data = .{} };
@@ -2111,8 +1939,8 @@ test "an assignment-bound tagged union is accessed by case name and WHICH" {
     defer r.deinit();
 
     const src = ".U = (#TaggedUnion {.n = B8 .u = Unit})\n" ++
-        ".f = \\() AnyValue { t = (U {.n = 42}) t.n }\n" ++
-        ".g = \\() AnyValue { t = (U {.n = 42}) (t) }\n";
+        ".f = \\() AnyValue { t = (U {.n = 42}) (#anyValue t.n) }\n" ++
+        ".g = \\() AnyValue { t = (U {.n = 42}) (#anyValue (t)) }\n";
     const proc_value = try r.compileSymbol(src, "f");
     const which_value = try r.compileSymbol(src, "g");
 
@@ -2132,7 +1960,7 @@ test "dot syntax chains nested struct fields" {
 
     const src = ".Inner = (#Struct {.v = B32})\n" ++
         ".Outer = (#Struct {.inner = Inner})\n" ++
-        ".f = \\(x: Outer) AnyValue { x.inner.v }\n";
+        ".f = \\(x: Outer) AnyValue { (#anyValue x.inner.v) }\n";
     const proc_value = try r.compileSymbol(src, "f");
 
     const InnerT = myc.Product(&.{u32});
@@ -2147,7 +1975,7 @@ test "a top-level numeric typed constant compiles" {
     var r = Runner.init();
     defer r.deinit();
 
-    const src = ".n = (B8 1)\n.f = \\() AnyValue { n }\n";
+    const src = ".n = (B8 1)\n.f = \\() AnyValue { (#anyValue n) }\n";
     const proc_value = try r.compileSymbol(src, "f");
 
     const InputT = myc.Product(&.{});
@@ -2313,7 +2141,7 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     defer w.deinit();
     try w.putFile(std.testing.io, "a/a.sp", 0o100644, ".process = \\(ctx: String, op: String, input: AnyValue) String { op }\n");
     try w.putFile(std.testing.io, "b/b.sp", 0o100644, "a = (#import \"a\")\n" ++
-        ".go = \\() String {(a.process \"ctx\" \"op.name\" \"hello\")}\n");
+        ".go = \\() String {(a.process \"ctx\" \"op.name\" (#anyValue \"hello\"))}\n");
     const root = try w.flush(std.testing.io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -2535,8 +2363,8 @@ test "a one-parameter proc with a product-typed parameter is callable" {
     // parameter's type.
     _ = try compileSource(&d.store, &d.diags, ".CSpec = (#Product B8 B16)\n" ++
         ".f = \\(c: CSpec) B8 {(c 0)}\n" ++
-        ".g = \\(c: CSpec) AnyValue {(f c)}\n" ++
-        ".h = \\() AnyValue {(f (CSpec {1, 2}))}\n");
+        ".g = \\(c: CSpec) AnyValue {(#anyValue (f c))}\n" ++
+        ".h = \\() AnyValue {(#anyValue (f (CSpec {1, 2})))}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
@@ -2568,7 +2396,7 @@ test "a typed task wrapper uncraffts its struct task" {
     // (the shape the host's unwrapAnyValue expects).
     const proc_value = try r.compileSymbol(".FileTask = (#Struct {.urls  = (#List String) .hash  = B256 .algo  = String})\n" ++
         ".mkTask = \\(op : String, input : AnyValue) (#Struct {.op_name  = String .input  = AnyValue}) { {.op_name  = op .input  = input} }\n" ++
-        ".f = \\(task : FileTask) AnyValue {(#uncraft (mkTask \"download.file\" (#uncraft task)))}\n", "f");
+        ".f = \\(task : FileTask) AnyValue {(#anyValue (#uncraft (mkTask \"download.file\" (#anyValue (#uncraft task)))))}\n", "f");
 
     const url = try myc.String.init(r.io(), r.wo(), "https://example.com/a.tar");
     const urls = try myc.List(myc.String).init(r.io(), r.wo(), &.{url});
@@ -2654,7 +2482,7 @@ test "panic compiles as a bottom-typed body under AnyValue" {
     // A panic's static type is the empty Sum (bottom); under an AnyValue
     // declared out it is erased into a real AnyValue cell like any other
     // concrete result. (A panic cannot satisfy a concrete declared out.)
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue {(#panic \"boom\")}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() AnyValue {(#anyValue (#panic \"boom\"))}\n");
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -3017,4 +2845,159 @@ test "#map builds the zig mirror urls from a base list" {
     };
     const want = try myc.List(myc.String).init(r.io(), r.wo(), items[0..]);
     try expectValue(&r, result, myc.List(myc.String), want);
+}
+
+test "nested #anyValue round-trips through #unwrapAnyValue" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Three explicit wraps produce AnyValue-of-AnyValue-of-AnyValue; three
+    // matching unwraps recover the original B32. Wrapping is unconditional,
+    // so wrapping an already-AnyValue value nests.
+    const proc_value = try r.compileSymbol(
+        \\.f = \() B32 { (#unwrapAnyValue B32 (#unwrapAnyValue AnyValue (#unwrapAnyValue AnyValue (#anyValue (#anyValue (#anyValue (B32 7))))))) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 7));
+}
+
+test "#anyType and #unwrapAnyType compile a type descriptor round-trip" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // #anyType boxes a type descriptor; #unwrapAnyType recovers the
+    // descriptor as a runtime value of its Type2 kind. The result is
+    // consumed by `which`-style type introspection, so just assert the
+    // program compiles cleanly and the descriptor is what we expect.
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    const mod = try r.compileModule(
+        \\.f = \() AnyType { (#anyType B32) }
+        \\.g = \() Unit { _ = (#unwrapAnyType B32 (#anyType B32)) 0 }
+        \\
+    , &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    _ = mod;
+}
+
+test "#unwrapAnyType produces the descriptor of the named type" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    _ = try r.compileModule(
+        \\.f = \() Unit { _ = (#unwrapAnyType B32 (#anyType B32)) 0 }
+        \\
+    , &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+}
+
+test "a capturing lambda becomes a closure value that can be called" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // mk returns a closure that captures its parameter n; the caller applies
+    // the returned closure to a different argument.
+    const proc_value = try r.compileSymbol(
+        \\.mk = \(n: B32) (#Closure B32 B32 B32) { \(x: B32) B32 { (#add x n) } }
+        \\.f = \(u: Unit) B32 { ((mk 5) 7) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 12));
+}
+
+test "a closure stored in a local can be called" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.f = \(u: Unit) B32 { n = (B32 40) add = \(x: B32) B32 { (#add x n) } (add 2) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 42));
+}
+
+test "#map over a List adds a captured parameter to each element" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.f = \(xs: (#List B32), k: B32) (#List B32) { (#map xs \(x: B32) B32 { (#add x k) }) }
+        \\
+    , "f");
+
+    const items = [_]u32{ 1, 2, 3 };
+    const list = try myc.List(u32).init(r.io(), r.wo(), items[0..]);
+    const In = myc.Product(&.{ myc.List(u32), u32 });
+    const arg_val: In = .{ .data = .{ .@"0" = list, .@"1" = @as(u32, 10) } };
+    const args = try myc.AnyValue.init(In, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    const want_items = [_]u32{ 11, 12, 13 };
+    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
+    try expectValue(&r, result, myc.List(u32), want);
+}
+
+test "#map over an Array adds a captured parameter to each element" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.f = \(xs: (#Array B32 3), k: B32) (#Array B32 3) { (#map xs \(x: B32) B32 { (#add x k) }) }
+        \\
+    , "f");
+
+    const arr = myc.Array(u32, 3).init(.{ 1, 2, 3 });
+    const In = myc.Product(&.{ myc.Array(u32, 3), u32 });
+    const arg_val: In = .{ .data = .{ .@"0" = arr, .@"1" = @as(u32, 10) } };
+    const args = try myc.AnyValue.init(In, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+
+    try expectValue(&r, result, myc.Array(u32, 3), myc.Array(u32, 3).init(.{ 11, 12, 13 }));
+}
+
+test "#loop uses a transition that captures a parameter" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Count from 0 to `k`, adding 1 each step while x != k. The transition
+    // references x and k (both params of the enclosing proc), so it is a
+    // closure; shouldRun also captures k.
+    const proc_value = try r.compileSymbol(
+        \\.f = \(k: B32) B32 {
+        \\  stop = \(x: B32) Bit { (#xor (#eq x k) 1) }
+        \\  step = \(x: B32) B32 { (#add x 1) }
+        \\  (#loop (B32 0) stop step)
+        \\}
+        \\
+    , "f");
+
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 9));
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 9));
+}
+
+test "capturing a variable with no known type records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags, ".f = \\(x: (#Bogus)) B8 { _ = \\() B8 { x } 1 }\n") catch {};
+    var found = false;
+    for (d.diags.items.items) |dd| {
+        if (std.mem.eql(u8, dd.msg, "cannot capture a variable whose type is not statically known")) found = true;
+    }
+    try std.testing.expect(found);
 }

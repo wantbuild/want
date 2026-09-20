@@ -297,6 +297,7 @@ pub const Builder = struct {
     /// a large flat body never fails with OffsetTooLarge; IDENTITY is
     /// type-transparent (checked and eval'd through its argument), so
     /// bridging is semantics-preserving.
+    /// TODO: add this to rel* above, remove from most methods calling it explicitly
     fn ensureNear(self: *@This(), abs: Node) !Node {
         if (self.n - 1 - abs <= 255) return abs;
         return self.identity(abs);
@@ -395,6 +396,18 @@ pub const Builder = struct {
         const r_ty = try self.rel8(e_ty);
         const r_av = try self.rel8(e_av);
         try self.emit(I{ .i2 = I2{ .op = .ANYVALUE_UNWRAP, .arg0 = r_ty, .arg1 = r_av } });
+        return self.n - 1;
+    }
+
+    /// anyTypeUnwrap(ty, at) derefs an AnyType box: it evaluates to the value
+    /// the box references, typed by the compile-time type node `ty`
+    /// (panicking on mismatch).
+    pub fn anyTypeUnwrap(self: *@This(), ty: Node, box: Node) !Node {
+        const e_ty = try self.ensureNear(ty);
+        const e_at = try self.ensureNear(box);
+        const r_ty = try self.rel8(e_ty);
+        const r_at = try self.rel8(e_at);
+        try self.emit(I{ .i2 = I2{ .op = .ANYTYPE_UNWRAP, .arg0 = r_ty, .arg1 = r_at } });
         return self.n - 1;
     }
 

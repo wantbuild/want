@@ -30,6 +30,7 @@ pub const Op = enum(u8) {
     APPLY,
     INTERACT,
     ANYVALUE_UNWRAP,
+    ANYTYPE_UNWRAP,
     LIST_SLOT,
     LIST_APPEND,
     EQ,
@@ -537,6 +538,7 @@ inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                         // to the bytecode INTERACT op.
                         .ASK => .INTERACT,
                         .ANYVALUE_UNWRAP => .ANYVALUE_UNWRAP,
+                        .ANYTYPE_UNWRAP => .ANYTYPE_UNWRAP,
                         .LIST_SLOT => .LIST_SLOT,
                         .LIST_APPEND => .LIST_APPEND,
                         .EQ => .EQ,
@@ -608,6 +610,9 @@ inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                         inst_out.aux = @intCast(sizes[a0]);
                         inst_out.aux2 = @intCast(sizes[a1]);
                     } else if (inst.op == .ANYVALUE_UNWRAP) {
+                        // arg0 is the compile-time type node.
+                        inst_out.aux_type = type_checker.anyType(types[a0]) catch try type_checker.anyType(.{ .opaque_ = .{} });
+                    } else if (inst.op == .ANYTYPE_UNWRAP) {
                         // arg0 is the compile-time type node.
                         inst_out.aux_type = type_checker.anyType(types[a0]) catch try type_checker.anyType(.{ .opaque_ = .{} });
                     } else if (inst.op == .APPLY or inst.op == .ASK) {

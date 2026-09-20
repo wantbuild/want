@@ -48,7 +48,7 @@ latest = \(ctx: build.Ctx) build.FS {
         .stderr = (linux.stderr ctx)
         .stdout = (linux.stdout ctx)
     })
-    (res 0)
+    (#anyValue (res 0))
 }
 
 StdIO = (#Port Unit Unit)

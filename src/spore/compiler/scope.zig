@@ -60,9 +60,9 @@ pub const Prim = enum {
     load,
     panic,
     unwrapAnyValue,
-    _proc,
-    closure,
-
+    unwrapAnyType,
+    anyValue,
+    anyType,
     import,
     /// main is retained only to recognize the removed `#main` directive and
     /// reject it with a clear error from the compiler.
@@ -97,6 +97,7 @@ pub const Prim = enum {
     Proc,
     Port,
     Ref,
+    Closure,
 
     lazy,
     macro,
@@ -114,8 +115,9 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "load", Prim.load },
         .{ "panic", Prim.panic },
         .{ "unwrapAnyValue", Prim.unwrapAnyValue },
-        .{ "proc", Prim._proc },
-        .{ "closure", Prim.closure },
+        .{ "unwrapAnyType", Prim.unwrapAnyType },
+        .{ "anyValue", Prim.anyValue },
+        .{ "anyType", Prim.anyType },
         .{ "import", Prim.import },
         .{ "main", Prim.main },
         .{ "test", Prim._test },
@@ -147,6 +149,7 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "Proc", Prim.Proc },
         .{ "Port", Prim.Port },
         .{ "Ref", Prim.Ref },
+        .{ "Closure", Prim.Closure },
         .{ "lazy", Prim.lazy },
         .{ "macro", Prim.macro },
     };
@@ -348,6 +351,7 @@ pub const TypeName = union(enum) {
     @"struct",
     @"union",
     @"enum",
+    closure,
 };
 
 /// buildTypeInfo marshals a layout's field names (in declaration order,
@@ -583,6 +587,33 @@ pub fn buildUnionType(io: std.Io, wo: stores.WO, layout: UnionLayout) anyerror!s
     return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
 }
 
+/// ClosureParts is a resolved closure type: the Distinct and its posted
+/// AnyType descriptor. in/out/ctx are the closure's user-visible input, output
+/// and captured-context types; the base is `Product[Ctx, Proc[Product[Ctx,
+/// In], Out]]`.
+pub const ClosureParts = struct {
+    d: myc.DistinctType,
+    at: myc.AnyType,
+};
+
+/// buildClosureType builds the Closure Distinct from its In, Out and Ctx
+/// AnyType descriptors: the base is `Product[Ctx, Proc[Product[Ctx, In],
+/// Out]]` and the mark is the closure kind. The returned `.at` is the posted
+/// Distinct descriptor.
+pub fn buildClosureType(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.AnyType, ctx_at: myc.AnyType) !ClosureParts {
+    const proc_at = try myc.AnyType.init(myc.ProcType, io, wo, .{
+        .in = try structAnyType(io, wo, .product, &.{ ctx_at, in_at }),
+        .out = out_at,
+    });
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    fields[0] = ctx_at;
+    fields[1] = proc_at;
+    const base = try structAnyType(io, wo, .product, fields);
+    const d = try myccanon.annotatedClosureType(io, wo, base);
+    return .{ .d = d, .at = try distinctAnyType(io, wo, d) };
+}
+
 /// EnumValueLayout is one allowed value of an Enum: its name and its value in
 /// the enum's base integer type.
 pub const EnumValueLayout = struct {
@@ -726,11 +757,11 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             .Array => .array,
             .Port => .port,
             .Ref => .ref,
-            ._proc => .proc,
             .Proc => .proc,
             .Struct => .@"struct",
             .TaggedUnion => .@"union",
             .Enum => .@"enum",
+            .Closure => .closure,
             else => null,
         },
         else => null,
@@ -885,6 +916,17 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             const in = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[1]);
             const out = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[2]);
             return .{ .proc = .{ .in = try anyTypeFor(io, wo, in), .out = try anyTypeFor(io, wo, out) } };
+        },
+        .closure => {
+            // A Closure type expression is `(Closure In Out Ctx)`. The
+            // resolved type is a Distinct whose base is
+            // `Product[Ctx, Proc[Product[Ctx, In], Out]]`.
+            if (children.len != 4) return error.InvalidTypeExpr;
+            const in_ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[1]);
+            const out_ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[2]);
+            const ctx_ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, children[3]);
+            const built = try buildClosureType(io, wo, try anyTypeFor(io, wo, in_ty), try anyTypeFor(io, wo, out_ty), try anyTypeFor(io, wo, ctx_ty));
+            return .{ .distinct = built.d };
         },
     }
 }

@@ -128,7 +128,7 @@ Tables are comma separated lists of pairs, where a pair is expressed with a join
 ```
 
 ### Lambda
-Lambdas are used to build procedures and closures 
+Lambdas are used to build procedures and closures.
 ```
 // computes a + 2b
 \(a: B32, b: B32) B32 {
@@ -139,6 +139,20 @@ Lambdas are used to build procedures and closures
 Lambda inputs are written `(name: Type, ...)` — a comma-separated list,
 surrounded by parens. An empty input list is `()`. The removed brace form
 `\{name: Type}` is a parse error.
+
+A lambda that references no enclosing-scope variable compiles to a plain
+`Proc` (its input is `In`). A lambda that captures enclosing-scope variables
+compiles to a closure: a value of the `(#Closure In Out Ctx)` type, which is
+a Distinct over `Product[Ctx, Proc[Product[Ctx, In], Out]]`. The captured
+environment is bound when the closure value is created; calling it supplies
+`In` and passes the bound `Ctx` to the inner proc. Captured variables must
+have statically-known types. `#map` and `#loop` accept closures and supply
+their context on every application. A non-capturing lambda used where a
+closure type is expected is wrapped automatically with an empty context.
+
+AnyValue and AnyType conversions are explicit: `#anyValue` boxes a value in
+the AnyValue format, `#anyType` boxes a type descriptor, and
+`#unwrapAnyValue`/`#unwrapAnyType` recover the boxed value or descriptor.
 
 ### Lazy
 ```

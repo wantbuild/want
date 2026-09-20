@@ -564,6 +564,17 @@ pub const VM = struct {
                     const blob = try self.readBlob(av.ref.cid);
                     try self.setReg(frame, inst.dest_reg, blob);
                 },
+                .ANYTYPE_UNWRAP => {
+                    // arg0 is the compile-time type node (aux_type), arg1 the
+                    // AnyType box (a Ref to the value plus its Type2 code).
+                    const at_val = self.getReg(frame, inst.arg1.reg);
+                    const at_bytes = @bitSizeOf(myc.AnyType) / 8;
+                    if (at_val.len < at_bytes) return error.InvalidDataLength;
+                    var at: myc.AnyType = undefined;
+                    @memcpy(std.mem.asBytes(&at)[0..at_bytes], at_val[0..at_bytes]);
+                    const blob = try self.readBlob(at.ref.cid);
+                    try self.setReg(frame, inst.dest_reg, blob);
+                },
                 .LIST_SLOT => {
                     const l_data = self.getReg(frame, inst.arg0.reg);
                     const list = try decodeList(l_data);
