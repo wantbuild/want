@@ -82,9 +82,11 @@ The last expression in the file must evaluate to
 
 ### Target
 A target is something to be built.
-```
-Target {
-  needs: PathSet, // the derived paths that this depends on, implicitly excludes the current file's output paths.
-  main: Proc[NS, AnyValue], // the function that will be called to produce the build.
-}
+```spore
+Target = (#Struct {
+  // the derived paths that this depends on, implicitly excludes the current file's output paths.
+  needs: (#List paths.Set), 
+  // the function that will be called to produce the build.
+  work: (#Proc build.Ctx build.FS), 
+})
 ```
