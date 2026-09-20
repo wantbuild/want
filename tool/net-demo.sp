@@ -2,7 +2,7 @@ build = (#import "build")
 linux = (#import "linux")
 debian = (#import "linux/dist/debian")
 
-/// main is the network demo: like build/bash.sp it pulls the pinned Debian
+/// main is the network demo: like bash.sp it pulls the pinned Debian
 /// image, unpacks its rootfs, and runs bash in a fresh container with stdio
 /// wired to the host. This time the command opens TCP and UDP connections to a
 /// real address. Run it with `want run --net eth0:stdout build/net-demo.sp`:

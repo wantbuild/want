@@ -408,7 +408,7 @@ test "want-init runs on the wasm executor and logs top-level directories" {
     try std.testing.expectEqualStrings("docs\nsrc\n", logged_stderr);
 }
 
-test "build/bash.sp compiles against the want stdlib" {
+test "tool/bash.sp compiles against the want stdlib" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -418,18 +418,18 @@ test "build/bash.sp compiles against the want stdlib" {
 
     const want_src = want.StdLib.source();
 
-    // The live build/bash.sp is the `want run build/bash.sp` target; read it
+    // The live tool/bash.sp is the `want run tool/bash.sp` target; read it
     // straight off disk (the writeFiles cache does not track .sp inputs, so
     // tests use the live file instead of the embedded stdlib).
     const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
     defer src.close(std.testing.io);
-    const data = try src.readFileAlloc(std.testing.io, "build/bash.sp", alloc, .unlimited);
+    const data = try src.readFileAlloc(std.testing.io, "tool/bash.sp", alloc, .unlimited);
     defer alloc.free(data);
 
     const io = std.testing.io;
     var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile(io, "build/bash.sp", 0o100644, data);
+    try w.putFile(io, "tool/bash.sp", 0o100644, data);
     const root = try w.flush(io);
 
     var wf = try alloc.create(spore.WantFSSource);
@@ -440,7 +440,7 @@ test "build/bash.sp compiles against the want stdlib" {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "build/bash.sp", &diags) catch |err| {
+    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "tool/bash.sp", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -452,7 +452,7 @@ test "build/bash.sp compiles against the want stdlib" {
     _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
 }
 
-test "build/net-demo.sp compiles against the want stdlib" {
+test "tool/net-demo.sp compiles against the want stdlib" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -462,18 +462,18 @@ test "build/net-demo.sp compiles against the want stdlib" {
 
     const want_src = want.StdLib.source();
 
-    // The live build/net-demo.sp is the `want run --net build/net-demo.sp`
+    // The live tool/net-demo.sp is the `want run --net tool/net-demo.sp`
     // target; read it straight off disk (the writeFiles cache does not track
     // .sp inputs, so tests use the live file instead of the embedded stdlib).
     const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
     defer src.close(std.testing.io);
-    const data = try src.readFileAlloc(std.testing.io, "build/net-demo.sp", alloc, .unlimited);
+    const data = try src.readFileAlloc(std.testing.io, "tool/net-demo.sp", alloc, .unlimited);
     defer alloc.free(data);
 
     const io = std.testing.io;
     var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile(io, "build/net-demo.sp", 0o100644, data);
+    try w.putFile(io, "tool/net-demo.sp", 0o100644, data);
     const root = try w.flush(io);
 
     var wf = try alloc.create(spore.WantFSSource);
@@ -484,7 +484,7 @@ test "build/net-demo.sp compiles against the want stdlib" {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "build/net-demo.sp", &diags) catch |err| {
+    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "tool/net-demo.sp", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -496,7 +496,7 @@ test "build/net-demo.sp compiles against the want stdlib" {
     _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
 }
 
-test "build/zig-watch.sp compiles against the want stdlib" {
+test "tool/zig-watch.sp compiles against the want stdlib" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -506,18 +506,18 @@ test "build/zig-watch.sp compiles against the want stdlib" {
 
     const want_src = want.StdLib.source();
 
-    // The live build/zig-watch.sp is the `want run build/zig-watch.sp`
+    // The live tool/zig-watch.sp is the `want run tool/zig-watch.sp`
     // target; read it straight off disk (the writeFiles cache does not track
     // .sp inputs, so tests use the live file instead of the embedded stdlib).
     const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
     defer src.close(std.testing.io);
-    const data = try src.readFileAlloc(std.testing.io, "build/zig-watch.sp", alloc, .unlimited);
+    const data = try src.readFileAlloc(std.testing.io, "tool/zig-watch.sp", alloc, .unlimited);
     defer alloc.free(data);
 
     const io = std.testing.io;
     var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile(io, "build/zig-watch.sp", 0o100644, data);
+    try w.putFile(io, "tool/zig-watch.sp", 0o100644, data);
     const root = try w.flush(io);
 
     var wf = try alloc.create(spore.WantFSSource);
@@ -530,7 +530,7 @@ test "build/zig-watch.sp compiles against the want stdlib" {
     defer diag_arena.deinit();
     var diags = spore.Diagnostics.init(diag_arena);
     defer diags.deinit();
-    const mod = builder.build(io, store.ro(), store.wo(), "build/zig-watch.sp", &diags) catch |err| {
+    const mod = builder.build(io, store.ro(), store.wo(), "tool/zig-watch.sp", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -694,7 +694,7 @@ test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
 test "planFromWire converts dst paths into PathSets" {
     const alloc = std.testing.allocator;
 
-    const zero_proc = myc.Proc(myccanon.NS, wantfs.MRoot) {
+    const zero_proc = myc.Proc(myccanon.NS, wantfs.MRoot){
         .prog = std.mem.zeroes(myc.AnyProg),
     };
     const wire_plan = sys_mod.exec.want_exec.Plan{ .targets = &.{
