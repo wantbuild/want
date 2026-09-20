@@ -1636,6 +1636,23 @@ test "concat of two Strings builds one flat String" {
     try expectValue(&r, result, myc.String, want);
 }
 
+test "concat with an empty list does not shift the elements" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The empty list's data blob is zero bytes; concatenating it must not
+    // offset the following elements (a padded empty blob used to shift them).
+    const proc_value = try r.compileSymbol(".f = \\() (#List B32) {(#concat ((#List B32) []) ((#List B32) [1, 2]))}\n", "f");
+
+    const InputT = myc.Product(&.{});
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want_items = [_]u32{ 1, 2 };
+    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
+    try expectValue(&r, result, myc.List(u32), want);
+}
+
 test "type application builds a product value from field literals" {
     var r = Runner.init();
     defer r.deinit();
@@ -2803,6 +2820,111 @@ test "#map on a non-container records a diag" {
     try std.testing.expectEqualStrings("map supports only known-size arrays and lists", d.diags.items.items[0].msg);
 }
 
+test "#filter over a List keeps matching elements in order" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.isTwo = \(x: B32) Bit { (#eq x 2) }
+        \\.f = \(u: Unit) (#List B32) { (#filter ((#List B32) (#list [(B32 1), (B32 2), (B32 3), (B32 2)])) isTwo) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want_items = [_]u32{ 2, 2 };
+    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
+    try expectValue(&r, result, myc.List(u32), want);
+}
+
+test "#filter uses a predicate that captures a parameter" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // keep takes the predicate's threshold as a parameter; the inline lambda
+    // closes over k, exercising the closure path through the filter engine.
+    const proc_value = try r.compileSymbol(
+        \\.keep = \(xs: (#List B32), k: B32) (#List B32) { (#filter xs \(x: B32) Bit { (#eq x k) }) }
+        \\.f = \(u: Unit) (#List B32) { (keep ((#List B32) (#list [(B32 1), (B32 2), (B32 2), (B32 3)])) 2) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want_items = [_]u32{ 2, 2 };
+    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
+    try expectValue(&r, result, myc.List(u32), want);
+}
+
+test "#filter on a non-list records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: (#Product B32 B32)) (#List B32) { (#filter x \\(y: B32) Bit {1}) }\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("filter supports only lists", d.diags.items.items[0].msg);
+}
+
+test "#filter requires a Bit predicate" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(u: Unit) (#List B32) { (#filter ((#List B32) (#list [(B32 1)])) \\(y: B32) B32 {y}) }\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("filter proc must return Bit", d.diags.items.items[0].msg);
+}
+
+test "#flatten concatenates an Array of Arrays" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.f = \(u: Unit) (#Array B32 6) { (#flatten ((#Array (#Array B32 2) 3) [[1, 2], [3, 4], [5, 6]])) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want = myc.Array(u32, 6).init(.{ 1, 2, 3, 4, 5, 6 });
+    try expectValue(&r, result, myc.Array(u32, 6), want);
+}
+
+test "#flatten concatenates a List of Lists" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.f = \(u: Unit) (#List B32) { (#flatten ((#List (#List B32)) [((#List B32) [1, 2]), ((#List B32) [3])])) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want_items = [_]u32{ 1, 2, 3 };
+    const want = try myc.List(u32).init(r.io(), r.wo(), want_items[0..]);
+    try expectValue(&r, result, myc.List(u32), want);
+}
+
+test "#flatten on a non-nested container records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(u: Unit) (#List B32) { (#flatten ((#List B32) (#list [(B32 1)]))) }\n");
+
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("flatten supports only arrays of arrays and lists of lists", d.diags.items.items[0].msg);
+}
+
 test "#loop with a B32 state uses the proc's declared B32 out type" {
     var r = Runner.init();
     defer r.deinit();
@@ -3001,3 +3123,4 @@ test "capturing a variable with no known type records a diag" {
     }
     try std.testing.expect(found);
 }
+

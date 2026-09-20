@@ -2249,6 +2249,12 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // map(container, fn) applies fn to every element of a known-size
             // Array (a concat tree) or a List (a loop).
             .map => return compileMap(io, wo, gen, scope, diags, node, children, expected),
+            // filter(list, pred) keeps the elements of a List for which the
+            // predicate Proc returns 1.
+            .filter => return compileFilter(io, wo, gen, scope, diags, node, children, expected),
+            // flatten(container) concatenates an Array[Array[T, m], n] into an
+            // Array[T, n*m] or a List[List[T]] into a List[T].
+            .flatten => return compileFlatten(io, wo, gen, scope, diags, node, children, expected),
             // listslot(list, idx) evaluates to the idx-th element of a List.
             .listslot => {
                 if (children.len != 3) return error.UnsupportedBody;
@@ -2973,6 +2979,100 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     return ng.pb.unite(on_recurse, on_base);
 }
 
+/// listFilterRecurBody emits the list-filter loop over an engine input
+/// { predFn, src, out, i }: while i != len(src) it appends src[i] to `out`
+/// only when pred(src[i]) is 1, then advances i.
+fn listFilterRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.Builder.Node {
+    const in_dyn = try ng.loadDynType(io, wo, in_at);
+    const pred_fn = try ng.pb.field(input, try ng.pb.indexConst(0));
+    const src = try ng.pb.field(input, try ng.pb.indexConst(1));
+    const out = try ng.pb.field(input, try ng.pb.indexConst(2));
+    const i = try ng.pb.field(input, try ng.pb.indexConst(3));
+    const len = try ng.pb.field(try ng.pb.uncraft(src), try ng.pb.indexConst(1));
+    const done = try ng.pb.eq(i, len);
+    const elem = try ng.pb.listSlot(src, i);
+    // Guard the predicate apply on !done: on the final iteration `elem` is the
+    // out-of-range zero cell, and applying the predicate to it could fault.
+    const keep = try ng.pb.condNot(done, try applyOperand(ng, io, wo, pred_fn, in_dyn.product[0], elem));
+    // Re-craft the element to E: the list's element descriptor may differ from
+    // the raw slot cell that LIST_APPEND cannot size statically.
+    const list_dyn = try ng.loadDynType(io, wo, out_at);
+    if (std.meta.activeTag(list_dyn) != .list) return error.FilterUnsupportedContainer;
+    const e_ex = try ng.craftExemplar(io, wo, list_dyn.list.elem);
+    const elem_t = try ng.pb.craft(e_ex, elem);
+    const appended = try ng.pb.condNot(done, try ng.pb.listAppend(out, elem_t));
+    // out2 = keep ? appended : out, selected bitwise since both are List[E].
+    const out2 = try ng.pb.unite(try ng.pb.cond(keep, appended), try ng.pb.condNot(keep, out));
+    const out2_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), out2);
+    const i_next = try add32Node(ng, io, wo, i, try ng.imm(io, wo, 32, 1));
+    const fn_unit = try wrapUnitAt(io, wo, ng, pred_fn, in_dyn.product[0]);
+    const src_unit = try wrapUnitAt(io, wo, ng, src, in_dyn.product[1]);
+    const out_unit = try wrapUnitAt(io, wo, ng, out2_t, out_at);
+    const i_unit = try wrapUnitAt(io, wo, ng, i_next, in_dyn.product[3]);
+    const c0 = try ng.pb.concat(fn_unit, src_unit);
+    const c1 = try ng.pb.concat(c0, out_unit);
+    const c2 = try ng.pb.concat(c1, i_unit);
+    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const rec_in = try ng.pb.craft(exemplar, c2);
+    const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
+    // Re-craft to List[E]: the dead-arm placeholder is shaped by the packed
+    // engine input otherwise.
+    const rec_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), rec);
+    const on_recurse = try ng.pb.condNot(done, rec_t);
+    const on_base = try ng.pb.cond(done, out);
+    return ng.pb.unite(on_recurse, on_base);
+}
+
+/// concatListNodes concatenates two List[T] values a and b by packing them as
+/// an Array[List[T], 2] and lowering to LIST_CONCAT. It mirrors the list
+/// lowering `#concat` uses, for `#flatten` over a List of Lists.
+fn concatListNodes(io: std.Io, wo: stores.WO, gen: *Gen, list_ty: myc.DynType, list_at: myc.AnyType, a: myc.Builder.Node, b: myc.Builder.Node) anyerror!myc.Builder.Node {
+    const a_unit = try wrapCellAsUnit(io, wo, gen, a, list_ty);
+    const b_unit = try wrapCellAsUnit(io, wo, gen, b, list_ty);
+    const joined = try gen.pb.concat(a_unit, b_unit);
+    const arr_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = list_at, .len = 2 });
+    const type_node = try gen.craftExemplar(io, wo, arr_at);
+    const cells = try gen.pb.craft(type_node, joined);
+    return gen.pb.listConcat(cells);
+}
+
+/// listFlattenRecurBody emits the list-flatten loop over an engine input
+/// { src, out, i }: while i != len(src) it concatenates src[i] onto `out`,
+/// then advances i.
+fn listFlattenRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, in_at: myc.AnyType, out_at: myc.AnyType) anyerror!myc.Builder.Node {
+    const in_dyn = try ng.loadDynType(io, wo, in_at);
+    const src = try ng.pb.field(input, try ng.pb.indexConst(0));
+    const out = try ng.pb.field(input, try ng.pb.indexConst(1));
+    const i = try ng.pb.field(input, try ng.pb.indexConst(2));
+    const len = try ng.pb.field(try ng.pb.uncraft(src), try ng.pb.indexConst(1));
+    const done = try ng.pb.eq(i, len);
+    const list_dyn = try ng.loadDynType(io, wo, out_at);
+    if (std.meta.activeTag(list_dyn) != .list) return error.FlattenUnsupported;
+    // LIST_CONCAT is not effectful, so the bytecode compiler does not skip it
+    // in a false COND arm: it always runs and reads each list's ref. On the
+    // final iteration `listSlot` is out of range and yields the zero cell,
+    // whose ref must not be dereferenced, so substitute a valid empty List[T].
+    const raw_inner = try ng.pb.listSlot(src, i);
+    const empty = try ng.buildListValue(io, wo, try ng.imm(io, wo, 0, 0), 0, list_dyn.list.elem);
+    const inner = try ng.pb.unite(try ng.pb.cond(done, empty), try ng.pb.condNot(done, raw_inner));
+    const merged = try concatListNodes(io, wo, ng, list_dyn, out_at, out, inner);
+    const i_next = try add32Node(ng, io, wo, i, try ng.imm(io, wo, 32, 1));
+    const src_unit = try wrapUnitAt(io, wo, ng, src, in_dyn.product[0]);
+    const out_unit = try wrapUnitAt(io, wo, ng, merged, out_at);
+    const i_unit = try wrapUnitAt(io, wo, ng, i_next, in_dyn.product[2]);
+    const c0 = try ng.pb.concat(src_unit, out_unit);
+    const c1 = try ng.pb.concat(c0, i_unit);
+    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const rec_in = try ng.pb.craft(exemplar, c1);
+    const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
+    // Re-craft to List[T]: the dead-arm placeholder is shaped by the packed
+    // engine input otherwise.
+    const rec_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), rec);
+    const on_recurse = try ng.pb.condNot(done, rec_t);
+    const on_base = try ng.pb.cond(done, out);
+    return ng.pb.unite(on_recurse, on_base);
+}
+
 /// compileLoop lowers `(#loop init shouldRun transition)`: an FSM that starts
 /// at `init: T`, consults `shouldRun: Proc[T, Bit]` before each step, and
 /// applies `transition: Proc[T, T]` while it holds. It evaluates to the final
@@ -3040,6 +3140,112 @@ pub fn compileMap(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .list => |list| return compileMapList(io, wo, gen, scope, diags, node, container, try anyTypeFor(io, wo, cont_ty), list.elem, children, expected),
         else => return error.MapUnsupportedContainer,
     }
+}
+
+/// compileFilter lowers `(#filter list pred)`. The container's type must be a
+/// List; the predicate is a Proc[Elem, Bit] and the result is a List[Elem]
+/// containing only the elements it accepted. Like `#map` over a List it uses
+/// the recursive engine, but appends conditionally.
+pub fn compileFilter(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 3) return error.FilterArity;
+    const raw = try compileAST(io, wo, gen, scope, diags, children[1], null);
+    const cont_ty = raw.ty orelse return error.FilterUnsupportedContainer;
+    if (cont_ty != .list) return error.FilterUnsupportedContainer;
+    // Materialize the container through an identity proc so its node carries
+    // its List type at the MVM level (a literal container is a CRAFT, which the
+    // bytecode compiler aliases to its raw bit value).
+    const container = try materialize(io, wo, gen, raw);
+    return compileFilterList(io, wo, gen, scope, diags, node, container, try anyTypeFor(io, wo, cont_ty), cont_ty.list.elem, children, expected);
+}
+
+/// compileFlatten lowers `(#flatten container)`. An Array[Array[T, m], n]
+/// flattens to an Array[T, n*m] (built as a concat tree); a List[List[T]]
+/// flattens to a List[T] (built by a loop that concats each inner list).
+pub fn compileFlatten(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 2) return error.FlattenArity;
+    const raw = try compileAST(io, wo, gen, scope, diags, children[1], null);
+    const cont_ty = raw.ty orelse return error.FlattenUnsupported;
+    switch (cont_ty) {
+        .array => |arr| {
+            const inner = try gen.loadDynType(io, wo, arr.elem);
+            if (inner != .array) return error.FlattenUnsupported;
+            // Materialize the container through an identity proc so its node
+            // carries its Array type at the MVM level.
+            const container = try materialize(io, wo, gen, raw);
+            return compileFlattenArray(io, wo, gen, scope, diags, node, container, arr.len, inner.array.elem, inner.array.len, expected);
+        },
+        .list => |list| {
+            const inner = try gen.loadDynType(io, wo, list.elem);
+            if (inner != .list) return error.FlattenUnsupported;
+            const container = try materialize(io, wo, gen, raw);
+            return compileFlattenList(io, wo, gen, scope, diags, node, container, try anyTypeFor(io, wo, cont_ty), inner.list.elem, expected);
+        },
+        else => return error.FlattenUnsupported,
+    }
+}
+
+/// compileFlattenArray lowers `#flatten` over an Array[Array[T, m], n] to an
+/// Array[T, n*m]. Every inner array has the same static element type and
+/// length, so the result is a balanced concat tree of the inner slots,
+/// re-crafted to the wider array.
+fn compileFlattenArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, container: Code, n: u32, elem_at: myc.AnyType, m: u32, expected: ?myc.DynType) anyerror!Code {
+    const total = std.math.mul(u32, n, m) catch return error.FlattenUnsupported;
+    const out_ty: myc.DynType = .{ .array = .{ .elem = elem_at, .len = total } };
+    const out_at = try anyTypeFor(io, wo, out_ty);
+    const inner_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = elem_at, .len = m } });
+
+    var bits: myc.Builder.Node = undefined;
+    if (n == 0) {
+        bits = try gen.imm(io, wo, 0, 0);
+    } else {
+        const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
+        defer std.heap.page_allocator.free(nodes);
+        var k: u32 = 0;
+        while (k < n) : (k += 1) {
+            const slot = try gen.pb.slot(container.node, try gen.pb.indexConst(k));
+            nodes[k] = try wrapUnitAt(io, wo, gen, slot, inner_at);
+        }
+        bits = try concatTree(gen, nodes);
+    }
+    const exemplar = try gen.craftExemplar(io, wo, out_at);
+    const result: Code = .{ .node = try gen.pb.craft(exemplar, bits), .ty = out_ty };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+/// compileFlattenList lowers `#flatten` over a List[List[T]] to a List[T] by
+/// folding each inner list into an accumulator with LIST_CONCAT, using the
+/// same recursive engine as `#map`/`#filter`.
+fn compileFlattenList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, container: Code, list_at: myc.AnyType, elem_at: myc.AnyType, expected: ?myc.DynType) anyerror!Code {
+    const out_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
+    const out_at = try anyTypeFor(io, wo, out_ty);
+
+    // The engine's input is { src, out, i }.
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 3, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    fields[0] = list_at;
+    fields[1] = out_at;
+    fields[2] = try anyTypeFor(io, wo, try bitWidthTy(io, wo, 32));
+    const in_ty: myc.DynType = .{ .product = fields };
+    const in_at = try anyTypeFor(io, wo, in_ty);
+
+    // Seed the accumulator with an empty List[T] and the index 0.
+    const empty = try gen.buildListValue(io, wo, try gen.imm(io, wo, 0, 0), 0, elem_at);
+    const zero = try gen.imm(io, wo, 32, 0);
+
+    const engine = try buildRecurProc(io, wo, gen, in_at, out_at, out_ty, listFlattenRecurBody);
+
+    const src_unit = try wrapUnitAt(io, wo, gen, container.node, list_at);
+    const out_unit = try wrapUnitAt(io, wo, gen, empty, out_at);
+    const zero_unit = try wrapUnitAt(io, wo, gen, zero, fields[2]);
+    const c0 = try gen.pb.concat(src_unit, out_unit);
+    const c1 = try gen.pb.concat(c0, zero_unit);
+    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const engine_in = try gen.pb.craft(exemplar, c1);
+    const result: Code = .{
+        .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
+        .ty = out_ty,
+    };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
 /// materialize wraps `code` in an application of an identity Proc of the same
@@ -3124,6 +3330,49 @@ fn compileMapList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     const engine = try buildRecurProc(io, wo, gen, in_at, out_at, out_ty, listMapRecurBody);
 
     const fn_unit = try wrapUnitAt(io, wo, gen, map_fn.node, map_fn.at);
+    const src_unit = try wrapUnitAt(io, wo, gen, container.node, list_at);
+    const out_unit = try wrapUnitAt(io, wo, gen, empty, out_at);
+    const zero_unit = try wrapUnitAt(io, wo, gen, zero, fields[3]);
+    const c0 = try gen.pb.concat(fn_unit, src_unit);
+    const c1 = try gen.pb.concat(c0, out_unit);
+    const c2 = try gen.pb.concat(c1, zero_unit);
+    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const engine_in = try gen.pb.craft(exemplar, c2);
+    const result: Code = .{
+        .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
+        .ty = out_ty,
+    };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+fn compileFilterList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, container: Code, list_at: myc.AnyType, elem_at: myc.AnyType, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    const pred_fn = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
+    const fp = try procParts(io, wo, gen, pred_fn);
+    const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
+    if (!typesMatch(fp.in_ty, elem_ty)) return error.FilterElemMismatch;
+    if (std.meta.activeTag(fp.out_ty) != .bit) return error.FilterPredicateMismatch;
+
+    // Filtering preserves the element type; only the length changes.
+    const out_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
+    const out_at = try anyTypeFor(io, wo, out_ty);
+
+    // The engine's input is { predFn, src, out, i }.
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 4, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(fields);
+    fields[0] = pred_fn.at;
+    fields[1] = list_at;
+    fields[2] = out_at;
+    fields[3] = try anyTypeFor(io, wo, try bitWidthTy(io, wo, 32));
+    const in_ty: myc.DynType = .{ .product = fields };
+    const in_at = try anyTypeFor(io, wo, in_ty);
+
+    // Seed the accumulator with an empty List[E] and the index 0.
+    const empty = try gen.buildListValue(io, wo, try gen.imm(io, wo, 0, 0), 0, elem_at);
+    const zero = try gen.imm(io, wo, 32, 0);
+
+    const engine = try buildRecurProc(io, wo, gen, in_at, out_at, out_ty, listFilterRecurBody);
+
+    const fn_unit = try wrapUnitAt(io, wo, gen, pred_fn.node, pred_fn.at);
     const src_unit = try wrapUnitAt(io, wo, gen, container.node, list_at);
     const out_unit = try wrapUnitAt(io, wo, gen, empty, out_at);
     const zero_unit = try wrapUnitAt(io, wo, gen, zero, fields[3]);

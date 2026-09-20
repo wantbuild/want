@@ -371,7 +371,13 @@ pub const VM = struct {
                     // The blob's salt derives from the posted value's own
                     // type (values.storeKey), recorded in aux_type at
                     // compile time.
-                    const cid = try self.postValue(v, try inst.auxType());
+                    const at = try inst.auxType();
+                    // Registers may be padded to a byte, but the posted blob
+                    // must be exactly the value: a zero-width value (e.g. an
+                    // empty list's element array) posts no bytes at all.
+                    const bits = self.checker.bitSizeType(at) catch v.len * 8;
+                    const take = @min(v.len, (bits + 7) / 8);
+                    const cid = try self.postValue(v[0..take], at);
                     try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
                 },
                 .LOAD => {

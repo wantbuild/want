@@ -169,6 +169,24 @@ pub const CompileError = ParseError || error{
     /// MapElemMismatch is raised when a `#map` Proc's declared input type does
     /// not match the container's element type.
     MapElemMismatch,
+    /// FilterArity is raised when `#filter` does not take exactly two
+    /// arguments: a list and a predicate Proc.
+    FilterArity,
+    /// FilterUnsupportedContainer is raised when `#filter` is applied to
+    /// something other than a List.
+    FilterUnsupportedContainer,
+    /// FilterElemMismatch is raised when a `#filter` Proc's declared input type
+    /// does not match the list's element type.
+    FilterElemMismatch,
+    /// FilterPredicateMismatch is raised when a `#filter` Proc does not return
+    /// Bit.
+    FilterPredicateMismatch,
+    /// FlattenArity is raised when `#flatten` does not take exactly one
+    /// argument: the nested container.
+    FlattenArity,
+    /// FlattenUnsupported is raised when `#flatten` is applied to something
+    /// other than an Array of Arrays or a List of Lists.
+    FlattenUnsupported,
     /// ExportQualifier is raised when an assignment label writes to a
     /// qualified namespace (`q.a = v`): only a body's own exports
     /// (`.a = v`) are writable; imports bind read-only aliases.
@@ -274,6 +292,12 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.MapArity => "map takes a container and a proc",
         error.MapUnsupportedContainer => "map supports only known-size arrays and lists",
         error.MapElemMismatch => "map proc's input type does not match the container's element type",
+        error.FilterArity => "filter takes a list and a proc",
+        error.FilterUnsupportedContainer => "filter supports only lists",
+        error.FilterElemMismatch => "filter proc's input type does not match the list's element type",
+        error.FilterPredicateMismatch => "filter proc must return Bit",
+        error.FlattenArity => "flatten takes a nested container",
+        error.FlattenUnsupported => "flatten supports only arrays of arrays and lists of lists",
         error.WhichNonSum => "which requires a statically-known Sum or tagged union; unwrap an erased value first",
         error.ExportQualifier => "cannot write to a qualified namespace; assign to plain names or to the exports with .name = value",
         error.ReadUnderscore => "_ discards a value and cannot be read",

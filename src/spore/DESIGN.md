@@ -17,6 +17,9 @@ Below are some examples
 #list
 #match
 #loop
+#map
+#filter
+#flatten
 ```
 
 Whenever the user sees an intrinsic, they know they can't reason about the behavior using only their knowledge of the spore userspace, they have to look at the documentation for the intrinsic.
@@ -153,6 +156,17 @@ closure type is expected is wrapped automatically with an empty context.
 AnyValue and AnyType conversions are explicit: `#anyValue` boxes a value in
 the AnyValue format, `#anyType` boxes a type descriptor, and
 `#unwrapAnyValue`/`#unwrapAnyType` recover the boxed value or descriptor.
+
+### Lists
+`(#map container fn)` applies `fn` to every element of a known-size Array
+(a concat tree) or a List (a loop) and collects the results.
+`(#filter list pred)` keeps the elements of a List for which the predicate
+`pred` returns `1`, preserving order: `pred` must be a `Proc[Elem, Bit]` and
+the result is a `List[Elem]`. Both accept closures and supply their context on
+every application.
+`(#flatten container)` concatenates one level of nesting: an
+`Array[Array[T, m], n]` becomes an `Array[T, n*m]`, and a `List[List[T]]`
+becomes a `List[T]`.
 
 ### Lazy
 ```
