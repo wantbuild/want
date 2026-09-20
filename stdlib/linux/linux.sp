@@ -180,7 +180,7 @@ ns = (#import "ns")
 /// Struct (its base Product is the same plain Product the spec would uncraft
 /// to).
 .run = \(ctx: build.Ctx, cspec: CSpec) CSpawnResult {
-    (#unwrapAnyValue CSpawnResult (build.spawn ctx "linux.cspawn" (#anyValue cspec)))
+    (#unwrapAnyValue CSpawnResult (build.await ctx (build.spawn ctx "linux.cspawn" (#anyValue cspec))))
 }
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

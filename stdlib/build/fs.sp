@@ -49,8 +49,8 @@ mkPickTask = \(root: FS, path: String) PickTask {
 /// FS (the shape linux.cspawn's executable wants), or a directory's subtree
 /// becomes the new root.
 .pick = \(ctx: Ctx, root: FS, path: String) FS {
-    (#unwrapAnyValue FS (spawn ctx "want.pick"
-        (#anyValue (mkPickTask root path))))
+    (#unwrapAnyValue FS (await ctx (spawn ctx "want.pick"
+        (#anyValue (mkPickTask root path)))))
 }
 
 /// fileAt picks the single file at path out of an FS, returning it as a flat

@@ -900,6 +900,15 @@ fn hasRefs(comptime T: type) bool {
         },
         .@"struct" => |x| {
             if (@hasDecl(T, "is_ref") and T.is_ref) return true;
+            // Mycelium container values (Sum/Product) expose their element
+            // types through a `fields` decl while storing them in an integer
+            // `data` field; scan the decl so Refs hidden in packed slots are
+            // seen.
+            if (@hasDecl(T, "fields")) {
+                inline for (@field(T, "fields")) |ft| {
+                    if (hasRefs(ft)) return true;
+                }
+            }
             inline for (x.field_types) |ft| {
                 if (hasRefs(ft)) return true;
             }

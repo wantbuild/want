@@ -185,13 +185,17 @@ pub const Job = struct {
 
     pub fn await(self: *Job) !Result {
         if (self.future) |*future| {
-            const done_at = std.Io.Timestamp.now(self.system.io, .real);
             const result = future.await(self.system.io);
             self.future = null;
-            self.done = .{ .result = result, .done_at = done_at };
+            // runAsync records completion as soon as the task finishes; keep
+            // that record (only fill it in for callers that raced ahead of it,
+            // e.g. a synchronous async backend).
+            if (self.done == null) {
+                self.done = .{ .result = result, .done_at = std.Io.Timestamp.now(self.system.io, .real) };
+            }
             return try result;
         }
-
+        if (self.done) |d| return try d.result;
         return error.NotStarted;
     }
 
@@ -225,7 +229,11 @@ pub const Job = struct {
         var op_name: [128]u8 = @splat(0);
         @memcpy(op_name[0..op_name_len], op_name_storage[0..op_name_len]);
 
-        if (self.future != null) {
+        // runAsync records completion as soon as the task finishes, so a job
+        // is only "running" while neither the future nor the done record has
+        // produced a result yet. Checking done first lets yield_jobs/awaitAny
+        // observe completion without an explicit await().
+        if (self.future != null and self.done == null) {
             return .{
                 .task = self.task,
                 .op_name = op_name,
@@ -315,7 +323,14 @@ pub const Job = struct {
     }
 
     fn runAsync(self: *Job) anyerror!Result {
-        return try self.run();
+        const result = self.run();
+        self.system.lock.lockUncancelable(self.system.io);
+        self.done = .{
+            .result = result,
+            .done_at = std.Io.Timestamp.now(self.system.io, .real),
+        };
+        self.system.lock.unlock(self.system.io);
+        return result;
     }
 
     // spawn creates a child Job, with this Job as the parent.
@@ -496,6 +511,20 @@ pub const JobCtx = struct {
             // An async Io sleep yields the fiber instead of blocking the thread.
             std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
         }
+    }
+
+    /// awaitAny blocks until at least one of the watched child jobs is done,
+    /// then returns the id of the first watched job that has completed.
+    pub fn awaitAny(self: *JobCtx, watching: []const JobID) !JobID {
+        if (watching.len == 0) return error.InvalidArgs;
+        const changed = try self.allocator.alloc(u1, watching.len);
+        defer self.allocator.free(changed);
+        // yield_jobs returns only when at least one watched job is done.
+        try self.yield_jobs(watching, changed);
+        for (changed, 0..) |c, i| {
+            if (c == 1) return watching[i];
+        }
+        return watching[0];
     }
 
     pub fn post(self: *JobCtx, data: []const u8) !stores.CID {

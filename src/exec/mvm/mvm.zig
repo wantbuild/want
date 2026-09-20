@@ -51,6 +51,37 @@ pub const ApplyTask = struct {
     flatten_anyvalue: u1 = 0,
 };
 
+/// JobResult is the outcome of a finished child job: the value the op produced
+/// (ok) or a marshalled application error (err).
+pub const JobResult = union(enum) {
+    ok: myc.AnyValue,
+    err: myc.AnyValue,
+};
+
+/// JobState describes a child job: still running, or finished with a result.
+pub const JobState = union(enum) {
+    running: void,
+    done: JobResult,
+};
+
+/// JobReq is the JobCtx port's motor: what a VM program asks the host to do.
+/// `spawn` carries the plain `sys.Task` Product (task_marshaller never
+/// annotates sys.Task), matching build.sp's uncrafted Task shape. `inspect`
+/// and `awaitAny` operate on the 32-bit child job index (`sys.JobID`).
+pub const JobReq = union(enum) {
+    spawn: sys.Task,
+    inspect: sys.JobID,
+    awaitAny: []const sys.JobID,
+};
+
+/// JobResp is the JobCtx port's sensor: the host's response. The active case
+/// mirrors the request that produced it.
+pub const JobResp = union(enum) {
+    spawned: sys.JobID,
+    inspected: JobState,
+    awaited: sys.JobID,
+};
+
 pub const Executor = struct {
     runtime_dir: std.Io.Dir,
 
@@ -180,7 +211,9 @@ fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.An
 }
 
 /// interactFn is the IOHandler callback built from a JobCtx + System. The sys
-/// port spawns the marshalled Task as a child job and reads back its result.
+/// (JobCtx) port's motor is a JobReq TaggedUnion and its sensor a JobResp
+/// TaggedUnion: spawn(Task) -> JobID, inspect(JobID) -> JobState, and
+/// awaitAny(List[JobID]) -> JobID, all on the 32-bit child job index.
 /// The stdin/stdout/stderr ports carry the host file they read from/write to
 /// (interning the port resolves it to the file): stdout/stderr write value's
 /// bytes to the file (returning Unit) and stdin reads a chunk from the file
@@ -193,32 +226,59 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
     const p = system.get_port(port) orelse return error.UnknownPort;
     return switch (p) {
         .sys => sys_blk: {
-            // The spore side uncrafts the task to its base Product before the
-            // port operation (build.sp), so the envelope must unwrap plain.
-            const task = try exec_root.task_marshaller.unwrapAnyValue(sys.Task, io, jc.allocator, store.ro(), value);
-            // The marshalled task's value blobs live in the VM's writable
-            // store, while the type descriptors it references were posted at
-            // compile time into the shared system store. Overlay the two and
-            // copy the task into the shared store before spawning, so the
-            // child job can unmarshal its input (content-addressed and
-            // idempotent).
-            var overlay = stores.OverlayRO{ .a = store.ro(), .b = jc.store.ro() };
-            try value.sync(io, jc.allocator, overlay.ro(), jc.store.wo());
-            const id = try jc.spawn(task);
-            const child = try jc.job.getChild(id);
-            try child.start();
-            const result = try child.await();
-            break :sys_blk switch (result) {
-                .ok => |ok| ok_blk: {
-                    // Make the result readable to the VM. `store` is the VM's
-                    // read-through writable view, so this copies only blobs the
-                    // VM reader cannot already see; a result the child posted
-                    // into the shared system store is a no-op (the reader falls
-                    // back to that store) instead of a deep copy of the value.
-                    try ok.sync(io, jc.allocator, jc.store.ro(), store.wo());
-                    break :ok_blk ok;
+            var arena = std.heap.ArenaAllocator.init(jc.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+
+            // The motor is a JobReq TaggedUnion: spawn/inspect/awaitAny,
+            // dispatched by its active case. The spore side uncrafts the Task
+            // to its plain Product before the request, matching sys.Task
+            // (task_marshaller never annotates it).
+            const req = try exec_root.task_marshaller.unwrapAnyValue(JobReq, io, alloc, store.ro(), value);
+            break :sys_blk switch (req) {
+                .spawn => |task| spawn_blk: {
+                    // The marshalled task's value blobs live in the VM's
+                    // writable store, while the type descriptors it references
+                    // were posted at compile time into the shared system store.
+                    // Overlay the two and copy the request into the shared
+                    // store before spawning, so the child job can unmarshal
+                    // its input (content-addressed and idempotent).
+                    var overlay = stores.OverlayRO{ .a = store.ro(), .b = jc.store.ro() };
+                    try value.sync(io, alloc, overlay.ro(), jc.store.wo());
+                    const id = try jc.spawn(task);
+                    const child = try jc.job.getChild(id);
+                    try child.start();
+                    break :spawn_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .spawned = id });
                 },
-                .err => error.TaskFailed,
+                .inspect => |id| inspect_blk: {
+                    const info = try jc.inspect(id);
+                    const state: JobState = switch (info.state) {
+                        .running => .running,
+                        .done => |d| done_blk: {
+                            const res = d.result catch |e| return e;
+                            const result: JobResult = switch (res) {
+                                .ok => |v| ok_blk: {
+                                    // Make the result readable to the VM.
+                                    // `store` is the VM's read-through writable
+                                    // view, so this copies only blobs the VM
+                                    // reader cannot already see.
+                                    try v.sync(io, alloc, jc.store.ro(), store.wo());
+                                    break :ok_blk .{ .ok = v };
+                                },
+                                .err => |v| err_blk: {
+                                    try v.sync(io, alloc, jc.store.ro(), store.wo());
+                                    break :err_blk .{ .err = v };
+                                },
+                            };
+                            break :done_blk .{ .done = result };
+                        },
+                    };
+                    break :inspect_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .inspected = state });
+                },
+                .awaitAny => |ids| await_blk: {
+                    const id = try jc.awaitAny(ids);
+                    break :await_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .awaited = id });
+                },
             };
         },
         .stdout => |f| writeOutput(io, f, jc, store, value),
@@ -302,7 +362,7 @@ test "mvm.apply Task marshals and unmarshals" {
     try std.testing.expectEqual(myc.TypeCode.LIST, got.input._type.type2.code);
 }
 
-test "mvm.apply interact spawns and awaits a sys task" {
+test "JobCtx port: spawn, awaitAny, inspect" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -313,53 +373,70 @@ test "mvm.apply interact spawns and awaits a sys task" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    // The task the program spawns: mvm.identity returns its input (42).
-    const task = sys.Task{
+    // A parent job whose JobCtx owns the child jobs. It is inert (identity on
+    // 0) and only exists so interactFn has a Job to spawn/inspect through.
+    const parent_task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
+    };
+    const parent = (try system.spawn(rw.ro(), parent_task))[1];
+
+    // The VM's read-through writable store; the request/response AnyValues are
+    // posted here, as the bytecode INTERACT op would.
+    var vm_store = stores.Mem.init(alloc);
+    defer vm_store.deinit();
+
+    var jc = sys.JobCtx{
+        .job = parent,
+        .io = io,
+        .allocator = alloc,
+        .store = rw,
+    };
+    const sys_port = myc.Port(void, void){ .token = 0 };
+
+    // The task the port spawns: mvm.identity returns its input (42).
+    const child_task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 42)),
     };
-    const task_m: zigcelium.Marshaller = .{ .do_not_annotate = &.{sys.Task} };
-    const MarshalTask = task_m.typeOfMarshal(sys.Task);
-    const mt = try task_m.marshal(sys.Task, io, rw.wo(), task);
 
-    // Program data = Product[Port, MarshalTask]; body =
-    // ASK(field(data, 0), field(data, 1)) on the sys port.
-    const DataT = myc.Product(&.{ myc.Port(void, void), MarshalTask });
-    const data_v: DataT = .{
-        .data = .{
-            .@"0" = myc.Port(void, void){ .token = 0 }, // the sys port
-            .@"1" = mt,
-        },
-    };
-    const data_av = try myc.AnyValue.init(DataT, io, rw.wo(), data_v);
-
-    var b = myc.Builder.init(alloc);
-    defer b.deinit();
-    const data = try b.data();
-    const z = try b.indexConst(0);
-    const o = try b.indexConst(1);
-    const port_node = try b.field(data, z);
-    const task_node = try b.field(data, o);
-    _ = try b.ask(port_node, task_node);
-    const prog = try b.flush(io, rw.wo(), data_av);
-
-    const ns = try ns_marshaller.marshal([]NSEntry, io, rw.wo(), &.{});
-    const in_av = try zigcelium.makeAnyValue(NS, io, rw.wo(), ns);
-    const out_av = try zigcelium.makeAnyValue(myc.AnyValue, io, rw.wo(), in_av);
-    const main = try makeProcValueAt(io, rw.wo(), in_av._type, out_av._type, prog);
-    const apply_task = ApplyTask{ .main = main, .input = in_av };
-    const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.apply"),
-        .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
+    // spawn(Task) -> JobID
+    const req_spawn = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .spawn = child_task });
+    const resp_spawn_av = try interactFn(@ptrCast(&jc), sys_port, req_spawn, vm_store.rw());
+    const resp_spawn = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_spawn_av);
+    const id = switch (resp_spawn) {
+        .spawned => |x| x,
+        else => return error.Unexpected,
     };
 
-    const spawned = try system.spawn(rw.ro(), stask);
-    const res = try spawned[1].await();
-    const got = switch (res) {
+    // awaitAny([JobID]) -> JobID
+    const ids = [_]sys.JobID{id};
+    const req_await = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .awaitAny = ids[0..] });
+    const resp_await_av = try interactFn(@ptrCast(&jc), sys_port, req_await, vm_store.rw());
+    const resp_await = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_await_av);
+    const id2 = switch (resp_await) {
+        .awaited => |x| x,
+        else => return error.Unexpected,
+    };
+    try std.testing.expectEqual(id, id2);
+
+    // inspect(JobID) -> JobState.done(ok(42))
+    const req_inspect = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .inspect = id2 });
+    const resp_inspect_av = try interactFn(@ptrCast(&jc), sys_port, req_inspect, vm_store.rw());
+    const resp_inspect = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_inspect_av);
+    const state = switch (resp_inspect) {
+        .inspected => |s| s,
+        else => return error.Unexpected,
+    };
+    const result = switch (state) {
+        .done => |d| d,
+        .running => return error.Unexpected,
+    };
+    const ok = switch (result) {
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), got);
+    const value = try zigcelium.unwrapAnyValue(u8, io, alloc, vm_store.ro(), ok);
     try std.testing.expectEqual(@as(u8, 42), value);
 }
 

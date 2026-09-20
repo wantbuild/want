@@ -195,6 +195,41 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(tree_at, host_tree);
+
+    // The JobCtx port's motor/sensor TaggedUnions (and their nested
+    // JobState/JobResult). The spore side constructs the motor from these
+    // shapes and the host unwrapAnyValue descriptor-checks it.
+    const req_at = try resolveStdlibType(io, alloc, ro, wo, "build", "JobReq");
+    const host_req = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobReq),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(req_at, host_req);
+
+    const resp_at = try resolveStdlibType(io, alloc, ro, wo, "build", "JobResp");
+    const host_resp = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobResp),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(resp_at, host_resp);
+
+    const state_at = try resolveStdlibType(io, alloc, ro, wo, "build", "JobState");
+    const host_state = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobState),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(state_at, host_state);
+
+    const result_at = try resolveStdlibType(io, alloc, ro, wo, "build", "JobResult");
+    const host_result = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobResult),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(result_at, host_result);
 }
 
 test "want stdlib ctxPort extracts the Maybe payload" {

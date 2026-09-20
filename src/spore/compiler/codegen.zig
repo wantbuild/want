@@ -640,11 +640,12 @@ pub const Gen = struct {
                 const zero: myc.AnyProg = .{ .ref = .{ .cid = empty }, .len = 0, .has_data = false };
                 writeBitsConcat(buf, bit_off, myc.ANY_PROG_BITS, tightBytes(myc.AnyProg, &zero));
             },
-            // The zero tag selects case 0, whose payload follows the tag bits.
+            // A zero tag selects case 0. MAKE_SUM lays the payload out first (bit 0)
+            // with the tag in the high bits, so the case-0 payload starts at
+            // bit_off; the tag bits (above the widest payload) stay zero.
             .sum => |cases| {
                 if (cases.len == 0) return;
-                const tag_bits: myc.Size = if (cases.len <= 1) 0 else @intCast(std.math.log2_int_ceil(usize, cases.len));
-                try self.writeZeroValue(io, wo, cases[0], buf, bit_off + tag_bits, depth + 1);
+                try self.writeZeroValue(io, wo, cases[0], buf, bit_off, depth + 1);
             },
             else => {},
         }
