@@ -1,6 +1,6 @@
 // this file evaluates to a directory of executable binaries
 build = (#import "build")
-paths = (#import "paths")
+paths = (#import "build/paths")
 zig   = (#import "zig")
 
 // arch, os
@@ -12,7 +12,7 @@ configs = [
 ]
 
 .needs = [
-    {paths.unit "build.zig")
+    (paths.unit "build.zig")
     (paths.unit "build.zig.zon")
     (paths.prefix "src/")
     (paths.prefix "stdlib/")
