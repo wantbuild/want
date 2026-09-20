@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys");
 const git = @import("git");
 const spore_cmd = @import("spore.zig");
+const fmt_cmd = @import("fmt.zig");
 const want = @import("want");
 
 const exec_linux = sys.exec.linux;
@@ -189,6 +190,12 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, command, "fmt")) {
+        const out = try fmt_cmd.run(io, alloc, args[2..], .all, ".");
+        if (out.parse_errors or (out.changed and !out.write)) std.process.exit(1);
+        return;
+    }
+
     try printHelp(io, program_name);
     return error.UnknownCommand;
 }
@@ -217,7 +224,8 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  ui      Start the interactive UI\n");
     try stdout_writer.writeAll("  exec    Execute a binary within a container\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context\n");
-    try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test)\n");
+    try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
+    try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.flush();
 }

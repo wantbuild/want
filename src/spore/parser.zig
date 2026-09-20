@@ -298,7 +298,7 @@ pub const Parser = struct {
             const item_beg = index.*;
             if (self.parseComment(source, index)) |comment_text| {
                 try nodes.append(self.gpa(), .{
-                    .beg = @as(u32, @intCast(index.*)),
+                    .beg = @as(u32, @intCast(item_beg)),
                     .end = @as(u32, @intCast(index.*)),
                     .parsed = .{ .Comment = comment_text },
                 });
@@ -742,10 +742,8 @@ pub const Parser = struct {
         while (index.* < source.len and source[index.*] != '\n') {
             index.* += 1;
         }
-        if (index.* < source.len and source[index.*] == '\n') {
-            index.* += 1;
-        }
-
+        // The line ending is left for the caller: an enclosing body needs to
+        // see it so a following blank line is preserved as a break.
         return source[start..index.*];
     }
 

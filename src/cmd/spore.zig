@@ -5,6 +5,7 @@ const spore_exec = sys.exec.spore;
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const stores = @import("stores");
+const fmt_cmd = @import("fmt.zig");
 
 const spore_test = spore.test_runner;
 
@@ -22,7 +23,18 @@ pub fn main(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     if (std.mem.eql(u8, subcommand, "test")) {
         return testCmd(io, bsys, args[1..]);
     }
+    if (std.mem.eql(u8, subcommand, "fmt")) {
+        return fmtCmd(io, bsys, args[1..]);
+    }
     return error.UnknownCommand;
+}
+
+/// fmtCmd formats every `.sp` file under the given directory. Without `-w` it
+/// reports differences and exits non-zero; with `-w` it rewrites them. Parse
+/// errors are always non-zero.
+fn fmtCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
+    const out = try fmt_cmd.run(io, bsys.alloc, args, .spore_only, null);
+    if (out.parse_errors or (out.changed and !out.write)) std.process.exit(1);
 }
 
 /// View mounts the current working directory and returns the worktree snapshot
@@ -101,8 +113,7 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
         var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
         defer diags.deinit();
         const ast = try parser.parseStr(file.contents, &diags);
-        try spore.printAST(w, ast);
-        try w.writeAll("\n");
+        try spore.printASTSrc(w, ast, file.contents);
     }
     try stdout_writer.flush();
 }

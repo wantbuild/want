@@ -3,6 +3,8 @@ pub const Parser = @import("parser.zig").Parser;
 pub const ParseError = @import("parser.zig").ParseError;
 
 pub const printAST = @import("print.zig").printAST;
+pub const printASTSrc = @import("print.zig").printASTSrc;
+pub const format = @import("format.zig");
 
 const compiler = @import("compiler/compiler.zig");
 pub const Compiler = compiler.Compiler;
@@ -35,6 +37,7 @@ pub const StdLib = JSONSource.init(@import("spore_stdlib").json);
 test {
     _ = @import("compiler/compiler_test.zig");
     _ = @import("parser_test.zig");
-    _ = @import("print_test.zig");
+    _ = @import("print.zig");
+    _ = @import("format.zig");
     _ = @import("spore_test.zig");
 }
