@@ -44,6 +44,7 @@ latest = \(ctx: build.Ctx) build.FS {
             (linux.mount "/dev" (linux.emptyDir)),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
+        .network = []
         .stdin  = (linux.stdin ctx)
         .stderr = (linux.stderr ctx)
         .stdout = (linux.stdout ctx)
@@ -92,6 +93,7 @@ StdIO = (#Port Unit Unit)
             (linux.mountPort "/dev/null" (build.ctxPort ctx "devnull")),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
+        .network = []
         .stdin  = {.attach = stdin}
         .stderr = {.port = stderr}
         .stdout = {.port = stdout}

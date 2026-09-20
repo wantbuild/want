@@ -309,7 +309,7 @@ test "assembleCtx interns the well-known build-context ports" {
     defer system.deinit();
 
     const rw = system.fsstore.rw();
-    const ns = try want.assembleCtx(std.testing.io, &system, rw.wo());
+    const ns = try want.assembleCtx(std.testing.io, &system, rw.wo(), null);
 
     const entries = try myccanon.nsList(std.testing.io, rw.ro(), alloc, ns);
     defer alloc.free(entries);
@@ -445,6 +445,50 @@ test "build/bash.sp compiles against the want stdlib" {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
             std.debug.print("bash.sp compile diagnostics:\n{s}\n", .{rendered});
+        }
+        return err;
+    };
+    // A clean compile means main resolved (the module exposes an entrypoint).
+    _ = try mod.main(std.testing.io, std.testing.allocator, store.ro());
+}
+
+test "build/net-demo.sp compiles against the want stdlib" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    const want_src = want.StdLib.source();
+
+    // The live build/net-demo.sp is the `want run --net build/net-demo.sp`
+    // target; read it straight off disk (the writeFiles cache does not track
+    // .sp inputs, so tests use the live file instead of the embedded stdlib).
+    const src = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
+    defer src.close(std.testing.io);
+    const data = try src.readFileAlloc(std.testing.io, "build/net-demo.sp", alloc, .unlimited);
+    defer alloc.free(data);
+
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "build/net-demo.sp", 0o100644, data);
+    const root = try w.flush(io);
+
+    var wf = try alloc.create(spore.WantFSSource);
+    wf.* = spore.WantFSSource.init(store.ro(), root);
+
+    var builder = spore.Builder.init(alloc, &.{ want_src, wf.source() });
+    defer builder.deinit();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "build/net-demo.sp", &diags) catch |err| {
+        if (diags.count() > 0) {
+            const rendered = try diags.render(alloc);
+            defer alloc.free(rendered);
+            std.debug.print("net-demo.sp compile diagnostics:\n{s}\n", .{rendered});
         }
         return err;
     };

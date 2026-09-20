@@ -142,6 +142,29 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         }
     }
 
+    var networks = std.ArrayList(config.NetworkConfig).empty;
+    defer networks.deinit(alloc);
+    for (cfg.network) |net| {
+        switch (net) {
+            .tun => |tun| {
+                // The SpawnConfig carries a host fd; remap it to a shim fd and
+                // keep it open through closeExtraFds so the shim can send the
+                // tun device fd back over it.
+                const shim_fd = try shimFdFor(&relocated, @intCast(tun.fd), main_fd);
+                try networks.append(alloc, .{ .tun = .{
+                    .name = tun.name,
+                    .fd = @intCast(shim_fd),
+                    .ip = tun.ip,
+                    .peer = tun.peer,
+                    .netmask = tun.netmask,
+                    .mtu = tun.mtu,
+                } });
+                try shim_fds.append(alloc, shim_fd);
+            },
+            else => try networks.append(alloc, net),
+        }
+    }
+
     // The main payload. The memfd variant copies the executable's bytes into
     // an anonymous memfd placed at main_fd (which must survive until the shim
     // child has been spawned, hence the function-scope restore). The path
@@ -164,7 +187,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         .args = cfg.args,
         .env = cfg.env,
         .mounts = mounts.items,
-        .network = cfg.network,
+        .network = networks.items,
         .wd = cfg.wd,
         .fds = shim_fds.items,
     };

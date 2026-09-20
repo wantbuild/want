@@ -34,6 +34,7 @@ umoci = \(ctx: build.Ctx) build.FS {
                   (linux.mount "/out" (linux.output)),
                   (linux.mount "/proc" (linux.procfs)),
                   (linux.mount "/dev" (linux.emptyDir))]
+        .network = []
         .stdin  = (linux.stdinNull)
         .stderr = (linux.outputLog)
         .stdout = (linux.outputLog)

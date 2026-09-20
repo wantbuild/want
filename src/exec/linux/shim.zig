@@ -4,6 +4,8 @@ const config = @import("config.zig");
 
 const ContainerConfig = config.ContainerConfig;
 const MountConfig = config.MountConfig;
+const NetworkConfig = config.NetworkConfig;
+const TUNConfig = config.TUNConfig;
 
 // this is the entrypoint for the container shim, that set's up
 // namespaces and then execs the user process.
@@ -68,6 +70,8 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
     // dies if want dies.
     _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
 
+    try setupNetwork(cfg.network);
+
     const pid = linux.fork();
     switch (std.posix.errno(pid)) {
         .SUCCESS => {
@@ -125,6 +129,197 @@ pub fn setHostname(hostname: []const u8) !void {
 
     if (linux.errno(rc) != .SUCCESS)
         return error.SetHostnameFailed;
+}
+
+// Network constants. std.os.linux carries the ioctl request codes and the
+// ifreq/IFF types, but not TUN/TAP's TUNSETIFF or the RTF_* route flags.
+const IFF_TUN: u16 = 0x0001;
+const IFF_NO_PI: u16 = 0x1000;
+const TUNSETIFF: u32 = 0x400454ca;
+const RTF_UP: u16 = 0x0001;
+const RTF_GATEWAY: u16 = 0x0002;
+
+const AddrField = enum { addr, dstaddr, netmask };
+
+/// RtEntry mirrors struct rtentry (linux/route.h), used with SIOCADDRT. Only
+/// the fields we set are relied upon; the pads preserve the kernel ABI layout.
+const RtEntry = extern struct {
+    pad1: usize = 0,
+    dst: linux.sockaddr = undefined,
+    gateway: linux.sockaddr = undefined,
+    genmask: linux.sockaddr = undefined,
+    flags: u16 = 0,
+    pad2: i16 = 0,
+    pad3: usize = 0,
+    pad4: usize = 0,
+    metric: i16 = 0,
+    dev: usize = 0,
+    mtu: usize = 0,
+    window: usize = 0,
+    irtt: u16 = 0,
+};
+
+/// setupNetwork configures the interfaces named by cfg in the container's
+/// freshly unshared network namespace. It runs before the fork: the netns
+/// already exists and this process holds CAP_NET_ADMIN in the userns that owns
+/// it, while the host's /dev/net/tun is still reachable (the root has not been
+/// chrooted yet).
+pub fn setupNetwork(networks: []const NetworkConfig) !void {
+    for (networks) |net| {
+        switch (net) {
+            .loopback => try netUpLoopback(),
+            .tun => |tun| try netSetupTun(tun),
+        }
+    }
+}
+
+fn netUpLoopback() !void {
+    const sock = try ctlSocket();
+    defer closeFd(sock);
+    var req = try makeIfreq("lo");
+    try ioctlIfreq(sock, linux.SIOCGIFFLAGS, &req);
+    req.ifru.flags.UP = true;
+    req.ifru.flags.RUNNING = true;
+    try ioctlIfreq(sock, linux.SIOCSIFFLAGS, &req);
+}
+
+fn netSetupTun(tun: TUNConfig) !void {
+    if (tun.name.len == 0 or tun.name.len >= linux.IFNAMESIZE) return error.InvalidArgument;
+    const tun_fd = try openTun(tun.name);
+    errdefer closeFd(tun_fd);
+
+    const sock = try ctlSocket();
+    defer closeFd(sock);
+    try setIfAddr(sock, tun.name, .addr, tun.ip);
+    try setIfAddr(sock, tun.name, .dstaddr, tun.peer);
+    try setIfAddr(sock, tun.name, .netmask, tun.netmask);
+    try setIfMtu(sock, tun.name, tun.mtu);
+    try setUpFlags(sock, tun.name);
+    try addDefaultRoute(sock, tun.peer);
+
+    // Hand the device fd to the host over the inherited socketpair and drop
+    // our copy: the host (want) is the only party that reads/writes packets,
+    // and the payload must not inherit the control socket.
+    try sendFd(@intCast(tun.fd), tun_fd);
+    closeFd(tun_fd);
+}
+
+fn openTun(name: []const u8) !i32 {
+    const rc = linux.open("/dev/net/tun", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    try checkSyscall(rc);
+    const fd: i32 = @intCast(rc);
+    errdefer closeFd(fd);
+
+    var req = try makeIfreq(name);
+    req.ifru.flags = @bitCast(IFF_TUN | IFF_NO_PI);
+    try ioctlIfreq(fd, TUNSETIFF, &req);
+    return fd;
+}
+
+fn ctlSocket() !i32 {
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    try checkSyscall(rc);
+    return @intCast(rc);
+}
+
+fn makeIfreq(name: []const u8) !linux.ifreq {
+    if (name.len == 0 or name.len >= linux.IFNAMESIZE) return error.InvalidArgument;
+    var req: linux.ifreq = std.mem.zeroes(linux.ifreq);
+    @memcpy(req.ifrn.name[0..name.len], name);
+    return req;
+}
+
+fn ioctlIfreq(fd: i32, request: u32, req: *linux.ifreq) !void {
+    const rc = linux.ioctl(fd, request, @intFromPtr(req));
+    try checkSyscall(rc);
+}
+
+fn ipv4Sockaddr(ip: [4]u8) linux.sockaddr {
+    var sa: linux.sockaddr = std.mem.zeroes(linux.sockaddr);
+    sa.family = linux.AF.INET;
+    // sockaddr_in's sin_addr sits at byte offset 4; sockaddr.data starts at 2.
+    @memcpy(sa.data[2..6], &ip);
+    return sa;
+}
+
+fn setIfAddr(sock: i32, name: []const u8, comptime field: AddrField, ip: [4]u8) !void {
+    var req = try makeIfreq(name);
+    const sa = ipv4Sockaddr(ip);
+    switch (field) {
+        .addr => req.ifru.addr = sa,
+        .dstaddr => req.ifru.dstaddr = sa,
+        .netmask => req.ifru.netmask = sa,
+    }
+    const request = comptime switch (field) {
+        .addr => linux.SIOCSIFADDR,
+        .dstaddr => linux.SIOCSIFDSTADDR,
+        .netmask => linux.SIOCSIFNETMASK,
+    };
+    try ioctlIfreq(sock, request, &req);
+}
+
+fn setIfMtu(sock: i32, name: []const u8, mtu: u32) !void {
+    var req = try makeIfreq(name);
+    req.ifru.mtu = @intCast(mtu);
+    try ioctlIfreq(sock, linux.SIOCSIFMTU, &req);
+}
+
+fn setUpFlags(sock: i32, name: []const u8) !void {
+    var req = try makeIfreq(name);
+    try ioctlIfreq(sock, linux.SIOCGIFFLAGS, &req);
+    req.ifru.flags.UP = true;
+    req.ifru.flags.RUNNING = true;
+    req.ifru.flags.POINTOPOINT = true;
+    try ioctlIfreq(sock, linux.SIOCSIFFLAGS, &req);
+}
+
+fn addDefaultRoute(sock: i32, gateway: [4]u8) !void {
+    var rt: RtEntry = std.mem.zeroes(RtEntry);
+    rt.dst = ipv4Sockaddr(.{ 0, 0, 0, 0 });
+    rt.genmask = ipv4Sockaddr(.{ 0, 0, 0, 0 });
+    rt.gateway = ipv4Sockaddr(gateway);
+    rt.flags = RTF_UP | RTF_GATEWAY;
+    try checkSyscall(linux.ioctl(sock, linux.SIOCADDRT, @intFromPtr(&rt)));
+}
+
+fn cmsgAlign(comptime len: usize) usize {
+    const a: usize = @sizeOf(usize);
+    return (len + a - 1) & ~(a - 1);
+}
+
+fn cmsgSpace(comptime len: usize) usize {
+    return cmsgAlign(@sizeOf(linux.cmsghdr)) + cmsgAlign(len);
+}
+
+fn cmsgLen(comptime len: usize) usize {
+    return cmsgAlign(@sizeOf(linux.cmsghdr)) + len;
+}
+
+fn sendFd(sock_fd: i32, fd: i32) !void {
+    var payload = [1]u8{0};
+    var iov = [1]std.posix.iovec_const{.{ .base = payload[0..].ptr, .len = payload.len }};
+
+    var control: [cmsgSpace(@sizeOf(i32))]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+    @memset(&control, 0);
+    const cmsg: *linux.cmsghdr = @ptrCast(&control);
+    cmsg.len = cmsgLen(@sizeOf(i32));
+    cmsg.level = linux.SOL.SOCKET;
+    cmsg.type = linux.SCM.RIGHTS;
+    const data_ptr: *i32 = @ptrCast(@alignCast(@as([*]u8, @ptrCast(cmsg)) + cmsgAlign(@sizeOf(linux.cmsghdr))));
+    data_ptr.* = fd;
+
+    var msg = linux.msghdr_const{
+        .name = null,
+        .namelen = 0,
+        .iov = &iov,
+        .iovlen = iov.len,
+        .control = &control,
+        .controllen = cmsg.len,
+        .flags = 0,
+    };
+    const n = linux.sendmsg(sock_fd, &msg, 0);
+    try checkSyscall(n);
+    if (n != 1) return error.ShortWrite;
 }
 
 pub fn setupNamespaces(io: std.Io) !void {

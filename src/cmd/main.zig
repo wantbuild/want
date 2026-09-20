@@ -176,8 +176,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "run")) {
-        if (args.len < 3) return error.MissingArgument;
-        try want.run(io, &system, args[2]);
+        const opts = parseRunArgs(args[2..]) catch |err| {
+            try printRunUsage(io, program_name, err);
+            std.process.exit(2);
+        };
+        try want.run(io, &system, opts.path, opts.net);
         // A ^C while the container ran kills it and unwinds here; report the
         // interrupted status instead of success.
         if (interrupted.load(.seq_cst)) std.process.exit(130);
@@ -198,6 +201,84 @@ pub fn main(init: std.process.Init) !void {
 
     try printHelp(io, program_name);
     return error.UnknownCommand;
+}
+
+const RunOptions = struct {
+    path: []const u8,
+    net: ?want.NetSpec = null,
+};
+
+/// parseRunArgs parses `run`'s arguments: `[--net <name>:<backend>] <path>`,
+/// where backend is one of internet, private, or stdout. The flag may appear
+/// before or after the program path; `--net=<name>:<backend>` is also accepted.
+fn parseRunArgs(args: []const [:0]const u8) !RunOptions {
+    var opts = RunOptions{ .path = "" };
+    var have_path = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--net")) {
+            i += 1;
+            if (i >= args.len) return error.MissingNetValue;
+            opts.net = try parseNetSpec(args[i]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--net=")) {
+            opts.net = try parseNetSpec(arg["--net=".len..]);
+            continue;
+        }
+        if (arg.len > 1 and arg[0] == '-') return error.UnknownFlag;
+        if (have_path) return error.TooManyArguments;
+        opts.path = arg;
+        have_path = true;
+    }
+    if (!have_path) return error.MissingArgument;
+    return opts;
+}
+
+/// parseNetSpec parses `<name>:<backend>`, where backend is one of internet,
+/// private, stdout, or loopback. The name is required (an explicit interface
+/// name keeps the container's `ip link` output predictable); `loopback` is a
+/// special case that may omit it and implies the name "lo".
+fn parseNetSpec(s: []const u8) !want.NetSpec {
+    if (std.mem.eql(u8, s, "loopback")) return .{ .name = "lo", .backend = .loopback };
+    const colon = std.mem.indexOfScalar(u8, s, ':') orelse return error.NetMissingName;
+    const name = s[0..colon];
+    if (name.len == 0) return error.NetMissingName;
+    if (name.len >= std.os.linux.IFNAMESIZE) return error.InterfaceNameTooLong;
+    const backend = try parseNetBackend(s[colon + 1 ..]);
+    if (backend == .loopback and !std.mem.eql(u8, name, "lo")) return error.LoopbackNameMismatch;
+    return .{ .name = name, .backend = backend };
+}
+
+fn parseNetBackend(s: []const u8) !want.NetBackend {
+    if (std.mem.eql(u8, s, "internet")) return .internet;
+    if (std.mem.eql(u8, s, "private")) return .private;
+    if (std.mem.eql(u8, s, "stdout") or std.mem.eql(u8, s, "log")) return .stdout;
+    if (std.mem.eql(u8, s, "loopback")) return .loopback;
+    return error.UnknownNetBackend;
+}
+
+/// printRunUsage reports a `run` argument error with usage and an example.
+fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
+    const w = &fw.interface;
+    const reason = switch (err) {
+        error.MissingArgument => "want run needs a program path",
+        error.MissingNetValue => "--net needs a value: <name>:<backend>",
+        error.NetMissingName => "--net needs an interface name before the backend",
+        error.InterfaceNameTooLong => "--net interface name is too long (max 15 bytes)",
+        error.LoopbackNameMismatch => "--net loopback interface must be named \"lo\"",
+        error.UnknownNetBackend => "unknown network backend",
+        error.UnknownFlag => "unknown flag",
+        error.TooManyArguments => "too many arguments",
+        else => "invalid arguments",
+    };
+    try w.print("error: {s}\n\n", .{reason});
+    try w.print("usage: {s} run [--net [<name>:]<internet|private|stdout|loopback>] <path>\n", .{program_name});
+    try w.print("example: {s} run --net eth0:stdout build/net-demo.sp\n", .{program_name});
+    try fw.interface.flush();
 }
 
 fn execCommand(io: std.Io, alloc: std.mem.Allocator, bsys: *sys.System, args: []const [:0]const u8) !void {
@@ -223,7 +304,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  build   Import and build the current workspace\n");
     try stdout_writer.writeAll("  ui      Start the interactive UI\n");
     try stdout_writer.writeAll("  exec    Execute a binary within a container\n");
-    try stdout_writer.writeAll("  run     Compile and run a spore program with a build context\n");
+    try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
     try stdout_writer.writeAll("  help    Show this help message\n");

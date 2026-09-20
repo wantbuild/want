@@ -418,3 +418,331 @@ test "linux.cspawn container is killed when the job is cancelled" {
     }
     try std.testing.expect(gone);
 }
+
+test "linux.cspawn proxies outbound TCP through a tun interface" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // The test needs the host's TUN device; skip where it is unavailable.
+    {
+        var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
+        tun.close(std.testing.io);
+    }
+
+    const net = std.Io.net;
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    // A host listener on loopback. The container reaches it at the interface
+    // peer (10.0.2.2), which the proxy rewrites to 127.0.0.1.
+    var addr = try net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .reuse_address = true });
+    defer server.socket.close(io);
+    const port = server.socket.address.getPort();
+
+    const Serve = struct {
+        fn run(io_: std.Io, s: *net.Server) std.Io.Cancelable!void {
+            const stream = s.accept(io_) catch return;
+            defer stream.close(io_);
+            var buf: [64]u8 = undefined;
+            var w = stream.writer(io_, &buf);
+            w.interface.writeAll("hello-net\n") catch return;
+            w.interface.flush() catch return;
+        }
+    };
+    var fut = try io.concurrent(Serve.run, .{ io, &server });
+
+    const cap = try system.add_port(.{ .internet = {} });
+    var networks = [_]linux.CSpawnTask.NetworkConfig{
+        .{ .name = "tun0", .backend = .{ .internet = cap } },
+    };
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/out", .src = .output },
+    };
+
+    var port_buf: [8]u8 = undefined;
+    const port_str = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
+
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = init_root },
+        .args = &.{ "payload", "connect", "10.0.2.2", port_str, "/out/recv.txt" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .network = networks[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task);
+    const job = result[1];
+    const res = try job.await();
+    _ = fut.cancel(io) catch {};
+
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    defer alloc.free(cspawn_result.outputs);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+
+    var out_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer out_tmp.cleanup();
+    try wantfs.materialize(io, alloc, rw.ro(), cspawn_result.outputs[0], out_tmp.dir);
+
+    var out_buf: [64]u8 = undefined;
+    const written = try out_tmp.dir.readFile(io, "recv.txt", &out_buf);
+    try std.testing.expectEqualStrings("hello-net\n", written);
+}
+
+test "linux.cspawn log backend summarizes packets and forwards nothing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    {
+        var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
+        tun.close(std.testing.io);
+    }
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    var log_file = try tmp.dir.createFile(io, "net.log", .{});
+    defer log_file.close(io);
+    const cap = try system.add_port(.{ .stdout = log_file });
+
+    var networks = [_]linux.CSpawnTask.NetworkConfig{
+        .{ .name = "tun0", .backend = .{ .log = cap } },
+    };
+
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = init_root },
+        .args = &.{ "payload", "udp", "10.0.2.2", "53" },
+        .env = &.{},
+        .wd = "",
+        .mounts = &.{},
+        .network = networks[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    defer alloc.free(cspawn_result.outputs);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+
+    // Egress is logged; nothing is generated inbound.
+    var log_buf: [8192]u8 = undefined;
+    const log_data = try tmp.dir.readFile(io, "net.log", &log_buf);
+    try std.testing.expect(std.mem.indexOf(u8, log_data, "udp 10.0.2.15:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_data, "-> 10.0.2.2:53") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_data, "-> 10.0.2.15:") == null);
+}
+
+test "linux.cspawn wires no network unless --net is set" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    {
+        var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
+        tun.close(std.testing.io);
+    }
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    // No net sink and no requested network: the executor must not attach
+    // an interface, so tun0 is absent from the container netns.
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = init_root },
+        .args = &.{ "payload", "noiface", "tun0" },
+        .env = &.{},
+        .wd = "",
+        .mounts = &.{},
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    defer alloc.free(cspawn_result.outputs);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+}
+
+test "linux.cspawn names the tun interface from the task" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    {
+        var tun = std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/net/tun", .{}) catch return error.SkipZigTest;
+        tun.close(std.testing.io);
+    }
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    const cap = try system.add_port(.{ .internet = {} });
+    var networks = [_]linux.CSpawnTask.NetworkConfig{
+        .{ .name = "net0", .backend = .{ .internet = cap } },
+    };
+
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = init_root },
+        .args = &.{ "payload", "iface", "net0" },
+        .env = &.{},
+        .wd = "",
+        .mounts = &.{},
+        .network = networks[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    defer alloc.free(cspawn_result.outputs);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+}
+
+test "linux.cspawn loopback needs no port but must be named lo" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    const runCase = struct {
+        fn go(
+            sys_: *System,
+            ro: stores.RO,
+            wo_: stores.WO,
+            init: wantfs.Root,
+            name: []const u8,
+        ) !@import("job.zig").Result {
+            var networks = [_]linux.CSpawnTask.NetworkConfig{
+                .{ .name = name, .backend = .loopback },
+            };
+            const cspawn_task = linux.CSpawnTask{
+                .init = .{ .memfd = init },
+                .args = &.{ "payload", "iface", "lo" },
+                .env = &.{},
+                .wd = "",
+                .mounts = &.{},
+                .network = networks[0..],
+                .stdin = .closed,
+                .stderr = .log,
+                .stdout = .log,
+            };
+            const op_list = try zmyc.marshal([]const u8, std.testing.io, wo_, "linux.cspawn");
+            const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo_, cspawn_task);
+            const task = Task{ .op_name = op_list, .input = input };
+            const result = try sys_.spawn(ro, task);
+            return try result[1].await();
+        }
+    };
+
+    // "lo" brings loopback up and the payload observes it.
+    const ok_res = try runCase.go(&system, rw.ro(), wo, init_root, "lo");
+    const ok_val = switch (ok_res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const ok_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), ok_val);
+    defer alloc.free(ok_result.outputs);
+    try std.testing.expectEqual(@as(u8, 0), ok_result.exit_code);
+
+    // Any other name is rejected.
+    const bad_res = try runCase.go(&system, rw.ro(), wo, init_root, "eth0");
+    try std.testing.expect(bad_res == .err);
+}

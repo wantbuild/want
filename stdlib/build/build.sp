@@ -134,3 +134,20 @@ jobResultValue = \(r: JobResult) Unit {
 .ctxPort = \(ctx: Ctx, name: String) (#Port Unit Unit) {
     (#unwrapAnyValue (#Port Unit Unit) ((ns.get ctx name) 1))
 }
+
+/// NetBackend is what a container network interface is connected to.
+/// `loopback` and `private` need no capability; `internet` requires a Port
+/// granting internet access and `log` requires a Port granting a stream.
+.NetBackend = (#TaggedUnion {
+    .loopback = Unit
+    .private  = Unit
+    .internet = (#Port Unit Unit)
+    .log      = (#Port Unit Unit)
+})
+
+/// net recovers a network backend from the context. `want run --net
+/// <ifname>:<backend>` binds one at key `net/<ifname>`; scripts that expect
+/// networking read it and pass it to linux.net.
+.net = \(ctx: Ctx, name: String) NetBackend {
+    (#unwrapAnyValue NetBackend ((ns.get ctx name) 1))
+}

@@ -23,6 +23,43 @@ ns = (#import "ns")
     .src = MountSrc
 })
 
+/// NetworkConfig brings up one interface in the container's network
+/// namespace. `name` is its interface name; `backend` (see build.NetBackend)
+/// selects what it is connected to.
+.NetworkConfig = (#Struct {
+    .name    = String
+    .backend = build.NetBackend
+})
+
+/// net builds the network config for the interface `name` with `backend`.
+.net = \(name: String, backend: build.NetBackend) NetworkConfig {
+    {.name = name .backend = backend}
+}
+
+/// loopback brings up the container's loopback interface. The interface must
+/// be named "lo"; no capability port is needed.
+.loopback = \() build.NetBackend {
+    {.loopback = {}}
+}
+
+/// private creates an isolated interface that forwards nothing. No capability
+/// port is needed.
+.private = \() build.NetBackend {
+    {.private = {}}
+}
+
+/// internet connects the interface to the host network through an internet
+/// capability port.
+.internet = \(cap: (#Port Unit Unit)) build.NetBackend {
+    {.internet = cap}
+}
+
+/// netLogged connects the interface to a stream that receives a summary line
+/// per packet, forwarding nothing.
+.netLogged = \(sink: (#Port Unit Unit)) build.NetBackend {
+    {.log = sink}
+}
+
 /// Input is how a process's stdin is wired, matching CSpawnTask.Input: closed,
 /// attached to a port, connected to a port, or an open empty (/dev/null) stream.
 .Input = (#TaggedUnion {
@@ -50,6 +87,7 @@ ns = (#import "ns")
     .env    = (#List String)
     .wd     = String
     .mounts = (#List Mount)
+    .network = (#List NetworkConfig)
     .stdin  = Input
     .stderr = Output
     .stdout = Output
@@ -178,7 +216,8 @@ ns = (#import "ns")
 /// returning the CSpawnResult (exit code plus captured outputs). The spec is
 /// sent as its annotated Struct: the host unwraps the matching CSpawnTask
 /// Struct (its base Product is the same plain Product the spec would uncraft
-/// to).
+/// to). Network interfaces come from the spec; `want run --net` additionally
+/// attaches an observe-only interface at the executor.
 .run = \(ctx: build.Ctx, cspec: CSpec) CSpawnResult {
     (#unwrapAnyValue CSpawnResult (build.await ctx (build.spawn ctx "linux.cspawn" (#anyValue cspec))))
 }

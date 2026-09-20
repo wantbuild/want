@@ -1,4 +1,5 @@
 const std = @import("std");
+const linux = std.os.linux;
 const sys = @import("../../sys/root.zig");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
@@ -6,11 +7,12 @@ const myc = @import("mycelium");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 
+const config = @import("config.zig");
 const MountConfig = @import("config.zig").MountConfig;
-const NetworkConfig = @import("config.zig").NetworkConfig;
 const ContainerConfig = @import("config.zig").ContainerConfig;
 const SpawnConfig = @import("spawn.zig").SpawnConfig;
 const spawn_mod = @import("spawn.zig");
+const net = @import("net.zig");
 
 /// active_container_pgid is the process group of the most recently started
 /// container (0 = none). The CLI's signal handler reads it to kill the
@@ -145,10 +147,76 @@ pub const Executor = struct {
                         .stdin => return error.StdinPortNotForMounts,
                         .stdout => return error.StdoutPortNotForMounts,
                         .stderr => return error.StderrPortNotForMounts,
+                        .internet => return error.InternetPortNotForMounts,
                     };
                 },
             };
             try mounts.append(alloc, cfg);
+        }
+
+        // Convert the task's network interfaces. A tun interface needs a
+        // socketpair: the shim inherits one end and sends the TUN device fd
+        // back over it; this process keeps the other end and runs the userspace
+        // proxy on the resulting fd.
+        var networks: std.ArrayList(config.NetworkConfig) = .empty;
+        defer networks.deinit(alloc);
+        var tuns: std.ArrayList(TunRuntime) = .empty;
+        defer tuns.deinit(alloc);
+        defer {
+            for (tuns.items) |*t| {
+                if (t.stop_fd >= 0) signalStop(t.stop_fd);
+            }
+            for (tuns.items) |*t| {
+                if (t.thread) |th| {
+                    th.join();
+                    t.thread = null;
+                }
+                if (t.tun_fd >= 0) {
+                    _ = linux.close(t.tun_fd);
+                    t.tun_fd = -1;
+                }
+                if (t.stop_fd >= 0) {
+                    _ = linux.close(t.stop_fd);
+                    t.stop_fd = -1;
+                }
+                if (t.host_end >= 0) {
+                    _ = linux.close(t.host_end);
+                    t.host_end = -1;
+                }
+                if (t.shim_end >= 0) {
+                    _ = linux.close(t.shim_end);
+                    t.shim_end = -1;
+                }
+            }
+        }
+
+        for (task.network) |n| {
+            switch (n.backend) {
+                .loopback => {
+                    // Loopback is self-contained: it needs no port or context,
+                    // and the interface must be named "lo".
+                    if (!std.mem.eql(u8, n.name, "lo")) return error.LoopbackNameMismatch;
+                    try networks.append(alloc, .loopback);
+                },
+                .private => try setupTun(alloc, &networks, &tuns, n.name, false, -1),
+                .internet => |token| {
+                    const port = jc.job.system.get_port(token) orelse return error.UnknownPort;
+                    switch (port) {
+                        .internet => {},
+                        else => return error.InvalidInternetPort,
+                    }
+                    try setupTun(alloc, &networks, &tuns, n.name, true, -1);
+                },
+                .log => |token| {
+                    const port = jc.job.system.get_port(token) orelse return error.UnknownPort;
+                    const file: std.Io.File = switch (port) {
+                        .stdout => |f| f,
+                        .stderr => |f| f,
+                        else => return error.InvalidLogPort,
+                    };
+                    try setupTun(alloc, &networks, &tuns, n.name, false, @intCast(file.handle));
+                },
+            }
         }
 
         // Container stdio, built from the task's stdin/stdout/stderr. These occupy
@@ -205,12 +273,27 @@ pub const Executor = struct {
             .env = task.env,
             .root = rootfs_dir,
             .mounts = mounts.items,
-            .network = &.{},
+            .network = networks.items,
             .wd = task.wd,
             .fds = fds.items,
         };
 
         var child = try spawn_mod.spawn(io, alloc, cfg);
+
+        // The parent no longer holds the shim's end of each network socketpair:
+        // the spawned shim inherited it. Closing here means the host end sees
+        // EOF if the shim dies before sending the tun fd.
+        for (tuns.items) |*t| {
+            _ = linux.close(t.shim_end);
+            t.shim_end = -1;
+        }
+
+        // Collect each TUN device fd and start its proxy thread.
+        for (tuns.items) |*t| {
+            t.tun_fd = try recvFd(t.host_end);
+            t.stop_fd = try makeEventfd();
+            t.thread = try std.Thread.spawn(.{}, net.run, .{ t.tun_fd, t.stop_fd, t.cfg });
+        }
 
         // Register the container's process group so cancellation (a cancelled
         // job, or the CLI's signal handler) can kill it: the wait below is a
@@ -221,6 +304,18 @@ pub const Executor = struct {
         const term = try child.wait(io);
         jc.job.kill_pgid.store(0, .seq_cst);
         active_container_pgid.store(0, .seq_cst);
+
+        // The container is gone; stop and join each proxy thread so no work
+        // outlives the run.
+        for (tuns.items) |*t| {
+            if (t.stop_fd >= 0) signalStop(t.stop_fd);
+        }
+        for (tuns.items) |*t| {
+            if (t.thread) |th| {
+                th.join();
+                t.thread = null;
+            }
+        }
 
         const exit_code: u8 = switch (term) {
             .exited => |code| code,
@@ -261,6 +356,128 @@ fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     const out = try alloc.dupe(u8, buf[0..n]);
     return out;
 }
+
+// Fixed addressing for container tun interfaces. The host userspace stack is
+// the peer at tun_peer.
+const tun_ip = "10.0.2.15";
+const tun_peer = "10.0.2.2";
+const tun_netmask = "255.255.255.0";
+const tun_mtu: u32 = 1500;
+
+/// TunRuntime is the host side of one container tun: the socketpair end used
+/// to receive the device fd, the received fd, and the proxy thread.
+const TunRuntime = struct {
+    cfg: net.Config,
+    host_end: i32,
+    shim_end: i32,
+    tun_fd: i32 = -1,
+    stop_fd: i32 = -1,
+    thread: ?std.Thread = null,
+};
+
+// setupTun adds a tun interface `name` to the shim config and records its host
+// runtime. `forward` selects internet relaying; `log_fd` (when >= 0) receives
+// packet summaries.
+fn setupTun(
+    alloc: std.mem.Allocator,
+    networks: *std.ArrayList(config.NetworkConfig),
+    tuns: *std.ArrayList(TunRuntime),
+    name: []const u8,
+    forward: bool,
+    log_fd: i32,
+) !void {
+    if (name.len == 0 or name.len >= linux.IFNAMESIZE) return error.InvalidInterfaceName;
+    const ip = try parseIpv4(tun_ip);
+    const peer = try parseIpv4(tun_peer);
+    const netmask = try parseIpv4(tun_netmask);
+    var pair: [2]i32 = undefined;
+    switch (std.posix.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0, &pair))) {
+        .SUCCESS => {},
+        else => return error.SocketPairFailed,
+    }
+    errdefer _ = linux.close(pair[0]);
+    errdefer _ = linux.close(pair[1]);
+    try networks.append(alloc, .{ .tun = .{
+        .name = name,
+        .fd = @intCast(pair[1]),
+        .ip = ip,
+        .peer = peer,
+        .netmask = netmask,
+        .mtu = tun_mtu,
+    } });
+    try tuns.append(alloc, .{
+        .cfg = .{ .ip = ip, .peer = peer, .mtu = tun_mtu, .log_fd = log_fd, .forward = forward },
+        .host_end = pair[0],
+        .shim_end = pair[1],
+    });
+}
+
+// parseIpv4 parses a dotted-quad address into its four wire bytes.
+fn parseIpv4(s: []const u8) ![4]u8 {
+    var out: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, s, '.');
+    var i: usize = 0;
+    while (it.next()) |part| : (i += 1) {
+        if (i >= 4) return error.InvalidAddress;
+        out[i] = try std.fmt.parseInt(u8, part, 10);
+    }
+    if (i != 4) return error.InvalidAddress;
+    return out;
+}
+
+fn cmsgAlign(comptime len: usize) usize {
+    const a: usize = @sizeOf(usize);
+    return (len + a - 1) & ~(a - 1);
+}
+
+fn cmsgSpace(comptime len: usize) usize {
+    return cmsgAlign(@sizeOf(linux.cmsghdr)) + cmsgAlign(len);
+}
+
+// recvFd receives one file descriptor over a unix socketpair. A peer close
+// (EOF) means the shim failed before sending the tun fd, so this reports a
+// setup failure rather than hanging.
+fn recvFd(sock: i32) !i32 {
+    while (true) {
+        var payload = [1]u8{0};
+        var iov = [1]std.posix.iovec{.{ .base = payload[0..].ptr, .len = payload.len }};
+        var control: [cmsgSpace(@sizeOf(i32))]u8 align(@alignOf(linux.cmsghdr)) = undefined;
+        @memset(&control, 0);
+        var msg = linux.msghdr{
+            .name = null,
+            .namelen = 0,
+            .iov = &iov,
+            .iovlen = iov.len,
+            .control = &control,
+            .controllen = control.len,
+            .flags = 0,
+        };
+        const n = linux.recvmsg(sock, &msg, 0);
+        switch (std.posix.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return error.RecvFdFailed,
+        }
+        if (n == 0) return error.NetworkSetupFailed;
+
+        const c = @as(*const linux.cmsghdr, @ptrCast(@alignCast(&control)));
+        if (c.level != linux.SOL.SOCKET or c.type != linux.SCM.RIGHTS) return error.MissingFd;
+        const data_ptr: *const i32 = @ptrCast(@alignCast(@as([*]const u8, @ptrCast(c)) + cmsgAlign(@sizeOf(linux.cmsghdr))));
+        return data_ptr.*;
+    }
+}
+
+fn makeEventfd() !i32 {
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (std.posix.errno(rc) != .SUCCESS) return error.EventfdFailed;
+    return @intCast(rc);
+}
+
+fn signalStop(fd: i32) void {
+    var one: u64 = 1;
+    _ = linux.write(fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
+}
+
 
 // snapshotCacheDir returns an open directory holding the materialized contents
 // of `root`, cached under the executor's runtime dir keyed by the root's
@@ -341,6 +558,20 @@ pub const CSpawnTask = struct {
         dst: []const u8,
         src: Src,
     };
+    /// NetBackend is what a container tun interface is connected to. Loopback
+    /// and private need no capability; internet and log each require a
+    /// capability port (`.internet` and `.stdout` respectively).
+    pub const NetBackend = union(enum) {
+        loopback,
+        private,
+        internet: sys.System.MycPort,
+        log: sys.System.MycPort,
+    };
+    /// NetworkConfig brings up one interface: a name plus its backend.
+    pub const NetworkConfig = struct {
+        name: []const u8,
+        backend: NetBackend,
+    };
     pub const Input = union(enum) {
         closed,
         attach: sys.System.MycPort,
@@ -369,6 +600,7 @@ pub const CSpawnTask = struct {
     /// the shim will set this after entring the root before execing the child process.
     wd: []const u8,
     mounts: []Mount,
+    network: []NetworkConfig = &.{},
     stdin: Input,
     stderr: Output,
     stdout: Output,

@@ -61,9 +61,11 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
 /// program's `main`: the well-known keys (`sys`, `stdin`, `stdout`, `stderr`,
 /// `cwd`) mapped to their interned ports. `cwd` is a host_rw port for the
 /// current working directory, so scripts can bind-mount it into containers.
+/// When `net` is set, a `net/<ifname>` entry is added whose `net` port carries
+/// that backend, so scripts can hand networking to a specific container task.
 /// The spore side marshals the same shape (`ns.NS` is
 /// `List (Product String AnyValue)`).
-pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !myccanon.NS {
+pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) !myccanon.NS {
     // The cwd port binds the current working directory by its absolute host
     // path, so containers can bind-mount it (the shim resolves host_ro/host_rw
     // mounts against the host filesystem before entering the container).
@@ -81,19 +83,28 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO) !myccanon.NS {
         // ignore-stdio (e.g. zig's linker driver) can bind it at /dev/null.
         .{ .key = "devnull", .port = .{ .host_rw = "/dev/null" } },
     };
-    var entries: [known.len]myccanon.NSEntry = undefined;
+    var entries: [known.len + 1]myccanon.NSEntry = undefined;
+    var n: usize = known.len;
     for (known, 0..) |k, i| {
-        const myc_port = try bsys.add_port(k.port);
         // AnyValue.init (not makeAnyValue) so the Port descriptor closure is
         // posted to `wo`, letting the run op resolve it after syncing stores.
         entries[i] = .{
             .key = try myc.String.init(io, wo, k.key),
-            .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, myc_port),
+            .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, try bsys.add_port(k.port)),
         };
+    }
+    if (net) |spec| {
+        var key_buf: [8 + std.os.linux.IFNAMESIZE]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "net/{s}", .{spec.name});
+        entries[n] = .{
+            .key = try myc.String.init(io, wo, key),
+            .value = try marshalNetBackend(bsys, io, wo, spec),
+        };
+        n += 1;
     }
     // The namespace entries marshal as myccanon's canonical NS shape so the
     // value's descriptor matches the spore stdlib's ns.NS exactly.
-    return try myccanon.makeNS(io, wo, entries[0..]);
+    return try myccanon.makeNS(io, wo, entries[0..n]);
 }
 
 /// wantStdLibRoot renders the embedded want stdlib (StdLib) into a wantfs.Root
@@ -130,12 +141,38 @@ fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !want
     return try writer.flush(io);
 }
 
+/// NetBackend is the `want run --net <name>:<backend>` choice.
+pub const NetBackend = enum { internet, private, stdout, loopback };
+
+/// NetSpec is a parsed `--net <name>:<backend>` argument.
+pub const NetSpec = struct {
+    name: []const u8,
+    backend: NetBackend,
+};
+
+/// marshalNetBackend turns a CLI net choice into the annotated backend value
+/// bound at `net/<name>` in the context. `internet` and `stdout` each intern a
+/// capability port (`.internet` and `.stdout` respectively); `private` and
+/// `loopback` need none.
+fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec) !myc.AnyValue {
+    const Backend = sys.exec.linux.CSpawnTask.NetBackend;
+    const backend: Backend = switch (spec.backend) {
+        .internet => .{ .internet = try bsys.add_port(.{ .internet = {} }) },
+        .private => .private,
+        .loopback => .loopback,
+        .stdout => .{ .log = try bsys.add_port(.{ .stdout = std.Io.File.stdout() }) },
+    };
+    return try sys.exec.task_marshaller.makeAnyValue(Backend, io, wo, backend);
+}
+
 /// run compiles and runs the spore program at `path` (in the current working
 /// directory), handing its `main` a build context namespace (`assembleCtx`)
-/// populated with the sys, stdin, stdout, and stderr ports. Imports resolve
-/// against the worktree (under `_/`), the embedded want stdlib, and the spore
-/// stdlib. It mirrors `view`/`run` in src/cmd/spore.zig.
-pub fn run(io: std.Io, bsys: *sys.System, path: []const u8) !void {
+/// populated with the sys, stdin, stdout, and stderr ports. When `net` is set,
+/// a `net/<ifname>` entry carries that backend so scripts can attach it to a
+/// specific container. Imports resolve against the worktree (under `_/`), the
+/// embedded want stdlib, and the spore stdlib. It mirrors `view`/`run` in
+/// src/cmd/spore.zig.
+pub fn run(io: std.Io, bsys: *sys.System, path: []const u8, net: ?NetSpec) !void {
     const allocator = bsys.alloc;
     var v = try view(io, bsys, path);
     defer v.deinit(allocator);
@@ -150,7 +187,7 @@ pub fn run(io: std.Io, bsys: *sys.System, path: []const u8) !void {
             .{ .prefix = "", .root = stdlib_root },
         },
         .path = v.target,
-        .ns = try assembleCtx(io, bsys, wo),
+        .ns = try assembleCtx(io, bsys, wo, net),
     };
     const spawned = try spore_exec.spawnRun(io, bsys, ro, wo, task);
     const job = spawned[1];

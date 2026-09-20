@@ -29,7 +29,37 @@ pub const TmpFSConfig = struct {
     max_size: i64,
 };
 
-pub const NetworkConfig = struct {};
+/// NetworkConfig describes one network interface to set up inside the
+/// container's (freshly unshared) network namespace before the payload runs.
+pub const NetworkConfig = union(enum) {
+    /// loopback brings the container's `lo` interface up.
+    loopback,
+    /// tun creates a point-to-point TUN interface in the container netns and
+    /// hands its file descriptor back to the spawning (host) process over the
+    /// inherited socketpair fd. The host then speaks raw IPv4 to the container
+    /// through that fd: it is the userspace peer at `peer`, and is responsible
+    /// for proxying any traffic the container sends.
+    tun: TUNConfig,
+};
+
+/// TUNConfig is the name/addressing of a point-to-point TUN interface.
+pub const TUNConfig = struct {
+    /// name is the interface name inside the container netns. It must be
+    /// non-empty and shorter than IFNAMESIZE (16).
+    name: []const u8,
+    /// fd is an inherited (shim-view) socketpair fd. The shim sends the TUN
+    /// device fd over it with SCM_RIGHTS, then closes its own copy.
+    fd: ShimFD,
+    /// ip is the container-side interface address (e.g. 10.0.2.15).
+    ip: [4]u8,
+    /// peer is the address the container routes through; the host userspace
+    /// stack answers as this peer (e.g. 10.0.2.2).
+    peer: [4]u8,
+    /// netmask is the interface netmask (e.g. 255.255.255.0).
+    netmask: [4]u8,
+    /// mtu is the interface MTU.
+    mtu: u32,
+};
 
 /// ShimFD is a file descriptor number as seen in the shim's fd table. The shim
 /// and the spawning host do not share an fd table, so an fd number presented

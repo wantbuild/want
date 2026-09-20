@@ -22,6 +22,7 @@ debian = (#import "linux/dist/debian")
             "TERM=xterm-256color",
         ]
         .wd     = "/"
+        .network = []
         .mounts = [
             (linux.mount "/" (linux.snapshot rootfs)),
             (linux.mount "/proc" (linux.procfs)),

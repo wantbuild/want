@@ -465,6 +465,36 @@ test "spawn execs a payload by path within the container root" {
     try std.testing.expectEqualStrings("spawn-ok\n", written);
 }
 
+test "spawn brings up the loopback interface" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var rootfs = std.testing.tmpDir(.{ .iterate = true });
+    defer rootfs.cleanup();
+
+    var argv = [_][]const u8{ "payload", "iface", "lo" };
+    const networks = [_]linux_cfg.NetworkConfig{.loopback};
+    const cfg = spawn_mod.SpawnConfig{
+        .main = .{ .memfd = payload_binary },
+        .args = argv[0..],
+        .env = &.{},
+        .root = rootfs.dir,
+        .mounts = &.{},
+        .network = networks[0..],
+        .wd = "/",
+        .fds = &.{ .closed, .closed, .closed },
+    };
+
+    var child = try spawn_mod.spawn(io, alloc, cfg);
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+        else => return error.Unexpected,
+    }
+}
+
 fn tmpDirAbsolute(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.parent_dir.realPathFile(std.testing.io, tmp.sub_path[0..], &path_buf);

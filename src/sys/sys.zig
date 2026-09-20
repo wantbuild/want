@@ -339,6 +339,10 @@ pub const Port = union(enum) {
     wt_rw: *WorkTree,
     host_ro: []const u8,
     host_rw: []const u8,
+    /// internet grants the capability to reach the internet: a container tun
+    /// whose backend names this port may proxy flows to host sockets. It is
+    /// void; holding the token is the whole capability.
+    internet,
 };
 
 fn parseFQJobID(name: []const u8) !FQJobID {
