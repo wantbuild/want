@@ -78,15 +78,95 @@ When `want build` is run:
 4. Run the build according to the Plan.
 
 Both `.want` and `.wants` files are evaluated independently, as single file Spore modules.
-The last expression in the file must evaluate to 
+The files are evaluated as spore bodies and must produce the required fields as described below.
 
 ### Target
 A target is something to be built.
 ```spore
 Target = (#Struct {
   // the derived paths that this depends on, implicitly excludes the current file's output paths.
-  needs: (#List paths.Set), 
+  input: (#List paths.Set), 
   // the function that will be called to produce the build.
-  work: (#Proc build.Ctx build.FS), 
+  do: (#Proc build.Ctx build.FS), 
 })
 ```
+
+### Unit-WantFiles `.want`
+```spore
+.input = [
+  (paths.unit "./input.txt"),
+]
+.do = \(ctx: build.Ctx) build.FS {
+  ...
+}
+```
+
+`input` should be a list of pathsets, which will be implicitly OR'd together.
+0 length needs, means no dependenies.
+
+Paths may not start with a `/`, that fails during the plan stage of the build.
+All paths are assumed to be from the root of the repository, unless they start with a `./`.  Those are relative to the wantfile itself.
+`./input.txt` would refer to the file `a/input.txt` if used in `a/build_my_output.want` in the following scenario, not the input at the root.
+```
+a/input.txt
+a/build_my_output.want
+input.txt
+```
+
+The build output logically contains the returned value from do rooted at the name of the file before `.want`. e.g. `hello.txt.want` generates the file `hello.txt`.
+The build must fail in pre-planning if `hello.txt` exists in the build source filesystem.
+
+### Multi-WantFiles `.wants`
+Multi files define a set of targets to build.
+Unlike in unit-file, each target must include the set of files that will be produced.
+
+```spore
+.targets = [
+  {
+    /// .input is a list of PathSets that will be implicitly unioned together
+    .input = [
+      (paths.unit "./input.txt")
+    ]
+    /// output is a list of PathSets that the build is allowed to write to.
+    /// the files returned from build.FS will be run through this filter.
+    /// files written to undeclared paths will fail the build.
+    .output = [
+      (paths.suffix ".out.txt")
+    ]
+    .do = \(ctx: build.Ctx) build.FS {
+      .. generate a bunch of files ending in ".out.txt"
+    }
+  }
+]
+```
+
+Multi-files have each of their targets rooted at the parent of the .wants file.
+e.g. a `protobuf.wants` file at the root of the repository would have the the return value from do, positioned at the repository root, and the outputs filtered from that point of view.
+
+Multi-files are not able to write to paths outside of their parent directory.
+If a file `a/b/c/protobuf.wants` existed, the result of it's do procedure would be rooted at `a/b/c/`, so if it generated a filesystem with `messages.pb.go` and `api.pb.go` the resulting filesystem would look like this
+```
+a/b/c/messages.pb.go
+a/b/c/api.pb.go
+```
+
+A correct `.output` value would be something like:
+```
+.output = [
+  (paths.unit "message.pb.go")
+  (paths.unit "api.pb.go")
+]
+```
+
+But this would also work, and is likely more common, since it allows the files 
+to change, as long as they have the suffix `.pb.go`
+```
+.output = [
+  (paths.suffix ".pb.go")
+]
+```
+
+Want knows that this implicitly refers to `a/b/c/*.pb.go`, the .wants file doesn't need to add it's own prefix to it's outputs.
+
+The inputs for both unit and multi wantfiles are always relative to the module root.
+There is no need to declare an output for a unit-wantfile, but a multi-wantfile must declare it's outputs, and they are impliclity shifted to the parent directory of the multi-wantfile.

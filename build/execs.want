@@ -11,13 +11,13 @@ configs = [
     {"arm64", "darwin"},
 ]
 
-.needs = [
+.input = [
     (paths.unit "build.zig")
     (paths.unit "build.zig.zon")
     (paths.prefix "src/")
     (paths.prefix "stdlib/")
 ]
-.work = \(ctx: build.Ctx) build.FS {
+.do = \(ctx: build.Ctx) build.FS {
     // input is the filtered view of the filesystem based on needs, defined above
     input = (build.input ctx)
 
