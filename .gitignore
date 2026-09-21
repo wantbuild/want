@@ -3,3 +3,6 @@ zig-out
 zig-pkg
 src/embedded/
 src/want/embedded
+
+# Zed clones the Spore grammar here when installing the dev extension.
+etc/zed/grammars/

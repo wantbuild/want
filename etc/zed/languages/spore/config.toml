@@ -1,0 +1,15 @@
+name = "Spore"
+grammar = "spore"
+path_suffixes = ["sp" "want" "wants"]
+line_comments = ["//"]
+auto_indent_on_paste = false
+
+brackets = [
+  { start = "(", end = ")", close = true, newline = false },
+  { start = "{", end = "}", close = true, newline = false },
+  { start = "[", end = "]", close = true, newline = false },
+]
+
+indent = { tab_size = 4 }
+
+scope = "source.spore"

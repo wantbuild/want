@@ -1,0 +1,13 @@
+id = "spore"
+name = "Spore"
+version = "0.1.0"
+schema_version = 1
+description = "Spore language support for Zed: a tree-sitter grammar mirroring src/spore/parser.zig."
+repository = "ssh://git@git.brendoncarroll.net/want/want2.git"
+
+# Zed clones this repository at `rev` and compiles the grammar found under
+# `path`. See README.md for local development.
+[grammars.spore]
+repository = "ssh://git@git.brendoncarroll.net/want/want2.git"
+rev = "e43782d8ca9b441c0765c843cc19476c4cfb7afb"
+path = "etc/tree-sitter-spore"

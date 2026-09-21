@@ -1,0 +1,18 @@
+{
+  "grammars": [
+    {
+      "name": "spore",
+      "camelcase": "Spore",
+      "scope": "source.spore",
+      "path": ".",
+      "file-types": ["sp"],
+      "highlights": ["highlights.scm"],
+      "injection-regex": "spore",
+      "class-name": "TreeSitterSpore"
+    }
+  ],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "Tree-sitter grammar for the Spore programming language"
+  }
+}

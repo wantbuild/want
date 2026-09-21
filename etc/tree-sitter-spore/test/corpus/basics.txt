@@ -1,0 +1,175 @@
+==================
+sexpr
+==================
+
+(def foo #def)
+(import "linux")
+(f add x, y)
+
+---
+
+(source_file
+  (sexpr (symbol) (symbol) (prim))
+  (sexpr (symbol) (string))
+  (sexpr (symbol) (symbol) (symbol) (symbol)))
+
+==================
+primitives
+==================
+
+#def
+#let #match #condNot
+#Array #Product #Bit #Lazy
+#string
+#num
+
+---
+
+(source_file
+  (prim)
+  (prim)
+  (prim)
+  (prim)
+  (prim)
+  (prim)
+  (prim)
+  (prim)
+  (prim)
+  (prim))
+
+==================
+lambda
+==================
+
+\(ctx: build.Ctx) AnyValue {
+  (let image (docker.pull ctx imageURL))
+}
+
+---
+
+(source_file
+  (lambda
+    (inputs
+      (pair (symbol) (symbol)))
+    (symbol)
+    (body
+      (sexpr
+        (symbol)
+        (symbol)
+        (sexpr (symbol) (symbol) (symbol))))))
+
+==================
+lambda with empty inputs
+==================
+
+\() AnyValue {
+  (boot)
+}
+
+---
+
+(source_file
+  (lambda
+    (inputs)
+    (symbol)
+    (body (sexpr (symbol)))))
+
+==================
+lambda with multiple inputs
+==================
+
+\(a: B32, b: B32, c: String) B32 {
+  (#add a (#add b b))
+}
+
+---
+
+(source_file
+  (lambda
+    (inputs
+      (pair (symbol) (symbol))
+      (pair (symbol) (symbol))
+      (pair (symbol) (symbol)))
+    (symbol)
+    (body
+      (sexpr
+        (prim)
+        (symbol)
+        (sexpr
+          (prim)
+          (symbol)
+          (symbol))))))
+
+==================
+table, product, body
+==================
+
+{ a: 1, b: 2 }
+{ x, y }
+{ p q }
+
+---
+
+(source_file
+  (table (pair (symbol) (number)) (pair (symbol) (number)))
+  (body (symbol) (symbol))
+  (body (symbol) (symbol)))
+
+==================
+body statements
+==================
+
+{
+  x = 42
+  .out = (f x)
+  _ = (g)
+  (h out)
+}
+
+---
+
+(source_file
+  (body
+    (assign (symbol) (number))
+    (assign (export) (sexpr (symbol) (symbol)))
+    (assign (symbol) (sexpr (symbol)))
+    (sexpr (symbol) (symbol))))
+
+==================
+qualified symbols
+==================
+
+bits.b8Add
+alpha.beta.gamma
+x.y = 1
+
+---
+
+(source_file
+  (symbol)
+  (symbol)
+  (assign (symbol) (number)))
+
+==================
+array
+==================
+
+["fish"]
+[ (f a), (g b) ]
+
+---
+
+(source_file
+  (array (string))
+  (array (sexpr (symbol) (symbol)) (sexpr (symbol) (symbol))))
+
+==================
+comment
+==================
+
+// a line comment
+(ok)
+
+---
+
+(source_file (comment) (sexpr (symbol)))

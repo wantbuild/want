@@ -1,0 +1,38 @@
+{
+  "name": "tree-sitter-spore",
+  "version": "0.1.0",
+  "description": "Tree-sitter grammar for the Spore programming language",
+  "main": "bindings/node",
+  "types": "bindings/node",
+  "keywords": ["parsing", "incremental", "spore"],
+  "files": [
+    "grammar.js",
+    "tree-sitter.json",
+    "binding.gyp",
+    "bindings/node/*",
+    "queries/*",
+    "src/parser.c",
+    "src/tree_sitter/*"
+  ],
+  "dependencies": {
+    "node-addon-api": "^7.1.0",
+    "node-gyp-build": "^4.8.0"
+  },
+  "peerDependencies": {
+    "tree-sitter": "^0.21.0"
+  },
+  "peerDependenciesMeta": {
+    "tree_sitter": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "tree-sitter-cli": "^0.25.0"
+  },
+  "scripts": {
+    "install": "node-gyp-build",
+    "start": "tree-sitter build --wasm",
+    "test": "node --test bindings/node/*.test.js"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}
