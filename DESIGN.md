@@ -134,7 +134,7 @@ Unlike in unit-file, each target must include the set of files that will be prod
       (paths.suffix ".out.txt")
     ]
     .do = \(ctx: build.Ctx) build.FS {
-      .. generate a bunch of files ending in ".out.txt"
+        // generate a bunch of files ending in ".out.txt"
     }
   }
 ]
@@ -145,22 +145,22 @@ e.g. a `protobuf.wants` file at the root of the repository would have the the re
 
 Multi-files are not able to write to paths outside of their parent directory.
 If a file `a/b/c/protobuf.wants` existed, the result of it's do procedure would be rooted at `a/b/c/`, so if it generated a filesystem with `messages.pb.go` and `api.pb.go` the resulting filesystem would look like this
-```
+```spore
 a/b/c/messages.pb.go
 a/b/c/api.pb.go
 ```
 
 A correct `.output` value would be something like:
-```
+```spore
 .output = [
   (paths.unit "message.pb.go")
   (paths.unit "api.pb.go")
 ]
 ```
 
-But this would also work, and is likely more common, since it allows the files 
+But this would also work, and is likely more common, since it allows the paths
 to change, as long as they have the suffix `.pb.go`
-```
+```spore
 .output = [
   (paths.suffix ".pb.go")
 ]
