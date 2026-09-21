@@ -723,14 +723,14 @@ pub const Gen = struct {
     /// buildListValue assembles a mycelium List from concatenated element
     /// bits: post the bits as one blob (a Ref to the packed element array),
     /// then craft a {ref, len} List value naming that blob.
-pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.Builder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.Builder.Node {
-    // Re-type the packed element bits as their Array[elem, len] shape before
-    // POSTing: the blob's salt derives from the posted value's own type
-    // (values.storeKey), and the sync reads list data as Array[elem, len].
-    const arr_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = elem_at, .len = @intCast(len) } });
-    const arr_exemplar = try self.craftExemplar(io, wo, arr_at);
-    const arr_node = try self.pb.craft(arr_exemplar, bits);
-    const ref = try self.pb.postRef(arr_node);
+    pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.Builder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.Builder.Node {
+        // Re-type the packed element bits as their Array[elem, len] shape before
+        // POSTing: the blob's salt derives from the posted value's own type
+        // (values.storeKey), and the sync reads list data as Array[elem, len].
+        const arr_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = elem_at, .len = @intCast(len) } });
+        const arr_exemplar = try self.craftExemplar(io, wo, arr_at);
+        const arr_node = try self.pb.craft(arr_exemplar, bits);
+        const ref = try self.pb.postRef(arr_node);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
         const ref_unit = try wrapCellAsUnit(io, wo, self, ref, .{ .ref = .{ .elem = elem_at } });
         const len_unit = try wrapCellAsUnit(io, wo, self, len_node, try bitWidthTy(io, wo, 32));
@@ -1696,7 +1696,14 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
             defer elem_ht.deinit();
             var bits: ?myc.Builder.Node = null;
             for (0..items.len) |i| {
-                var elem_node = (try compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ht.x)).node;
+                // compileArgSoft leaves non-literal elements (symbols, calls)
+                // at their natural type; enforce the declared element type
+                // before packing so a same-width but different type (e.g. a
+                // Proc where a String is expected) is rejected instead of
+                // silently bit-retyped into a corrupt value.
+                const elem_code = try compileArgSoft(io, wo, gen, scope, diags, items[i], elem_ht.x);
+                const checked = try conform(io, wo, gen, scope, diags, elem_code, elem_ht.x, items[i]);
+                var elem_node = checked.node;
                 if (concatCellNeedsWrap(elem_ht.x)) {
                     elem_node = try wrapCellAsUnit(io, wo, gen, elem_node, elem_ht.x);
                 }
@@ -1850,7 +1857,11 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
     var field_bits: ?myc.Builder.Node = null;
     for (0..exprs.len) |i| {
         const field_ty = try gen.loadDynType(io, wo, fields[i]);
-        var field_node = (try compileArgSoft(io, wo, gen, scope, diags, exprs[i], field_ty)).node;
+        // As in compileListLiteral, enforce each field's declared type so a
+        // same-width but different type cannot be silently bit-retyped.
+        const field_code = try compileArgSoft(io, wo, gen, scope, diags, exprs[i], field_ty);
+        const checked = try conform(io, wo, gen, scope, diags, field_code, field_ty, exprs[i]);
+        var field_node = checked.node;
         if (concatCellNeedsWrap(field_ty)) {
             field_node = try wrapCellAsUnit(io, wo, gen, field_node, field_ty);
         }

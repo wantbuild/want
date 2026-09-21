@@ -3124,3 +3124,33 @@ test "capturing a variable with no known type records a diag" {
     try std.testing.expect(found);
 }
 
+test "list literal rejects a same-width value of the wrong type" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // `script` is a zero-argument Proc () String; a Proc and a String are
+    // both 288 bits, so wrapping it into the list's String element slot used to
+    // bit-retype it silently, packing the Proc's AnyProg where the host decodes
+    // a String (InvalidStringLength). The declared element type must be
+    // enforced on every element, not just literals.
+    _ = compileSource(&d.store, &d.diags, ".script = \\() String {\"echo hi\"}\n.f = \\() (#List String) {[script]}\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}
+
+test "list literal accepts a zero-argument proc call element" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The corrected form applies the proc, producing a String element.
+    _ = try compileSource(&d.store, &d.diags, ".script = \\() String {\"echo hi\"}\n.f = \\() (#List String) {[(script)]}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "product literal rejects a same-width value of the wrong type" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The same guard applies to positional product literals.
+    _ = compileSource(&d.store, &d.diags, ".script = \\() String {\"echo hi\"}\n.f = \\() (#Product String) {((#Product String) {script})}\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}

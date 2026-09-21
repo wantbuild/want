@@ -85,6 +85,17 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Ro
     var cur_link_target: std.ArrayList(u8) = .empty;
     defer cur_link_target.deinit(alloc);
 
+    // Directory modes are applied only after the whole tree is written. A
+    // directory recorded read-only (e.g. 0555 or 0000, common in distro
+    // images) cannot receive its children if the mode is set early, so every
+    // directory is created traversable (0755) and its exact recorded mode is
+    // restored at the end, children before parents.
+    var dir_modes: std.ArrayList(DirMode) = .empty;
+    defer {
+        for (dir_modes.items) |dm| alloc.free(dm.path);
+        dir_modes.deinit(alloc);
+    }
+
     while (try it.next(io)) |entry| {
         switch (entry.value) {
             .info => |info| {
@@ -106,16 +117,15 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Ro
                 const type_bits = info.mode & 0o170000;
                 if (type_bits == 0o040000 or (type_bits == 0 and std.mem.endsWith(u8, path, "/"))) {
                     try dir.createDirPath(io, path);
-                    // Set the recorded mode explicitly: createDirPath's default
-                    // is masked by the caller's umask, which would make the
-                    // materialized tree (and any on-disk cache of it) depend on
-                    // the process that happened to materialize it. Skip a zero
-                    // mode so the directory stays traversable while its children
-                    // are created.
-                    const perms = info.mode & 0o7777;
-                    if (perms != 0) {
-                        try dir.setFilePermissions(io, path, .fromMode(perms), .{});
-                    }
+                    // Keep the directory traversable while its children are
+                    // created; the exact recorded mode is applied afterwards.
+                    // Setting it now also makes the materialization independent
+                    // of the process umask.
+                    try dir.setFilePermissions(io, path, .fromMode(0o755), .{});
+                    try dir_modes.append(alloc, .{
+                        .path = try alloc.dupe(u8, path),
+                        .mode = info.mode & 0o7777,
+                    });
                     continue;
                 }
                 if (type_bits == 0o120000) {
@@ -157,7 +167,25 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Ro
         alloc.free(p);
         cur_link_path = null;
     }
+
+    // Entries are emitted in strictly increasing path order, so a directory
+    // precedes all of its descendants; applying the recorded modes in reverse
+    // restores children before their parents, keeping every path reachable
+    // until it has been chmodded.
+    var i = dir_modes.items.len;
+    while (i > 0) {
+        i -= 1;
+        const dm = dir_modes.items[i];
+        try dir.setFilePermissions(io, dm.path, .fromMode(dm.mode), .{});
+    }
 }
+
+// DirMode is a directory path whose recorded mode is applied once the whole
+// materialization is written.
+const DirMode = struct {
+    path: []const u8,
+    mode: std.posix.mode_t,
+};
 
 // PathEntry is a host path collected by a walk, with the stat metadata the
 // Importer needs to validate its cache.
@@ -362,6 +390,7 @@ pub const Importer = struct {
                         .key = e.path,
                         .size = e.size,
                         .mtime_ns = e.mtime_ns,
+                        .mode = e.mode,
                         .is_link = e.kind == .sym_link,
                         .first_err = &first_err,
                     }});
@@ -509,6 +538,11 @@ const ImportCtx = struct {
     key: []const u8,
     size: u64,
     mtime_ns: i96,
+    /// mode is the file's recorded mode from the walk. It is used to restore
+    /// the on-disk mode if the import has to temporarily widen permissions to
+    /// read a file the owner cannot read (e.g. mode 0000 `/etc/gshadow` in an
+    /// unpacked image).
+    mode: std.posix.mode_t,
     is_link: bool,
     first_err: *?anyerror,
 };
@@ -534,10 +568,33 @@ fn importPathData(ctx: ImportCtx) !void {
         exts[0] = .{ .ref = .{ .cid = cid }, .len = @intCast(n) };
         entry = .{ .size = n, .mtime_ns = ctx.mtime_ns, .extents = exts };
     } else {
-        var f = try ctx.dir.openFile(ctx.io, ctx.open_path, .{});
+        var f = try openFileForImport(ctx);
         defer f.close(ctx.io);
         const exts = try ctx.imp.readAndPost(ctx.io, f, ctx.size);
         entry = .{ .size = ctx.size, .mtime_ns = ctx.mtime_ns, .extents = exts };
     }
     try ctx.imp.cachePut(ctx.io, ctx.key, entry);
+}
+
+/// openFileForImport opens the import target for reading. A file the owner
+/// cannot read (e.g. mode 0000 `/etc/gshadow` extracted from an image) is
+/// opened by temporarily granting owner-read, then the recorded mode is
+/// restored on the inode. The contents are still read through the already-open
+/// handle, and the mode the caller records comes from the walk, not from here.
+fn openFileForImport(ctx: ImportCtx) !std.Io.File {
+    return ctx.dir.openFile(ctx.io, ctx.open_path, .{}) catch |err| switch (err) {
+        error.AccessDenied => {
+            const widened = ctx.mode | 0o400;
+            if (widened == ctx.mode) return err;
+            try ctx.dir.setFilePermissions(ctx.io, ctx.open_path, .fromMode(widened), .{});
+            const f = ctx.dir.openFile(ctx.io, ctx.open_path, .{}) catch |open_err| {
+                // Best-effort restore before surfacing the open failure.
+                ctx.dir.setFilePermissions(ctx.io, ctx.open_path, .fromMode(ctx.mode), .{}) catch {};
+                return open_err;
+            };
+            ctx.dir.setFilePermissions(ctx.io, ctx.open_path, .fromMode(ctx.mode), .{}) catch {};
+            return f;
+        },
+        else => return err,
+    };
 }
