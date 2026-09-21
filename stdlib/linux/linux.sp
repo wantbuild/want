@@ -116,11 +116,19 @@ ns = (#import "ns")
     {.path = p}
 }
 
+/// OutputRoot is the wantfs tree captured from the container's output mount,
+/// or none when the task declared no output mount. The case order mirrors the
+/// host's OutputRoot.
+.OutputRoot = (#TaggedUnion {
+    .none = Unit
+    .root = build.FS
+})
+
 /// CSpawnResult is what a cspawn returns: the payload's exit code plus the
-/// wantfs trees captured from any output mounts.
+/// wantfs tree captured from the task's output mount, if any.
 .CSpawnResult = (#Struct {
     .exit_code = B8
-    .outputs   = (#List build.FS)
+    .output    = OutputRoot
 })
 
 /// snapshot mounts an existing FS, materialized into the container.
@@ -213,7 +221,7 @@ ns = (#import "ns")
 }
 
 /// run spawns the container described by cspec through the linux executor,
-/// returning the CSpawnResult (exit code plus captured outputs). The spec is
+/// returning the CSpawnResult (exit code plus captured output). The spec is
 /// sent as its annotated Struct: the host unwraps the matching CSpawnTask
 /// Struct (its base Product is the same plain Product the spec would uncraft
 /// to). Network interfaces come from the spec; `want run --net` additionally

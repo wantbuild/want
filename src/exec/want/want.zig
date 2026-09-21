@@ -9,6 +9,8 @@ const wantfs = @import("wantfs");
 
 pub const OP_PICK = "want.pick";
 pub const OP_PLAN = "want.plan";
+pub const OP_LS = "want.ls";
+pub const OP_EMPTY_DIR = "want.emptyDir";
 
 /// PickTask selects a path within a wantfs filesystem and re-roots it: the
 /// entries at or below `path` are shifted to the root of a new filesystem.
@@ -26,6 +28,17 @@ pub const PickTask = struct {
 pub const PlanTask = struct {
     cfgfs: wantfs.Root,
 };
+
+/// LsTask lists the immediate children of `path` within `root`. An empty path
+/// names the root of the tree.
+pub const LsTask = struct {
+    root: wantfs.Root,
+    path: []const u8,
+};
+
+/// EmptyDirTask takes no input (a Unit-shaped task) and yields an empty
+/// wantfs.Root.
+pub const EmptyDirTask = struct {};
 
 /// Work is something to compute: the wire form of want.Work. `fs` is a Proc
 /// from the build context namespace (myccanon.NS) to a wantfs layer rooted at
@@ -66,6 +79,8 @@ pub const Executor = struct {
     pub const op_names = [_][]const u8{
         OP_PICK,
         OP_PLAN,
+        OP_LS,
+        OP_EMPTY_DIR,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -84,6 +99,8 @@ pub const Executor = struct {
             .{
                 .{ "pick", OP_PICK, PickTask },
                 .{ "plan", OP_PLAN, PlanTask },
+                .{ "ls", OP_LS, LsTask },
+                .{ "empty_dir", OP_EMPTY_DIR, EmptyDirTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -94,6 +111,8 @@ pub const Executor = struct {
         return switch (taskUnion) {
             .pick => |t| try execPick(jc, alloc, t),
             .plan => |t| try execPlan(jc, alloc, t),
+            .ls => |t| try execLs(jc, alloc, t),
+            .empty_dir => |t| try execEmptyDir(jc, alloc, t),
         };
     }
 
@@ -136,7 +155,116 @@ pub const Executor = struct {
         std.log.info("want.plan ok: {d} target(s) for {d} planning entries", .{ plan.targets.len, task.cfgfs.idx.item_count });
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue(Plan, io, jc.store.wo(), plan) };
     }
+
+    /// execLs returns the immediate children of `task.path` within
+    /// `task.root`, deduplicated and in ascending byte order. `path` itself may
+    /// be recorded as an explicit entry (a directory or a file) or be implied
+    /// by entries strictly beneath it. A path naming a regular file, or one
+    /// with no entry at all, is an application error.
+    pub fn execLs(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: LsTask) !sys.Result {
+        const io = jc.io;
+        const path = std.mem.trim(u8, task.path, "/");
+
+        // Child names are duplicated out of the iterator's reused path buffer
+        // into `alloc` before advancing.
+        var names = std.array_list.Managed([]const u8).init(alloc);
+        defer names.deinit();
+
+        var it = try wantfs.Iter.init(io, alloc, jc.store.ro(), task.root, .{});
+        defer it.deinit();
+
+        var exists = false;
+        var is_file = false;
+
+        while (try it.next(io)) |entry| {
+            const p = entry.key.path;
+            if (path.len == 0) {
+                if (p.len == 0) {
+                    exists = true;
+                    if (entryIsFile(entry)) is_file = true;
+                    continue;
+                }
+                exists = true;
+                try appendChild(alloc, &names, firstComponent(p));
+                continue;
+            }
+
+            if (std.mem.eql(u8, p, path)) {
+                exists = true;
+                if (entryIsFile(entry)) is_file = true;
+                continue;
+            }
+            if (p.len > path.len and std.mem.startsWith(u8, p, path) and p[path.len] == '/') {
+                exists = true;
+                if (p.len > path.len + 1) {
+                    try appendChild(alloc, &names, firstComponent(p[path.len + 1 ..]));
+                }
+                continue;
+            }
+        }
+
+        if (is_file) return error.NotADirectory;
+        if (!exists) return error.PathNotFound;
+
+        // Entries arrive in ascending path order but descendants of a child
+        // name can sort after a sibling that extends the name (e.g. "a/x"
+        // after "a.txt"), so sort before deduplicating.
+        std.mem.sort([]const u8, names.items, {}, lessString);
+        var n: usize = 0;
+        for (names.items) |name| {
+            if (n > 0 and std.mem.eql(u8, names.items[n - 1], name)) continue;
+            names.items[n] = name;
+            n += 1;
+        }
+        names.shrinkRetainingCapacity(n);
+
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue([][]const u8, io, jc.store.wo(), names.items) };
+    }
+
+    /// execEmptyDir takes a Unit-shaped task and returns a wantfs.Root with no
+    /// entries.
+    pub fn execEmptyDir(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: EmptyDirTask) !sys.Result {
+        _ = task;
+        const io = jc.io;
+        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        defer w.deinit();
+        const root = try w.flush(io);
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, io, jc.store.wo(), root) };
+    }
 };
+
+/// entryIsFile reports whether an entry at a queried path is a non-directory.
+/// A regular file is recorded as an info entry with file type bits (or none,
+/// tar-style) followed by extents; a directory is an info entry with
+/// directory type bits or a tar-style trailing slash.
+fn entryIsFile(entry: wantfs.Entry) bool {
+    return switch (entry.value) {
+        .extent => true,
+        .info => |info| blk: {
+            const type_bits = info.mode & 0o170000;
+            if (type_bits == 0o040000) break :blk false;
+            if (type_bits == 0 and std.mem.endsWith(u8, entry.key.path, "/")) break :blk false;
+            break :blk true;
+        },
+    };
+}
+
+/// firstComponent returns the first path component of `p`, excluding the '/'
+/// separator and any suffix.
+fn firstComponent(p: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, p, '/')) |i| return p[0..i];
+    return p;
+}
+
+/// appendChild duplicates `name` into `alloc` and appends it to `names`.
+fn appendChild(alloc: std.mem.Allocator, names: *std.array_list.Managed([]const u8), name: []const u8) !void {
+    if (name.len == 0) return;
+    try names.append(try alloc.dupe(u8, name));
+}
+
+fn lessString(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
 
 test {
     std.testing.refAllDecls(@This());

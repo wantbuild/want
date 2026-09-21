@@ -10,6 +10,8 @@ const want_exec = @import("want.zig");
 test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_PICK, want_exec.Executor.op_names[0]);
     try std.testing.expectEqualStrings(want_exec.OP_PLAN, want_exec.Executor.op_names[1]);
+    try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[2]);
+    try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[3]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -19,7 +21,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 2), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -244,4 +246,131 @@ test "want.plan returns a dummy target per planning file" {
     try std.testing.expectEqualStrings("build/app.want", planned.targets[0].dst);
     try std.testing.expectEqualStrings("lib/gen.wants", planned.targets[1].dst);
     try std.testing.expectEqual(false, planned.targets[0].src.fs.prog.has_data);
+}
+
+// buildLsTree writes a small tree into `wo`: a root file "a.txt", a directory
+// "sub" containing "sub/b.txt", and an empty directory "empty".
+fn buildLsTree(wo: stores.WO) !wantfs.Root {
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
+    defer w.deinit();
+    try w.putFile(io, "a.txt", 0o100644, "hello");
+    try w.startFile(io, "empty", 0o040000);
+    try w.startFile(io, "sub", 0o040000);
+    try w.putFile(io, "sub/b.txt", 0o100644, "world");
+    return try w.flush(io);
+}
+
+// runLs spawns a want.ls job through the System's combined executor and returns
+// the resulting child list, allocated from `alloc`.
+fn runLs(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root, path: []const u8) ![][]const u8 {
+    const task = want_exec.LsTask{ .root = root, .path = path };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_LS);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.LsTask, std.testing.io, wo, task);
+
+    const stask = sys.Task{ .op_name = op_list, .input = input };
+    const spawned = try system.spawn(ro, stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    return try exec_root.task_marshaller.unwrapAnyValue([][]const u8, std.testing.io, alloc, ro, got);
+}
+
+test "want.ls lists the immediate children of the root" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildLsTree(wo);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const names = try runLs(arena.allocator(), &system, rw.ro(), wo, root, "");
+
+    // Ascending byte order, deduplicated, including the empty directory.
+    try std.testing.expectEqual(@as(usize, 3), names.len);
+    try std.testing.expectEqualStrings("a.txt", names[0]);
+    try std.testing.expectEqualStrings("empty", names[1]);
+    try std.testing.expectEqualStrings("sub", names[2]);
+}
+
+test "want.ls lists a subdirectory and an empty directory" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildLsTree(wo);
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const sub = try runLs(alloc, &system, rw.ro(), wo, root, "sub");
+    try std.testing.expectEqual(@as(usize, 1), sub.len);
+    try std.testing.expectEqualStrings("b.txt", sub[0]);
+
+    const empty = try runLs(alloc, &system, rw.ro(), wo, root, "empty");
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "want.ls reports NotADirectory for a file path" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildLsTree(wo);
+
+    const task = want_exec.LsTask{ .root = root, .path = "a.txt" };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_LS);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.LsTask, std.testing.io, wo, task);
+    const stask = sys.Task{ .op_name = op_list, .input = input };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const res = try spawned[1].await();
+    // NotADirectory is an application error: it is marshalled into the job's
+    // Result.err rather than propagated as a system error.
+    try std.testing.expect(res == .err);
+}
+
+test "want.emptyDir returns a root with no entries" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const task = want_exec.EmptyDirTask{};
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_EMPTY_DIR);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.EmptyDirTask, std.testing.io, wo, task);
+    const stask = sys.Task{ .op_name = op_list, .input = input };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u32, 0), root.idx.item_count);
 }

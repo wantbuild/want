@@ -60,6 +60,18 @@ pub const Executor = struct {
         const io = jc.io;
         const ro = jc.store.ro();
 
+        // A cspawn may declare at most one output mount. Count before any
+        // staging, snapshotting, or forking so the error is observable without
+        // ever launching a container.
+        var output_mount_count: usize = 0;
+        for (task.mounts) |m| {
+            switch (m.src) {
+                .output => output_mount_count += 1,
+                else => {},
+            }
+        }
+        if (output_mount_count > 1) return error.TooManyOutputMounts;
+
         // The container rootfs and the staging dirs seeded from snapshot
         // mounts (sync-in) or captured from output mounts (sync-out) are
         // scratch: they live only for the duration of the container run. Drop
@@ -103,15 +115,13 @@ pub const Executor = struct {
             overlay_dirs.deinit(alloc);
         }
 
-        // Output staging dirs to import into wantfs after the child exits,
-        // paired with their absolute host paths (captured at mount time; the
-        // paths are arena-allocated and live for the duration of exec).
-        var output_dirs: std.ArrayList(std.Io.Dir) = .empty;
-        var output_dir_paths: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (output_dirs.items) |*d| d.close(io);
-            output_dirs.deinit(alloc);
-        }
+        // The single output staging dir to import into wantfs after the child
+        // exits, and its absolute host path (captured at mount time; the path
+        // is arena-allocated and lives for the duration of exec). A task
+        // declares at most one output mount (validated above).
+        var output_dir: ?std.Io.Dir = null;
+        defer if (output_dir) |*d| d.close(io);
+        var output_dir_path: ?[]const u8 = null;
 
         var sync_out_count: u32 = 0;
 
@@ -130,10 +140,10 @@ pub const Executor = struct {
                 .output => blk: {
                     const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-out", sync_out_count);
                     sync_out_count += 1;
-                    try output_dirs.append(alloc, dir);
+                    output_dir = dir;
                     // abs_path is arena-allocated and lives for the duration of exec().
                     const abs_path = try realDirPath(io, alloc, dir);
-                    try output_dir_paths.append(alloc, abs_path);
+                    output_dir_path = abs_path;
                     break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
                 },
                 .port => |p| blk: {
@@ -323,18 +333,16 @@ pub const Executor = struct {
             else => return error.UnexpectedExit,
         };
 
-        // Capture the output staging dirs into wantfs.
+        // Capture the output staging dir into wantfs, if the task declared one.
         const wo = jc.store.wo();
-        var outputs = std.ArrayList(wantfs.Root).empty;
-        defer outputs.deinit(alloc);
-        for (output_dir_paths.items) |path| {
-            const root = try wantfs.importPath(io, alloc, wo, path);
-            try outputs.append(alloc, root);
-        }
+        const output: OutputRoot = if (output_dir_path) |path|
+            .{ .root = try wantfs.importPath(io, alloc, wo, path) }
+        else
+            .none;
 
         const result = CSpawnResult{
             .exit_code = exit_code,
-            .outputs = outputs.items,
+            .output = output,
         };
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue(CSpawnResult, io, wo, result) };
     }
@@ -478,7 +486,6 @@ fn signalStop(fd: i32) void {
     _ = linux.write(fd, std.mem.asBytes(&one).ptr, @sizeOf(u64));
 }
 
-
 // snapshotCacheDir returns an open directory holding the materialized contents
 // of `root`, cached under the executor's runtime dir keyed by the root's
 // content hash. The first caller materializes into a temporary directory and
@@ -533,11 +540,18 @@ fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Di
     return snaps.openDir(io, key, .{});
 }
 
+/// OutputRoot is the wantfs tree captured from the container's output mount,
+/// or none when the task declared no output mount.
+pub const OutputRoot = union(enum) {
+    none,
+    root: wantfs.Root,
+};
+
 // CSpawnResult is the result of a cspawn: the payload's exit code plus the
-// wantfs trees captured from any output mounts.
+// wantfs tree captured from the task's output mount, if any.
 pub const CSpawnResult = struct {
     exit_code: u8,
-    outputs: []const wantfs.Root,
+    output: OutputRoot,
 };
 
 // CSpawn is a task for the linux executor

@@ -239,14 +239,13 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     };
 
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
-    defer std.testing.allocator.free(cspawn_result.outputs);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
-    try std.testing.expectEqual(@as(usize, 1), cspawn_result.outputs.len);
+    try std.testing.expect(cspawn_result.output == .root);
 
     // Materialize the captured output tree and verify the payload's file.
     var out_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer out_tmp.cleanup();
-    try wantfs.materialize(std.testing.io, std.testing.allocator, rw.ro(), cspawn_result.outputs[0], out_tmp.dir);
+    try wantfs.materialize(std.testing.io, std.testing.allocator, rw.ro(), cspawn_result.output.root, out_tmp.dir);
 
     var out_buf: [64]u8 = undefined;
     const written = try out_tmp.dir.readFile(std.testing.io, "foo.txt", &out_buf);
@@ -500,12 +499,11 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
-    defer alloc.free(cspawn_result.outputs);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
     var out_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer out_tmp.cleanup();
-    try wantfs.materialize(io, alloc, rw.ro(), cspawn_result.outputs[0], out_tmp.dir);
+    try wantfs.materialize(io, alloc, rw.ro(), cspawn_result.output.root, out_tmp.dir);
 
     var out_buf: [64]u8 = undefined;
     const written = try out_tmp.dir.readFile(io, "recv.txt", &out_buf);
@@ -566,7 +564,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
-    defer alloc.free(cspawn_result.outputs);
+    try std.testing.expect(cspawn_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
     // Egress is logged; nothing is generated inbound.
@@ -624,7 +622,7 @@ test "linux.cspawn wires no network unless --net is set" {
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
-    defer alloc.free(cspawn_result.outputs);
+    try std.testing.expect(cspawn_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
@@ -679,7 +677,7 @@ test "linux.cspawn names the tun interface from the task" {
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
-    defer alloc.free(cspawn_result.outputs);
+    try std.testing.expect(cspawn_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
@@ -739,7 +737,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
         .err => return error.Unexpected,
     };
     const ok_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), ok_val);
-    defer alloc.free(ok_result.outputs);
+    try std.testing.expect(ok_result.output == .none);
     try std.testing.expectEqual(@as(u8, 0), ok_result.exit_code);
 
     // Any other name is rejected.

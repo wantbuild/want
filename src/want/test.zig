@@ -37,15 +37,14 @@ test "want stdlib is embedded and every .sp package parses" {
     try std.testing.expect(obj.contains("docker/docker.sp"));
     try std.testing.expect(obj.contains("zig/zig.sp"));
 
-    // Every embedded .sp package must parse cleanly.
+    // Every embedded .sp package must parse cleanly. Non-.sp files (future
+    // Go/helper sources) are allowed in the embedded object.
     var parser = spore.Parser.init(std.heap.ArenaAllocator.init(alloc));
     defer parser.deinit();
-    var sp_count: usize = 0;
     var it = obj.iterator();
     while (it.next()) |kv| {
         const path = kv.key_ptr.*;
         if (!std.mem.endsWith(u8, path, ".sp")) continue;
-        sp_count += 1;
         const source = switch (kv.value_ptr.*) {
             .string => |s| s,
             else => continue,
@@ -58,8 +57,6 @@ test "want stdlib is embedded and every .sp package parses" {
         }
         try std.testing.expectEqual(@as(usize, 0), diags.count());
     }
-    // No stray non-.sp payload may hide in the embedded object.
-    try std.testing.expectEqual(sp_count, obj.count());
 }
 
 test "want stdlib is importable from the want module via the spore Source" {
