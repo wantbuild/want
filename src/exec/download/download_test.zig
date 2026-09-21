@@ -3,6 +3,7 @@ const sys = @import("../../sys/root.zig");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const download = @import("download.zig");
@@ -18,6 +19,7 @@ test "download executor advertises its ops" {
     try std.testing.expectEqualStrings("download.file", download.Executor.op_names[0]);
     try std.testing.expectEqualStrings("download.tree", download.Executor.op_names[1]);
     try std.testing.expectEqualStrings("download.oci_image", download.Executor.op_names[2]);
+    try std.testing.expectEqualStrings("download.checked", download.Executor.op_names[3]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -27,7 +29,7 @@ test "download executor advertises its ops" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try download.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 3), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 4), ops.items.len);
 }
 
 test "oci image task round-trips" {
@@ -52,6 +54,113 @@ test "oci image task round-trips" {
     try std.testing.expectEqualStrings(image_task.repo, got.repo);
     try std.testing.expectEqualStrings("sha256", got.algo);
     try std.testing.expectEqual(@as(stores.CID, 42), got.hash);
+}
+
+// checkedProcReturningRoot builds a Proc[myccanon.NS, wantfs.MRoot] whose
+// program ignores its input and returns `root` as its embedded data. It is
+// the hermetic stand-in for a spore callback: the VM's data node returns the
+// prog's data AnyValue, so the callback's result is the wrapped Root.
+fn checkedProcReturningRoot(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, root: wantfs.Root) !myc.Proc(myccanon.NS, wantfs.MRoot) {
+    const data = try zmyc.makeAnyValue(wantfs.Root, io, wo, root);
+    var builder = myc.Builder.init(alloc);
+    defer builder.deinit();
+    _ = try builder.data();
+    const prog = try builder.flush(io, wo, data);
+    return .{ .prog = prog };
+}
+
+test "checked task round-trips" {
+    const alloc = std.testing.allocator;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const io = std.testing.io;
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "hello.txt", 0o100644, "hi");
+    const root = try w.flush(io);
+
+    const fs = try checkedProcReturningRoot(alloc, io, store.wo(), root);
+    const checked = download.CheckedTask{ .fs = fs, .hash = @as(stores.CID, 12345) };
+
+    const av = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, store.wo(), checked);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(download.CheckedTask, io, aalloc, store.ro(), av);
+    try std.testing.expectEqual(@as(stores.CID, 12345), got.hash);
+    try std.testing.expectEqual(fs.prog.ref.cid, got.fs.prog.ref.cid);
+}
+
+test "download.checked injects internet and verifies the callback FS" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "hello.txt", 0o100644, "hi");
+    const root = try w.flush(io);
+
+    // The expected hash is the fingerprint of the same AnyValue the op will
+    // test: the callback returns the Root wrapped by makeAnyValue.
+    const expected = (try zmyc.makeAnyValue(wantfs.Root, io, rw.wo(), root)).fingerprint();
+    const fs = try checkedProcReturningRoot(alloc, io, rw.wo(), root);
+    const checked = download.CheckedTask{ .fs = fs, .hash = expected };
+
+    const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "download.checked");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const spawned = try system.spawn(rw.ro(), task);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+
+    const got_root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, io, alloc, rw.ro(), got);
+    try std.testing.expectEqual(root.idx.entries.ref.cid, got_root.idx.entries.ref.cid);
+}
+
+test "download.checked rejects a callback FS that does not match the hash" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.putFile(io, "hello.txt", 0o100644, "hi");
+    const root = try w.flush(io);
+
+    const expected = (try zmyc.makeAnyValue(wantfs.Root, io, rw.wo(), root)).fingerprint();
+    const fs = try checkedProcReturningRoot(alloc, io, rw.wo(), root);
+    // Deliberately wrong: flip a bit in the expected fingerprint.
+    const checked = download.CheckedTask{ .fs = fs, .hash = expected ^ 1 };
+
+    const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "download.checked");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const spawned = try system.spawn(rw.ro(), task);
+    const res = try spawned[1].await();
+    switch (res) {
+        .ok => return error.Unexpected,
+        .err => {},
+    }
 }
 
 test "system spawns download.oci_image root job" {

@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("../../sys/root.zig");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
@@ -67,6 +68,20 @@ pub const OCIImageTask = struct {
     hash: stores.CID,
 };
 
+/// CheckedTask runs a build-context callback that produces a filesystem and
+/// verifies the result against `hash`. The callback is applied with an
+/// internet capability port injected into its context; the resulting
+/// filesystem must fingerprint to `hash`. This lets a spore program implement
+/// a download whose output is audited against a pinned content-address.
+pub const CheckedTask = struct {
+    /// fs is a Proc from the build context namespace (myccanon.NS) to a
+    /// wantfs filesystem.
+    fs: myc.Proc(myccanon.NS, wantfs.MRoot),
+    /// hash is the fingerprint (see myc.fingerprint) the returned filesystem
+    /// must match.
+    hash: stores.CID,
+};
+
 pub const Executor = struct {
     runtime_dir: std.Io.Dir,
 
@@ -78,6 +93,7 @@ pub const Executor = struct {
         "download.file",
         "download.tree",
         "download.oci_image",
+        "download.checked",
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -97,6 +113,7 @@ pub const Executor = struct {
                 .{ "file", "download.file", FileTask },
                 .{ "tree", "download.tree", TreeTask },
                 .{ "oci_image", "download.oci_image", OCIImageTask },
+                .{ "checked", "download.checked", CheckedTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -108,6 +125,7 @@ pub const Executor = struct {
             .file => |t| try execFile(jc, t),
             .tree => |t| try execTree(jc, t),
             .oci_image => |t| try execOciImage(jc, t),
+            .checked => |t| try execChecked(jc, t),
         };
     }
 
@@ -239,6 +257,65 @@ pub const Executor = struct {
 
         const root = try w.flush(jc.io);
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
+    }
+
+    /// execChecked applies the callback `task.fs` with an internet capability
+    /// port injected into its build context, then verifies that the returned
+    /// filesystem fingerprints to `task.hash`.
+    ///
+    /// The callback is run as an mvm.apply child job. Its context namespace
+    /// carries only the two capabilities it is granted: the job system (so it
+    /// can spawn/await download and container ops) and a freshly interned
+    /// internet port. The port is dropped as soon as the child job has
+    /// returned, so the capability cannot leak past this task. The child's
+    /// result is the FS AnyValue itself; a fingerprint mismatch fails the job
+    /// with error.HashMismatch.
+    pub fn execChecked(jc: *sys.JobCtx, task: CheckedTask) !sys.Result {
+        const io = jc.io;
+        const wo = jc.store.wo();
+        const system = jc.job.system;
+
+        // Intern the internet capability. Drop it when the job returns (on
+        // every path) so the token is deactivated rather than left in the
+        // system's port table.
+        const internet = try system.add_port(.{ .internet = {} });
+        defer system.drop_port(internet);
+
+        // The context holds only internet and the job system. Entries are
+        // ordered by key ("internet" < "sys"), as the namespace scan requires.
+        var entries = [_]myccanon.NSEntry{
+            .{
+                .key = try myc.String.init(io, wo, "internet"),
+                .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, internet),
+            },
+            .{
+                .key = try myc.String.init(io, wo, "sys"),
+                .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, try system.add_port(.sys)),
+            },
+        };
+        const ns = try myccanon.makeNS(io, wo, entries[0..]);
+        const input = try zigcelium.makeAnyValue(myccanon.NS, io, wo, ns);
+
+        // Apply the callback as an mvm.apply child job, mirroring spore.run.
+        const main = try zigcelium.makeAnyValue(myc.Proc(myccanon.NS, wantfs.MRoot), io, wo, task.fs);
+        const apply = exec_root.mvm.ApplyTask{ .main = main, .input = input };
+        const apply_task = sys.Task{
+            .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
+            .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
+        };
+        const id = try jc.spawn(apply_task);
+        const child = try jc.job.getChild(id);
+        try child.start();
+        const res = try child.await();
+        const got = switch (res) {
+            .ok => |v| v,
+            .err => return res,
+        };
+
+        // The apply result is already the callback's FS AnyValue; fingerprint
+        // it in place and refuse to return anything that does not match.
+        if (got.fingerprint() != task.hash) return error.HashMismatch;
+        return .{ .ok = got };
     }
 };
 

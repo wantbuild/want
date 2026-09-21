@@ -78,6 +78,31 @@ test "asBytes" {
     }
 }
 
+test "fingerprint is defined on the AnyValue format" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const io = std.testing.io;
+    const wo = mem.wo();
+
+    // The free function places the value in an AnyValue and fingerprints
+    // that AnyValue; it must agree with building the AnyValue by hand.
+    const by_fn = mycelium.fingerprint(u32, 0xCAFEBABE);
+    const by_av = (try mycelium.AnyValue.init(u32, io, wo, @as(u32, 0xCAFEBABE))).fingerprint();
+    try std.testing.expectEqual(by_av, by_fn);
+
+    // Equal type and value produce equal fingerprints...
+    const a = try mycelium.AnyValue.init(u32, io, wo, @as(u32, 7));
+    const b = try mycelium.AnyValue.init(u32, io, wo, @as(u32, 7));
+    try std.testing.expectEqual(a.fingerprint(), b.fingerprint());
+
+    // ...and a different value or type produces a different fingerprint.
+    const c = try mycelium.AnyValue.init(u32, io, wo, @as(u32, 8));
+    try std.testing.expect(a.fingerprint() != c.fingerprint());
+    const d = try mycelium.AnyValue.init(u64, io, wo, @as(u64, 7));
+    try std.testing.expect(a.fingerprint() != d.fingerprint());
+}
+
 fn divCeil(x: u32, q: u32) u32 {
     var ret = x / q;
     if (x % q != 0) {

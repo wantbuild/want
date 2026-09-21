@@ -39,8 +39,6 @@ pub const ANY_PROG_TYPE_BITS = 0;
 pub const ANY_TYPE_TYPE_BITS = 0;
 pub const ANY_VALUE_TYPE_BITS = 0;
 
-const std = @import("std");
-
 const stores = @import("stores");
 pub const CID = stores.CID;
 pub const RO = stores.RO;
@@ -82,6 +80,7 @@ pub const post = values.post;
 pub const load = values.load;
 pub const isValue = values.isValue;
 pub const sync = values.sync_value;
+pub const fingerprint = values.fingerprint;
 
 pub const String = values.String;
 pub const Byte = values.Byte;
@@ -127,6 +126,8 @@ pub const constIndex = ana.constIndex;
 // TODO: until here.
 
 pub const print = @import("print.zig");
+
+const std = @import("std");
 
 pub fn readString(io: std.Io, ro: stores.RO, list: String, buf: []u8) !u32 {
     if (list.len > buf.len) return error.BufferTooSmall;

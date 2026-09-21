@@ -565,12 +565,43 @@ pub const AnyValue = packed struct {
         const ref = self.ref.cast(T);
         try load(T, io, s, ref);
     }
+
+    /// fingerprint is the content-address of this AnyValue's *contents*: the
+    /// bytes of the type descriptor plus the value reference, hashed with a
+    /// zero salt. It identifies the type and value the AnyValue carries, not
+    /// the identity of the AnyValue cell itself. Two AnyValues have the same
+    /// fingerprint iff they carry the same type and value.
+    pub fn fingerprint(self: AnyValue) stores.CID {
+        var av = self;
+        return stores.hash(0, asBytes(AnyValue, &av));
+    }
 };
 
 comptime {
     assertBitSize(AnyProg, (256 + 32));
     assertBitSize(AnyValue, 256 + 256 + 32);
     assertBitSize(AnyType, 256 + 32);
+}
+
+/// fingerprint returns the fingerprint of `x` by first placing it in the
+/// AnyValue format and then fingerprinting that AnyValue.
+///
+/// Mycelium fingerprinting is defined on the AnyValue format: an AnyValue is
+/// the canonical, fully type-annotated encoding of a value, so hashing its
+/// bytes yields a stable identity for the type and value it carries. Other
+/// mycelium values cannot be fingerprinted directly and deliberately do not
+/// expose a fingerprint method; route them through this function (or through
+/// AnyValue.fingerprint on an AnyValue you already hold) so that every
+/// fingerprint shares the same AnyValue-based definition.
+///
+/// The AnyValue is posted to a Null store, whose posts are pure content
+/// hashes and never dereference io, so `io` is undefined and posting cannot
+/// fail; any error here is unreachable.
+pub fn fingerprint(comptime T: type, x: T) stores.CID {
+    const io: std.Io = undefined;
+    const s = stores.Null.wo();
+    const av = AnyValue.init(T, io, s, x) catch unreachable;
+    return av.fingerprint();
 }
 
 /// Comptime assertion that `T` is exactly `bits` bits wide.

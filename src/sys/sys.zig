@@ -313,11 +313,13 @@ pub const System = struct {
     }
 
     pub fn drop_port(self: *System, x: MycPort) void {
-        const port = self.get_port(x);
-        if (port != null) {
-            // TODO: free allocated path.
+        if (self.get_port(x)) |port| {
+            switch (port) {
+                // TODO: need to free host paths here?
+                else => {},
+            }
+            _ = self.ports.remove(x);
         }
-        self.ports.remove(x);
     }
 };
 
