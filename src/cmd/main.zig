@@ -148,10 +148,29 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "build")) {
         // spawnBuild reports "not a module" errors (with compile diagnostics)
-        // itself; exit non-zero without printing again.
+        // and plan/build failures (the op's Failure value, then per-violation
+        // plan errors) itself; exit non-zero without printing again.
         want.spawnBuild(&system) catch |err| {
-            if (err == error.NotAModule or err == error.InvalidModuleConfig) std.process.exit(1);
+            if (err == error.NotAModule or err == error.InvalidModuleConfig or
+                err == error.PlanFailed or err == error.InvalidPlan or
+                err == error.BuildFailed or err == error.DuplicateOutput) std.process.exit(1);
             return err;
+        };
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "ls")) {
+        const out = try buildForQuery(&system);
+        try want.listOutput(&system, out, if (args.len > 2) args[2] else "");
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "cat")) {
+        if (args.len < 3) return error.MissingArgument;
+        const out = try buildForQuery(&system);
+        want.catOutput(&system, out, args[2]) catch |err| {
+            std.log.err("cat: no output file '{s}' ({s})", .{ args[2], @errorName(err) });
+            std.process.exit(1);
         };
         return;
     }
@@ -206,6 +225,18 @@ pub fn main(init: std.process.Init) !void {
 
     try printHelp(io, program_name);
     return error.UnknownCommand;
+}
+
+/// buildForQuery runs the workspace build and returns its output tree, for the
+/// read-only `ls`/`cat` commands. Build failures exit non-zero, matching
+/// `want build`.
+fn buildForQuery(bys: *sys.System) !want.wantfs.Segment {
+    return want.buildWorkspace(bys) catch |err| {
+        if (err == error.NotAModule or err == error.InvalidModuleConfig or
+            err == error.PlanFailed or err == error.InvalidPlan or
+            err == error.BuildFailed or err == error.DuplicateOutput) std.process.exit(1);
+        return err;
+    };
 }
 
 const RunOptions = struct {
@@ -307,6 +338,8 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
     try stdout_writer.writeAll("  build   Import and build the current workspace\n");
+    try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
+    try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
     try stdout_writer.writeAll("  ui      Start the interactive UI\n");
     try stdout_writer.writeAll("  exec    Execute a binary within a container\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");

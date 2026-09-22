@@ -33,7 +33,6 @@ test "want stdlib is embedded and every .sp package parses" {
     // The expected package set for bash.sp/execs.want + the build system.
     try std.testing.expect(obj.contains("build/build.sp"));
     try std.testing.expect(obj.contains("build/fs.sp"));
-    try std.testing.expect(obj.contains("sys/sys.sp"));
     try std.testing.expect(obj.contains("linux/linux.sp"));
     try std.testing.expect(obj.contains("docker/docker.sp"));
     try std.testing.expect(obj.contains("zig/zig.sp"));
@@ -98,10 +97,9 @@ test "want stdlib packages compile cleanly" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    // docker, linux, zig, and go import build; a clean compile proves the FS
-    // type, Task, spawn, pick, the CSpec container shape, and the JobCtx port
-    // all type-check.
-    for ([_][]const u8{ "docker", "linux", "zig", "go" }) |pkg| {
+    // docker, linux, and zig import build; a clean compile proves the FS type,
+    // Task, spawn, pick, and the CSpec container shape all type-check.
+    for ([_][]const u8{ "docker", "linux", "zig" }) |pkg| {
         const mod = builder.build(std.testing.io, store.ro(), store.wo(), pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -241,7 +239,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(result_at, host_result);
 }
 
-test "want stdlib sys.ctxPort extracts the Maybe payload" {
+test "want stdlib ctxPort extracts the Maybe payload" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -253,7 +251,7 @@ test "want stdlib sys.ctxPort extracts the Maybe payload" {
     const wo = store.wo();
 
     // A program that reaches through the want stdlib's sys.ctxPort, the
-    // helper that pulls a port out of the system context's Maybe-wrapped
+    // helper that pulls a port out of a system context's Maybe-wrapped
     // namespace entries. Regression: ctxPort read field 0, which stopped being
     // the payload when `Maybe` became (TaggedUnion {nothing, just}); the
     // program then unwrapped a zero-width value and the VM rejected it.
@@ -320,7 +318,7 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
     const wo = store.wo();
 
     // A program that yields the AnyType descriptor the spore stdlib names for
-    // the sys (JobCtx) port. build.jobctx unwraps the sys context entry with
+    // the sys (JobCtx) port. build.jobPort unwraps the sys context entry with
     // (Port JobReq JobResp), and AnyValue unwrap checks that descriptor, so the
     // host's assembleCtx entry must carry a byte-identical descriptor.
     const src =
@@ -780,26 +778,293 @@ test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
     try std.testing.expect(std.mem.startsWith(u8, rendered, "WANT:1:"));
 }
 
-test "planFromWire converts dst paths into PathSets" {
+test "planFromWire converts specs into PathSets" {
     const alloc = std.testing.allocator;
 
-    const zero_proc = myc.Proc(myccanon.NS, wantfs.MSegment){
+    const zero_proc = myc.Proc(myccanon.NS, myc.AnyValue){
         .prog = std.mem.zeroes(myc.AnyProg),
     };
     const wire_plan = sys_mod.exec.want_exec.Plan{ .targets = &.{
-        .{ .dst = "build/app.want", .src = .{ .fs = zero_proc } },
-        .{ .dst = "", .src = .{ .fs = zero_proc } },
+        .{
+            .input = &.{ .{ .unit = "build.zig" }, .{ .prefix = "src/" } },
+            .output = &.{.{ .suffix = ".out.txt" }},
+            .src = "build/app.want",
+            .root = "build",
+            .unit = 1,
+            .do = zero_proc,
+        },
+        .{ .input = &.{}, .output = &.{}, .src = "gen.wants", .root = "", .unit = 0, .do = zero_proc },
     } };
 
     var plan = try want.planFromWire(alloc, wire_plan);
     defer plan.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 2), plan.targets.len);
-    // The dst path becomes a unit spec.
-    try std.testing.expect(plan.targets[0].dst.contains("build/app.want"));
-    try std.testing.expect(!plan.targets[0].dst.contains("other"));
-    // An empty dst path is the empty set.
-    try std.testing.expect(!plan.targets[1].dst.contains("anything"));
-    // The Work payload is carried over as-is.
-    try std.testing.expectEqual(false, plan.targets[0].src.fs.prog.has_data);
+    // Each input spec becomes a PathSet of the same shape.
+    try std.testing.expect(plan.targets[0].input.len == 2);
+    try std.testing.expect(plan.targets[0].input[0].contains("build.zig"));
+    try std.testing.expect(!plan.targets[0].input[0].contains("other"));
+    try std.testing.expect(plan.targets[0].input[1].contains("src/foo"));
+    // The target's provenance and unit flag are carried over.
+    try std.testing.expectEqualStrings("build/app.want", plan.targets[0].src);
+    try std.testing.expectEqual(@as(u1, 1), plan.targets[0].unit);
+    try std.testing.expectEqual(@as(u1, 0), plan.targets[1].unit);
+    // The output specs and root are carried over as PathSets of the same
+    // shape: a suffix spec matches by filename suffix.
+    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
+    try std.testing.expect(plan.targets[0].output[0].contains("gen.out.txt"));
+    try std.testing.expect(!plan.targets[0].output[0].contains("gen.out"));
+    try std.testing.expectEqualStrings("build", plan.targets[0].root);
+    // A target with no inputs reads nothing.
+    try std.testing.expectEqual(@as(usize, 0), plan.targets[1].input.len);
+    try std.testing.expectEqual(@as(usize, 0), plan.targets[1].output.len);
+    try std.testing.expectEqualStrings("", plan.targets[1].root);
+    // The do Proc is carried over as-is.
+    try std.testing.expectEqual(false, plan.targets[0].do.prog.has_data);
 }
+
+// planFixture is a test module inside a fresh System: `files` are written
+// into the system store, the module is loaded from them, and the embedded
+// want stdlib is rendered into the same store (the store the plan op reads
+// the module's trees from).
+const PlanFixture = struct {
+    tmp: std.testing.TmpDir,
+    system: sys_mod.System,
+    mod: want.Module,
+    stdlib: wantfs.Segment,
+
+    fn deinit(self: *PlanFixture, alloc: std.mem.Allocator) void {
+        self.mod.modcfg.deinit(alloc);
+        self.system.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn init(alloc: std.mem.Allocator, files: []const struct { path: []const u8, data: []const u8 }) !PlanFixture {
+        var self: PlanFixture = undefined;
+        errdefer self.tmp.cleanup();
+        self.tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer self.system.deinit();
+        self.system = try sys_mod.System.init(alloc, std.testing.io, self.tmp.dir);
+        const rw = self.system.fsstore.rw();
+        const wo = rw.wo();
+
+        var w = wantfs.Writer.init(alloc, wo);
+        defer w.deinit();
+        for (files) |f| try w.putFile(std.testing.io, f.path, 0o100644, f.data);
+        const root = try w.flush(std.testing.io);
+
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+        defer diags.deinit();
+        errdefer self.mod.modcfg.deinit(alloc);
+        self.mod = try want.Module.load(std.testing.io, alloc, rw, root, &diags);
+
+        self.stdlib = try want.wantStdLibRoot(alloc, std.testing.io, wo);
+        return self;
+    }
+};
+
+// unitSnippet is a minimal .want file body: no inputs and an inert do proc.
+const planUnitSnippet =
+    \\ns = (#import "ns")
+    \\.input = []
+    \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
+    \\
+;
+
+test "plan validates a module and describes its targets" {
+    const alloc = std.testing.allocator;
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "gen.wants", .data =
+        \\paths = (#import "build/paths")
+        \\ns = (#import "ns")
+        \\.targets = [{.input = [] .output = [(paths.unit "out.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
+        \\
+        },
+        .{ .path = "hello.txt.want", .data = planUnitSnippet },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.plan(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+
+    // One target per planning file, in path order.
+    try std.testing.expectEqual(@as(usize, 2), plan.targets.len);
+    // The multi file's target: provenance, root, and declared output.
+    try std.testing.expectEqualStrings("gen.wants", plan.targets[0].src);
+    try std.testing.expectEqualStrings("", plan.targets[0].root);
+    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
+    try std.testing.expect(plan.targets[0].output[0].contains("out.txt"));
+    // The unit file's target: the derived output path hello.txt, rooted at
+    // the module root.
+    try std.testing.expectEqualStrings("hello.txt.want", plan.targets[1].src);
+    try std.testing.expectEqualStrings("", plan.targets[1].root);
+    try std.testing.expectEqual(@as(usize, 1), plan.targets[1].output.len);
+    try std.testing.expect(plan.targets[1].output[0].contains("hello.txt"));
+}
+
+test "plan rejects a unit output that exists in the source tree" {
+    const alloc = std.testing.allocator;
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "hello.txt", .data = "already here" },
+        .{ .path = "hello.txt.want", .data = planUnitSnippet },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.mod, plan);
+    try std.testing.expect(issues != null);
+    defer alloc.free(issues.?);
+    try std.testing.expect(std.mem.indexOf(u8, issues.?, "output 'hello.txt' already exists in the source tree") != null);
+}
+
+test "plan rejects targets with overlapping outputs" {
+    const alloc = std.testing.allocator;
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.ignore = []}" },
+        // The multi file declares the same output the unit file derives...
+        .{ .path = "gen.wants", .data =
+        \\paths = (#import "build/paths")
+        \\ns = (#import "ns")
+        \\.targets = [{.input = [] .output = [(paths.unit "out.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
+        \\
+        },
+        // ...and the unit file derives the output out.txt.
+        .{ .path = "out.txt.want", .data = planUnitSnippet },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.mod, plan);
+    try std.testing.expect(issues != null);
+    defer alloc.free(issues.?);
+    try std.testing.expect(std.mem.indexOf(u8, issues.?, "claim overlapping outputs") != null);
+}
+
+// buildUnitSnippet is a minimal unit wantfile whose do proc copies its
+// single input file to the derived output path through the pick/tree ops:
+// the whole build pipeline (input tree, context, sub-jobs, result shaping)
+// runs end to end.
+const buildUnitSnippet =
+    \\ns = (#import "ns")
+    \\build = (#import "build")
+    \\.input = [{.unit = "./input.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = (build.jobctx ctx) (build.pick jc (build.input ctx) "input.txt") }
+    \\
+;
+
+// buildTreeSnippet returns a whole tree from its do proc: the tree shifts
+// beneath the derived output path (hello.txt/blob), exercising the
+// directory case of the unit-output shift.
+const buildTreeSnippet =
+    \\ns = (#import "ns")
+    \\build = (#import "build")
+    \\.input = [{.unit = "./input.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS {
+    \\  jc = (build.jobctx ctx)
+    \\  (build.place jc [(build.ent "blob" (build.pick jc (build.input ctx) "input.txt"))])
+    \\}
+    \\
+;
+
+test "build runs a trivial unit target" {
+    const alloc = std.testing.allocator;
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "hello.txt.want", .data = buildUnitSnippet },
+        .{ .path = "input.txt", .data = "hi\n" },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+    try std.testing.expect((try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.mod, plan)) == null);
+
+    const out = try want.build(&f.system, f.system.fsstore.rw(), f.mod, plan);
+    const data = try wantfs.readFileAlloc(std.testing.io, alloc, f.system.fsstore.rw().ro(), out, "hello.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hi\n", data);
+}
+
+test "build shifts a unit target's tree under its output" {
+    const alloc = std.testing.allocator;
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "hello.txt.want", .data = buildTreeSnippet },
+        .{ .path = "input.txt", .data = "hi\n" },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+
+    const out = try want.build(&f.system, f.system.fsstore.rw(), f.mod, plan);
+    // The whole returned tree shifts beneath the derived output path: the
+    // tree's blob file lands at hello.txt/blob.
+    const data = try wantfs.readFileAlloc(std.testing.io, alloc, f.system.fsstore.rw().ro(), out, "hello.txt/blob");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hi\n", data);
+}
+
+test "build runs a multi target with suffix outputs" {
+    const alloc = std.testing.allocator;
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "seed.txt", .data = "seed" },
+        .{ .path = "sub/gen.wants", .data =
+        \\ns = (#import "ns")
+        \\build = (#import "build")
+        \\paths = (#import "build/paths")
+        \\.targets = [{.input = [(paths.unit "seed.txt")] .output = [(paths.suffix ".gen")]
+        \\  .do = \(ctx: build.Ctx) build.FS {
+        \\    jc = (build.jobctx ctx)
+        \\    (build.place jc [(build.ent "out.gen" (build.pick jc (build.input ctx) "seed.txt"))])
+        \\  }}
+        \\]
+        \\
+        },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+
+    const out = try want.build(&f.system, f.system.fsstore.rw(), f.mod, plan);
+    // The produced file is filtered by the suffix output and re-rooted at
+    // the .wants file's directory.
+    const data = try wantfs.readFileAlloc(std.testing.io, alloc, f.system.fsstore.rw().ro(), out, "sub/out.gen");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("seed", data);
+}
+
+test "shapeResult rejects an undeclared output path" {
+    const alloc = std.testing.allocator;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(std.testing.io, "other.txt", 0o100644, "surprise");
+    const produced = try w.flush(std.testing.io);
+
+    const zero_proc = myc.Proc(myccanon.NS, myc.AnyValue){
+        .prog = std.mem.zeroes(myc.AnyProg),
+    };
+    const t = want.Target{
+        .input = &.{},
+        .output = &.{.{ .unit = "out.txt" }},
+        .src = "gen.wants",
+        .root = "",
+        .unit = 0,
+        .do = zero_proc,
+    };
+    var undeclared: ?[]u8 = null;
+    try std.testing.expectError(error.UndeclaredOutput, want.shapeResult(alloc, std.testing.io, store.ro(), t, produced, &undeclared));
+    try std.testing.expectEqualStrings("other.txt", undeclared.?);
+    alloc.free(undeclared.?);
+}
+
+

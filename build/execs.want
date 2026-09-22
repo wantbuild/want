@@ -5,24 +5,34 @@ zig   = (#import "zig")
 
 // arch, os
 Platform = (#Product String String)
-configs  = [
+configs = ((#List Platform) [
     {"amd64", "linux"},
     {"arm64", "linux"},
     {"arm64", "darwin"},
+])
+
+.input = [
+    (paths.unit "build.zig")
+    (paths.unit "build.zig.zon")
+    (paths.prefix "src/")
+    (paths.prefix "stdlib/")
+    (paths.prefix "vendor/")
+    (paths.prefix "zig-pkg/")
 ]
-
-.input = [(paths.unit "build.zig"), (paths.unit "build.zig.zon"), (paths.prefix "src/"), (paths.prefix "stdlib/")]
-.do    = \(ctx: build.Ctx) build.FS {
-    jc    = (build.jobctx ctx)
+.do = \(ctx: build.Ctx) build.FS {
+    // input is the filtered view of the filesystem based on needs, defined above
     input = (build.input ctx)
+    jc = (build.jobctx ctx)
 
-    (build.tree jc (#map configs \(cfg: Platform) build.Ent {
-        arch   = (cfg 0)
-        os     = (cfg 1)
+    (build.place jc (#map configs \(cfg: Platform) build.PlaceEnt {
+        arch = (cfg 0)
+        os = (cfg 1)
+
+        // zigout will be the zig-out directory
         zigout = (zig.build jc input)
-        bin    = (build.pick jc zigout "want")
-        name   = (#flatten (#list ["want_", os, "_", arch]))
 
+        bin = (build.pick jc zigout "bin/want")
+        name = (#flatten (#list ["want_" os "_" arch]))
         (build.ent name bin)
     }))
 }

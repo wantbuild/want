@@ -568,7 +568,6 @@ fn shouldIgnorePath(path: wantfs.Path) bool {
         if (part.len == 0) continue;
         if (std.mem.eql(u8, part, ".git")) return true;
         if (std.mem.eql(u8, part, "zig-out")) return true;
-        if (std.mem.eql(u8, part, "zig-pkg")) return true;
         if (std.mem.eql(u8, part, "zig-cache")) return true;
         if (part[0] == '.') return true;
     }
