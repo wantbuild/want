@@ -58,3 +58,32 @@ mkPickTask = \(root: FS, path: String) PickTask {
 .fileAt = \(ctx: Ctx, root: FS, path: String) FS {
     (pick ctx root path)
 }
+
+/// LsTask is the input to the want.ls operator: the FS to list and the
+/// directory path whose immediate children should be returned. The field
+/// order mirrors the host's want.LsTask.
+LsTask = (#Struct {
+    .root = FS
+    .path = String
+})
+
+/// mkLsTask builds an ls task from a root and a directory path.
+mkLsTask = \(root: FS, path: String) LsTask {
+    {.root = root .path = path}
+}
+
+/// ls returns the immediate children of the directory path within root, as a
+/// list of names in ascending order. The path "" names the root of the tree.
+/// The host faults if path is not an existing directory.
+.ls = \(ctx: Ctx, root: FS, path: String) (#List String) {
+    (#unwrapAnyValue (#List String) (await ctx (spawn ctx "want.ls"
+        (#anyValue (mkLsTask root path)))))
+}
+
+/// emptyDir returns an empty filesystem tree through the want.emptyDir
+/// operator. It is the value callers pass where a module cache is required but
+/// the module has no dependencies.
+.emptyDir = \(ctx: Ctx) FS {
+    (#unwrapAnyValue FS (await ctx (spawn ctx "want.emptyDir"
+        (#anyValue ((#Product) {})))))
+}
