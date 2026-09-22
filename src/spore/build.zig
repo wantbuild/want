@@ -52,14 +52,14 @@ pub const Source = struct {
     }
 };
 
-// WantFSSource produces FileSlices from a wantfs.Root. It is created per
+// WantFSSource produces FileSlices from a wantfs.Segment. It is created per
 // build; io and allocation are passed through the callback args.
 pub const WantFSSource = struct {
     ro: stores.RO,
-    root: wantfs.Root,
+    segment: wantfs.Segment,
 
-    pub fn init(ro: stores.RO, root: wantfs.Root) WantFSSource {
-        return .{ .ro = ro, .root = root };
+    pub fn init(ro: stores.RO, segment: wantfs.Segment) WantFSSource {
+        return .{ .ro = ro, .segment = segment };
     }
 
     // source erases the importer into a Source callback bound to this
@@ -68,9 +68,9 @@ pub const WantFSSource = struct {
         return .{ .data = @ptrCast(self), .func = wantfsImportFn, .is_file = wantfsIsFileFn };
     }
 
-    // load materializes the FileSlice for `path` out of the Root.
+    // load materializes the FileSlice for `path` out of the Segment.
     fn load(self: *WantFSSource, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !FileSlice {
-        const entries = try decodeEntries(alloc, io, self.ro, self.root);
+        const entries = try decodeEntries(alloc, io, self.ro, self.segment);
         defer freeEntries(alloc, entries);
 
         if (try isDir(entries, path)) {
@@ -93,7 +93,7 @@ pub const WantFSSource = struct {
 
     // isFile reports whether `path` resolves to a single spore source file.
     fn isFile(self: *WantFSSource, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !bool {
-        const entries = try decodeEntries(alloc, io, self.ro, self.root);
+        const entries = try decodeEntries(alloc, io, self.ro, self.segment);
         defer freeEntries(alloc, entries);
 
         if (try isDir(entries, path)) return false;
@@ -619,8 +619,8 @@ fn readFile(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, entries: []cons
 // decodeEntries reconstructs full Keys from their delta-encoded wire form via
 // wantfs.Iter, so each Entry carries its complete path. Paths are allocated
 // from `alloc` and freed by `freeEntries`.
-fn decodeEntries(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wantfs.Root) ![]wantfs.Entry {
-    var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
+fn decodeEntries(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, seg: wantfs.Segment) ![]wantfs.Entry {
+    var it = try wantfs.Iter.init(io, alloc, ro, seg, .{});
     defer it.deinit();
 
     var out: std.ArrayList(wantfs.Entry) = .empty;

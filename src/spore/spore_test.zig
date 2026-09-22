@@ -15,14 +15,14 @@ test "builder builds a simple multi-file module" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    // Build a wantfs.Root containing the sources.
+    // Build a wantfs.Segment containing the sources.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "a.sp", 0o100644, ".Symbol1 = \"hello from a.sp\"\n");
     try w.putFile(io, "b.sp", 0o100644, ".Symbol2 = \"hello from b.sp\"\n");
     const root = try w.flush(io);
 
-    // Set up the Builder backed by that Root.
+    // Set up the Builder backed by that Segment.
     var wf = spore.WantFSSource.init(store.ro(), root);
     var builder = spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();

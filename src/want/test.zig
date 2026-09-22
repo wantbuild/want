@@ -148,11 +148,11 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // spore stdlib must declare the same shapes or the host's unwrapAnyValue
     // (which compares content-addressed descriptors) would reject them.
 
-    // wantfs.Root, reached as a task input (linux.cspawn Init.memfd) and as a
+    // wantfs.Segment, reached as a task input (linux.cspawn Init.memfd) and as a
     // result (download.*, want.pick, wasm.run).
     const fs_at = try resolveStdlibType(io, alloc, ro, wo, "build", "FS");
     const host_fs = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(wantfs.Root),
+        sys_mod.exec.task_marshaller.typeOfMarshal(wantfs.Segment),
         io,
         stores.Null.wo(),
     );
@@ -194,6 +194,16 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(tree_at, host_tree);
+
+    // want.place's PlaceTask: a list of {name, single-file FS}, constructed
+    // by spore and unwrapped by the host want.place op.
+    const place_at = try resolveStdlibType(io, alloc, ro, wo, "build", "PlaceTask");
+    const host_place = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.PlaceTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(place_at, host_place);
 
     // The JobCtx port's motor/sensor TaggedUnions (and their nested
     // JobState/JobResult). The spore side constructs the motor from these
@@ -446,17 +456,17 @@ test "want-init runs on the wasm executor and logs top-level directories" {
     const wo = mem_store.wo();
 
     const io = std.testing.io;
-    // Create a wantfs.Root with files under top-level directories
+    // Create a wantfs.Segment with files under top-level directories
     var writer = wantfs.Writer.init(alloc, wo);
     defer writer.deinit();
     try writer.putFile(io, "docs/readme.md", 0o100644, "# Docs");
     try writer.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
-    const root = try writer.flush(io);
+    const seg = try writer.flush(io);
 
-    const root_val = try sys_mod.exec.task_marshaller.makeAnyValue(wantfs.Root, std.testing.io, wo, root);
+    const seg_val = try sys_mod.exec.task_marshaller.makeAnyValue(wantfs.Segment, std.testing.io, wo, seg);
     const exec_task = wasm.Task{
         .wasm_binary = wasm_bytes,
-        .input = root_val,
+        .input = seg_val,
     };
     const input = try exec_task.toAnyValue(std.testing.io, wo);
     const op_name = try zigcelium.marshal([]const u8, std.testing.io, wo, "wasm.run");
@@ -472,8 +482,8 @@ test "want-init runs on the wasm executor and logs top-level directories" {
     const res = try job.await();
     switch (res) {
         .ok => |val| {
-            const out_root = try sys_mod.exec.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, alloc, mem_store.ro(), val);
-            try std.testing.expectEqual(root.idx.item_count, out_root.idx.item_count);
+            const out_seg = try sys_mod.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, alloc, mem_store.ro(), val);
+            try std.testing.expectEqual(seg.idx.item_count, out_seg.idx.item_count);
         },
         .err => return error.JobFailed,
     }
@@ -773,7 +783,7 @@ test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
 test "planFromWire converts dst paths into PathSets" {
     const alloc = std.testing.allocator;
 
-    const zero_proc = myc.Proc(myccanon.NS, wantfs.MRoot){
+    const zero_proc = myc.Proc(myccanon.NS, wantfs.MSegment){
         .prog = std.mem.zeroes(myc.AnyProg),
     };
     const wire_plan = sys_mod.exec.want_exec.Plan{ .targets = &.{

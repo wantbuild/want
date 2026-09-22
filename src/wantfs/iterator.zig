@@ -7,12 +7,12 @@ const Span = @import("span.zig").Span;
 const MEntry = wantfs.MEntry;
 const Entry = wantfs.Entry;
 const Value = wantfs.Value;
-const Root = wantfs.Root;
+const Segment = wantfs.Segment;
 const END_AT_RESET = wantfs.END_AT_RESET;
 const PathBuf = wantfs.PathBuf;
 const MAX_PATH_LEN = wantfs.MAX_PATH_LEN;
 
-/// Iter is a stateful iterator over the entries of a wantfs.Root. It lazily
+/// Iter is a stateful iterator over the entries of a wantfs.Segment. It lazily
 /// unmarshals the delta-encoded wire entries from the store and reconstructs
 /// the full path and cumulative end_at for each entry, yielding one decoded
 /// Entry at a time via `next`. The iterator owns the slice of marshalled
@@ -43,15 +43,37 @@ pub fn pathCompare(a: wantfs.Path, b: wantfs.Path) std.math.Order {
 
 pub const PathSpan = Span(wantfs.Path, pathCompare);
 
-/// init constructs an Iter over `root` reading from `ro`. The marshalled
+/// init constructs an Iter over `seg` reading from `ro`. The marshalled
 /// entry slice is owned by the iterator and freed by `deinit`.
-pub fn init(io: std.Io, allocator: std.mem.Allocator, ro: stores.RO, root: Root, span: PathSpan) !@This() {
-    const entries = try zmyc.unmarshal([]MEntry, allocator, io, ro, root.idx.entries);
+///
+/// `seg.idx.first` is a full key and roots the entries' delta chain: the
+/// iterator seeds its running key from it, so the first entry is a zero delta
+/// and every entry's path is `first` with the intervening deltas applied. This
+/// is what lets a prefix be added to or removed from the whole segment by
+/// changing `first` alone.
+pub fn init(io: std.Io, allocator: std.mem.Allocator, ro: stores.RO, seg: Segment, span: PathSpan) !@This() {
+    const entries = try zmyc.unmarshal([]MEntry, allocator, io, ro, seg.idx.entries);
+    errdefer allocator.free(entries);
+
+    const first = seg.idx.first;
+    const first_len: usize = first.append.len;
+    if (first_len > MAX_PATH_LEN) return error.PathTooLong;
+
+    var cur_buf: PathBuf = undefined;
+    if (first_len > 0) {
+        const n: usize = try ro.get(io, first.append.ref.cid, cur_buf[0..first_len]);
+        if (n != first_len) return error.InvalidLoadSize;
+    }
+    const first_end: u64 = if (first.end_at_delta == END_AT_RESET) 0 else first.end_at_delta;
+
     return .{
         .allocator = allocator,
         .ro = ro,
         .entries = entries,
         .span = span,
+        .cur_buf = cur_buf,
+        .cur_len = first_len,
+        .prev_end_at = first_end,
     };
 }
 

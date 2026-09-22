@@ -201,7 +201,7 @@ pub const Compiler = struct {
     fn compileMode(self: *Self, mode: Mode, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
         self.ro = ro;
         // The package files must be sorted by name and each name must be a single
-        // path element (no slashes), so the source Root stays flat.
+        // path element (no slashes), so the source Segment stays flat.
         for (package, 0..) |file, i| {
             if (std.mem.indexOfScalar(u8, file.name, '/') != null) {
                 return error.NestedFileName;

@@ -34,9 +34,9 @@ pub fn run(h: *Harness, alloc: std.mem.Allocator) !void {
     try h.log("want-init", "want-init started\n");
 
     const t = h.task();
-    const root = try zigcelium.unwrapAnyValue(wantfs.Root, io, alloc, ro, t.input);
+    const seg = try zigcelium.unwrapAnyValue(wantfs.Segment, io, alloc, ro, t.input);
 
-    var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
+    var it = try wantfs.Iter.init(io, alloc, ro, seg, .{});
     defer it.deinit();
 
     var top_dirs: std.ArrayList([]const u8) = .empty;

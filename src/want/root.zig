@@ -113,10 +113,10 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) 
     return try myccanon.makeNS(io, wo, entries[0..n]);
 }
 
-/// wantStdLibRoot renders the embedded want stdlib (StdLib) into a wantfs.Root
+/// wantStdLibSegment renders the embedded want stdlib (StdLib) into a wantfs.Segment
 /// in `wo`, so `run` can hand it to the spore runner alongside the worktree
 /// source. The spore stdlib is appended automatically by the Builder.
-fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !wantfs.Root {
+fn wantStdLibSegment(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !wantfs.Segment {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, StdLib.data, .{});
     defer parsed.deinit();
     const obj = switch (parsed.value) {
@@ -186,11 +186,11 @@ pub fn run(io: std.Io, bsys: *sys.System, path: []const u8, net: ?NetSpec) !void
     const ro = v.snap.ro;
     const wo = v.snap.wo();
 
-    const stdlib_root = try wantStdLibRoot(allocator, io, wo);
+    const stdlib_seg = try wantStdLibSegment(allocator, io, wo);
     const task = spore_exec.RunTask{
         .srcs = &.{
-            .{ .prefix = "_/", .root = v.snap.root() },
-            .{ .prefix = "", .root = stdlib_root },
+            .{ .prefix = "_/", .root = v.snap.segment() },
+            .{ .prefix = "", .root = stdlib_seg },
         },
         .path = v.target,
         .ns = try assembleCtx(io, bsys, wo, net),
@@ -236,7 +236,7 @@ pub fn spawnBuild(jsys: *sys.System) !void {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    var mod = buildm.Module.load(io, alloc, rw, v.snap.root(), &diags) catch |err| {
+    var mod = buildm.Module.load(io, alloc, rw, v.snap.segment(), &diags) catch |err| {
         if (err != error.NotAModule and err != error.InvalidModuleConfig) return err;
         switch (err) {
             error.NotAModule => std.log.err("not a module: no WANT file at the root of the current directory", .{}),
@@ -247,7 +247,7 @@ pub fn spawnBuild(jsys: *sys.System) !void {
             // Re-read the WANT source so the diagnostics carry line/column
             // positions. If the re-read fails, fall back to the bare
             // diagnostics render (byte offsets only).
-            const rendered = if (wantfs.readFileAlloc(io, alloc, rw.ro(), v.snap.root(), buildm.MODULE_CONFIG_PATH)) |src| blk: {
+            const rendered = if (wantfs.readFileAlloc(io, alloc, rw.ro(), v.snap.segment(), buildm.MODULE_CONFIG_PATH)) |src| blk: {
                 defer alloc.free(src);
                 break :blk try buildm.renderDiags(alloc, src, &diags);
             } else |_| try diags.render(alloc);
@@ -293,7 +293,7 @@ pub fn spawnBuild(jsys: *sys.System) !void {
 /// system, returning the job's fully-qualified id and handle. The task blobs
 /// are posted to the snapshot store (`wo`), the store `cfgfs` already lives
 /// in; System.spawn syncs them into the job's own store.
-fn spawnPlan(jsys: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Root) !struct { sys.FQJobID, *sys.Job } {
+fn spawnPlan(jsys: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Segment) !struct { sys.FQJobID, *sys.Job } {
     const io = jsys.io;
     const task = sys.exec.want_exec.PlanTask{ .cfgfs = cfgfs };
     const op_name = try zigcelium.marshal([]const u8, io, wo, sys.exec.want_exec.OP_PLAN);

@@ -82,7 +82,7 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     defer allocator.free(srcs);
     var wf = try allocator.create(spore.WantFSSource);
     defer allocator.destroy(wf);
-    wf.* = spore.WantFSSource.init(ro, v.snap.root());
+    wf.* = spore.WantFSSource.init(ro, v.snap.segment());
     var entrypoint = wf.source();
     entrypoint.prefix = "_/";
     srcs[0] = entrypoint;
@@ -130,12 +130,12 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 
     const spawned = if (std.mem.eql(u8, path, "./..."))
         try spore_exec.spawnRunAllTests(io, bsys, v.snap.ro, v.snap.wo(), .{
-            .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
+            .srcs = &.{.{ .prefix = "_/", .root = v.snap.segment() }},
             .path = v.target,
         })
     else
         try spore_exec.spawnRunTests(io, bsys, v.snap.ro, v.snap.wo(), .{
-            .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
+            .srcs = &.{.{ .prefix = "_/", .root = v.snap.segment() }},
             .path = v.target,
         });
     const job = spawned[1];
@@ -221,7 +221,7 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 
     const ns = try spore_exec.emptyNS(io, v.snap.wo());
     const task = spore_exec.RunTask{
-        .srcs = &.{.{ .prefix = "_/", .root = v.snap.root() }},
+        .srcs = &.{.{ .prefix = "_/", .root = v.snap.segment() }},
         .path = v.target,
         .ns = ns,
     };

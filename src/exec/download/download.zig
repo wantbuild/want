@@ -76,7 +76,7 @@ pub const OCIImageTask = struct {
 pub const CheckedTask = struct {
     /// fs is a Proc from the build context namespace (myccanon.NS) to a
     /// wantfs filesystem.
-    fs: myc.Proc(myccanon.NS, wantfs.MRoot),
+    fs: myc.Proc(myccanon.NS, wantfs.MSegment),
     /// hash is the fingerprint (see myc.fingerprint) the returned filesystem
     /// must match.
     hash: stores.CID,
@@ -135,7 +135,7 @@ pub const Executor = struct {
     /// returned.
     pub fn execFile(jc: *sys.JobCtx, task: FileTask) !sys.Result {
         const root = try downloadMatching(jc, task.urls, task.hash, task.algo);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
     }
 
     /// execTree downloads an archive matching task.hash and expands it into a
@@ -159,7 +159,7 @@ pub const Executor = struct {
                 .tar => try extractTar(jc, archive),
                 .zip => try extractZip(jc, archive),
             };
-            return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
+            return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
         }
         return error.NoUrlMatchesHash;
     }
@@ -175,7 +175,7 @@ pub const Executor = struct {
     ///   oci-layout         - {"imageLayoutVersion":"1.0.0"}
     ///
     /// The manifest and every blob are verified against their content-address
-    /// digest under `task.algo` before being committed. The resulting Root is
+    /// digest under `task.algo` before being committed. The resulting Segment is
     /// returned marshalled as an AnyValue.
     pub fn execOciImage(jc: *sys.JobCtx, task: OCIImageTask) !sys.Result {
         // The registry repository base URL is the task URL (the registry host
@@ -256,7 +256,7 @@ pub const Executor = struct {
         try w.putFile(jc.io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
 
         const root = try w.flush(jc.io);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
     }
 
     /// execChecked applies the callback `task.fs` with an internet capability
@@ -297,7 +297,7 @@ pub const Executor = struct {
         const input = try zigcelium.makeAnyValue(myccanon.NS, io, wo, ns);
 
         // Apply the callback as an mvm.apply child job, mirroring spore.run.
-        const main = try zigcelium.makeAnyValue(myc.Proc(myccanon.NS, wantfs.MRoot), io, wo, task.fs);
+        const main = try zigcelium.makeAnyValue(myc.Proc(myccanon.NS, wantfs.MSegment), io, wo, task.fs);
         const apply = exec_root.mvm.ApplyTask{ .main = main, .input = input };
         const apply_task = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
@@ -356,10 +356,10 @@ fn downloadBytes(jc: *sys.JobCtx, client: *std.http.Client, uri: std.Uri) ![]u8 
 }
 
 // extractTar expands a (optionally compressed) tar archive into a wantfs
-// writer, returning the resulting Root. The archive container is detected by
+// writer, returning the resulting Segment. The archive container is detected by
 // magic bytes: gzip (.tar.gz), xz (.tar.xz), zstd (.tar.zst), or a plain
 // uncompressed tar.
-pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
+pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     // A compressed archive is decompressed in full into `plain` before the
     // tar iterator runs; an uncompressed tar passes `archive` through as-is.
     // Compression is detected by magic bytes: gzip (.tar.gz), xz (.tar.xz),
@@ -425,9 +425,9 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
 }
 
 // extractZip expands a zip archive into a wantfs writer, returning the
-// resulting Root. std.zip requires random access, so the archive is first
+// resulting Segment. std.zip requires random access, so the archive is first
 // written to a temporary file in the job directory.
-fn extractZip(jc: *sys.JobCtx, archive: []const u8) !wantfs.Root {
+fn extractZip(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     try jc.job.dir.writeFile(jc.io, .{ .sub_path = "download.zip", .data = archive });
     var file = try jc.job.dir.openFile(jc.io, "download.zip", .{});
     defer file.close(jc.io);
@@ -499,13 +499,13 @@ fn extractZipEntry(
 
 // downloadMatching downloads from `urls` in order until one of them matches
 // `expected` hash, streaming the content into wantfs. It returns the imported
-// Root, or error.NoUrlMatchesHash if none match.
+// Segment, or error.NoUrlMatchesHash if none match.
 fn downloadMatching(
     jc: *sys.JobCtx,
     urls: [][]const u8,
     expected: stores.CID,
     algo: []const u8,
-) !wantfs.Root {
+) !wantfs.Segment {
     var client = std.http.Client{
         .allocator = jc.allocator,
         .io = jc.io,
@@ -529,7 +529,7 @@ fn downloadMatching(
 
 // streamFile downloads `uri` and streams the response body into wantfs while a
 // `Reader.Hashed` middleware computes its running hash. It returns the
-// imported Root if the body's digest matches `expected`, otherwise null.
+// imported Segment if the body's digest matches `expected`, otherwise null.
 fn streamFile(
     comptime H: type,
     jc: *sys.JobCtx,
@@ -537,7 +537,7 @@ fn streamFile(
     uri: std.Uri,
     expected: stores.CID,
     init_opts: H.Options,
-) !?wantfs.Root {
+) !?wantfs.Segment {
     var req = try client.request(.GET, uri, .{});
     defer req.deinit();
 

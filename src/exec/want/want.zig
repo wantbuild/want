@@ -8,43 +8,55 @@ const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 
 pub const OP_PICK = "want.pick";
+pub const OP_PLACE = "want.place";
 pub const OP_PLAN = "want.plan";
 pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
 
 /// PickTask selects a path within a wantfs filesystem and re-roots it: the
 /// entries at or below `path` are shifted to the root of a new filesystem.
-/// Picking a file yields a flat single-file Root (the shape linux.cspawn's
+/// Picking a file yields a flat single-file Segment (the shape linux.cspawn's
 /// executable and wantfs.readFile expect); picking a directory yields that
 /// directory's subtree at the new root.
 pub const PickTask = struct {
-    root: wantfs.Root,
+    root: wantfs.Segment,
     path: []const u8,
+};
+
+/// PlaceEnt is one entry of a PlaceTask: a name and the single-file Segment
+/// mounted at it. It is wantfs.Placement, so the field names match the want
+/// stdlib's build.PlaceEnt and the spore-constructed task unwraps against it.
+pub const PlaceEnt = wantfs.Placement;
+
+/// PlaceTask is the input to the want.place operator: single-file Segments
+/// mounted at names. Segment.place does the mounting and merging.
+pub const PlaceTask = struct {
+    ents: []const PlaceEnt,
 };
 
 /// PlanTask plans a build from a module's planning tree. `cfgfs` is the
 /// module's filtered filesystem, which only contains the .want/.wants files
 /// relevant for planning (Module.cfgfs).
 pub const PlanTask = struct {
-    cfgfs: wantfs.Root,
+    cfgfs: wantfs.Segment,
 };
 
 /// LsTask lists the immediate children of `path` within `root`. An empty path
 /// names the root of the tree.
 pub const LsTask = struct {
-    root: wantfs.Root,
+    root: wantfs.Segment,
     path: []const u8,
 };
 
 /// EmptyDirTask takes no input (a Unit-shaped task) and yields an empty
-/// wantfs.Root.
+/// wantfs.Segment.
 pub const EmptyDirTask = struct {};
 
 /// Work is something to compute: the wire form of want.Work. `fs` is a Proc
 /// from the build context namespace (myccanon.NS) to a wantfs layer rooted at
 /// the repo base.
 pub const Work = union(enum) {
-    fs: myc.Proc(myccanon.NS, wantfs.MRoot),
+    fs: myc.Proc(myccanon.NS, wantfs.MSegment),
 };
 
 /// Target is one build target: the wire form of want.Target. dst is the
@@ -78,6 +90,7 @@ pub const Executor = struct {
 
     pub const op_names = [_][]const u8{
         OP_PICK,
+        OP_PLACE,
         OP_PLAN,
         OP_LS,
         OP_EMPTY_DIR,
@@ -98,6 +111,7 @@ pub const Executor = struct {
         const taskUnion = try sys.unmarshalTask(
             .{
                 .{ "pick", OP_PICK, PickTask },
+                .{ "place", OP_PLACE, PlaceTask },
                 .{ "plan", OP_PLAN, PlanTask },
                 .{ "ls", OP_LS, LsTask },
                 .{ "empty_dir", OP_EMPTY_DIR, EmptyDirTask },
@@ -110,6 +124,7 @@ pub const Executor = struct {
         );
         return switch (taskUnion) {
             .pick => |t| try execPick(jc, alloc, t),
+            .place => |t| try execPlace(jc, alloc, t),
             .plan => |t| try execPlan(jc, alloc, t),
             .ls => |t| try execLs(jc, alloc, t),
             .empty_dir => |t| try execEmptyDir(jc, alloc, t),
@@ -117,14 +132,22 @@ pub const Executor = struct {
     }
 
     /// execPick shifts the selected path to the root of a new filesystem. It
-    /// iterates the source Root once, keeping every entry whose path is the
+    /// iterates the source Segment once, keeping every entry whose path is the
     /// target or lies strictly beneath it, and rewrites its path by stripping
     /// the target prefix. Extent blobs are already content-addressed in the
     /// store, so their references are reused unchanged (no data is re-read or
     /// re-posted); only the entry paths are re-encoded.
     pub fn execPick(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
-        const root = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, jc.io, jc.store.wo(), root) };
+        const seg = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) };
+    }
+
+    /// execPlace mounts each entry's single-file Segment at its name.
+    /// wantfs.Segment.place owns the fast-path/merge decision and the wire
+    /// work; the op just marshals the result.
+    pub fn execPlace(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
+        const seg = try wantfs.Segment.place(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.ents);
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) };
     }
 
     /// execPlan derives the build Plan from the planning tree: one dummy
@@ -147,7 +170,7 @@ pub const Executor = struct {
             if (entry.key.end_at != 0) continue;
             try targets.append(.{
                 .dst = try alloc.dupe(u8, entry.key.path),
-                .src = .{ .fs = std.mem.zeroes(myc.Proc(myccanon.NS, wantfs.MRoot)) },
+                .src = .{ .fs = std.mem.zeroes(myc.Proc(myccanon.NS, wantfs.MSegment)) },
             });
         }
 
@@ -221,15 +244,15 @@ pub const Executor = struct {
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue([][]const u8, io, jc.store.wo(), names.items) };
     }
 
-    /// execEmptyDir takes a Unit-shaped task and returns a wantfs.Root with no
+    /// execEmptyDir takes a Unit-shaped task and returns a wantfs.Segment with no
     /// entries.
     pub fn execEmptyDir(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: EmptyDirTask) !sys.Result {
         _ = task;
         const io = jc.io;
         var w = wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
-        const root = try w.flush(io);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, io, jc.store.wo(), root) };
+        const seg = try w.flush(io);
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) };
     }
 };
 

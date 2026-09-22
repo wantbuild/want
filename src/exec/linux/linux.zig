@@ -495,11 +495,11 @@ fn signalStop(fd: i32) void {
 // or another) opens the winner's directory. The returned directory is the
 // read-only lower layer of an overlayfs mount: once published, nothing writes
 // to it again.
-fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Dir, ro: stores.RO, root: wantfs.Root) !std.Io.Dir {
-    // Hash the Root value itself, not its contents: every field is a content-
-    // addressed reference, so equal trees produce equal Root bytes. The Null
+fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Dir, ro: stores.RO, seg: wantfs.Segment) !std.Io.Dir {
+    // Hash the Segment value itself, not its contents: every field is a content-
+    // addressed reference, so equal trees produce equal Segment bytes. The Null
     // store computes the hash without writing anything.
-    const av = try exec_root.task_marshaller.makeAnyValue(wantfs.Root, io, stores.Null.wo(), root);
+    const av = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, stores.Null.wo(), seg);
     var key_buf: [64]u8 = undefined;
     const key = try std.fmt.bufPrint(&key_buf, "{x:0>64}", .{av.ref.cid});
 
@@ -526,7 +526,7 @@ fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Di
     {
         var tmp_dir = try snaps.openDir(io, tmp, .{});
         defer tmp_dir.close(io);
-        try wantfs.materialize(io, alloc, ro, root, tmp_dir);
+        try wantfs.materialize(io, alloc, ro, seg, tmp_dir);
     }
 
     snaps.rename(tmp, snaps, key, io) catch |err| switch (err) {
@@ -546,7 +546,7 @@ fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Di
 /// or none when the task declared no output mount.
 pub const OutputRoot = union(enum) {
     none,
-    root: wantfs.Root,
+    root: wantfs.Segment,
 };
 
 // CSpawnResult is the result of a cspawn: the payload's exit code plus the
@@ -561,7 +561,7 @@ pub const CSpawnResult = struct {
 pub const CSpawnTask = struct {
     pub const Mount = struct {
         pub const Src = union(enum) {
-            snapshot: wantfs.Root,
+            snapshot: wantfs.Segment,
             output,
             port: myc.Port(void, void),
             empty_dir,
@@ -605,12 +605,12 @@ pub const CSpawnTask = struct {
         port: sys.System.MycPort,
     };
     /// Init is what the container's main process executes: either the
-    /// executable's bytes as a flat wantfs.Root (exec'd from an anonymous
+    /// executable's bytes as a flat wantfs.Segment (exec'd from an anonymous
     /// memfd), or an absolute path of an executable already within the
     /// container root (exec'd after chroot, so /proc/self/exe names a real
     /// file — required by self re-execing payloads like zig).
     pub const Init = union(enum) {
-        memfd: wantfs.Root,
+        memfd: wantfs.Segment,
         path: []const u8,
     };
     init: Init,

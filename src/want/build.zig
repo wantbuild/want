@@ -64,20 +64,20 @@ pub const ModuleConfig = struct {
 /// Module is a thing to build all at once.
 pub const Module = struct {
     /// srcfs is the raw build input.
-    srcfs: wantfs.Root,
+    srcfs: wantfs.Segment,
     /// cfgfs is a filtered version of the filesystem, which only contains the
     /// .want/.wants files relevant for planning.
-    cfgfs: wantfs.Root,
+    cfgfs: wantfs.Segment,
     /// modcfg is the ModuleConfig, parsed from the src.
     modcfg: ModuleConfig,
 
     /// load parses the module config (MODULE_CONFIG_PATH at the root of
-    /// `root`) and filters the tree down to the planning files. A missing WANT
+    /// `seg`) and filters the tree down to the planning files. A missing WANT
     /// file is error.NotAModule; a WANT file which does not parse as a
     /// ModuleConfig is error.InvalidModuleConfig (with the compile
     /// diagnostics recorded into `diags` when it is set).
-    pub fn load(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, root: wantfs.Root, diags: ?*spore.Diagnostics) !Module {
-        const file_data = wantfs.readFileAlloc(io, alloc, s.ro(), root, MODULE_CONFIG_PATH) catch |err| switch (err) {
+    pub fn load(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment, diags: ?*spore.Diagnostics) !Module {
+        const file_data = wantfs.readFileAlloc(io, alloc, s.ro(), seg, MODULE_CONFIG_PATH) catch |err| switch (err) {
             error.FileNotFound, error.MissingInfoEntry => return error.NotAModule,
             else => return err,
         };
@@ -89,8 +89,8 @@ pub const Module = struct {
         };
         errdefer modcfg.deinit(alloc);
 
-        const cfgfs = try filterCfgFS(io, alloc, s, root);
-        return .{ .modcfg = modcfg, .srcfs = root, .cfgfs = cfgfs };
+        const cfgfs = try filterCfgFS(io, alloc, s, seg);
+        return .{ .modcfg = modcfg, .srcfs = seg, .cfgfs = cfgfs };
     }
 
     /// cfgFSPred selects the entries which participate in planning: every
@@ -103,11 +103,11 @@ pub const Module = struct {
     /// filterCfgFS builds a fresh wantfs tree in `s` containing only the
     /// .want/.wants planning files. Each selected entry is pushed into a
     /// Writer in iteration (key) order; the file itself (its info entry) is
-    /// logged as it is found, and the finished Root is summarized. Extent
+    /// logged as it is found, and the finished Segment is summarized. Extent
     /// blobs are content-addressed and shared by reference, so nothing is
     /// re-read or re-posted.
-    fn filterCfgFS(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, root: wantfs.Root) !wantfs.Root {
-        var it = try wantfs.Iter.init(io, alloc, s.ro(), root, .{});
+    fn filterCfgFS(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment) !wantfs.Segment {
+        var it = try wantfs.Iter.init(io, alloc, s.ro(), seg, .{});
         defer it.deinit();
         var w = wantfs.Writer.init(alloc, s.wo());
         defer w.deinit();
@@ -131,7 +131,7 @@ pub const Module = struct {
 
 // Work is something to compute.
 pub const Work = union(enum) {
-    fs: myc.Proc(myccanon.NS, wantfs.MRoot),
+    fs: myc.Proc(myccanon.NS, wantfs.MSegment),
 };
 
 /// Target is something we are trying to build.

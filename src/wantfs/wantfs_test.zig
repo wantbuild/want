@@ -114,6 +114,11 @@ test "wire types marshal and unmarshal" {
             .append = "root/path",
             .end_at_delta = 99,
         },
+        .last = .{
+            .backup = 4,
+            .append = "child",
+            .end_at_delta = 0,
+        },
         .item_count = 16,
         .byte_count = 512,
     };
@@ -122,6 +127,9 @@ test "wire types marshal and unmarshal" {
     try std.testing.expectEqual(index_in.first.backup, index_out.first.backup);
     try std.testing.expectEqualStrings(index_in.first.append, index_out.first.append);
     try std.testing.expectEqual(index_in.first.end_at_delta, index_out.first.end_at_delta);
+    try std.testing.expectEqual(index_in.last.backup, index_out.last.backup);
+    try std.testing.expectEqualStrings(index_in.last.append, index_out.last.append);
+    try std.testing.expectEqual(index_in.last.end_at_delta, index_out.last.end_at_delta);
     try std.testing.expectEqual(index_in.item_count, index_out.item_count);
     try std.testing.expectEqual(index_in.byte_count, index_out.byte_count);
 }
@@ -144,11 +152,11 @@ test "symlinks roundtrip through importPath and materialize" {
     // importPath needs an absolute host path.
     var src_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const src_path_len = try src.dir.realPath(io, &src_path_buf);
-    const root = try wantfs.importPath(io, alloc, mem.wo(), src_path_buf[0..src_path_len]);
+    const seg = try wantfs.importPath(io, alloc, mem.wo(), src_path_buf[0..src_path_len]);
 
     var dst = std.testing.tmpDir(.{ .iterate = true });
     defer dst.cleanup();
-    try wantfs.materialize(io, alloc, mem.ro(), root, dst.dir);
+    try wantfs.materialize(io, alloc, mem.ro(), seg, dst.dir);
 
     // materialize creates real symlinks on the host with the right targets.
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -163,9 +171,9 @@ test "symlinks roundtrip through importPath and materialize" {
     // and mode (0o120000) survive the round-trip.
     var dst_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const dst_path_len = try dst.dir.realPath(io, &dst_path_buf);
-    const root2 = try wantfs.importPath(io, alloc, mem.wo(), dst_path_buf[0..dst_path_len]);
+    const seg2 = try wantfs.importPath(io, alloc, mem.wo(), dst_path_buf[0..dst_path_len]);
 
-    var it = try wantfs.Iter.init(io, alloc, mem.ro(), root2, .{});
+    var it = try wantfs.Iter.init(io, alloc, mem.ro(), seg2, .{});
     defer it.deinit();
     var info_seen = false;
     var extent_seen = false;

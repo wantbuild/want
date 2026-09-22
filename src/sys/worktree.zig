@@ -4,7 +4,6 @@ const livefs = @import("livefs.zig");
 const mycelium = @import("mycelium");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
-const zigcelium = @import("zigcelium");
 
 const compact_interval_ns = 200 * std.time.ns_per_ms;
 const staging_threshold = 256;
@@ -46,8 +45,8 @@ const Buffer = struct {
 
 /// Snapshot is an immutable view of the worktree at one generation.
 ///
-/// It is deliberately minimal: just the encoded Root plus the read handle of
-/// the store holding its transitive data (the entry wire blobs and every
+/// It is deliberately minimal: just the encoded Segment plus the read handle
+/// of the store holding its transitive data (the entry wire blobs and every
 /// file extent). Snapshots share one backing store — the WorkTree's blob
 /// store, which for a System-managed worktree is the persistent FSStore — so
 /// publishing a new generation posts only the new wire entries and changed
@@ -55,41 +54,38 @@ const Buffer = struct {
 /// alive. Old snapshots whose blobs were pruned elsewhere are content-
 /// addressed and remain valid as long as their blobs exist.
 pub const Snapshot = struct {
-    root: wantfs.Root,
+    segment: wantfs.Segment,
     store: stores.RO,
     handle_count: usize,
 
-    fn create(alloc: std.mem.Allocator, root: wantfs.Root, store: stores.RO) !*Snapshot {
+    fn create(alloc: std.mem.Allocator, segment: wantfs.Segment, store: stores.RO) !*Snapshot {
         const snapshot = try alloc.create(Snapshot);
         errdefer alloc.destroy(snapshot);
-        snapshot.* = .{ .root = root, .store = store, .handle_count = 0 };
+        snapshot.* = .{ .segment = segment, .store = store, .handle_count = 0 };
         return snapshot;
     }
 
     fn createFromBuffer(alloc: std.mem.Allocator, io: std.Io, src: *const Buffer, blobs: stores.RW) !*Snapshot {
         // Temporary work (entry decode, wire encoding) runs on an arena; the
-        // resulting Root references only blobs posted to the backing store.
+        // resulting Segment references only blobs posted to the backing store.
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const tmp = arena.allocator();
 
-        var entries = std.ArrayList(wantfs.Entry).empty;
-        defer entries.deinit(tmp);
+        var w = wantfs.Writer.init(tmp, blobs.wo());
+        defer w.deinit();
 
+        var byte_count: u32 = 0;
         var it = try src.map.iterator();
         defer it.deinit();
-        while (try it.next()) |entry| {
-            try entries.append(tmp, .{
-                .key = .{
-                    .path = try tmp.dupe(u8, entry.key.path),
-                    .end_at = entry.key.end_at,
-                },
-                .value = entry.value,
-            });
+        while (try it.next()) |kv| {
+            try w.push(io, .{ .key = kv.key, .value = kv.value });
+            byte_count +%= @intCast(kv.key.path.len);
         }
+        w.byte_count = byte_count;
 
-        const root = try rootFromEntries(tmp, io, entries.items, blobs.wo());
-        return Snapshot.create(alloc, root, blobs.ro());
+        const segment = try w.flush(io);
+        return Snapshot.create(alloc, segment, blobs.ro());
     }
 
     fn destroy(self: *Snapshot, alloc: std.mem.Allocator) void {
@@ -259,7 +255,7 @@ pub const WorkTree = struct {
         defer self.lock.unlock(self.io);
 
         const latest = self.snapshots.get(self.latest_gen) orelse return error.NoGeneration;
-        return decodeFS(self.io, alloc, latest.store, latest.root);
+        return decodeFS(self.io, alloc, latest.store, latest.segment);
     }
 
     fn workerMain(self: *WorkTree) void {
@@ -502,11 +498,11 @@ pub const Handle = struct {
     pub fn lookup(self: Handle, io: std.Io, path: []const u8) !?wantfs.Info {
         if (path.len == 0) return .{ .mode = dir_mode };
 
-        // The snapshot Root is wire-encoded, so lookup decodes entries via
+        // The snapshot Segment is wire-encoded, so lookup decodes entries via
         // Iter. Entries are sorted by (path, end_at), so an exact match
         // returns immediately (the info entry precedes the path's extents);
         // otherwise an entry strictly beneath `path` makes it a directory.
-        var it = try wantfs.Iter.init(io, std.heap.page_allocator, self.ro, self.snapshot.root, .{});
+        var it = try wantfs.Iter.init(io, std.heap.page_allocator, self.ro, self.snapshot.segment, .{});
         defer it.deinit();
 
         var found: ?wantfs.Info = null;
@@ -526,11 +522,11 @@ pub const Handle = struct {
     }
 
     pub fn exportFS(self: Handle, alloc: std.mem.Allocator) !wantfs.MemFS {
-        return decodeFS(self.wt.io, alloc, self.ro, self.snapshot.root);
+        return decodeFS(self.wt.io, alloc, self.ro, self.snapshot.segment);
     }
 
-    pub fn root(self: Handle) wantfs.Root {
-        return self.snapshot.root;
+    pub fn segment(self: Handle) wantfs.Segment {
+        return self.snapshot.segment;
     }
 
     pub fn wo(self: Handle) stores.WO {
@@ -545,17 +541,17 @@ pub const Handle = struct {
     }
 };
 
-/// decodeFS decodes the wire entries of `root` into a MemFS whose paths and
+/// decodeFS decodes the wire entries of `seg` into a MemFS whose paths and
 /// entry slice are allocated from `alloc` (caller-owned; paths are duplicated
 /// because the iterator reuses its path buffer across entries).
-fn decodeFS(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: wantfs.Root) !wantfs.MemFS {
+fn decodeFS(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: wantfs.Segment) !wantfs.MemFS {
     var entries = std.ArrayList(wantfs.Entry).empty;
     errdefer {
         for (entries.items) |entry| alloc.free(entry.key.path);
         entries.deinit(alloc);
     }
 
-    var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
+    var it = try wantfs.Iter.init(io, alloc, ro, seg, .{});
     defer it.deinit();
     while (try it.next(io)) |entry| {
         try entries.append(alloc, .{
@@ -564,59 +560,6 @@ fn decodeFS(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: wantfs.Ro
         });
     }
     return .{ .entries = try entries.toOwnedSlice(alloc) };
-}
-
-fn rootFromEntries(alloc: std.mem.Allocator, io: std.Io, entries: []const wantfs.Entry, wo: stores.WO) !wantfs.Root {
-    // Convert entries to wire format, posting each key's append bytes so the
-    // MEntry keys reference them in the store (the same shape Writer.push
-    // produces).
-    var mentries = std.ArrayList(wantfs.MEntry).empty;
-    defer mentries.deinit(alloc);
-
-    var prev = wantfs.Key{ .path = "", .end_at = 0 };
-    for (entries) |entry| {
-        const went = entry.to_wire(prev);
-        const append = try zigcelium.marshal([]const u8, io, wo, went.key.append);
-        try mentries.append(alloc, .{
-            .key = .{
-                .append = append,
-                .backup = went.key.backup,
-                .padding = went.key.padding,
-                .end_at_delta = went.key.end_at_delta,
-            },
-            .value = entry.value,
-        });
-        prev = entry.key;
-    }
-
-    const entries_list = try zigcelium.marshal([]wantfs.MEntry, io, wo, mentries.items);
-
-    const first_mkey = if (entries.len > 0) blk: {
-        const k = entries[0].key;
-        break :blk wantfs.MKey{
-            .append = try zigcelium.marshal([]const u8, io, wo, k.path),
-            .backup = 0,
-            .padding = 0,
-            .end_at_delta = @intCast(k.end_at),
-        };
-    } else wantfs.MKey{
-        .append = try zigcelium.marshal([]const u8, io, wo, ""),
-        .backup = 0,
-        .padding = 0,
-        .end_at_delta = 0,
-    };
-
-    var byte_count: u32 = 0;
-    for (entries) |entry| byte_count +%= @intCast(entry.key.path.len);
-
-    return .{
-        .idx = .{
-            .entries = entries_list,
-            .first = first_mkey,
-            .item_count = @intCast(entries.len),
-            .byte_count = byte_count,
-        },
-    };
 }
 
 fn shouldIgnorePath(path: wantfs.Path) bool {

@@ -2,25 +2,24 @@ const std = @import("std");
 const stores = @import("stores");
 const wantfs = @import("wantfs.zig");
 
-const Entry = wantfs.Entry;
 const Extent = wantfs.Extent;
-const Root = wantfs.Root;
+const Segment = wantfs.Segment;
 const Writer = wantfs.Writer;
 const Iter = wantfs.Iter;
 
 // importPath opens the regular file or directory at the absolute path `p` on
-// the host filesystem and imports it into the store, returning a Root
-// referencing it. A file yields a flat single-file Root; a directory yields
+// the host filesystem and imports it into the store, returning a Segment
+// referencing it. A file yields a flat single-file Segment; a directory yields
 // the whole subtree.
 //
 // Allocation is split in two. Every temporary allocation the import makes —
 // the scratch extent cache, the directory walk, the wire-encoding buffers —
 // comes from an arena created here over the caller's allocator `a`, and the
-// arena is cleared when the call returns. The returned Root references only
+// arena is cleared when the call returns. The returned Segment references only
 // blobs posted to `dst` (store-owned, content-addressed) plus value bytes on
 // the stack, so nothing it references lives in the arena or the cache: the
 // caller frees nothing and keeps only the store.
-pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Path) !Root {
+pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Path) !Segment {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -34,46 +33,35 @@ pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Pa
 }
 
 // importStream imports a single regular file into the store and returns
-// a Root referencing it, reading from `reader`. The first entry is an Info
+// a Segment referencing it, reading from `reader`. The first entry is an Info
 // entry with an empty path. The stream is read in chunks of at most
 // MAX_BLOB_SIZE bytes, each posted as an extent, until end of stream. This
 // avoids materializing the whole file in memory or writing it out to disk
 // before it is imported.
-pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Root {
-    var entries: std.ArrayList(Entry) = .empty;
-    defer entries.deinit(std.heap.page_allocator);
+pub fn importStream(io: std.Io, dst: stores.WO, reader: *std.Io.Reader) !Segment {
+    var w = Writer.init(std.heap.page_allocator, dst);
+    defer w.deinit();
 
     // Info entry for the file path.
-    try entries.append(std.heap.page_allocator, .{
-        .key = .{ .path = "", .end_at = 0 },
-        .value = .{ .info = .{ .mode = 0o100644 } },
-    });
+    try w.startFile(io, "", 0o100644);
 
     // Read the stream and post as one or more extents.
-    var byte_count: u64 = 0;
-    var end_at: u64 = 0;
     var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
     while (true) {
         const n = try reader.readSliceShort(&buf);
         if (n == 0) break;
-        const cid = try wantfs.postBytes(io, dst, buf[0..n]);
-        end_at += n;
-        byte_count += n;
-        try entries.append(std.heap.page_allocator, .{
-            .key = .{ .path = "", .end_at = end_at },
-            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
-        });
+        try w.appendData(io, buf[0..n]);
     }
-    return try wantfs.rootFromEntries(io, dst, &entries, byte_count);
+    return w.flush(io);
 }
 
-// materialize reconstructs the filesystem tree described by `root` into the
+// materialize reconstructs the filesystem tree described by `seg` into the
 // host directory `dir`. Directories, regular files, and symlinks are created
 // with the modes recorded in their Info entries; other special file types are
 // skipped. A symlink is represented as a regular file whose contents are the
 // link-target path and whose mode has the symlink type bits set (0o120000).
-pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Root, dir: std.Io.Dir) !void {
-    var it = try Iter.init(io, alloc, ro, root, .{});
+pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Segment, dir: std.Io.Dir) !void {
+    var it = try Iter.init(io, alloc, ro, seg, .{});
     defer it.deinit();
 
     var cur_file: ?std.Io.File = null;
@@ -234,13 +222,13 @@ fn collectPathEntries(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, pre
 }
 
 // Importer imports host files, directories, and paths into a store as
-// wantfs.Roots, caching per-path extents in a caller-owned managed map.
+// wantfs.Segments, caching per-path extents in a caller-owned managed map.
 //
 // Allocation follows the caller's split: import methods take a `tmp` (arena)
 // allocator which owns every temporary allocation of a single import call —
 // the walk, staging lists, wire-encoding buffers — and is cleared by the
 // caller when the call returns. Memory that outlives the call lives elsewhere
-// by design: the Root's entry and extent blobs are posted to `wo`
+// by design: the Segment's entry and extent blobs are posted to `wo`
 // (store-owned, content-addressed), and the cache entries handed out by
 // fileExtents are owned by the cache (extents from the page allocator, keys
 // from the cache's allocator), so callers copy nothing and free nothing.
@@ -293,13 +281,13 @@ pub const Importer = struct {
     }
 
     /// importPath opens the regular file or directory at the absolute path
-    /// `p` on the host filesystem and imports it, returning a Root. A file is
-    /// cached under its absolute path. `tmp` is the caller's arena for all
+    /// `p` on the host filesystem and imports it, returning a Segment. A file
+    /// is cached under its absolute path. `tmp` is the caller's arena for all
     /// temporary work of the import (the walk, staging lists, wire-encoding
     /// buffers); it is the caller's responsibility to clear it afterwards.
-    /// Nothing the returned Root references is allocated from `tmp`: entry
-    /// and extent blobs are posted to `wo`, and the Root itself is a value.
-    pub fn importPath(self: *Importer, io: std.Io, a: std.mem.Allocator, p: wantfs.Path) !Root {
+    /// Nothing the returned Segment references is allocated from `tmp`: entry
+    /// and extent blobs are posted to `wo`, and the Segment itself is a value.
+    pub fn importPath(self: *Importer, io: std.Io, a: std.mem.Allocator, p: wantfs.Path) !Segment {
         var f = try std.Io.Dir.openFileAbsolute(io, p, .{ .allow_directory = true });
         defer f.close(io);
         const stat = try f.stat(io);
@@ -315,48 +303,47 @@ pub const Importer = struct {
     }
 
     /// importFile imports a single open regular file into the store and
-    /// returns a flat Root referencing it. The first entry is an Info entry
+    /// returns a flat Segment referencing it. The first entry is an Info entry
     /// with an empty path. The contents are split into extents of at most
     /// MAX_BLOB_SIZE bytes each. importFile has no path to cache under, so it
     /// always reads. `tmp` is the arena allocator for the call's staging
     /// (the entry list); it is cleared by the caller.
-    fn importFile(self: *Importer, io: std.Io, tmp: std.mem.Allocator, f: std.Io.File) !Root {
+    fn importFile(self: *Importer, io: std.Io, tmp: std.mem.Allocator, f: std.Io.File) !Segment {
         const stat = try f.stat(io);
         const exts = try self.fileExtents(io, null, f);
         defer std.heap.page_allocator.free(exts);
 
-        var entries: std.ArrayList(Entry) = .empty;
-        defer entries.deinit(tmp);
+        var w = Writer.init(tmp, self.wo);
+        defer w.deinit();
 
         // Info entry for the file path.
-        try entries.append(tmp, .{
-            .key = .{ .path = "", .end_at = 0 },
-            .value = .{ .info = .{ .mode = stat.permissions.toMode() } },
-        });
+        try w.startFile(io, "", stat.permissions.toMode());
 
         var end_at: u64 = 0;
         for (exts) |ext| {
             end_at += ext.len;
-            try entries.append(tmp, .{
+            try w.push(io, .{
                 .key = .{ .path = "", .end_at = end_at },
                 .value = .{ .extent = ext },
             });
         }
-
-        return try wantfs.rootFromEntries(io, self.wo, &entries, stat.size);
+        // The extents are pushed directly, bypassing appendData's byte_count
+        // accumulation, so carry the file's size over.
+        w.byte_count = stat.size;
+        return w.flush(io);
     }
 
     /// importDir walks the host directory `dir` and imports it into the
-    /// store, returning a Root referencing the resulting tree. Files whose
+    /// store, returning a Segment referencing the resulting tree. Files whose
     /// cached entry (size + mtime) still matches are not re-read. `alloc` is
     /// the caller's arena for all temporary work (the walk's paths and entry
     /// list, the Writer's wire-encoding buffers): cache keys are duplicated
-    /// out of it into the cache, and nothing the returned Root references is
-    /// allocated from it. Paths are emitted in strictly increasing byte order
-    /// via a sorted walk; symlinks are stored as regular files whose contents
-    /// are the link-target path and whose mode has the symlink type bits set
-    /// (0o120000).
-    fn importDir(self: *Importer, io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) !Root {
+    /// out of it into the cache, and nothing the returned Segment references
+    /// is allocated from it. Paths are emitted in strictly increasing byte
+    /// order via a sorted walk; symlinks are stored as regular files whose
+    /// contents are the link-target path and whose mode has the symlink type
+    /// bits set (0o120000).
+    fn importDir(self: *Importer, io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) !Segment {
         // Collect every entry (full path, kind, mode) with a recursive walk, then
         // emit in byte-sorted order. A depth-first walk cannot be reused directly:
         // it emits a directory's descendants immediately after the directory, which

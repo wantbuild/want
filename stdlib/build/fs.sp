@@ -1,10 +1,11 @@
 ns = (#import "ns")
 
-/// FS is the type of a filesystem in want: a wantfs.Root marshalled with the
-/// myccanon Struct annotations every marshaller now applies. The field and
-/// case order mirrors wantfs.Root's Zig types exactly, so a value produced by
-/// a host op (download.oci_image, want.pick, ...) round-trips unchanged
-/// through spore.
+/// Segment is the wire form of a wantfs.Segment: a contiguous region of a
+/// filesystem, marshalled with the myccanon Struct annotations every
+/// marshaller now applies. The field and case order mirrors wantfs.Segment's
+/// Zig types exactly, so a value produced by a host op (download.oci_image,
+/// want.pick, ...) round-trips unchanged through spore. FS is the same type
+/// under the name most of the stdlib uses.
 Extent = (#List Byte)
 Info   = (#Struct {.mode = B32})
 Value  = (#TaggedUnion {
@@ -12,24 +13,28 @@ Value  = (#TaggedUnion {
     .extent = Extent
 })
 
-MKey   = (#Struct {
+/// KeyDelta is the difference between two keys
+KeyDelta   = (#Struct {
     .append       = String
     .backup       = B16
     .padding      = B16
     .end_at_delta = B32
 })
-MEntry = (#Struct {
-    .key   = MKey
+/// WireEntry is a delta-encoded key an a Value
+WireEntry = (#Struct {
+    .key   = KeyDelta
     .value = Value
 })
 
-MIndex = (#Struct {
-    .entries    = (#List MEntry)
-    .first      = MKey
-    .item_count = B32
-    .byte_count = B32
+WireIndex = (#Struct {
+    .entries    = (#List WireEntry)
+    .first      = KeyDelta
+    .last       = KeyDelta
+    .item_count = B64
+    .byte_count = B64
 })
-.FS    = (#Struct {.idx = MIndex})
+.Segment = (#Struct {.idx = WireIndex})
+.FS      = Segment
 
 /// PickTask is the input to the want.pick operator: the FS to pick from
 /// and the path whose file (or directory subtree) becomes the new root. The
@@ -74,36 +79,34 @@ mkPickTask = \(root: FS, path: String) PickTask {
     (#unwrapAnyValue FS ((ns.get ctx "input") 1))
 }
 
-/// Ent is one entry of a tree under construction: a name and the
-/// single-file FS placed at it. The field order mirrors the want.tree op's
-/// TreeEnt wire shape.
-.Ent = (#Struct {
+/// PlaceEnt is one entry of a placement: a name and the single-file FS
+/// mounted at it. The field order mirrors the want.place op's PlaceEnt wire
+/// shape.
+.PlaceEnt = (#Struct {
     .name = String
     .file = FS
 })
 
-/// ent constructs one tree entry: the file FS lands at `name`.
-.ent = \(name: String, file: FS) Ent {
+/// ent constructs one placement entry: the file FS lands at `name`.
+.ent = \(name: String, file: FS) PlaceEnt {
     {.name = name .file = file}
 }
 
-/// TreeSpec is the input to the want.tree operator: the entries to
-/// assemble, in order. The name avoids download.sp's TreeTask (the
-/// download.tree operator's task shape). The field order mirrors the wire
-/// TreeTask.
-TreeSpec = (#Struct {.ents = (#List Ent)})
+/// PlaceTask is the input to the want.place operator: the entries to mount,
+/// in order. The field order mirrors the wire PlaceTask.
+.PlaceTask = (#Struct {.ents = (#List PlaceEnt)})
 
-/// mkTreeSpec builds a tree spec from its entries.
-mkTreeSpec = \(ents: (#List Ent)) TreeSpec {
+/// mkPlaceTask builds a place task from its entries.
+mkPlaceTask = \(ents: (#List PlaceEnt)) PlaceTask {
     {.ents = ents}
 }
 
-/// tree assembles named single-file filesystems into one tree through the
-/// host want.tree op: each entry's file becomes a file at its name, in
-/// entry order.
-.tree = \(jc: JobCtx, ents: (#List Ent)) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "want.tree"
-        (#anyValue (mkTreeSpec ents)))))
+/// place mounts named single-file filesystems at their names through the host
+/// want.place op: each entry's file becomes a file at its name. Mounting a
+/// file adds the name to its index prefix, so no file data is copied.
+.place = \(jc: JobCtx, ents: (#List PlaceEnt)) FS {
+    (#unwrapAnyValue FS (await jc (spawn jc "want.place"
+        (#anyValue (mkPlaceTask ents)))))
 }
 
 /// LsTask is the input to the want.ls operator: the FS to list and the

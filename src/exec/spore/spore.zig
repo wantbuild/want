@@ -14,7 +14,7 @@ const mvm = @import("../mvm/mvm.zig");
 /// implicitly by the Builder, so it need not be listed.
 pub const Source = struct {
     prefix: []const u8,
-    root: wantfs.Root,
+    root: wantfs.Segment,
 };
 
 /// emptyNS returns an empty build-context namespace, for callers that need a
@@ -1320,8 +1320,8 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
     // Materialize the spore standard library (including each package's
     // _test.sp) into a root and treat it as the sole source, so
     // spore.run_all_tests walks the stdlib's modules.
-    const stdlib_root = try materializeStdlibRoot(alloc, io, rw.wo(), spore.StdLib.data);
-    const task = RunAllTestsTask{ .srcs = &.{.{ .prefix = "", .root = stdlib_root }}, .path = "" };
+    const stdlib_seg = try materializeStdlibSegment(alloc, io, rw.wo(), spore.StdLib.data);
+    const task = RunAllTestsTask{ .srcs = &.{.{ .prefix = "", .root = stdlib_seg }}, .path = "" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_ALL_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunAllTestsTask, io, rw.wo(), task),
@@ -1355,10 +1355,10 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
     for (saw) |s_| try std.testing.expect(s_);
 }
 
-/// materializeStdlibRoot parses an embedded `path -> contents` JSON map of .sp
-/// files (the spore stdlib) and writes them into a wantfs.Root, so the tree can
+/// materializeStdlibSegment parses an embedded `path -> contents` JSON map of .sp
+/// files (the spore stdlib) and writes them into a wantfs.Segment, so the tree can
 /// be walked as a source.
-fn materializeStdlibRoot(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, data: []const u8) !wantfs.Root {
+fn materializeStdlibSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, data: []const u8) !wantfs.Segment {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
     defer parsed.deinit();
     const obj = switch (parsed.value) {

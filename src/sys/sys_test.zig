@@ -11,7 +11,7 @@ const exec_root = @import("../exec/root.zig");
 /// importTmpFile imports the file `sub_path` within `dir` into the store.
 /// wantfs.importPath requires an absolute host path, so the sub_path is
 /// resolved first.
-fn importTmpFile(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir, sub_path: []const u8) !wantfs.Root {
+fn importTmpFile(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir, sub_path: []const u8) !wantfs.Segment {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try dir.realPathFile(io, sub_path, &buf);
     return wantfs.importPath(io, alloc, wo, buf[0..n]);
@@ -134,7 +134,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
 
-    const init_root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
     // Build a snapshot root containing a single file.
     const io = std.testing.io;
@@ -149,7 +149,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     };
 
     const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = init_root },
+        .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "check", "/ci/file.txt", "snapshot-ok\n" },
         .env = &.{},
         .wd = "",
@@ -205,14 +205,14 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
 
-    const init_root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
     var mounts = [_]linux.CSpawnTask.Mount{
         .{ .dst = "/out", .src = .output },
     };
 
     const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = init_root },
+        .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "/out/foo.txt" },
         .env = &.{},
         .wd = "",
@@ -268,7 +268,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
 
-    const init_root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
     const stdin_port = try system.add_port(.{ .stdin = std.Io.File.stdin() });
     const stdout_port = try system.add_port(.{ .stdout = std.Io.File.stdout() });
@@ -278,7 +278,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     };
 
     const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = init_root },
+        .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "/dev/out.txt" },
         .env = &.{},
         .wd = "",
@@ -441,7 +441,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
-    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     // A host listener on loopback. The container reaches it at the interface
     // peer (10.0.2.2), which the proxy rewrites to 127.0.0.1.
@@ -474,7 +474,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     const port_str = try std.fmt.bufPrint(&port_buf, "{d}", .{port});
 
     const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = init_root },
+        .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "connect", "10.0.2.2", port_str, "/out/recv.txt" },
         .env = &.{},
         .wd = "",
@@ -531,7 +531,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
-    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     var log_file = try tmp.dir.createFile(io, "net.log", .{});
     defer log_file.close(io);
@@ -542,7 +542,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     };
 
     const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = init_root },
+        .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "udp", "10.0.2.2", "53" },
         .env = &.{},
         .wd = "",
@@ -596,12 +596,12 @@ test "linux.cspawn wires no network unless --net is set" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
-    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     // No net sink and no requested network: the executor must not attach
     // an interface, so tun0 is absent from the container netns.
     const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = init_root },
+        .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "noiface", "tun0" },
         .env = &.{},
         .wd = "",
@@ -647,7 +647,7 @@ test "linux.cspawn names the tun interface from the task" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
-    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     const cap = try system.add_port(.{ .internet = {} });
     var networks = [_]linux.CSpawnTask.NetworkConfig{
@@ -655,7 +655,7 @@ test "linux.cspawn names the tun interface from the task" {
     };
 
     const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = init_root },
+        .init = .{ .memfd = init_seg },
         .args = &.{ "payload", "iface", "net0" },
         .env = &.{},
         .wd = "",
@@ -698,14 +698,14 @@ test "linux.cspawn loopback needs no port but must be named lo" {
     const wo = rw.wo();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
-    const init_root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+    const init_seg = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
 
     const runCase = struct {
         fn go(
             sys_: *System,
             ro: stores.RO,
             wo_: stores.WO,
-            init: wantfs.Root,
+            init: wantfs.Segment,
             name: []const u8,
         ) !@import("job.zig").Result {
             var networks = [_]linux.CSpawnTask.NetworkConfig{
@@ -731,7 +731,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
     };
 
     // "lo" brings loopback up and the payload observes it.
-    const ok_res = try runCase.go(&system, rw.ro(), wo, init_root, "lo");
+    const ok_res = try runCase.go(&system, rw.ro(), wo, init_seg, "lo");
     const ok_val = switch (ok_res) {
         .ok => |v| v,
         .err => return error.Unexpected,
@@ -741,6 +741,6 @@ test "linux.cspawn loopback needs no port but must be named lo" {
     try std.testing.expectEqual(@as(u8, 0), ok_result.exit_code);
 
     // Any other name is rejected.
-    const bad_res = try runCase.go(&system, rw.ro(), wo, init_root, "eth0");
+    const bad_res = try runCase.go(&system, rw.ro(), wo, init_seg, "eth0");
     try std.testing.expect(bad_res == .err);
 }

@@ -132,11 +132,11 @@ pub const Pipeline = struct {
             last_gen = snap.gen;
 
             const op = zigcelium.marshal([]const u8, self.system.io, snap.wo(), "wasm.run") catch continue;
-            const root = snap.root();
-            const root_val = zigcelium.makeAnyValue(wantfs.Root, self.system.io, snap.wo(), root) catch continue;
+            const seg = snap.segment();
+            const seg_val = zigcelium.makeAnyValue(wantfs.Segment, self.system.io, snap.wo(), seg) catch continue;
             const exec_task = wasm.Task{
                 .wasm_binary = want_init,
-                .input = root_val,
+                .input = seg_val,
             };
             const input = exec_task.toAnyValue(self.system.io, snap.wo()) catch continue;
 

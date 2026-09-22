@@ -56,12 +56,12 @@ test "oci image task round-trips" {
     try std.testing.expectEqual(@as(stores.CID, 42), got.hash);
 }
 
-// checkedProcReturningRoot builds a Proc[myccanon.NS, wantfs.MRoot] whose
-// program ignores its input and returns `root` as its embedded data. It is
+// checkedProcReturningSegment builds a Proc[myccanon.NS, wantfs.MSegment] whose
+// program ignores its input and returns `seg` as its embedded data. It is
 // the hermetic stand-in for a spore callback: the VM's data node returns the
-// prog's data AnyValue, so the callback's result is the wrapped Root.
-fn checkedProcReturningRoot(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, root: wantfs.Root) !myc.Proc(myccanon.NS, wantfs.MRoot) {
-    const data = try zmyc.makeAnyValue(wantfs.Root, io, wo, root);
+// prog's data AnyValue, so the callback's result is the wrapped Segment.
+fn checkedProcReturningSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, seg: wantfs.Segment) !myc.Proc(myccanon.NS, wantfs.MSegment) {
+    const data = try zmyc.makeAnyValue(wantfs.Segment, io, wo, seg);
     var builder = myc.Builder.init(alloc);
     defer builder.deinit();
     _ = try builder.data();
@@ -84,7 +84,7 @@ test "checked task round-trips" {
     try w.putFile(io, "hello.txt", 0o100644, "hi");
     const root = try w.flush(io);
 
-    const fs = try checkedProcReturningRoot(alloc, io, store.wo(), root);
+    const fs = try checkedProcReturningSegment(alloc, io, store.wo(), root);
     const checked = download.CheckedTask{ .fs = fs, .hash = @as(stores.CID, 12345) };
 
     const av = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, store.wo(), checked);
@@ -110,9 +110,9 @@ test "download.checked injects internet and verifies the callback FS" {
     const root = try w.flush(io);
 
     // The expected hash is the fingerprint of the same AnyValue the op will
-    // test: the callback returns the Root wrapped by makeAnyValue.
-    const expected = (try zmyc.makeAnyValue(wantfs.Root, io, rw.wo(), root)).fingerprint();
-    const fs = try checkedProcReturningRoot(alloc, io, rw.wo(), root);
+    // test: the callback returns the Segment wrapped by makeAnyValue.
+    const expected = (try zmyc.makeAnyValue(wantfs.Segment, io, rw.wo(), root)).fingerprint();
+    const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
     const checked = download.CheckedTask{ .fs = fs, .hash = expected };
 
     const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "download.checked");
@@ -126,7 +126,7 @@ test "download.checked injects internet and verifies the callback FS" {
         .err => return error.Unexpected,
     };
 
-    const got_root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, io, alloc, rw.ro(), got);
+    const got_root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
     try std.testing.expectEqual(root.idx.entries.ref.cid, got_root.idx.entries.ref.cid);
 }
 
@@ -146,8 +146,8 @@ test "download.checked rejects a callback FS that does not match the hash" {
     try w.putFile(io, "hello.txt", 0o100644, "hi");
     const root = try w.flush(io);
 
-    const expected = (try zmyc.makeAnyValue(wantfs.Root, io, rw.wo(), root)).fingerprint();
-    const fs = try checkedProcReturningRoot(alloc, io, rw.wo(), root);
+    const expected = (try zmyc.makeAnyValue(wantfs.Segment, io, rw.wo(), root)).fingerprint();
+    const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
     // Deliberately wrong: flip a bit in the expected fingerprint.
     const checked = download.CheckedTask{ .fs = fs, .hash = expected ^ 1 };
 
@@ -317,7 +317,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         .err => return error.Unexpected,
     };
 
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
     const content = try wantfs.readFileAlloc(std.testing.io, std.testing.allocator, rw.ro(), root, "");
     defer std.testing.allocator.free(content);
 
@@ -403,7 +403,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .err => return error.Unexpected,
         };
 
-        const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+        const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
 
         // The archive must have been expanded into a multi-file tree, not a
         // single flat blob.
@@ -453,7 +453,7 @@ test "download.oci_image pulls a container image from a mock registry" {
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
 
     // The pull must have produced a valid OCI image layout.
     var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), root);
@@ -519,20 +519,20 @@ fn sha256(data: []const u8) [32]u8 {
     return digest;
 }
 
-// TestFile is one regular file read out of a wantfs Root: its path and owned
+// TestFile is one regular file read out of a wantfs Segment: its path and owned
 // content bytes.
 const TestFile = struct {
     path: []u8,
     data: std.array_list.Managed(u8),
 };
 
-// collectTree reads every file in `root` out of the store as owned
-// path/content pairs, in the root's path order.
-fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wantfs.Root) !std.array_list.Managed(TestFile) {
+// collectTree reads every file in `seg` out of the store as owned
+// path/content pairs, in the segment's path order.
+fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, seg: wantfs.Segment) !std.array_list.Managed(TestFile) {
     var files = std.array_list.Managed(TestFile).init(allocator);
     errdefer freeFiles(&files);
 
-    var it = try wantfs.Iter.init(io, allocator, ro, root, .{});
+    var it = try wantfs.Iter.init(io, allocator, ro, seg, .{});
     defer it.deinit();
 
     var cur: ?*TestFile = null;

@@ -2,6 +2,7 @@ const std = @import("std");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zmyc = @import("zigcelium");
+const Span = @import("span.zig").Span;
 
 // MAX_PATH_LEN
 pub const MAX_PATH_LEN = 4096;
@@ -30,6 +31,25 @@ pub const Key = struct {
         const c2 = std.math.order(a.end_at, b.end_at);
         if (c2 != .eq) return c2;
         return .eq;
+    }
+
+    /// delta encodes this key relative to `prev`, so applying the result to
+    /// `prev` reconstructs this key. A path whose end_at drops below `prev`'s
+    /// begins a new end_at chain, encoded as END_AT_RESET.
+    pub fn delta(self: Key, prev: Key) WireKey {
+        std.debug.assert(self.path.len <= MAX_PATH_LEN);
+        std.debug.assert(prev.path.len <= MAX_PATH_LEN);
+        const common_len = commonPrefixLen(prev.path, self.path);
+        const end_at_delta: u32 = if (self.end_at < prev.end_at)
+            END_AT_RESET
+        else
+            @intCast(self.end_at - prev.end_at);
+        return .{
+            .append = self.path[common_len..],
+            .backup = @intCast(prev.path.len - common_len),
+            .padding = 0,
+            .end_at_delta = end_at_delta,
+        };
     }
 };
 
@@ -65,27 +85,7 @@ pub const Entry = struct {
     }
 
     pub fn to_wire(self: Entry, prev: Key) WireEntry {
-        std.debug.assert(self.key.path.len <= MAX_PATH_LEN);
-        std.debug.assert(prev.path.len <= MAX_PATH_LEN);
-
-        const common_len = commonPrefixLen(prev.path, self.key.path);
-
-        // end_at is cumulative within a single path. When a new path begins,
-        // end_at drops back to zero; encode that as a sentinel delta which
-        // from_wire decodes as a reset to zero.
-        const end_at_delta: u32 = if (self.key.end_at < prev.end_at)
-            END_AT_RESET
-        else
-            @intCast(self.key.end_at - prev.end_at);
-
-        return .{
-            .key = .{
-                .backup = @intCast(prev.path.len - common_len),
-                .append = self.key.path[common_len..],
-                .end_at_delta = end_at_delta,
-            },
-            .value = self.value,
-        };
+        return .{ .key = self.key.delta(prev), .value = self.value };
     }
 
     pub fn from_wire(alloc: std.mem.Allocator, prev: ?Key, went: WireEntry) !Entry {
@@ -160,14 +160,6 @@ pub const MEntry = zmyc.assertType(struct {
     value: Value,
 });
 
-// A Segment is a contiguous region of the filesystem.
-pub const Segment = struct {
-    first: Key,
-    entries: []const WireEntry,
-
-    MEntry: MEntry,
-};
-
 // FS is like a Segment except the first Key is always the root.
 pub const MemFS = struct {
     entries: []const Entry,
@@ -188,33 +180,224 @@ pub const MemFS = struct {
 
 pub const WireIndex = struct {
     entries: []const WireEntry,
-    // first is the key of the first entry.
+    // first is the full key of the first entry (backup 0, absolute end_at).
+    // The entries' deltas are rooted at it: entries[0] is a zero delta and
+    // each later entry is a delta from the previous one.
     first: WireKey,
+    // last is the delta key from first to the last entry's key.
+    last: WireKey,
 
-    item_count: u32,
-    byte_count: u32,
+    item_count: u64,
+    byte_count: u64,
 };
 
 pub const MIndex = zmyc.assertType(packed struct {
     entries: myc.List(zmyc.typeOfMarshal(MEntry)),
+    // first is the full key of the first entry (backup 0, absolute end_at).
+    // The entries' deltas are rooted at it: entries[0] is a zero delta and
+    // each later entry is a delta from the previous one.
     first: MKey,
-    item_count: u32,
-    byte_count: u32,
+    // last is the delta key from first to the last entry's key.
+    last: MKey,
+    item_count: u64,
+    byte_count: u64,
 });
 
-/// MRoot is the mycelium type for a Root: Root's marshaled form, used as the
-/// fs Proc's out type on the wire.
-pub const MRoot = zmyc.typeOfMarshal(Root);
+/// MSegment is the mycelium type for a Segment: its marshaled form, used as
+/// the fs Proc's out type on the wire.
+pub const MSegment = zmyc.typeOfMarshal(Segment);
 
 pub const FilterFn = fn (ent: Entry) bool;
 
-// Root is the root of the filesystem.
-pub const Root = packed struct {
+/// KeySpan is the key range that an index covers, ordered by Key.compare.
+pub const KeySpan = Span(Key, Key.compare);
+
+/// Placement is one mount for `Segment.place`: a name and the single-file
+/// Segment placed at it.
+pub const Placement = struct {
+    name: Path,
+    file: Segment,
+};
+
+// Root is the root of the filesystem: a Segment whose first key is always the
+// empty path.
+pub const Root = struct {
+    entries: myc.List(zmyc.typeOfMarshal(MEntry)),
+    item_count: u64,
+    byte_count: u64,
+
+    /// segment converts this root into a Segment for manipulation. A Root's
+    /// first key is empty by definition; its last key is not recorded here
+    /// yet, so it is left empty.
+    pub fn segment(r: Root, io: std.Io, wo: stores.WO) !Segment {
+        const empty = try zmyc.marshal([]const u8, io, wo, "");
+        const empty_key = MKey{ .append = empty, .backup = 0, .padding = 0, .end_at_delta = 0 };
+        return .{
+            .idx = .{
+                .entries = r.entries,
+                .first = empty_key,
+                .last = empty_key,
+                .item_count = r.item_count,
+                .byte_count = r.byte_count,
+            },
+        };
+    }
+};
+
+// A Segment is a contiguous region of the filesystem. Unlike a Root, its
+// first key is not constrained to the empty path: it may begin at any key.
+pub const Segment = packed struct {
     idx: MIndex,
 
-    /// filter applies a predicate over all the entries in the filesystem, producing a new Root in dst.
-    pub fn filter(root: Root, io: std.Io, alloc: std.mem.Allocator, s: stores.RW, pred: *const FilterFn) !Root {
-        var it = try Iter.init(io, alloc, s.ro(), root, .{});
+    // asRoot attempts to convert this segment into a root. Not every segment
+    // can be converted: the segment must start at the empty path.
+    pub fn asRoot(seg: Segment) !Root {
+        const f = seg.idx.first;
+        if (f.append.len != 0 or f.backup != 0 or f.end_at_delta != 0) return error.SegmentNotRoot;
+        return .{
+            .entries = seg.idx.entries,
+            .item_count = seg.idx.item_count,
+            .byte_count = seg.idx.byte_count,
+        };
+    }
+
+    pub fn first(seg: Segment) MKey {
+        return seg.idx.first;
+    }
+
+    /// span returns the key range this segment covers, from its first key
+    /// (`idx.first`, a full key) through the last key (`idx.first` with
+    /// `idx.last` applied as a delta). The two decoded paths are written into
+    /// `first_buf` and `last_buf`, which the caller owns; the returned span
+    /// borrows them.
+    pub fn span(seg: Segment, io: std.Io, ro: stores.RO, first_buf: []u8, last_buf: []u8) !KeySpan {
+        const first_mkey = seg.idx.first;
+        const last_mkey = seg.idx.last;
+
+        // first is a full key: its append is the entire path and its
+        // end_at_delta is the absolute end_at.
+        if (first_mkey.backup != 0) return error.InvalidWireBackup;
+        const first_len: usize = first_mkey.append.len;
+        if (first_len > first_buf.len) return error.PathTooLong;
+        const first_path = first_buf[0..first_len];
+        if (first_len > 0) {
+            const n: usize = try ro.get(io, first_mkey.append.ref.cid, first_path);
+            if (n != first_len) return error.InvalidLoadSize;
+        }
+        const first_end: u64 = if (first_mkey.end_at_delta == END_AT_RESET) 0 else first_mkey.end_at_delta;
+        const first_key = Key{ .path = first_path, .end_at = first_end };
+
+        // last is a delta from first.
+        const backup: usize = last_mkey.backup;
+        if (backup > first_len) return error.InvalidWireBackup;
+        const keep = first_len - backup;
+        const append_len: usize = last_mkey.append.len;
+        const last_len = keep + append_len;
+        if (last_len > last_buf.len) return error.PathTooLong;
+        const last_path = last_buf[0..last_len];
+        @memcpy(last_path[0..keep], first_path[0..keep]);
+        if (append_len > 0) {
+            const n: usize = try ro.get(io, last_mkey.append.ref.cid, last_path[keep..last_len]);
+            if (n != append_len) return error.InvalidLoadSize;
+        }
+        const last_end: u64 = if (last_mkey.end_at_delta == END_AT_RESET)
+            0
+        else
+            first_end + @as(u64, last_mkey.end_at_delta);
+        const last_key = Key{ .path = last_path, .end_at = last_end };
+
+        return .{
+            .beg = .{ .include = first_key },
+            .end = .{ .include = last_key },
+        };
+    }
+
+    /// addPrefix prepends `prefix` to every path in the segment, in O(1) time
+    /// in the number of entries: only `first` changes. The deltas between
+    /// consecutive entries are unchanged because every path grows by the same
+    /// prefix, so the common prefixes, backups, and append suffixes all stay
+    /// the same; `last`, the counts, and `entries` are carried over verbatim.
+    pub fn addPrefix(seg: Segment, io: std.Io, ro: stores.RO, wo: stores.WO, prefix: Path) !Segment {
+        const first_mkey = seg.idx.first;
+        if (first_mkey.backup != 0) return error.InvalidWireBackup;
+        const first_len: usize = first_mkey.append.len;
+        if (first_len > MAX_PATH_LEN) return error.PathTooLong;
+
+        var first_buf: [MAX_PATH_LEN]u8 = undefined;
+        if (first_len > 0) {
+            const n: usize = try ro.get(io, first_mkey.append.ref.cid, first_buf[0..first_len]);
+            if (n != first_len) return error.InvalidLoadSize;
+        }
+
+        const new_len = prefix.len + first_len;
+        if (new_len > MAX_PATH_LEN) return error.PathTooLong;
+        var new_buf: [MAX_PATH_LEN]u8 = undefined;
+        @memcpy(new_buf[0..prefix.len], prefix);
+        @memcpy(new_buf[prefix.len..new_len], first_buf[0..first_len]);
+
+        const append = try zmyc.marshal([]const u8, io, wo, new_buf[0..new_len]);
+        return .{
+            .idx = .{
+                .entries = seg.idx.entries,
+                .first = .{ .append = append, .backup = 0, .padding = 0, .end_at_delta = first_mkey.end_at_delta },
+                .last = seg.idx.last,
+                .item_count = seg.idx.item_count,
+                .byte_count = seg.idx.byte_count,
+            },
+        };
+    }
+
+    /// removePrefix strips `prefix` from every path in the segment, in O(1)
+    /// time in the number of entries: only `first` changes. The prefix must be
+    /// present on every path. Entries are sorted, so their paths form a
+    /// contiguous byte range; it therefore suffices to check that both the
+    /// first key and the last key begin with `prefix`. `last`, the counts, and
+    /// `entries` are carried over verbatim.
+    pub fn removePrefix(seg: Segment, io: std.Io, ro: stores.RO, wo: stores.WO, prefix: Path) !Segment {
+        const first_mkey = seg.idx.first;
+        if (first_mkey.backup != 0) return error.InvalidWireBackup;
+        const first_len: usize = first_mkey.append.len;
+        if (first_len > MAX_PATH_LEN) return error.PathTooLong;
+
+        var first_buf: [MAX_PATH_LEN]u8 = undefined;
+        if (first_len > 0) {
+            const n: usize = try ro.get(io, first_mkey.append.ref.cid, first_buf[0..first_len]);
+            if (n != first_len) return error.InvalidLoadSize;
+        }
+        if (!std.mem.startsWith(u8, first_buf[0..first_len], prefix)) return error.PrefixNotFound;
+
+        // Decode the last key and confirm it also carries the prefix. With
+        // first and last both prefixed, every entry between them is too.
+        const last_mkey = seg.idx.last;
+        const backup: usize = last_mkey.backup;
+        if (backup > first_len) return error.InvalidWireBackup;
+        const keep = first_len - backup;
+        const append_len: usize = last_mkey.append.len;
+        const last_len = keep + append_len;
+        if (last_len > MAX_PATH_LEN) return error.PathTooLong;
+        var last_buf: [MAX_PATH_LEN]u8 = undefined;
+        @memcpy(last_buf[0..keep], first_buf[0..keep]);
+        if (append_len > 0) {
+            const n: usize = try ro.get(io, last_mkey.append.ref.cid, last_buf[keep..last_len]);
+            if (n != append_len) return error.InvalidLoadSize;
+        }
+        if (!std.mem.startsWith(u8, last_buf[0..last_len], prefix)) return error.PrefixNotFound;
+
+        const append = try zmyc.marshal([]const u8, io, wo, first_buf[prefix.len..first_len]);
+        return .{
+            .idx = .{
+                .entries = seg.idx.entries,
+                .first = .{ .append = append, .backup = 0, .padding = 0, .end_at_delta = first_mkey.end_at_delta },
+                .last = seg.idx.last,
+                .item_count = seg.idx.item_count,
+                .byte_count = seg.idx.byte_count,
+            },
+        };
+    }
+
+    /// filter applies a predicate over all the entries in the segment, producing a new Segment in dst.
+    pub fn filter(seg: Segment, io: std.Io, alloc: std.mem.Allocator, s: stores.RW, pred: *const FilterFn) !Segment {
+        var it = try Iter.init(io, alloc, s.ro(), seg, .{});
         defer it.deinit();
         var w = Writer.init(alloc, s.wo());
         defer w.deinit();
@@ -225,8 +408,13 @@ pub const Root = packed struct {
         return w.flush(io);
     }
 
-    /// pick re-roots the subtree at `path` within `root`, producing a new
-    /// Root that manipulates only the root metadata of the source tree.
+    /// pick re-roots the subtree at `path` within `seg`, producing a new
+    /// Segment that manipulates only the root metadata of the source tree.
+    ///
+    /// When the whole segment lies under `path/` — the re-root-a-distribution
+    /// case — this is a pure prefix removal, done in O(1): only `first`
+    /// changes. Otherwise the subtree is a contiguous run of the entries and
+    /// the run is extracted and re-encoded:
     ///
     /// The delta encoding makes this cheap: the subtree occupies a contiguous
     /// run [k, m) of the source's entries, and within a run every entry's delta
@@ -244,24 +432,52 @@ pub const Root = packed struct {
     /// reference — content-addressed, already in the store, nothing re-read or
     /// re-posted. The scan to locate the run walks the delta chain (one small
     /// blob read per entry into reused buffers, no allocations).
-    pub fn pick(root: Root, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, path: []const u8) !Root {
-        const target = std.mem.trimStart(u8, path, "/");
+    pub fn pick(seg: Segment, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, path: []const u8) !Segment {
+        const target = std.mem.trim(u8, path, "/");
         if (target.len == 0) {
             // Picking the root: the tree already is the result.
-            return root;
+            return seg;
+        }
+
+        // O(1) fast path: when every entry lies under `target/`, the whole
+        // segment is the subtree, so re-rooting is a pure prefix removal.
+        // removePrefix already verifies coverage against the index's first and
+        // last keys (two small blob reads) and strips only `first`, so a
+        // covering pick touches no entries.
+        if (target.len + 1 <= MAX_PATH_LEN) {
+            var prefix_buf: [MAX_PATH_LEN]u8 = undefined;
+            const subtree_prefix = prefix_buf[0 .. target.len + 1];
+            @memcpy(subtree_prefix[0..target.len], target);
+            subtree_prefix[target.len] = '/';
+            const stripped = seg.removePrefix(io, ro, wo, subtree_prefix) catch |err| switch (err) {
+                // Not a whole-segment prefix (the subtree is partial, or the
+                // target has its own entry): fall through to the range scan.
+                error.PrefixNotFound => null,
+                else => return err,
+            };
+            if (stripped) |s| return s;
         }
 
         // Decode the wire entries once. The append deltas stay as store refs —
         // no blob reads happen here.
-        const mentries = try zmyc.unmarshal([]MEntry, alloc, io, ro, root.idx.entries);
+        const mentries = try zmyc.unmarshal([]MEntry, alloc, io, ro, seg.idx.entries);
         defer alloc.free(mentries);
 
         // Scan for the subtree run [k, m). Paths are decoded with reused
-        // buffers; the only per-entry cost is fetching the append blob.
+        // buffers; the only per-entry cost is fetching the append blob. The
+        // running key is seeded from the index's full first key, since the
+        // entries' deltas are rooted at it.
+        const first_key = seg.idx.first;
+        if (first_key.backup != 0) return error.InvalidWireBackup;
         var bufs: [2][MAX_PATH_LEN]u8 = undefined;
         var append_buf: [MAX_PATH_LEN]u8 = undefined;
         var cur: usize = 0;
-        var prev_len: usize = 0;
+        var prev_len: usize = first_key.append.len;
+        if (prev_len > MAX_PATH_LEN) return error.PathTooLong;
+        if (prev_len > 0) {
+            const n: usize = try ro.get(io, first_key.append.ref.cid, bufs[0][0..prev_len]);
+            if (n != prev_len) return error.InvalidLoadSize;
+        }
 
         var k: ?usize = null;
         var m: usize = mentries.len;
@@ -274,10 +490,14 @@ pub const Root = packed struct {
         var first_is_target = false;
         var second_stripped: []const u8 = "";
         var first_stripped: []const u8 = "";
+        // The stripped path of the last entry in the run, used to build the
+        // index's `last` delta key.
+        var last_stripped: []const u8 = "";
 
         defer {
             if (second_stripped.len > 0) alloc.free(second_stripped);
             if (first_stripped.len > 0) alloc.free(first_stripped);
+            if (last_stripped.len > 0) alloc.free(last_stripped);
         }
 
         for (mentries, 0..) |me, i| {
@@ -313,6 +533,7 @@ pub const Root = packed struct {
                     // otherwise.
                     const stripped = if (first_is_target) "" else p[target.len + 1 ..];
                     first_stripped = try alloc.dupe(u8, stripped);
+                    last_stripped = try alloc.dupe(u8, stripped);
                 } else if (std.mem.order(u8, p, target) == .gt) {
                     // Sorted entries: past the target and not inside it — the
                     // subtree does not exist in this tree.
@@ -329,6 +550,14 @@ pub const Root = packed struct {
             if (!in_subtree) {
                 m = i;
                 break;
+            }
+
+            // This entry is inside the run and past its first entry: record
+            // its stripped path as the run's last key so far.
+            {
+                const stripped = if (p.len > target.len) p[target.len + 1 ..] else "";
+                if (last_stripped.len > 0) alloc.free(last_stripped);
+                last_stripped = try alloc.dupe(u8, stripped);
             }
 
             // Save the entry after the subtree root: its delta must be
@@ -349,9 +578,12 @@ pub const Root = packed struct {
         const new_entries = try alloc.alloc(MEntry, count);
         defer alloc.free(new_entries);
 
-        const first_str = try zmyc.marshal([]const u8, io, wo, first_stripped);
+        // The run's first entry is a zero delta rooted at the index's first
+        // key, which becomes the stripped path with end_at 0. Its value still
+        // comes from the source entry.
+        const empty_str = try zmyc.marshal([]const u8, io, wo, "");
         new_entries[0] = .{
-            .key = .{ .append = first_str, .backup = 0, .padding = 0, .end_at_delta = END_AT_RESET },
+            .key = .{ .append = empty_str, .backup = 0, .padding = 0, .end_at_delta = 0 },
             .value = mentries[start].value,
         };
         if (count > 1 and first_is_target) {
@@ -366,65 +598,149 @@ pub const Root = packed struct {
         }
 
         const entries_list = try zmyc.marshal([]MEntry, io, wo, new_entries);
+        // The index's first key is the stripped first path with end_at 0.
         const first_mkey = MKey{
-            .append = try zmyc.marshal([]const u8, io, wo, ""),
+            .append = try zmyc.marshal([]const u8, io, wo, first_stripped),
             .backup = 0,
             .padding = 0,
             .end_at_delta = 0,
         };
 
-        return Root{
+        // Replay the new entries' end_at chain (rooted at the first key's
+        // end_at 0) to get the last key's end_at, then encode the last key as
+        // a delta from the first.
+        var last_end_at: u64 = 0;
+        for (new_entries) |ne| {
+            last_end_at = if (ne.key.end_at_delta == END_AT_RESET)
+                0
+            else
+                last_end_at + @as(u64, ne.key.end_at_delta);
+        }
+        const last_wire = (Key{ .path = last_stripped, .end_at = last_end_at }).delta(.{ .path = first_stripped, .end_at = 0 });
+        const last_mkey = MKey{
+            .append = try zmyc.marshal([]const u8, io, wo, last_wire.append),
+            .backup = last_wire.backup,
+            .padding = 0,
+            .end_at_delta = last_wire.end_at_delta,
+        };
+
+        return Segment{
             .idx = .{
                 .entries = entries_list,
                 .first = first_mkey,
+                .last = last_mkey,
                 .item_count = @intCast(count),
-                .byte_count = @intCast(byte_count),
+                .byte_count = byte_count,
+            },
+        };
+    }
+
+    /// place mounts each placement's single-file `file` at its `name` and
+    /// merges them into one Segment, in name order. Placing one file is just a
+    /// prefix addition on that file (O(1), sharing its entries and extent
+    /// references); placing several re-bases only each file's first key on the
+    /// previous file's last key and copies the rest of the entries verbatim, so
+    /// no file data and no per-entry append blobs are read or re-posted. The
+    /// fast-path/merge decision lives here rather than in each caller.
+    pub fn place(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, placements: []const Placement) !Segment {
+        const sorted = try alloc.dupe(Placement, placements);
+        defer alloc.free(sorted);
+        std.mem.sort(Placement, sorted, {}, lessPlacement);
+
+        // The common case: one file is just its own prefix addition.
+        if (sorted.len == 1) {
+            const p = sorted[0];
+            return p.file.addPrefix(io, ro, wo, p.name);
+        }
+
+        var out: std.ArrayList(MEntry) = .empty;
+        defer out.deinit(alloc);
+
+        var first_key = Key{ .path = "", .end_at = 0 };
+        var first_mkey = try emptyMKey(io, wo);
+        var prev_key = Key{ .path = "", .end_at = 0 };
+        var have = false;
+        var byte_count: u64 = 0;
+
+        for (sorted) |p| {
+            const placed = try p.file.addPrefix(io, ro, wo, p.name);
+            byte_count += placed.idx.byte_count;
+
+            const mentries = try zmyc.unmarshal([]MEntry, alloc, io, ro, placed.idx.entries);
+            defer alloc.free(mentries);
+            if (mentries.len == 0) continue;
+
+            const first_end: u64 = if (placed.idx.first.end_at_delta == END_AT_RESET)
+                0
+            else
+                placed.idx.first.end_at_delta;
+            const name_key = Key{ .path = p.name, .end_at = first_end };
+
+            // Replay the file's end_at chain to its last key.
+            var end_at = first_end;
+            for (mentries) |me| {
+                end_at = if (me.key.end_at_delta == END_AT_RESET)
+                    0
+                else
+                    end_at + @as(u64, me.key.end_at_delta);
+            }
+            const last_key = Key{ .path = p.name, .end_at = end_at };
+
+            var e0 = mentries[0];
+            if (have) {
+                // Re-base this file's first entry on the previous file's last
+                // key; its later entries stay relative to it.
+                e0.key = try mkeyOf(name_key.delta(prev_key), io, wo);
+            } else {
+                // First file: its own full key, already encoded by addPrefix.
+                first_mkey = placed.idx.first;
+                first_key = name_key;
+                have = true;
+            }
+            try out.append(alloc, e0);
+            try out.appendSlice(alloc, mentries[1..]);
+            prev_key = last_key;
+        }
+
+        const entries_list = try zmyc.marshal([]MEntry, io, wo, out.items);
+        var last_mkey = try emptyMKey(io, wo);
+        if (have) last_mkey = try mkeyOf(prev_key.delta(first_key), io, wo);
+
+        return Segment{
+            .idx = .{
+                .entries = entries_list,
+                .first = first_mkey,
+                .last = last_mkey,
+                .item_count = out.items.len,
+                .byte_count = byte_count,
             },
         };
     }
 };
 
-// rootFromEntries encodes `entries` into wire format and returns a Root which
-// references them in the store.
-pub fn rootFromEntries(io: std.Io, dst: stores.WO, entries: *const std.ArrayList(Entry), byte_count: u64) !Root {
-    // Convert entries to wire format, posting each key's append bytes to the
-    // store so the MEntry keys reference them (the same shape Writer.push
-    // produces).
-    var mentries = std.ArrayList(MEntry).empty;
-    defer mentries.deinit(std.heap.page_allocator);
+/// lessPlacement orders placements by name, the byte order the merged entries
+/// require after each file is mounted at its name.
+fn lessPlacement(_: void, a: Placement, b: Placement) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
+}
 
-    var prev = Key{ .path = "", .end_at = 0 };
-    for (entries.items) |entry| {
-        const went = entry.to_wire(prev);
-        const append = try zmyc.marshal([]const u8, io, dst, went.key.append);
-        try mentries.append(std.heap.page_allocator, .{
-            .key = .{
-                .append = append,
-                .backup = went.key.backup,
-                .padding = went.key.padding,
-                .end_at_delta = went.key.end_at_delta,
-            },
-            .value = entry.value,
-        });
-        prev = entry.key;
-    }
-
-    const entries_list = try zmyc.marshal([]MEntry, io, dst, mentries.items);
-
-    const first_mkey = MKey{
-        .append = try zmyc.marshal([]const u8, io, dst, ""),
+/// emptyMKey is the wire key of an empty path, for an index with no entries.
+fn emptyMKey(io: std.Io, wo: stores.WO) !MKey {
+    return .{
+        .append = try zmyc.marshal([]const u8, io, wo, ""),
         .backup = 0,
         .padding = 0,
         .end_at_delta = 0,
     };
+}
 
-    return Root{
-        .idx = .{
-            .entries = entries_list,
-            .first = first_mkey,
-            .item_count = @intCast(entries.items.len),
-            .byte_count = @intCast(byte_count),
-        },
+/// mkeyOf posts a wire key's append bytes and returns its stored form.
+fn mkeyOf(d: WireKey, io: std.Io, wo: stores.WO) !MKey {
+    return .{
+        .append = try zmyc.marshal([]const u8, io, wo, d.append),
+        .backup = d.backup,
+        .padding = 0,
+        .end_at_delta = d.end_at_delta,
     };
 }
 
@@ -436,8 +752,8 @@ const FileAgg = struct {
     extents: std.ArrayList(Extent) = .empty,
     size: usize = 0,
 
-    pub fn init(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: Root, path: []const u8) !FileAgg {
-        var it = try Iter.init(io, alloc, ro, root, Iter.PathSpan.unit(path));
+    pub fn init(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Segment, path: []const u8) !FileAgg {
+        var it = try Iter.init(io, alloc, ro, seg, Iter.PathSpan.unit(path));
         defer it.deinit();
 
         const firstEntry = try it.next(io);
@@ -472,10 +788,10 @@ const FileAgg = struct {
 /// slice.
 /// In general, the keyspace under path must contain 1 Info entry for a file, and
 /// some number of extents, which make up the file.
-/// For a file at the root: the Root must have been created by importPath (flat, depth 0).
-/// TODO: move this to a method on Root.
-pub fn readFileAlloc(io: std.Io, a: std.mem.Allocator, ro: stores.RO, root: Root, path: []const u8) ![]u8 {
-    var fileAgg = try FileAgg.init(io, a, ro, root, path);
+/// For a file at the segment root: the Segment must have been created by importPath (flat, depth 0).
+/// TODO: move this to a method on Segment.
+pub fn readFileAlloc(io: std.Io, a: std.mem.Allocator, ro: stores.RO, seg: Segment, path: []const u8) ![]u8 {
+    var fileAgg = try FileAgg.init(io, a, ro, seg, path);
     defer fileAgg.deinit(a);
 
     // Read extent data.
@@ -496,7 +812,7 @@ pub fn postBytes(io: std.Io, w: stores.WO, data: []const u8) !stores.CID {
 }
 
 /// Writer accumulates a filesystem tree as a sequence of entries and produces
-/// a Root on flush. Files are added one at a time via `startFile` (which posts
+/// a Segment on flush. Files are added one at a time via `startFile` (which posts
 /// the file's info entry) followed by zero or more `appendData` calls (which
 /// post extents referencing the file's content). File content is posted to the
 /// store as it is appended, so only entry metadata is buffered in memory.
@@ -523,9 +839,9 @@ pub const materialize = porting.materialize;
 /// directory tree.
 pub const Importer = porting.Importer;
 
-/// filter applies a predicate over all the entries in the filesystem, producing a new Root in dst.
-pub fn filter(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, root: Root, pred: *const FilterFn) !Root {
-    var it = try Iter.init(io, alloc, s.ro(), root, .{});
+/// filter applies a predicate over all the entries in the segment, producing a new Segment in dst.
+pub fn filter(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: Segment, pred: *const FilterFn) !Segment {
+    var it = try Iter.init(io, alloc, s.ro(), seg, .{});
     defer it.deinit();
     var w = Writer.init(alloc, s.wo());
     defer w.deinit();

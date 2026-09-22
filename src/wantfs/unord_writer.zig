@@ -7,7 +7,7 @@ const wantfs = @import("wantfs.zig");
 const ordered = @import("ordered");
 
 const Entry = wantfs.Entry;
-const Root = wantfs.Root;
+const Segment = wantfs.Segment;
 
 const This = @This();
 
@@ -101,8 +101,8 @@ pub fn appendData(self: *This, io: std.Io, data: []const u8) !void {
 }
 
 /// flush encodes the buffered entries in strictly increasing key order and
-/// produces a Root referencing them.
-pub fn flush(self: *This, io: std.Io) !Root {
+/// produces a Segment referencing them.
+pub fn flush(self: *This, io: std.Io) !Segment {
     var w = wantfs.Writer.init(self.allocator, self.dst);
     defer w.deinit();
     var it = try self.map.iterator();

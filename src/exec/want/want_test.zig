@@ -9,9 +9,10 @@ const want_exec = @import("want.zig");
 
 test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_PICK, want_exec.Executor.op_names[0]);
-    try std.testing.expectEqualStrings(want_exec.OP_PLAN, want_exec.Executor.op_names[1]);
-    try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[2]);
-    try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[3]);
+    try std.testing.expectEqualStrings(want_exec.OP_PLACE, want_exec.Executor.op_names[1]);
+    try std.testing.expectEqualStrings(want_exec.OP_PLAN, want_exec.Executor.op_names[2]);
+    try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[3]);
+    try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[4]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -21,7 +22,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 4), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 5), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -45,8 +46,8 @@ test "pick task round-trips" {
 }
 
 // buildTree writes a small tree into `wo`: usr/bin/bash, usr/bin/foo, and
-// etc/passwd, returning its Root.
-fn buildTree(wo: stores.WO) !wantfs.Root {
+// etc/passwd, returning its Segment.
+fn buildTree(wo: stores.WO) !wantfs.Segment {
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
@@ -56,14 +57,14 @@ fn buildTree(wo: stores.WO) !wantfs.Root {
     return try w.flush(io);
 }
 
-// collectTree reads every file in `root` as an owned path/content pair, in
+// collectTree reads every file in `seg` as an owned path/content pair, in
 // path order.
 const TestFile = struct {
     path: []u8,
     data: std.array_list.Managed(u8),
 };
 
-fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wantfs.Root) !std.array_list.Managed(TestFile) {
+fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, seg: wantfs.Segment) !std.array_list.Managed(TestFile) {
     var files = std.array_list.Managed(TestFile).init(allocator);
     errdefer {
         for (files.items) |f| {
@@ -73,7 +74,7 @@ fn collectTree(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, root: wa
         files.deinit();
     }
 
-    var it = try wantfs.Iter.init(io, allocator, ro, root, .{});
+    var it = try wantfs.Iter.init(io, allocator, ro, seg, .{});
     defer it.deinit();
 
     var cur: ?*TestFile = null;
@@ -105,9 +106,9 @@ fn freeTree(files: *std.array_list.Managed(TestFile)) void {
 }
 
 // runPick spawns a want.pick job through the System's combined executor and
-// returns the resulting Root.
-fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root, path: []const u8) !wantfs.Root {
-    const task = want_exec.PickTask{ .root = root, .path = path };
+// returns the resulting Segment.
+fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, path: []const u8) !wantfs.Segment {
+    const task = want_exec.PickTask{ .root = seg, .path = path };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PICK);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, wo, task);
 
@@ -123,7 +124,7 @@ fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root,
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, ro, got);
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
 }
 
 test "want.pick shifts a file to the root" {
@@ -193,9 +194,80 @@ test "want.pick reports FileNotFound for a missing path" {
     try std.testing.expectError(error.FileNotFound, job.await());
 }
 
+// runPlace spawns a want.place job through the System's combined executor and
+// returns the resulting Segment.
+fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []const want_exec.PlaceEnt) !wantfs.Segment {
+    const task = want_exec.PlaceTask{ .ents = ents };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLACE);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlaceTask, std.testing.io, wo, task);
+
+    const stask = sys.Task{ .op_name = op_list, .input = input };
+    const spawned = try system.spawn(ro, stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
+}
+
+test "want.place mounts files at names, in name order" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+    const io = std.testing.io;
+
+    // Two single-file Segments, each rooted at the empty path.
+    var w1 = wantfs.Writer.init(std.testing.allocator, wo);
+    defer w1.deinit();
+    try w1.putFile(io, "", 0o100644, "alpha");
+    const f1 = try w1.flush(io);
+
+    var w2 = wantfs.Writer.init(std.testing.allocator, wo);
+    defer w2.deinit();
+    try w2.putFile(io, "", 0o100755, "beta");
+    const f2 = try w2.flush(io);
+
+    // Deliberately out of name order; the op must sort.
+    const ents = [_]want_exec.PlaceEnt{
+        .{ .name = "bin/beta", .file = f2 },
+        .{ .name = "alpha.txt", .file = f1 },
+    };
+    const placed = try runPlace(&system, rw.ro(), wo, &ents);
+
+    var files = try collectTree(std.testing.allocator, io, rw.ro(), placed);
+    defer freeTree(&files);
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("alpha.txt", files.items[0].path);
+    try std.testing.expectEqualStrings("alpha", files.items[0].data.items);
+    try std.testing.expectEqualStrings("bin/beta", files.items[1].path);
+    try std.testing.expectEqualStrings("beta", files.items[1].data.items);
+
+    // The merged index's first/last keys span the placed files: "alpha.txt"
+    // (end_at 0) through "bin/beta" (end_at 4 = len "beta").
+    var fbuf: wantfs.PathBuf = undefined;
+    var lbuf: wantfs.PathBuf = undefined;
+    const span = try placed.span(io, rw.ro(), &fbuf, &lbuf);
+    try std.testing.expectEqualStrings("alpha.txt", span.beg.include.path);
+    try std.testing.expectEqual(@as(u64, 0), span.beg.include.end_at);
+    try std.testing.expectEqualStrings("bin/beta", span.end.include.path);
+    try std.testing.expectEqual(@as(u64, 4), span.end.include.end_at);
+
+    // readFileAlloc walks the info + extent entries, exercising the merged
+    // per-file end_at chain.
+    const beta = try wantfs.readFileAlloc(io, std.testing.allocator, rw.ro(), placed, "bin/beta");
+    defer std.testing.allocator.free(beta);
+    try std.testing.expectEqualStrings("beta", beta);
+}
+
 // runPlan spawns a want.plan job through the System's combined executor and
 // returns the resulting wire Plan, allocated from `alloc`.
-fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Root) !want_exec.Plan {
+fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Segment) !want_exec.Plan {
     const task = want_exec.PlanTask{ .cfgfs = cfgfs };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -250,7 +322,7 @@ test "want.plan returns a dummy target per planning file" {
 
 // buildLsTree writes a small tree into `wo`: a root file "a.txt", a directory
 // "sub" containing "sub/b.txt", and an empty directory "empty".
-fn buildLsTree(wo: stores.WO) !wantfs.Root {
+fn buildLsTree(wo: stores.WO) !wantfs.Segment {
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
@@ -263,8 +335,8 @@ fn buildLsTree(wo: stores.WO) !wantfs.Root {
 
 // runLs spawns a want.ls job through the System's combined executor and returns
 // the resulting child list, allocated from `alloc`.
-fn runLs(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, root: wantfs.Root, path: []const u8) ![][]const u8 {
-    const task = want_exec.LsTask{ .root = root, .path = path };
+fn runLs(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, path: []const u8) ![][]const u8 {
+    const task = want_exec.LsTask{ .root = seg, .path = path };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_LS);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.LsTask, std.testing.io, wo, task);
 
@@ -371,6 +443,6 @@ test "want.emptyDir returns a root with no entries" {
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Root, std.testing.io, std.testing.allocator, rw.ro(), got);
-    try std.testing.expectEqual(@as(u32, 0), root.idx.item_count);
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expectEqual(@as(u64, 0), seg.idx.item_count);
 }
