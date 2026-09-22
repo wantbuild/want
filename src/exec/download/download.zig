@@ -68,6 +68,9 @@ pub const OCIImageTask = struct {
     hash: stores.CID,
 };
 
+/// TODO: this should probably change to carry just the internet port.
+pub const DownloadCtx = myccanon.NS;
+
 /// CheckedTask runs a build-context callback that produces a filesystem and
 /// verifies the result against `hash`. The callback is applied with an
 /// internet capability port injected into its context; the resulting
@@ -76,7 +79,7 @@ pub const OCIImageTask = struct {
 pub const CheckedTask = struct {
     /// fs is a Proc from the build context namespace (myccanon.NS) to a
     /// wantfs filesystem.
-    fs: myc.Proc(myccanon.NS, wantfs.MSegment),
+    fs: myc.Proc(DownloadCtx, wantfs.MSegment),
     /// hash is the fingerprint (see myc.fingerprint) the returned filesystem
     /// must match.
     hash: stores.CID,
