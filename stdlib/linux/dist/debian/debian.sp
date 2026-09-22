@@ -1,4 +1,4 @@
-build = (#import "build")
+build  = (#import "build")
 docker = (#import "docker")
 
 /// debian.sp pins the Debian base image the build containers run on and
@@ -14,7 +14,7 @@ docker = (#import "docker")
 
 /// digest is the sha256 of the image manifest (the image id) for
 /// library/debian (bookworm).
-digest = \() B256 { @5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867 }
+digest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867}
 
 /// image pulls the pinned Debian image through the download executor,
 /// returning it as a read-only OCI layout FS.

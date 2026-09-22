@@ -26,19 +26,22 @@ umoci = \(ctx: build.Ctx) build.FS {
 .rootfs = \(ctx: build.Ctx, img: build.FS) build.FS {
     umi = (umoci ctx)
     res = (linux.run ctx {
-        .init   = (linux.initMemfd umi)
-        .args   = ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"]
-        .env    = ["PATH=/usr/bin"]
-        .wd     = "/"
-        .mounts = [(linux.mount "/image" (linux.snapshot img)),
-                  (linux.mount "/out" (linux.output)),
-                  (linux.mount "/proc" (linux.procfs)),
-                  (linux.mount "/dev" (linux.emptyDir))]
+        .init    = (linux.initMemfd umi)
+        .args    = ["umoci", "raw", "unpack", "--rootless", "--image", "/image:latest", "/out"]
+        .env     = ["PATH=/usr/bin"]
+        .wd      = "/"
+        .mounts  = [
+            (linux.mount "/image" (linux.snapshot img)),
+            (linux.mount "/out" (linux.output)),
+            (linux.mount "/proc" (linux.procfs)),
+            (linux.mount "/dev" (linux.emptyDir)),
+        ]
         .network = []
-        .stdin  = (linux.stdinNull)
-        .stderr = (linux.outputLog)
-        .stdout = (linux.outputLog)
+        .stdin   = (linux.stdinNull)
+        .stderr  = (linux.outputLog)
+        .stdout  = (linux.outputLog)
     })
+
     ((res 1) 1)
 }
 

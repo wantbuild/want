@@ -1,5 +1,5 @@
-build = (#import "build")
-linux = (#import "linux")
+build  = (#import "build")
+linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 
 /// main is the network demo: like bash.sp it pulls the pinned Debian
@@ -10,12 +10,17 @@ debian = (#import "linux/dist/debian")
 /// an interface named eth0 that logs each packet and forwards nothing, so the
 /// log shows repeated SYN retransmits toward the first (TCP) destination
 /// instead of a completed connection. The container's exit code is returned.
+
 \(ctx: build.Ctx) AnyValue {
     rootfs = (debian.rootfs ctx)
-    res = (linux.run ctx {
-        .init   = (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash"))
-        .args   = ["/usr/bin/bash", "-c", "timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/80' 2>/dev/null || true; { exec 3<>/dev/udp/1.1.1.1/53 && printf demo >&3; } 2>/dev/null || true; echo 'network traffic generated'"]
-        .env    = [
+    res    = (linux.run ctx {
+        .init    = (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash"))
+        .args    = [
+            "/usr/bin/bash",
+            "-c",
+            "timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/80' 2>/dev/null || true; { exec 3<>/dev/udp/1.1.1.1/53 && printf demo >&3; } 2>/dev/null || true; echo 'network traffic generated'",
+        ]
+        .env     = [
             "PATH=/usr/bin:/usr/local/sbin",
             "SHELL=/usr/bin/bash",
             "HOME=/root",
@@ -23,11 +28,11 @@ debian = (#import "linux/dist/debian")
             "XDG_RUNTIME_DIR=/run/user/0",
             "TERM=xterm-256color",
         ]
-        .wd     = "/"
+        .wd      = "/"
         .network = [
             (linux.net "eth0" (build.net ctx "net/eth0")),
         ]
-        .mounts = [
+        .mounts  = [
             (linux.mount "/" (linux.snapshot rootfs)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/sys" (linux.sysfs)),
@@ -35,9 +40,10 @@ debian = (#import "linux/dist/debian")
             (linux.mount "/dev/pts" (linux.devpts)),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
-        .stdin  = (linux.stdin ctx)
-        .stderr = (linux.stderr ctx)
-        .stdout = (linux.stdout ctx)
+        .stdin   = (linux.stdin ctx)
+        .stderr  = (linux.stderr ctx)
+        .stdout  = (linux.stdout ctx)
     })
+
     (res 0)
 }

@@ -1,5 +1,5 @@
-build = (#import "build")
-linux = (#import "linux")
+build  = (#import "build")
+linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 
 /// latest fetches the pinned Zig distribution tracked by mirrors.sp through
@@ -33,22 +33,23 @@ latest = \(ctx: build.Ctx) build.FS {
 .run = \(ctx: build.Ctx, args: (#List String)) AnyValue {
     dist = (latest ctx)
     tool = (rootfs ctx dist)
-    res = (linux.run ctx {
-        .init   = (linux.initPath "/zig")
-        .args   = (#concat ((#List String) ["/zig"]) args)
-        .env    = ["PATH=/usr/bin", "HOME=/root"]
-        .wd     = "/"
-        .mounts = [
+    res  = (linux.run ctx {
+        .init    = (linux.initPath "/zig")
+        .args    = (#concat ((#List String) ["/zig"]) args)
+        .env     = ["PATH=/usr/bin", "HOME=/root"]
+        .wd      = "/"
+        .mounts  = [
             (linux.mount "/" (linux.snapshot tool)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
         .network = []
-        .stdin  = (linux.stdin ctx)
-        .stderr = (linux.stderr ctx)
-        .stdout = (linux.stdout ctx)
+        .stdin   = (linux.stdin ctx)
+        .stderr  = (linux.stderr ctx)
+        .stdout  = (linux.stdout ctx)
     })
+
     (#anyValue (res 0))
 }
 
@@ -74,17 +75,17 @@ StdIO = (#Port Unit Unit)
     dist = (latest ctx)
     tool = (rootfs ctx dist)
     res  = (linux.run ctx {
-        .init   = (linux.initPath "/zig/zig")
-        .args   = ["/zig/zig", "build", "--watch", "-Draylib_display=headless"]
-        .env    = [
+        .init    = (linux.initPath "/zig/zig")
+        .args    = ["/zig/zig", "build", "--watch", "-Draylib_display=headless"]
+        .env     = [
             "PATH=/usr/bin:/bin",
             "ZIG_EXE=/zig/zig",
             "HOME=/root",
             "XDG_CACHE_HOME=/tmp/zig-cache",
             "TMPDIR=/tmp",
         ]
-        .wd     = "/workspace"
-        .mounts = [
+        .wd      = "/workspace"
+        .mounts  = [
             (linux.mount "/" (linux.snapshot deb)),
             (linux.mount "/zig" (linux.snapshot tool)),
             (linux.mountPort "/workspace" (build.ctxPort ctx "cwd")),
@@ -94,9 +95,10 @@ StdIO = (#Port Unit Unit)
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
         .network = []
-        .stdin  = {.attach = stdin}
-        .stderr = {.port = stderr}
-        .stdout = {.port = stdout}
+        .stdin   = {.attach = stdin}
+        .stderr  = {.port = stderr}
+        .stdout  = {.port = stdout}
     })
+
     (res 0)
 }

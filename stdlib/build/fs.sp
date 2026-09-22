@@ -6,13 +6,13 @@ ns = (#import "ns")
 /// a host op (download.oci_image, want.pick, ...) round-trips unchanged
 /// through spore.
 Extent = (#List Byte)
-Info = (#Struct {.mode = B32})
-Value = (#TaggedUnion {
+Info   = (#Struct {.mode = B32})
+Value  = (#TaggedUnion {
     .info   = Info
     .extent = Extent
 })
 
-MKey = (#Struct {
+MKey   = (#Struct {
     .append       = String
     .backup       = B16
     .padding      = B16
@@ -29,7 +29,7 @@ MIndex = (#Struct {
     .item_count = B32
     .byte_count = B32
 })
-.FS = (#Struct {.idx = MIndex})
+.FS    = (#Struct {.idx = MIndex})
 
 /// PickTask is the input to the want.pick operator: the FS to pick from
 /// and the path whose file (or directory subtree) becomes the new root. The

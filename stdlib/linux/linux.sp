@@ -1,5 +1,5 @@
 build = (#import "build")
-ns = (#import "ns")
+ns    = (#import "ns")
 
 /// MountSrc is the tagged union of mount sources, matching CSpawnTask's
 /// Mount.Src: a snapshot of an existing FS, a writable output capture, or a
@@ -82,15 +82,15 @@ ns = (#import "ns")
 /// argv/env/working directory, its mounts, and its stdin/stdout/stderr
 /// plumbing. The field order mirrors linux.cspawn's input struct.
 .CSpec = (#Struct {
-    .init   = Init
-    .args   = (#List String)
-    .env    = (#List String)
-    .wd     = String
-    .mounts = (#List Mount)
+    .init    = Init
+    .args    = (#List String)
+    .env     = (#List String)
+    .wd      = String
+    .mounts  = (#List Mount)
     .network = (#List NetworkConfig)
-    .stdin  = Input
-    .stderr = Output
-    .stdout = Output
+    .stdin   = Input
+    .stderr  = Output
+    .stdout  = Output
 })
 
 /// Init is what the container's main process executes: either the

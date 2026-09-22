@@ -13,5 +13,11 @@
 .Unit   = (#Product)
 .Empty  = (#Sum)
 
-.Maybe = (#macro (elem) (#TaggedUnion {.nothing = Unit .just = elem}))
-.Result = (#macro (elem) (#TaggedUnion {.ok = elem .error = AnyValue}))
+.Maybe  = (#macro (elem) (#TaggedUnion {
+    .nothing = Unit
+    .just    = elem
+}))
+.Result = (#macro (elem) (#TaggedUnion {
+    .ok    = elem
+    .error = AnyValue
+}))

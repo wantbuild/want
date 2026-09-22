@@ -1,17 +1,18 @@
-build = (#import "build")
-linux = (#import "linux")
+build  = (#import "build")
+linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 
 /// main pulls the pinned Debian image, unpacks its rootfs, and runs bash
 /// inside a fresh container with its stdio wired to the host: stdin attached
 /// to the context's stdin, stdout/stderr to the context's stdout/stderr. The
 /// container's exit code is returned.
+
 \(ctx: build.Ctx) AnyValue {
     rootfs = (debian.rootfs ctx)
-    res = (linux.run ctx {
-        .init   = (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash"))
-        .args   = ["/usr/bin/bash", "-c", "echo hello from the debian container"]
-        .env    = [
+    res    = (linux.run ctx {
+        .init    = (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash"))
+        .args    = ["/usr/bin/bash", "-c", "echo hello from the debian container"]
+        .env     = [
             "PATH=/usr/bin:/usr/local/sbin",
             "SHELL=/usr/bin/bash",
             "HOME=/root",
@@ -21,9 +22,9 @@ debian = (#import "linux/dist/debian")
             "XDG_SESSION_TYPE=wayland",
             "TERM=xterm-256color",
         ]
-        .wd     = "/"
+        .wd      = "/"
         .network = []
-        .mounts = [
+        .mounts  = [
             (linux.mount "/" (linux.snapshot rootfs)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/sys" (linux.sysfs)),
@@ -31,9 +32,10 @@ debian = (#import "linux/dist/debian")
             (linux.mount "/dev/pts" (linux.devpts)),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
-        .stdin  = (linux.stdin ctx)
-        .stderr = (linux.stderr ctx)
-        .stdout = (linux.stdout ctx)
+        .stdin   = (linux.stdin ctx)
+        .stderr  = (linux.stderr ctx)
+        .stdout  = (linux.stdout ctx)
     })
+
     (res 0)
 }

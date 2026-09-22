@@ -45,5 +45,5 @@ mirrors = ((#List String) [
 /// each mirror base. It is a zero-argument proc so the list is built once at
 /// run time when the download is assembled.
 urls = \() (#List String) {
-    (#map mirrors \(m: String) String { (#concat (#concat m "/") tarballName) })
+    (#map mirrors \(m: String) String {(#concat (#concat m "/") tarballName)})
 }

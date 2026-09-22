@@ -79,6 +79,7 @@ jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
 /// is the JobID.
 .spawn = \(ctx: Ctx, op: String, input: AnyValue) JobID {
     resp = (#interact (jobPort ctx) (jobReqSpawn (mkTask op input)))
+
     (resp 0)
 }
 
@@ -86,6 +87,7 @@ jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
 /// answers with the `.awaited` case (resp 2).
 .awaitAny = \(ctx: Ctx, ids: (#List JobID)) JobID {
     resp = (#interact (jobPort ctx) (jobReqAwaitAny ids))
+
     (resp 2)
 }
 
@@ -93,6 +95,7 @@ jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
 /// host answers with the `.inspected` case (resp 1).
 .inspect = \(ctx: Ctx, id: JobID) JobState {
     resp = (#interact (jobPort ctx) (jobReqInspect id))
+
     (resp 1)
 }
 
@@ -119,7 +122,8 @@ jobResultValue = \(r: JobResult) Unit {
 /// jobResultValue, it uses the Unit convention so its fault arm erases.
 .await = \(ctx: Ctx, id: JobID) Unit {
     done_id = (awaitAny ctx [id])
-    st = (inspect ctx done_id)
+    st      = (inspect ctx done_id)
+
     (#match (#which st) {
         0: (#apply failJob (#anyValue st)),
         1: (jobResultValue (st 1)),

@@ -1,5 +1,5 @@
 .Entry = (#Product String AnyValue)
-.NS = (#List Entry)
+.NS    = (#List Entry)
 
 .len = \(ns: NS) B32 {
     ((#uncraft ns) 1)
@@ -11,11 +11,12 @@
 /// a miss recurses on i+1.
 getIdx = \(ns: NS, i: B32, name: String) (Maybe AnyValue) {
     l = ((#uncraft ns) 1)
+
     (#match (#eq i l) {
         0: (#match (#eq name ((#listslot ns i) 0)) {
-                0: (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
-                1: {.just = ((#listslot ns i) 1)},
-            }),
+            0: (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
+            1: {.just = ((#listslot ns i) 1)},
+        }),
         1: {.nothing = {}},
     })
 }
