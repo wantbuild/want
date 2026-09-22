@@ -353,6 +353,38 @@ test "builder evalScript unmarshals a trailing list literal" {
     try std.testing.expectEqualStrings("c", strs[2]);
 }
 
+test "sync a proc whose body boxes a zero-width value" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var builder = spore.Builder.init(allocator, &.{});
+    defer builder.deinit();
+
+    const P = myc.Proc(myc.AnyValue, myc.AnyValue);
+    const v = try builder.evalScript(P, std.testing.io, allocator, store.wo(), "\\(x: AnyValue) AnyValue { (#anyValue {}) }\n");
+    _ = v;
+}
+
+test "sync a proc whose body boxes a type descriptor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var builder = spore.Builder.init(allocator, &.{});
+    defer builder.deinit();
+
+    const P = myc.Proc(myc.AnyValue, myc.AnyType);
+    const v = try builder.evalScript(P, std.testing.io, allocator, store.wo(), "\\(x: AnyValue) AnyType { (#anyType B32) }\n");
+    _ = v;
+}
+
 test "builder build compiles a file path as a script" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -1751,8 +1751,9 @@ pub fn anyValueCell(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!m
     const at = try anyTypeFor(io, wo, code.ty.?);
     const ref_v = try gen.pb.postRef(code.node);
     const at_buf = tightBytes(myc.AnyType, &at);
-    const opaque_at = try anyTypeFor(io, wo, .{ .opaque_ = .{} });
-    const ref_t = try gen.addConst(at_buf[0..32], try anyTypeFor(io, wo, .{ .ref = .{ .elem = opaque_at } }));
+    const at_node = try gen.addConst(at_buf, try anyTypeFor(io, wo, .{ .any_type = .{} }));
+    const type_node = try gen.craftExemplar(io, wo, at);
+    const ref_t = try gen.pb.anyTypeUnwrap(type_node, at_node);
     const t2 = try gen.addConst(at_buf[32..36], try anyTypeFor(io, wo, .{ .type2 = myc.Type2._Type2 }));
     return gen.pb.makeAnyValue(ref_v, ref_t, t2);
 }
@@ -2413,19 +2414,16 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             },
             // anyType(T) => AnyType: box the type descriptor of T. A value of
             // mycelium type AnyType is a Ref to the descriptor payload plus a
-            // Type2 code; MAKE_ANYTYPE assembles it from a constant Ref to the
-            // descriptor and the constant Type2. `#unwrapAnyType` recovers the
-            // descriptor's Ref at runtime.
+            // Type2 code; the descriptor is a compile-time constant, so the box
+            // is recorded directly as an AnyType-typed constant (which syncs
+            // its descriptor payload under the right salt). `#unwrapAnyType`
+            // recovers the descriptor's Ref at runtime.
             .anyType => {
                 if (children.len != 2) return error.UnsupportedBody;
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, children[1]);
                 const at = try anyTypeFor(io, wo, ty);
-                const at_buf = tightBytes(myc.AnyType, &at);
-                const opaque_at = try anyTypeFor(io, wo, .{ .opaque_ = .{} });
-                const ref_t = try gen.addConst(at_buf[0..32], try anyTypeFor(io, wo, .{ .ref = .{ .elem = opaque_at } }));
-                const t2 = try gen.addConst(at_buf[32..36], try anyTypeFor(io, wo, .{ .type2 = myc.Type2._Type2 }));
                 const box_ty: myc.DynType = .{ .any_type = .{} };
-                const box_node = try gen.pb.makeAnyType(ref_t, t2);
+                const box_node = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, box_ty));
                 const result: Code = .{ .node = box_node, .bits = null, .ty = box_ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
