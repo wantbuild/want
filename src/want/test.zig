@@ -203,6 +203,27 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(place_at, host_place);
 
+    // build.Ctx: the Struct a target's do proc runs against, carrying the
+    // typed jobs port and the input tree. The host marshals want_exec.BuildCtx
+    // as the mvm.run env, so the two descriptors must be byte-identical.
+    const ctx_at = try resolveStdlibType(io, alloc, ro, wo, "build", "Ctx");
+    const host_ctx = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.BuildCtx),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(ctx_at, host_ctx);
+
+    // download.DownloadCtx: the Struct a download.checked callback runs
+    // against, carrying the internet capability port and the jobs port.
+    const dctx_at = try resolveStdlibType(io, alloc, ro, wo, "build", "DownloadCtx");
+    const host_dctx = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.DownloadCtx),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(dctx_at, host_dctx);
+
     // The JobCtx port's motor/sensor TaggedUnions (and their nested
     // JobState/JobResult). The spore side constructs the motor from these
     // shapes and the host unwrapAnyValue descriptor-checks it.
@@ -781,7 +802,7 @@ test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
 test "planFromWire converts specs into PathSets" {
     const alloc = std.testing.allocator;
 
-    const zero_proc = myc.Proc(myccanon.NS, myc.AnyValue){
+    const zero_proc = sys_mod.exec.want_exec.Work{
         .prog = std.mem.zeroes(myc.AnyProg),
     };
     const wire_plan = sys_mod.exec.want_exec.Plan{ .targets = &.{
@@ -952,7 +973,7 @@ const buildUnitSnippet =
     \\ns = (#import "ns")
     \\build = (#import "build")
     \\.input = [{.unit = "./input.txt"}]
-    \\.do = \(ctx: build.Ctx) build.FS { jc = (build.jobctx ctx) (build.pick jc (build.input ctx) "input.txt") }
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "input.txt") }
     \\
 ;
 
@@ -964,8 +985,8 @@ const buildTreeSnippet =
     \\build = (#import "build")
     \\.input = [{.unit = "./input.txt"}]
     \\.do = \(ctx: build.Ctx) build.FS {
-    \\  jc = (build.jobctx ctx)
-    \\  (build.place jc [(build.ent "blob" (build.pick jc (build.input ctx) "input.txt"))])
+    \\  jc = ctx.jobs
+    \\  (build.place jc [(build.ent "blob" (build.pick jc ctx.input "input.txt"))])
     \\}
     \\
 ;
@@ -1020,8 +1041,8 @@ test "build runs a multi target with suffix outputs" {
         \\paths = (#import "build/paths")
         \\.targets = [{.input = [(paths.unit "seed.txt")] .output = [(paths.suffix ".gen")]
         \\  .do = \(ctx: build.Ctx) build.FS {
-        \\    jc = (build.jobctx ctx)
-        \\    (build.place jc [(build.ent "out.gen" (build.pick jc (build.input ctx) "seed.txt"))])
+        \\    jc = ctx.jobs
+        \\    (build.place jc [(build.ent "out.gen" (build.pick jc ctx.input "seed.txt"))])
         \\  }}
         \\]
         \\
@@ -1050,7 +1071,7 @@ test "shapeResult rejects an undeclared output path" {
     try w.putFile(std.testing.io, "other.txt", 0o100644, "surprise");
     const produced = try w.flush(std.testing.io);
 
-    const zero_proc = myc.Proc(myccanon.NS, myc.AnyValue){
+    const zero_proc = sys_mod.exec.want_exec.Work{
         .prog = std.mem.zeroes(myc.AnyProg),
     };
     const t = want.Target{
@@ -1066,5 +1087,3 @@ test "shapeResult rejects an undeclared output path" {
     try std.testing.expectEqualStrings("other.txt", undeclared.?);
     alloc.free(undeclared.?);
 }
-
-

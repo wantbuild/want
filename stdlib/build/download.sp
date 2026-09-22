@@ -1,5 +1,14 @@
 ns = (#import "ns")
 
+/// DownloadCtx is the context handed to a download.checked callback: the job
+/// port it uses to spawn network-capable child jobs, and the internet
+/// capability port it may grant them. By convention the jobs port comes first,
+/// matching build.Ctx; the field order mirrors download.DownloadCtx.
+.DownloadCtx = (#Struct {
+    .jobs     = JobCtx
+    .internet = (#Port Unit Unit)
+})
+
 /// FileTask is the input to the download.file operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, and
 /// the hash algorithm. The field order mirrors download.FileTask.

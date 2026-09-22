@@ -21,8 +21,8 @@ configs = ((#List Platform) [
 ]
 .do = \(ctx: build.Ctx) build.FS {
     // input is the filtered view of the filesystem based on needs, defined above
-    input = (build.input ctx)
-    jc = (build.jobctx ctx)
+    input = ctx.input
+    jc = ctx.jobs
 
     (build.place jc (#map configs \(cfg: Platform) build.PlaceEnt {
         arch = (cfg 0)

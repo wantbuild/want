@@ -25,6 +25,17 @@ pub const task_marshaller: zigcelium.Marshaller = .{
     .do_not_annotate = &.{sys.Task},
 };
 
+/// JobPort is the typed jobs-system port: the mycelium Port whose motor is
+/// JobReq and sensor JobResp. It is the descriptor the spore stdlib names as
+/// build.JobCtx, carried by both the build context and download.checked's
+/// callback context. The motor/sensor are the *marshaled* JobReq/JobResp
+/// types (task_marshaller's mapping), so the typed port is itself a mycelium
+/// value the descriptor machinery can resolve.
+pub const JobPort = myc.Port(
+    task_marshaller.typeOfMarshal(mvm.JobReq),
+    task_marshaller.typeOfMarshal(mvm.JobResp),
+);
+
 /// sysPortAnyValue wraps a JobCtx (`sys`) port token in an AnyValue typed as
 /// the canonical `(Port JobReq JobResp)`. build.sp's `jobctx` unwraps the sys
 /// context entry with that type, and AnyValue unwrap checks the carried

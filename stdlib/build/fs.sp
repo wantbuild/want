@@ -1,5 +1,3 @@
-ns = (#import "ns")
-
 /// Segment is the wire form of a wantfs.Segment: a contiguous region of a
 /// filesystem, marshalled with the myccanon Struct annotations every
 /// marshaller now applies. The field and case order mirrors wantfs.Segment's
@@ -74,9 +72,9 @@ mkPickTask = \(root: FS, path: String) PickTask {
 
 /// input recovers the target's input tree from the build context: the
 /// filtered view of the module source the target may read, bound at
-/// "input" by the build's context assembly.
+/// `input` by the build's context assembly.
 .input = \(ctx: Ctx) FS {
-    (#unwrapAnyValue FS ((ns.get ctx "input") 1))
+    ctx.input
 }
 
 /// PlaceEnt is one entry of a placement: a name and the single-file FS

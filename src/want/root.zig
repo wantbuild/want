@@ -407,29 +407,22 @@ pub fn catOutput(jsys: *sys.System, out: wantfs.Segment, path: []const u8) !void
 }
 
 /// assembleBuildCtx builds the context one target's do proc runs against: the
-/// build's job port (`sys`, so the do proc can spawn build ops) and the
-/// target's filtered input tree bound at "input", so `build.input` recovers
-/// the view of the source it may read.
+/// build's job port (`jobs`) and the target's filtered input tree (`input`),
+/// so `build.input`/`ctx.input` recovers the view of the source it may read
+/// and `ctx.jobs` the capability to spawn build ops. Its shape matches the
+/// spore stdlib's build.Ctx (`(#Struct {.jobs = JobCtx .input = FS})`).
 ///
 /// Unlike `want run`'s assembleCtx, a build context deliberately exposes no
 /// ambient host resources: no stdin/stdout/stderr, no working-directory port,
 /// and no /dev/null port. A build must be hermetic and reproducible, so its
 /// context carries content (the input tree) and the job capability only — not
-/// handles into the host's streams or filesystem. Entries marshal as
-/// myccanon's canonical NS shape (see assembleCtx).
-fn assembleBuildCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, input_tree: wantfs.Segment) !myccanon.NS {
-    var entries: [2]myccanon.NSEntry = undefined;
-    entries[0] = .{
-        .key = try myc.String.init(io, wo, "sys"),
-        .value = try sys.exec.sysPortAnyValue(io, wo, try bsys.add_port(.sys)),
+/// handles into the host's streams or filesystem.
+fn assembleBuildCtx(bsys: *sys.System, input_tree: wantfs.Segment) !sys.exec.want_exec.BuildCtx {
+    const token = try bsys.add_port(.sys);
+    return .{
+        .jobs = .{ .token = token.token },
+        .input = input_tree,
     };
-    // The input tree marshals as an AnyValue with the annotated wantfs.Segment
-    // descriptor — the shape the spore stdlib's build.FS unwraps.
-    entries[1] = .{
-        .key = try myc.String.init(io, wo, "input"),
-        .value = try sys.exec.task_marshaller.makeAnyValue(wantfs.Segment, io, wo, input_tree),
-    };
-    return try myccanon.makeNS(io, wo, entries[0..]);
 }
 
 /// build runs the plan (DESIGN step 4): every target's input tree is
@@ -450,12 +443,12 @@ pub fn build(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.Plan
 
     for (p.targets) |t| {
         const input_tree = try buildm.filterInputTree(io, alloc, s, mod.srcfs, t);
-        const ns = try assembleBuildCtx(io, jsys, s.wo(), input_tree);
+        const ctx = try assembleBuildCtx(jsys, input_tree);
         const run_task = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, io, s.wo(), sys.exec.mvm.OP_RUN),
             .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.mvm.RunTask, io, s.wo(), .{
                 .main = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.Work, io, s.wo(), t.do),
-                .env = try zigcelium.makeAnyValue(myccanon.NS, io, s.wo(), ns),
+                .env = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.BuildCtx, io, s.wo(), ctx),
             }),
         };
         const spawned = try jsys.spawn(s.ro(), run_task);

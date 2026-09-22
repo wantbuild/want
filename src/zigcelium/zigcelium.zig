@@ -72,7 +72,6 @@ pub const Marshaller = struct {
     /// what lets a spore program address every nested field by name. Mycelium
     /// value types and the annotation machinery
     /// (TypeInfo/FieldInfo/EnumInfo/EnumValue) are never annotated.
-
     /// do_not_annotate lists specific Zig struct/tagged-union/enum types that
     /// stay plain (Product/Sum/backing integer) despite the annotate-always
     /// default. The exclusion applies wherever the type appears, including as
@@ -625,6 +624,18 @@ fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.Any
         const in_at = try deriveAnyType(In, io, wo);
         const out_at = try deriveAnyType(Out, io, wo);
         return myc.AnyType.init(myc.ProcType, io, wo, .{ .in = in_at, .out = out_at });
+    }
+    // values.Port: `motor`/`sensor` decls plus a `token` field. The motor and
+    // sensor types may be annotated Zig types (e.g. JobReq/JobResp), so map
+    // them through the default marshaller (mycelium value types pass through
+    // unchanged) before deriving, mirroring the Proc branch above.
+    if (comptime @hasDecl(T, "motor") and @hasDecl(T, "sensor") and @hasField(T, "token")) {
+        const Default: Marshaller = .{};
+        const Motor = comptime Default.typeOfMarshal(@field(T, "motor"));
+        const Sensor = comptime Default.typeOfMarshal(@field(T, "sensor"));
+        const motor_at = try deriveAnyType(Motor, io, wo);
+        const sensor_at = try deriveAnyType(Sensor, io, wo);
+        return myc.AnyType.init(myc.PortType, io, wo, .{ .motor = motor_at, .sensor = sensor_at });
     }
     // Leaf kinds (AnyValue, AnyType, AnyProg, Prog, Port, ...): their mtype
     // (method or constant) gives the canonical dyn.Type, which we post via

@@ -3,7 +3,6 @@ const sys = @import("../../sys/root.zig");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
-const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const download = @import("download.zig");
@@ -56,11 +55,11 @@ test "oci image task round-trips" {
     try std.testing.expectEqual(@as(stores.CID, 42), got.hash);
 }
 
-// checkedProcReturningSegment builds a Proc[myccanon.NS, wantfs.MSegment] whose
+// checkedProcReturningSegment builds a Proc[DownloadCtx, wantfs.MSegment] whose
 // program ignores its input and returns `seg` as its embedded data. It is
 // the hermetic stand-in for a spore callback: the VM's data node returns the
 // prog's data AnyValue, so the callback's result is the wrapped Segment.
-fn checkedProcReturningSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, seg: wantfs.Segment) !myc.Proc(myccanon.NS, wantfs.MSegment) {
+fn checkedProcReturningSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, seg: wantfs.Segment) !myc.Proc(download.DownloadCtxM, wantfs.MSegment) {
     const data = try zmyc.makeAnyValue(wantfs.Segment, io, wo, seg);
     var builder = myc.Builder.init(alloc);
     defer builder.deinit();

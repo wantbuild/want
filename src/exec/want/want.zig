@@ -2,7 +2,6 @@ const std = @import("std");
 const sys = @import("../../sys/root.zig");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
-const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
@@ -72,11 +71,31 @@ pub const LsTask = struct {
 /// wantfs.Segment.
 pub const EmptyDirTask = struct {};
 
+/// JobPort is the typed jobs-system port a build context carries: the
+/// capability to spawn/await child jobs. Its descriptor is
+/// `(#Port JobReq JobResp)`, matching the spore stdlib's build.JobCtx.
+pub const JobPort = exec_root.JobPort;
+
+/// BuildCtx is the build context handed to a target's do proc: the build's
+/// job port and the target's filtered input tree. It mirrors the spore
+/// stdlib's build.Ctx (`(#Struct {.jobs = JobCtx .input = FS})`). By
+/// convention the jobs port comes first, matching download.DownloadCtx.
+pub const BuildCtx = struct {
+    jobs: JobPort,
+    input: wantfs.Segment,
+};
+
+/// BuildCtxM is BuildCtx mapped into its marshaled (mycelium) form: the
+/// annotated Distinct the Proc type system and descriptors address. The Proc
+/// in/out types must be mycelium value types, so Work uses this mapping even
+/// though callers construct and consume the plain BuildCtx struct.
+pub const BuildCtxM = exec_root.task_marshaller.typeOfMarshal(BuildCtx);
+
 /// Work is something to compute: the proc called to produce a target's
 /// build (DESIGN Target.do: `Proc build.Ctx build.FS`). Its declared output
 /// type is permissive (AnyValue), so a planning file's `\(ctx: build.Ctx)
 /// build.FS` proc conforms; the real output descriptor rides in the value.
-pub const Work = myc.Proc(myccanon.NS, myc.AnyValue);
+pub const Work = myc.Proc(BuildCtxM, myc.AnyValue);
 
 /// UnitFile is the shape a unit-wantfile (`.want`) compiles against: its
 /// `.input`/`.do` exports name the fields (DESIGN unit-wantfile). The file's

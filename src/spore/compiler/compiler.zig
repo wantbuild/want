@@ -300,7 +300,16 @@ pub const Compiler = struct {
         }
 
         // Pass 2 (compile): lower each def's value into the module namespace.
-        for (ctx._asts.items[1..], 0..) |ast, i| {
+        // Definitions are lowered in dependency order, not file order: a file
+        // may call a function defined in a later file of the same package
+        // (e.g. build.sp calling job.sp's spawn/await). Types and macros are
+        // already order-independent (pass 1), so only lambda definitions
+        // constrain the order; files with no such references keep their
+        // ascending file order.
+        const order = try self.fileLoweringOrder(ctx._asts.items[1..]);
+        defer self.allocator.free(order);
+        for (order) |i| {
+            const ast = ctx._asts.items[i + 1];
             for (ast.parsed.Body) |elem| switch (elem) {
                 .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
                 .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
@@ -339,6 +348,87 @@ pub const Compiler = struct {
         // keys, but frees only the key array, not the strings).
         for (test_names.items) |name| self.allocator.free(name);
         return module;
+    }
+
+    /// fileLoweringOrder returns the order package files must have their defs
+    /// lowered in: a stable topological order over cross-file calls to lambda
+    /// (function) definitions. A call in file i to a lambda defined in file j
+    /// yields the edge i -> j, so j is emitted first. Types and macros are
+    /// order-independent (resolved in the collect pass), and only call-head
+    /// symbols count (a lambda parameter sharing a name with a top-level def
+    /// is not mistaken for a call), so they add no edges. Ties break by
+    /// ascending file index, so a package with no cross-file calls keeps its
+    /// file order. On a call cycle the remaining files are emitted in
+    /// ascending order (their references then fail as undefined, as before).
+    fn fileLoweringOrder(self: *Self, asts: []const ast_mod.AST) ![]usize {
+        const alloc = self.allocator;
+        const n = asts.len;
+
+        // owners maps each top-level lambda def to the file that defines it.
+        var owners: std.StringHashMapUnmanaged(usize) = .empty;
+        defer owners.deinit(alloc);
+        for (asts, 0..) |ast, fi| {
+            for (ast.parsed.Body) |elem| switch (elem) {
+                .assign => |a| {
+                    if (a.value.parsed != .Lambda) continue;
+                    try owners.put(alloc, ast_mod.AST.labelName(a.label), fi);
+                },
+                .single => {},
+            };
+        }
+
+        // deps[i * n + j] is true when file i calls a lambda in file j.
+        const deps = try alloc.alloc(bool, n * n);
+        defer alloc.free(deps);
+        @memset(deps, false);
+        const indeg = try alloc.alloc(usize, n);
+        defer alloc.free(indeg);
+        @memset(indeg, 0);
+
+        for (0..n) |i| {
+            var heads = try collectHeadCallNames(alloc, asts[i .. i + 1]);
+            defer heads.deinit(alloc);
+            var it = heads.keyIterator();
+            while (it.next()) |name| {
+                const owner = owners.get(name.*) orelse continue;
+                if (owner == i or deps[i * n + owner]) continue;
+                deps[i * n + owner] = true;
+                indeg[i] += 1;
+            }
+        }
+
+        const order = try alloc.alloc(usize, n);
+        const emitted = try alloc.alloc(bool, n);
+        defer alloc.free(emitted);
+        @memset(emitted, false);
+        var count: usize = 0;
+        while (count < n) {
+            // Emit the lowest-indexed file whose dependencies are all emitted.
+            var k: ?usize = null;
+            for (0..n) |i| {
+                if (!emitted[i] and indeg[i] == 0) {
+                    k = i;
+                    break;
+                }
+            }
+            if (k == null) {
+                // A cycle: emit the rest in ascending order.
+                for (0..n) |i| {
+                    if (emitted[i]) continue;
+                    emitted[i] = true;
+                    order[count] = i;
+                    count += 1;
+                }
+                break;
+            }
+            emitted[k.?] = true;
+            order[count] = k.?;
+            count += 1;
+            for (0..n) |i| {
+                if (!emitted[i] and deps[i * n + k.?]) indeg[i] -= 1;
+            }
+        }
+        return order;
     }
 
     /// applyDirective runs a single top-level directive. A failed directive is
@@ -686,6 +776,59 @@ fn collectUsedNames(alloc: std.mem.Allocator, asts: []const ast_mod.AST) !std.St
     var ctx = Ctx{ .used = &used, .alloc = alloc };
     for (asts) |ast| try ctx.walk(ast);
     return used;
+}
+
+/// collectHeadCallNames returns the bare symbol names appearing as the head
+/// (callee) of an application anywhere in `asts`. Unlike collectUsedNames it
+/// ignores argument and parameter symbols, so a local binding that shares a
+/// name with a top-level function is not mistaken for a call to it. This is
+/// what fileLoweringOrder uses to order files that call a function defined in
+/// a later file of the same package.
+fn collectHeadCallNames(alloc: std.mem.Allocator, asts: []const ast_mod.AST) !std.StringHashMapUnmanaged(void) {
+    var heads: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer heads.deinit(alloc);
+
+    const Ctx = struct {
+        heads: *std.StringHashMapUnmanaged(void),
+        alloc: std.mem.Allocator,
+
+        fn mark(c: *const @This(), name: []const u8) !void {
+            if (name.len == 0) return;
+            if (std.mem.eql(u8, name, "_")) return;
+            try c.heads.put(c.alloc, name, {});
+        }
+
+        fn walk(c: *@This(), node: ast_mod.AST) anyerror!void {
+            switch (node.parsed) {
+                .SExpr => |children| {
+                    if (children.len > 0 and children[0].parsed == .Symbol) {
+                        try c.mark(children[0].parsed.Symbol);
+                    }
+                    for (children) |ch| try c.walk(ch);
+                },
+                .Tuple => |children| for (children) |ch| try c.walk(ch),
+                .Array => |children| for (children) |ch| try c.walk(ch),
+                .Table => |table| for (table.rows) |pair| {
+                    try c.walk(pair.left);
+                    try c.walk(pair.right);
+                },
+                .Inputs => |rows| for (rows) |pair| {
+                    try c.walk(pair.left);
+                    try c.walk(pair.right);
+                },
+                .Lambda => |children| for (children) |ch| try c.walk(ch),
+                .Lazy => |children| for (children) |ch| try c.walk(ch),
+                .Body => |elems| for (elems) |elem| switch (elem) {
+                    .assign => |a| try c.walk(a.value),
+                    .single => |expr| try c.walk(expr.*),
+                },
+                else => {},
+            }
+        }
+    };
+    var ctx = Ctx{ .heads = &heads, .alloc = alloc };
+    for (asts) |ast| try ctx.walk(ast);
+    return heads;
 }
 
 /// checkTopLevelLocals diagnoses every non-exported top-level definition
