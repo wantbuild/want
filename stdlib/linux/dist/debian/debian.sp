@@ -18,8 +18,8 @@ digest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2
 
 /// image pulls the pinned Debian image through the download executor,
 /// returning it as a read-only OCI layout FS.
-image = \(ctx: build.Ctx) build.FS {
-    (docker.pull ctx {
+image = \(jc: build.JobCtx) build.FS {
+    (docker.pull jc {
         .url  = "https://registry-1.docker.io/v2/"
         .repo = "library/debian"
         .algo = "sha256"
@@ -29,11 +29,11 @@ image = \(ctx: build.Ctx) build.FS {
 
 /// rootfs materializes the image's root filesystem as a wantfs tree by
 /// unpacking the OCI layout inside a throwaway container.
-.rootfs = \(ctx: build.Ctx) build.FS {
-    (docker.rootfs ctx (image ctx))
+.rootfs = \(jc: build.JobCtx) build.FS {
+    (docker.rootfs jc (image jc))
 }
 
 /// fileAt pulls a single file out of the image's rootfs.
-.fileAt = \(ctx: build.Ctx, path: String) build.FS {
-    (build.fileAt ctx (rootfs ctx) path)
+.fileAt = \(jc: build.JobCtx, path: String) build.FS {
+    (build.fileAt jc (rootfs jc) path)
 }

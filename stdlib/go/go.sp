@@ -6,8 +6,8 @@ debian = (#import "linux/dist/debian")
 /// and expands it into a wantfs tree. The archive is a gzip-compressed tar, so
 /// download.tree detects the container by magic bytes and decompresses it
 /// before unpacking the tar.
-toolchain = \(ctx: b.Ctx) b.FS {
-    (b.downloadTree ctx {
+toolchain = \(jc: b.JobCtx) b.FS {
+    (b.downloadTree jc {
         .urls   = (urls)
         .hash   = hash
         .algo   = "sha256"
@@ -19,8 +19,8 @@ toolchain = \(ctx: b.Ctx) b.FS {
 /// ("go") becomes the container root. The toolchain is self-contained (the
 /// `go` binary plus its bundled GOROOT), so this re-rooted tree is all the
 /// container needs at /usr/local/go.
-rootfs = \(ctx: b.Ctx, dist: b.FS) b.FS {
-    (b.pick ctx dist topDir)
+rootfs = \(jc: b.JobCtx, dist: b.FS) b.FS {
+    (b.pick jc dist topDir)
 }
 
 /// spawn runs one command in a minimal container: a Debian userland at /, the
@@ -31,10 +31,11 @@ rootfs = \(ctx: b.Ctx, dist: b.FS) b.FS {
 /// cache or a vendor directory. The single captured output tree is returned in
 /// the CSpawnResult.
 spawn = \(ctx: b.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String, init_path: String, args: (#List String)) linux.CSpawnResult {
-    deb  = (debian.rootfs ctx)
-    tool = (rootfs ctx (toolchain ctx))
+    jc   = (b.jobctx ctx)
+    deb  = (debian.rootfs jc)
+    tool = (rootfs jc (toolchain jc))
 
-    (linux.run ctx {
+    (linux.run jc {
         .init    = (linux.initPath init_path)
         .args    = args
         .env     = [

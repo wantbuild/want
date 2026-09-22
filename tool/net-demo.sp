@@ -12,9 +12,10 @@ debian = (#import "linux/dist/debian")
 /// instead of a completed connection. The container's exit code is returned.
 
 \(ctx: build.Ctx) AnyValue {
-    rootfs = (debian.rootfs ctx)
-    res    = (linux.run ctx {
-        .init    = (linux.initMemfd (build.fileAt ctx rootfs "/usr/bin/bash"))
+    jc     = (build.jobctx ctx)
+    rootfs = (debian.rootfs jc)
+    res    = (linux.run jc {
+        .init    = (linux.initMemfd (build.fileAt jc rootfs "/usr/bin/bash"))
         .args    = [
             "/usr/bin/bash",
             "-c",

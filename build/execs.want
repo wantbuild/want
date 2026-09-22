@@ -13,13 +13,14 @@ configs  = [
 
 .input = [(paths.unit "build.zig"), (paths.unit "build.zig.zon"), (paths.prefix "src/"), (paths.prefix "stdlib/")]
 .do    = \(ctx: build.Ctx) build.FS {
+    jc    = (build.jobctx ctx)
     input = (build.input ctx)
 
-    (build.tree (#map configs \(cfg: Platform) build.Ent {
+    (build.tree jc (#map configs \(cfg: Platform) build.Ent {
         arch   = (cfg 0)
         os     = (cfg 1)
-        zigout = (zig.build input)
-        bin    = (build.pick zigout "want")
+        zigout = (zig.build jc input)
+        bin    = (build.pick jc zigout "want")
         name   = (#flatten (#list ["want_", os, "_", arch]))
 
         (build.ent name bin)

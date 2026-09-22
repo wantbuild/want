@@ -48,8 +48,8 @@ mkPickTask = \(root: FS, path: String) PickTask {
 /// want.pick op: the file at path becomes the root of a fresh single-file
 /// FS (the shape linux.cspawn's executable wants), or a directory's subtree
 /// becomes the new root.
-.pick = \(ctx: Ctx, root: FS, path: String) FS {
-    (#unwrapAnyValue FS (await ctx (spawn ctx "want.pick"
+.pick = \(jc: JobCtx, root: FS, path: String) FS {
+    (#unwrapAnyValue FS (await jc (spawn jc "want.pick"
         (#anyValue (mkPickTask root path)))))
 }
 
@@ -57,14 +57,14 @@ mkPickTask = \(root: FS, path: String) PickTask {
 /// the new root. It is the same host want.pick op as pick, named for the
 /// pick-a-new-root use (e.g. stripping a distribution tarball's top-level
 /// directory so the toolchain sits at the container root).
-.pickRoot = \(ctx: Ctx, root: FS, path: String) FS {
-    (pick ctx root path)
+.pickRoot = \(jc: JobCtx, root: FS, path: String) FS {
+    (pick jc root path)
 }
 
 /// fileAt picks the single file at path out of an FS, returning it as a flat
 /// single-file FS.
-.fileAt = \(ctx: Ctx, root: FS, path: String) FS {
-    (pick ctx root path)
+.fileAt = \(jc: JobCtx, root: FS, path: String) FS {
+    (pick jc root path)
 }
 
 /// input recovers the target's input tree from the build context: the
@@ -101,8 +101,8 @@ mkTreeSpec = \(ents: (#List Ent)) TreeSpec {
 /// tree assembles named single-file filesystems into one tree through the
 /// host want.tree op: each entry's file becomes a file at its name, in
 /// entry order.
-.tree = \(ctx: Ctx, ents: (#List Ent)) FS {
-    (#unwrapAnyValue FS (await ctx (spawn ctx "want.tree"
+.tree = \(jc: JobCtx, ents: (#List Ent)) FS {
+    (#unwrapAnyValue FS (await jc (spawn jc "want.tree"
         (#anyValue (mkTreeSpec ents)))))
 }
 
@@ -122,15 +122,15 @@ mkLsTask = \(root: FS, path: String) LsTask {
 /// ls returns the immediate children of the directory path within root, as a
 /// list of names in ascending order. The path "" names the root of the tree.
 /// The host faults if path is not an existing directory.
-.ls = \(ctx: Ctx, root: FS, path: String) (#List String) {
-    (#unwrapAnyValue (#List String) (await ctx (spawn ctx "want.ls"
+.ls = \(jc: JobCtx, root: FS, path: String) (#List String) {
+    (#unwrapAnyValue (#List String) (await jc (spawn jc "want.ls"
         (#anyValue (mkLsTask root path)))))
 }
 
 /// emptyDir returns an empty filesystem tree through the want.emptyDir
 /// operator. It is the value callers pass where a module cache is required but
 /// the module has no dependencies.
-.emptyDir = \(ctx: Ctx) FS {
-    (#unwrapAnyValue FS (await ctx (spawn ctx "want.emptyDir"
+.emptyDir = \(jc: JobCtx) FS {
+    (#unwrapAnyValue FS (await jc (spawn jc "want.emptyDir"
         (#anyValue ((#Product) {})))))
 }

@@ -46,16 +46,21 @@ ns = (#import "ns")
     .awaited   = JobID
 })
 
+/// JobCtx is the build's job port: the capability a task needs to spawn child
+/// jobs and await their results. The motor is JobReq, the sensor JobResp,
+/// matching the descriptor the host annotates the context's "sys" entry with.
+.JobCtx = (#Port JobReq JobResp)
+
 /// mkTask builds the task envelope a spawn sends through the JobCtx port.
 mkTask = \(op: String, input: AnyValue) Task {
     {.op_name = op .input = input}
 }
 
-/// jobPort recovers the typed JobCtx (sys) port from the context. The sys
-/// entry is a Maybe-wrapped AnyValue-wrapped Port token; unwrapAnyValue derefs
-/// the AnyValue back to the (Port JobReq JobResp) it carries.
-jobPort = \(ctx: Ctx) (#Port JobReq JobResp) {
-    (#unwrapAnyValue (#Port JobReq JobResp) ((ns.get ctx "sys") 1))
+/// jobctx recovers the typed JobCtx (sys) port from the context namespace. The
+/// sys entry is a Maybe-wrapped AnyValue-wrapped Port token; unwrapAnyValue
+/// derefs the AnyValue back to the (Port JobReq JobResp) it carries.
+.jobctx = \(ctx: ns.NS) JobCtx {
+    (#unwrapAnyValue JobCtx ((ns.get ctx "sys") 1))
 }
 
 /// jobReqSpawn/jobReqInspect/jobReqAwaitAny build the JobReq motor cases.
@@ -78,24 +83,24 @@ jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
 /// plain Product[String, AnyValue] so the host's sys.Task matches. The host
 /// answers a spawn request with the `.spawned` case, so its payload (`resp 0`)
 /// is the JobID.
-.spawn = \(ctx: Ctx, op: String, input: AnyValue) JobID {
-    resp = (#interact (jobPort ctx) (jobReqSpawn (mkTask op input)))
+.spawn = \(jc: JobCtx, op: String, input: AnyValue) JobID {
+    resp = (#interact jc (jobReqSpawn (mkTask op input)))
 
     (resp 0)
 }
 
 /// awaitAny blocks until one of ids is done and returns its JobID. The host
 /// answers with the `.awaited` case (resp 2).
-.awaitAny = \(ctx: Ctx, ids: (#List JobID)) JobID {
-    resp = (#interact (jobPort ctx) (jobReqAwaitAny ids))
+.awaitAny = \(jc: JobCtx, ids: (#List JobID)) JobID {
+    resp = (#interact jc (jobReqAwaitAny ids))
 
     (resp 2)
 }
 
 /// inspect returns the current JobState of a child job without blocking. The
 /// host answers with the `.inspected` case (resp 1).
-.inspect = \(ctx: Ctx, id: JobID) JobState {
-    resp = (#interact (jobPort ctx) (jobReqInspect id))
+.inspect = \(jc: JobCtx, id: JobID) JobState {
+    resp = (#interact jc (jobReqInspect id))
 
     (resp 1)
 }
@@ -121,9 +126,9 @@ jobResultValue = \(r: JobResult) Unit {
 /// await waits for the child job `id` to finish and returns its result. A
 /// job that finished with an error faults with the error value. Like
 /// jobResultValue, it uses the Unit convention so its fault arm erases.
-.await = \(ctx: Ctx, id: JobID) Unit {
-    done_id = (awaitAny ctx [id])
-    st      = (inspect ctx done_id)
+.await = \(jc: JobCtx, id: JobID) Unit {
+    done_id = (awaitAny jc [id])
+    st      = (inspect jc done_id)
 
     (#match (#which st) {
         0: (#apply failJob (#anyValue st)),

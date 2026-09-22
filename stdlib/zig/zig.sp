@@ -10,8 +10,8 @@ ns     = (#import "ns")
 /// mirrors.sp's `urls` proc, which maps "/" ++ tarballName over the mirror
 /// bases; each mirror is tried in order until the tarball's sha256 matches the
 /// pinned hash.
-latest = \(ctx: std.Ctx) std.FS {
-    (std.downloadTree ctx {
+latest = \(jc: std.JobCtx) std.FS {
+    (std.downloadTree jc {
         .urls   = (urls)
         .hash   = hash
         .algo   = "sha256"
@@ -24,8 +24,8 @@ latest = \(ctx: std.Ctx) std.FS {
 /// root. The zig toolchain is fully self-contained (a statically-linked `zig`
 /// binary plus its bundled lib/), so this re-rooted tree is all a container
 /// needs to run zig.
-.rootfs = \(ctx: std.Ctx, dist: std.FS) std.FS {
-    (std.pickRoot ctx dist topDir)
+.rootfs = \(jc: std.JobCtx, dist: std.FS) std.FS {
+    (std.pickRoot jc dist topDir)
 }
 
 /// build runs `zig build` over the source tree `src` in a container and
@@ -35,10 +35,10 @@ latest = \(ctx: std.Ctx) std.FS {
 /// output), and /tmp holds the caches. The container's exit code is not
 /// checked here: a failed build yields whatever zig wrote before failing,
 /// which the caller observes as a missing or partial tree.
-.build = \(ctx: std.Ctx, src: std.FS) std.FS {
-    dist = (latest ctx)
-    tool = (rootfs ctx dist)
-    res  = (linux.run ctx {
+.build = \(jc: std.JobCtx, src: std.FS) std.FS {
+    dist = (latest jc)
+    tool = (rootfs jc dist)
+    res  = (linux.run jc {
         .init    = (linux.initPath "/zig")
         .args    = [
             "/zig",
@@ -83,9 +83,10 @@ latest = \(ctx: std.Ctx) std.FS {
 /// unpacked distribution, wiring stdio to the host and forwarding `args` to
 /// the `zig` binary. The container's exit code is returned.
 .run = \(ctx: std.Ctx, args: (#List String)) AnyValue {
-    dist = (latest ctx)
-    tool = (rootfs ctx dist)
-    res  = (linux.run ctx {
+    jc   = (std.jobctx ctx)
+    dist = (latest jc)
+    tool = (rootfs jc dist)
+    res  = (linux.run jc {
         .init    = (linux.initPath "/zig")
         .args    = (#concat ((#List String) ["/zig"]) args)
         .env     = ["PATH=/usr/bin", "HOME=/root"]
@@ -123,10 +124,11 @@ StdIO = (#Port Unit Unit)
 /// project's UI compile. Change that argument to build a displayable binary in
 /// a container that has the matching Wayland libraries installed.
 .watch = \(ctx: std.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
-    deb  = (debian.rootfs ctx)
-    dist = (latest ctx)
-    tool = (rootfs ctx dist)
-    res  = (linux.run ctx {
+    jc   = (std.jobctx ctx)
+    deb  = (debian.rootfs jc)
+    dist = (latest jc)
+    tool = (rootfs jc dist)
+    res  = (linux.run jc {
         .init    = (linux.initPath "/zig/zig")
         .args    = ["/zig/zig", "build", "--watch", "-Draylib_display=headless"]
         .env     = [

@@ -26,7 +26,7 @@ pub const task_marshaller: zigcelium.Marshaller = .{
 };
 
 /// sysPortAnyValue wraps a JobCtx (`sys`) port token in an AnyValue typed as
-/// the canonical `(Port JobReq JobResp)`. build.sp's `jobPort` unwraps the sys
+/// the canonical `(Port JobReq JobResp)`. build.sp's `jobctx` unwraps the sys
 /// context entry with that type, and AnyValue unwrap checks the carried
 /// descriptor, so the host must annotate the port with the same descriptor the
 /// spore stdlib names (rather than an opaque `Port(void, void)`).

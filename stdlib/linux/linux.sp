@@ -240,12 +240,12 @@ ns    = (#import "ns")
 /// Struct (its base Product is the same plain Product the spec would uncraft
 /// to). Network interfaces come from the spec; `want run --net` additionally
 /// attaches an observe-only interface at the executor.
-.run = \(ctx: build.Ctx, cspec: CSpec) CSpawnResult {
-    (#unwrapAnyValue CSpawnResult (build.await ctx (build.spawn ctx "linux.cspawn" (#anyValue cspec))))
+.run = \(jc: build.JobCtx, cspec: CSpec) CSpawnResult {
+    (#unwrapAnyValue CSpawnResult (build.await jc (build.spawn jc "linux.cspawn" (#anyValue cspec))))
 }
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat
 /// single-file FS.
-.fileAtPath = \(ctx: build.Ctx, root: build.FS, path: String) build.FS {
-    (build.fileAt ctx root path)
+.fileAtPath = \(jc: build.JobCtx, root: build.FS, path: String) build.FS {
+    (build.fileAt jc root path)
 }

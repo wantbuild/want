@@ -97,9 +97,10 @@ test "want stdlib packages compile cleanly" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    // docker, linux, and zig import build; a clean compile proves the FS type,
-    // Task, spawn, pick, and the CSpec container shape all type-check.
-    for ([_][]const u8{ "docker", "linux", "zig" }) |pkg| {
+    // docker, linux, zig, and go import build; a clean compile proves the FS
+    // type, Task, spawn, pick, the CSpec container shape, and the JobCtx port
+    // all type-check.
+    for ([_][]const u8{ "docker", "linux", "zig", "go" }) |pkg| {
         const mod = builder.build(std.testing.io, store.ro(), store.wo(), pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -308,7 +309,7 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
     const wo = store.wo();
 
     // A program that yields the AnyType descriptor the spore stdlib names for
-    // the sys (JobCtx) port. build.jobPort unwraps the sys context entry with
+    // the sys (JobCtx) port. build.jobctx unwraps the sys context entry with
     // (Port JobReq JobResp), and AnyValue unwrap checks that descriptor, so the
     // host's assembleCtx entry must carry a byte-identical descriptor.
     const src =
