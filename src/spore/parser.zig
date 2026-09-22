@@ -350,7 +350,28 @@ pub const Parser = struct {
         }
 
         while (true) {
+            self.skipHorizontalWhitespace(source, index);
+            const pos = index.*;
+            if (self.parseNewline(source, index)) {
+                try nodes.append(self.gpa(), .{
+                    .beg = @as(u32, @intCast(pos)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .Newline,
+                });
+                continue;
+            }
+            self.skipWhitespace(source, index);
+            if (self.consumeIf(source, index, '}')) break;
             const item_beg = index.*;
+            if (self.parseComment(source, index)) |comment_text| {
+                try nodes.append(self.gpa(), .{
+                    .beg = @as(u32, @intCast(item_beg)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .{ .Comment = comment_text },
+                });
+                continue;
+            }
+
             const value = self.parseValue(source, index, diags);
             if (value) |node| {
                 try nodes.append(self.gpa(), node);
@@ -399,6 +420,10 @@ pub const Parser = struct {
         }
 
         while (true) {
+            self.skipWhitespace(source, index);
+            // Comments are layout between statements (a Body's elements
+            // carry no comment nodes, unlike the whole-file Body).
+            if (self.parseComment(source, index)) |_| continue;
             const item_beg = index.*;
             const elem = self.parseBodyElem(source, index, diags) catch |err| {
                 try self.record(diags, err, @intCast(item_beg), @intCast(index.*));
@@ -443,7 +468,28 @@ pub const Parser = struct {
         }
 
         while (true) {
+            self.skipHorizontalWhitespace(source, index);
+            const pos = index.*;
+            if (self.parseNewline(source, index)) {
+                try nodes.append(self.gpa(), .{
+                    .beg = @as(u32, @intCast(pos)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .Newline,
+                });
+                continue;
+            }
+            self.skipWhitespace(source, index);
+            if (self.consumeIf(source, index, ']')) break;
             const item_beg = index.*;
+            if (self.parseComment(source, index)) |comment_text| {
+                try nodes.append(self.gpa(), .{
+                    .beg = @as(u32, @intCast(item_beg)),
+                    .end = @as(u32, @intCast(index.*)),
+                    .parsed = .{ .Comment = comment_text },
+                });
+                continue;
+            }
+
             const value = self.parseValue(source, index, diags);
             if (value) |node| {
                 try nodes.append(self.gpa(), node);
@@ -481,6 +527,9 @@ pub const Parser = struct {
         var trailing_comma = false;
         while (true) {
             self.skipWhitespace(source, index);
+            // Comments are layout between rows (a Table's rows carry no
+            // comment nodes, unlike arrays and products).
+            if (self.parseComment(source, index)) |_| continue;
             if (self.consumeIf(source, index, '}')) break;
 
             const key_beg = index.*;

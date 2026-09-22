@@ -112,12 +112,12 @@ pub const proc_input_flag: u24 = 1;
 pub const LambdaKind = enum { auto, closure, proc };
 
 /// numWidth returns the smallest bit width that can hold `v`: 1 bit for 0/1,
-/// 8 for a byte, otherwise 16 (the largest value imm can encode is 24 bits,
-/// and match value constants are limited to u16).
-pub fn numWidth(v: u16) u8 {
+/// 8 for a byte, 16 for a short, otherwise 32.
+pub fn numWidth(v: u32) u8 {
     if (v <= 1) return 1;
     if (v <= 0xFF) return 8;
-    return 16;
+    if (v <= 0xFFFF) return 16;
+    return 32;
 }
 
 /// Code is a compiled expression: the program node it lowered to plus its
@@ -355,12 +355,9 @@ pub fn flatParamType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *cons
 
 /// fitsWidth reports whether value `v` can be represented at bit width `w`
 /// without truncation.
-pub fn fitsWidth(v: u16, w: u16) bool {
-    return switch (w) {
-        1 => v <= 1,
-        8 => v <= 0xFF,
-        else => v <= 0xFFFF,
-    };
+pub fn fitsWidth(v: u32, w: u16) bool {
+    if (w >= 32) return true;
+    return v < (@as(u32, 1) << @intCast(w));
 }
 
 /// boundParam builds the scope Code for a lambda parameter bound to `node`:
@@ -724,6 +721,17 @@ pub const Gen = struct {
     /// bits: post the bits as one blob (a Ref to the packed element array),
     /// then craft a {ref, len} List value naming that blob.
     pub fn buildListValue(self: *Gen, io: std.Io, wo: stores.WO, bits: myc.Builder.Node, len: usize, elem_at: myc.AnyType) anyerror!myc.Builder.Node {
+        // An empty list is a compile-time constant over a genuinely empty data
+        // blob: the POST of a zero-width immediate writes a byte-rounded
+        // register, and LIST_CONCAT joins cells' blobs whole, so a padded empty
+        // seed would leak a zero byte into every concatenation.
+        if (len == 0) {
+            const data_cid = try wo.post(io, 0, &.{});
+            const lv = myc.List(myc.Opaque){ .ref = .{ .cid = data_cid }, .len = 0 };
+            const list_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
+            const list_at = try anyTypeFor(io, wo, list_ty);
+            return self.addConst(std.mem.asBytes(&lv), list_at);
+        }
         // Re-type the packed element bits as their Array[elem, len] shape before
         // POSTing: the blob's salt derives from the posted value's own type
         // (values.storeKey), and the sync reads list data as Array[elem, len].
@@ -842,7 +850,7 @@ const AnalysisStore = struct {
 /// diagnosed. The program's constants product is built after the body
 /// compiles, then the program is validated by mycelium's checker against
 /// `ctx`. `diag_beg`/`diag_end` locate an internal-checker diagnostic.
-pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.AST.Body, expected: ?myc.DynType, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.AST.Body, expected: ?myc.DynType, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32, top: bool) anyerror!myc.AnyProg {
     // A body that holds only assignments can still be a value: a Struct or
     // TaggedUnion value body typed by the expected Distinct (its exports
     // name the fields).
@@ -856,13 +864,13 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
                         .product => |fs| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, fs, StructLayout)) |layout| {
                                 defer std.heap.page_allocator.free(layout.fields);
-                                return finishBodyProgram(io, wo, gen, diags, try compileStructLiteral(io, wo, gen, scope, diags, body_node, layout, null), false, ctx, diag_beg, diag_end);
+                                return finishBodyProgram(io, wo, gen, diags, try compileStructLiteral(io, wo, gen, scope, diags, body_node, layout, null, top), false, ctx, diag_beg, diag_end);
                             }
                         },
                         .sum => |cases| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, cases, UnionLayout)) |layout| {
                                 defer std.heap.page_allocator.free(layout.fields);
-                                return finishBodyProgram(io, wo, gen, diags, try compileUnionLiteral(io, wo, gen, scope, diags, body_node, layout, null), false, ctx, diag_beg, diag_end);
+                                return finishBodyProgram(io, wo, gen, diags, try compileUnionLiteral(io, wo, gen, scope, diags, body_node, layout, null, top), false, ctx, diag_beg, diag_end);
                             }
                         },
                         else => {},
@@ -951,15 +959,21 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
     return anyprog;
 }
 
-/// compileScriptProgram lowers a script's final expression to a Lazy value:
-/// the expression compiles into a zero-input program (no parameters, no
-/// captures), which is validated and then wrapped as `myc.Lazy(MT)`, where
-/// `MT = typeOfMarshal(T)` is the mycelium type of the script's result. The
-/// expected type for the expression is derived from `MT`, so the Lazy's
-/// output descriptor is exactly `MT` (matching
-/// `unwrapAnyValue(myc.Lazy(MT))`), letting the compiler infer literals whose
-/// type is only known from context.
-pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, node: ast_mod.AST, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
+/// compileScriptProgram lowers a script's Body to a Lazy value: the body
+/// compiles into a zero-input program (no parameters, no captures), which is
+/// validated and then wrapped as `myc.Lazy(MT)`, where `MT = typeOfMarshal(T)`
+/// is the mycelium type of the script's result. The expected type for the
+/// body is derived from `MT`, so the Lazy's output descriptor is exactly `MT`
+/// (matching `unwrapAnyValue(myc.Lazy(MT))`), letting the compiler infer
+/// literals whose type is only known from context.
+///
+/// The body is the script's whole Body (its statements in source order). A
+/// body whose last statement is a single expression evaluates to it, as
+/// before; a body of assignments only is a value when the expected type is a
+/// Distinct Struct or TaggedUnion — its exports name the fields/cases (a
+/// `.want` file's `.input`/`.do`). `diag_beg`/`diag_end` locate
+/// internal-checker diagnostics.
+pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, body: ast_mod.AST.Body, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
@@ -975,13 +989,11 @@ pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io
     var expected_arena = std.heap.ArenaAllocator.init(alloc);
     defer expected_arena.deinit();
     const expected = try scriptExpectedType(T, io, wo, ro, expected_arena.allocator());
-    var final_node = node;
-    const body = [_]ast_mod.AST.BodyElem{.{ .single = &final_node }};
     // The script is a Lazy whose output is the expression's marshaled type.
     const out_at = if (expected) |et| try anyTypeFor(io, wo, et) else try anyTypeFor(io, wo, .{ .any_value = .{} });
     const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
 
-    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body[0..], expected, ctx, node.beg, node.end);
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body, expected, ctx, diag_beg, diag_end, true);
 
     return makeLazyValue(T, zctx, io, anyprog);
 }
@@ -1128,7 +1140,7 @@ pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO,
     // body is strict and requires `#anyValue` for concrete results.
     gen.implicit_anyvalue = (expected == null and ret_ty == null);
     const body_expected: ?myc.DynType = expected orelse ret_ty orelse .{ .any_value = .{} };
-    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body.parsed.Body, body_expected, ctx, body.beg, body.end);
+    const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body.parsed.Body, body_expected, ctx, body.beg, body.end, false);
 
     return makeProcValue(io, wo, in_at, out_at, anyprog, if (closure) 0 else proc_input_flag);
 }
@@ -1191,13 +1203,13 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                             .product => |fs| {
                                 if (try structLayoutFromMark(io, wo, gen, exp.distinct, fs, StructLayout)) |layout| {
                                     defer std.heap.page_allocator.free(layout.fields);
-                                    break :blk try compileStructLiteral(io, wo, gen, scope, diags, node, layout, expected);
+                                    break :blk try compileStructLiteral(io, wo, gen, scope, diags, node, layout, expected, false);
                                 }
                             },
                             .sum => |cases| {
                                 if (try structLayoutFromMark(io, wo, gen, exp.distinct, cases, UnionLayout)) |layout| {
                                     defer std.heap.page_allocator.free(layout.fields);
-                                    break :blk try compileUnionLiteral(io, wo, gen, scope, diags, node, layout, expected);
+                                    break :blk try compileUnionLiteral(io, wo, gen, scope, diags, node, layout, expected, false);
                                 }
                             },
                             else => {},
@@ -1253,7 +1265,7 @@ fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
 /// otherwise CannotInfer.
 pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.DynType) anyerror!Code {
     _ = .{ io, wo, diags, node };
-    const v = try std.fmt.parseInt(u16, s, 0);
+    const v = try std.fmt.parseInt(u32, s, 0);
     if (expected) |exp| {
         switch (classifyExpected(exp)) {
             .any => {},
@@ -1337,6 +1349,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
                 return compileEnumValue(io, wo, gen, scope, diags, node, exp.distinct, s, expected);
             }
         }
+        diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
         return error.UndefinedSymbol;
     };
     if (expected) |exp| {
@@ -1517,10 +1530,19 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
             },
         }
     }
-    const captures = try collectCaptures(gen.alloc, lambda, scope);
+    // A lambda compiled against a plain Proc expected type is a proc: procs
+    // cannot capture, so its free variables must resolve at compile time
+    // (the values index / file scope) rather than as enclosing-scope
+    // captures. This is the shape module defs compile with (their lambdas
+    // get a null parent), and the shape a script's exported do proc needs:
+    // the script's top-level locals are compile-time values, so a reference
+    // resolves without a capture, and the proc value conforms to the plain
+    // Proc field type instead of tripping over a closure wrapper.
+    const want_proc = if (expected) |exp| (std.meta.activeTag(exp) == .proc and !want_closure) else false;
+    const captures = if (want_proc) try gen.alloc.alloc(Capture, 0) else try collectCaptures(gen.alloc, lambda, scope);
     defer gen.alloc.free(captures);
     const actual_kind: LambdaKind = if (kind == .closure or want_closure) .closure else kind;
-    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, actual_kind, scope, gen.analyzer);
+    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, lambda, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, actual_kind, if (want_proc) null else scope, gen.analyzer);
     if (captures.len > 0 or actual_kind == .closure) {
         return buildClosureValue(io, wo, gen, proc_value, captures);
     }
@@ -1658,13 +1680,62 @@ pub fn compileCidLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
+/// literalItems filters a literal's item nodes to the value-bearing ones:
+/// Newline and Comment nodes are layout between elements (the parser keeps
+/// them so an AST round-trips). `all` is the filter's owned buffer — free it
+/// — and `kept` the surviving nodes.
+const LiteralItems = struct {
+    all: []ast_mod.AST,
+    kept: []const ast_mod.AST,
+};
+
+fn literalItems(alloc: std.mem.Allocator, items: []const ast_mod.AST) !LiteralItems {
+    const buf = try alloc.alloc(ast_mod.AST, items.len);
+    errdefer alloc.free(buf);
+    var n: usize = 0;
+    for (items) |it| switch (it.parsed) {
+        .Newline, .Comment => {},
+        else => {
+            buf[n] = it;
+            n += 1;
+        },
+    };
+    return .{ .all = buf, .kept = buf[0..n] };
+}
+
+/// literalPairs filters a Table's rows to those whose key and value are both
+/// value-bearing (Newline and Comment nodes are layout). `all` is the
+/// filter's owned buffer — free it — and `kept` the surviving rows.
+const LiteralPairs = struct {
+    all: []ast_mod.AST.Pair,
+    kept: []const ast_mod.AST.Pair,
+};
+
+fn literalPairs(alloc: std.mem.Allocator, rows: []const ast_mod.AST.Pair) !LiteralPairs {
+    const buf = try alloc.alloc(ast_mod.AST.Pair, rows.len);
+    errdefer alloc.free(buf);
+    var n: usize = 0;
+    for (rows) |pair| {
+        const key_layout = pair.left.parsed == .Newline or pair.left.parsed == .Comment;
+        const val_layout = pair.right.parsed == .Newline or pair.right.parsed == .Comment;
+        if (key_layout or val_layout) continue;
+        buf[n] = pair;
+        n += 1;
+    }
+    return .{ .all = buf, .kept = buf[0..n] };
+}
+
 /// compileListLiteral compiles an array literal `[a, b, ...]` against an
 /// expected Array[T, n] type: each element is compiled against T, the
 /// element nodes are concatenated, and the bits are crafted with the
 /// array's type. Against an expected List[T] it instead posts the
 /// concatenated element bits as one blob and crafts a {ref, len} List — the
 /// same lowering products use.
-pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, raw_items: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    // Newline and Comment nodes are layout between elements.
+    const li = try literalItems(gen.alloc, raw_items);
+    defer gen.alloc.free(li.all);
+    const items = li.kept;
     if (items.len > MaxParams) return error.TooManyParameters;
     const exp = expected orelse return error.CannotInfer;
     switch (exp) {
@@ -1769,7 +1840,11 @@ pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerro
 
 /// compileProductLiteral compiles a positional `{a, b}` literal against an
 /// expected product type.
-pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, items: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, raw_items: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    // Newline and Comment nodes are layout between elements.
+    const li = try literalItems(gen.alloc, raw_items);
+    defer gen.alloc.free(li.all);
+    const items = li.kept;
     // The empty product is the zero-width Unit value; it needs no expected
     // type to lower.
     if (items.len == 0) {
@@ -1879,7 +1954,7 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
 /// type. The body's locals are ordinary temporaries the exports may use.
 /// The fields are concat'd in declaration order and crafted with the
 /// Distinct descriptor whose mark records the name->index mapping.
-pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: StructLayout, expected: ?myc.DynType) anyerror!Code {
+pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: StructLayout, expected: ?myc.DynType, top: bool) anyerror!Code {
     const body = switch (value.parsed) {
         .Body => |b| b,
         else => return error.StructExpectedBody,
@@ -1927,11 +2002,25 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
     defer body_scope.deinit();
 
     // The body's locals are ordinary temporaries: exported field values may
-    // read them.
+    // read them. A failed local is recorded and skips the literal (its
+    // export slots may depend on it).
     for (locals.items) |a| switch (classifyLabel(a.label)) {
-        .discard => _ = try compileAST(io, wo, gen, &body_scope, diags, a.value, null),
+        .discard => {
+            _ = compileAST(io, wo, gen, &body_scope, diags, a.value, null) catch |e| {
+                try errors.recordErr(diags, e, a.value.beg, a.value.end);
+                return error.CompileFailed;
+            };
+        },
         else => {
-            const res = try compileAST(io, wo, gen, &body_scope, diags, a.value, null);
+            // At the top of a script program, a local already lowered into
+            // the values index is not re-bound: its references resolve
+            // through the index, so re-binding would leave the runtime
+            // copy unread and fail the unused-local check.
+            if (top and gen.values.get(ast_mod.AST.labelName(a.label)) != null) continue;
+            const res = compileAST(io, wo, gen, &body_scope, diags, a.value, null) catch |e| {
+                try errors.recordErr(diags, e, a.value.beg, a.value.end);
+                return error.CompileFailed;
+            };
             try body_scope.put(ast_mod.AST.labelName(a.label), res, true, a.beg, a.end);
         },
     };
@@ -1939,7 +2028,10 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
     var bits: ?myc.Builder.Node = null;
     for (0..layout.fields.len) |k| {
         const field_ty = layout.fields[k].ty;
-        var node = (try compileAST(io, wo, gen, &body_scope, diags, slots[k], field_ty)).node;
+        var node = (compileAST(io, wo, gen, &body_scope, diags, slots[k], field_ty) catch |e| {
+            try errors.recordErr(diags, e, slots[k].beg, slots[k].end);
+            return error.CompileFailed;
+        }).node;
         if (concatCellNeedsWrap(field_ty)) {
             node = try wrapCellAsUnit(io, wo, gen, node, field_ty);
         }
@@ -1961,7 +2053,7 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 /// crafted with the Distinct descriptor. Cases whose type has no
 /// statically-known width (and thus no static alignment) are rejected,
 /// since struct/union alignment is out of scope for now.
-pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: UnionLayout, expected: ?myc.DynType) anyerror!Code {
+pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, layout: UnionLayout, expected: ?myc.DynType, top: bool) anyerror!Code {
     const body = switch (value.parsed) {
         .Body => |b| b,
         else => return error.UnionExpectedBody,
@@ -2018,10 +2110,24 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     defer body_scope.deinit();
 
     // The body's locals are ordinary temporaries the case export may read.
+    // A failed local is recorded and fails the literal.
     for (locals.items) |a| switch (classifyLabel(a.label)) {
-        .discard => _ = try compileAST(io, wo, gen, &body_scope, diags, a.value, null),
+        .discard => {
+            _ = compileAST(io, wo, gen, &body_scope, diags, a.value, null) catch |e| {
+                try errors.recordErr(diags, e, a.value.beg, a.value.end);
+                return error.CompileFailed;
+            };
+        },
         else => {
-            const res = try compileAST(io, wo, gen, &body_scope, diags, a.value, null);
+            // At the top of a script program, a local already lowered into
+            // the values index is not re-bound: its references resolve
+            // through the index, so re-binding would leave the runtime
+            // copy unread and fail the unused-local check.
+            if (top and gen.values.get(ast_mod.AST.labelName(a.label)) != null) continue;
+            const res = compileAST(io, wo, gen, &body_scope, diags, a.value, null) catch |e| {
+                try errors.recordErr(diags, e, a.value.beg, a.value.end);
+                return error.CompileFailed;
+            };
             try body_scope.put(ast_mod.AST.labelName(a.label), res, true, a.beg, a.end);
         },
     };
@@ -2030,7 +2136,10 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     const w = try gen.atSize(io, case_at);
     if (w > max_bits) return error.UnionWidthUnknown;
     const payload = if (w > 0)
-        (try compileAST(io, wo, gen, &body_scope, diags, case_value.?, layout.fields[sel_u].ty)).node
+        (compileAST(io, wo, gen, &body_scope, diags, case_value.?, layout.fields[sel_u].ty) catch |e| {
+            try errors.recordErr(diags, e, case_value.?.beg, case_value.?.end);
+            return error.CompileFailed;
+        }).node
     else
         try gen.imm(io, wo, 0, 0);
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
@@ -2054,12 +2163,16 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
 /// against the case's declared type. A zero-width case (Unit) contributes
 /// no payload.
 pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.AST, fields: []align(1) const myc.AnyType, expected: ?myc.DynType) anyerror!Code {
-    const pairs = switch (value.parsed) {
+    const raw_pairs = switch (value.parsed) {
         .Table => |t| t.rows,
         // A sum value names its case by index, never by export.
         .Body => return error.SumKeyNumeral,
         else => return error.SumExpectedTable,
     };
+    // Newline and Comment nodes are layout between rows.
+    const lp = try literalPairs(gen.alloc, raw_pairs);
+    defer gen.alloc.free(lp.all);
+    const pairs = lp.kept;
     if (pairs.len != 1) return error.SumNotSingleCase;
     // The key is a plain numeral: digits only, no signs, hex, or decimals.
     const sel: usize = switch (pairs[0].left.parsed) {
@@ -2120,12 +2233,12 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // A Struct type compiles its value as a name-keyed body literal.
     if (try resolveStructLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
         defer std.heap.page_allocator.free(layout.fields);
-        return try compileStructLiteral(io, wo, gen, scope, diags, children[1], layout, expected);
+        return try compileStructLiteral(io, wo, gen, scope, diags, children[1], layout, expected, false);
     }
     // A TaggedUnion compiles its value as a single-case, name-keyed body.
     if (try resolveUnionLayout(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr)) |layout| {
         defer std.heap.page_allocator.free(layout.fields);
-        return try compileUnionLiteral(io, wo, gen, scope, diags, children[1], layout, expected);
+        return try compileUnionLiteral(io, wo, gen, scope, diags, children[1], layout, expected, false);
     }
     const ty = resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, type_expr) catch |e| switch (e) {
         error.InvalidTypeExpr => return null,
@@ -3549,7 +3662,10 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             if (v._type.type2.code == .PROC or v._type.type2.code == .DISTINCT) callee = v;
         }
     }
-    if (callee == null) return error.UndefinedSymbol;
+    if (callee == null) {
+        diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{head});
+        return error.UndefinedSymbol;
+    }
     const callee_v = callee.?;
 
     // Resolve the callee's Proc descriptor: the descriptor's in/out are
@@ -3566,11 +3682,15 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const out_ty: ?myc.DynType = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, pd.out);
     const out_bits = if (out_ty) |t| dynTypeBits(t) else null;
 
-    const nargs = children.len - 1;
+    // Newline and Comment nodes are layout between arguments.
+    const la = try literalItems(gen.alloc, children[1..]);
+    defer gen.alloc.free(la.all);
+    const args_ast = la.kept;
+    const nargs = args_ast.len;
     if (nargs > MaxParams) return error.TooManyParameters;
 
     if (isProcInput(callee_v)) {
-        return conform(io, wo, gen, scope, diags, try compileProcApply(io, wo, gen, scope, diags, head, callee_v, pd.in, nargs, children, out_bits, out_ty), expected, node);
+        return conform(io, wo, gen, scope, diags, try compileProcApply(io, wo, gen, scope, diags, head, callee_v, pd.in, nargs, args_ast, out_bits, out_ty), expected, node);
     }
 
     // A closure-shaped callee: the input is Product[Ctx, In] with Ctx the
@@ -3665,7 +3785,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 /// Product from a multi-parameter proc: for one declared parameter the
 /// whole `in` descriptor is that parameter's type. Without the declaration
 /// (an imported callee) the descriptor's product fields stand in.
-pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, children: []const ast_mod.AST, out_bits: ?u16, out_ty: ?myc.DynType) anyerror!Code {
+pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, args: []const ast_mod.AST, out_bits: ?u16, out_ty: ?myc.DynType) anyerror!Code {
     const in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, in_descriptor);
     // The per-argument types: the callee's declared lambda (a def in this
     // file) is authoritative for its parameter count; a one-parameter
@@ -3703,7 +3823,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     }
 
     var nodes: [MaxParams]myc.Builder.Node = undefined;
-    for (children[1..], 0..) |arg, i| {
+    for (args, 0..) |arg, i| {
         const field_ty = try gen.loadDynType(io, wo, arg_types[i]);
         // An AnyValue/opaque slot is not a hint: compiling the argument against
         // it would implicitly erase a literal. Compile at the natural type and
@@ -3883,7 +4003,19 @@ fn resolveMemberIndex(io: std.Io, gen: *Gen, dt: myc.DistinctType, name: []const
 /// builtin); the joined name was already tried by the caller.
 pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, parts: ast_mod.AST.DotPair, expected: ?myc.DynType) anyerror!Code {
     const base_node = ast_mod.AST{ .beg = node.beg, .end = node.end, .parsed = .{ .Symbol = parts[0] } };
-    var cur = try compileSymbolRef(io, wo, gen, scope, diags, base_node, parts[0], null);
+    // The base resolves first. When it does not, the whole dotted name is
+    // the useful context (the base alone is often just an import alias, not
+    // a value in its own right), so replace the base's detail with the full
+    // name.
+    var cur = compileSymbolRef(io, wo, gen, scope, diags, base_node, parts[0], null) catch |e| {
+        if (e == error.UndefinedSymbol) {
+            var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
+            if (ast_mod.AST.joinDotPair(parts, &buf)) |full| {
+                diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{full});
+            }
+        }
+        return e;
+    };
     for (parts[1..]) |seg| {
         const t = cur.ty orelse return error.NoFieldNames;
         if (t != .distinct) return error.NoFieldNames;

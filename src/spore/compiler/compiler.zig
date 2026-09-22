@@ -491,16 +491,17 @@ pub const Compiler = struct {
     }
 
     /// compileScript compiles a single file as a script. Unlike compile, it
-    /// does not build a Module: directives (`test`), import bindings, and
-    /// definitions are processed so they are available, and the last
-    /// top-level expression is compiled into a zero-input program and returned
-    /// as a `myc.Lazy(MT)` value, where `MT` is the mycelium (marshaled) type of
-    /// `T`. `MT` is also the expected type the expression is compiled against,
-    /// so context-typed literals infer their type. Any non-directive expression
-    /// form is accepted (an SExpr, array, table, string, number, ...); Newline
-    /// and Comment nodes do not count. Earlier non-directive expressions are
-    /// ignored. Diagnostics are recorded in `diags`; a failed script returns
-    /// error.CompileFailed.
+    /// does not build a Module: the file's whole Body compiles into a
+    /// zero-input program and is returned as a `myc.Lazy(MT)` value, where
+    /// `MT` is the mycelium (marshaled) type of `T`. `MT` is also the
+    /// expected type the body is compiled against, so context-typed literals
+    /// infer their type. A body's value is its last single expression, as
+    /// before; a body of assignments only is a value when `MT` is a Distinct
+    /// Struct or TaggedUnion — the body's exports name its fields/cases (a
+    /// `.want` file's `.input`/`.do` naming a Target's fields). Import
+    /// bindings and type defs lower compile-time (they have no runtime
+    /// statement); Newline and Comment nodes are layout. Diagnostics are
+    /// recorded in `diags`; a failed script returns error.CompileFailed.
     pub fn compileScript(self: *Self, comptime T: type, io: std.Io, wo: stores.WO, ro: stores.RO, file: File, diags: *Diagnostics) !myc.AnyValue {
         self.ro = ro;
         if (std.mem.indexOfScalar(u8, file.name, '/') != null) {
@@ -559,24 +560,73 @@ pub const Compiler = struct {
         };
         for (ast.parsed.Body) |elem| switch (elem) {
             .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
-            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
+            .assign => |a| {
+                if (ast_mod.AST.isExportLabel(a.label)) {
+                    // An export's value also compiles at runtime as a body
+                    // statement (the script's Body is the program below),
+                    // so its compile-time lowering — kept so other defs'
+                    // values can reference it — reports into a scratch
+                    // sink: a real failure surfaces once, from the runtime
+                    // statement's compile.
+                    var scratch = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
+                    defer scratch.deinit();
+                    self.applyAssign(io, wo, ro, &zctx, &scratch, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch {};
+                } else {
+                    self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end);
+                }
+            },
         };
 
         // A script's locals must each be read at least once; its final
         // expression is the result and counts as their use.
         try self.checkTopLevelLocals(diags, &ast_index, &exported, &def_order, ctx._asts.items[1..]);
 
-        // The script's result is the last single expression: scanning from the
-        // end, assignments and directives are skipped, but trailing comments
-        // and whitespace are disallowed.
-        const expr = try scriptResultNode(ast, diags);
+        // The script compiles as a Body: its statements evaluate in order and
+        // its value is the last single expression. The passes above lowered
+        // the compile-time statements into the scope and indexes, so the
+        // runtime program carries the remaining statements: value assignments
+        // (including a body's exports — against a Distinct Struct/TaggedUnion
+        // expected type they name the value's fields/cases, as a `.want`
+        // file's `.input`/`.do`) and single expressions. Import bindings and
+        // type defs are compile-time only (an import is a scope dump; a type
+        // constructor expression has no runtime lowering), and Newline/Comment
+        // nodes are layout.
+        var prog_body: std.ArrayList(ast_mod.AST.BodyElem) = .empty;
+        defer prog_body.deinit(self.allocator);
+        for (ast.parsed.Body) |elem| switch (elem) {
+            .assign => |a| {
+                if (importChildren(a.value) != null) continue;
+                if (isTypeDef(io, wo, ro, &scope, &ast_index, a.value)) continue;
+                try prog_body.append(self.allocator, elem);
+            },
+            .single => |node| switch (node.parsed) {
+                .Newline, .Comment => continue,
+                else => try prog_body.append(self.allocator, elem),
+            },
+        };
 
-        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, expr, &values_index, &builtins, &scope, &macro_index, &ast_index, &self.analyzer) catch |e| {
+        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, prog_body.items, ast.beg, ast.end, &values_index, &builtins, &scope, &macro_index, &ast_index, &self.analyzer) catch |e| {
+            // A body whose statements all failed to compile (or which holds
+            // neither exports usable as a struct value nor a final
+            // expression) is the old "no trailing expression" failure.
+            if (e == error.EmptyBody and diags.count() == 0) {
+                try diags.append("script must end with an expression", ast.beg, ast.end);
+                return error.CompileFailed;
+            }
             if (diags.count() > 0) return error.CompileFailed;
             return e;
         };
         if (diags.count() > 0) return error.CompileFailed;
         return lazy_av;
+    }
+
+    /// isTypeDef reports whether `value` is a type expression: a def whose
+    /// value resolves as a mycelium type is compile-time only. Its AnyType
+    /// value was lowered into the values index by the compile pass, and a
+    /// type constructor has no runtime lowering, so the runtime program must
+    /// not carry the statement.
+    fn isTypeDef(io: std.Io, wo: stores.WO, ro: stores.RO, scope: *const FileScope, ast_index: *const AstIndex, value: ast_mod.AST) bool {
+        return if (resolveType(std.heap.page_allocator, io, wo, ro, scope, ast_index, value)) |_| true else |_| false;
     }
 
 /// DefName is one top-level definition's name and source range, recorded in
@@ -872,6 +922,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
             if (scope.get(s)) |v| return v;
             if (values_index.get(s)) |v| return v;
             if (builtins.get(s)) |v| return v;
+            diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
             return error.UndefinedSymbol;
         }
         return switch (node.parsed) {
@@ -879,6 +930,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
                 if (builtins.get(s)) |v| break :blk v;
+                diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
                 return error.UndefinedSymbol;
             },
             .Lambda => |lambda| try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer),
@@ -960,15 +1012,122 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                 return myc.AnyValue{ .ref = .{ .cid = blob_cid }, ._type = at };
             },
             .Array => |items| {
-                // A list of strings, e.g. the mirrors' url table.
-                if (ty != .list) return error.UnsupportedConst;
-                var strs: std.ArrayList(myc.String) = .empty;
-                defer strs.deinit(self.allocator);
-                for (items) |item| {
-                    if (item.parsed != .String) return error.UnsupportedConst;
-                    try strs.append(self.allocator, try myc.String.init(io, wo, item.parsed.String));
+                // A list literal: strings give a List[String] (e.g. the
+                // mirrors' url table); tuples of strings give a list of the
+                // declared element type (e.g. ((#List Platform) rows), with
+                // Platform a product of strings).
+                const lt = switch (ty) {
+                    .list => |l| l,
+                    else => return error.UnsupportedConst,
+                };
+                return try self.typedConstList(io, wo, lt.elem, items);
+            },
+            else => return error.UnsupportedConst,
+        }
+    }
+
+    /// typedConstList materializes a `(List T) [items]` constant: every item
+    /// encodes against the element type (constElemBits), the element bits
+    /// pack at the element type's stride, and the value is the List
+    /// {ref, len} over the packed blob, tagged with the list's descriptor.
+    /// `stride` and the field offsets are in BITS; the encoded buffers are
+    /// byte-sized allocations holding the value's low bits.
+    fn typedConstList(self: *Self, io: std.Io, wo: stores.WO, elem_at: myc.AnyType, items: []const ast_mod.AST) anyerror!myc.AnyValue {
+        if (items.len == 0 or items.len > std.math.maxInt(u32)) return error.UnsupportedConst;
+        var elem_ty = myc.ManagedType.init(io, self.allocator, self.ro, elem_at) catch return error.UnsupportedConst;
+        defer elem_ty.deinit();
+        const stride: usize = @intCast(elem_ty.x.sizeOf(io, self.allocator, self.ro) catch return error.UnsupportedConst);
+        if (stride == 0) return error.UnsupportedConst;
+
+        const page = std.heap.page_allocator;
+        const buf = try page.alloc(u8, (stride * items.len + 7) / 8);
+        defer page.free(buf);
+        @memset(buf, 0);
+        for (items, 0..) |item, i| {
+            const bits = try self.constElemBits(io, wo, elem_ty.x, item);
+            defer page.free(bits);
+            if (bits.len * 8 != stride) return error.UnsupportedConst;
+            codegen.writeBitsConcat(buf, @intCast(i * stride), @intCast(stride), bits);
+        }
+
+        // The data blob is an Array(elem, n), keyed by that type's cid when
+        // the elements carry refs, else 0 (myc.List's salt rule).
+        const arr_ty: myc.DynType = .{ .array = .{ .elem = elem_at, .len = @intCast(items.len) } };
+        const sk: stores.CID = if (try arr_ty.containsRefs(io, self.allocator, self.ro))
+            (try arr_ty.toAnyType(io, wo)).ref.cid
+        else
+            0;
+        const data_cid = try wo.post(io, sk, buf);
+        // The value is the List {ref, len} over that blob, tagged with the
+        // list's descriptor (the same shape AnyValue.init posts for a
+        // concrete List(T)).
+        const lv = myc.List(myc.Opaque){ .ref = .{ .cid = data_cid }, .len = @intCast(items.len) };
+        const list_at = try myc.AnyType.init(myc.ListType, io, wo, .{ .elem = elem_at });
+        const ref = try myc.post(myc.List(myc.Opaque), io, wo, lv);
+        return .{ .ref = .{ .cid = ref.cid }, ._type = list_at };
+    }
+
+    /// constElemBits encodes one literal against a compile-time element
+    /// type, returning the value's bits packed into a byte buffer (the
+    /// buffer holds exactly the value's bit count, rounded up to bytes). A
+    /// string literal encodes a string-typed element (a list of bytes); a
+    /// tuple encodes a product element field-by-field.
+    fn constElemBits(self: *Self, io: std.Io, wo: stores.WO, elem_ty: myc.DynType, item: ast_mod.AST) anyerror![]u8 {
+        const page = std.heap.page_allocator;
+        switch (elem_ty) {
+            .list => |l| {
+                // A string-typed element (the element type is a list whose
+                // element is a Byte): the item must be a string literal.
+                const is_bytes = switch (l.elem.type2.code) {
+                    .ARRAY => blk: {
+                        var arr = try myc.ManagedType.init(io, self.allocator, self.ro, l.elem);
+                        defer arr.deinit();
+                        break :blk arr.x.array.len == 8 and arr.x.array.elem.type2.code == .BIT;
+                    },
+                    else => false,
+                };
+                if (!is_bytes) return error.UnsupportedConst;
+                if (item.parsed != .String) return error.UnsupportedConst;
+                const s = try myc.String.init(io, wo, item.parsed.String);
+                const out = try page.alloc(u8, (myc.LIST_BITS + 7) / 8);
+                errdefer page.free(out);
+                @memcpy(out, std.mem.asBytes(&s)[0..out.len]);
+                return out;
+            },
+            .product => |fields| {
+                // A product element: the item must be a tuple with one
+                // literal per field; the fields concatenate in declaration
+                // order at their declared bit widths.
+                const kids = switch (item.parsed) {
+                    .Tuple => |k| k,
+                    else => return error.UnsupportedConst,
+                };
+                if (kids.len != fields.len) return error.UnsupportedConst;
+                var parts: std.ArrayList([]u8) = .empty;
+                defer parts.deinit(page);
+                defer for (parts.items) |p| page.free(p);
+                var widths: std.ArrayList(usize) = .empty;
+                defer widths.deinit(page);
+                var total_bits: usize = 0;
+                for (fields, kids) |f, kid| {
+                    var f_ty = myc.ManagedType.init(io, self.allocator, self.ro, f) catch return error.UnsupportedConst;
+                    defer f_ty.deinit();
+                    const f_bits: usize = @intCast(f_ty.x.sizeOf(io, self.allocator, self.ro) catch return error.UnsupportedConst);
+                    const bits = try self.constElemBits(io, wo, f_ty.x, kid);
+                    if (bits.len * 8 < f_bits) return error.UnsupportedConst;
+                    try parts.append(page, bits);
+                    try widths.append(page, f_bits);
+                    total_bits += f_bits;
                 }
-                return myc.AnyValue.init(myc.List(myc.String), io, wo, try myc.List(myc.String).init(io, wo, strs.items));
+                const out = try page.alloc(u8, (total_bits + 7) / 8);
+                errdefer page.free(out);
+                @memset(out, 0);
+                var off: usize = 0;
+                for (parts.items, widths.items) |p, w| {
+                    codegen.writeBitsConcat(out, @intCast(off), @intCast(w), p);
+                    off += w;
+                }
+                return out;
             },
             else => return error.UnsupportedConst,
         }

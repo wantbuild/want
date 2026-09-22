@@ -5,31 +5,23 @@ zig   = (#import "zig")
 
 // arch, os
 Platform = (#Product String String)
-configs = [
+configs  = [
     {"amd64", "linux"},
     {"arm64", "linux"},
     {"arm64", "darwin"},
 ]
 
-.input = [
-    (paths.unit "build.zig")
-    (paths.unit "build.zig.zon")
-    (paths.prefix "src/")
-    (paths.prefix "stdlib/")
-]
-.do = \(ctx: build.Ctx) build.FS {
-    // input is the filtered view of the filesystem based on needs, defined above
+.input = [(paths.unit "build.zig"), (paths.unit "build.zig.zon"), (paths.prefix "src/"), (paths.prefix "stdlib/")]
+.do    = \(ctx: build.Ctx) build.FS {
     input = (build.input ctx)
 
     (build.tree (#map configs \(cfg: Platform) build.Ent {
-        arch = (cfg 0)
-        os = (cfg 1)
-
-        // zigout will be the zig-out directory
+        arch   = (cfg 0)
+        os     = (cfg 1)
         zigout = (zig.build input)
+        bin    = (build.pick zigout "want")
+        name   = (#flatten (#list ["want_", os, "_", arch]))
 
-        bin = (build.pick zigout "want")
-        name = (#flatten (#list ["want_" os "_" arch]))
         (build.ent name bin)
     }))
 }

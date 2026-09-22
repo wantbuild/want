@@ -1,8 +1,9 @@
 ns = (#import "ns")
 
-/// Ctx is the build context: a namespace of resources handed to every build
-/// task. It maps the well-known names "stdin", "stdout", "stderr" and "sys"
-/// to the ports a task uses to talk to the host.
+/// Ctx is the build context: a namespace handed to every build task. A build
+/// is hermetic, so the context carries only the build's job port ("sys", used
+/// to spawn sub-jobs) and the target's filtered "input" tree — no host
+/// streams, working directory, or devices.
 .Ctx = ns.NS
 
 /// Task is a well-defined unit of work handed to the host: the operator name
@@ -130,13 +131,21 @@ jobResultValue = \(r: JobResult) Unit {
     })
 }
 
-/// ctxPort recovers the raw port token a well-known context entry binds. A
-/// context entry is an AnyValue wrapping a Port token; unwrapAnyValue derefs
-/// the AnyValue back to the (Port Unit Unit) it carries. The named key must
-/// be present in the context (the build context always binds sys/stdin/stdout/
-/// stderr).
+/// ctxPort recovers the raw port token a context entry binds. A context entry
+/// is an AnyValue wrapping a Port token; unwrapAnyValue derefs the AnyValue
+/// back to the (Port Unit Unit) it carries. The named key must be present in
+/// the context (a build context binds "sys"; `want run` additionally binds
+/// stdin/stdout/stderr/cwd/devnull).
 .ctxPort = \(ctx: Ctx, name: String) (#Port Unit Unit) {
     (#unwrapAnyValue (#Port Unit Unit) ((ns.get ctx name) 1))
+}
+
+/// withInput returns the context with its "input" entry rebound to fs: the
+/// build's captured output tree becomes the next build's input tree. The new
+/// entry is prepended to the namespace list, so ns.get resolves it ahead of
+/// any stale "input" binding the context still carries.
+.withInput = \(ctx: Ctx, fs: FS) Ctx {
+    (#concat ((#List ns.Entry) [(ns.mkEntry "input" (#anyValue fs))]) ctx)
 }
 
 /// NetBackend is what a container network interface is connected to.

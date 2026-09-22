@@ -12,12 +12,31 @@ pub const Diagnostic = struct {
     end: u32,
 };
 
+/// detail_max bounds a pending detail message: the formatted context an
+/// error site attaches to an error it is about to return (e.g. which symbol
+/// was undefined).
+pub const detail_max = 192;
+
+/// Detail is a pending error detail: the message an error site formatted for
+/// `err` before returning it. errors.recordErr consumes it when the recorded
+/// error matches, so the diagnostic carries the site's context instead of
+/// the error's generic message. A detail whose error was swallowed (never
+/// recorded) stays pending until the next setDetail overwrites it;
+/// takeDetail only releases it to a matching error, so a stale detail never
+/// decorates an unrelated diagnostic.
+const Detail = struct {
+    err: anyerror,
+    msg: [detail_max]u8,
+    len: usize,
+};
+
 /// Diagnostics collects the errors produced by a single parse or compile.
 /// The caller owns it and frees it with `deinit`, so there is no ambiguity
 /// about how to free the messages it owns.
 pub const Diagnostics = struct {
     allocator: std.heap.ArenaAllocator,
     items: std.ArrayList(Diagnostic) = .empty,
+    detail: ?Detail = null,
 
     pub fn init(allocator: std.heap.ArenaAllocator) Diagnostics {
         return .{ .allocator = allocator };
@@ -59,5 +78,25 @@ pub const Diagnostics = struct {
             .beg = beg,
             .end = end,
         });
+    }
+
+    /// setDetail attaches a formatted detail message to `e`, which the
+    /// caller returns immediately after. Best effort: an oversized message
+    /// is dropped and the error reports generically.
+    pub fn setDetail(self: *Diagnostics, e: anyerror, comptime fmt: []const u8, args: anytype) void {
+        var buf: [detail_max]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, fmt, args) catch return;
+        self.detail = .{ .err = e, .msg = undefined, .len = msg.len };
+        @memcpy(self.detail.?.msg[0..msg.len], msg);
+    }
+
+    /// takeDetail returns (and clears) the pending detail when it describes
+    /// `e`; null otherwise. The message is duplicated into the arena so it
+    /// outlives the pending slot.
+    pub fn takeDetail(self: *Diagnostics, e: anyerror) ?[]const u8 {
+        const d = self.detail orelse return null;
+        self.detail = null;
+        if (d.err != e) return null;
+        return self.gpa().dupe(u8, d.msg[0..d.len]) catch null;
     }
 };

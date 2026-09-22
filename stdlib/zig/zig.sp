@@ -1,6 +1,7 @@
-build  = (#import "build")
+std    = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
+ns     = (#import "ns")
 
 /// latest fetches the pinned Zig distribution tracked by mirrors.sp through
 /// the download executor and expands it into a wantfs tree. The archive is
@@ -9,8 +10,8 @@ debian = (#import "linux/dist/debian")
 /// mirrors.sp's `urls` proc, which maps "/" ++ tarballName over the mirror
 /// bases; each mirror is tried in order until the tarball's sha256 matches the
 /// pinned hash.
-latest = \(ctx: build.Ctx) build.FS {
-    (build.downloadTree ctx {
+latest = \(ctx: std.Ctx) std.FS {
+    (std.downloadTree ctx {
         .urls   = (urls)
         .hash   = hash
         .algo   = "sha256"
@@ -23,14 +24,65 @@ latest = \(ctx: build.Ctx) build.FS {
 /// root. The zig toolchain is fully self-contained (a statically-linked `zig`
 /// binary plus its bundled lib/), so this re-rooted tree is all a container
 /// needs to run zig.
-.rootfs = \(ctx: build.Ctx, dist: build.FS) build.FS {
-    (build.pick ctx dist topDir)
+.rootfs = \(ctx: std.Ctx, dist: std.FS) std.FS {
+    (std.pickRoot ctx dist topDir)
+}
+
+/// build runs `zig build` over the source tree `src` in a container and
+/// returns the captured output tree. The container root is the pinned Zig
+/// distribution; the source is mounted at /src, the install prefix /out is
+/// an output-capture mount (its contents come back as the result's first
+/// output), and /tmp holds the caches. The container's exit code is not
+/// checked here: a failed build yields whatever zig wrote before failing,
+/// which the caller observes as a missing or partial tree.
+.build = \(ctx: std.Ctx, src: std.FS) std.FS {
+    dist = (latest ctx)
+    tool = (rootfs ctx dist)
+    res  = (linux.run ctx {
+        .init    = (linux.initPath "/zig")
+        .args    = [
+            "/zig",
+            "build",
+            "--build-file",
+            "/src/build.zig",
+            "--prefix",
+            "/out",
+            "--cache-dir",
+            "/tmp/zig-cache",
+            "-Draylib_display=headless",
+        ]
+        .env     = [
+            "PATH=/usr/bin:/bin",
+            "ZIG_EXE=/zig",
+            "HOME=/tmp",
+            "TMPDIR=/tmp",
+            "XDG_CACHE_HOME=/tmp/cache",
+            "ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global",
+            "ZIG_LOCAL_PKG_DIR=/src/zig-pkg",
+        ]
+        .wd      = "/src"
+        .mounts  = [
+            (linux.mount "/" (linux.snapshot tool)),
+            (linux.mount "/src" (linux.snapshot src)),
+            (linux.mount "/out" (linux.output)),
+            (linux.mount "/tmp" (linux.tmpfs 4294967295)),
+            (linux.mount "/proc" (linux.procfs)),
+            (linux.mount "/dev" (linux.emptyDir)),
+            (linux.mount "/dev/null" (linux.devNull)),
+        ]
+        .network = []
+        .stdin   = (linux.stdinNull)
+        .stderr  = (linux.outputLog)
+        .stdout  = (linux.outputLog)
+    })
+
+    ((res 1) 1)
 }
 
 /// run spawns the zig compiler inside a minimal container whose root is the
 /// unpacked distribution, wiring stdio to the host and forwarding `args` to
 /// the `zig` binary. The container's exit code is returned.
-.run = \(ctx: build.Ctx, args: (#List String)) AnyValue {
+.run = \(ctx: std.Ctx, args: (#List String)) AnyValue {
     dist = (latest ctx)
     tool = (rootfs ctx dist)
     res  = (linux.run ctx {
@@ -70,7 +122,7 @@ StdIO = (#Port Unit Unit)
 /// platform), which links no display or GL system libraries and lets the
 /// project's UI compile. Change that argument to build a displayable binary in
 /// a container that has the matching Wayland libraries installed.
-.watch = \(ctx: build.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
+.watch = \(ctx: std.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
     deb  = (debian.rootfs ctx)
     dist = (latest ctx)
     tool = (rootfs ctx dist)
@@ -88,10 +140,10 @@ StdIO = (#Port Unit Unit)
         .mounts  = [
             (linux.mount "/" (linux.snapshot deb)),
             (linux.mount "/zig" (linux.snapshot tool)),
-            (linux.mountPort "/workspace" (build.ctxPort ctx "cwd")),
+            (linux.mountPort "/workspace" (std.ctxPort ctx "cwd")),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mountPort "/dev/null" (build.ctxPort ctx "devnull")),
+            (linux.mountPort "/dev/null" (std.ctxPort ctx "devnull")),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
         .network = []

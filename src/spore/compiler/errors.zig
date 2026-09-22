@@ -223,11 +223,13 @@ pub const CompileError = ParseError || error{
 
 /// recordErr appends a Diagnostic describing a CompileError to `diags`,
 /// using a friendly message for the common errors and a fallback of the
-/// error name otherwise.
+/// error name otherwise. An error site that knows more than the error's
+/// name (e.g. which symbol was undefined) attaches a detail with
+/// Diagnostics.setDetail before returning; the detail's message is reported
+/// here instead.
 pub fn recordErr(diags: *Diagnostics, e: anyerror, beg: u32, end: u32) CompileError!void {
     if (e == error.OutOfMemory) return error.OutOfMemory;
-    var buf: [256]u8 = undefined;
-    const msg = std.fmt.bufPrint(&buf, "{s}", .{friendlyMsg(e)}) catch @errorName(e);
+    const msg = diags.takeDetail(e) orelse friendlyMsg(e);
     try diags.append(msg, beg, end);
 }
 

@@ -41,9 +41,15 @@ mirrors = ((#List String) [
     "https://zig.vortan.dev/zig",
 ])
 
+mkurl = \(mirror: String, file: String) String {
+    (#concat (#concat mirror "/") file)
+}
+
 /// urls builds the per-mirror tarball URLs by mapping "/" ++ tarballName over
 /// each mirror base. It is a zero-argument proc so the list is built once at
 /// run time when the download is assembled.
 urls = \() (#List String) {
-    (#map mirrors \(m: String) String {(#concat (#concat m "/") tarballName)})
+    (#map mirrors \(m: String) String {
+        (mkurl m tarballName)
+    })
 }

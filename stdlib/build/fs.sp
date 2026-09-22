@@ -53,10 +53,57 @@ mkPickTask = \(root: FS, path: String) PickTask {
         (#anyValue (mkPickTask root path)))))
 }
 
+/// pickRoot re-roots the FS at a directory: the subtree below path becomes
+/// the new root. It is the same host want.pick op as pick, named for the
+/// pick-a-new-root use (e.g. stripping a distribution tarball's top-level
+/// directory so the toolchain sits at the container root).
+.pickRoot = \(ctx: Ctx, root: FS, path: String) FS {
+    (pick ctx root path)
+}
+
 /// fileAt picks the single file at path out of an FS, returning it as a flat
 /// single-file FS.
 .fileAt = \(ctx: Ctx, root: FS, path: String) FS {
     (pick ctx root path)
+}
+
+/// input recovers the target's input tree from the build context: the
+/// filtered view of the module source the target may read, bound at
+/// "input" by the build's context assembly.
+.input = \(ctx: Ctx) FS {
+    (#unwrapAnyValue FS ((ns.get ctx "input") 1))
+}
+
+/// Ent is one entry of a tree under construction: a name and the
+/// single-file FS placed at it. The field order mirrors the want.tree op's
+/// TreeEnt wire shape.
+.Ent = (#Struct {
+    .name = String
+    .file = FS
+})
+
+/// ent constructs one tree entry: the file FS lands at `name`.
+.ent = \(name: String, file: FS) Ent {
+    {.name = name .file = file}
+}
+
+/// TreeSpec is the input to the want.tree operator: the entries to
+/// assemble, in order. The name avoids download.sp's TreeTask (the
+/// download.tree operator's task shape). The field order mirrors the wire
+/// TreeTask.
+TreeSpec = (#Struct {.ents = (#List Ent)})
+
+/// mkTreeSpec builds a tree spec from its entries.
+mkTreeSpec = \(ents: (#List Ent)) TreeSpec {
+    {.ents = ents}
+}
+
+/// tree assembles named single-file filesystems into one tree through the
+/// host want.tree op: each entry's file becomes a file at its name, in
+/// entry order.
+.tree = \(ctx: Ctx, ents: (#List Ent)) FS {
+    (#unwrapAnyValue FS (await ctx (spawn ctx "want.tree"
+        (#anyValue (mkTreeSpec ents)))))
 }
 
 /// LsTask is the input to the want.ls operator: the FS to list and the

@@ -210,7 +210,7 @@ test "an unassigned expression with an undefined symbol records a diag" {
     try std.testing.expectError(error.CompileFailed, compileSource(&d.store, &d.diags, "missing\n"));
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("undefined symbol 'missing'", d.diags.items.items[0].msg);
 }
 
 test "a single-argument main's in is the argument's type, not a #Product" {
@@ -328,7 +328,7 @@ test "an inline main body referencing an undefined symbol records a diag" {
     const output = try compileSource(&d.store, &d.diags, "\\() Unit {missing}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("undefined symbol 'missing'", d.diags.items.items[0].msg);
     _ = output;
 }
 
@@ -358,7 +358,7 @@ test "a body with an undefined symbol records a diag" {
     const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = 42 missing x }\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("undefined symbol 'missing'", d.diags.items.items[0].msg);
     // The failed body is recorded but the def is still recovered into the
     // module.
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
@@ -418,10 +418,11 @@ test "an assignment with an undefined symbol in the value records diags" {
     const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = missing x }\n");
 
     // The value `missing` is undefined, and because the binding never
-    // succeeded the later reference to `x` is undefined too.
+    // succeeded the later reference to `x` is undefined too. Both name the
+    // symbol.
     try std.testing.expectEqual(@as(usize, 2), d.diags.count());
-    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[0].msg);
-    try std.testing.expectEqualStrings("undefined symbol", d.diags.items.items[1].msg);
+    try std.testing.expectEqualStrings("undefined symbol 'missing'", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("undefined symbol 'x'", d.diags.items.items[1].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
@@ -447,10 +448,13 @@ test "multi-error recovery collects independent failing defs" {
         ".bad3 = \\() B8 {missing3}\n");
 
     // Three independent failures; each failed body is recorded while the
-    // def itself is recovered, so all four defs reach the module.
+    // def itself is recovered, so all four defs reach the module. Each
+    // diagnostic names its own symbol (missing1/2/3).
     try std.testing.expectEqual(@as(usize, 3), d.diags.count());
-    for (d.diags.items.items) |dg| {
-        try std.testing.expectEqualStrings("undefined symbol", dg.msg);
+    for (d.diags.items.items, 1..) |dg, i| {
+        const want = try std.fmt.allocPrint(std.testing.allocator, "undefined symbol 'missing{d}'", .{i});
+        defer std.testing.allocator.free(want);
+        try std.testing.expectEqualStrings(want, dg.msg);
     }
     try std.testing.expectEqual(@as(usize, 4), output.ns.len);
 }
@@ -461,11 +465,11 @@ test "lambda body records multiple independent errors" {
     defer d.diags.deinit();
     const output = try compileSource(&d.store, &d.diags, ".f = \\() Unit {missing1 missing2}\n");
 
-    // Two independent undefined-symbol errors in the same lambda body.
+    // Two independent undefined-symbol errors in the same lambda body, each
+    // naming its symbol.
     try std.testing.expectEqual(@as(usize, 2), d.diags.count());
-    for (d.diags.items.items) |dg| {
-        try std.testing.expectEqualStrings("undefined symbol", dg.msg);
-    }
+    try std.testing.expectEqualStrings("undefined symbol 'missing1'", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("undefined symbol 'missing2'", d.diags.items.items[1].msg);
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
@@ -2627,6 +2631,94 @@ test "compileScript records diagnostics for a bad final expression" {
     try std.testing.expect(diags.count() > 0);
 }
 
+test "compileScript names an undefined symbol" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {missing}\n(f)\n" };
+    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    // The diagnostic names the symbol, not just the error.
+    var found = false;
+    for (diags.items.items) |d| {
+        if (std.mem.indexOf(u8, d.msg, "undefined symbol 'missing'") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
+test "compileScript names an undefined qualified symbol" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, noop_source);
+    defer compiler.deinit();
+    // A call whose head is an unknown dotted name (an unimported package's
+    // proc, say) and a bare qualified reference; both name the whole path.
+    const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {a.b}\n.f2 = \\() B8 {(x.y 1)}\nf\n" };
+    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    var named_ab = false;
+    var named_xy = false;
+    for (diags.items.items) |d| {
+        if (std.mem.indexOf(u8, d.msg, "undefined symbol 'a.b'") != null) named_ab = true;
+        if (std.mem.indexOf(u8, d.msg, "undefined symbol 'x.y'") != null) named_xy = true;
+    }
+    try std.testing.expect(named_ab);
+    try std.testing.expect(named_xy);
+}
+
+test "#flatten concatenates a list of strings into a string" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The execs.want shape: (#flatten (#list ["want_" os "_" arch])).
+    const proc_value = try r.compileSymbol(
+        \\.name = \(os: String, arch: String) String {
+        \\(#flatten (#list ["want_" os "_" arch]))
+        \\}
+        \\
+    , "name");
+
+    const P = myc.Product(&.{ myc.String, myc.String });
+    const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{
+        .@"0" = try myc.String.init(r.io(), r.wo(), "linux"),
+        .@"1" = try myc.String.init(r.io(), r.wo(), "amd64"),
+    } });
+    const result = try r.runProcSync(proc_value, args);
+
+    const want = try myc.String.init(r.io(), r.wo(), "want_linux_amd64");
+    try expectValue(&r, result, myc.String, want);
+}
+
+test "#flatten concatenates a list of lists" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.flat = \(xs: (#List (#List B32))) (#List B32) {
+        \\(#flatten xs)
+        \\}
+        \\
+    , "flat");
+
+    const L32 = myc.List(u32);
+    const inner = [_]L32{
+        try L32.init(r.io(), r.wo(), &.{ 1, 2 }),
+        try L32.init(r.io(), r.wo(), &.{3}),
+        try L32.init(r.io(), r.wo(), &.{}),
+    };
+    const LL = myc.List(L32);
+    const args = try myc.AnyValue.init(LL, r.io(), r.wo(), try LL.init(r.io(), r.wo(), inner[0..]));
+    const result = try r.runProcSync(proc_value, args);
+
+    const want = try L32.init(r.io(), r.wo(), &.{ 1, 2, 3 });
+    try expectValue(&r, result, L32, want);
+}
+
 test "compileScript requires a trailing expression" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
@@ -2671,6 +2763,98 @@ test "compileScript evaluates a trailing table literal" {
     defer std.testing.allocator.free(p.b);
     try std.testing.expectEqualStrings("x", p.a);
     try std.testing.expectEqualStrings("y", p.b);
+}
+
+test "compileScript compiles a body of exports against a struct type" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    // A body of assignments only (no trailing expression) is a value when
+    // the expected type is a Distinct Struct: the exports name the fields.
+    // This is the .want file shape: `.input`/`.do` naming a Target.
+    const Target = struct { input: []const []const u8, do: []const u8 };
+    const t = try evalScript(&store, &diags, Target,
+        \\.input = ["build.zig", "stdlib/"]
+        \\.do = "w"
+        \\
+    );
+    defer {
+        for (t.input) |n| std.testing.allocator.free(n);
+        std.testing.allocator.free(t.input);
+        std.testing.allocator.free(t.do);
+    }
+    try std.testing.expectEqual(@as(usize, 2), t.input.len);
+    try std.testing.expectEqualStrings("build.zig", t.input[0]);
+    try std.testing.expectEqualStrings("stdlib/", t.input[1]);
+    try std.testing.expectEqualStrings("w", t.do);
+}
+
+test "compileScript compiles a body with type defs and import bindings" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    // An imported module exporting a named union type and a constructor
+    // proc for it, like the want stdlib's build/paths package.
+    const mod = try compileSource(&store, &diags,
+        \\.Set = (#TaggedUnion {.unit = String .prefix = String})
+        \\.unit = \(x: String) Set {
+        \\.unit = x
+        \\}
+        \\
+    );
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const Fixed = struct {
+        mod: spore.Module,
+        fn import(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!spore.Module {
+            _ = io;
+            _ = wo;
+            _ = pkgpath;
+            const self: *@This() = @ptrCast(@alignCast(data));
+            return self.mod;
+        }
+    };
+    var fixed = Fixed{ .mod = mod };
+    const import_source = spore.ModuleImporter{ .data = @ptrCast(&fixed), .func = Fixed.import };
+
+    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, import_source);
+    defer compiler.deinit();
+
+    // The .want shape: import bindings and type defs lower compile-time;
+    // the exports (`.input`/`.do`) compile at runtime against the
+    // Target's field types.
+    const Spec = union(enum) { unit: []const u8, prefix: []const u8 };
+    const Target = struct { input: []const Spec, do: u8 };
+    const file = spore.File{ .name = "app.want", .contents =
+        \\paths = (#import "paths")
+        \\Spec = (#TaggedUnion {.unit = String .prefix = String})
+        \\mkUnit = \(x: String) Spec {
+        \\.unit = x
+        \\}
+        \\.input = [(mkUnit "build.zig")]
+        \\.do = 7
+        \\
+    };
+    const av = try compiler.compileScript(Target, std.testing.io, store.wo(), store.ro(), file, &diags);
+    if (diags.count() > 0) return error.CompileFailed;
+    const MT = zmyc.typeOfMarshal(Target);
+    const lazy = try zmyc.unwrapAnyValue(myc.Lazy(MT), std.testing.io, std.testing.allocator, store.ro(), av);
+    const result = try mvm.doEval(MT, std.testing.io, std.testing.allocator, store.ro(), store.wo(), lazy);
+    const t = try zmyc.unmarshal(Target, std.testing.allocator, std.testing.io, store.ro(), result);
+
+    defer {
+        for (t.input) |n| switch (n) {
+            .unit, .prefix => |p| std.testing.allocator.free(p),
+        };
+        std.testing.allocator.free(t.input);
+    }
+    try std.testing.expectEqual(@as(usize, 1), t.input.len);
+    try std.testing.expectEqualStrings("build.zig", t.input[0].unit);
+    try std.testing.expectEqual(@as(u8, 7), t.do);
 }
 
 test "compileScriptModule stores a trailing lambda's Proc under the empty key" {

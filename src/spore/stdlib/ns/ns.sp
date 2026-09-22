@@ -26,3 +26,10 @@ getIdx = \(ns: NS, i: B32, name: String) (Maybe AnyValue) {
 .get = \(ns: NS, name: String) (Maybe AnyValue) {
     (getIdx ns 0 name)
 }
+
+/// mkEntry builds one namespace entry: the name and the erased value. A
+/// concrete value passed as `value` is erased into a real AnyValue cell at
+/// the call, so entries can carry any statically-typed value.
+.mkEntry = \(name: String, value: AnyValue) Entry {
+    {name, value}
+}
