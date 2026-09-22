@@ -1,6 +1,7 @@
 build  = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
+sys    = (#import "sys")
 
 /// main is the network demo: like bash.sp it pulls the pinned Debian
 /// image, unpacks its rootfs, and runs bash in a fresh container with stdio
@@ -11,7 +12,7 @@ debian = (#import "linux/dist/debian")
 /// log shows repeated SYN retransmits toward the first (TCP) destination
 /// instead of a completed connection. The container's exit code is returned.
 
-\(ctx: build.Ctx) AnyValue {
+\(ctx: sys.Ctx) AnyValue {
     jc     = (build.jobctx ctx)
     rootfs = (debian.rootfs jc)
     res    = (linux.run jc {
@@ -31,7 +32,7 @@ debian = (#import "linux/dist/debian")
         ]
         .wd      = "/"
         .network = [
-            (linux.net "eth0" (build.net ctx "net/eth0")),
+            (linux.net "eth0" (sys.net ctx "net/eth0")),
         ]
         .mounts  = [
             (linux.mount "/" (linux.snapshot rootfs)),

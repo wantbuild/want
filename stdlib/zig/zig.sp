@@ -2,6 +2,7 @@ std    = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 ns     = (#import "ns")
+sys    = (#import "sys")
 
 /// latest fetches the pinned Zig distribution tracked by mirrors.sp through
 /// the download executor and expands it into a wantfs tree. The archive is
@@ -82,7 +83,7 @@ latest = \(jc: std.JobCtx) std.FS {
 /// run spawns the zig compiler inside a minimal container whose root is the
 /// unpacked distribution, wiring stdio to the host and forwarding `args` to
 /// the `zig` binary. The container's exit code is returned.
-.run = \(ctx: std.Ctx, args: (#List String)) AnyValue {
+.run = \(ctx: sys.Ctx, args: (#List String)) AnyValue {
     jc   = (std.jobctx ctx)
     dist = (latest jc)
     tool = (rootfs jc dist)
@@ -123,7 +124,7 @@ StdIO = (#Port Unit Unit)
 /// platform), which links no display or GL system libraries and lets the
 /// project's UI compile. Change that argument to build a displayable binary in
 /// a container that has the matching Wayland libraries installed.
-.watch = \(ctx: std.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
+.watch = \(ctx: sys.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
     jc   = (std.jobctx ctx)
     deb  = (debian.rootfs jc)
     dist = (latest jc)
@@ -142,10 +143,10 @@ StdIO = (#Port Unit Unit)
         .mounts  = [
             (linux.mount "/" (linux.snapshot deb)),
             (linux.mount "/zig" (linux.snapshot tool)),
-            (linux.mountPort "/workspace" (std.ctxPort ctx "cwd")),
+            (linux.mountPort "/workspace" (sys.ctxPort ctx "cwd")),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mountPort "/dev/null" (std.ctxPort ctx "devnull")),
+            (linux.mountPort "/dev/null" (sys.ctxPort ctx "devnull")),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
         .network = []

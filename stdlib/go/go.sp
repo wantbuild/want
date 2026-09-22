@@ -1,6 +1,7 @@
 b      = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
+sys    = (#import "sys")
 
 /// toolchain fetches the pinned Go distribution through the download executor
 /// and expands it into a wantfs tree. The archive is a gzip-compressed tar, so
@@ -30,7 +31,7 @@ rootfs = \(jc: b.JobCtx, dist: b.FS) b.FS {
 /// (GOTOOLCHAIN=local) so a build can only use the caller-provided module
 /// cache or a vendor directory. The single captured output tree is returned in
 /// the CSpawnResult.
-spawn = \(ctx: b.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String, init_path: String, args: (#List String)) linux.CSpawnResult {
+spawn = \(ctx: sys.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String, init_path: String, args: (#List String)) linux.CSpawnResult {
     jc   = (b.jobctx ctx)
     deb  = (debian.rootfs jc)
     tool = (rootfs jc (toolchain jc))
@@ -60,7 +61,7 @@ spawn = \(ctx: b.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String,
             (linux.mount "/out" (linux.output)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mountPort "/dev/null" (b.ctxPort ctx "devnull")),
+            (linux.mountPort "/dev/null" (sys.ctxPort ctx "devnull")),
             (linux.mount "/tmp" (linux.emptyDir)),
         ]
         .network = []
@@ -77,7 +78,7 @@ spawn = \(ctx: b.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String,
 /// modfs/vendor are picked up automatically. The pinned toolchain is
 /// linux-amd64; because CGO is disabled, pure-Go builds cross-compile to any
 /// GOOS/GOARCH.
-.build = \(ctx: b.Ctx, modfs: b.FS, entrypoint: String, modcache: b.FS, goos: String, goarch: String) b.FS {
+.build = \(ctx: sys.Ctx, modfs: b.FS, entrypoint: String, modcache: b.FS, goos: String, goarch: String) b.FS {
     res = (spawn ctx modfs modcache goos goarch "/usr/local/go/bin/go"
         ((#List String) ["go", "build", "-trimpath", "-buildvcs=false", "-o", "/out/app", entrypoint]))
 
@@ -88,7 +89,7 @@ spawn = \(ctx: b.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String,
 /// host-arch container. It returns the CSpawnResult: the exit code plus an
 /// output tree containing the captured stdout and stderr (as /stdout and
 /// /stderr), enumerable with b.ls.
-.test = \(ctx: b.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String) linux.CSpawnResult {
+.test = \(ctx: sys.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String) linux.CSpawnResult {
     (spawn ctx modfs modcache goos goarch "/bin/sh"
         ((#List String) ["sh", "-c", "go test -buildvcs=false ./... > /out/stdout 2> /out/stderr; exit $?"]))
 }
@@ -100,7 +101,7 @@ testBinariesScript = (String "set -e; for pkg in $(go list ./...); do name=$(pri
 /// testBinaries compiles every package's test binary into the output tree,
 /// without running them. Enumerate the resulting binaries with b.ls and run
 /// them (in parallel, in separate containers) as the caller sees fit.
-.testBinaries = \(ctx: b.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String) linux.CSpawnResult {
+.testBinaries = \(ctx: sys.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: String) linux.CSpawnResult {
     (spawn ctx modfs modcache goos goarch "/bin/sh"
         ((#List String) ["sh", "-c", testBinariesScript]))
 }

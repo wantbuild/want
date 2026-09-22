@@ -33,6 +33,7 @@ test "want stdlib is embedded and every .sp package parses" {
     // The expected package set for bash.sp/execs.want + the build system.
     try std.testing.expect(obj.contains("build/build.sp"));
     try std.testing.expect(obj.contains("build/fs.sp"));
+    try std.testing.expect(obj.contains("sys/sys.sp"));
     try std.testing.expect(obj.contains("linux/linux.sp"));
     try std.testing.expect(obj.contains("docker/docker.sp"));
     try std.testing.expect(obj.contains("zig/zig.sp"));
@@ -230,7 +231,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(result_at, host_result);
 }
 
-test "want stdlib ctxPort extracts the Maybe payload" {
+test "want stdlib sys.ctxPort extracts the Maybe payload" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -241,14 +242,14 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     const ro = store.ro();
     const wo = store.wo();
 
-    // A program that reaches through the want stdlib's build.ctxPort, the
-    // helper that pulls a port out of the build context's Maybe-wrapped
+    // A program that reaches through the want stdlib's sys.ctxPort, the
+    // helper that pulls a port out of the system context's Maybe-wrapped
     // namespace entries. Regression: ctxPort read field 0, which stopped being
     // the payload when `Maybe` became (TaggedUnion {nothing, just}); the
     // program then unwrapped a zero-width value and the VM rejected it.
     const src =
-        \\build = (#import "build")
-        \\\(ctx: build.Ctx) (#Port Unit Unit) { (build.ctxPort ctx "stdout") }
+        \\sys = (#import "sys")
+        \\\(ctx: sys.Ctx) (#Port Unit Unit) { (sys.ctxPort ctx "stdout") }
     ;
     var json: std.Io.Writer.Allocating = .init(alloc);
     defer json.deinit();

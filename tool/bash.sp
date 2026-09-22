@@ -1,13 +1,14 @@
 build  = (#import "build")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
+sys    = (#import "sys")
 
 /// main pulls the pinned Debian image, unpacks its rootfs, and runs bash
 /// inside a fresh container with its stdio wired to the host: stdin attached
 /// to the context's stdin, stdout/stderr to the context's stdout/stderr. The
 /// container's exit code is returned.
 
-\(ctx: build.Ctx) AnyValue {
+\(ctx: sys.Ctx) AnyValue {
     jc = (build.jobctx ctx)
 
     rootfs = (debian.rootfs jc)

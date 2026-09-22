@@ -136,36 +136,10 @@ jobResultValue = \(r: JobResult) Unit {
     })
 }
 
-/// ctxPort recovers the raw port token a context entry binds. A context entry
-/// is an AnyValue wrapping a Port token; unwrapAnyValue derefs the AnyValue
-/// back to the (Port Unit Unit) it carries. The named key must be present in
-/// the context (a build context binds "sys"; `want run` additionally binds
-/// stdin/stdout/stderr/cwd/devnull).
-.ctxPort = \(ctx: Ctx, name: String) (#Port Unit Unit) {
-    (#unwrapAnyValue (#Port Unit Unit) ((ns.get ctx name) 1))
-}
-
 /// withInput returns the context with its "input" entry rebound to fs: the
 /// build's captured output tree becomes the next build's input tree. The new
 /// entry is prepended to the namespace list, so ns.get resolves it ahead of
 /// any stale "input" binding the context still carries.
 .withInput = \(ctx: Ctx, fs: FS) Ctx {
     (#concat ((#List ns.Entry) [(ns.mkEntry "input" (#anyValue fs))]) ctx)
-}
-
-/// NetBackend is what a container network interface is connected to.
-/// `loopback` and `private` need no capability; `internet` requires a Port
-/// granting internet access and `log` requires a Port granting a stream.
-.NetBackend = (#TaggedUnion {
-    .loopback = Unit
-    .private  = Unit
-    .internet = (#Port Unit Unit)
-    .log      = (#Port Unit Unit)
-})
-
-/// net recovers a network backend from the context. `want run --net
-/// <ifname>:<backend>` binds one at key `net/<ifname>`; scripts that expect
-/// networking read it and pass it to linux.net.
-.net = \(ctx: Ctx, name: String) NetBackend {
-    (#unwrapAnyValue NetBackend ((ns.get ctx name) 1))
 }
