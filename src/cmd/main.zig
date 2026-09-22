@@ -124,8 +124,13 @@ pub fn main(init: std.process.Init) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
 
-    try std.Io.Dir.cwd().createDirPath(io, "/tmp/want");
-    var runtime_dir = try std.Io.Dir.openDirAbsolute(io, "/tmp/want", .{ .iterate = true });
+    // The runtime store (blob cache, job dirs, LMDB task cache) lives under
+    // WANT_RUNTIME_DIR, defaulting to /tmp/want. Point it at a roomier
+    // filesystem when /tmp is small (the worktree snapshot and container
+    // materializations can be large).
+    const runtime_path = init.environ_map.get("WANT_RUNTIME_DIR") orelse "/tmp/want";
+    try std.Io.Dir.cwd().createDirPath(io, runtime_path);
+    var runtime_dir = try std.Io.Dir.openDirAbsolute(io, runtime_path, .{ .iterate = true });
     defer runtime_dir.close(io);
 
     var system = try sys.System.init(alloc, io, runtime_dir);
