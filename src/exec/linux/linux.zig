@@ -132,6 +132,8 @@ pub const Executor = struct {
                 .sysfs => .{ .dst = m.dst, .src = .sysfs },
                 .cgroup2fs => .{ .dst = m.dst, .src = .cgroup2fs },
                 .devpts => .{ .dst = m.dst, .src = .devpts },
+                .tmpfs => |max_size| .{ .dst = m.dst, .src = .{ .tmpfs = .{ .max_size = @intCast(max_size) } } },
+                .devnull => .{ .dst = m.dst, .src = .devnull },
                 .snapshot => |root| blk: {
                     const dir = try snapshotCacheDir(io, alloc, self.runtime_dir, ro, root);
                     try overlay_dirs.append(alloc, dir);
@@ -567,6 +569,10 @@ pub const CSpawnTask = struct {
             sysfs,
             cgroup2fs,
             devpts,
+            /// tmpfs mounts a fresh tmpfs limited to this many bytes.
+            tmpfs: u32,
+            /// devnull binds the shim's own /dev/null onto the mount point.
+            devnull,
         };
 
         dst: []const u8,

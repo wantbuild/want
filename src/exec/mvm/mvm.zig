@@ -82,6 +82,8 @@ pub const JobResp = union(enum) {
     awaited: sys.JobID,
 };
 
+pub const OP_RUN = "mvm.run";
+
 pub const Executor = struct {
     runtime_dir: std.Io.Dir,
 
@@ -90,7 +92,7 @@ pub const Executor = struct {
     }
 
     pub const op_names = [_][]const u8{
-        "mvm.run",
+        OP_RUN,
         "mvm.identity",
         "mvm.apply",
     };
@@ -111,7 +113,10 @@ pub const Executor = struct {
         const alloc = arena.allocator();
 
         const taskUnion = try sys.unmarshalTask(
-            .{.{ "apply", "mvm.apply", ApplyTask }},
+            .{
+                .{ "run", OP_RUN, RunTask },
+                .{ "apply", "mvm.apply", ApplyTask },
+            },
             exec_root.task_marshaller,
             alloc,
             jc.io,
@@ -119,10 +124,55 @@ pub const Executor = struct {
             task,
         );
         return switch (taskUnion) {
+            .run => |t| run(jc, alloc, t),
             .apply => |t| apply(jc, alloc, t),
         };
     }
 };
+
+/// RunTask is the input to the mvm.run op: a Proc (as an AnyValue) applied
+/// to `env`, the namespace it runs against (e.g. a build context: the
+/// well-known ports plus the target's input tree). Both fields are
+/// pre-marshalled values so their descriptors are carried exactly: the
+/// build driver builds the env with the canonical ns.NS descriptor and the
+/// main proc with its compiled Proc descriptor. When the Proc's declared
+/// output is AnyValue (a build do proc's is: `Proc build.Ctx build.FS`
+/// compiles against the permissive Work shape), the op returns the value
+/// the output cell references directly rather than wrapping it a second
+/// time.
+pub const RunTask = struct {
+    main: myc.AnyValue,
+    env: myc.AnyValue,
+};
+
+/// run applies `t.main` (a Proc given as an AnyValue) to `t.env` (the
+/// namespace the proc runs against), returning the result. The VM's
+/// IOHandler is built from `jc` + its System, so the proc's ports (sys,
+/// stdin, stdout, ...) resolve: a do proc can spawn sub-jobs and write to
+/// the host's streams.
+fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
+    const io = jc.io;
+    const ro = jc.store.ro();
+
+    // `main` must be a Proc value; its type descriptor carries the Proc's
+    // In/Out types.
+    if (t.main._type.type2.code != .PROC) return error.NotAProc;
+    var ht = try myc.ManagedType.init(io, std.heap.page_allocator, ro, t.main._type);
+    defer ht.deinit();
+    const pd = switch (ht.x) {
+        .proc => |p| p,
+        else => return error.NotAProc,
+    };
+
+    // The env's descriptor must match the Proc's declared input type. A
+    // Proc whose input is an AnyValue accepts any marshalled value.
+    if (pd.in.type2.code != .ANY_VALUE and !sameType(t.env._type, pd.in)) return error.InputTypeMismatch;
+
+    // An AnyValue output (the permissive Work shape) flattens: the result
+    // is the value the output cell references, not the cell itself.
+    const flatten: u1 = if (pd.out.type2.code == .ANY_VALUE) 1 else 0;
+    return runProc(jc, alloc, t.main, t.env, flatten);
+}
 
 /// apply runs the mycelium VM on `t.main` (a Proc given as an AnyValue) with
 /// `t.input` as its argument, syncing the result back into the job store. The
@@ -131,7 +181,6 @@ pub const Executor = struct {
 fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
-    const wo = jc.store.wo();
 
     // `main` must be a Proc value; its type descriptor carries the Proc's
     // In/Out types.
@@ -154,11 +203,25 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     // the argument directly).
     if (in_at.type2.code != .ANY_VALUE and !sameType(t.input._type, in_at)) return error.InputTypeMismatch;
 
+    return runProc(jc, alloc, t.main, t.input, t.flatten_anyvalue);
+}
+
+/// runProc boots the VM on `proc` (a Proc AnyValue whose In/Out have already
+/// been type-checked by the caller) with `input` as its argument and steps it
+/// to halt, syncing the result into the job store. A PANIC fault returns the
+/// faulting value (wrapped in an AnyValue) as the job's err, keeping the
+/// fault distinguishable from a result. When `flatten` is set (only valid
+/// for a Proc whose output is an AnyValue) the result unwraps the inner
+/// AnyValue: the Proc's output cell is replaced by the value it references.
+fn runProc(jc: *sys.JobCtx, alloc: std.mem.Allocator, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
+    const io = jc.io;
+    const ro = jc.store.ro();
+    const wo = jc.store.wo();
+
     // The Proc value's data is the AnyProg it runs; read it generically and
     // apply it to the (already type-checked) input.
-    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = t.main.ref.cid });
-    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
-    const args = t.input;
+    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = proc.ref.cid });
+    const p = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
 
     // Run the VM directly so a PANIC fault is distinguishable: record the
     // faulting value (wrapped in an AnyValue) as the job's err, letting a test
@@ -166,7 +229,7 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     var vm_state = mvm.VM.init(alloc, io, ro);
     defer vm_state.deinit();
     vm_state.io_handler = .{ .ctx = jc, .interact = interactFn };
-    try vm_state.setApply(myc.AnyValue, myc.AnyValue, proc, args);
+    try vm_state.setApply(myc.AnyValue, myc.AnyValue, p, input);
     while (true) {
         const step_res = try vm_state.step(1000);
         if (step_res.is_halted) break;
@@ -180,10 +243,12 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
         else => return e,
     };
 
-    // flatten_anyvalue (checked above to be a Proc with an AnyValue output):
-    // the Proc's result is an AnyValue cell; return the value it references
-    // directly instead of wrapping it in an outer AnyValue.
-    if (t.flatten_anyvalue == 1) {
+    // flatten (set by the caller for a Proc with an AnyValue output): when
+    // the result is still an AnyValue cell, return the value it references
+    // directly instead of the cell itself. The VM may already have resolved
+    // the output to its concrete value (e.g. the built FS), which is
+    // returned as-is.
+    if (flatten == 1 and result._type.type2.code == .ANY_VALUE) {
         const inner = try myc.load(myc.AnyValue, io, vm_state.reader(), myc.Ref(myc.AnyValue){ .cid = result.ref.cid });
         try inner.sync(io, alloc, vm_state.reader(), wo);
         result = inner;

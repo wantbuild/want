@@ -360,6 +360,16 @@ fn chdirPath(path: []const u8) !void {
 // root tmpfs for "/"), so the base directory is never modified. The lower fd is
 // closed once the overlay is mounted so the payload never inherits it.
 fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, abs_root: []const u8, mounts: []const MountConfig) !void {
+    // Open a handle on the root tmpfs before any overlay is stacked. Every
+    // overlay's upper/work directories live on a tmpfs, but once the "/" overlay
+    // is mounted, resolving such a path through the parent overlay yields a
+    // dentry on the overlay's superblock, which overlayfs rejects as an upper
+    // layer (EINVAL). Naming the directories through this fd — and through a
+    // fresh fd for each per-destination tmpfs — keeps path resolution on the
+    // raw tmpfs underneath the overlay.
+    var root_tmpfs = try std.Io.Dir.cwd().openDir(io, root, .{});
+    defer root_tmpfs.close(io);
+
     for (mounts) |mount_cfg| {
         const lower_fd: i32 = switch (mount_cfg.src) {
             .overlay => |fd| @intCast(fd),
@@ -370,25 +380,23 @@ fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, ab
         const dst_in_root = try std.mem.concat(alloc, u8, &.{ root, mount_cfg.dst });
         defer alloc.free(dst_in_root);
 
-        // Upper/work option paths are resolved at mount time, before chroot, so
-        // they must be absolute host paths.
-        const abs_dst = if (std.mem.eql(u8, mount_cfg.dst, "/"))
-            try alloc.dupe(u8, abs_root)
-        else
-            try std.mem.concat(alloc, u8, &.{ abs_root, mount_cfg.dst });
-        defer alloc.free(abs_dst);
-
-        try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
-        // For "/" the root tmpfs (mountTmpfsRoot) is already in place; any other
-        // destination gets its own tmpfs so the upper layer is bounded.
+        // The writable upper layer for this destination. "/" uses the root
+        // tmpfs mounted by mountTmpfsRoot; any other destination gets its own
+        // tmpfs so the upper layer is bounded.
+        var base_dir: ?std.Io.Dir = null;
+        defer if (base_dir) |*d| d.close(io);
+        var base_fd: i32 = root_tmpfs.handle;
         if (!std.mem.eql(u8, mount_cfg.dst, "/")) {
+            try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
             try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, "size=1g,mode=755");
+            base_dir = try std.Io.Dir.cwd().openDir(io, dst_in_root, .{});
+            base_fd = base_dir.?.handle;
         }
 
-        const upper = try std.mem.concat(alloc, u8, &.{ abs_dst, "/.upper" });
-        defer alloc.free(upper);
-        const work = try std.mem.concat(alloc, u8, &.{ abs_dst, "/.work" });
-        defer alloc.free(work);
+        var up_buf: [64]u8 = undefined;
+        const upper = try std.fmt.bufPrint(&up_buf, "/proc/self/fd/{d}/.upper", .{base_fd});
+        var wk_buf: [64]u8 = undefined;
+        const work = try std.fmt.bufPrint(&wk_buf, "/proc/self/fd/{d}/.work", .{base_fd});
         try std.Io.Dir.cwd().createDirPath(io, upper);
         try std.Io.Dir.cwd().createDirPath(io, work);
 
@@ -420,6 +428,12 @@ fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, ab
         );
         defer alloc.free(data);
         try mountRaw("overlay", dst_in_root, "overlay", 0, data);
+
+        // Step into the new root view: after stacking the "/" overlay, the
+        // process's cwd still points at the tmpfs underneath it, so later
+        // relative mount destinations (and their upper/work dirs) would land on
+        // the hidden tmpfs instead of the merged tree.
+        try chdirPath(abs_root);
 
         closeFd(lower_fd2);
         closeFd(lower_fd);
@@ -491,6 +505,13 @@ fn applyMountConfigsBeforeEnter(io: std.Io, alloc: std.mem.Allocator, root: []co
             },
             .empty_dir => {
                 try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+            },
+            // devnull binds the shim's own /dev/null (still visible before
+            // chroot) onto the mount point: the container gets a null device
+            // without the caller naming any host path.
+            .devnull => {
+                try prepareMountTarget(io, "/dev/null", dst_in_root);
+                try mountRaw("/dev/null", dst_in_root, null, linux.MS.BIND, null);
             },
             else => {},
         }

@@ -13,6 +13,8 @@ ns    = (#import "ns")
     .sysfs     = Unit
     .cgroup2fs = Unit
     .devpts    = Unit
+    .tmpfs     = B32
+    .devnull   = Unit
 })
 
 /// Mount pins a container path to a source. It is a Struct (as is every
@@ -145,6 +147,18 @@ ns    = (#import "ns")
 /// emptyDir mounts a fresh empty directory.
 .emptyDir = \() MountSrc {
     {.empty_dir = {}}
+}
+
+/// tmpfs mounts a fresh tmpfs limited to `max_size` bytes.
+.tmpfs = \(max_size: B32) MountSrc {
+    {.tmpfs = max_size}
+}
+
+/// devNull binds the executor's /dev/null onto the container path: a null
+/// device without a host path or port from the caller, so hermetic builds can
+/// give their containers the /dev/null child processes require.
+.devNull = \() MountSrc {
+    {.devnull = {}}
 }
 
 /// procfs mounts a fresh procfs.
