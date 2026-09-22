@@ -34,7 +34,7 @@ pub const System = struct {
 
     const WorkTreeHM = std.StringHashMapUnmanaged(*WorkTree);
     pub const MycPort = myc.Port(void, void);
-    const PortHM = std.AutoHashMap(MycPort, Port);
+    const PortHM = std.AutoHashMap(MycPort, Resource);
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, runtime_dir: std.Io.Dir) !System {
         try runtime_dir.createDirPath(io, "blob");
@@ -284,13 +284,13 @@ pub const System = struct {
 
     /// add_port adds a port to the system.
     /// Ports give access to additional resources on the host.
-    pub fn add_port(self: *System, port: Port) !MycPort {
+    pub fn add_port(self: *System, port: Resource) !MycPort {
         if (port == .sys) {
             return .{ .token = 0 };
         }
         var ret: MycPort = .{ .token = 0 };
         try self.io.randomSecure(std.mem.asBytes(&ret));
-        const port2: Port = switch (port) {
+        const port2: Resource = switch (port) {
             .host_ro => |p| .{ .host_ro = try self.intern_bytes(p) },
             .host_rw => |p| .{ .host_rw = try self.intern_bytes(p) },
             else => port,
@@ -305,7 +305,7 @@ pub const System = struct {
         return internal;
     }
 
-    pub fn get_port(self: System, port: MycPort) ?Port {
+    pub fn get_port(self: System, port: MycPort) ?Resource {
         if (port.token == 0) {
             return .sys;
         }
@@ -323,11 +323,11 @@ pub const System = struct {
     }
 };
 
-/// Port represents access to an external resource.
+/// Resource represents access to an external resource.
 /// The System can intern ports representing resources
 /// and return myc.Port's as tokens.
 /// myc.Ports can be included arbitrarily in task data.
-pub const Port = union(enum) {
+pub const Resource = union(enum) {
     sys,
     /// stdin is the process's standard input stream.
     stdin: std.Io.File,

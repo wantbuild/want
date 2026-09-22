@@ -10,7 +10,7 @@ pub const Result = @import("job.zig").Result;
 pub const JobID = @import("job.zig").JobID;
 pub const LogReader = @import("job.zig").LogReader;
 pub const FQJobID = @import("sys.zig").FQJobID;
-pub const Post = @import("sys.zig").Port;
+pub const Resource = @import("sys.zig").Resource;
 
 const std = @import("std");
 const myc = @import("mycelium");

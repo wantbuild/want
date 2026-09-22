@@ -383,7 +383,7 @@ test "assembleCtx interns the well-known build-context ports" {
 
     try std.testing.expectEqual(@as(usize, 6), entries.len);
 
-    const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys_mod.Post) }{
+    const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys_mod.Resource) }{
         .{ .key = "sys", .tag = .sys },
         .{ .key = "stdin", .tag = .stdin },
         .{ .key = "stdout", .tag = .stdout },

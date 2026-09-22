@@ -15,7 +15,7 @@ pub const Result = sys_root.Result;
 pub const JobID = sys_root.JobID;
 pub const LogReader = sys_root.LogReader;
 pub const FQJobID = sys_root.FQJobID;
-pub const Post = sys_root.Post;
+pub const Resource = sys_root.Resource;
 pub const UnmarshalTaskResult = sys_root.UnmarshalTaskResult;
 pub const unmarshalTask = sys_root.unmarshalTask;
 

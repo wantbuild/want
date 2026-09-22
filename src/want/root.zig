@@ -73,7 +73,7 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) 
     defer cwd_dir.close(io);
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_len = try std.Io.Dir.realPath(cwd_dir, io, &cwd_buf);
-    const known = [_]struct { key: []const u8, port: sys.Post }{
+    const known = [_]struct { key: []const u8, port: sys.Resource }{
         .{ .key = "sys", .port = .sys },
         .{ .key = "stdin", .port = .{ .stdin = std.Io.File.stdin() } },
         .{ .key = "stdout", .port = .{ .stdout = std.Io.File.stdout() } },
