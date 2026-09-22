@@ -559,27 +559,75 @@ pub const VM = struct {
                         try self.setReg(frame, inst.dest_reg, res_data);
                     }
                 },
+                .MAKE_ANYTYPE => {
+                    // arg0 is a Ref to the type descriptor, arg1 the Type2
+                    // code. Assemble the AnyType format (Ref ++ Type2).
+                    const ref = self.getReg(frame, inst.arg0.reg);
+                    const t2 = self.getReg(frame, inst.arg1.reg);
+                    const at_bytes = @bitSizeOf(myc.AnyType) / 8;
+                    const buf = try self.arena.allocator().alloc(u8, at_bytes);
+                    @memset(buf, 0);
+                    const rn = @min(ref.len, 32);
+                    @memcpy(buf[0..rn], ref[0..rn]);
+                    const tn = @min(t2.len, 4);
+                    @memcpy(buf[32..][0..tn], t2[0..tn]);
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
+                .MAKE_ANYVALUE => {
+                    // arg0 is a Ref to the value, arg1 a Ref to its type
+                    // descriptor, arg2 the descriptor's Type2 code. Assemble
+                    // the AnyValue format (Ref[V] ++ Ref[T] ++ Type2).
+                    const ref_v = self.getReg(frame, inst.arg0.reg);
+                    const ref_t = self.getReg(frame, inst.arg1.reg);
+                    const t2 = self.getReg(frame, inst.arg2.reg);
+                    const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
+                    const buf = try self.arena.allocator().alloc(u8, av_bytes);
+                    @memset(buf, 0);
+                    const vn = @min(ref_v.len, 32);
+                    @memcpy(buf[0..vn], ref_v[0..vn]);
+                    const rn = @min(ref_t.len, 32);
+                    @memcpy(buf[32..][0..rn], ref_t[0..rn]);
+                    const tn = @min(t2.len, 4);
+                    @memcpy(buf[64..][0..tn], t2[0..tn]);
+                    try self.setReg(frame, inst.dest_reg, buf);
+                },
                 .ANYVALUE_UNWRAP => {
                     // arg0 is the compile-time type node (aux_type), arg1 the
-                    // AnyValue cell.
+                    // AnyValue cell. The cell already holds the Ref to the
+                    // value, so this only checks the carried descriptor and
+                    // returns that Ref; it never loads the value.
                     const av_val = self.getReg(frame, inst.arg1.reg);
                     const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
                     if (av_val.len < av_bytes) return error.InvalidDataLength;
                     var av: myc.AnyValue = undefined;
                     @memcpy(std.mem.asBytes(&av)[0..av_bytes], av_val[0..av_bytes]);
-                    const blob = try self.readBlob(av.ref.cid);
-                    try self.setReg(frame, inst.dest_reg, blob);
+                    const expected = try inst.auxType();
+                    if (!old_vm.anyTypeEqual(av._type, expected)) {
+                        self.panic(av);
+                        steps += 1;
+                        break;
+                    }
+                    const cid = readCID(av_val[0..32]);
+                    try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
                 },
                 .ANYTYPE_UNWRAP => {
                     // arg0 is the compile-time type node (aux_type), arg1 the
-                    // AnyType box (a Ref to the value plus its Type2 code).
+                    // AnyType box (a Ref to the descriptor plus its Type2 code).
+                    // This only checks the Type2 and returns the box's Ref; it
+                    // never loads the descriptor.
                     const at_val = self.getReg(frame, inst.arg1.reg);
                     const at_bytes = @bitSizeOf(myc.AnyType) / 8;
                     if (at_val.len < at_bytes) return error.InvalidDataLength;
                     var at: myc.AnyType = undefined;
                     @memcpy(std.mem.asBytes(&at)[0..at_bytes], at_val[0..at_bytes]);
-                    const blob = try self.readBlob(at.ref.cid);
-                    try self.setReg(frame, inst.dest_reg, blob);
+                    const expected = try inst.auxType();
+                    if (at.type2.code != expected.type2.code or at.type2.data != expected.type2.data) {
+                        self.panic(myc.AnyValue{ ._type = at, .ref = at.ref });
+                        steps += 1;
+                        break;
+                    }
+                    const cid = readCID(at_val[0..32]);
+                    try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
                 },
                 .LIST_SLOT => {
                     const l_data = self.getReg(frame, inst.arg0.reg);

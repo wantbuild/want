@@ -43,6 +43,8 @@ pub const Op = enum(u8) {
     SET_SLOT,
     SET_FIELD,
     MAKE_SUM,
+    MAKE_ANYTYPE,
+    MAKE_ANYVALUE,
 };
 
 pub const Loc = enum(u1) { inl, intern };
@@ -446,7 +448,7 @@ pub fn compile(
                     .PANIC => .PANIC,
                     .WHICH => .WHICH,
                 };
-inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
+                inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                 if (inst.op == .POST) {
                     // The posted blob's salt derives from the posted value's
                     // own type (values.storeKey); record it so the runtime
@@ -539,6 +541,7 @@ inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                         .ASK => .INTERACT,
                         .ANYVALUE_UNWRAP => .ANYVALUE_UNWRAP,
                         .ANYTYPE_UNWRAP => .ANYTYPE_UNWRAP,
+                        .MAKE_ANYTYPE => .MAKE_ANYTYPE,
                         .LIST_SLOT => .LIST_SLOT,
                         .LIST_APPEND => .LIST_APPEND,
                         .EQ => .EQ,
@@ -647,6 +650,7 @@ inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                     .SET_SLOT => .SET_SLOT,
                     .SET_FIELD => .SET_FIELD,
                     .MAKE_SUM => .MAKE_SUM,
+                    .MAKE_ANYVALUE => .MAKE_ANYVALUE,
                 };
                 inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
                 inst_out.arg1 = .{ .reg = a1, .loc = locs[a1] };

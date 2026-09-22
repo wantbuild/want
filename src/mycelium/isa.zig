@@ -139,15 +139,21 @@ pub const I2 = packed struct(u30) {
         /// unite(a: T, b: T) => T , with conditions removed.
         /// panics unless exactly one of a, b is defined.
         UNITE,
-        /// ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => T
-        /// loads the value referenced by an AnyValue cell, checking that the
-        /// descriptor the AnyValue carries matches the expected type `T`.
-        /// Panics on mismatch; otherwise yields the value typed by `T`.
+        /// ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => Ref[T]
+        /// checks that the descriptor the AnyValue cell carries matches the
+        /// expected type `T`, and returns the Ref to the value the cell holds.
+        /// Panics on mismatch. It never loads the value; callers that need the
+        /// value itself follow it with LOAD.
         ANYVALUE_UNWRAP,
-        /// ANYTYPE_UNWRAP (static T: Type2, x: AnyType) => T
-        /// loads the runtime value in x, which must have type T.
-        /// all the possible values stored in an AnyType have a type, which is a Type2.
+        /// ANYTYPE_UNWRAP (static T: Type, x: AnyType) => Ref[T]
+        /// checks that the Type2 the AnyType cell carries matches the expected
+        /// type `T`, and returns the Ref to the type descriptor the cell holds.
+        /// Panics on mismatch. It never loads the descriptor.
         ANYTYPE_UNWRAP,
+        /// MAKE_ANYTYPE (refT: Ref[T], t2: Type2) => AnyType
+        /// assembles the AnyType format from its parts: a Ref to the type
+        /// descriptor and the Type2 code. No store access.
+        MAKE_ANYTYPE,
 
         // TODO: Add Lazy
         // LAZY (Out: Type, prog: AnyProg) -> Lazy[Out]
@@ -193,6 +199,11 @@ pub const I3 = packed struct(u30) {
         /// beg and end are dynamic (runtime) values, since the result is a
         /// List[T], whose length is a runtime B32.
         LIST_SLICE = 7,
+        /// MAKE_ANYVALUE (refV: Ref[V], refT: Ref[T], t2: Type2) => AnyValue
+        /// assembles the AnyValue format from its parts: a Ref to the value, a
+        /// Ref to the value's type descriptor, and that descriptor's Type2
+        /// code. No store access.
+        MAKE_ANYVALUE = 8,
     },
     arg0: u8,
     arg1: u8,
@@ -387,9 +398,9 @@ pub const Builder = struct {
         return self.n - 1;
     }
 
-    /// anyValueUnwrap(ty, av) derefs an AnyValue cell: it evaluates to the
-    /// value the AnyValue references, checking its descriptor matches the
-    /// compile-time type node `ty` (panicking on mismatch).
+    /// anyValueUnwrap(ty, av) checks an AnyValue cell's descriptor against the
+    /// compile-time type node `ty` (panicking on mismatch) and evaluates to the
+    /// Ref to the value the cell holds, typed by `ty`. It performs no load.
     pub fn anyValueUnwrap(self: *@This(), ty: Node, av: Node) !Node {
         const e_ty = try self.ensureNear(ty);
         const e_av = try self.ensureNear(av);
@@ -399,15 +410,41 @@ pub const Builder = struct {
         return self.n - 1;
     }
 
-    /// anyTypeUnwrap(ty, at) derefs an AnyType box: it evaluates to the value
-    /// the box references, typed by the compile-time type node `ty`
-    /// (panicking on mismatch).
+    /// anyTypeUnwrap(ty, at) checks an AnyType box's Type2 against the
+    /// compile-time type node `ty` (panicking on mismatch) and evaluates to the
+    /// Ref to the type descriptor the box holds, typed by `ty`. It performs no
+    /// load.
     pub fn anyTypeUnwrap(self: *@This(), ty: Node, box: Node) !Node {
         const e_ty = try self.ensureNear(ty);
         const e_at = try self.ensureNear(box);
         const r_ty = try self.rel8(e_ty);
         const r_at = try self.rel8(e_at);
         try self.emit(I{ .i2 = I2{ .op = .ANYTYPE_UNWRAP, .arg0 = r_ty, .arg1 = r_at } });
+        return self.n - 1;
+    }
+
+    /// makeAnyType(refT, t2) assembles an AnyType from a Ref to the type
+    /// descriptor and its Type2 code. It performs no store access.
+    pub fn makeAnyType(self: *@This(), ref_t: Node, t2: Node) !Node {
+        const e_ref = try self.ensureNear(ref_t);
+        const e_t2 = try self.ensureNear(t2);
+        const r_ref = try self.rel8(e_ref);
+        const r_t2 = try self.rel8(e_t2);
+        try self.emit(I{ .i2 = I2{ .op = .MAKE_ANYTYPE, .arg0 = r_ref, .arg1 = r_t2 } });
+        return self.n - 1;
+    }
+
+    /// makeAnyValue(refV, refT, t2) assembles an AnyValue from a Ref to the
+    /// value, a Ref to the value's type descriptor, and that descriptor's
+    /// Type2 code. It performs no store access.
+    pub fn makeAnyValue(self: *@This(), ref_v: Node, ref_t: Node, t2: Node) !Node {
+        const e_ref_v = try self.ensureNear(ref_v);
+        const e_ref_t = try self.ensureNear(ref_t);
+        const e_t2 = try self.ensureNear(t2);
+        const r_ref_v = try self.rel8(e_ref_v);
+        const r_ref_t = try self.rel8(e_ref_t);
+        const r_t2 = try self.rel8(e_t2);
+        try self.emit(I{ .i3 = I3{ .op = .MAKE_ANYVALUE, .arg0 = r_ref_v, .arg1 = r_ref_t, .arg2 = r_t2 } });
         return self.n - 1;
     }
 

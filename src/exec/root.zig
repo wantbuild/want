@@ -25,6 +25,22 @@ pub const task_marshaller: zigcelium.Marshaller = .{
     .do_not_annotate = &.{sys.Task},
 };
 
+/// sysPortAnyValue wraps a JobCtx (`sys`) port token in an AnyValue typed as
+/// the canonical `(Port JobReq JobResp)`. build.sp's `jobPort` unwraps the sys
+/// context entry with that type, and AnyValue unwrap checks the carried
+/// descriptor, so the host must annotate the port with the same descriptor the
+/// spore stdlib names (rather than an opaque `Port(void, void)`).
+pub fn sysPortAnyValue(io: std.Io, wo: stores.WO, token: myc.Port(void, void)) !myc.AnyValue {
+    const jr_at = try zigcelium.deriveAnyType(task_marshaller.typeOfMarshal(mvm.JobReq), io, wo);
+    const jp_at = try zigcelium.deriveAnyType(task_marshaller.typeOfMarshal(mvm.JobResp), io, wo);
+    const port_at = try myc.AnyType.init(myc.PortType, io, wo, .{ .motor = jr_at, .sensor = jp_at });
+    const bytes = std.mem.asBytes(&token);
+    // A Port descriptor carries refs, so the value blob's salt is the cid of
+    // posting the port type (values.storeKey), matching AnyValue.init.
+    const cid = try wo.post(io, port_at.ref.cid, bytes[0 .. myc.PORT_BITS / 8]);
+    return .{ .ref = .{ .cid = cid }, ._type = port_at };
+}
+
 const Linux = linux;
 const Wasm = wasm;
 const Mvm = mvm;

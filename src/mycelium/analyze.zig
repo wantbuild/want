@@ -707,16 +707,33 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 const t = try argType(infos, i, inst.arg1);
                 if (t != .any_value) return error.AnyvalueUnwrapNonAnyvalue;
             },
-            // ANYTYPE_UNWRAP's static argument names the type of the
-            // value it unwraps; a type's type is always a Type2, so
-            // the static node must evaluate to a Type2 descriptor.
+            // ANYTYPE_UNWRAP's box operand must be an AnyType; its
+            // static argument (arg0) names the type the box describes.
             .ANYTYPE_UNWRAP => {
-                const t = try argType(infos, i, inst.arg0);
-                if (t != .type2) return error.AnytypeUnwrapNonType2;
+                const t = try argType(infos, i, inst.arg1);
+                if (t != .any_type) return error.AnytypeUnwrapNonAnytype;
+            },
+            // MAKE_ANYTYPE assembles the format from a Ref to the type
+            // descriptor and its Type2 code.
+            .MAKE_ANYTYPE => {
+                const r = try argType(infos, i, inst.arg0);
+                if (r != .ref) return error.MakeAnytypeNonRef;
+                const t2 = try argType(infos, i, inst.arg1);
+                if (t2 != .type2) return error.MakeAnytypeNonType2;
             },
             else => {},
         },
         .i3 => |inst| switch (inst.op) {
+            // MAKE_ANYVALUE assembles the format from a Ref to the value, a
+            // Ref to its type descriptor, and the descriptor's Type2 code.
+            .MAKE_ANYVALUE => {
+                const rv = try argType(infos, i, inst.arg0);
+                if (rv != .ref) return error.MakeAnyvalueNonRef;
+                const rt = try argType(infos, i, inst.arg1);
+                if (rt != .ref) return error.MakeAnyvalueNonRef;
+                const t2 = try argType(infos, i, inst.arg2);
+                if (t2 != .type2) return error.MakeAnyvalueNonType2;
+            },
             // SET_SLOT: array operand, Size index, constant index in
             // bounds.
             .SET_SLOT => {
@@ -1032,10 +1049,16 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 if (pt != .port) return error.AskNonPort;
                 break :blk try loadType(io, a, rw, pt.port.sensor);
             },
-            // ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => T and
-            // ANYTYPE_UNWRAP (static T: Type2, x: AnyType) => T both name
-            // their output type in arg0, like CRAFT.
-            .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => try argType(infos, i, inst.arg0),
+            // ANYVALUE_UNWRAP (static T: Type, x: AnyValue) => Ref[T] and
+            // ANYTYPE_UNWRAP (static T: Type, x: AnyType) => Ref[T] both name
+            // their described type in arg0 and yield a Ref to the value or
+            // descriptor the cell holds.
+            .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                break :blk myc.DynType{ .ref = .{ .elem = try anyTypeOf(io, rw, t) } };
+            },
+            // MAKE_ANYTYPE assembles an AnyType cell.
+            .MAKE_ANYTYPE => myc.DynType{ .any_type = .{} },
             .DO => blk: {
                 _ = try argType(infos, i, inst.arg0);
                 break :blk try argType(infos, i, inst.arg1);
@@ -1055,6 +1078,8 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             },
         },
         .i3 => |inst| switch (inst.op) {
+            // MAKE_ANYVALUE assembles an AnyValue cell.
+            .MAKE_ANYVALUE => myc.DynType{ .any_value = .{} },
             .PROC => blk: {
                 const in_ty = try argType(infos, i, inst.arg0);
                 const out_ty = try argType(infos, i, inst.arg1);

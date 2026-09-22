@@ -293,7 +293,8 @@ pub const VM = struct {
                 .LIST_APPEND => try self.opListAppend(rf, i, inst, effects),
                 .EQ => try self.opEq(rf, i, inst, effects),
                 .MUX => try self.opMux(rf, i, inst, effects),
-                .ANYTYPE_UNWRAP => unreachable,
+                .ANYTYPE_UNWRAP => try self.opAnyTypeUnwrap(rf, i, inst, effects),
+                .MAKE_ANYTYPE => try self.opMakeAnyType(rf, i, inst, effects),
             },
             .i3 => |inst| switch (inst.op) {
                 .PROC => try self.opProc(rf, i, inst, effects),
@@ -304,6 +305,7 @@ pub const VM = struct {
                 .SET_SLOT => try self.opSetSlot(rf, i, inst, effects),
                 .SET_FIELD => try self.opSetField(rf, i, inst, effects),
                 .MAKE_SUM => try self.opMakeSum(rf, i, inst, effects),
+                .MAKE_ANYVALUE => try self.opMakeAnyValue(rf, i, inst, effects),
             },
         };
 
@@ -638,7 +640,7 @@ pub const VM = struct {
         const proc = decodeProc(proc_val);
         const input_val = try self.resolve(rf, i, inst.arg1, effects);
 
-                const input_cid = try self.postValue(input_val.data, input_val._type);
+        const input_cid = try self.postValue(input_val.data, input_val._type);
         const input_any_val = myc.AnyValue{ ._type = try self.anyType(input_val._type), .ref = .{ .cid = input_cid } };
 
         const res_any = try self._apply(proc, input_any_val);
@@ -804,32 +806,96 @@ pub const VM = struct {
         return .{ ._type = try self.dyn(r.elem), .data = blob };
     }
 
-    /// ANYVALUE_UNWRAP(ty: Type, av: AnyValue) evaluates to the value
-    /// referenced by the AnyValue cell, typed by the compile-time type node
-    /// `ty`. Like CRAFT's exemplar, `ty` is self-describing: its static type
-    /// names the expected type and its value bits are never read. The
-    /// AnyValue's carried descriptor must match it. On mismatch it reports a
-    /// Panic —halting the machine, never aborting the Zig process. This is
-    /// how a spore program derefs a context value (e.g. the build context's
-    /// stdin/stdout/stderr ports, which the host marshals as AnyValue-wrapped
-    /// Port tokens) back into its concrete form, so it can be forwarded to
-    /// ASK or packed into an Input/Output sum case. Like LOAD, it reads
-    /// regardless of effects mode: the operand is expected to be a real cell.
+    /// ANYVALUE_UNWRAP(ty: Type, av: AnyValue) evaluates to the Ref[T] the
+    /// AnyValue cell holds, where T is the compile-time type node `ty`. Like
+    /// CRAFT's exemplar, `ty` is self-describing: its static type names the
+    /// expected type and its value bits are never read. The AnyValue's carried
+    /// descriptor must match it. On mismatch it reports a Panic —halting the
+    /// machine, never aborting the Zig process. No value is loaded; this is
+    /// how a spore program recovers the Ref a context value holds (e.g. the
+    /// build context's stdin/stdout/stderr ports, which the host marshals as
+    /// AnyValue-wrapped Port tokens) so it can be forwarded to ASK or packed
+    /// into an Input/Output sum case. Like LOAD, it reads regardless of effects
+    /// mode: the operand is expected to be a real cell.
     fn opAnyValueUnwrap(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const ty_val = try self.resolve(rf, i, inst.arg0, effects);
         const expected = try self.anyType(ty_val._type);
         const av_val = try self.resolve(rf, i, inst.arg1, effects);
         if (dynCode(av_val._type) != .ANY_VALUE) return error.TypeMismatch;
+        const ref_ty = myc.DynType{ .ref = .{ .elem = expected } };
         // Typecheck mode has no real cell contents: the dynamic descriptor an
         // AnyValue carries is only known when effects run, so contribute the
         // expected type's shape and defer the descriptor check to runtime.
-        if (!effects) return self.zeroValueAt(expected);
+        if (!effects) return self.zeroValue(ref_ty);
         const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
         if (av_val.data.len < av_bytes) return error.InvalidDataLength;
         var av: myc.AnyValue = undefined;
         @memcpy(std.mem.asBytes(&av)[0..av_bytes], av_val.data[0..av_bytes]);
         if (!anyTypeEqual(av._type, expected)) return error.Panic;
-        return try self.loadAnyValue(av);
+        const buf = try self.aa().alloc(u8, 32);
+        @memcpy(buf, std.mem.asBytes(&av.ref.cid));
+        return .{ ._type = ref_ty, .data = buf };
+    }
+
+    /// ANYTYPE_UNWRAP(ty: Type, at: AnyType) evaluates to the Ref the AnyType
+    /// box holds, where `ty` names the described type. The box's Type2 must
+    /// match the expected type's Type2; on mismatch it reports a Panic. No
+    /// descriptor is loaded.
+    fn opAnyTypeUnwrap(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const ty_val = try self.resolve(rf, i, inst.arg0, effects);
+        const expected = try self.anyType(ty_val._type);
+        const at_val = try self.resolve(rf, i, inst.arg1, effects);
+        if (dynCode(at_val._type) != .ANY_TYPE) return error.TypeMismatch;
+        const ref_ty = myc.DynType{ .ref = .{ .elem = expected } };
+        if (!effects) return self.zeroValue(ref_ty);
+        const at_bytes = @bitSizeOf(myc.AnyType) / 8;
+        if (at_val.data.len < at_bytes) return error.InvalidDataLength;
+        var at: myc.AnyType = undefined;
+        @memcpy(std.mem.asBytes(&at)[0..at_bytes], at_val.data[0..at_bytes]);
+        if (at.type2.code != expected.type2.code or at.type2.data != expected.type2.data) return error.Panic;
+        const buf = try self.aa().alloc(u8, 32);
+        @memcpy(buf, std.mem.asBytes(&at.ref.cid));
+        return .{ ._type = ref_ty, .data = buf };
+    }
+
+    /// MAKE_ANYTYPE(refT: Ref[T], t2: Type2) assembles the AnyType format
+    /// (Ref to the descriptor plus its Type2 code). It performs no store
+    /// access.
+    fn opMakeAnyType(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const ref = try self.resolve(rf, i, inst.arg0, effects);
+        if (ref._type != .ref) return error.TypeMismatch;
+        const t2 = try self.resolve(rf, i, inst.arg1, effects);
+        if (t2._type != .type2) return error.TypeMismatch;
+        const at_bytes = @bitSizeOf(myc.AnyType) / 8;
+        const buf = try self.aa().alloc(u8, at_bytes);
+        @memset(buf, 0);
+        const rn = @min(ref.data.len, 32);
+        @memcpy(buf[0..rn], ref.data[0..rn]);
+        const tn = @min(t2.data.len, 4);
+        @memcpy(buf[32..][0..tn], t2.data[0..tn]);
+        return .{ ._type = .{ .any_type = .{} }, .data = buf };
+    }
+
+    /// MAKE_ANYVALUE(refV: Ref[V], refT: Ref[T], t2: Type2) assembles the
+    /// AnyValue format (value Ref ++ type Ref ++ Type2). It performs no store
+    /// access.
+    fn opMakeAnyValue(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const ref_v = try self.resolve(rf, i, inst.arg0, effects);
+        if (ref_v._type != .ref) return error.TypeMismatch;
+        const ref_t = try self.resolve(rf, i, inst.arg1, effects);
+        if (ref_t._type != .ref) return error.TypeMismatch;
+        const t2 = try self.resolve(rf, i, inst.arg2, effects);
+        if (t2._type != .type2) return error.TypeMismatch;
+        const av_bytes = @bitSizeOf(myc.AnyValue) / 8;
+        const buf = try self.aa().alloc(u8, av_bytes);
+        @memset(buf, 0);
+        const vn = @min(ref_v.data.len, 32);
+        @memcpy(buf[0..vn], ref_v.data[0..vn]);
+        const rn = @min(ref_t.data.len, 32);
+        @memcpy(buf[32..][0..rn], ref_t.data[0..rn]);
+        const tn = @min(t2.data.len, 4);
+        @memcpy(buf[64..][0..tn], t2.data[0..tn]);
+        return .{ ._type = .{ .any_value = .{} }, .data = buf };
     }
 
     // ------------------------------------------------------------------
@@ -1426,7 +1492,7 @@ fn anyTypeBytes(at: myc.AnyType) []const u8 {
 
 /// anyTypeEqual reports whether two AnyType descriptors name the same type:
 /// the same type-code/payload and the same content-addressed descriptor ref.
-fn anyTypeEqual(a: myc.AnyType, b: myc.AnyType) bool {
+pub fn anyTypeEqual(a: myc.AnyType, b: myc.AnyType) bool {
     return a.ref.cid == b.ref.cid and a.type2.code == b.type2.code and a.type2.data == b.type2.data;
 }
 

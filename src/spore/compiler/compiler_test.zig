@@ -1567,9 +1567,9 @@ test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
     // the VM, so a bare AnyValue param would arrive as a Port).
     const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (#interact (#unwrapAnyValue (#Port B8 B8) (p 0)) 7))}\n", "f");
 
-    const port_tok = myc.Port(void, void){ .token = 0xDEADBEEF };
+    const port_tok = myc.Port(u8, u8){ .token = 0xDEADBEEF };
     const PT = myc.Product(&.{myc.AnyValue});
-    const av = try myc.AnyValue.init(myc.Port(void, void), r.io(), r.wo(), port_tok);
+    const av = try myc.AnyValue.init(myc.Port(u8, u8), r.io(), r.wo(), port_tok);
     const pv: PT = .{ .data = .{ .@"0" = av } };
     const args = try myc.AnyValue.init(PT, r.io(), r.wo(), pv);
 
@@ -2991,10 +2991,9 @@ test "#anyType and #unwrapAnyType compile a type descriptor round-trip" {
     var r = Runner.init();
     defer r.deinit();
 
-    // #anyType boxes a type descriptor; #unwrapAnyType recovers the
-    // descriptor as a runtime value of its Type2 kind. The result is
-    // consumed by `which`-style type introspection, so just assert the
-    // program compiles cleanly and the descriptor is what we expect.
+    // #anyType boxes a type descriptor; #unwrapAnyType recovers a Ref to
+    // that descriptor, checked against the named type's Type2. Assert the
+    // program compiles cleanly.
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule(
@@ -3004,6 +3003,25 @@ test "#anyType and #unwrapAnyType compile a type descriptor round-trip" {
     , &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     _ = mod;
+}
+
+test "#anyType and #unwrapAnyType assemble and recover the same descriptor Ref" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Two independent #anyType/#unwrapAnyType round-trips must yield the same
+    // descriptor Ref: MAKE_ANYTYPE assembles the box from a Ref to B32's
+    // descriptor and its Type2, and ANYTYPE_UNWRAP checks the Type2 and
+    // returns that same Ref. #eq compares the two 256-bit Refs.
+    const proc_value = try r.compileSymbol(
+        \\.f = \() Bit { (#eq (#unwrapAnyType B32 (#anyType B32)) (#unwrapAnyType B32 (#anyType B32))) }
+        \\
+    , "f");
+
+    const U = myc.Product(&.{});
+    const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u1, 1);
 }
 
 test "#unwrapAnyType produces the descriptor of the named type" {

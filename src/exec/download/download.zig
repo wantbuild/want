@@ -290,7 +290,7 @@ pub const Executor = struct {
             },
             .{
                 .key = try myc.String.init(io, wo, "sys"),
-                .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, try system.add_port(.sys)),
+                .value = try exec_root.sysPortAnyValue(io, wo, try system.add_port(.sys)),
             },
         };
         const ns = try myccanon.makeNS(io, wo, entries[0..]);

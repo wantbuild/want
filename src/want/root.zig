@@ -86,11 +86,17 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) 
     var entries: [known.len + 1]myccanon.NSEntry = undefined;
     var n: usize = known.len;
     for (known, 0..) |k, i| {
-        // AnyValue.init (not makeAnyValue) so the Port descriptor closure is
-        // posted to `wo`, letting the run op resolve it after syncing stores.
+        const token = try bsys.add_port(k.port);
+        // The sys (JobCtx) port is unwrapped by build.sp as
+        // `(Port JobReq JobResp)`, so annotate it with that canonical
+        // descriptor; the other well-known ports are opaque `Port(Unit, Unit)`.
+        const value = if (std.mem.eql(u8, k.key, "sys"))
+            try sys.exec.sysPortAnyValue(io, wo, token)
+        else
+            try myc.AnyValue.init(myc.Port(void, void), io, wo, token);
         entries[i] = .{
             .key = try myc.String.init(io, wo, k.key),
-            .value = try myc.AnyValue.init(myc.Port(void, void), io, wo, try bsys.add_port(k.port)),
+            .value = value,
         };
     }
     if (net) |spec| {

@@ -296,6 +296,74 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     try std.testing.expectEqual(want_port.ref.cid, result.ref.cid);
 }
 
+test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const io = std.testing.io;
+    const ro = store.ro();
+    const wo = store.wo();
+
+    // A program that yields the AnyType descriptor the spore stdlib names for
+    // the sys (JobCtx) port. build.jobPort unwraps the sys context entry with
+    // (Port JobReq JobResp), and AnyValue unwrap checks that descriptor, so the
+    // host's assembleCtx entry must carry a byte-identical descriptor.
+    const src =
+        \\build = (#import "build")
+        \\\(ctx: build.Ctx) AnyType { (#anyType (#Port build.JobReq build.JobResp)) }
+    ;
+    var json: std.Io.Writer.Allocating = .init(alloc);
+    defer json.deinit();
+    try json.writer.writeAll("{");
+    try std.json.Stringify.value("app/app.sp", .{}, &json.writer);
+    try json.writer.writeByte(':');
+    try std.json.Stringify.value(src, .{}, &json.writer);
+    try json.writer.writeByte('}');
+    const app = spore.JSONSource.init(try json.toOwnedSlice());
+
+    const want_src = want.StdLib.source();
+    var builder = spore.Builder.init(alloc, &.{ app.source(), want_src });
+    defer builder.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+    const mod = builder.build(io, ro, wo, "app", &diags) catch |err| {
+        if (diags.count() > 0) {
+            const rendered = try diags.render(alloc);
+            defer alloc.free(rendered);
+            std.debug.print("sys port descriptor compile diagnostics:\n{s}\n", .{rendered});
+        }
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const entry = try mod.main(io, alloc, ro);
+
+    const sys_av = try sys_mod.exec.sysPortAnyValue(io, wo, .{ .token = 0x1234 });
+    var entries = [_]mvm.NSEntry{.{
+        .key = try myc.String.init(io, wo, "sys"),
+        .value = sys_av,
+    }};
+    const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, io, wo, entries[0..]);
+    const input = try zigcelium.makeAnyValue(mvm.NS, io, wo, ns);
+
+    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = entry.ref.cid });
+    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+    const result = try mvm_root.doApply(myc.AnyValue, myc.AnyValue, io, alloc, ro, wo, proc, input);
+
+    // The result's Ref points at a 36-byte AnyType cell: the spore-side
+    // descriptor. Compare it to the host's sys port descriptor.
+    var buf: [36]u8 = undefined;
+    const n = try ro.get(io, result.ref.cid, &buf);
+    try std.testing.expectEqual(@as(usize, 36), n);
+    var got: myc.AnyType = undefined;
+    @memcpy(std.mem.asBytes(&got)[0..36], &buf);
+    try std.testing.expectEqual(sys_av._type.type2.code, got.type2.code);
+    try std.testing.expectEqual(sys_av._type.ref.cid, got.ref.cid);
+}
+
 test "assembleCtx interns the well-known build-context ports" {
     const alloc = std.testing.allocator;
 
@@ -329,7 +397,19 @@ test "assembleCtx interns the well-known build-context ports" {
         const key_len = try myc.readString(std.testing.io, rw.ro(), e.key, &key_buf);
         try std.testing.expectEqualStrings(exp[i].key, key_buf[0..key_len]);
 
-        const port = try zigcelium.unwrapAnyValue(myc.Port(void, void), std.testing.io, alloc, rw.ro(), e.value);
+        var port = myc.Port(void, void){ .token = 0 };
+        if (std.mem.eql(u8, exp[i].key, "sys")) {
+            // The sys entry carries the canonical (Port JobReq JobResp)
+            // descriptor, so it does not unwrap as Port(void, void). Read its
+            // token directly; the descriptor's own match is exercised by the
+            // spore jobPort tests.
+            var buf: [32]u8 = undefined;
+            const n = try rw.ro().get(std.testing.io, e.value.ref.cid, &buf);
+            try std.testing.expectEqual(@as(usize, 32), n);
+            @memcpy(std.mem.asBytes(&port.token), &buf);
+        } else {
+            port = try zigcelium.unwrapAnyValue(myc.Port(void, void), std.testing.io, alloc, rw.ro(), e.value);
+        }
         const got = system.get_port(port) orelse return error.UnknownPort;
         try std.testing.expect(std.meta.activeTag(got) == exp[i].tag);
 
