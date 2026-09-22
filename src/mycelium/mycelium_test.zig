@@ -503,7 +503,7 @@ test "analyze/check reject malformed programs (table)" {
     }
 }
 
-test "check CRAFT into an AnyValueType target" {
+test "check rejects CRAFT into an AnyValue target" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
@@ -512,90 +512,27 @@ test "check CRAFT into an AnyValueType target" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The target type node evaluates to the AnyValue erasure: INPUT typed
-    // by a Proc{in, out} of AnyValue.
+    // The target type node evaluates to the AnyValue erasure. AnyValue cells
+    // are assembled by MAKE_ANYVALUE, so a CRAFT into one is rejected.
     const av_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_value = .{} });
     const ctx: analyze.ProgCtx = .{ .proc = .{ .in = av_at, .out = av_at } };
 
-    // The cell payload type: Product{Ref[Value], Ref[Type], Type2} — both
-    // refs name the same type descriptor (Type == typeOf(Value)), and the
-    // Type2 field is Type2-typed (Type2 == typeOf(Type)). The field
-    // descriptors must be posted so their element descriptors load.
-    const elem_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
-    const other_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .type2 = mycelium.Type2._Type2 });
-    const ref_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = elem_at } });
-    const ref_other_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = other_at } });
-    const t2_field_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .type2 = mycelium.Type2._Type2 });
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = mycelium.Builder.init(fba.allocator());
+    defer b.deinit();
+    const in = try b.input();
+    const data = try b.data();
+    _ = try b.craft(in, data);
 
-    // Positive: a consistent cell is accepted.
-    {
-        const cell_fields = [_]mycelium.AnyType{ ref_at, ref_at, t2_field_at };
-        const cell_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &cell_fields });
-        var cell_zeros: [68]u8 = @splat(0);
-        // REFS-POSSIBLE: these 68 zero bytes are a Product{Ref, Ref, Type2}
-        // cell blob; the Ref fields are present (zero-valued), so the 0 salt
-        // is not provably correct (the rule would key it by cell_at's cid).
-        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, 0, &cell_zeros) } };
-
-        var buf: [4096]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        var b = mycelium.Builder.init(fba.allocator());
-        defer b.deinit();
-        const in = try b.input();
-        const data = try b.data();
-        _ = try b.craft(in, data);
-
-        const prog = try decodeProg(a, &b);
-        const infos = try a.alloc(analyze.NodeInfo, prog.len);
-        try analyze.analyze(std.testing.io, a, rw, ctx, cell_data, prog, infos);
-        try analyze.check(std.testing.io, a, rw, ctx, cell_data, prog, infos);
-        try std.testing.expect(infos[prog.len - 1].type_ == .any_value);
-    }
-
-    // Negative: the middle ref naming a different type descriptor than the
-    // value ref (Type != typeOf(Value)) is rejected.
-    {
-        const cell_fields = [_]mycelium.AnyType{ ref_at, ref_other_at, t2_field_at };
-        const cell_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &cell_fields });
-        var cell_zeros: [68]u8 = @splat(0);
-        // REFS-POSSIBLE: these 68 zero bytes are a Product{Ref, Ref, Type2}
-        // cell blob; the Ref fields are present (zero-valued), so the 0 salt
-        // is not provably correct (the rule would key it by cell_at's cid).
-        const cell_data: mycelium.AnyValue = .{ ._type = cell_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, 0, &cell_zeros) } };
-
-        var buf: [4096]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        var b = mycelium.Builder.init(fba.allocator());
-        defer b.deinit();
-        const in = try b.input();
-        const data = try b.data();
-        _ = try b.craft(in, data);
-
-        const prog = try decodeProg(a, &b);
-        const infos = try a.alloc(analyze.NodeInfo, prog.len);
-        try analyze.analyze(std.testing.io, a, rw, ctx, cell_data, prog, infos);
-        try std.testing.expectError(error.CraftPayloadNotAnyValue, analyze.check(std.testing.io, a, rw, ctx, cell_data, prog, infos));
-    }
-
-    // Negative: a Bit payload is not a self-describing cell at all.
-    {
-        var buf: [4096]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        var b = mycelium.Builder.init(fba.allocator());
-        defer b.deinit();
-        const in = try b.input();
-        const zero = try b.zero();
-        _ = try b.craft(in, zero);
-
-        const prog = try decodeProg(a, &b);
-        const infos = try a.alloc(analyze.NodeInfo, prog.len);
-        const bit_data = try bitData(rw);
-        try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
-        try std.testing.expectError(error.CraftPayloadNotAnyValue, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
-    }
+    const prog = try decodeProg(a, &b);
+    const infos = try a.alloc(analyze.NodeInfo, prog.len);
+    const bit_data = try bitData(rw);
+    try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
+    try std.testing.expectError(error.CraftAnyValue, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
 }
 
-test "check CRAFT into an AnyType target accepts a descriptor payload" {
+test "check rejects CRAFT into an AnyType target" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
@@ -604,57 +541,24 @@ test "check CRAFT into an AnyType target accepts a descriptor payload" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The target type node evaluates to the AnyType erasure.
+    // The target type node evaluates to the AnyType erasure. AnyType boxes
+    // are assembled by MAKE_ANYTYPE, so a CRAFT into one is rejected.
     const at_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
     const ctx: analyze.ProgCtx = .{ .proc = .{ .in = at_at, .out = at_at } };
 
-    // The descriptor payload type: Product{AnyType, Type2} — a Ref to the
-    // descriptor blob and the Type2 code (288 bits, the AnyType layout).
-    // The field descriptors must be posted so they load.
-    const elem_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .bit = .{} });
-    const ref_field_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .ref = .{ .elem = elem_at } });
-    const t2_field_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .type2 = mycelium.Type2._Type2 });
-    const desc_fields = [_]mycelium.AnyType{ ref_field_at, t2_field_at };
-    const desc_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .product = &desc_fields });
-    var desc_zeros: [36]u8 = @splat(0);
-    // REFS-POSSIBLE: these 36 zero bytes are a Product{Ref, Type2}
-    // descriptor-payload blob; the Ref field is present (zero-valued), so
-    // the 0 salt is not provably correct.
-    const desc_data: mycelium.AnyValue = .{ ._type = desc_at, .ref = .{ .cid = try rw.wo().post(std.testing.io, 0, &desc_zeros) } };
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = mycelium.Builder.init(fba.allocator());
+    defer b.deinit();
+    const in = try b.input();
+    const data = try b.data();
+    _ = try b.craft(in, data);
 
-    // Positive: CRAFT(AnyType, descriptor) is accepted.
-    {
-        var buf: [4096]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        var b = mycelium.Builder.init(fba.allocator());
-        defer b.deinit();
-        const in = try b.input();
-        const data = try b.data();
-        _ = try b.craft(in, data);
-
-        const prog = try decodeProg(a, &b);
-        const infos = try a.alloc(analyze.NodeInfo, prog.len);
-        try analyze.analyze(std.testing.io, a, rw, ctx, desc_data, prog, infos);
-        try analyze.check(std.testing.io, a, rw, ctx, desc_data, prog, infos);
-        try std.testing.expect(infos[prog.len - 1].type_ == .any_type);
-    }
-
-    // Negative: a Bit payload is not a descriptor.
-    {
-        var buf: [4096]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        var b = mycelium.Builder.init(fba.allocator());
-        defer b.deinit();
-        const in = try b.input();
-        const zero = try b.zero();
-        _ = try b.craft(in, zero);
-
-        const prog = try decodeProg(a, &b);
-        const infos = try a.alloc(analyze.NodeInfo, prog.len);
-        const bit_data = try bitData(rw);
-        try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
-        try std.testing.expectError(error.CraftPayloadNotAnyValue, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
-    }
+    const prog = try decodeProg(a, &b);
+    const infos = try a.alloc(analyze.NodeInfo, prog.len);
+    const bit_data = try bitData(rw);
+    try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
+    try std.testing.expectError(error.CraftAnyType, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
 }
 
 test "Analyzer caches program analyses by (program, input)" {

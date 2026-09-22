@@ -772,77 +772,26 @@ fn checkSizeIndex(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []cons
 
 /// checkCraft validates a CRAFT(ty, value) node.
 ///
-/// The general rule: the payload's static size must equal the target
-/// type's static size. An unknown width on either side (an opaque
-/// component) skips the check.
+/// AnyValue and AnyType targets are rejected outright: an erased value is
+/// assembled from its parts by MAKE_ANYVALUE or MAKE_ANYTYPE, never
+/// crafted. Allowing a craft would let a program forge self-describing
+/// bytes the MVM cannot verify.
 ///
-/// The erased-type special case: CRAFT(AnyValueType, _) — a target whose
-/// static type is an AnyValueType (the AnyType or AnyValue erasure) —
-/// only accepts a payload that is itself self-describing:
-///   - Product{Ref[Value], Ref[Type], Type2}: a full AnyValue cell — a
-///     Ref to the value bytes, a Ref to the type descriptor, and the
-///     Type2 code; or the same cell with the descriptor carried whole as
-///     Product{Ref[Value], AnyType}; or
-///   - Product{AnyType, Type2}: an AnyType descriptor — a Ref to the
-///     descriptor blob and the Type2 code.
+/// For every other target, the payload's static size must equal the
+/// target type's static size.
+/// For the general case, CRAFT cannot retype Refs, or change between Refs<==>Bits
+/// Any bit-only type can be CRAFT'd from another bit-only type of equal size.
 fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []const NodeInfo, i: usize, arg0: u32, arg1: u32) !void {
     const ty = try argType(infos, i, arg0);
     const val = try argType(infos, i, arg1);
 
-    if (ty == .any_type or ty == .any_value) {
-        if (!isAnyValueCell(io, a, rw, val) and !isAnyTypeDescriptor(val)) return error.CraftPayloadNotAnyValue;
-    }
+    if (ty == .any_value) return error.CraftAnyValue;
+    if (ty == .any_type) return error.CraftAnyType;
+    if (ty == .ref) return error.CraftRef;
 
     const ts = try knownSize(io, a, rw, ty);
     const vs = try knownSize(io, a, rw, val);
     if (ts != vs) return error.CraftSizeMismatch;
-}
-
-/// fieldCode returns the type code a product field's descriptor names.
-fn fieldCode(f: myc.AnyType) myc.TypeCode {
-    return f.type2.code;
-}
-
-/// isAnyValueCell reports whether `val` is statically a full AnyValue
-/// cell: Product{Ref[Value], Ref[Type], Type2}, or the same cell with the
-/// type descriptor carried whole as Product{Ref[Value], AnyType} — and
-/// that the carried type information is self-consistent:
-///   - Type == typeOf(Value): the two refs must name the same type
-///     descriptor, so the cell's middle ref (plus its Type2) reassembles
-///     exactly the descriptor describing the value the first ref points
-///     at; and
-///   - Type2 == typeOf(Type): the flat field must be Type2-typed — the
-///     type of a type descriptor is always Type2.
-fn isAnyValueCell(io: std.Io, a: std.mem.Allocator, rw: stores.RW, val: myc.DynType) bool {
-    if (val != .product) return false;
-    const f = val.product;
-    if (f.len == 3) {
-        if (fieldCode(f[0]) != .REF or fieldCode(f[1]) != .REF or fieldCode(f[2]) != .TYPE2) return false;
-        const value_ty = refElem(io, a, rw, f[0]) orelse return false;
-        const type_ty = refElem(io, a, rw, f[1]) orelse return false;
-        // Type == typeOf(Value): both refs name the same type descriptor.
-        return type_ty == value_ty;
-    }
-    // TODO: should probably remove this case, or force the ANY_TYPE to be comptime known.
-    if (f.len == 2 and
-        fieldCode(f[0]) == .REF and fieldCode(f[1]) == .ANY_TYPE) return true;
-    return false;
-}
-
-/// isAnyTypeDescriptor reports whether `val` is statically an AnyType
-/// descriptor: Product{AnyType, Type2} — a Ref to the descriptor blob and
-/// the Type2 code.
-fn isAnyTypeDescriptor(val: myc.DynType) bool {
-    if (val != .product or val.product.len != 2) return false;
-    return fieldCode(val.product[0]) == .REF and fieldCode(val.product[1]) == .TYPE2;
-}
-
-/// refElem loads the element descriptor a Ref-typed field descriptor
-/// names, or null when it cannot be loaded (or is not a Ref).
-fn refElem(io: std.Io, a: std.mem.Allocator, rw: stores.RW, f: myc.AnyType) ?myc.AnyType {
-    const t = loadType(io, a, rw, f) catch return null;
-    if (t != .ref) return null;
-    return t.ref.elem;
 }
 
 /// hasComplement reports whether some cond in `xs` is complemented by a
