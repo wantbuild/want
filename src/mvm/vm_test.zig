@@ -101,7 +101,7 @@ fn expectValue(r: *Runner, result: myc.AnyValue, comptime T: type, x: T) !void {
 }
 
 fn expectList(r: *Runner, result: myc.AnyValue, comptime T: type, items: []const T) !void {
-    const l = try myc.List(T).init(std.testing.io, r.mem.wo(), items);
+    const l = try myc.List(T).initPacked(std.testing.io, std.testing.allocator, r.mem.wo(), items);
     const want = try myc.AnyValue.init(myc.List(T), std.testing.io, r.mem.wo(), l);
     try std.testing.expectEqual(want._type.ref.cid, result._type.ref.cid);
     try std.testing.expectEqual(want.ref.cid, result.ref.cid);

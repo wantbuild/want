@@ -187,7 +187,7 @@ test "sync chains from src through dst1 to dst2" {
             .@"1" = MVal.init(mycelium.List(u8), 1, extent),
         } },
     };
-    const entries_list = try values.List(MEntry).init(std.testing.io, src.wo(), &entries);
+    const entries_list = try values.List(MEntry).initPacked(std.testing.io, std.testing.allocator, src.wo(), &entries);
 
     // A prog whose data (the AnyValue at the head of the prog blob) carries
     // dependencies, plus the Lazy/Proc wrappers and an AnyValue-wrapped Proc
@@ -265,7 +265,7 @@ test "List.init posts the Array bit layout" {
 
     // u13 is not byte-aligned, so this exercises bit-packing.
     const elems = [_]u13{ 0x1FFF, 0x02, 0x1555 };
-    const list = try values.List(u13).init(std.testing.io, wo, &elems);
+    const list = try values.List(u13).initPacked(std.testing.io, std.testing.allocator, wo, &elems);
 
     const A = values.Array(u13, 3);
     const arr: A = .{ .slots = @as(u39, elems[0]) | (@as(u39, elems[1]) << 13) | (@as(u39, elems[2]) << 26) };
@@ -273,6 +273,40 @@ test "List.init posts the Array bit layout" {
 
     try std.testing.expectEqual(arr_ref.cid, list.ref.cid);
     try std.testing.expectEqual(@as(u32, elems.len), list.len);
+}
+
+test "List.init posts byte-aligned elements as their concatenated bytes" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const wo = mem.wo();
+
+    // u32 is byte-aligned, so this exercises the direct copy path and must
+    // produce the same blob as the Array bit layout.
+    const elems = [_]u32{ 0x01020304, 0xAABBCCDD, 0x00FF00FF };
+    const list = try values.List(u32).init(std.testing.io, wo, &elems);
+
+    const A = values.Array(u32, 3);
+    const arr: A = .{ .slots = @as(u96, elems[0]) | (@as(u96, elems[1]) << 32) | (@as(u96, elems[2]) << 64) };
+    const arr_ref = try values.post(A, std.testing.io, wo, arr);
+
+    try std.testing.expectEqual(arr_ref.cid, list.ref.cid);
+    try std.testing.expectEqual(@as(u32, elems.len), list.len);
+}
+
+test "List.init posts a byte slice as its raw bytes" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const wo = mem.wo();
+
+    // u8 is byte-aligned and gap-free, so init posts the slice itself: the
+    // blob is exactly the bytes, keyed with the (ref-free) Run salt of 0.
+    const bytes = "hello, mycelium";
+    const list = try values.List(u8).init(std.testing.io, wo, bytes);
+    const raw = try wo.post(std.testing.io, 0, bytes);
+    try std.testing.expectEqual(raw, list.ref.cid);
+    try std.testing.expectEqual(@as(u32, bytes.len), list.len);
 }
 
 test "HeapValue init/deinit does not leak" {
@@ -724,7 +758,7 @@ test "List.loadRun recovers packed elements bit-correctly" {
 
     // u13 is not byte-aligned, so this exercises bit unpacking.
     const elems = [_]u13{ 0x1FFF, 0x02, 0x1555 };
-    const list = try values.List(u13).init(std.testing.io, rw.wo(), &elems);
+    const list = try values.List(u13).initPacked(std.testing.io, std.testing.allocator, rw.wo(), &elems);
     const run = try list.loadRun(std.testing.io, a, rw.ro());
     try std.testing.expectEqual(elems.len, run.items.len);
     for (elems, run.items) |want, got| try std.testing.expectEqual(want, got);

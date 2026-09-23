@@ -301,24 +301,67 @@ pub fn List(comptime T: type) type {
             try dval.sync(io, alloc, ro, dst);
         }
 
+        /// init posts `items` as a List without copying or allocating. It
+        /// requires an element type whose native byte layout already is the
+        /// packed wire layout: byte-aligned (@bitSizeOf(T) % 8 == 0), gap-free
+        /// (@sizeOf(T) * 8 == @bitSizeOf(T)), and little-endian. For any other
+        /// element type use initPacked.
         pub fn init(io: std.Io, wo: stores.WO, items: []const T) !@This() {
+            if (items.len > std.math.maxInt(u32)) return error.ListTooLong;
+            const bits = @bitSizeOf(T);
+            if (comptime bits % 8 != 0 or @sizeOf(T) * 8 != bits or
+                @import("builtin").cpu.arch.endian() != .little)
+            {
+                @compileError("values.List(" ++ @typeName(T) ++ ").init requires a byte-aligned, gap-free, little-endian element type; use initPacked for bit-packed, padded, or big-endian types");
+            }
+            // The slice's bytes are exactly the packed data blob, so post them
+            // directly. The store copies (Mem) or writes (FSStore), so it does
+            // not retain `items`.
+            //
+            // The data blob is a Run(T) of packed elements: it is keyed by the
+            // Run type descriptor when the elements carry refs, else 0.
+            const sk: stores.CID = try storeKey(Run(T), io, wo);
+            const cid = try wo.post(io, sk, std.mem.sliceAsBytes(items));
+            return .{ .ref = .{ .cid = cid }, .len = @intCast(items.len) };
+        }
+
+        /// initPacked posts `items` as a List, packing them into the canonical
+        /// little-endian, LSB-first, gap-free wire layout. It allocates a
+        /// temporary packed buffer from `alloc` (byte-aligned, gap-free element
+        /// types that init accepts take the zero-copy path instead).
+        pub fn initPacked(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, items: []const T) !@This() {
             if (items.len > std.math.maxInt(u32)) return error.ListTooLong;
             const bits = @bitSizeOf(T);
             const total_bytes = (items.len * bits + 7) / 8;
             var buf: std.ArrayList(u8) = .empty;
-            defer buf.deinit(std.heap.page_allocator);
-            try buf.ensureTotalCapacity(std.heap.page_allocator, total_bytes);
-            for (0..total_bytes) |_| buf.appendAssumeCapacity(0);
-            for (items, 0..) |item, i| {
-                var m = item;
-                const elem_bytes = asBytes(T, &m);
-                const base = i * bits;
-                for (0..bits) |bit| {
-                    const src_byte = elem_bytes[bit / 8];
-                    const v = (src_byte >> @intCast(bit % 8)) & 1;
-                    if (v == 1) {
-                        const dst = base + bit;
-                        buf.items[dst / 8] |= @as(u8, 1) << @intCast(dst % 8);
+            defer buf.deinit(alloc);
+            try buf.ensureTotalCapacity(alloc, total_bytes);
+            buf.items.len = total_bytes;
+            // Byte-aligned elements on a little-endian target have a packed
+            // layout that is exactly the concatenation of their byte
+            // representations, so the generic bit loop below degenerates into a
+            // branch-per-bit copy. Copy the bytes directly in that case. The
+            // loop's LSB-first bit order matches the native little-endian byte
+            // layout, so big-endian targets keep the generic path.
+            if (comptime bits % 8 == 0 and @import("builtin").cpu.arch.endian() == .little) {
+                const esz = bits / 8;
+                for (items, 0..) |item, i| {
+                    var m = item;
+                    @memcpy(buf.items[i * esz ..][0..esz], asBytes(T, &m));
+                }
+            } else {
+                @memset(buf.items, 0);
+                for (items, 0..) |item, i| {
+                    var m = item;
+                    const elem_bytes = asBytes(T, &m);
+                    const base = i * bits;
+                    for (0..bits) |bit| {
+                        const src_byte = elem_bytes[bit / 8];
+                        const v = (src_byte >> @intCast(bit % 8)) & 1;
+                        if (v == 1) {
+                            const dst = base + bit;
+                            buf.items[dst / 8] |= @as(u8, 1) << @intCast(dst % 8);
+                        }
                     }
                 }
             }

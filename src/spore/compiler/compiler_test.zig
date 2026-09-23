@@ -1808,7 +1808,7 @@ test "list literal primitive builds a #List" {
         try myc.String.init(r.io(), r.wo(), "ab"),
         try myc.String.init(r.io(), r.wo(), "cd"),
     };
-    const list = try myc.List(myc.String).init(r.io(), r.wo(), items[0..]);
+    const list = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), items[0..]);
     try expectValue(&r, result, myc.List(myc.String), list);
 }
 
@@ -2099,7 +2099,7 @@ fn nsEntry(r: *Runner, name: []const u8, v: u32) !ns_EntryT {
 
 /// nsGet runs the compiled `get` proc against a namespace list.
 fn nsGet(r: *Runner, proc_value: myc.AnyValue, entries: []const ns_EntryT, name: []const u8) !myc.AnyValue {
-    const ns = try myc.List(ns_EntryT).init(r.io(), r.wo(), entries);
+    const ns = try myc.List(ns_EntryT).initPacked(r.io(), std.testing.allocator, r.wo(), entries);
     const In = myc.Product(&.{ ns_NST, myc.String });
     const in_val: In = .{ .data = .{ .@"0" = ns, .@"1" = try myc.String.init(r.io(), r.wo(), name) } };
     const args = try myc.AnyValue.init(In, r.io(), r.wo(), in_val);
@@ -2420,7 +2420,7 @@ test "a typed task wrapper uncraffts its struct task" {
         ".f = \\(task : FileTask) AnyValue {(#anyValue (#uncraft (mkTask \"download.file\" (#anyValue (#uncraft task)))))}\n", "f");
 
     const url = try myc.String.init(r.io(), r.wo(), "https://example.com/a.tar");
-    const urls = try myc.List(myc.String).init(r.io(), r.wo(), &.{url});
+    const urls = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), &.{url});
     const hash: myc.Array(myc.Bit, 256) = 0xb5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5;
     const FileTask = myc.Product(&.{ myc.List(myc.String), myc.Array(myc.Bit, 256), myc.String });
     const task: FileTask = .{ .data = .{
@@ -2712,7 +2712,7 @@ test "#flatten concatenates a list of lists" {
         try L32.init(r.io(), r.wo(), &.{}),
     };
     const LL = myc.List(L32);
-    const args = try myc.AnyValue.init(LL, r.io(), r.wo(), try LL.init(r.io(), r.wo(), inner[0..]));
+    const args = try myc.AnyValue.init(LL, r.io(), r.wo(), try LL.initPacked(r.io(), std.testing.allocator, r.wo(), inner[0..]));
     const result = try r.runProcSync(proc_value, args);
 
     const want = try L32.init(r.io(), r.wo(), &.{ 1, 2, 3 });
@@ -3149,7 +3149,7 @@ test "#map builds the zig mirror urls from a base list" {
         try myc.String.init(r.io(), r.wo(), "https://a.example/zig/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"),
         try myc.String.init(r.io(), r.wo(), "https://b.example/zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz"),
     };
-    const want = try myc.List(myc.String).init(r.io(), r.wo(), items[0..]);
+    const want = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), items[0..]);
     try expectValue(&r, result, myc.List(myc.String), want);
 }
 

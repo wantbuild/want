@@ -505,7 +505,14 @@ fn marshalListCtx(comptime self: Marshaller, comptime T: type, io: std.Io, wo: s
     for (xs, 0..) |x, i| {
         ms[i] = try marshalCtx(self, T, io, wo, x);
     }
-    return try values.List(MT).init(io, wo, ms);
+    // Zero-copy when the marshaled element's native layout already is the
+    // packed wire layout; otherwise repack into a temporary buffer.
+    if (comptime @bitSizeOf(MT) % 8 == 0 and @sizeOf(MT) * 8 == @bitSizeOf(MT) and
+        @import("builtin").cpu.arch.endian() == .little)
+    {
+        return try values.List(MT).init(io, wo, ms);
+    }
+    return try values.List(MT).initPacked(io, std.heap.page_allocator, wo, ms);
 }
 
 // ---------------------------------------------------------------------------
