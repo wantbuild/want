@@ -1193,11 +1193,12 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
             codegen.writeBitsConcat(buf, @intCast(i * stride), @intCast(stride), bits);
         }
 
-        // The data blob is an Array(elem, n), keyed by that type's cid when
-        // the elements carry refs, else 0 (myc.List's salt rule).
-        const arr_ty: myc.DynType = .{ .array = .{ .elem = elem_at, .len = @intCast(items.len) } };
-        const sk: stores.CID = if (try arr_ty.containsRefs(io, self.allocator, self.ro))
-            (try arr_ty.toAnyType(io, wo)).ref.cid
+        // The data blob is a Run(elem) of packed elements, keyed by the Run
+        // type's cid when the elements carry refs, else 0 (myc.List's salt
+        // rule, matching List.init and dyn.syncList).
+        const run_ty: myc.DynType = .{ .run = .{ .elem = elem_at } };
+        const sk: stores.CID = if (try run_ty.containsRefs(io, self.allocator, self.ro))
+            (try run_ty.toAnyType(io, wo)).ref.cid
         else
             0;
         const data_cid = try wo.post(io, sk, buf);

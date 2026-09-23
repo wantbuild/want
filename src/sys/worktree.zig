@@ -410,13 +410,20 @@ pub const WorkTree = struct {
 
     fn rescanAndSnapshot(self: *WorkTree) !void {
         const fresh = try Buffer.create(self.alloc);
-        errdefer fresh.destroy(self.alloc);
+        // `owned` guards the errdefer below. Publishing the follow-up snapshot
+        // posts its wire entries (I/O, so a cancellation point) and can fail —
+        // including a cancel request landing here from WorkTree.deinit. Once
+        // `fresh` has been adopted as self.buffer, an error must NOT free it or
+        // self.buffer would dangle and segfault on the next access.
+        var owned: bool = true;
+        errdefer if (owned) fresh.destroy(self.alloc);
         try self.scanIntoBuffer("", fresh);
 
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
         if (buffersEqual(self.buffer, fresh)) {
+            owned = false;
             fresh.destroy(self.alloc);
             self.last_compact_ns = monoNowNs();
             return;
@@ -424,6 +431,7 @@ pub const WorkTree = struct {
 
         self.buffer.destroy(self.alloc);
         self.buffer = fresh;
+        owned = false;
 
         try self.publishSnapshotLocked();
     }

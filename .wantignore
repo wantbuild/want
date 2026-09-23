@@ -5,3 +5,7 @@
 .*
 zig-out/
 zig-cache/
+# Zed clones the Spore grammar extension tree here (see .gitignore); it is a
+# local dev artifact with its own WANT module and stale .want fixtures, so it
+# must not be scanned as part of this module's planning tree.
+etc/zed/grammars/
