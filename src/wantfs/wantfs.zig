@@ -832,6 +832,7 @@ const porting = @import("./porting.zig");
 pub const importStream = porting.importStream;
 pub const importPath = porting.importPath;
 pub const materialize = porting.materialize;
+pub const freeEntries = porting.freeEntries;
 
 /// Importer imports host files/directories into the store with a reusable
 /// per-path extent cache. importPath above is its one-shot form; importPath

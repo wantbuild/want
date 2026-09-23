@@ -273,10 +273,7 @@ pub fn buildWorkspace(jsys: *sys.System) !wantfs.Segment {
     };
     defer mod.modcfg.deinit(alloc);
 
-    std.log.info("parsed module config: {d} ignore prefixes", .{mod.modcfg.ignore.len});
-    for (mod.modcfg.ignore) |prefix| {
-        std.log.info("ignore: {s}", .{prefix});
-    }
+    std.log.info("parsed module config: vcs={s}", .{mod.modcfg.vcs});
 
     // Plan the build (DESIGN steps 2-3): the want.plan job evaluates every
     // .want/.wants file into targets, and the result is validated against

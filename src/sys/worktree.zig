@@ -4,6 +4,7 @@ const livefs = @import("livefs.zig");
 const mycelium = @import("mycelium");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
+const wantignore = @import("wantignore");
 
 const compact_interval_ns = 200 * std.time.ns_per_ms;
 const staging_threshold = 256;
@@ -128,14 +129,28 @@ pub const WorkTree = struct {
     /// previously imported into blobs. Reusing it across scans skips
     /// re-reading files whose size and mtime are unchanged.
     import_cache: wantfs.Importer.Cache,
+    /// importer is the single importer this worktree reuses for every scan.
+    /// It is rooted at `dir` and carries the `.wantignore` filter.
     importer: wantfs.Importer,
+    /// ignore is the root `.wantignore` matcher. It backs the importer's
+    /// filter and is owned by the worktree for its whole lifetime.
+    ignore: wantignore.WantIgnore,
 
     pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, blobs: stores.RW) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try std.Io.Dir.realPath(dir, io, &path_buf);
         const own_dir = try std.Io.Dir.openDirAbsolute(io, path_buf[0..path_len], .{ .iterate = true });
 
-        const watcher = livefs.LiveFS.init(alloc, io, own_dir) catch |err| {
+        var watcher = livefs.LiveFS.init(alloc, io, own_dir) catch |err| {
+            own_dir.close(io);
+            return err;
+        };
+
+        // The worktree owns its root `.wantignore` and the importer filter it
+        // backs. A missing file yields an empty matcher, so imports are simply
+        // not filtered.
+        const ignore = wantignore.WantIgnore.load(io, alloc, own_dir) catch |err| {
+            watcher.deinit();
             own_dir.close(io);
             return err;
         };
@@ -158,11 +173,12 @@ pub const WorkTree = struct {
             .blobs = blobs,
             .import_cache = wantfs.Importer.Cache.init(alloc),
             .importer = undefined,
+            .ignore = ignore,
         };
         self.buffer = try Buffer.create(self.alloc);
-        self.importer = wantfs.Importer.init(&self.import_cache, self.blobs.wo());
+        self.importer = wantfs.Importer.init(&self.import_cache, self.blobs.wo(), self.dir, self.ignore.filter());
 
-        self.scanDirIntoBuffer(self.dir, "", self.buffer) catch |err| {
+        self.scanIntoBuffer("", self.buffer) catch |err| {
             self.deinit();
             return err;
         };
@@ -197,6 +213,7 @@ pub const WorkTree = struct {
         self.snapshots.deinit(self.alloc);
         self.buffer.destroy(self.alloc);
         wantfs.Importer.clearCache(&self.import_cache);
+        self.ignore.deinit(self.alloc);
 
         self.dir.close(self.io);
     }
@@ -298,7 +315,12 @@ pub const WorkTree = struct {
     }
 
     fn stageEvent(self: *WorkTree, path: []const u8) !void {
-        if (path.len == 0 or shouldIgnorePath(path)) return;
+        if (path.len == 0) return;
+        const is_dir = blk: {
+            const st = self.dir.statFile(self.io, path, .{}) catch break :blk false;
+            break :blk st.kind == .directory;
+        };
+        if (self.importer.ignores(path, is_dir)) return;
 
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -327,7 +349,7 @@ pub const WorkTree = struct {
 
         for (staged_paths.items) |path| {
             try removePathEntries(self.alloc, self.buffer, path);
-            try self.scanPathIntoBuffer(path, self.buffer);
+            try self.scanIntoBuffer(path, self.buffer);
         }
 
         self.clearStagingLocked();
@@ -364,69 +386,15 @@ pub const WorkTree = struct {
         self.collectGarbageLocked();
     }
 
-    fn scanPathIntoBuffer(self: *WorkTree, path: []const u8, buffer: *Buffer) !void {
-        if (path.len == 0 or shouldIgnorePath(path)) return;
-
-        const stat = self.dir.statFile(self.io, path, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return,
-            else => return err,
-        };
-
-        switch (stat.kind) {
-            .directory => {
-                try buffer.put(path, 0, .{ .info = .{ .mode = dir_mode } });
-                var sub = try self.dir.openDir(self.io, path, .{ .iterate = true });
-                defer sub.close(self.io);
-                try self.scanDirIntoBuffer(sub, path, buffer);
-            },
-            .file => {
-                var f = try self.dir.openFile(self.io, path, .{});
-                defer f.close(self.io);
-                // The Importer caches extents per path: a file whose size
-                // and mtime are unchanged is not re-read or re-posted across
-                // scans.
-                const exts = try self.importer.fileExtents(self.io, path, f);
-                try buffer.put(path, 0, .{ .info = .{ .mode = file_mode } });
-                var end_at: usize = 0;
-                for (exts) |ext| {
-                    end_at += ext.len;
-                    try buffer.put(path, end_at, .{ .extent = ext });
-                }
-            },
-            else => {},
-        }
-    }
-
-    fn scanDirIntoBuffer(self: *WorkTree, dir: std.Io.Dir, rel_prefix: []const u8, buffer: *Buffer) !void {
-        var iter = dir.iterate();
-        while (try iter.next(self.io)) |entry| {
-            const rel_path = try joinPath(self.alloc, rel_prefix, entry.name);
-            defer self.alloc.free(rel_path);
-            if (shouldIgnorePath(rel_path)) continue;
-
-            switch (entry.kind) {
-                .directory => {
-                    try buffer.put(rel_path, 0, .{ .info = .{ .mode = dir_mode } });
-                    var sub = try dir.openDir(self.io, entry.name, .{ .iterate = true });
-                    defer sub.close(self.io);
-                    try self.scanDirIntoBuffer(sub, rel_path, buffer);
-                },
-                .file => {
-                    var f = try dir.openFile(self.io, entry.name, .{});
-                    defer f.close(self.io);
-                    // The Importer caches extents per path: a file whose
-                    // size and mtime are unchanged is not re-read or
-                    // re-posted across scans.
-                    const exts = try self.importer.fileExtents(self.io, rel_path, f);
-                    try buffer.put(rel_path, 0, .{ .info = .{ .mode = file_mode } });
-                    var end_at: usize = 0;
-                    for (exts) |ext| {
-                        end_at += ext.len;
-                        try buffer.put(rel_path, end_at, .{ .extent = ext });
-                    }
-                },
-                else => {},
-            }
+    /// scanIntoBuffer imports the subtree at root-relative `path` ("" for the
+    /// whole tree) through the worktree's single Importer and folds the
+    /// resulting entries into `buffer`. The Importer applies the `.wantignore`
+    /// filter, so ignored paths are never read and their entries are absent.
+    fn scanIntoBuffer(self: *WorkTree, path: []const u8, buffer: *Buffer) !void {
+        const entries = try self.importer.importEntries(self.io, self.alloc, path);
+        defer wantfs.freeEntries(self.alloc, entries);
+        for (entries) |e| {
+            try buffer.put(e.key.path, @intCast(e.key.end_at), e.value);
         }
     }
 
@@ -442,7 +410,7 @@ pub const WorkTree = struct {
     fn rescanAndSnapshot(self: *WorkTree) !void {
         const fresh = try Buffer.create(self.alloc);
         errdefer fresh.destroy(self.alloc);
-        try self.scanDirIntoBuffer(self.dir, "", fresh);
+        try self.scanIntoBuffer("", fresh);
 
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -560,23 +528,6 @@ fn decodeFS(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: wantfs.Seg
         });
     }
     return .{ .entries = try entries.toOwnedSlice(alloc) };
-}
-
-fn shouldIgnorePath(path: wantfs.Path) bool {
-    var parts = std.mem.splitScalar(u8, path, '/');
-    while (parts.next()) |part| {
-        if (part.len == 0) continue;
-        if (std.mem.eql(u8, part, ".git")) return true;
-        if (std.mem.eql(u8, part, "zig-out")) return true;
-        if (std.mem.eql(u8, part, "zig-cache")) return true;
-        if (part[0] == '.') return true;
-    }
-    return false;
-}
-
-fn joinPath(alloc: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]u8 {
-    if (prefix.len == 0) return alloc.dupe(u8, name);
-    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, name });
 }
 
 fn isDirectOrDescendant(candidate: []const u8, parent: []const u8) bool {
@@ -772,4 +723,30 @@ test "large files are split into multiple extents" {
 
     try std.testing.expectEqual(@as(usize, 2), extent_count);
     try std.testing.expectEqual(@as(u64, oversized.len), last_end_at);
+}
+
+test "wantignore filters the worktree snapshot" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".wantignore", .data = "ignored/\n*.tmp\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "keep.txt", .data = "keep" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "scratch.tmp", .data = "x" });
+    try tmp.dir.createDirPath(std.testing.io, "ignored");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ignored/big.bin", .data = "big" });
+
+    var blob_store = stores.Mem.init(std.testing.allocator);
+    defer blob_store.deinit();
+
+    var txnfs: WorkTree = undefined;
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
+    defer txnfs.deinit();
+
+    var snap = try txnfs.view(std.testing.io, null);
+    defer snap.deinit();
+
+    try std.testing.expect((try snap.lookup(std.testing.io, "keep.txt")) != null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "scratch.tmp")) == null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "ignored")) == null);
+    try std.testing.expect((try snap.lookup(std.testing.io, "ignored/big.bin")) == null);
 }

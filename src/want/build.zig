@@ -14,51 +14,28 @@ pub const WANTS_EXT = ".wants";
 
 /// ModuleConfig is the parsed form of a module's root WANT file.
 pub const ModuleConfig = struct {
-    /// ignore is the set of path prefixes to skip. Each entry is a prefix
-    /// pattern; the list as a whole is implicitly OR'd. The config layer
-    /// carries a plain string list because pathset.PathSet itself cannot
-    /// marshal through spore's evalScript: its NOT case is a self-pointer and
-    /// its AND/OR cases are recursively typed, which zigcelium's comptime
-    /// type mapping cannot express.
-    ignore: []const []const u8,
+    /// vcs is the version-control system the module is tracked with. It is
+    /// currently informational; path filtering is configured separately by the
+    /// root `.wantignore` file.
+    vcs: []const u8,
 
     /// parse compiles `data` as a single-file spore script and evaluates its
     /// last expression into a ModuleConfig. The script's final table is
-    /// name-keyed — e.g. `{ignore: ["zig-cache/"]}` — because ModuleConfig
-    /// marshals as an annotated Distinct Struct. The result's blobs are
-    /// synced into `dst`, so they outlive the private evaluation store. When
-    /// `diags` is set, compile diagnostics are recorded into it
-    /// (caller-owned) so an invalid config can be reported with the reason;
-    /// parse returns error.CompileFailed in that case.
+    /// name-keyed — e.g. `{.vcs = "git"}` — because ModuleConfig marshals as
+    /// an annotated Distinct Struct. The result's blobs are synced into `dst`,
+    /// so they outlive the private evaluation store. When `diags` is set,
+    /// compile diagnostics are recorded into it (caller-owned) so an invalid
+    /// config can be reported with the reason; parse returns
+    /// error.CompileFailed in that case.
     pub fn parse(io: std.Io, alloc: std.mem.Allocator, dst: stores.WO, data: []const u8, diags: ?*spore.Diagnostics) !ModuleConfig {
         var builder = spore.Builder.init(alloc, &.{});
         defer builder.deinit();
         return builder.evalScriptD(ModuleConfig, diags, io, alloc, dst, data);
     }
 
-    /// toPathSets converts the ignore list into one PathSet per entry, each a
-    /// prefix spec (a PathSet holds a single spec; callers combine them as a
-    /// list). An empty ignore list yields an empty slice. The result is owned
-    /// by `alloc`; free each entry with PathSet.deinit and the slice with
-    /// free.
-    pub fn toPathSets(self: ModuleConfig, alloc: std.mem.Allocator) ![]pathset.PathSet {
-        const sets = try alloc.alloc(pathset.PathSet, self.ignore.len);
-        var done: usize = 0;
-        errdefer {
-            for (sets[0..done]) |*s| s.deinit(alloc);
-            alloc.free(sets);
-        }
-        for (self.ignore, 0..) |p, i| {
-            sets[i] = .{ .prefix = try alloc.dupe(u8, p) };
-            done = i + 1;
-        }
-        return sets;
-    }
-
     /// deinit frees memory allocated during parse.
     pub fn deinit(self: *ModuleConfig, alloc: std.mem.Allocator) void {
-        for (self.ignore) |p| alloc.free(p);
-        alloc.free(self.ignore);
+        alloc.free(self.vcs);
     }
 };
 

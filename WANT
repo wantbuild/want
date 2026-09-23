@@ -1,4 +1,4 @@
-// Module config: `ignore` is a list of path prefixes to skip.
-// Legacy fields pending schema support: deps: {}, vcs: "git"
+// Module config: `vcs` names the version-control system the module uses.
+// Path filtering for the import is configured by the root `.wantignore`.
 
-.ignore = []
+.vcs = "git"

@@ -195,3 +195,38 @@ test "symlinks roundtrip through importPath and materialize" {
     try std.testing.expect(info_seen);
     try std.testing.expect(extent_seen);
 }
+
+fn skipPrefixFilter(_: ?*anyopaque, path: []const u8, is_dir: bool) bool {
+    _ = is_dir;
+    return std.mem.startsWith(u8, path, "skip");
+}
+
+test "importer applies a filter during importEntries" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "keep.txt", .data = "keep" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "skip.tmp", .data = "skip" });
+    try tmp.dir.createDirPath(io, "skip-dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "skip-dir/big.bin", .data = "big" });
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var cache = wantfs.Importer.Cache.init(alloc);
+    defer wantfs.Importer.clearCache(&cache);
+    var imp = wantfs.Importer.init(&cache, mem.wo(), tmp.dir, .{ .func = skipPrefixFilter });
+
+    const entries = try imp.importEntries(io, alloc, "");
+    defer wantfs.freeEntries(alloc, entries);
+
+    var saw_keep = false;
+    for (entries) |e| {
+        try std.testing.expect(!std.mem.startsWith(u8, e.key.path, "skip"));
+        if (std.mem.eql(u8, e.key.path, "keep.txt")) saw_keep = true;
+    }
+    try std.testing.expect(saw_keep);
+}

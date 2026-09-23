@@ -1,0 +1,7 @@
+# Import ignores for the want build. This file replaces the path prefixes
+# that used to be hardcoded in the worktree scanner: any dotfile (including
+# .git) and the zig build directories.
+
+.*
+zig-out/
+zig-cache/

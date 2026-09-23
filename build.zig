@@ -124,6 +124,17 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ordered", .module = ordered_module },
         },
     });
+    // `wantignore` parses the root `.wantignore` file and matches import paths
+    // against it (gitignore semantics). It is its own module so both `sys`
+    // (which owns the importer/worktree) and `want` can use it without a
+    // module cycle.
+    const wantignore_mod = b.addModule("wantignore", .{
+        .root_source_file = b.path("src/wantignore/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
+    });
     // Generate a Zig source containing the standard library as a JSON object of
     // package path -> contents, embedded into the spore module at compile time.
     const stdlib_json = embedDirJSON(b, "src/spore/stdlib") catch |err| {
@@ -189,6 +200,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "wantignore", .module = wantignore_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "zwasm", .module = zwasm_module },
             .{ .name = "lmdb", .module = lmdb_module },
@@ -208,6 +220,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "wantignore", .module = wantignore_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "stdlib", .module = want_stdlib_mod },
         },
@@ -426,6 +439,9 @@ pub fn build(b: *std.Build) void {
     const wantfs_tests = b.addTest(.{
         .root_module = wantfs_mod,
     });
+    const wantignore_tests = b.addTest(.{
+        .root_module = wantignore_mod,
+    });
     const mod_tests = b.addTest(.{
         .root_module = sys_mod,
     });
@@ -485,6 +501,9 @@ pub fn build(b: *std.Build) void {
     const wantfs_step = b.step("wantfs", "Build and test the wantfs module");
     wantfs_step.dependOn(&b.addRunArtifact(wantfs_tests).step);
 
+    const wantignore_step = b.step("wantignore", "Build and test the wantignore module");
+    wantignore_step.dependOn(&b.addRunArtifact(wantignore_tests).step);
+
     // `want` covers both the `sys` library module (src/root.zig), the `want`
     // module test (src/want/test.zig runs want-init.wasm on the wasm executor),
     // and the application's `cmd` root module (src/cmd/main.zig), since a test
@@ -505,6 +524,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(spore_step);
     test_step.dependOn(zigcelium_step);
     test_step.dependOn(wantfs_step);
+    test_step.dependOn(wantignore_step);
     test_step.dependOn(want_step);
 
     // `check` is the step ZLS's build-on-save runs (`zig build check`). It
@@ -533,6 +553,7 @@ pub fn build(b: *std.Build) void {
         b.addTest(.{ .root_module = spore_tests.root_module }),
         b.addTest(.{ .root_module = zigcelium_tests.root_module }),
         b.addTest(.{ .root_module = wantfs_tests.root_module }),
+        b.addTest(.{ .root_module = wantignore_tests.root_module }),
         b.addTest(.{ .root_module = mod_tests.root_module }),
         b.addTest(.{ .root_module = want_tests.root_module }),
         b.addTest(.{ .root_module = exe_tests.root_module }),

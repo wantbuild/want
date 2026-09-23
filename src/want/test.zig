@@ -666,45 +666,10 @@ test "module config parses the root WANT via spore evalScript" {
 
     // The script's final table is name-keyed: ModuleConfig marshals as an
     // annotated Distinct Struct.
-    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{.ignore = [\"zig-cache/\", \".git/\"]}\n", null);
+    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{.vcs = \"git\"}\n", null);
     defer cfg.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 2), cfg.ignore.len);
-    try std.testing.expectEqualStrings("zig-cache/", cfg.ignore[0]);
-    try std.testing.expectEqualStrings(".git/", cfg.ignore[1]);
-}
-
-test "module config with no ignore entries parses to an empty list" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{.ignore = []}\n", null);
-    defer cfg.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), cfg.ignore.len);
-}
-
-test "module config converts to wantfs PathSets" {
-    const alloc = std.testing.allocator;
-
-    const empty_cfg = want.ModuleConfig{ .ignore = &.{} };
-    const empty_sets = try empty_cfg.toPathSets(alloc);
-    defer alloc.free(empty_sets);
-    try std.testing.expectEqual(@as(usize, 0), empty_sets.len);
-
-    const cfg = want.ModuleConfig{ .ignore = &.{ "a/", "b/" } };
-    var sets = try cfg.toPathSets(alloc);
-    defer {
-        for (sets) |*s| s.deinit(alloc);
-        alloc.free(sets);
-    }
-    try std.testing.expectEqual(@as(usize, 2), sets.len);
-    try std.testing.expect(sets[0].contains("a/foo"));
-    try std.testing.expect(!sets[0].contains("b/bar"));
-    try std.testing.expect(sets[1].contains("b/bar"));
-    try std.testing.expect(!sets[1].contains("c/baz"));
+    try std.testing.expectEqualStrings("git", cfg.vcs);
 }
 
 test "Module.load parses the root WANT and filters planning files" {
@@ -716,7 +681,7 @@ test "Module.load parses the root WANT and filters planning files" {
 
     var w = wantfs.Writer.init(alloc, store.wo());
     defer w.deinit();
-    try w.putFile(io, "WANT", 0o100644, "{.ignore = [\"build/\"]}\n");
+    try w.putFile(io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
     try w.putFile(io, "build/app.want", 0o100644, "1\n");
     try w.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
     const root = try w.flush(io);
@@ -724,8 +689,7 @@ test "Module.load parses the root WANT and filters planning files" {
     var mod = try want.Module.load(io, alloc, store.rw(), root, null);
     defer mod.modcfg.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 1), mod.modcfg.ignore.len);
-    try std.testing.expectEqualStrings("build/", mod.modcfg.ignore[0]);
+    try std.testing.expectEqualStrings("git", mod.modcfg.vcs);
 
     // cfgfs keeps only the .want/.wants files: the root WANT is not a .want
     // file, and plain sources are excluded.
@@ -895,7 +859,7 @@ const planUnitSnippet =
 test "plan validates a module and describes its targets" {
     const alloc = std.testing.allocator;
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "gen.wants", .data =
         \\paths = (#import "build/paths")
         \\ns = (#import "ns")
@@ -927,7 +891,7 @@ test "plan validates a module and describes its targets" {
 test "plan rejects a unit output that exists in the source tree" {
     const alloc = std.testing.allocator;
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "hello.txt", .data = "already here" },
         .{ .path = "hello.txt.want", .data = planUnitSnippet },
     });
@@ -944,7 +908,7 @@ test "plan rejects a unit output that exists in the source tree" {
 test "plan rejects targets with overlapping outputs" {
     const alloc = std.testing.allocator;
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         // The multi file declares the same output the unit file derives...
         .{ .path = "gen.wants", .data =
         \\paths = (#import "build/paths")
@@ -994,7 +958,7 @@ const buildTreeSnippet =
 test "build runs a trivial unit target" {
     const alloc = std.testing.allocator;
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "hello.txt.want", .data = buildUnitSnippet },
         .{ .path = "input.txt", .data = "hi\n" },
     });
@@ -1013,7 +977,7 @@ test "build runs a trivial unit target" {
 test "build shifts a unit target's tree under its output" {
     const alloc = std.testing.allocator;
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "hello.txt.want", .data = buildTreeSnippet },
         .{ .path = "input.txt", .data = "hi\n" },
     });
@@ -1033,7 +997,7 @@ test "build shifts a unit target's tree under its output" {
 test "build runs a multi target with suffix outputs" {
     const alloc = std.testing.allocator;
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.ignore = []}" },
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "seed.txt", .data = "seed" },
         .{ .path = "sub/gen.wants", .data =
         \\ns = (#import "ns")
