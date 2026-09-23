@@ -200,10 +200,10 @@ pub fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.DynType {
 }
 
 /// uncraftListDynType is the canonical type UNCRAFT yields for a List[T]:
-/// Product[Ref[Array[T, maxInt(u32)]], Array[Bit, 32]].
+/// Product[Ref[Run[T]], Array[Bit, 32]].
 fn uncraftListDynType(io: std.Io, wo: stores.WO, elem: myc.AnyType) !myc.DynType {
-    const arr = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = elem, .len = std.math.maxInt(u32) });
-    const ref = try myc.AnyType.init(myc.RefType, io, wo, .{ .elem = arr });
+    const run = try anyTypeFor(io, wo, .{ .run = .{ .elem = elem } });
+    const ref = try myc.AnyType.init(myc.RefType, io, wo, .{ .elem = run });
     // The slice outlives the compile; allocate from the page allocator, as
     // the other resolved-type fields do.
     const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
@@ -617,14 +617,15 @@ pub const Gen = struct {
                 const zero: myc.Ref(myc.Opaque) = .{ .cid = cid };
                 writeBitsConcat(buf, bit_off, myc.REF_BITS, tightBytes(myc.Ref(myc.Opaque), &zero));
             },
-            // An empty list names a posted empty element-data blob, keyed the
-            // same way its Array[elem, 0] shape would be; leaving the ref zero
-            // would be an invalid List value.
+            // An empty list names a posted empty element-data blob, keyed by
+            // its element's Run type (the shared list storeKey) when the
+            // elements carry refs; leaving the ref zero would be an invalid
+            // List value.
             .list => |l| {
                 const et = self.loadDynType(io, wo, l.elem) catch return;
                 const refs = et.containsRefs(io, self.alloc, self.ro) catch false;
                 const dsk: stores.CID = if (refs)
-                    (try anyTypeFor(io, wo, .{ .array = .{ .elem = l.elem, .len = 0 } })).ref.cid
+                    (try anyTypeFor(io, wo, .{ .run = .{ .elem = l.elem } })).ref.cid
                 else
                     0;
                 const empty = try wo.post(io, dsk, &.{});
@@ -726,21 +727,29 @@ pub const Gen = struct {
         // register, and LIST_CONCAT joins cells' blobs whole, so a padded empty
         // seed would leak a zero byte into every concatenation.
         if (len == 0) {
-            const data_cid = try wo.post(io, 0, &.{});
+            const et = try self.loadDynType(io, wo, elem_at);
+            const refs = et.containsRefs(io, self.alloc, self.ro) catch false;
+            const sk: stores.CID = if (refs)
+                (try anyTypeFor(io, wo, .{ .run = .{ .elem = elem_at } })).ref.cid
+            else
+                0;
+            const data_cid = try wo.post(io, sk, &.{});
             const lv = myc.List(myc.Opaque){ .ref = .{ .cid = data_cid }, .len = 0 };
             const list_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
             const list_at = try anyTypeFor(io, wo, list_ty);
             return self.addConst(std.mem.asBytes(&lv), list_at);
         }
-        // Re-type the packed element bits as their Array[elem, len] shape before
-        // POSTing: the blob's salt derives from the posted value's own type
-        // (values.storeKey), and the sync reads list data as Array[elem, len].
+        // Re-type the packed element bits as their Array[elem, len] shape
+        // before POST_RUN: the blob's salt derives from the element's Run type
+        // (values.storeKey), independent of len, so every list of this element
+        // type shares one storeKey.
         const arr_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = elem_at, .len = @intCast(len) } });
         const arr_exemplar = try self.craftExemplar(io, wo, arr_at);
         const arr_node = try self.pb.craft(arr_exemplar, bits);
-        const ref = try self.pb.postRef(arr_node);
+        const ref = try self.pb.postRun(arr_node);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
-        const ref_unit = try wrapCellAsUnit(io, wo, self, ref, .{ .ref = .{ .elem = elem_at } });
+        const run_at = try anyTypeFor(io, wo, .{ .run = .{ .elem = elem_at } });
+        const ref_unit = try wrapCellAsUnit(io, wo, self, ref, .{ .ref = .{ .elem = run_at } });
         const len_unit = try wrapCellAsUnit(io, wo, self, len_node, try bitWidthTy(io, wo, 32));
         const list_bits = try self.pb.concat(ref_unit, len_unit);
         const list_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
@@ -2416,7 +2425,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .list = .{ .elem = elem_at } } }, expected, node);
             },
             // uncraft(x) deconstructs a crafted value: a Distinct drops
-            // its mark, a List becomes Product[Ref[Array[T, n]], B32].
+            // its mark, a List becomes Product[Ref[Run[T]], B32].
             // When the operand's static type is a Distinct the result carries
             // the base's static type, so the value can be erased into an
             // AnyValue slot tagged with the base Product descriptor (the
@@ -2432,7 +2441,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                             result = .{ .node = result.node, .bits = dynTypeBits(base), .ty = base };
                         },
                         // LIST UNCRAFT yields the canonical
-                        // Product[Ref[Array[T, maxInt(u32)]], B32].
+                        // Product[Ref[Run[T]], B32].
                         .list => result = .{ .node = result.node, .bits = null, .ty = try uncraftListDynType(io, wo, t.list.elem) },
                         // Every other type UNCRAFTs to itself.
                         else => result = .{ .node = result.node, .bits = x.bits, .ty = t },

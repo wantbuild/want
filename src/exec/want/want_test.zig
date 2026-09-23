@@ -307,9 +307,9 @@ const multiSnippet =
 ;
 
 test "want.plan parses a target per planning file" {
-    // The runner logs at warn by default; raise it so the op's success log
-    // is visible in the test output.
-    std.testing.log_level = .info;
+    // Keep the default (warn) level: the op's success log writes to the test
+    // process's stderr, which makes `zig build` report a spurious failed
+    // command for the test step (the tests still pass).
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();

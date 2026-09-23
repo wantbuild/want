@@ -21,6 +21,7 @@ pub const ANY_VALUE_BITS = REF_BITS + ANY_TYPE_BITS;
 pub const ANY_VALUE_BYTES = ANY_VALUE_BITS / 8;
 
 pub const BIT_TYPE_BITS = 0;
+pub const RUN_TYPE_BITS = ANY_TYPE_BITS;
 pub const ARRAY_TYPE_BITS = ANY_TYPE_BITS + SIZE_BITS;
 pub const REF_TYPE_BITS = ANY_TYPE_BITS;
 pub fn sumTypeBits(n: u24) u32 {
@@ -53,6 +54,7 @@ const types = @import("types.zig");
 pub const BitType = types.Bit;
 pub const ArrayType = types.Array;
 pub const RefType = types.Ref;
+pub const RunType = types.Run;
 pub const SumType = types.Sum;
 pub const ProductType = types.Product;
 pub const ListType = types.List;
@@ -64,6 +66,7 @@ pub const DistinctType = types.Distinct;
 const values = @import("values.zig");
 pub const Bit = values.Bit;
 pub const Array = values.Array;
+pub const Run = values.Run;
 pub const Ref = values.Ref;
 pub const Sum = values.Sum;
 pub const List = values.List;
@@ -121,6 +124,7 @@ pub const checkReport = ana.checkReport;
 pub const CheckFail = ana.CheckFail;
 pub const isConcrete = ana.isConcrete;
 pub const assertNoOpaque = ana.assertNoOpaque;
+pub const assertNoRun = ana.assertNoRun;
 pub const knownSize = ana.knownSize;
 pub const constIndex = ana.constIndex;
 // TODO: until here.

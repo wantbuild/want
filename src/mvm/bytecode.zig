@@ -19,6 +19,7 @@ pub const Op = enum(u8) {
     SIZE_LITERAL,
     UNCRAFT,
     POST,
+    POST_RUN,
     LOAD,
     LIST_CONCAT,
     EVAL,
@@ -442,6 +443,7 @@ pub fn compile(
                     .IDENTITY => unreachable,
                     .UNCRAFT => .UNCRAFT,
                     .POST => .POST,
+                    .POST_RUN => .POST_RUN,
                     .LOAD => .LOAD,
                     .LIST_CONCAT => .LIST_CONCAT,
                     .EVAL => .EVAL,
@@ -449,14 +451,16 @@ pub fn compile(
                     .WHICH => .WHICH,
                 };
                 inst_out.arg0 = .{ .reg = a0, .loc = locs[a0] };
-                if (inst.op == .POST) {
+                if (inst.op == .POST or inst.op == .POST_RUN) {
                     // The posted blob's salt derives from the posted value's
                     // own type (values.storeKey); record it so the runtime
                     // POST can key the hash. The raw node's analyze type is
                     // used (not the aliased one): a CRAFT arg aliases to its
                     // value here, whose type is the packed composite, while
                     // the craft's analyze type names the crafted shape the
-                    // readers key on.
+                    // readers key on. For POST_RUN the recorded type is the
+                    // Array[T, n] operand; the runtime derives the Run key
+                    // from its element type.
                     inst_out.aux_type = type_checker.anyType(types[ui - 1 - inst.arg0]) catch try type_checker.anyType(.{ .opaque_ = .{} });
                 }
                 if (inst.op == .PANIC) {

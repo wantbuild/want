@@ -70,6 +70,12 @@ pub const I1 = packed struct(u30) {
         UNCRAFT = 1,
         /// EVAL (l: Lazy[T]) => T
         EVAL = 2,
+        /// POST_RUN(x: Array[T, n]) => Ref[Run[T]]
+        /// POST_RUN posts the packed element bits to the store and returns a
+        /// Ref to a Run of them. Unlike POST it does not preserve the Array
+        /// shape: the blob is keyed by the Run type (independent of n), so
+        /// every list ref of a given element type shares one storeKey.
+        POST_RUN = 3,
         /// POST(x: T) => Ref[T]
         /// posts x to the store and returns a reference to it.
         POST = 5,
@@ -389,6 +395,14 @@ pub const Builder = struct {
     pub fn postRef(self: *@This(), x: Node) !Node {
         const r_x = try self.rel24(x);
         try self.emit(I{ .i1 = I1{ .op = .POST, .arg0 = r_x } });
+        return self.n - 1;
+    }
+
+    /// postRun(x) posts the packed element bits of an Array[T, n] and returns
+    /// a Ref[Run[T]], keyed independent of n (the list storeKey).
+    pub fn postRun(self: *@This(), x: Node) !Node {
+        const r_x = try self.rel24(x);
+        try self.emit(I{ .i1 = I1{ .op = .POST_RUN, .arg0 = r_x } });
         return self.n - 1;
     }
 

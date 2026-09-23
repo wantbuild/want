@@ -307,7 +307,7 @@ fn testUncraftList() !void {
     var r = try Runner.init(std.testing.allocator);
     defer r.deinit();
 
-    // UNCRAFT of List[T] is Product[Ref[Array[T, n]], B32]; FIELD 1 is the
+    // UNCRAFT of List[T] is Product[Ref[Run[T]], B32]; FIELD 1 is the
     // list's current length.
     var b = myc.Builder.init(std.testing.allocator);
     defer b.deinit();
@@ -920,7 +920,7 @@ fn testProc() !void {
     try std.testing.expectEqual(data_ref, result.ref.cid);
 }
 
-test "debug analyze types for uncraft_list prog" {
+test "analyze types for an uncraft_list program" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
     defer mem.deinit();
@@ -945,8 +945,19 @@ test "debug analyze types for uncraft_list prog" {
     for (&nodes, 0..) |*n, k| n.* = try b.at(@intCast(k));
     const infos = try a.alloc(myc.NodeInfo, 4);
     try myc.analyze(std.testing.io, a, rw, ctx, data, &nodes, infos);
-    for (infos, 0..) |ni, i| {
-        const at = try myc.AnyType.initDyn(std.testing.io, mem.wo(), ni.type_);
-        std.debug.print("node {d}: {any} cid {x}\n", .{ i, std.meta.activeTag(ni.type_), at.ref.cid });
-    }
+
+    // INPUT is the List[u32]; UNCRAFT yields Product[Ref[Run[u32]], B32];
+    // DATA is the u32 program data; FIELD 1 selects the B32 length.
+    try std.testing.expect(infos[0].type_ == .list);
+    try std.testing.expect(infos[1].type_ == .product);
+    try std.testing.expectEqual(@as(usize, 2), infos[1].type_.product.len);
+    var ref_mt = try myc.ManagedType.init(std.testing.io, a, rw.ro(), infos[1].type_.product[0]);
+    defer ref_mt.deinit();
+    try std.testing.expect(ref_mt.x == .ref);
+    var run_mt = try myc.ManagedType.init(std.testing.io, a, rw.ro(), ref_mt.x.ref.elem);
+    defer run_mt.deinit();
+    try std.testing.expect(run_mt.x == .run);
+    try std.testing.expect(infos[2].type_ == .array);
+    try std.testing.expect(infos[3].type_ == .array);
+    try std.testing.expectEqual(@as(u32, 32), infos[3].type_.array.len);
 }

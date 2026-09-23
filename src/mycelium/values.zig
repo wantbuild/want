@@ -70,6 +70,34 @@ comptime {
     assertBitSize(Array(Byte, 1), 8);
 }
 
+/// Runs are an unknown amount of items stored together.
+/// They are what is stored inside a List.
+/// Run is only allowed to exist inside a Ref.
+/// This type only exists to make expressing Ref(Run) convenient in zig.
+pub fn Run(comptime T: type) type {
+    checkIsValue(T);
+
+    return struct {
+        pub const elem = T;
+
+        items: []align(1) const T,
+
+        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+            return .{ .run = types.Run{ .elem = try anyTypeOf(T, io, s) } };
+        }
+
+        pub fn sync(self: @This(), io: std.Io, a: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+            for (self.items) |item| {
+                try sync_value(T, io, a, src, dst, item);
+            }
+        }
+
+        pub fn isValue() isValuePrivate {
+            return .{};
+        }
+    };
+}
+
 pub fn Ref(comptime T: type) type {
     checkIsValue(T);
     return packed struct(u256) {
@@ -246,7 +274,7 @@ pub fn Distinct(comptime base: type, comptime mark_fn: *const fn (std.Io, stores
 pub fn List(comptime T: type) type {
     checkIsValue(T);
     return packed struct {
-        ref: Ref(Opaque),
+        ref: Ref(Run(T)),
         len: u32,
 
         pub const elem = T;
@@ -259,16 +287,18 @@ pub fn List(comptime T: type) type {
             var scratch = stores.Mem.init(alloc);
             defer scratch.deinit();
             const mt = try mtype(io, scratch.wo());
-            const arrTy = types.Array{ .elem = mt.list.elem, .len = self.len };
-            const refTy = types.Ref{
-                .elem = try AnyType.init(types.Array, io, scratch.wo(), arrTy),
-            };
-            const dval = dyn.Value{
-                .mtype = .{ .ref = refTy },
-                .payload = .{ .ref = self.ref.cid },
-            };
             const chain = [_]stores.RO{ src, scratch.ro() };
-            try dval.sync(io, alloc, stores.unionRO(&chain[0..]), dst);
+            const ro = stores.unionRO(&chain[0..]);
+            // Sync the list descriptor closure (the List and its element
+            // types) before the data blob, mirroring AnyValue.sync.
+            const list_at = try AnyType.initDyn(io, scratch.wo(), mt);
+            try list_at.sync(io, alloc, ro, dst);
+            const lv = List(Opaque){ .ref = .{ .cid = self.ref.cid }, .len = self.len };
+            const dval = dyn.Value{
+                .mtype = .{ .list = types.List{ .elem = mt.list.elem } },
+                .payload = .{ .list = lv },
+            };
+            try dval.sync(io, alloc, ro, dst);
         }
 
         pub fn init(io: std.Io, wo: stores.WO, items: []const T) !@This() {
@@ -292,21 +322,45 @@ pub fn List(comptime T: type) type {
                     }
                 }
             }
-            // The data blob is an Array(T, len) value: it is keyed by the cid
-            // of posting that type when the elements carry refs, else 0.
+            // The data blob is a Run(T) of packed elements: it is keyed by the
+            // Run type descriptor when the elements carry refs, else 0. Keying
+            // on the Run type (not Array(T, len)) means every list ref of a
+            // given element type shares one storeKey.
             // REFS-POSSIBLE: hasRefs(T) is a structural field scan; a
             // packed-slot element type (e.g. values.Array(Ref(u32), n))
             // hides its Refs inside an integer field, so such a list would
             // post ref-containing data under the 0 salt.
-            const sk: stores.CID = if (hasRefs(T)) blk: {
-                const at = try AnyType.init(types.Array, io, wo, .{
-                    .elem = try anyTypeOf(T, io, wo),
-                    .len = @intCast(items.len),
-                });
-                break :blk at.ref.cid;
-            } else 0;
+            const sk: stores.CID = try storeKey(Run(T), io, wo);
             const cid = try wo.post(io, sk, buf.items);
             return .{ .ref = .{ .cid = cid }, .len = @intCast(items.len) };
+        }
+
+        pub fn loadRun(self: @This(), io: std.Io, a: std.mem.Allocator, s: stores.RO) !Run(T) {
+            const bits = comptime @bitSizeOf(T);
+            const total_bytes = (self.len * bits + 7) / 8;
+            const blob = try a.alloc(u8, total_bytes);
+            defer a.free(blob);
+            if (total_bytes != 0) {
+                const got = try s.get(io, self.ref.cid, blob);
+                if (got != total_bytes) return error.ShortRead;
+            }
+            const items = try a.alloc(T, self.len);
+            errdefer a.free(items);
+            const Raw = @Int(.unsigned, bits);
+            for (items, 0..) |*item, i| {
+                if (comptime bits == 0) {
+                    item.* = std.mem.zeroes(T);
+                    continue;
+                }
+                var raw: Raw = 0;
+                const base = i * bits;
+                for (0..bits) |bit| {
+                    const b: Raw = (blob[(base + bit) / 8] >> @intCast((base + bit) % 8)) & 1;
+                    raw |= b << @intCast(bit);
+                }
+                item.* = @bitCast(raw);
+            }
+            return .{ .items = items };
         }
 
         pub fn isValue() isValuePrivate {
@@ -502,6 +556,7 @@ pub const AnyType = packed struct {
             .sum => |elems| stores.hash(0, std.mem.asBytes(&types.Type2.Sum(@intCast(elems.len)))),
             .product => |elems| stores.hash(0, std.mem.asBytes(&types.Type2.Product(@intCast(elems.len)))),
             .array => stores.hash(0, std.mem.asBytes(&types.Type2.Array)),
+            .run => stores.hash(0, std.mem.asBytes(&types.Type2.Run)),
             .ref => stores.hash(0, std.mem.asBytes(&types.Type2.Ref)),
             .list => stores.hash(0, std.mem.asBytes(&types.Type2.List)),
             .lazy => stores.hash(0, std.mem.asBytes(&types.Type2.Lazy)),
@@ -772,6 +827,7 @@ fn type2Of(comptime T: type) types.Type2 {
                 .type2 => |t2| t2,
                 .bit => types.Type2.Bit,
                 .array => types.Type2.Array,
+                .run => types.Type2.Run,
                 .ref => types.Type2.Ref,
                 .sum => |s| types.Type2.Sum(@intCast(s.len)),
                 .product => |p| types.Type2.Product(@intCast(p.len)),

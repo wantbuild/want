@@ -380,6 +380,20 @@ pub const VM = struct {
                     const cid = try self.postValue(v[0..take], at);
                     try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
                 },
+                .POST_RUN => {
+                    const v = self.getReg(frame, inst.arg0.reg);
+                    // aux_type is the Array[T, n] operand: its element type
+                    // names the Run the blob is keyed by, and its size trims
+                    // the register to exactly the packed element bits.
+                    const arr_at = try inst.auxType();
+                    const bits = self.checker.bitSizeType(arr_at) catch v.len * 8;
+                    const take = @min(v.len, (bits + 7) / 8);
+                    const elem_at = try self.checker.arrayElem(arr_at);
+                    const run_at = try self.checker.runType(elem_at);
+                    const sk: stores.CID = if (try self.checker.typeContainsRefs(arr_at)) run_at.ref.cid else 0;
+                    const cid = try self.postData(v[0..take], sk);
+                    try self.setReg(frame, inst.dest_reg, std.mem.asBytes(&cid));
+                },
                 .LOAD => {
                     const cid = readCID(self.getReg(frame, inst.arg0.reg));
                     const blob = try self.readBlob(cid);
@@ -972,14 +986,15 @@ pub const VM = struct {
     }
 
     /// postListData posts a list's packed element data: keyed 0 for ref-less
-    /// element types, else by the cid of posting the Array[elem, len] type
-    /// (values.storeKey for the data blob's array shape). `elem_at` is the
-    /// element type the compile pass recorded in the instruction's aux_type.
+    /// element types, else by the cid of the element's Run type (so every list
+    /// of a given element type shares one storeKey). `elem_at` is the element
+    /// type the compile pass recorded in the instruction's aux_type.
     fn postListData(self: *VM, data: []const u8, elem_at: myc.AnyType, len: u32) !stores.CID {
+        _ = len;
         var mt = try self.checker.heapType(elem_at);
         defer mt.deinit();
         const sk: stores.CID = if (try mt.x.containsRefs(self.io, self.allocator, self.reader())) blk: {
-            const at = try self.checker.arrayType(elem_at, len);
+            const at = try self.checker.runType(elem_at);
             break :blk at.ref.cid;
         } else 0;
         return self.postData(data, sk);

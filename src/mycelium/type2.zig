@@ -2,6 +2,7 @@ pub const TypeCode = enum(u8) {
     TYPE2 = 0,
     BIT = 1,
     ARRAY = 2,
+    RUN = 3,
     REF = 4,
     SUM = 5,
     PRODUCT = 6,
@@ -35,6 +36,8 @@ pub const Type2 = packed struct(u32) {
     pub const Bit: Type2 = .{ .code = TypeCode.BIT };
 
     pub const Array: Type2 = .{ .code = TypeCode.ARRAY };
+
+    pub const Run: Type2 = .{ .code = TypeCode.RUN };
 
     pub const List: Type2 = .{ .code = TypeCode.LIST };
 
@@ -70,6 +73,7 @@ pub const Type2 = packed struct(u32) {
             TypeCode.BIT => myc.BIT_TYPE_BITS,
             TypeCode.REF => myc.REF_TYPE_BITS,
             TypeCode.ARRAY => myc.ARRAY_TYPE_BITS,
+            TypeCode.RUN => myc.RUN_TYPE_BITS,
             TypeCode.LIST => myc.LIST_TYPE_BITS,
             TypeCode.SUM => myc.ANY_TYPE_BITS * self.data,
             TypeCode.PRODUCT => myc.ANY_TYPE_BITS * self.data,

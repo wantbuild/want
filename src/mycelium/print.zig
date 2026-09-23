@@ -55,6 +55,7 @@ pub const Printer = struct {
         defer ht.deinit();
         switch (ht.x) {
             .bit => try self.w.print("{d}", .{@as(u32, if (data.len == 0) 0 else data[0] & 1)}),
+            .run => try self.w.writeAll("<run>"),
             .array => |a| try self.printArray(a, data, depth),
             .list => |l| try self.printList(l, data, depth),
             .product => |fields| try self.printProduct(fields, data, depth),

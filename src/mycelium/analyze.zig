@@ -267,6 +267,7 @@ pub const Lyzer = struct {
         const a = tmp.allocator();
         const rw = self.readStore(s.ro());
         try outer.check(io, a, rw, pctx, info.input.data, info.input.nodes, info.nodes);
+        try outer.assertNoRun(info.input.nodes, info.nodes);
         try outer.assertNoOpaque(io, a, rw, info.input.nodes, info.nodes);
         return info;
     }
@@ -447,6 +448,9 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
             const cid = readCid(value);
             var et = try myc.ManagedType.init(io, a, s, r.elem);
             defer et.deinit();
+            // A Ref(Run) has no stored length, so its pointee cannot be
+            // walked; Run values are rejected by assertNoRun anyway.
+            if (et.x == .run) return;
             const b = try et.x.sizeOf(io, a, s);
             if (b == 0) return;
             const buf = try a.alloc(u8, (b + 7) / 8);
@@ -481,7 +485,8 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
         },
         // A bare AnyProg carries no Proc/Lazy descriptor, so there is no
         // context to analyze it under; AnyType/leaf types reference no program.
-        .any_prog, .any_type, .bit, .type2, .port, .opaque_ => {},
+        // A Run has no known size and no length, so it has no walkable body.
+        .any_prog, .any_type, .bit, .type2, .port, .opaque_, .run => {},
     }
 }
 
@@ -583,6 +588,7 @@ pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
 pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo) !void {
     if (prog.len != infos.len) return error.LengthMismatch;
     try checkResult(io, a, rw, ctx, infos);
+    try assertNoRun(prog, infos);
     for (prog, 0..) |ix, i| try checkOne(io, a, rw, data, prog, infos, ix, i);
 }
 
@@ -611,7 +617,7 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 if (t != .sum) return error.WhichNonSum;
             },
             // UNCRAFT on a List must yield the canonical
-            // Product[Ref[Array[T, _]], B32] layout.
+            // Product[Ref[Run[T]], B32] layout.
             .UNCRAFT => {
                 const t = try argType(infos, i, inst.arg0);
                 if (t == .list) {
@@ -789,6 +795,28 @@ fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []const No
     if (ty == .any_type) return error.CraftAnyType;
     if (ty == .ref) return error.CraftRef;
 
+    // A List[T] may only be crafted from its canonical shape
+    // Product[Ref[Run[T]], B32]: the backing reference must be a Ref[Run[T]],
+    // never Ref[Array[T, n]], Ref[Opaque], or any other ref. A value that is
+    // already a List[T] is the same cell (ref + len) and may be re-typed
+    // as-is. This is what keeps every list ref of a given element type on one
+    // storeKey.
+    if (ty == .list) {
+        if (val == .list) {
+            if (val.list.elem != ty.list.elem) return error.CraftListRef;
+        } else if (val == .product and val.product.len == 2) {
+            const ref_t = try loadType(io, a, rw, val.product[0]);
+            if (ref_t != .ref) return error.CraftListShape;
+            const elem_t = try loadType(io, a, rw, ref_t.ref.elem);
+            if (elem_t != .run) return error.CraftListRef;
+            if (elem_t.run.elem != ty.list.elem) return error.CraftListRef;
+            const len_t = try loadType(io, a, rw, val.product[1]);
+            if (len_t != .array or len_t.array.len != 32) return error.CraftListShape;
+        } else {
+            return error.CraftListShape;
+        }
+    }
+
     const ts = try knownSize(io, a, rw, ty);
     const vs = try knownSize(io, a, rw, val);
     if (ts != vs) return error.CraftSizeMismatch;
@@ -821,6 +849,8 @@ fn tagBits(n: usize) myc.Size {
 pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) !myc.Size {
     return switch (ty) {
         .opaque_ => error.UnknownSize,
+        // Runs have no statically known size; they only exist behind a Ref.
+        .run => error.UnknownSize,
         .type2 => |t2| t2.sizeOf(),
         .bit => 1,
         .ref => myc.REF_BITS,
@@ -905,7 +935,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 const t = try argType(infos, i, inst.arg0);
                 if (t == .distinct) break :blk try loadType(io, a, rw, t.distinct.base);
                 // List[T] UNCRAFTs to its canonical form:
-                // Product[Ref[Array[T, maxInt(u32)]], B32].
+                // Product[Ref[Run[T]], B32].
                 if (t == .list) break :blk try uncraftListType(io, a, rw, t.list.elem);
                 break :blk t;
             },
@@ -917,6 +947,13 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             .POST => blk: {
                 const t = try argType(infos, i, inst.arg0);
                 break :blk myc.DynType{ .ref = .{ .elem = try anyTypeOf(io, rw, t) } };
+            },
+            // POST_RUN(x: Array[T, n]) => Ref[Run[T]].
+            .POST_RUN => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.PostRunNonArray;
+                const run = try anyTypeOf(io, rw, .{ .run = .{ .elem = t.array.elem } });
+                break :blk myc.DynType{ .ref = .{ .elem = run } };
             },
             .LOAD => blk: {
                 const t = try argType(infos, i, inst.arg0);
@@ -1382,11 +1419,11 @@ fn loadType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, at: myc.AnyType) !m
 }
 
 /// uncraftListType builds the canonical UNCRAFT result for a List[T]:
-/// Product[Ref[Array[T, maxInt(u32)]], B32] — a ref to the list's backing
-/// array, followed by its 32-bit length.
+/// Product[Ref[Run[T]], B32] — a ref to the list's backing run of elements,
+/// followed by its 32-bit length.
 fn uncraftListType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, elem: myc.AnyType) !myc.DynType {
-    const arr = try anyTypeOf(io, rw, .{ .array = .{ .elem = elem, .len = std.math.maxInt(u32) } });
-    const ref = try anyTypeOf(io, rw, .{ .ref = .{ .elem = arr } });
+    const run = try anyTypeOf(io, rw, .{ .run = .{ .elem = elem } });
+    const ref = try anyTypeOf(io, rw, .{ .ref = .{ .elem = run } });
     const len = try anyTypeOf(io, rw, .{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } });
     // Product fields are align(1) AnyType values.
     const fields = try a.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
@@ -1456,11 +1493,15 @@ fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []
     };
 }
 
-/// isConcrete reports whether the MVM can process a type: no Opaque component
-/// anywhere, except that a Ref may point at opaque bytes (Ref[Opaque]).
+/// isConcrete reports whether the MVM can process a type: no Opaque or Run
+/// component anywhere, except that a Ref may point at opaque bytes
+/// (Ref[Opaque]).
 pub fn isConcrete(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType) bool {
     return switch (ty) {
         .opaque_ => false,
+        // A Run value has no known size, so the MVM cannot hold one in a
+        // register. It is only meaningful behind a Ref (see assertNoRun).
+        .run => false,
         .ref => true,
         .bit, .type2, .list, .lazy, .proc, .port, .any_prog, .any_type, .any_value => true,
         .array => |x| blk: {
@@ -1505,6 +1546,17 @@ pub fn assertNoOpaque(
     _ = prog;
     for (infos) |ni| {
         if (!isConcrete(io, a, rw, ni.type_)) return error.OpaqueType;
+    }
+}
+
+/// assertNoRun errors with RunValue when any node's analyzed type is a Run.
+/// Run is only a valid type behind a Ref; the analyzer lets the descriptor
+/// (types.Run) be passed around, but a node that claims to *be* a Run value
+/// cannot be processed.
+pub fn assertNoRun(prog: []const myc.I, infos: []const NodeInfo) !void {
+    _ = prog;
+    for (infos) |ni| {
+        if (ni.type_ == .run) return error.RunValue;
     }
 }
 
@@ -1553,6 +1605,13 @@ pub fn reportCheck(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx
         fail.* = .{ .err = e };
         return e;
     };
+    for (prog, 0..) |ix, i| {
+        if (infos[i].type_ == .run) {
+            const e = error.RunValue;
+            fail.* = .{ .node = @intCast(i), .op = opName(ix), .err = e };
+            return e;
+        }
+    }
     for (prog, 0..) |ix, i| {
         checkOne(io, a, rw, data, prog, infos, ix, i) catch |e| {
             fail.* = .{ .node = @intCast(i), .op = opName(ix), .err = e };

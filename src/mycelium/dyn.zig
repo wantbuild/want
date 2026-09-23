@@ -12,6 +12,7 @@ pub const Type = union(enum) {
     type2: Type2,
     bit: types.Bit,
     array: types.Array,
+    run: types.Run,
     ref: types.Ref,
     sum: Sum,
     product: Product,
@@ -37,6 +38,7 @@ pub const Type = union(enum) {
             .type2 => |x| x == tb.type2,
             .bit => true,
             .array => |x| x.len == tb.array.len and x.elem == tb.array.elem,
+            .run => |x| x.elem == tb.run.elem,
             .ref => |x| x.elem == tb.ref.elem,
             .sum => |x| eqlAnyTypes(x, tb.sum),
             .product => |x| eqlAnyTypes(x, tb.product),
@@ -65,6 +67,7 @@ pub const Type = union(enum) {
             .type2 => Type2._Type2,
             .bit => Type2.Bit,
             .array => Type2.Array,
+            .run => Type2.Run,
             .ref => Type2.Ref,
             .sum => |x| Type2.Sum(@intCast(x.len)),
             .product => |x| Type2.Product(@intCast(x.len)),
@@ -134,6 +137,7 @@ pub const Type = union(enum) {
         switch (self) {
             .sum, .product => |x| for (x) |at| try at.sync(io, alloc, src, dst),
             .array => |a| try a.sync(io, alloc, src, dst),
+            .run => |r| try r.sync(io, alloc, src, dst),
             .ref => |r| try r.sync(io, alloc, src, dst),
             .list => |l| try l.sync(io, alloc, src, dst),
             .lazy => |l| try l.sync(io, alloc, src, dst),
@@ -166,6 +170,13 @@ pub const Type = union(enum) {
                 defer elem_ty.deinit();
                 break :blk try elem_ty.x.containsRefs(io, alloc, s);
             },
+            // A Run holds an unknown number of inline element values, so it
+            // references whatever its element type references.
+            .run => |r| blk: {
+                var elem_ty = try ManType.init(io, alloc, s, r.elem);
+                defer elem_ty.deinit();
+                break :blk try elem_ty.x.containsRefs(io, alloc, s);
+            },
             // A Distinct stores its base value inline, so it references
             // whatever the base references.
             .distinct => |d| blk: {
@@ -188,6 +199,9 @@ pub const Type = union(enum) {
                 break :blk a.len * (try elem_ty.x.sizeOf(io, alloc, s));
             },
             .ref => myc.REF_BITS,
+            // A Run has no statically known size; it only makes sense behind a
+            // Ref. See analyze.knownSize.
+            .run => error.UnknownSize,
             .sum => |elems| blk: {
                 var max_bits: myc.Size = 0;
                 for (elems) |e| {
@@ -287,6 +301,14 @@ pub const Value = struct {
     }
 
     fn syncRef(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, ty: types.Ref, cid: stores.CID) !void {
+        // A Ref[Run[T]] names a run of unknown length (its length lives with
+        // the List that carries it), so there is no inline value to
+        // materialize here. Sync only the Run descriptor; list data blobs are
+        // handled by syncList, which knows the length.
+        if (ty.elem.type2.code == .RUN) {
+            try ty.elem.sync(io, alloc, src, dst);
+            return;
+        }
         const pointee = values.AnyValue{ .ref = .{ .cid = cid }, ._type = ty.elem };
         try pointee.sync(io, alloc, src, dst);
     }
@@ -300,10 +322,13 @@ pub const Value = struct {
         defer alloc.free(buf);
         const n = try src.get(io, list.ref.cid, buf);
         try syncArray(io, alloc, src, dst, arrType.array, buf[0..n]);
-        // The data blob is keyed by the cid of posting its Array type when
-        // the elements carry refs, else 0.
-        const sk: stores.CID = if (try arrType.containsRefs(io, alloc, src)) blk: {
-            const at = try arrType.toAnyType(io, dst);
+        // The data blob is keyed by the cid of posting its Run type when the
+        // elements carry refs, else 0. Keying on the Run type (not
+        // Array[elem, len]) means every list ref of a given element type
+        // shares one storeKey.
+        const runType = Type{ .run = .{ .elem = lt.elem } };
+        const sk: stores.CID = if (try runType.containsRefs(io, alloc, src)) blk: {
+            const at = try runType.toAnyType(io, dst);
             break :blk at.ref.cid;
         } else 0;
         try stores.copy(io, alloc, src, dst, list.ref.cid, sk);
@@ -457,6 +482,7 @@ pub const ManType = struct {
             .TYPE2 => .{ .type2 = try loadCID(types.Type2, io, s, at.ref.cid) },
             .BIT => .{ .bit = try loadCID(types.Bit, io, s, at.ref.cid) },
             .ARRAY => .{ .array = try loadCID(types.Array, io, s, at.ref.cid) },
+            .RUN => .{ .run = try loadCID(types.Run, io, s, at.ref.cid) },
             .REF => .{ .ref = try loadCID(types.Ref, io, s, at.ref.cid) },
             .SUM => blk: {
                 const n = at.type2.data;
@@ -555,6 +581,10 @@ pub const ManValue = struct {
                     break :blk .{ .bit = @as(u1, @truncate(b[0])) };
                 },
                 .array => .{ .array = try loadAlloc(io, s, alloc, cid) },
+                // A Run has no stored length, so a standalone Run value cannot
+                // be materialized from a store. Runs only appear as values
+                // constructed in Zig (or behind a Ref handled explicitly).
+                .run => return error.CannotMaterializeRun,
                 .ref => blk: {
                     const r = try loadCID(values.Ref(values.Opaque), io, s, cid);
                     break :blk .{ .ref = r.cid };

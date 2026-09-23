@@ -164,13 +164,14 @@ pub const VM = struct {
     }
 
     /// postListData posts a list's packed element data: keyed 0 for ref-less
-    /// element types, else by the cid of posting the Array[elem, len] type
-    /// (values.storeKey for the data blob's array shape).
+    /// element types, else by the cid of the element's Run type (so every list
+    /// of a given element type shares one storeKey).
     fn postListData(self: *VM, data: []const u8, elem_at: myc.AnyType, len: u32) !stores.CID {
+        _ = len;
         var mt = try self.heapType(elem_at);
         defer mt.deinit();
         const sk: stores.CID = if (try mt.x.containsRefs(self.io, self.aa(), self.reader())) blk: {
-            const at = try self.arrayType(elem_at, len);
+            const at = try self.runType(elem_at);
             break :blk at.ref.cid;
         } else 0;
         return self.postData(data, sk);
@@ -269,6 +270,7 @@ pub const VM = struct {
                 .IDENTITY => try self.resolve(rf, i, inst.arg0, effects),
                 .UNCRAFT => try self.opUncraft(rf, i, inst, effects),
                 .POST => try self.opPost(rf, i, inst, effects),
+                .POST_RUN => try self.opPostRun(rf, i, inst, effects),
                 .LOAD => try self.opLoad(rf, i, inst, effects),
                 .LIST_CONCAT => try self.opListConcat(rf, i, inst, effects),
                 .EVAL => try self.opEvalLazy(rf, i, inst, effects),
@@ -356,8 +358,8 @@ pub const VM = struct {
 
     /// UNCRAFT deconstructs a crafted value into its canonical form. For a
     /// Distinct type it returns the underlying base value (mark stripped).
-    /// For a List[T] it returns Product[Ref[Array[T, n]], B32] — a reference
-    /// to the list's backing blob and its current length.
+    /// For a List[T] it returns Product[Ref[Run[T]], B32] — a reference
+    /// to the list's backing run and its current length.
     fn opUncraft(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
         const v = try self.resolve(rf, i, inst.arg0, effects);
         switch (v._type) {
@@ -367,8 +369,10 @@ pub const VM = struct {
             .list => |l| {
                 const elem = l.elem;
                 const list = decodeList(v.data);
-                const arr_ty = try self.arrayType(elem, list.len);
-                const ref_ty = try self.refType(arr_ty);
+                // A list's backing ref is a Ref[Run[T]] (not Ref[Array[T, n]]),
+                // so every list of a given element type shares one storeKey.
+                const run_ty = try self.runType(elem);
+                const ref_ty = try self.refType(run_ty);
                 const ref_bytes = try self.aa().alloc(u8, 32);
                 @memcpy(ref_bytes[0..32], std.mem.asBytes(&list.ref));
                 const ref_val = Value{ ._type = try self.dyn(ref_ty), .data = ref_bytes };
@@ -482,6 +486,23 @@ pub const VM = struct {
             return self.zeroValue(target_ty);
         }
         const v = try self.resolve(rf, i, inst.arg1, effects);
+        // A List[T] may only be crafted from its canonical shape
+        // Product[Ref[Run[T]], B32]; never a Ref[Array[T,n]] or Ref[Opaque].
+        // A value already typed List[T] is the same cell and may be re-typed.
+        if (target_ty == .list) {
+            const vt = v._type;
+            if (vt == .list) {
+                if (vt.list.elem != target_ty.list.elem) return error.CraftListRef;
+            } else if (vt == .product and vt.product.len == 2) {
+                const ref_t = try self.dyn(vt.product[0]);
+                if (ref_t != .ref) return error.CraftListShape;
+                const elem_t = try self.dyn(ref_t.ref.elem);
+                if (elem_t != .run) return error.CraftListRef;
+                if (elem_t.run.elem != target_ty.list.elem) return error.CraftListRef;
+            } else {
+                return error.CraftListShape;
+            }
+        }
         const want = try target_ty.sizeOf(self.io, self.arena.allocator(), self.reader());
         const have = try self.bitSize(v);
         if (want != have) return error.BitLengthMismatch;
@@ -787,6 +808,25 @@ pub const VM = struct {
         // (values.storeKey), not from the result Ref's descriptor.
         const x_at = try self.anyType(x._type);
         const sk: stores.CID = if (try x._type.containsRefs(self.io, self.aa(), self.reader())) x_at.ref.cid else 0;
+        const cid = try self.mem.rw().post(self.io, sk, x.data);
+        const data = try self.aa().alloc(u8, 32);
+        @memcpy(data[0..32], std.mem.asBytes(&cid));
+        return .{ ._type = try self.dyn(ty), .data = data };
+    }
+
+    /// POST_RUN(x: Array[T, n]) => Ref[Run[T]]. Posts the packed element bits,
+    /// keyed by the Run type (independent of n), and returns a Ref to a Run of
+    /// them.
+    fn opPostRun(self: *VM, rf: *Frame, i: usize, inst: anytype, effects: bool) !Value {
+        const x = try self.resolve(rf, i, inst.arg0, effects);
+        const arr = switch (x._type) {
+            .array => |a| a,
+            else => return error.TypeMismatch,
+        };
+        const run_at = try self.runType(arr.elem);
+        const ty = try self.refType(run_at);
+        if (!effects) return self.zeroValue(try self.dyn(ty));
+        const sk: stores.CID = if (try x._type.containsRefs(self.io, self.aa(), self.reader())) run_at.ref.cid else 0;
         const cid = try self.mem.rw().post(self.io, sk, x.data);
         const data = try self.aa().alloc(u8, 32);
         @memcpy(data[0..32], std.mem.asBytes(&cid));
@@ -1286,6 +1326,17 @@ pub const VM = struct {
         return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.List };
     }
 
+    /// runType builds a Run descriptor of elements of type `elem`. Its payload
+    /// is keyed like any types.Run value (see dyn.Type.post), so the returned
+    /// descriptor's cid is the list storeKey shared by every list of `elem`.
+    pub fn runType(self: *VM, elem: myc.AnyType) !myc.AnyType {
+        const buf = try self.aa().alloc(u8, AT_BYTES);
+        @memcpy(buf[0..AT_BYTES], anyTypeBytes(elem));
+        const sk = stores.hash(0, std.mem.asBytes(&myc.Type2.Run));
+        const ref = try self.mem.rw().post(self.io, sk, buf);
+        return myc.AnyType{ .ref = .{ .cid = ref }, .type2 = myc.Type2.Run };
+    }
+
     /// refType builds a Ref-of-elem descriptor.
     fn refType(self: *VM, elem: myc.AnyType) !myc.AnyType {
         const buf = try self.aa().alloc(u8, AT_BYTES);
@@ -1354,6 +1405,24 @@ pub const VM = struct {
         var ht = try self.heapType(at);
         defer ht.deinit();
         return ht.x.sizeOf(self.io, self.arena.allocator(), self.reader());
+    }
+
+    /// arrayElem returns the element descriptor of an Array AnyType.
+    pub fn arrayElem(self: *VM, at: myc.AnyType) !myc.AnyType {
+        var ht = try self.heapType(at);
+        defer ht.deinit();
+        return switch (ht.x) {
+            .array => |a| a.elem,
+            else => error.NotAnArray,
+        };
+    }
+
+    /// typeContainsRefs reports whether values of the type named by `at` can
+    /// carry refs outside their inline representation.
+    pub fn typeContainsRefs(self: *VM, at: myc.AnyType) !bool {
+        var ht = try self.heapType(at);
+        defer ht.deinit();
+        return ht.x.containsRefs(self.io, self.arena.allocator(), self.reader());
     }
 
     fn bitSize(self: *VM, v: Value) !myc.Size {

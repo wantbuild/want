@@ -37,6 +37,19 @@ pub const Array = packed struct {
     pub fn isValue() isValuePrivate {}
 };
 
+/// Run is the type of a Run
+pub const Run = packed struct {
+    elem: values.AnyType,
+
+    pub const mtype: dyn.Type = .{ .type2 = Type2.Run };
+
+    pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+        try self.elem.sync(io, alloc, src, dst);
+    }
+
+    pub fn isValue() isValuePrivate {}
+};
+
 /// Ref is the type of a Ref
 pub const Ref = packed struct {
     elem: values.AnyType,
