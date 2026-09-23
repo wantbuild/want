@@ -125,10 +125,12 @@ pub const WorkTree = struct {
     /// anything derived through Handle.wo()/rw(). System-managed worktrees
     /// share the persistent FSStore; tests back it with a Mem store.
     blobs: stores.RW,
-    /// import_cache backs the Importer: host path -> extents of the file as
-    /// previously imported into blobs. Reusing it across scans skips
-    /// re-reading files whose size and mtime are unchanged.
-    import_cache: wantfs.Importer.Cache,
+    /// import_cache backs the Importer: the absolute host path of a file ->
+    /// the extents of its contents as previously imported into blobs. It is
+    /// persistent (LMDB-backed) and shared across worktrees, owned by the
+    /// System; reusing it across scans skips re-reading files whose size and
+    /// mtime are unchanged. It is null when no cache is available.
+    import_cache: ?*wantfs.Importer.Cache,
     /// importer is the single importer this worktree reuses for every scan.
     /// It is rooted at `dir` and carries the `.wantignore` filter.
     importer: wantfs.Importer,
@@ -136,7 +138,7 @@ pub const WorkTree = struct {
     /// filter and is owned by the worktree for its whole lifetime.
     ignore: wantignore.WantIgnore,
 
-    pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, blobs: stores.RW) !void {
+    pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, blobs: stores.RW, import_cache: ?*wantfs.Importer.Cache) !void {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try std.Io.Dir.realPath(dir, io, &path_buf);
         const own_dir = try std.Io.Dir.openDirAbsolute(io, path_buf[0..path_len], .{ .iterate = true });
@@ -171,12 +173,12 @@ pub const WorkTree = struct {
             .last_compact_ns = monoNowNs(),
             .cancel_views = false,
             .blobs = blobs,
-            .import_cache = wantfs.Importer.Cache.init(alloc),
+            .import_cache = import_cache,
             .importer = undefined,
             .ignore = ignore,
         };
         self.buffer = try Buffer.create(self.alloc);
-        self.importer = wantfs.Importer.init(&self.import_cache, self.blobs.wo(), self.dir, self.ignore.filter());
+        self.importer = try wantfs.Importer.init(self.io, self.import_cache, self.blobs.wo(), self.dir, self.ignore.filter());
 
         self.scanIntoBuffer("", self.buffer) catch |err| {
             self.deinit();
@@ -212,7 +214,6 @@ pub const WorkTree = struct {
         }
         self.snapshots.deinit(self.alloc);
         self.buffer.destroy(self.alloc);
-        wantfs.Importer.clearCache(&self.import_cache);
         self.ignore.deinit(self.alloc);
 
         self.dir.close(self.io);
@@ -600,7 +601,7 @@ test "txnfs snapshot lookup works" {
     defer blob_store.deinit();
 
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
     defer txnfs.deinit();
 
     var snap = try txnfs.view(std.testing.io, null);
@@ -622,7 +623,7 @@ test "background watcher stages and view compacts" {
     defer blob_store.deinit();
 
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
     defer txnfs.deinit();
 
     var snap1 = try txnfs.view(std.testing.io, null);
@@ -654,7 +655,7 @@ test "view waits for next generation when after_gen is set" {
     defer blob_store.deinit();
 
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
     defer txnfs.deinit();
 
     const start_gen = txnfs.generation();
@@ -694,7 +695,7 @@ test "large files are split into multiple extents" {
     defer blob_store.deinit();
 
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
     defer txnfs.deinit();
 
     var snap = try txnfs.view(std.testing.io, null);
@@ -739,7 +740,7 @@ test "wantignore filters the worktree snapshot" {
     defer blob_store.deinit();
 
     var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw());
+    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
     defer txnfs.deinit();
 
     var snap = try txnfs.view(std.testing.io, null);
@@ -749,4 +750,40 @@ test "wantignore filters the worktree snapshot" {
     try std.testing.expect((try snap.lookup(std.testing.io, "scratch.tmp")) == null);
     try std.testing.expect((try snap.lookup(std.testing.io, "ignored")) == null);
     try std.testing.expect((try snap.lookup(std.testing.io, "ignored/big.bin")) == null);
+}
+
+test "worktree importer writes extents to the shared cache by absolute path" {
+    const lmdb = @import("lmdb");
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha" });
+
+    // An LMDB environment and importer cache under the worktree.
+    try tmp.dir.createDirPath(io, "lmdb");
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try std.Io.Dir.realPath(tmp.dir, io, &real_buf);
+    var db_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const db_path = try std.fmt.bufPrint(&db_buf, "{s}/lmdb", .{real_buf[0..real_len]});
+    db_buf[db_path.len] = 0;
+    const env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 2 });
+    defer env.deinit();
+    var cache = try wantfs.Importer.Cache.init(env);
+    defer cache.deinit();
+
+    var blob_store = stores.Mem.init(alloc);
+    defer blob_store.deinit();
+
+    var txnfs: WorkTree = undefined;
+    try txnfs.init(alloc, io, tmp.dir, blob_store.rw(), &cache);
+    defer txnfs.deinit();
+
+    const st = try tmp.dir.statFile(io, "a.txt", .{});
+    var key_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const key = try std.fmt.bufPrint(&key_buf, "{s}/a.txt", .{real_buf[0..real_len]});
+    const got = (try cache.lookup(alloc, key, st.size, st.mtime.nanoseconds)).?;
+    defer alloc.free(got);
+    try std.testing.expect(got.len >= 1);
 }

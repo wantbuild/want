@@ -1,6 +1,16 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const stores = @import("stores");
 const wantfs = @import("wantfs.zig");
+
+// The persistent importer cache needs LMDB, which is only available on hosted
+// targets: wasm builds pull in wantfs for its pure filesystem paths and cannot
+// link the LMDB C library. On wasm the import is never analyzed, so the C
+// sources are not compiled.
+const lmdb = if (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64)
+    struct {}
+else
+    @import("lmdb");
 
 const Extent = wantfs.Extent;
 const Segment = wantfs.Segment;
@@ -24,11 +34,6 @@ pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Pa
     defer arena.deinit();
     const tmp = arena.allocator();
 
-    // A scratch cache on the arena. The map and its keys are arena memory;
-    // the cached extents are page-allocated and freed by clearCache.
-    var cache = Importer.Cache.init(tmp);
-    defer Importer.clearCache(&cache);
-
     // The Importer is rooted at a directory and imports by relative path, so
     // split the absolute path into its containing directory and final name.
     const dir_path = std.fs.path.dirname(p) orelse "/";
@@ -36,7 +41,7 @@ pub fn importPath(io: std.Io, a: std.mem.Allocator, dst: stores.WO, p: wantfs.Pa
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
 
-    var imp = Importer.init(&cache, dst, dir, null);
+    var imp = try Importer.init(io, null, dst, dir, null);
     return imp.importPath(io, tmp, base);
 }
 
@@ -303,29 +308,146 @@ pub const Importer = struct {
         }
     };
 
-    /// CacheEntry records a previously imported file: the size and mtime it
-    /// was read at, and the extents of its contents in `wo`.
-    pub const CacheEntry = struct {
-        size: u64,
-        mtime_ns: i96,
-        extents: []const Extent,
+    /// Cache is the persistent importer cache, backed by a named LMDB
+    /// database (a second table in the runtime LMDB environment, separate from
+    /// the executor cache's main table). It maps the absolute host path of a
+    /// file to the extents of its contents as previously imported into a
+    /// store. Construct one over the runtime environment and hand it to
+    /// `init`; the environment is owned by the caller and must outlive the
+    /// cache. Only file extents are cached, never directory entries.
+    pub const Cache = struct {
+        env: lmdb.Environment,
+        dbi: lmdb.Database.DBI,
+        /// lock serializes writes: LMDB permits only one writer at a time.
+        lock: std.Io.Mutex = .init,
+
+        /// database is the name of the named LMDB table holding importer
+        /// entries. Opening it requires the environment to allow databases.
+        pub const database = "importer";
+
+        /// header_len is the fixed size of a cached value's header: the file
+        /// size (u64), mtime (i128), and extent count (u32).
+        const header_len = @sizeOf(u64) + @sizeOf(i128) + @sizeOf(u32);
+
+        /// extent_len is the serialized size of one extent: its content id
+        /// (u256) followed by its byte length (u32).
+        const extent_len = @sizeOf(u256) + @sizeOf(u32);
+
+        /// init opens (creating if necessary) the importer's named database in
+        /// `env`. The handle is committed into the shared environment so later
+        /// transactions can reuse it directly.
+        pub fn init(env: lmdb.Environment) !Cache {
+            const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
+            errdefer txn.abort();
+            const db = try txn.database(database, .{ .create = true });
+            try txn.commit();
+            return .{ .env = env, .dbi = db.dbi };
+        }
+
+        /// deinit releases the cache. The LMDB environment is caller-owned and
+        /// is not closed here.
+        pub fn deinit(self: *Cache) void {
+            _ = self;
+        }
+
+        /// lookup returns the extents cached under `key` when the recorded
+        /// size and mtime still match, copying them into `alloc`. It returns
+        /// null on a miss or a stale entry.
+        pub fn lookup(self: *Cache, alloc: std.mem.Allocator, key: []const u8, size: u64, mtime_ns: i96) !?[]const Extent {
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+            defer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+            const raw = (try db.get(key)) orelse return null;
+            return try decode(alloc, raw, size, mtime_ns);
+        }
+
+        /// put records `extents` under `key` for a file of `size` bytes with
+        /// the given `mtime_ns`. Writes are serialized because LMDB allows only
+        /// one write transaction at a time.
+        pub fn put(self: *Cache, io: std.Io, key: []const u8, size: u64, mtime_ns: i96, extents: []const Extent) !void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+
+            const total = header_len + extents.len * extent_len;
+            const buf = try std.heap.page_allocator.alloc(u8, total);
+            defer std.heap.page_allocator.free(buf);
+            const value = encode(buf, size, mtime_ns, extents);
+
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+            errdefer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+            try db.set(key, value);
+            try txn.commit();
+        }
+
+        /// decode validates `raw` and, when its size and mtime match, copies
+        /// its extents into `alloc`.
+        fn decode(alloc: std.mem.Allocator, raw: []const u8, size: u64, mtime_ns: i96) !?[]const Extent {
+            if (raw.len < header_len) return error.InvalidImportCacheValue;
+            const got_size = std.mem.readInt(u64, raw[0..@sizeOf(u64)], .little);
+            const mtime_off = @sizeOf(u64);
+            const got_mtime = std.mem.readInt(i128, raw[mtime_off..][0..@sizeOf(i128)], .little);
+            const count_off = @sizeOf(u64) + @sizeOf(i128);
+            const count = std.mem.readInt(u32, raw[count_off..][0..@sizeOf(u32)], .little);
+
+            const expected = header_len + @as(usize, count) * extent_len;
+            if (raw.len != expected) return error.InvalidImportCacheValue;
+            if (got_size != size or got_mtime != @as(i128, mtime_ns)) return null;
+
+            const exts = try alloc.alloc(Extent, count);
+            var off: usize = header_len;
+            for (exts) |*ext| {
+                const cid: u256 = @bitCast(raw[off..][0..@sizeOf(u256)].*);
+                const len = std.mem.readInt(u32, raw[off + @sizeOf(u256) ..][0..@sizeOf(u32)], .little);
+                ext.* = .{ .ref = .{ .cid = cid }, .len = len };
+                off += extent_len;
+            }
+            return exts;
+        }
+
+        /// encode writes the header and extents of an entry into `buf`, which
+        /// must be at least `header_len + extents.len * extent_len` long, and
+        /// returns the used slice.
+        fn encode(buf: []u8, size: u64, mtime_ns: i96, extents: []const Extent) []const u8 {
+            std.debug.assert(buf.len >= header_len + extents.len * extent_len);
+            std.mem.writeInt(u64, buf[0..@sizeOf(u64)], size, .little);
+            const mtime_off = @sizeOf(u64);
+            std.mem.writeInt(i128, buf[mtime_off..][0..@sizeOf(i128)], @intCast(mtime_ns), .little);
+            const count_off = @sizeOf(u64) + @sizeOf(i128);
+            std.mem.writeInt(u32, buf[count_off..][0..@sizeOf(u32)], @intCast(extents.len), .little);
+
+            var off: usize = header_len;
+            for (extents) |ext| {
+                const cid: [@sizeOf(u256)]u8 = @bitCast(ext.ref.cid);
+                @memcpy(buf[off..][0..@sizeOf(u256)], &cid);
+                std.mem.writeInt(u32, buf[off + @sizeOf(u256) ..][0..@sizeOf(u32)], ext.len, .little);
+                off += extent_len;
+            }
+            return buf[0 .. header_len + extents.len * extent_len];
+        }
     };
 
-    /// Cache is the managed map callers create and own: host path -> extents.
-    pub const Cache = std.StringHashMap(CacheEntry);
-
-    cache: *Cache,
+    /// cache is the persistent per-file extent cache, or null for a one-shot
+    /// import that has no environment to persist into.
+    cache: ?*Cache,
     wo: stores.WO,
     /// dir is the import root: import methods take paths relative to it.
     dir: std.Io.Dir,
     /// filter skips matched paths during walks. It is borrowed, not owned.
     filter: ?Filter,
-    // post_lock serializes posts to `wo`; cache_lock guards the map.
+    /// root is the absolute path of `dir`, captured by `init`. Cache keys are
+    /// `root` joined with a root-relative path, so two importers rooted at
+    /// different directories never collide in the shared cache.
+    root: [std.fs.max_path_bytes]u8 = undefined,
+    root_len: usize = 0,
+    // post_lock serializes posts to `wo`; cache_lock guards import outcomes.
     post_lock: std.Io.Mutex = .init,
     cache_lock: std.Io.Mutex = .init,
 
-    pub fn init(cache: *Cache, wo: stores.WO, dir: std.Io.Dir, filter: ?Filter) Importer {
-        return .{ .cache = cache, .wo = wo, .dir = dir, .filter = filter };
+    pub fn init(io: std.Io, cache: ?*Cache, wo: stores.WO, dir: std.Io.Dir, filter: ?Filter) !Importer {
+        var self = Importer{ .cache = cache, .wo = wo, .dir = dir, .filter = filter };
+        self.root_len = try std.Io.Dir.realPath(dir, io, &self.root);
+        return self;
     }
 
     /// ignores reports whether `path` is filtered out, consulting `filter`.
@@ -333,15 +455,16 @@ pub const Importer = struct {
         return if (self.filter) |f| f.ignores(path, is_dir) else false;
     }
 
-    /// clearCache frees every entry's extents (page allocator) and key (the
-    /// cache's allocator), then deinits the map. The map is unusable after.
-    pub fn clearCache(cache: *Cache) void {
-        const alloc = cache.allocator;
-        var kit = cache.keyIterator();
-        while (kit.next()) |k| alloc.free(k.*);
-        var vit = cache.valueIterator();
-        while (vit.next()) |v| std.heap.page_allocator.free(v.extents);
-        cache.deinit();
+    /// rootPath returns the absolute path of the importer's root directory.
+    fn rootPath(self: *const Importer) []const u8 {
+        return self.root[0..self.root_len];
+    }
+
+    /// cacheKey joins the importer's absolute root with a root-relative path
+    /// into an allocation owned by `alloc`; this is the key written to the
+    /// persistent cache.
+    fn cacheKey(self: *const Importer, alloc: std.mem.Allocator, rel: []const u8) ![]u8 {
+        return std.fs.path.join(alloc, &.{ self.rootPath(), rel });
     }
 
     /// importPath imports the regular file or directory at `rel`, relative to
@@ -374,7 +497,7 @@ pub const Importer = struct {
     /// (the entry list); it is cleared by the caller.
     fn importFile(self: *Importer, io: std.Io, tmp: std.mem.Allocator, f: std.Io.File) !Segment {
         const stat = try f.stat(io);
-        const exts = try self.fileExtents(io, null, f);
+        const exts = try self.fileExtents(io, f);
         defer std.heap.page_allocator.free(exts);
 
         var w = Writer.init(tmp, self.wo);
@@ -442,8 +565,10 @@ pub const Importer = struct {
         }
 
         std.mem.sort(PathEntry, collected.items, {}, lessPathEntry);
-        try self.importFiles(io, self.dir, collected.items);
-        return self.buildEntries(io, alloc, collected.items);
+        var scan = Scan{};
+        defer scan.deinit();
+        try self.importFiles(io, tmp, self.dir, collected.items, &scan);
+        return self.buildEntries(alloc, collected.items, &scan);
     }
 
     /// importTreeSegment walks an already-open root `dir` (whose entries are
@@ -458,9 +583,11 @@ pub const Importer = struct {
         var collected = std.ArrayList(PathEntry).empty;
         try collectPathEntries(io, tmp, dir, "", &collected, null);
         std.mem.sort(PathEntry, collected.items, {}, lessPathEntry);
-        try self.importFiles(io, dir, collected.items);
+        var scan = Scan{};
+        defer scan.deinit();
+        try self.importFiles(io, tmp, dir, collected.items, &scan);
 
-        const entries = try self.buildEntries(io, tmp, collected.items);
+        const entries = try self.buildEntries(tmp, collected.items, &scan);
         var w = Writer.init(alloc, self.wo);
         defer w.deinit();
         for (entries) |e| try w.push(io, e);
@@ -469,26 +596,35 @@ pub const Importer = struct {
 
     /// importFiles imports the contents of every file/symlink in `collected`
     /// into the store, concurrently and in bounded batches. `dir` is the root
-    /// the entries' paths are relative to. Entries already cached (same size
-    /// and mtime) are skipped.
-    fn importFiles(self: *Importer, io: std.Io, dir: std.Io.Dir, collected: []const PathEntry) !void {
+    /// the entries' paths are relative to. Entries already present in the
+    /// persistent cache (same size and mtime) are loaded instead of read.
+    /// Results land in `scan`, from which buildEntries reads them back.
+    fn importFiles(self: *Importer, io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, collected: []const PathEntry, scan: *Scan) !void {
         var first_err: ?anyerror = null;
         var batch: usize = 0;
         var group: std.Io.Group = .init;
         for (collected) |e| {
             switch (e.kind) {
                 .file, .sym_link => {
-                    if (self.cacheHit(io, e.path, e.size, e.mtime_ns)) continue;
+                    var cache_key: ?[]const u8 = null;
+                    if (self.cache) |c| {
+                        cache_key = try self.cacheKey(alloc, e.path);
+                        if (try c.lookup(std.heap.page_allocator, cache_key.?, e.size, e.mtime_ns)) |exts| {
+                            try scan.put(io, e.path, exts);
+                            continue;
+                        }
+                    }
                     group.async(io, importPathTask, .{ImportCtx{
                         .imp = self,
                         .io = io,
                         .dir = dir,
                         .open_path = e.path,
-                        .key = e.path,
+                        .cache_key = cache_key,
                         .size = e.size,
                         .mtime_ns = e.mtime_ns,
                         .mode = e.mode,
                         .is_link = e.kind == .sym_link,
+                        .scan = scan,
                         .first_err = &first_err,
                     }});
                     batch += 1;
@@ -508,13 +644,16 @@ pub const Importer = struct {
 
     /// buildEntries converts the imported `collected` entries into
     /// `wantfs.Entry` values (info entries and extent entries) with paths
-    /// duplicated into `alloc`.
-    fn buildEntries(self: *Importer, io: std.Io, alloc: std.mem.Allocator, collected: []const PathEntry) ![]wantfs.Entry {
-        _ = io;
+    /// duplicated into `alloc`. File extents come from `scan`, which holds the
+    /// result of every file in this scan (freshly read or loaded from the
+    /// persistent cache). Directory entries carry no extents and are never
+    /// cached.
+    fn buildEntries(self: *Importer, alloc: std.mem.Allocator, collected: []const PathEntry, scan: *Scan) ![]wantfs.Entry {
+        _ = self;
         var count: usize = 0;
         for (collected) |e| switch (e.kind) {
             .directory => count += 1,
-            .file, .sym_link => count += 1 + (self.cache.get(e.path) orelse return error.ImportFailed).extents.len,
+            .file, .sym_link => count += 1 + (scan.get(e.path) orelse return error.ImportFailed).len,
             else => {},
         };
 
@@ -537,7 +676,7 @@ pub const Importer = struct {
                 n += 1;
             },
             .file, .sym_link => {
-                const ce = self.cache.get(e.path) orelse return error.ImportFailed;
+                const exts = scan.get(e.path) orelse return error.ImportFailed;
                 const type_bits: u32 = if (e.kind == .sym_link) 0o120000 else 0o100000;
                 const path = try alloc.dupe(u8, e.path);
                 out[n] = .{
@@ -546,7 +685,7 @@ pub const Importer = struct {
                 };
                 n += 1;
                 var end_at: u64 = 0;
-                for (ce.extents) |ext| {
+                for (exts) |ext| {
                     end_at += ext.len;
                     out[n] = .{
                         .key = .{ .path = path, .end_at = end_at },
@@ -560,23 +699,11 @@ pub const Importer = struct {
         return out;
     }
 
-    /// fileExtents returns the extents of the contents of the open file `f`.
-    /// When `key` is non-null, the result is cached under it: a hit whose
-    /// size and mtime still match returns the cached extents without
-    /// re-reading the file or re-posting its blobs. The returned slice is
-    /// owned by the cache (page-allocated, deliberately outside any call's
-    /// arena since it outlives the call); treat it as borrowed and copy the
-    /// Extent structs out if the entry may be replaced.
-    pub fn fileExtents(self: *Importer, io: std.Io, key: ?[]const u8, f: std.Io.File) ![]const Extent {
+    /// fileExtents returns the extents of the contents of the open file `f`,
+    /// reading and posting them. The returned slice is page-allocated; the
+    /// caller owns it and frees it with std.heap.page_allocator.
+    pub fn fileExtents(self: *Importer, io: std.Io, f: std.Io.File) ![]const Extent {
         const st = try f.stat(io);
-        if (key) |k| {
-            if (self.cacheHit(io, k, st.size, st.mtime.nanoseconds)) {
-                return self.cache.get(k).?.extents;
-            }
-            const exts = try self.readAndPost(io, f, st.size);
-            try self.cachePut(io, k, .{ .size = st.size, .mtime_ns = st.mtime.nanoseconds, .extents = exts });
-            return exts;
-        }
         return self.readAndPost(io, f, st.size);
     }
 
@@ -591,34 +718,6 @@ pub const Importer = struct {
         self.post_lock.lockUncancelable(io);
         defer self.post_lock.unlock(io);
         return wantfs.postBytes(io, self.wo, data);
-    }
-
-    /// cacheHit reports whether the cache holds an entry for `key` recorded
-    /// at exactly `size` and `mtime_ns`.
-    fn cacheHit(self: *Importer, io: std.Io, key: []const u8, size: u64, mtime_ns: i96) bool {
-        self.cache_lock.lockUncancelable(io);
-        defer self.cache_lock.unlock(io);
-        const ce = self.cache.get(key) orelse return false;
-        return ce.size == size and ce.mtime_ns == mtime_ns;
-    }
-
-    /// cachePut records `entry` under `key`, freeing any extents it
-    /// replaces. The key is duplicated into the cache's allocator.
-    fn cachePut(self: *Importer, io: std.Io, key: []const u8, entry: CacheEntry) !void {
-        self.cache_lock.lockUncancelable(io);
-        defer self.cache_lock.unlock(io);
-        const gop = try self.cache.getOrPut(key);
-        if (gop.found_existing) {
-            std.heap.page_allocator.free(gop.value_ptr.extents);
-            gop.value_ptr.* = entry;
-            return;
-        }
-        const dup = self.cache.allocator.dupe(u8, key) catch |err| {
-            _ = self.cache.removeByPtr(gop.key_ptr);
-            return err;
-        };
-        gop.key_ptr.* = dup;
-        gop.value_ptr.* = entry;
     }
 
     /// readAndPost reads the open file `f` (expected to hold `total_size`
@@ -647,19 +746,48 @@ pub const Importer = struct {
     }
 };
 
+/// Scan holds the extents of every file imported during a single scan, keyed
+/// by root-relative path. Keys are borrowed from the walk (which outlives the
+/// scan) and extents are page-allocated and freed by `deinit`. It is the
+/// scan's working set: an entry comes either from the persistent cache or from
+/// a fresh read and post, and buildEntries reads both back through it.
+const Scan = struct {
+    extents: std.StringHashMapUnmanaged([]const Extent) = .{},
+    lock: std.Io.Mutex = .init,
+
+    fn put(self: *Scan, io: std.Io, key: []const u8, exts: []const Extent) !void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const gop = try self.extents.getOrPut(std.heap.page_allocator, key);
+        if (gop.found_existing) std.heap.page_allocator.free(gop.value_ptr.*);
+        gop.value_ptr.* = exts;
+    }
+
+    fn get(self: *const Scan, key: []const u8) ?[]const Extent {
+        return self.extents.get(key);
+    }
+
+    fn deinit(self: *Scan) void {
+        var it = self.extents.valueIterator();
+        while (it.next()) |v| std.heap.page_allocator.free(v.*);
+        self.extents.deinit(std.heap.page_allocator);
+    }
+};
+
 /// ImportCtx carries everything a per-file import task needs. The task itself
 /// returns void (Group.async discards results), so outcomes are recorded
-/// under the Importer's cache lock: success into the cache, the first
+/// under the Importer's cache lock: the extents into the scan, the first
 /// failure into `first_err`.
 const ImportCtx = struct {
     imp: *Importer,
     io: std.Io,
     dir: std.Io.Dir,
-    /// open_path is the path opened relative to `dir` (the import root);
-    /// key is the cache key, which may differ (e.g. a worktree scan caches
-    /// under the full relative path while opening a per-directory handle).
+    /// open_path is the path opened relative to `dir` (the import root) and is
+    /// also the scan's lookup key.
     open_path: []const u8,
-    key: []const u8,
+    /// cache_key is the absolute path the result is persisted under, or null
+    /// when the importer has no persistent cache.
+    cache_key: ?[]const u8,
     size: u64,
     mtime_ns: i96,
     /// mode is the file's recorded mode from the walk. It is used to restore
@@ -668,6 +796,7 @@ const ImportCtx = struct {
     /// unpacked image).
     mode: std.posix.mode_t,
     is_link: bool,
+    scan: *Scan,
     first_err: *?anyerror,
 };
 
@@ -681,23 +810,31 @@ fn importPathTask(ctx: ImportCtx) void {
 }
 
 /// importPathData reads one file (or link target), posts its contents to the
-/// Importer's store, and records the extents in the cache under `key`.
+/// Importer's store, adds the extents to the scan, and persists them in the
+/// cache under `cache_key`.
 fn importPathData(ctx: ImportCtx) !void {
-    var entry: Importer.CacheEntry = undefined;
+    var exts: []const Extent = undefined;
     if (ctx.is_link) {
         var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const n = try ctx.dir.readLink(ctx.io, ctx.open_path, &buf);
         const cid = try ctx.imp.post(ctx.io, buf[0..n]);
-        const exts = try std.heap.page_allocator.alloc(Extent, 1);
-        exts[0] = .{ .ref = .{ .cid = cid }, .len = @intCast(n) };
-        entry = .{ .size = n, .mtime_ns = ctx.mtime_ns, .extents = exts };
+        const one = try std.heap.page_allocator.alloc(Extent, 1);
+        one[0] = .{ .ref = .{ .cid = cid }, .len = @intCast(n) };
+        exts = one;
     } else {
         var f = try openFileForImport(ctx);
         defer f.close(ctx.io);
-        const exts = try ctx.imp.readAndPost(ctx.io, f, ctx.size);
-        entry = .{ .size = ctx.size, .mtime_ns = ctx.mtime_ns, .extents = exts };
+        exts = try ctx.imp.readAndPost(ctx.io, f, ctx.size);
     }
-    try ctx.imp.cachePut(ctx.io, ctx.key, entry);
+
+    // The scan takes ownership; on failure free the extents ourselves.
+    ctx.scan.put(ctx.io, ctx.open_path, exts) catch |err| {
+        std.heap.page_allocator.free(exts);
+        return err;
+    };
+    if (ctx.cache_key) |key| {
+        if (ctx.imp.cache) |c| try c.put(ctx.io, key, ctx.size, ctx.mtime_ns, exts);
+    }
 }
 
 /// openFileForImport opens the import target for reading. A file the owner

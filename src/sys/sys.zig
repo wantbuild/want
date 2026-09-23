@@ -25,6 +25,10 @@ pub const System = struct {
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,
     lmdb_env: lmdb.Environment,
+    /// import_cache is the shared, persistent importer cache. It lives in a
+    /// named LMDB database (a second table) in the same environment as the
+    /// executor cache, so imported file extents survive across sessions.
+    import_cache: wantfs.Importer.Cache,
 
     root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
@@ -59,8 +63,9 @@ pub const System = struct {
         try runtime_dir.createDirPath(io, "exec");
         const exec_dir = try runtime_dir.openDir(io, "exec", .{});
 
-        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{});
+        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 2 });
         const executor = try exec.Executor.init(io, lmdb_env, exec_dir);
+        const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         var self = System{
             .execs = executor,
             .alloc = allocator,
@@ -68,6 +73,7 @@ pub const System = struct {
             .runtime_dir = runtime_dir,
             .fsstore = fsstore,
             .lmdb_env = lmdb_env,
+            .import_cache = import_cache,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
@@ -114,6 +120,7 @@ pub const System = struct {
             }
         }
         self.ports.deinit();
+        self.import_cache.deinit();
         self.execs.deinit(self.io);
         self.fsstore.deinit(self.io);
         self.alloc.destroy(self.fsstore);
@@ -135,7 +142,7 @@ pub const System = struct {
     // memory referenced by FS is owned by the System.
     pub fn import(self: *System, dir: std.Io.Dir) !MemFS {
         var tfs: WorkTree = undefined;
-        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw());
+        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw(), &self.import_cache);
         defer tfs.deinit();
         return try tfs.exportFS(self.alloc);
     }
@@ -160,7 +167,7 @@ pub const System = struct {
         const tfs = try self.alloc.create(WorkTree);
         errdefer self.alloc.destroy(tfs);
 
-        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw());
+        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw(), &self.import_cache);
         errdefer tfs.deinit();
 
         try self.watched_dirs.put(self.alloc, path_key, tfs);

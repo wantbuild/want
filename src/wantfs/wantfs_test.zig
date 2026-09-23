@@ -3,6 +3,7 @@ const wantfs = @import("wantfs.zig");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const stores = @import("stores");
+const lmdb = @import("lmdb");
 
 test "fs entries roundtrip through wire format" {
     const allocator = std.testing.allocator;
@@ -201,6 +202,18 @@ fn skipPrefixFilter(_: ?*anyopaque, path: []const u8, is_dir: bool) bool {
     return std.mem.startsWith(u8, path, "skip");
 }
 
+/// testEnv opens an LMDB environment for an importer cache in a "lmdb"
+/// subdirectory of `dir`, creating it first.
+fn testEnv(io: std.Io, dir: std.Io.Dir) !lmdb.Environment {
+    try dir.createDirPath(io, "lmdb");
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = try std.Io.Dir.realPath(dir, io, &real_buf);
+    var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/lmdb", .{real_buf[0..real_len]});
+    path_buf[path.len] = 0;
+    return lmdb.Environment.init(@ptrCast(path.ptr), .{ .max_dbs = 2 });
+}
+
 test "importer applies a filter during importEntries" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -216,9 +229,11 @@ test "importer applies a filter during importEntries" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
-    var cache = wantfs.Importer.Cache.init(alloc);
-    defer wantfs.Importer.clearCache(&cache);
-    var imp = wantfs.Importer.init(&cache, mem.wo(), tmp.dir, .{ .func = skipPrefixFilter });
+    const env = try testEnv(io, tmp.dir);
+    defer env.deinit();
+    var cache = try wantfs.Importer.Cache.init(env);
+    defer cache.deinit();
+    var imp = try wantfs.Importer.init(io, &cache, mem.wo(), tmp.dir, .{ .func = skipPrefixFilter });
 
     const entries = try imp.importEntries(io, alloc, "");
     defer wantfs.freeEntries(alloc, entries);
@@ -229,4 +244,68 @@ test "importer applies a filter during importEntries" {
         if (std.mem.eql(u8, e.key.path, "keep.txt")) saw_keep = true;
     }
     try std.testing.expect(saw_keep);
+}
+
+test "import cache round-trips extents and rejects stale entries" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const env = try testEnv(io, tmp.dir);
+    defer env.deinit();
+    var cache = try wantfs.Importer.Cache.init(env);
+    defer cache.deinit();
+
+    const exts = [_]wantfs.Extent{
+        .{ .ref = .{ .cid = 0x1234 }, .len = 7 },
+        .{ .ref = .{ .cid = 0x5678 }, .len = 9 },
+    };
+    try cache.put(io, "/abs/dir/file.txt", 16, 42, &exts);
+
+    const got = (try cache.lookup(alloc, "/abs/dir/file.txt", 16, 42)).?;
+    defer alloc.free(got);
+    try std.testing.expectEqual(@as(usize, 2), got.len);
+    try std.testing.expectEqual(@as(u256, 0x1234), got[0].ref.cid);
+    try std.testing.expectEqual(@as(u32, 7), got[0].len);
+    try std.testing.expectEqual(@as(u256, 0x5678), got[1].ref.cid);
+    try std.testing.expectEqual(@as(u32, 9), got[1].len);
+
+    // A changed size or mtime, or an unknown key, is a miss.
+    try std.testing.expect((try cache.lookup(alloc, "/abs/dir/file.txt", 17, 42)) == null);
+    try std.testing.expect((try cache.lookup(alloc, "/abs/dir/file.txt", 16, 43)) == null);
+    try std.testing.expect((try cache.lookup(alloc, "/abs/dir/other.txt", 16, 42)) == null);
+}
+
+test "import cache persists entries across environments" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const exts = [_]wantfs.Extent{
+        .{ .ref = .{ .cid = 0xabad1dea }, .len = 128 },
+    };
+
+    {
+        const env = try testEnv(io, tmp.dir);
+        defer env.deinit();
+        var cache = try wantfs.Importer.Cache.init(env);
+        defer cache.deinit();
+        try cache.put(io, "/abs/dir/persisted.bin", 128, 7, &exts);
+    }
+
+    {
+        const env = try testEnv(io, tmp.dir);
+        defer env.deinit();
+        var cache = try wantfs.Importer.Cache.init(env);
+        defer cache.deinit();
+        const got = (try cache.lookup(alloc, "/abs/dir/persisted.bin", 128, 7)).?;
+        defer alloc.free(got);
+        try std.testing.expectEqual(@as(usize, 1), got.len);
+        try std.testing.expectEqual(@as(u256, 0xabad1dea), got[0].ref.cid);
+        try std.testing.expectEqual(@as(u32, 128), got[0].len);
+    }
 }

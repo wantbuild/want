@@ -117,6 +117,27 @@ pub fn build(b: *std.Build) void {
     const wantfs_mod = b.addModule("wantfs", .{
         .root_source_file = b.path("src/wantfs/wantfs.zig"),
         .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "lmdb", .module = lmdb_module },
+        },
+    });
+    // The wasm payloads import wantfs only for its pure filesystem code
+    // (importStream/materialize/Iter/Writer) and must stay libc-free. A second
+    // module of the same sources omits the LMDB import so its C library is not
+    // pulled into a wasm build; porting.zig's lmdb import is comptime-gated on
+    // the target and is never analyzed here.
+    const wantfs_wasm_mod = b.addModule("wantfs_wasm", .{
+        .root_source_file = b.path("src/wantfs/wantfs.zig"),
+        .target = b.resolveTargetQuery(.{
+            .cpu_arch = .wasm32,
+            .os_tag = .wasi,
+        }),
+        .link_libc = false,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
@@ -316,7 +337,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "wantfs", .module = wantfs_wasm_mod },
         },
     });
 
