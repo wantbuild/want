@@ -627,6 +627,235 @@ pub fn build(b: *std.Build) void {
         check_test.step.dependOn(&embedded_bins.step);
         check_step.dependOn(&check_test.step);
     }
+
+    // `binaries` builds the release `want` executable for linux amd64 (static
+    // musl) and installs it as `want_amd64-linux`. The graph is rebuilt because
+    // the C dependencies (raylib, lmdb, zwasm) and the modules that import them
+    // are target-scoped and the whole build must use the release optimization;
+    // error return tracing is off and the output is stripped, keeping the
+    // release artifact small.
+    const binaries_step = b.step("binaries", "Build the release want binary for linux amd64");
+    const bin_exe = addLinuxWant(
+        b,
+        b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
+        .ReleaseFast,
+        &embedded_bins.step,
+        stdlib_json,
+        want_stdlib_json,
+    );
+    const install_bin = b.addInstallFile(bin_exe.getEmittedBin(), "want_amd64-linux");
+    binaries_step.dependOn(&install_bin.step);
+}
+
+/// addLinuxWant builds the `want` executable for `target` and returns it. It
+/// mirrors the native module graph in `build`, but every module is
+/// target-scoped and built with `optimize`, with error return tracing off (the
+/// self-hosted backend cannot emit it for non-native architectures) and the
+/// binary stripped. Only the modules reachable from `cmd` are created; the
+/// wasm payloads/embedded binaries are shared with the native build via
+/// `embedded_bins`.
+fn addLinuxWant(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    embedded_bins: *std.Build.Step,
+    stdlib_json: []const u8,
+    want_stdlib_json: []const u8,
+) *std.Build.Step.Compile {
+    // Memory-platform raylib has no display/GL system dependencies, which is
+    // what lets it cross-compile; it is the same config the container build
+    // uses.
+    const raylib_dep = b.dependency("raylib_zig", .{
+        .target = target,
+        .optimize = optimize,
+        .platform = .memory,
+        .config = "-std=c11 -I.",
+    });
+    const raylib_module = raylib_dep.module("raylib");
+    const raylib_artifact = raylib_dep.artifact("raylib");
+    const ordered_dep = b.dependency("ordered", .{});
+    const ordered_module = ordered_dep.module("ordered");
+    const zwasm_dep = b.dependency("zwasm", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zwasm_module = zwasm_dep.module("zwasm");
+    const lmdb_dep = b.dependency("lmdb", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const lmdb_module = lmdb_dep.module("lmdb");
+
+    const stores_mod = b.createModule(.{
+        .root_source_file = b.path("src/stores/stores.zig"),
+        .target = target,
+    });
+    const mycelium_mod = b.createModule(.{
+        .root_source_file = b.path("src/mycelium/mycelium.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+        },
+    });
+    const zigcelium_mod = b.createModule(.{
+        .root_source_file = b.path("src/zigcelium/zigcelium.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+        },
+    });
+    const myccanon_mod = b.createModule(.{
+        .root_source_file = b.path("src/myccanon/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+        },
+    });
+    zigcelium_mod.addImport("myccanon", myccanon_mod);
+    const mvm_mod = b.createModule(.{
+        .root_source_file = b.path("src/mvm/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+        },
+    });
+    const wantfs_mod = b.createModule(.{
+        .root_source_file = b.path("src/wantfs/wantfs.zig"),
+        .target = target,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "lmdb", .module = lmdb_module },
+        },
+    });
+    const wantignore_mod = b.createModule(.{
+        .root_source_file = b.path("src/wantignore/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
+    });
+    const spore_stdlib_wf = b.addWriteFiles();
+    const spore_stdlib_mod = b.createModule(.{
+        .root_source_file = spore_stdlib_wf.add("spore_stdlib.zig", std.fmt.allocPrint(
+            b.allocator,
+            "pub const json = \\\\{s}\n;\n",
+            .{stdlib_json},
+        ) catch @panic("OOM")),
+        .target = target,
+    });
+    const spore_mod = b.createModule(.{
+        .root_source_file = b.path("src/spore/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "mvm", .module = mvm_mod },
+            .{ .name = "spore_stdlib", .module = spore_stdlib_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+        },
+    });
+    const want_stdlib_wf = b.addWriteFiles();
+    const want_stdlib_mod = b.createModule(.{
+        .root_source_file = want_stdlib_wf.add("want_stdlib.zig", std.fmt.allocPrint(
+            b.allocator,
+            "pub const json = \\\\{s}\n;\n",
+            .{want_stdlib_json},
+        ) catch @panic("OOM")),
+        .target = target,
+    });
+    const sys_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .link_libc = true,
+        .link_libcpp = false,
+        .imports = &.{
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "mvm", .module = mvm_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "wantignore", .module = wantignore_mod },
+            .{ .name = "spore", .module = spore_mod },
+            .{ .name = "zwasm", .module = zwasm_module },
+            .{ .name = "lmdb", .module = lmdb_module },
+        },
+        .error_tracing = false,
+    });
+    const want_mod = b.createModule(.{
+        .root_source_file = b.path("src/want/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "wantignore", .module = wantignore_mod },
+            .{ .name = "spore", .module = spore_mod },
+            .{ .name = "stdlib", .module = want_stdlib_mod },
+        },
+    });
+    const git_mod = b.createModule(.{
+        .root_source_file = b.path("src/git/git.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+        },
+    });
+    wantfs_mod.addImport("git", git_mod);
+    const ui_mod = b.createModule(.{
+        .root_source_file = b.path("src/ui/ui.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "want", .module = want_mod },
+            .{ .name = "git", .module = git_mod },
+            .{ .name = "raylib", .module = raylib_module },
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+        },
+    });
+    const cmd_mod = b.createModule(.{
+        .root_source_file = b.path("src/cmd/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "ui", .module = ui_mod },
+            .{ .name = "git", .module = git_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "spore", .module = spore_mod },
+            .{ .name = "want", .module = want_mod },
+        },
+        .error_tracing = false,
+        .strip = true,
+    });
+    const exe = b.addExecutable(.{
+        .name = "want",
+        .root_module = cmd_mod,
+        .use_lld = false,
+        .use_llvm = false,
+    });
+    exe.root_module.linkLibrary(raylib_artifact);
+    exe.step.dependOn(embedded_bins);
+    return exe;
 }
 
 const FileEntry = struct {

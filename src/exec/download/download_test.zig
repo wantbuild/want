@@ -55,17 +55,23 @@ test "oci image task round-trips" {
     try std.testing.expectEqual(@as(stores.CID, 42), got.hash);
 }
 
-// checkedProcReturningSegment builds a Proc[DownloadCtx, wantfs.MSegment] whose
-// program ignores its input and returns `seg` as its embedded data. It is
-// the hermetic stand-in for a spore callback: the VM's data node returns the
-// prog's data AnyValue, so the callback's result is the wrapped Segment.
-fn checkedProcReturningSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, seg: wantfs.Segment) !myc.Proc(download.DownloadCtxM, wantfs.MSegment) {
+// checkedProcReturningSegment builds a Proc[CheckedInput, wantfs.MSegment]
+// whose program ignores its input and returns `seg` as its embedded data. It
+// is the hermetic stand-in for a spore callback: the VM's data node returns
+// the prog's data AnyValue, so the callback's result is the wrapped Segment.
+fn checkedProcReturningSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, seg: wantfs.Segment) !myc.Proc(download.CheckedInput, wantfs.MSegment) {
     const data = try zmyc.makeAnyValue(wantfs.Segment, io, wo, seg);
     var builder = myc.Builder.init(alloc);
     defer builder.deinit();
     _ = try builder.data();
     const prog = try builder.flush(io, wo, data);
     return .{ .prog = prog };
+}
+
+// unitInputAnyValue returns a Unit AnyValue, the opaque task input for tests
+// whose callback ignores it.
+fn unitInputAnyValue(io: std.Io, wo: stores.WO) !myc.AnyValue {
+    return zmyc.makeAnyValue(myc.Unit, io, wo, myc.Unit{ .data = .{} });
 }
 
 test "checked task round-trips" {
@@ -84,12 +90,14 @@ test "checked task round-trips" {
     const root = try w.flush(io);
 
     const fs = try checkedProcReturningSegment(alloc, io, store.wo(), root);
-    const checked = download.CheckedTask{ .fs = fs, .hash = @as(stores.CID, 12345) };
+    const input = try unitInputAnyValue(io, store.wo());
+    const checked = download.CheckedTask{ .fs = fs, .input = input, .hash = @as(stores.CID, 12345) };
 
     const av = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, store.wo(), checked);
     const got = try exec_root.task_marshaller.unwrapAnyValue(download.CheckedTask, io, aalloc, store.ro(), av);
     try std.testing.expectEqual(@as(stores.CID, 12345), got.hash);
     try std.testing.expectEqual(fs.prog.ref.cid, got.fs.prog.ref.cid);
+    try std.testing.expectEqual(input.ref.cid, got.input.ref.cid);
 }
 
 test "download.checked injects internet and verifies the callback FS" {
@@ -112,7 +120,7 @@ test "download.checked injects internet and verifies the callback FS" {
     // test: the callback returns the Segment wrapped by makeAnyValue.
     const expected = (try zmyc.makeAnyValue(wantfs.Segment, io, rw.wo(), root)).fingerprint();
     const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
-    const checked = download.CheckedTask{ .fs = fs, .hash = expected };
+    const checked = download.CheckedTask{ .fs = fs, .input = try unitInputAnyValue(io, rw.wo()), .hash = expected };
 
     const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "download.checked");
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
@@ -129,7 +137,7 @@ test "download.checked injects internet and verifies the callback FS" {
     try std.testing.expectEqual(root.idx.entries.ref.cid, got_root.idx.entries.ref.cid);
 }
 
-test "download.checked rejects a callback FS that does not match the hash" {
+test "download.checked reports the actual checksum on mismatch" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -148,7 +156,7 @@ test "download.checked rejects a callback FS that does not match the hash" {
     const expected = (try zmyc.makeAnyValue(wantfs.Segment, io, rw.wo(), root)).fingerprint();
     const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
     // Deliberately wrong: flip a bit in the expected fingerprint.
-    const checked = download.CheckedTask{ .fs = fs, .hash = expected ^ 1 };
+    const checked = download.CheckedTask{ .fs = fs, .input = try unitInputAnyValue(io, rw.wo()), .hash = expected ^ 1 };
 
     const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "download.checked");
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
@@ -156,10 +164,24 @@ test "download.checked rejects a callback FS that does not match the hash" {
 
     const spawned = try system.spawn(rw.ro(), task);
     const res = try spawned[1].await();
-    switch (res) {
+    const err_val = switch (res) {
         .ok => return error.Unexpected,
-        .err => {},
-    }
+        .err => |v| v,
+    };
+
+    // The err is a Failure whose message carries the actual checksum so the
+    // caller can update the pin.
+    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    const f = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), err_val);
+    defer alloc.free(f.code);
+    defer alloc.free(f.message);
+    defer alloc.free(f.trace);
+    try std.testing.expectEqualStrings("HashMismatch", f.code);
+    try std.testing.expect(std.mem.indexOf(u8, f.message, "checksum mismatch") != null);
+
+    var actual_buf: [64]u8 = undefined;
+    const actual_hex = oci.cidToHex(expected, &actual_buf);
+    try std.testing.expect(std.mem.indexOf(u8, f.message, actual_hex) != null);
 }
 
 test "system spawns download.oci_image root job" {

@@ -3,13 +3,10 @@ build = (#import "build")
 paths = (#import "build/paths")
 zig   = (#import "zig")
 
-// arch, os
-Platform = (#Product String String)
-configs = ((#List Platform) [
-    {"amd64", "linux"},
-    {"arm64", "linux"},
-    {"arm64", "darwin"},
-])
+// pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
+// package tree seeded from the module's zig-pkg/ and verified by
+// `zig build --fetch`. Moving the pin is an edit here.
+pkgHash = (B256 @a9c4df8261ad755dd7c3e47a91e3f28346fc41bf8f26a7a6da26b21770c2800f)
 
 .input = [
     (paths.unit "build.zig")
@@ -24,15 +21,13 @@ configs = ((#List Platform) [
     input = ctx.input
     jc = ctx.jobs
 
-    (build.place jc (#map configs \(cfg: Platform) build.PlaceEnt {
-        arch = (cfg 0)
-        os = (cfg 1)
+    // Fetch the Zig dependencies declared by build.zig.zon into a package
+    // directory, seeded from the module's zig-pkg/ and audited against the
+    // pinned checksum, then run the `binaries` build step with it mounted at
+    // /src/zig-pkg (ZIG_LOCAL_PKG_DIR). The step installs the release binary
+    // as want_amd64-linux, which the unit target shifts to
+    // build/execs/want_amd64-linux.
+    pkgfs = (zig.pkg jc input pkgHash)
 
-        // zigout will be the zig-out directory
-        zigout = (zig.build jc input)
-
-        bin = (build.pick jc zigout "bin/want")
-        name = (#flatten (#list ["want_" os "_" arch]))
-        (build.ent name bin)
-    }))
+    (zig.build jc input pkgfs)
 }

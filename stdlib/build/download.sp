@@ -9,6 +9,25 @@ ns = (#import "ns")
     .internet = (#Port Unit Unit)
 })
 
+/// CheckedTask is the input to the download.checked operator: a callback Proc,
+/// the opaque input handed to it alongside the DownloadCtx, and the checksum
+/// the callback's returned FS must fingerprint to. The callback input is
+/// `(#Product DownloadCtx AnyValue)`; recover the opaque input with
+/// `#unwrapAnyValue`. The field order mirrors download.CheckedTask.
+.CheckedTask = (#Struct {
+    .fs    = (#Proc (#Product DownloadCtx AnyValue) FS)
+    .input = AnyValue
+    .hash  = B256
+})
+
+/// downloadChecked runs `task.fs` with a fresh internet capability in its
+/// DownloadCtx and returns the filesystem it produces, verified against
+/// `task.hash`. On a checksum mismatch the job faults with a Failure naming
+/// the actual checksum, so the caller can update the pinned value.
+.downloadChecked = \(jc: JobCtx, task: CheckedTask) FS {
+    (#unwrapAnyValue FS (await jc (spawn jc "download.checked" (#anyValue task))))
+}
+
 /// FileTask is the input to the download.file operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, and
 /// the hash algorithm. The field order mirrors download.FileTask.

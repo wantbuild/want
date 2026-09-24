@@ -29,14 +29,89 @@ latest = \(jc: std.JobCtx) std.FS {
     (std.pickRoot jc dist topDir)
 }
 
-/// build runs `zig build` over the source tree `src` in a container and
-/// returns the captured output tree. The container root is the pinned Zig
-/// distribution; the source is mounted at /src, the install prefix /out is
-/// an output-capture mount (its contents come back as the result's first
-/// output), and /tmp holds the caches. The container's exit code is not
-/// checked here: a failed build yields whatever zig wrote before failing,
-/// which the caller observes as a missing or partial tree.
-.build = \(jc: std.JobCtx, src: std.FS) std.FS {
+/// pkgFetchScript runs the dependency fetch. The source tree's zig-pkg
+/// directory is copied into the writable build package directory first, so a
+/// complete tree costs no network: `zig build --fetch` finds each pinned
+/// package already present and only fetches what is missing. A Debian userland
+/// supplies `sh` (the pinned Zig distribution has no shell); a fresh tmpfs at
+/// /etc gives a writable resolv.conf for the missing-package case (the network
+/// proxy forwards the UDP query to the real resolver). The single quotes
+/// inside are literal shell quoting (the spore string is delimited by double
+/// quotes).
+pkgFetchScript = (String "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; mkdir -p /out; cp -r /src/zig-pkg/. /out/ 2>/dev/null || true; exec /zig/zig build --fetch --pkg-dir /out")
+
+/// fetchPkgs is the download.checked callback behind pkg: it takes the
+/// callback context (jobs + internet) and the opaque src (the module's source
+/// tree, including build.zig, build.zig.zon, vendor/ so path-dependencies
+/// resolve, and a pre-populated zig-pkg/ to seed from), and runs
+/// `zig build --fetch` in a network-enabled Debian container with the pinned
+/// Zig distribution at /zig. The fetched package directory is captured from
+/// the /out mount and returned. It is a capture-free Proc so the download
+/// executor can apply it directly.
+fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
+    jc   = dc.jobs
+    src  = (#unwrapAnyValue std.FS pin)
+    deb  = (debian.rootfs jc)
+    dist = (latest jc)
+    tool = (rootfs jc dist)
+    res = (linux.run jc {
+        .init    = (linux.initPath "/bin/sh")
+        .args    = ["/bin/sh", "-c", pkgFetchScript]
+        .env     = [
+            "HOME=/tmp",
+            "TMPDIR=/tmp",
+            "ZIG_LOCAL_PKG_DIR=/out",
+            "ZIG_LOCAL_CACHE_DIR=/tmp/zig-cache",
+            "ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global",
+        ]
+        .wd      = "/src"
+        .mounts  = [
+            (linux.mount "/" (linux.snapshot deb)),
+            (linux.mount "/etc" (linux.tmpfs 4294967295)),
+            (linux.mount "/zig" (linux.snapshot tool)),
+            (linux.mount "/src" (linux.snapshot src)),
+            (linux.mount "/out" (linux.output)),
+            (linux.mount "/tmp" (linux.tmpfs 4294967295)),
+            (linux.mount "/proc" (linux.procfs)),
+            (linux.mount "/dev" (linux.emptyDir)),
+            (linux.mount "/dev/null" (linux.devNull)),
+        ]
+        .network = [
+            (linux.net "eth0" (linux.internet dc.internet)),
+        ]
+        .stdin   = (linux.stdinNull)
+        .stderr  = (linux.outputLog)
+        .stdout  = (linux.outputLog)
+    })
+
+    ((res 1) 1)
+}
+
+/// pkg fetches the Zig dependencies declared by the source tree `src` (whose
+/// root holds a build.zig.zon) and returns the resulting zig-pkg directory as
+/// a build.FS. The fetch runs in a network-enabled container and its result is
+/// audited by download.checked against `hash`: on a checksum mismatch the
+/// build faults with a Failure naming the actual checksum, which should be
+/// pasted back into the caller's pin.
+.pkg = \(jc: std.JobCtx, src: std.FS, hash: B256) std.FS {
+    (std.downloadChecked jc {
+        .fs    = fetchPkgs
+        .input = (#anyValue src)
+        .hash  = hash
+    })
+}
+
+/// build runs the `binaries` build step over the source tree `src` in a
+/// container and returns the captured output tree (the installed release
+/// binary, e.g. want_amd64-linux). The container root is the pinned Zig
+/// distribution; the source is mounted at /src, the fetched package directory
+/// `pkgfs` (see pkg) is mounted at /src/zig-pkg (the value ZIG_LOCAL_PKG_DIR
+/// names), the install prefix /out is an output-capture mount (its contents
+/// come back as the result's first output), and /tmp holds the caches. The
+/// container's exit code is not checked here: a failed build yields whatever
+/// zig wrote before failing, which the caller observes as a missing or partial
+/// tree.
+.build = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS) std.FS {
     dist = (latest jc)
     tool = (rootfs jc dist)
     res  = (linux.run jc {
@@ -44,6 +119,7 @@ latest = \(jc: std.JobCtx) std.FS {
         .args    = [
             "/zig",
             "build",
+            "binaries",
             "--build-file",
             "/src/build.zig",
             "--prefix",
@@ -65,6 +141,7 @@ latest = \(jc: std.JobCtx) std.FS {
         .mounts  = [
             (linux.mount "/" (linux.snapshot tool)),
             (linux.mount "/src" (linux.snapshot src)),
+            (linux.mount "/src/zig-pkg" (linux.snapshot pkgfs)),
             (linux.mount "/out" (linux.output)),
             (linux.mount "/tmp" (linux.tmpfs 4294967295)),
             (linux.mount "/proc" (linux.procfs)),

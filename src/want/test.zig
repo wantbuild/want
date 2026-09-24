@@ -224,6 +224,17 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(dctx_at, host_dctx);
 
+    // download.CheckedTask: the download.checked input. Its fs Proc takes
+    // Product[DownloadCtx, AnyValue] and returns an FS, and the task carries
+    // the opaque input AnyValue plus the pinned checksum.
+    const ctask_at = try resolveStdlibType(io, alloc, ro, wo, "build", "CheckedTask");
+    const host_ctask = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.CheckedTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(ctask_at, host_ctask);
+
     // The JobCtx port's motor/sensor TaggedUnions (and their nested
     // JobState/JobResult). The spore side constructs the motor from these
     // shapes and the host unwrapAnyValue descriptor-checks it.
@@ -1005,6 +1016,32 @@ test "build runs a multi target with suffix outputs" {
     const data = try wantfs.readFileAlloc(std.testing.io, alloc, f.system.fsstore.rw().ro(), out, "sub/out.gen");
     defer alloc.free(data);
     try std.testing.expectEqualStrings("seed", data);
+}
+test "build/execs.want wires zig.pkg into zig.build" {
+    const alloc = std.testing.allocator;
+
+    // The live execs.want fetches the module's Zig dependencies with zig.pkg
+    // (audited against the pinned pkgHash) and feeds the result to zig.build.
+    // Planning it verifies the wiring type-checks without running the network
+    // fetch.
+    const srcdir = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
+    defer srcdir.close(std.testing.io);
+    const data = try srcdir.readFileAlloc(std.testing.io, "build/execs.want", alloc, .unlimited);
+    defer alloc.free(data);
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "build/execs.want", .data = data },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
+    try std.testing.expectEqualStrings("build/execs.want", plan.targets[0].src);
+    // The do proc compiled to a real Proc.
+    try std.testing.expect(plan.targets[0].do.prog.has_data);
 }
 
 test "shapeResult rejects an undeclared output path" {

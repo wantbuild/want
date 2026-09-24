@@ -38,10 +38,12 @@ pub const Config = struct {
 /// run owns the tun fd for the lifetime of the container. It returns when the
 /// stop eventfd is signalled (the container has exited) or on a fatal error.
 pub fn run(tun_fd: i32, stop_fd: i32, cfg: Config) void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-
-    var proxy = Proxy.init(arena.allocator(), tun_fd, stop_fd, cfg) catch return;
+    // A freeing allocator, not an arena: flows are created and destroyed for
+    // every connection, and their buffers are grown/replaced as transfers
+    // proceed, so the frees in freeTcp/removeTcp must actually return memory.
+    // An arena made every one of them a no-op and retained the whole transfer
+    // history, which OOMed long downloads.
+    var proxy = Proxy.init(std.heap.page_allocator, tun_fd, stop_fd, cfg) catch return;
     defer proxy.deinit();
     proxy.loop() catch {};
 }
@@ -64,6 +66,13 @@ const RTO_INIT_MS: i64 = 200;
 const RTO_MAX_MS: i64 = 4000;
 const UDP_IDLE_MS: i64 = 60_000;
 const TCP_IDLE_MS: i64 = 120_000;
+/// HOST_BUF_HIGH/HOST_BUF_LOW bound how many host bytes are buffered per flow
+/// waiting to enter the guest's receive window. Without a cap, readHost drained
+/// the entire host socket into from_host, holding a whole download (or git
+/// pack) in memory; the cap applies backpressure by pausing host reads until
+/// the guest drains the buffer down to the low-water mark.
+const HOST_BUF_HIGH: usize = 4 * 1024 * 1024;
+const HOST_BUF_LOW: usize = 1 * 1024 * 1024;
 
 const FlowKey = [12]u8;
 
@@ -124,6 +133,9 @@ const TcpFlow = struct {
     to_host: std.ArrayListUnmanaged(u8) = .empty,
     to_host_start: usize = 0,
     guest_wnd: u16 = 65535,
+    /// read_paused is true while host reads are paused because from_host
+    /// reached HOST_BUF_HIGH; cleared and re-armed once the guest drains it.
+    read_paused: bool = false,
     host_connected: bool = false,
     host_eof: bool = false,
     guest_fin: bool = false,
@@ -153,6 +165,11 @@ const Proxy = struct {
     cfg: Config,
     mss: usize,
     now: i64 = 0,
+    /// Buffered host-byte water marks, per flow. Defaults to the module
+    /// constants; overridable so tests can exercise backpressure with small
+    /// buffers.
+    host_buf_high: usize = HOST_BUF_HIGH,
+    host_buf_low: usize = HOST_BUF_LOW,
     tcp: std.AutoHashMapUnmanaged(FlowKey, *TcpFlow) = .{},
     udp: std.AutoHashMapUnmanaged(FlowKey, *UdpFlow) = .{},
     by_fd: std.AutoHashMapUnmanaged(i32, FlowRef) = .{},
@@ -369,7 +386,7 @@ const Proxy = struct {
                 .AGAIN => return,
                 else => return,
             }
-            if (n == 0) return;
+            if (n == 0 or n > buf.len) return;
             flow.last_activity_ms = self.now;
             const src_ip = keyDstIp(flow.key);
             const dst_ip = keySrcIp(flow.key);
@@ -552,6 +569,10 @@ const Proxy = struct {
             const rem = f.from_host.items.len - consumed;
             std.mem.copyForwards(u8, f.from_host.items[0..rem], f.from_host.items[consumed..]);
             f.from_host.shrinkRetainingCapacity(rem);
+            if (f.read_paused and f.from_host.items.len <= self.host_buf_low) {
+                f.read_paused = false;
+                self.setTcpReadInterest(f, true);
+            }
         }
 
         // Send the not-yet-transmitted tail [snd_sent, snd_nxt).
@@ -599,9 +620,25 @@ const Proxy = struct {
         }
     }
 
+    /// setTcpReadInterest re-arms (or masks) the host fd's epoll interest.
+    /// Reads pause at HOST_BUF_HIGH and resume once the guest drains the buffer;
+    /// EPOLL_CTL_MOD re-arms edge-triggered mode so host data already queued is
+    /// delivered when interest returns.
+    fn setTcpReadInterest(self: *Proxy, f: *TcpFlow, enabled: bool) void {
+        if (f.state == .closed) return;
+        const events: u32 = linux.EPOLL.OUT | linux.EPOLL.ET |
+            (if (enabled) linux.EPOLL.IN else @as(u32, 0));
+        var ev = linux.epoll_event{ .events = events, .data = .{ .fd = f.host_fd } };
+        _ = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_MOD, f.host_fd, &ev);
+    }
+
     fn readHost(self: *Proxy, f: *TcpFlow) !void {
+        if (f.read_paused) return;
         var buf: [65535]u8 = undefined;
-        while (true) {
+        // Pull at most HOST_BUF_HIGH bytes per pass; the rest stays in the
+        // kernel socket buffer until the guest drains from_host and interest is
+        // re-armed.
+        while (f.from_host.items.len < self.host_buf_high) {
             const n = linux.read(f.host_fd, &buf, buf.len);
             switch (std.posix.errno(n)) {
                 .SUCCESS => {},
@@ -609,12 +646,17 @@ const Proxy = struct {
                 .AGAIN => break,
                 else => return self.abortTcp(f, false),
             }
+            if (n > buf.len) return self.abortTcp(f, false);
             if (n == 0) {
                 f.host_eof = true;
                 break;
             }
             f.last_activity_ms = self.now;
             try f.from_host.appendSlice(self.alloc, buf[0..n]);
+        }
+        if (f.from_host.items.len >= self.host_buf_high) {
+            f.read_paused = true;
+            self.setTcpReadInterest(f, false);
         }
         try self.pumpHostToGuest(f);
     }
@@ -884,8 +926,8 @@ fn formatSummary(buf: []u8, pkt: []const u8) ?[]const u8 {
             var fb: [8]u8 = undefined;
             const flags = tcpFlagsText(&fb, body[13]);
             return std.fmt.bufPrint(buf, "tcp {d}.{d}.{d}.{d}:{d} -> {d}.{d}.{d}.{d}:{d} len={d} flags={s}", .{
-                src_ip[0], src_ip[1], src_ip[2], src_ip[3], sport,
-                dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], dport,
+                src_ip[0],       src_ip[1], src_ip[2], src_ip[3], sport,
+                dst_ip[0],       dst_ip[1], dst_ip[2], dst_ip[3], dport,
                 body.len - doff, flags,
             }) catch null;
         },
@@ -894,8 +936,8 @@ fn formatSummary(buf: []u8, pkt: []const u8) ?[]const u8 {
             const sport = std.mem.readInt(u16, body[0..2], .big);
             const dport = std.mem.readInt(u16, body[2..4], .big);
             return std.fmt.bufPrint(buf, "udp {d}.{d}.{d}.{d}:{d} -> {d}.{d}.{d}.{d}:{d} len={d}", .{
-                src_ip[0], src_ip[1], src_ip[2], src_ip[3], sport,
-                dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3], dport,
+                src_ip[0],              src_ip[1], src_ip[2], src_ip[3], sport,
+                dst_ip[0],              dst_ip[1], dst_ip[2], dst_ip[3], dport,
                 body.len - UDP_HDR_LEN,
             }) catch null;
         },
@@ -912,19 +954,25 @@ fn formatSummary(buf: []u8, pkt: []const u8) ?[]const u8 {
                 return std.fmt.bufPrint(buf, "icmp {d}.{d}.{d}.{d} -> {d}.{d}.{d}.{d} {s} len={d}", .{
                     src_ip[0], src_ip[1], src_ip[2], src_ip[3],
                     dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
-                    k, body.len,
+                    k,         body.len,
                 }) catch null;
             }
             return std.fmt.bufPrint(buf, "icmp {d}.{d}.{d}.{d} -> {d}.{d}.{d}.{d} type={d} len={d}", .{
                 src_ip[0], src_ip[1], src_ip[2], src_ip[3],
                 dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
-                body[0], body.len,
+                body[0],   body.len,
             }) catch null;
         },
         else => return std.fmt.bufPrint(buf, "ip proto={d} {d}.{d}.{d}.{d} -> {d}.{d}.{d}.{d} len={d}", .{
             proto,
-            src_ip[0], src_ip[1], src_ip[2], src_ip[3],
-            dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3],
+            src_ip[0],
+            src_ip[1],
+            src_ip[2],
+            src_ip[3],
+            dst_ip[0],
+            dst_ip[1],
+            dst_ip[2],
+            dst_ip[3],
             body.len,
         }) catch null,
     }
@@ -1003,4 +1051,113 @@ test "formatSummary rejects short and non-ipv4" {
     var pkt6: [40]u8 = @splat(0);
     pkt6[0] = 0x60;
     try std.testing.expect(formatSummary(&buf, &pkt6) == null);
+}
+
+/// makePair returns a connected AF_UNIX stream socketpair (the tun/stop fds
+/// and host sockets the proxy tests use).
+fn makePair() ![2]std.posix.fd_t {
+    var fds: [2]i32 = undefined;
+    try check(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM, 0, &fds));
+    return .{ fds[0], fds[1] };
+}
+
+/// closePair closes both ends of a socketpair.
+fn closePair(pair: [2]std.posix.fd_t) void {
+    _ = linux.close(pair[0]);
+    _ = linux.close(pair[1]);
+}
+
+/// testProxy creates a Proxy backed by a socketpair standing in for the tun and
+/// stop fds, for tests that only exercise flow bookkeeping and buffering.
+fn testProxy(alloc: std.mem.Allocator) !struct { proxy: Proxy, wake: [2]std.posix.fd_t } {
+    const wake = try makePair();
+    errdefer closePair(wake);
+    const proxy = try Proxy.init(alloc, wake[0], wake[1], .{
+        .ip = .{ 10, 0, 2, 15 },
+        .peer = .{ 10, 0, 2, 2 },
+        .mtu = 1500,
+    });
+    return .{ .proxy = proxy, .wake = wake };
+}
+
+/// addTestFlow registers a fresh TcpFlow on `host_fd` in the proxy maps and
+/// epoll set, returning it.
+fn addTestFlow(alloc: std.mem.Allocator, proxy: *Proxy, host_fd: std.posix.fd_t, port: u16) !*TcpFlow {
+    const key = flowKey(.{ 10, 0, 2, 15 }, port, .{ 1, 1, 1, 1 }, 443);
+    const f = try alloc.create(TcpFlow);
+    f.* = .{
+        .key = key,
+        .host_fd = host_fd,
+        .isn = 0,
+        .rcv_nxt = 0,
+        .snd_una = 0,
+        .snd_sent = 0,
+        .snd_nxt = 0,
+        .last_activity_ms = 0,
+    };
+    try proxy.tcp.put(alloc, key, f);
+    try proxy.by_fd.put(alloc, host_fd, .{ .tcp = f });
+    try epollAdd(proxy.epfd, host_fd, linux.EPOLL.IN | linux.EPOLL.OUT | linux.EPOLL.ET);
+    return f;
+}
+
+test "proxy frees flow buffers and maps (no leak)" {
+    const alloc = std.testing.allocator;
+    var t = try testProxy(alloc);
+    defer closePair(t.wake);
+    const proxy = &t.proxy;
+    defer proxy.deinit();
+
+    const hp = try makePair();
+    defer _ = linux.close(hp[1]);
+
+    const f = try addTestFlow(alloc, proxy, hp[0], 40000);
+    try f.from_host.appendSlice(alloc, "hello world");
+    try f.tx.appendSlice(alloc, "transmit");
+    try f.to_host.appendSlice(alloc, "pending");
+
+    // removeTcp closes the host fd and queues the flow; tick reaps it. Under the
+    // old arena allocator these frees were no-ops, so std.testing.allocator
+    // would report the flow and its buffers as leaked.
+    proxy.removeTcp(f);
+    try proxy.tick();
+}
+
+test "readHost caps buffered bytes and pauses, then resumes when drained" {
+    const alloc = std.testing.allocator;
+    var t = try testProxy(alloc);
+    defer closePair(t.wake);
+    const proxy = &t.proxy;
+    defer proxy.deinit();
+    proxy.host_buf_high = 512;
+    proxy.host_buf_low = 256;
+
+    const hp = try makePair();
+    defer _ = linux.close(hp[1]);
+    const payload = @as([4096]u8, @splat(0xAB));
+    var written: usize = 0;
+    while (written < payload.len) {
+        const w = linux.write(hp[1], payload[written..].ptr, payload.len - written);
+        if (std.posix.errno(w) != .SUCCESS) break;
+        written += w;
+    }
+
+    const f = try addTestFlow(alloc, proxy, hp[0], 40000);
+    // A small guest window keeps most of the payload buffered after the pump,
+    // so the pause survives.
+    f.guest_wnd = 1000;
+
+    try proxy.readHost(f);
+    // Reads stop at the high-water mark (allowing for one read's worth of
+    // overshoot) and the flow pauses with data still buffered.
+    try std.testing.expect(f.read_paused);
+    try std.testing.expect(f.from_host.items.len > proxy.host_buf_low);
+
+    // Once the guest acknowledges the in-flight bytes (freeing tx) and the
+    // buffer is below the low-water mark, the next pump resumes host reads.
+    f.tx.clearRetainingCapacity();
+    f.tx_start = 0;
+    proxy.host_buf_low = 8192;
+    try proxy.pumpHostToGuest(f);
+    try std.testing.expect(!f.read_paused);
 }

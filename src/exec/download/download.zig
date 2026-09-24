@@ -82,14 +82,30 @@ pub const DownloadCtx = struct {
 /// mapping even though execChecked constructs the plain DownloadCtx struct.
 pub const DownloadCtxM = exec_root.task_marshaller.typeOfMarshal(DownloadCtx);
 
+/// CheckedInput is the value handed to a download.checked callback: the
+/// DownloadCtx (the job system and the freshly interned internet capability)
+/// paired with the task's opaque `input` AnyValue. Pairing the two in a
+/// Product keeps DownloadCtx itself capability-only, while still letting the
+/// callback receive whatever data the task carries; the callback recovers it
+/// with #unwrapAnyValue. The field order mirrors the spore stdlib's
+/// `(#Product DownloadCtx AnyValue)`.
+pub const CheckedInput = myc.Product(&.{ DownloadCtxM, myc.AnyValue });
+
 /// CheckedTask runs a build-context callback that produces a filesystem and
-/// verifies the result against `hash`. The callback is applied with an
-/// internet capability port injected into its context; the resulting
-/// filesystem must fingerprint to `hash`. This lets a spore program implement
-/// a download whose output is audited against a pinned content-address.
+/// verifies the result against `hash`. The callback is applied to
+/// `Product[DownloadCtx, input]` with an internet capability port injected
+/// into its context; the resulting filesystem must fingerprint to `hash`.
+/// This lets a spore program implement a download whose output is audited
+/// against a pinned content-address, with any inputs to the callback carried
+/// as an opaque AnyValue.
 pub const CheckedTask = struct {
-    /// fs is a Proc from a DownloadCtx to a wantfs filesystem.
-    fs: myc.Proc(DownloadCtxM, wantfs.MSegment),
+    /// fs is a Proc from a `Product[DownloadCtx, input]` to a wantfs
+    /// filesystem.
+    fs: myc.Proc(CheckedInput, wantfs.MSegment),
+    /// input is the AnyValue the callback receives alongside DownloadCtx. The
+    /// executor treats it as opaque; the callback unwraps it to the shape it
+    /// expects.
+    input: myc.AnyValue,
     /// hash is the fingerprint (see myc.fingerprint) the returned filesystem
     /// must match.
     hash: stores.CID,
@@ -272,17 +288,19 @@ pub const Executor = struct {
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
     }
 
-    /// execChecked applies the callback `task.fs` with an internet capability
-    /// port injected into its context, then verifies that the returned
-    /// filesystem fingerprints to `task.hash`.
+    /// execChecked applies the callback `task.fs` to
+    /// `Product[DownloadCtx, task.input]` with an internet capability port
+    /// injected into its context, then verifies that the returned filesystem
+    /// fingerprints to `task.hash`.
     ///
     /// The callback is run as an mvm.apply child job. Its DownloadCtx carries
     /// only the two capabilities it is granted: the job system (so it can
     /// spawn/await download and container ops) and a freshly interned internet
     /// port. The internet port is dropped as soon as the child job has
     /// returned, so the capability cannot leak past this task. The child's
-    /// result is the FS AnyValue itself; a fingerprint mismatch fails the job
-    /// with error.HashMismatch.
+    /// result is the FS AnyValue itself; a fingerprint mismatch returns a
+    /// Failure whose message carries the actual checksum (so the caller can
+    /// update the pinned value) rather than a bare error.
     pub fn execChecked(jc: *sys.JobCtx, task: CheckedTask) !sys.Result {
         const io = jc.io;
         const wo = jc.store.wo();
@@ -300,10 +318,14 @@ pub const Executor = struct {
             .jobs = .{ .token = sys_token.token },
             .internet = internet,
         };
-        const input = try exec_root.task_marshaller.makeAnyValue(DownloadCtx, io, wo, ctx);
+        // The callback input is Product[DownloadCtx, task.input]: pair the
+        // marshaled context with the opaque task input.
+        const ctx_val = try exec_root.task_marshaller.marshal(DownloadCtx, io, wo, ctx);
+        const pin = CheckedInput{ .data = .{ .@"0" = ctx_val, .@"1" = task.input } };
+        const input = try zigcelium.makeAnyValue(CheckedInput, io, wo, pin);
 
         // Apply the callback as an mvm.apply child job, mirroring spore.run.
-        const main = try zigcelium.makeAnyValue(myc.Proc(DownloadCtxM, wantfs.MSegment), io, wo, task.fs);
+        const main = try zigcelium.makeAnyValue(myc.Proc(CheckedInput, wantfs.MSegment), io, wo, task.fs);
         const apply = exec_root.mvm.ApplyTask{ .main = main, .input = input };
         const apply_task = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
@@ -319,8 +341,28 @@ pub const Executor = struct {
         };
 
         // The apply result is already the callback's FS AnyValue; fingerprint
-        // it in place and refuse to return anything that does not match.
-        if (got.fingerprint() != task.hash) return error.HashMismatch;
+        // it in place and refuse to return anything that does not match. On a
+        // mismatch, report the actual checksum in the Failure message so the
+        // user can update the pinned value.
+        const actual = got.fingerprint();
+        if (actual != task.hash) {
+            var expected_buf: [64]u8 = undefined;
+            var actual_buf: [64]u8 = undefined;
+            const expected_hex = oci.cidToHex(task.hash, &expected_buf);
+            const actual_hex = oci.cidToHex(actual, &actual_buf);
+            const message = try std.fmt.allocPrint(
+                jc.allocator,
+                "checksum mismatch: got @{s}, want @{s}; update the pinned checksum to the got value",
+                .{ actual_hex, expected_hex },
+            );
+            defer jc.allocator.free(message);
+            const f = exec_root.Failure{
+                .code = try zigcelium.marshal([]const u8, io, wo, "HashMismatch"),
+                .message = try zigcelium.marshal([]const u8, io, wo, message),
+                .trace = try zigcelium.marshal([]const u8, io, wo, ""),
+            };
+            return .{ .err = try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f) };
+        }
         return .{ .ok = got };
     }
 };
