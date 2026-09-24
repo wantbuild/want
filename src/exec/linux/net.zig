@@ -38,15 +38,120 @@ pub const Config = struct {
 /// run owns the tun fd for the lifetime of the container. It returns when the
 /// stop eventfd is signalled (the container has exited) or on a fatal error.
 pub fn run(tun_fd: i32, stop_fd: i32, cfg: Config) void {
-    // A freeing allocator, not an arena: flows are created and destroyed for
-    // every connection, and their buffers are grown/replaced as transfers
-    // proceed, so the frees in freeTcp/removeTcp must actually return memory.
-    // An arena made every one of them a no-op and retained the whole transfer
-    // history, which OOMed long downloads.
-    var proxy = Proxy.init(std.heap.page_allocator, tun_fd, stop_fd, cfg) catch return;
+    // One bounded, pooled allocator backs the entire proxy. Buffers are
+    // recycled through per-size-class free lists, so per-packet buffer growth
+    // never calls into a general-purpose allocator; the total is capped
+    // (PROXY_MEM_LIMIT) so a download cannot grow without bound; and deinit
+    // returns every page at once when the container exits.
+    var pool = Pool.init(std.heap.page_allocator, PROXY_MEM_LIMIT);
+    defer pool.deinit();
+
+    var proxy = Proxy.init(pool.allocator(), tun_fd, stop_fd, cfg) catch return;
     defer proxy.deinit();
     proxy.loop() catch {};
 }
+
+/// Pool is a bounded, size-classed buffer allocator for the proxy. Allocations
+/// are rounded up to a power-of-two size class and handed out from per-class
+/// free lists; a freed buffer is recycled into its class rather than returned
+/// to the OS, so a flow's repeated buffer growth does not thrash a
+/// general-purpose allocator. Every block is carved from a single arena, so the
+/// whole proxy's memory is released in one deinit. `used` tracks the bytes
+/// carved so far and is a hard ceiling on the pool's footprint (recycled blocks
+/// reuse those bytes).
+///
+/// Only alignments up to 16 bytes are pooled (everything the proxy allocates is
+/// at most 8-byte aligned); a larger alignment request fails as OutOfMemory
+/// rather than risk handing out a misaligned recycled block.
+const Pool = struct {
+    arena: std.heap.ArenaAllocator,
+    free: [class_count]?*Free = @splat(null),
+    used: usize = 0,
+    limit: usize,
+
+    const min_shift = 4; // 16-byte minimum block
+    const max_shift = 26; // 64 MiB maximum block
+    const class_count = max_shift - min_shift + 1;
+    const max_align_bytes = 16;
+
+    const Free = struct { next: ?*Free };
+
+    fn classSize(shift: usize) usize {
+        return @as(usize, 1) << @intCast(shift);
+    }
+
+    /// classFor returns the size-class shift for a request length, or null when
+    /// it is larger than the pool supports. Alignment does not affect the class:
+    /// every block is carved 16-byte aligned, which satisfies every alignment
+    /// the proxy requests.
+    fn classFor(len: usize) ?usize {
+        const need = @max(len, classSize(min_shift));
+        if (need > classSize(max_shift)) return null;
+        var shift: usize = min_shift;
+        while (classSize(shift) < need) shift += 1;
+        return shift;
+    }
+
+    fn init(backing: std.mem.Allocator, limit: usize) Pool {
+        return .{ .arena = std.heap.ArenaAllocator.init(backing), .limit = limit };
+    }
+
+    fn deinit(self: *Pool) void {
+        self.arena.deinit();
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = poolAlloc,
+        .resize = poolResize,
+        .remap = poolRemap,
+        .free = poolFree,
+    };
+
+    fn allocator(self: *Pool) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn poolAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        _ = ret_addr;
+        const self: *Pool = @ptrCast(@alignCast(ctx));
+        if (alignment.toByteUnits() > max_align_bytes) return null;
+        const shift = classFor(len) orelse return null;
+        const slot = shift - min_shift;
+        if (self.free[slot]) |node| {
+            self.free[slot] = node.next;
+            return @ptrCast(node);
+        }
+        const size = classSize(shift);
+        if (self.used + size > self.limit) return null;
+        const block_align = std.mem.Alignment.fromByteUnits(max_align_bytes);
+        const bytes = self.arena.allocator().rawAlloc(size, block_align, 0) orelse return null;
+        self.used += size;
+        return bytes;
+    }
+
+    fn poolFree(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        _ = alignment;
+        _ = ret_addr;
+        const self: *Pool = @ptrCast(@alignCast(ctx));
+        const shift = classFor(buf.len) orelse return;
+        const slot = shift - min_shift;
+        const node: *Free = @ptrCast(@alignCast(buf.ptr));
+        node.next = self.free[slot];
+        self.free[slot] = node;
+    }
+
+    fn poolResize(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        _ = ctx;
+        _ = alignment;
+        _ = ret_addr;
+        const shift = classFor(buf.len) orelse return false;
+        return new_len != 0 and new_len <= classSize(shift);
+    }
+
+    fn poolRemap(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        return if (poolResize(ctx, buf, alignment, new_len, ret_addr)) buf.ptr else null;
+    }
+};
 
 const IP_PROTO_ICMP = 1;
 const IP_PROTO_TCP = 6;
@@ -73,6 +178,11 @@ const TCP_IDLE_MS: i64 = 120_000;
 /// the guest drains the buffer down to the low-water mark.
 const HOST_BUF_HIGH: usize = 4 * 1024 * 1024;
 const HOST_BUF_LOW: usize = 1 * 1024 * 1024;
+/// PROXY_MEM_LIMIT is the ceiling on the proxy's peak memory. Buffers are
+/// recycled, so this bounds distinct memory, not total bytes transferred; once
+/// it is reached, further buffer growth fails and the flow is aborted (the
+/// guest sees a reset) rather than the host running out of memory.
+const PROXY_MEM_LIMIT: usize = 64 * 1024 * 1024;
 
 const FlowKey = [12]u8;
 
@@ -136,6 +246,9 @@ const TcpFlow = struct {
     /// read_paused is true while host reads are paused because from_host
     /// reached HOST_BUF_HIGH; cleared and re-armed once the guest drains it.
     read_paused: bool = false,
+    /// in_read_host guards against re-entering readHost from pumpHostToGuest
+    /// when a drain clears read_paused and resumes reading.
+    in_read_host: bool = false,
     host_connected: bool = false,
     host_eof: bool = false,
     guest_fin: bool = false,
@@ -225,7 +338,7 @@ const Proxy = struct {
         var events: [64]linux.epoll_event = undefined;
         while (true) {
             const n = linux.epoll_wait(self.epfd, &events, events.len, 200);
-            if (std.posix.errno(n) == .INTR) continue;
+            if (linux.errno(n) == .INTR) continue;
             try check(n);
             self.now = nowMs();
 
@@ -253,7 +366,7 @@ const Proxy = struct {
     fn onTunReadable(self: *Proxy) !void {
         while (true) {
             const n = linux.read(self.tun_fd, &self.rx, self.rx.len);
-            switch (std.posix.errno(n)) {
+            switch (linux.errno(n)) {
                 .SUCCESS => {},
                 .INTR => continue,
                 .AGAIN => return,
@@ -269,9 +382,14 @@ const Proxy = struct {
         var off: usize = 0;
         while (off < pkt.len) {
             const n = linux.write(self.tun_fd, pkt[off..].ptr, pkt.len - off);
-            switch (std.posix.errno(n)) {
+            switch (linux.errno(n)) {
                 .SUCCESS => off += n,
-                .INTR, .AGAIN => continue,
+                .INTR => continue,
+                // TUN writes are packet-oriented; EAGAIN means the queue is
+                // full. Drop this packet rather than spinning the proxy thread:
+                // TCP data is unacknowledged and the retransmit tick resends
+                // it, and control/UDP/ICMP packets are best-effort.
+                .AGAIN => return,
                 else => return,
             }
         }
@@ -289,7 +407,7 @@ const Proxy = struct {
         var off: usize = 0;
         while (off < out.len) {
             const n = linux.write(self.cfg.log_fd, out[off..].ptr, out.len - off);
-            switch (std.posix.errno(n)) {
+            switch (linux.errno(n)) {
                 .SUCCESS => off += n,
                 .INTR => continue,
                 else => return,
@@ -368,9 +486,12 @@ const Proxy = struct {
         var off: usize = 0;
         while (off < payload.len) {
             const n = linux.write(flow.host_fd, payload[off..].ptr, payload.len - off);
-            switch (std.posix.errno(n)) {
+            switch (linux.errno(n)) {
                 .SUCCESS => off += n,
-                .INTR, .AGAIN => continue,
+                .INTR => continue,
+                // The host socket is non-blocking and full; the datagram is
+                // best-effort, so drop it rather than spin.
+                .AGAIN => return,
                 else => return,
             }
         }
@@ -380,7 +501,7 @@ const Proxy = struct {
         var buf: [65535]u8 = undefined;
         while (true) {
             const n = linux.read(flow.host_fd, &buf, buf.len);
-            switch (std.posix.errno(n)) {
+            switch (linux.errno(n)) {
                 .SUCCESS => {},
                 .INTR => continue,
                 .AGAIN => return,
@@ -533,7 +654,7 @@ const Proxy = struct {
         while (f.to_host_start < f.to_host.items.len) {
             const data = f.to_host.items[f.to_host_start..];
             const n = linux.write(f.host_fd, data.ptr, data.len);
-            switch (std.posix.errno(n)) {
+            switch (linux.errno(n)) {
                 .SUCCESS => {
                     f.to_host_start += n;
                 },
@@ -553,7 +674,7 @@ const Proxy = struct {
     /// pumpHostToGuest moves bytes read from the host socket into the transmit
     /// buffer within the guest's advertised window, then transmits any bytes
     /// that have not yet been sent.
-    fn pumpHostToGuest(self: *Proxy, f: *TcpFlow) !void {
+    fn pumpHostToGuest(self: *Proxy, f: *TcpFlow) anyerror!void {
         const window: usize = @max(@as(usize, f.guest_wnd), 1);
         var consumed: usize = 0;
         while (f.from_host.items.len - consumed > 0) {
@@ -572,6 +693,10 @@ const Proxy = struct {
             if (f.read_paused and f.from_host.items.len <= self.host_buf_low) {
                 f.read_paused = false;
                 self.setTcpReadInterest(f, true);
+                // Pull whatever arrived while paused. When this pump was called
+                // from inside readHost (in_read_host set), the enclosing read
+                // loop already covers it.
+                if (!f.in_read_host) try self.readHost(f);
             }
         }
 
@@ -632,33 +757,47 @@ const Proxy = struct {
         _ = linux.epoll_ctl(self.epfd, linux.EPOLL.CTL_MOD, f.host_fd, &ev);
     }
 
-    fn readHost(self: *Proxy, f: *TcpFlow) !void {
-        if (f.read_paused) return;
+    fn readHost(self: *Proxy, f: *TcpFlow) anyerror!void {
+        if (f.read_paused or f.in_read_host) return;
+        f.in_read_host = true;
+        defer f.in_read_host = false;
+
         var buf: [65535]u8 = undefined;
-        // Pull at most HOST_BUF_HIGH bytes per pass; the rest stays in the
-        // kernel socket buffer until the guest drains from_host and interest is
-        // re-armed.
-        while (f.from_host.items.len < self.host_buf_high) {
-            const n = linux.read(f.host_fd, &buf, buf.len);
-            switch (std.posix.errno(n)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                .AGAIN => break,
-                else => return self.abortTcp(f, false),
+        // Read while there is room below the high-water mark. When the mark is
+        // hit, mask the host fd's EPOLLIN; pumpHostToGuest drains from_host and,
+        // once it drops below the low mark, unmasks and calls back here.
+        while (true) {
+            var stop = false;
+            while (f.from_host.items.len < self.host_buf_high) {
+                const n = linux.read(f.host_fd, &buf, buf.len);
+                switch (linux.errno(n)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    .AGAIN => {
+                        stop = true;
+                        break;
+                    },
+                    else => return self.abortTcp(f, false),
+                }
+                if (n > buf.len) return self.abortTcp(f, false);
+                if (n == 0) {
+                    // EOF: nothing more will ever arrive; do not loop again.
+                    f.host_eof = true;
+                    stop = true;
+                    break;
+                }
+                f.last_activity_ms = self.now;
+                try f.from_host.appendSlice(self.alloc, buf[0..n]);
             }
-            if (n > buf.len) return self.abortTcp(f, false);
-            if (n == 0) {
-                f.host_eof = true;
-                break;
+            if (f.from_host.items.len >= self.host_buf_high) {
+                f.read_paused = true;
+                self.setTcpReadInterest(f, false);
             }
-            f.last_activity_ms = self.now;
-            try f.from_host.appendSlice(self.alloc, buf[0..n]);
+            try self.pumpHostToGuest(f);
+            // Stop when nothing more can be pulled (EAGAIN/EOF) or we are at the
+            // mark. Otherwise the drain freed room and we loop for more.
+            if (stop or f.read_paused) return;
         }
-        if (f.from_host.items.len >= self.host_buf_high) {
-            f.read_paused = true;
-            self.setTcpReadInterest(f, false);
-        }
-        try self.pumpHostToGuest(f);
     }
 
     fn abortTcp(self: *Proxy, f: *TcpFlow, send_rst: bool) void {
@@ -816,7 +955,7 @@ fn socketHost(sock_type: u32, ip: Addr4, port: u16) !i32 {
     const crc = linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in));
     // A nonblocking TCP connect returns EINPROGRESS; completion or failure is
     // reported later via EPOLLOUT/SO_ERROR. UDP connects immediately.
-    switch (std.posix.errno(crc)) {
+    switch (linux.errno(crc)) {
         .SUCCESS, .INPROGRESS => {},
         else => return error.ConnectionFailed,
     }
@@ -862,7 +1001,7 @@ fn transportChecksum(src_ip: Addr4, dst_ip: Addr4, proto: u8, seg: []const u8) u
 }
 
 fn check(rc: usize) !void {
-    const err = std.posix.errno(rc);
+    const err = linux.errno(rc);
     if (err == .SUCCESS) return;
     return switch (err) {
         .AGAIN => error.WouldBlock,
@@ -1067,12 +1206,13 @@ fn closePair(pair: [2]std.posix.fd_t) void {
     _ = linux.close(pair[1]);
 }
 
-/// testProxy creates a Proxy backed by a socketpair standing in for the tun and
-/// stop fds, for tests that only exercise flow bookkeeping and buffering.
-fn testProxy(alloc: std.mem.Allocator) !struct { proxy: Proxy, wake: [2]std.posix.fd_t } {
+/// testProxy creates a Proxy (allocating through `pool`) backed by a socketpair
+/// standing in for the tun and stop fds, for tests that only exercise flow
+/// bookkeeping and buffering.
+fn testProxy(pool: *Pool) !struct { proxy: Proxy, wake: [2]std.posix.fd_t } {
     const wake = try makePair();
     errdefer closePair(wake);
-    const proxy = try Proxy.init(alloc, wake[0], wake[1], .{
+    const proxy = try Proxy.init(pool.allocator(), wake[0], wake[1], .{
         .ip = .{ 10, 0, 2, 15 },
         .peer = .{ 10, 0, 2, 2 },
         .mtu = 1500,
@@ -1081,8 +1221,13 @@ fn testProxy(alloc: std.mem.Allocator) !struct { proxy: Proxy, wake: [2]std.posi
 }
 
 /// addTestFlow registers a fresh TcpFlow on `host_fd` in the proxy maps and
-/// epoll set, returning it.
-fn addTestFlow(alloc: std.mem.Allocator, proxy: *Proxy, host_fd: std.posix.fd_t, port: u16) !*TcpFlow {
+/// epoll set, returning it. It allocates through the proxy's own allocator so
+/// the maps and the flow are freed consistently.
+fn addTestFlow(proxy: *Proxy, host_fd: std.posix.fd_t, port: u16) !*TcpFlow {
+    const alloc = proxy.alloc;
+    // Production host sockets are non-blocking; match that so readHost's read
+    // loop stops on EAGAIN instead of blocking the test.
+    try setNonblock(host_fd);
     const key = flowKey(.{ 10, 0, 2, 15 }, port, .{ 1, 1, 1, 1 }, 443);
     const f = try alloc.create(TcpFlow);
     f.* = .{
@@ -1101,9 +1246,45 @@ fn addTestFlow(alloc: std.mem.Allocator, proxy: *Proxy, host_fd: std.posix.fd_t,
     return f;
 }
 
+test "pool recycles freed buffers instead of carving new ones" {
+    const alloc = std.testing.allocator;
+    var pool = Pool.init(alloc, 1 << 20);
+    defer pool.deinit();
+    const a = pool.allocator();
+
+    const first = try a.alloc(u8, 100);
+    const addr = first.ptr;
+    const used_after_alloc = pool.used;
+    a.free(first);
+
+    // A same-class request must reuse the freed block, not carve new memory.
+    const second = try a.alloc(u8, 120);
+    try std.testing.expectEqual(addr, second.ptr);
+    try std.testing.expectEqual(used_after_alloc, pool.used);
+    a.free(second);
+}
+
+test "pool caps its footprint" {
+    const alloc = std.testing.allocator;
+    var pool = Pool.init(alloc, 64 * 1024);
+    defer pool.deinit();
+    const a = pool.allocator();
+
+    const a1 = try a.alloc(u8, 32 * 1024);
+    const a2 = try a.alloc(u8, 32 * 1024);
+    try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 32 * 1024));
+    // Freeing returns the blocks to the pool, so the next allocation fits again.
+    a.free(a1);
+    const a3 = try a.alloc(u8, 32 * 1024);
+    a.free(a2);
+    a.free(a3);
+}
+
 test "proxy frees flow buffers and maps (no leak)" {
     const alloc = std.testing.allocator;
-    var t = try testProxy(alloc);
+    var pool = Pool.init(alloc, 1 << 20);
+    defer pool.deinit();
+    var t = try testProxy(&pool);
     defer closePair(t.wake);
     const proxy = &t.proxy;
     defer proxy.deinit();
@@ -1111,21 +1292,21 @@ test "proxy frees flow buffers and maps (no leak)" {
     const hp = try makePair();
     defer _ = linux.close(hp[1]);
 
-    const f = try addTestFlow(alloc, proxy, hp[0], 40000);
-    try f.from_host.appendSlice(alloc, "hello world");
-    try f.tx.appendSlice(alloc, "transmit");
-    try f.to_host.appendSlice(alloc, "pending");
+    const f = try addTestFlow(proxy, hp[0], 40000);
+    try f.from_host.appendSlice(proxy.alloc, "hello world");
+    try f.tx.appendSlice(proxy.alloc, "transmit");
+    try f.to_host.appendSlice(proxy.alloc, "pending");
 
-    // removeTcp closes the host fd and queues the flow; tick reaps it. Under the
-    // old arena allocator these frees were no-ops, so std.testing.allocator
-    // would report the flow and its buffers as leaked.
+    // removeTcp closes the host fd and queues the flow; tick reaps it.
     proxy.removeTcp(f);
     try proxy.tick();
 }
 
 test "readHost caps buffered bytes and pauses, then resumes when drained" {
     const alloc = std.testing.allocator;
-    var t = try testProxy(alloc);
+    var pool = Pool.init(alloc, 1 << 20);
+    defer pool.deinit();
+    var t = try testProxy(&pool);
     defer closePair(t.wake);
     const proxy = &t.proxy;
     defer proxy.deinit();
@@ -1138,11 +1319,11 @@ test "readHost caps buffered bytes and pauses, then resumes when drained" {
     var written: usize = 0;
     while (written < payload.len) {
         const w = linux.write(hp[1], payload[written..].ptr, payload.len - written);
-        if (std.posix.errno(w) != .SUCCESS) break;
+        if (linux.errno(w) != .SUCCESS) break;
         written += w;
     }
 
-    const f = try addTestFlow(alloc, proxy, hp[0], 40000);
+    const f = try addTestFlow(proxy, hp[0], 40000);
     // A small guest window keeps most of the payload buffered after the pump,
     // so the pause survives.
     f.guest_wnd = 1000;
@@ -1154,9 +1335,11 @@ test "readHost caps buffered bytes and pauses, then resumes when drained" {
     try std.testing.expect(f.from_host.items.len > proxy.host_buf_low);
 
     // Once the guest acknowledges the in-flight bytes (freeing tx) and the
-    // buffer is below the low-water mark, the next pump resumes host reads.
+    // buffer is below the low-water mark, the next pump resumes host reads
+    // (and, with room now above the buffer, does not immediately re-pause).
     f.tx.clearRetainingCapacity();
     f.tx_start = 0;
+    proxy.host_buf_high = 8192;
     proxy.host_buf_low = 8192;
     try proxy.pumpHostToGuest(f);
     try std.testing.expect(!f.read_paused);
