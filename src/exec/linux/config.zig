@@ -11,6 +11,13 @@ pub const MountConfig = struct {
         cgroup2fs,
         devpts,
         devtmpfs,
+        /// devnodes bind-mounts the standard host device nodes (null, zero,
+        /// full, random, urandom) into dst (expected /dev), substitutes
+        /// /dev/null at /dev/tty (the OCI default device set requires the path,
+        /// but binding the host's controlling terminal would leak want's
+        /// terminal), and mounts mqueue at dst/mqueue. A user namespace cannot
+        /// mknod device nodes or mount devtmpfs. See DESIGN.md.
+        devnodes,
         symlink: []const u8,
         /// seeded mounts a fresh 100MB tmpfs at dst, then copies the contents
         /// of the directory at the referenced (inherited) ShimFD into that

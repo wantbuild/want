@@ -1,0 +1,39 @@
+// Exercises stdlib/podman inside a build target: pull the Debian image, build
+// an image from stdlib/test/Dockerfile through the podman library, run the
+// built image, and output the built image as an OCI layout directory at
+// stdlib/test/podman.
+build = (#import "build")
+paths = (#import "build/paths")
+podman = (#import "podman")
+docker = (#import "docker")
+
+debianDigest = \() B256 { @5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867 }
+
+.input = [
+    (paths.unit "./Dockerfile")
+]
+.do = \(ctx: build.Ctx) build.FS {
+    jc = ctx.jobs
+
+    img = (docker.pull jc {
+        .url  = "https://registry-1.docker.io/v2/"
+        .repo = "library/debian"
+        .algo = "sha256"
+        .hash = (debianDigest)
+    })
+
+    built = (podman.buildImage jc {
+        .context    = ctx.input
+        .dockerfile = "stdlib/test/Dockerfile"
+        .base       = {.name = "debian" .image = img}
+    })
+
+    // Run the built image to exercise podman.run in a build context. The
+    // container's output goes to the build log.
+    (podman.run jc {
+        .image = {.name = "out" .image = built}
+        .cmd   = "/bin/cat /marker"
+    })
+
+    built
+}

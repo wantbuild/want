@@ -16,6 +16,7 @@ sys   = (#import "sys")
     .devpts    = Unit
     .tmpfs     = B32
     .devnull   = Unit
+    .devnodes  = Unit
 })
 
 /// Mount pins a container path to a source. It is a Struct (as is every
@@ -180,6 +181,15 @@ sys   = (#import "sys")
 /// devpts mounts a fresh devpts.
 .devpts = \() MountSrc {
     {.devpts = {}}
+}
+
+/// devnodes binds the standard host device nodes (null, zero, full, random,
+/// urandom) and mounts mqueue into dst (expected /dev); /dev/tty is bound to
+/// /dev/null because the OCI default device set requires the path but the
+/// host's controlling terminal must not leak into the container. A user
+/// namespace cannot mknod device nodes or mount devtmpfs. See DESIGN.md.
+.devnodes = \() MountSrc {
+    {.devnodes = {}}
 }
 
 /// mount pins a source onto a container path.

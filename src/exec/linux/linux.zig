@@ -134,6 +134,7 @@ pub const Executor = struct {
                 .devpts => .{ .dst = m.dst, .src = .devpts },
                 .tmpfs => |max_size| .{ .dst = m.dst, .src = .{ .tmpfs = .{ .max_size = @intCast(max_size) } } },
                 .devnull => .{ .dst = m.dst, .src = .devnull },
+                .devnodes => .{ .dst = m.dst, .src = .devnodes },
                 .snapshot => |root| blk: {
                     const dir = try snapshotCacheDir(io, alloc, self.state_dir, ro, root);
                     try overlay_dirs.append(alloc, dir);
@@ -571,6 +572,8 @@ pub const CSpawnTask = struct {
             tmpfs: u32,
             /// devnull binds the shim's own /dev/null onto the mount point.
             devnull,
+            /// devnodes binds the standard host device nodes and mqueue.
+            devnodes,
         };
 
         dst: []const u8,

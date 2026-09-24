@@ -513,6 +513,36 @@ fn applyMountConfigsBeforeEnter(io: std.Io, alloc: std.mem.Allocator, root: []co
                 try prepareMountTarget(io, "/dev/null", dst_in_root);
                 try mountRaw("/dev/null", dst_in_root, null, linux.MS.BIND, null);
             },
+            // devnodes binds the standard host device nodes into dst (expected
+            // /dev) and mounts a message-queue filesystem at dst/mqueue. A user
+            // namespace cannot mknod device nodes or mount devtmpfs, so
+            // runtimes that expect a populated /dev need the nodes bound from
+            // the host while it is still visible (before chroot). /dev/tty is
+            // in the OCI default device set but binding the host's controlling
+            // terminal would expose want's terminal to the container, so it is
+            // substituted with /dev/null (the path exists without granting
+            // terminal access). See DESIGN.md.
+            .devnodes => {
+                const nodes = [_]struct { name: []const u8, src: []const u8 }{
+                    .{ .name = "null", .src = "/dev/null" },
+                    .{ .name = "zero", .src = "/dev/zero" },
+                    .{ .name = "full", .src = "/dev/full" },
+                    .{ .name = "random", .src = "/dev/random" },
+                    .{ .name = "urandom", .src = "/dev/urandom" },
+                    .{ .name = "tty", .src = "/dev/null" },
+                };
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                for (nodes) |node| {
+                    const dst = try std.mem.concat(alloc, u8, &.{ dst_in_root, "/", node.name });
+                    defer alloc.free(dst);
+                    try prepareMountTarget(io, node.src, dst);
+                    try mountRaw(node.src, dst, null, linux.MS.BIND, null);
+                }
+                const mqueue = try std.mem.concat(alloc, u8, &.{ dst_in_root, "/mqueue" });
+                defer alloc.free(mqueue);
+                try std.Io.Dir.cwd().createDirPath(io, mqueue);
+                try mountRaw("", mqueue, "mqueue", 0, null);
+            },
             else => {},
         }
     }
