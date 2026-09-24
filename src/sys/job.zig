@@ -117,7 +117,7 @@ pub const Job = struct {
                     const hex_name = child_fqid.toString();
                     var child_path_buf: [4 + 32 + 1]u8 = undefined;
                     const child_path = try std.fmt.bufPrint(&child_path_buf, "job/{s}", .{hex_name[0..]});
-                    const child_dir = system.runtime_dir.openDir(system.io, child_path, .{ .iterate = true }) catch {
+                    const child_dir = system.state_dir.openDir(system.io, child_path, .{ .iterate = true }) catch {
                         std.log.err("failed to load child job {s}", .{hex_name[0..]});
                         continue;
                     };

@@ -33,14 +33,15 @@ Lisp-like language that compiles to Mycelium values.
 | `want sp fmt [-w] <dir>` | Check (or with `-w`, rewrite) formatting of `.sp` files. |
 | `want fmt [-w]` | Check/rewrite formatting of `.sp` **and** config (`.want`/`.wants`/`WANT`) files. |
 | `want build-git [ref]` | Import a git revision's tree into the system store (default `HEAD`). |
+| `want config` | Print the resolved state directory (`WANT_STATE_DIR`). |
 | `want ui` | Interactive UI (must be run inside a git repo). |
 | `want help` | Usage. |
 
 Environment:
 
-- `WANT_RUNTIME_DIR` — where Want stores its content cache, job dirs, and task
-  cache. Defaults to `/tmp/want`. Point it at a roomier filesystem when
-  `/tmp` is small.
+- `WANT_STATE_DIR` — where Want stores its content cache, job dirs, and task
+  cache. Defaults to `$HOME/.want`. Point it at a roomier filesystem when the
+  default is too small. `want config` prints the resolved value.
 
 **Outputs are not written to your working tree.** `want build` computes the
 output tree into the content store; `want ls`/`want cat` read it back. To put a

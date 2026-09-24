@@ -63,10 +63,10 @@ pub const OP_RUN_TESTS = "spore.run_tests";
 pub const OP_RUN_ALL_TESTS = "spore.run_all_tests";
 
 pub const Executor = struct {
-    runtime_dir: std.Io.Dir,
+    state_dir: std.Io.Dir,
 
-    pub fn init(runtime_dir: std.Io.Dir) Executor {
-        return .{ .runtime_dir = runtime_dir };
+    pub fn init(state_dir: std.Io.Dir) Executor {
+        return .{ .state_dir = state_dir };
     }
 
     pub const op_names = [_][]const u8{

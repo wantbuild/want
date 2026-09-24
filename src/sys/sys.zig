@@ -19,7 +19,7 @@ const btree_branching_factor = 8;
 pub const System = struct {
     alloc: std.mem.Allocator = undefined,
     io: std.Io = undefined,
-    runtime_dir: std.Io.Dir,
+    state_dir: std.Io.Dir,
     execs: exec.Executor,
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,
@@ -36,28 +36,28 @@ pub const System = struct {
     pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Resource);
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, runtime_dir: std.Io.Dir) !System {
-        try runtime_dir.createDirPath(io, "blob");
-        const blob_dir = try runtime_dir.openDir(io, "blob", .{});
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
+        try state_dir.createDirPath(io, "blob");
+        const blob_dir = try state_dir.openDir(io, "blob", .{});
 
         const fsstore = try allocator.create(CachedFS);
         errdefer allocator.destroy(fsstore);
         fsstore.* = CachedFS.init(allocator, blob_dir);
         fsstore.link();
 
-        // Open the persistent task cache at {runtime_dir}/want.db.
-        try runtime_dir.createDirPath(io, "want.db");
+        // Open the persistent task cache at {state_dir}/want.db.
+        try state_dir.createDirPath(io, "want.db");
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path_len = try std.Io.Dir.realPath(runtime_dir, io, &path_buf);
+        const path_len = try std.Io.Dir.realPath(state_dir, io, &path_buf);
         const path = path_buf[0..path_len];
         var db_path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const db_path = try std.fmt.bufPrint(&db_path_buf, "{s}/want.db", .{path});
         db_path_buf[db_path.len] = 0;
 
-        // Open the exec runtime dir at {runtime_dir}/exec. Sub-executors each
+        // Open the exec state dir at {state_dir}/exec. Sub-executors each
         // get their own directory beneath it.
-        try runtime_dir.createDirPath(io, "exec");
-        const exec_dir = try runtime_dir.openDir(io, "exec", .{});
+        try state_dir.createDirPath(io, "exec");
+        const exec_dir = try state_dir.openDir(io, "exec", .{});
 
         const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 2 });
         const executor = try exec.Executor.init(io, lmdb_env, exec_dir);
@@ -66,7 +66,7 @@ pub const System = struct {
             .execs = executor,
             .alloc = allocator,
             .io = io,
-            .runtime_dir = runtime_dir,
+            .state_dir = state_dir,
             .fsstore = fsstore,
             .lmdb_env = lmdb_env,
             .import_cache = import_cache,
@@ -74,7 +74,7 @@ pub const System = struct {
             .ports = PortHM.init(allocator),
             .op_names = .{},
         };
-        try self.runtime_dir.createDirPath(self.io, "root_job");
+        try self.state_dir.createDirPath(self.io, "root_job");
         return self;
     }
 
@@ -159,8 +159,8 @@ pub const System = struct {
 
         var job_path_buf: [4 + 32 + 1]u8 = undefined;
         const job_path = try std.fmt.bufPrint(&job_path_buf, "job/{s}", .{hex_name[0..]});
-        try self.runtime_dir.createDirPath(self.io, job_path);
-        const job_dir = try self.runtime_dir.openDir(self.io, job_path, .{ .iterate = true });
+        try self.state_dir.createDirPath(self.io, job_path);
+        const job_dir = try self.state_dir.openDir(self.io, job_path, .{ .iterate = true });
         errdefer job_dir.close(self.io);
 
         if (parent) |p| {
@@ -170,7 +170,7 @@ pub const System = struct {
 
             var parent_link_buf: [4 + 32 + 7 + 1]u8 = undefined;
             const parent_link = try std.fmt.bufPrint(&parent_link_buf, "job/{s}/parent", .{hex_name[0..]});
-            try self.runtime_dir.symLink(self.io, parent_path, parent_link, .{ .is_directory = true });
+            try self.state_dir.symLink(self.io, parent_path, parent_link, .{ .is_directory = true });
 
             var children_buf: [4096]u8 = undefined;
             const existing = p.dir.readFile(self.io, "children", &children_buf) catch &.{};
@@ -183,7 +183,7 @@ pub const System = struct {
             const link_path = try std.fmt.bufPrint(&link_path_buf, "root_job/{s}", .{hex_name[0..]});
             var target_buf: [7 + 32 + 1]u8 = undefined;
             const target = try std.fmt.bufPrint(&target_buf, "../job/{s}", .{hex_name[0..]});
-            try self.runtime_dir.symLink(self.io, target, link_path, .{ .is_directory = true });
+            try self.state_dir.symLink(self.io, target, link_path, .{ .is_directory = true });
         }
 
         const root_job = try self.alloc.create(Job);
@@ -213,7 +213,7 @@ pub const System = struct {
         }
 
         // Scan the on-disk root_job directory for jobs not yet cached.
-        const root_job_dir = self.runtime_dir.openDir(self.io, "root_job", .{ .iterate = true }) catch |err| {
+        const root_job_dir = self.state_dir.openDir(self.io, "root_job", .{ .iterate = true }) catch |err| {
             if (err == error.FileNotFound) return list.toOwnedSlice(alloc);
             return err;
         };
@@ -243,7 +243,7 @@ pub const System = struct {
         const hex = id.toString();
         var root_path_buf: [9 + 32 + 1]u8 = undefined;
         const root_path = try std.fmt.bufPrint(&root_path_buf, "root_job/{s}", .{hex[0..]});
-        const sub_dir = self.runtime_dir.openDir(self.io, root_path, .{ .iterate = true }) catch |err| {
+        const sub_dir = self.state_dir.openDir(self.io, root_path, .{ .iterate = true }) catch |err| {
             if (err == error.FileNotFound) return error.RootJobNotFound;
             return err;
         };

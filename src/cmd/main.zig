@@ -123,19 +123,26 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // The state store (blob cache, job dirs, LMDB task cache) lives under
+    // WANT_STATE_DIR, defaulting to $HOME/.want. Point it at a roomier
+    // filesystem when the default is too small (the worktree snapshot and
+    // container materializations can be large).
+    var state_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const state_path = try resolveStatePath(init.environ_map, &state_path_buf);
+
+    if (std.mem.eql(u8, command, "config")) {
+        try printConfig(io, state_path);
+        return;
+    }
+
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
 
-    // The runtime store (blob cache, job dirs, LMDB task cache) lives under
-    // WANT_RUNTIME_DIR, defaulting to /tmp/want. Point it at a roomier
-    // filesystem when /tmp is small (the worktree snapshot and container
-    // materializations can be large).
-    const runtime_path = init.environ_map.get("WANT_RUNTIME_DIR") orelse "/tmp/want";
-    try std.Io.Dir.cwd().createDirPath(io, runtime_path);
-    var runtime_dir = try std.Io.Dir.openDirAbsolute(io, runtime_path, .{ .iterate = true });
-    defer runtime_dir.close(io);
+    try std.Io.Dir.cwd().createDirPath(io, state_path);
+    var state_dir = try std.Io.Dir.openDirAbsolute(io, state_path, .{ .iterate = true });
+    defer state_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, runtime_dir);
+    var system = try sys.System.init(alloc, io, state_dir);
     defer system.deinit();
 
     // Ctrl-C: kill the active container (if any) and unwind; without a
@@ -387,6 +394,25 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
     std.log.info("build-git: imported {d} entries, {d} bytes", .{ root.item_count, root.byte_count });
 }
 
+/// resolveStatePath returns the state directory path: the WANT_STATE_DIR
+/// environment variable when set, otherwise $HOME/.want. The returned slice
+/// points into `buf` for the default case.
+fn resolveStatePath(environ_map: anytype, buf: []u8) ![]const u8 {
+    if (environ_map.get("WANT_STATE_DIR")) |p| return p;
+    const home = environ_map.get("HOME") orelse "/tmp";
+    return std.fmt.bufPrint(buf, "{s}/.want", .{home});
+}
+
+/// printConfig implements `want config`: it reports the resolved state
+/// directory (WANT_STATE_DIR, defaulting to $HOME/.want).
+fn printConfig(io: std.Io, state_path: []const u8) !void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
+    const stdout_writer = &stdout_file_writer.interface;
+    try stdout_writer.print("state_dir = {s}\n", .{state_path});
+    try stdout_writer.flush();
+}
+
 fn printHelp(io: std.Io, program_name: []const u8) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
@@ -402,6 +428,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
     try stdout_writer.writeAll("  build-git [ref]  build's a WANT module loaded from Git (default ref: HEAD)\n");
+    try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.flush();
 }

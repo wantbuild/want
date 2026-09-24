@@ -94,9 +94,9 @@ fn buildOpRoutes() [op_route_count]OpRoute {
 
 const op_routes = buildOpRoutes();
 
-// subRuntimeDir creates and opens {parent}/{name}, the private runtime
+// subStateDir creates and opens {parent}/{name}, the private state
 // directory handed to a single sub-executor.
-fn subRuntimeDir(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
+fn subStateDir(io: std.Io, parent: std.Io.Dir, name: []const u8) !std.Io.Dir {
     try parent.createDirPath(io, name);
     return try parent.openDir(io, name, .{});
 }
@@ -211,9 +211,9 @@ fn catchSystemError(jc: *sys.JobCtx, r: anyerror!sys.Result) anyerror!sys.Result
 }
 
 pub const Executor = struct {
-    /// runtime_dir is the exec runtime directory ({sys_runtime_dir}/exec).
+    /// state_dir is the exec state directory ({sys_state_dir}/exec).
     /// Every sub-executor gets its own directory beneath it.
-    runtime_dir: std.Io.Dir,
+    state_dir: std.Io.Dir,
     linux: Linux.Executor,
     wasm: Wasm.Executor,
     mvm: Mvm.Executor,
@@ -227,29 +227,29 @@ pub const Executor = struct {
     // results in it afterwards.
     cache: Cache,
 
-    pub fn init(io: std.Io, lmdb_env: lmdb.Environment, runtime_dir: std.Io.Dir) !Executor {
+    pub fn init(io: std.Io, lmdb_env: lmdb.Environment, state_dir: std.Io.Dir) !Executor {
         const cache = try Cache.init(lmdb_env);
         return .{
-            .runtime_dir = runtime_dir,
-            .linux = Linux.Executor.init(try subRuntimeDir(io, runtime_dir, "linux")),
-            .wasm = Wasm.Executor.init(try subRuntimeDir(io, runtime_dir, "wasm")),
-            .mvm = Mvm.Executor.init(try subRuntimeDir(io, runtime_dir, "mvm")),
-            .download = Download.Executor.init(try subRuntimeDir(io, runtime_dir, "download")),
-            .spore = Spore.Executor.init(try subRuntimeDir(io, runtime_dir, "spore")),
-            .want = want_exec.Executor.init(try subRuntimeDir(io, runtime_dir, "want")),
+            .state_dir = state_dir,
+            .linux = Linux.Executor.init(try subStateDir(io, state_dir, "linux")),
+            .wasm = Wasm.Executor.init(try subStateDir(io, state_dir, "wasm")),
+            .mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm")),
+            .download = Download.Executor.init(try subStateDir(io, state_dir, "download")),
+            .spore = Spore.Executor.init(try subStateDir(io, state_dir, "spore")),
+            .want = want_exec.Executor.init(try subStateDir(io, state_dir, "want")),
             .cache = cache,
         };
     }
 
     pub fn deinit(self: *Executor, io: std.Io) void {
         self.cache.deinit();
-        self.linux.runtime_dir.close(io);
-        self.wasm.runtime_dir.close(io);
-        self.mvm.runtime_dir.close(io);
-        self.download.runtime_dir.close(io);
-        self.spore.runtime_dir.close(io);
-        self.want.runtime_dir.close(io);
-        self.runtime_dir.close(io);
+        self.linux.state_dir.close(io);
+        self.wasm.state_dir.close(io);
+        self.mvm.state_dir.close(io);
+        self.download.state_dir.close(io);
+        self.spore.state_dir.close(io);
+        self.want.state_dir.close(io);
+        self.state_dir.close(io);
     }
 
     pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {

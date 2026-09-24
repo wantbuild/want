@@ -21,10 +21,10 @@ const net = @import("net.zig");
 pub var active_container_pgid = std.atomic.Value(i32).init(0);
 
 pub const Executor = struct {
-    runtime_dir: std.Io.Dir,
+    state_dir: std.Io.Dir,
 
-    pub fn init(runtime_dir: std.Io.Dir) Executor {
-        return .{ .runtime_dir = runtime_dir };
+    pub fn init(state_dir: std.Io.Dir) Executor {
+        return .{ .state_dir = state_dir };
     }
 
     pub const op_names = [_][]const u8{
@@ -135,7 +135,7 @@ pub const Executor = struct {
                 .tmpfs => |max_size| .{ .dst = m.dst, .src = .{ .tmpfs = .{ .max_size = @intCast(max_size) } } },
                 .devnull => .{ .dst = m.dst, .src = .devnull },
                 .snapshot => |root| blk: {
-                    const dir = try snapshotCacheDir(io, alloc, self.runtime_dir, ro, root);
+                    const dir = try snapshotCacheDir(io, alloc, self.state_dir, ro, root);
                     try overlay_dirs.append(alloc, dir);
                     break :blk .{ .dst = m.dst, .src = .{ .overlay = @intCast(dir.handle) } };
                 },
@@ -493,7 +493,7 @@ fn signalStop(fd: i32) void {
 // or another) opens the winner's directory. The returned directory is the
 // read-only lower layer of an overlayfs mount: once published, nothing writes
 // to it again.
-fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Dir, ro: stores.RO, seg: wantfs.Segment) !std.Io.Dir {
+fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, state_dir: std.Io.Dir, ro: stores.RO, seg: wantfs.Segment) !std.Io.Dir {
     // Hash the Segment value itself, not its contents: every field is a content-
     // addressed reference, so equal trees produce equal Segment bytes. The Null
     // store computes the hash without writing anything.
@@ -502,8 +502,8 @@ fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, runtime_dir: std.Io.Di
     const key = try std.fmt.bufPrint(&key_buf, "{x:0>64}", .{av.ref.cid});
 
     const cache_path = "snapshots/v1";
-    try runtime_dir.createDirPath(io, cache_path);
-    var snaps = try runtime_dir.openDir(io, cache_path, .{});
+    try state_dir.createDirPath(io, cache_path);
+    var snaps = try state_dir.openDir(io, cache_path, .{});
     defer snaps.close(io);
 
     if (snaps.statFile(io, key, .{})) |_| {
