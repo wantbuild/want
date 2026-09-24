@@ -1,0 +1,38 @@
+build  = (#import "build")
+mdbook = (#import "mdbook")
+paths  = (#import "build/paths")
+
+// The doc site: every markdown file under doc/ is the book source, and the
+// unit target's output lands at build/doc/ (index.html and friends), which is
+// what gets published to doc.wantbuild.io.
+.input = [
+    (paths.prefix "doc/")
+]
+
+// book.toml is passed to mdbook.build as the book's configuration.
+book_toml = (String "[book]
+title = 'Want Build System'
+")
+
+// summary is passed to mdbook.build as src/SUMMARY.md: it names the chapters,
+// in order, and where they sit in the tree.
+summary = (String "# Summary
+
+[Introduction](00_Introduction.md)
+
+- [Using Want](10_Using_Want.md)
+- [Concepts](20_Concepts.md)
+    - [Data Model](21_Data_Model.md)
+    - [Tasks & Jobs](22_Tasks_Jobs.md)
+- [Build Configuration](30_Build_Configuration.md)
+    - [Module Files](31_Module_Files.md)
+    - [Unit Files](32_Unit_Files.md)
+    - [Multi Files](33_Multi_Files.md)
+    - [Standard Library](34_Standard_Library.md)
+")
+
+.do = \(ctx: build.Ctx) build.FS {
+    jc  = ctx.jobs
+    src = (build.pick jc ctx.input "doc")
+    (mdbook.build jc src book_toml summary)
+}

@@ -645,5 +645,24 @@ test "extractTar expands xz and zstd compressed archives" {
         defer std.testing.allocator.free(entries);
         // ./hello.txt, ./sub/, ./sub/nested.txt, plus dir entries.
         try std.testing.expect(entries.len >= 4);
+
+        // extractTar normalizes tar names (no leading "./", no trailing "/")
+        // and tags directory entries with the directory type bits, so
+        // materialize and want.ls can tell them apart.
+        var it = try wantfs.Iter.init(std.testing.io, std.testing.allocator, rw.ro(), root, .{});
+        defer it.deinit();
+        var saw_sub = false;
+        var saw_nested = false;
+        while (try it.next(std.testing.io)) |e| {
+            if (e.key.end_at != 0) continue;
+            if (std.mem.eql(u8, e.key.path, "sub")) {
+                try std.testing.expectEqual(@as(u32, 0o040000), e.value.info.mode & 0o170000);
+                saw_sub = true;
+            }
+            if (std.mem.eql(u8, e.key.path, "sub/nested.txt")) saw_nested = true;
+            try std.testing.expect(!std.mem.startsWith(u8, e.key.path, "./"));
+        }
+        try std.testing.expect(saw_sub);
+        try std.testing.expect(saw_nested);
     }
 }

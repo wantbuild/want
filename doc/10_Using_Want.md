@@ -1,0 +1,72 @@
+# Using Want
+
+This section will get you up and running with Want.
+
+> Most of the time you should run `want build`.
+This command is suitable to use as a pre-merge check.
+It will build all the targets in the current module.
+It does not and can not perform publishing or other side effects.
+
+## Creating a Want Module
+Want operates on Modules.  A Module is just a filesystem tree with a file named
+`WANT` at its root.  The `WANT` file holds module level configuration, and its
+presence is what tells Want that a directory is meant to be built.
+
+To start a new module, create an empty file named `WANT` at the root of your
+project and give it a `.vcs` field naming the version control system the module
+uses:
+
+```spore
+.vcs = "git"
+```
+
+See [Module Files](./31_Module_Files.md) for what the `WANT` file can contain,
+and how the sibling `.wantignore` file controls which paths are imported.
+
+## Creating a Build Target
+Want calls the things that you, the user *want*, but don't yet have, and need to build, *Targets*.
+
+A target is declared by a file ending in `.want`.  Create a file named
+`hello.txt.want` at the root of your module, and fill it with the following:
+
+```spore
+build = (#import "build")
+paths = (#import "build/paths")
+
+.input = [
+    (paths.unit "./input.txt")
+]
+.do = \(ctx: build.Ctx) build.FS {
+    (build.pick ctx.jobs ctx.input "input.txt")
+}
+```
+
+The file declares two things: the module paths the build reads (`.input`), and
+the computation that produces the output (`.do`).  Here `do` simply picks the
+input file `input.txt` out of the target's input tree and returns it.
+
+Create `input.txt` next to it containing `Hello World!`, then run
+
+```shell
+$ want cat hello.txt
+Hello World!
+```
+
+The unit file `hello.txt.want` produces the output path `hello.txt` (its file
+name minus the `.want` extension), and `want cat` reads that file out of the
+build output.
+
+## Inspecting the Build Output
+
+Normally `cat hello.txt` would print the source file, but `want cat` reads from
+the build *output*, while the regular `cat` reads from the regular filesystem,
+which is the build *input*.
+
+Want organizes build targets into an output filesystem.
+This filesystem only exists virtually, within Want, but it can be inspected using similar tools to UNIX (`ls` and `cat`).
+
+`want ls <path>` will list the contents of a tree in the build output.  Compare this to the output of regular `ls`.
+
+This simple translation of inputs to outputs is what makes Want so easy to use and reason about.  You will never find yourself in a situation where you don't know when/how/where a Target is being computed.
+
+Armed with just `want ls`, `want cat`, and `want build`, you can get pretty far.  To learn more about what you can build with Want, read the [Build Configuration](./30_Build_Configuration.md) section.

@@ -1,0 +1,145 @@
+# Standard Library
+
+Want ships a standard library of Spore packages that a planning file can
+import.  An import names a package (a directory of `.sp` files) or a single
+file, and resolves against the embedded standard library first:
+
+```spore
+build = (#import "build")
+linux = (#import "linux")
+paths = (#import "build/paths")
+```
+
+Callers are responsible for spawning and awaiting Jobs through their job port;
+the standard library functions take that port (`build.JobCtx`) as their first
+argument, by convention.
+
+## `build`
+The core of the build library (`stdlib/build`).
+
+### Types
+- `FS`: a wantfs tree.  This is the value a `do` proc returns and the type
+  almost everything operates on.
+- `Ctx`: the build context handed to a `do` proc:
+  ```spore
+  Ctx = (#Struct { .jobs = JobCtx .input = FS })
+  ```
+- `JobCtx`: the jobs port used to spawn and await child Jobs.
+- `Task`, `JobID`, `JobState`, `JobResult`: the job system's wire types.
+
+### Jobs
+- `spawn jc op input -> JobID`: start a child job for a Task.
+- `await jc id -> AnyValue`: wait for a child; a failed child faults the parent.
+- `inspect jc id -> JobState`: check a child without blocking.
+- `awaitAny jc ids -> JobID`: wait for any of several children.
+
+### Filesystem
+- `pick jc root path -> FS`: re-root the tree at `path`; picking a file yields
+  a flat single-file FS.
+- `pickRoot jc root path -> FS`: the same operation, named for re-rooting a
+  directory.
+- `fileAt jc root path -> FS`: pick a single file (a synonym for `pick`).
+- `place jc ents -> FS`: mount named single-file FSes at their names:
+  ```spore
+  (build.place jc [
+      (build.ent "bin/hello" exe)
+  ])
+  ```
+- `ls jc root path -> (#List String)`: the immediate children of a directory.
+- `emptyDir jc -> FS`: a tree with no entries.
+
+### Downloads
+- `downloadFile jc task -> FS`: fetch a file from one of `task.urls`, verified
+  against `task.hash`.
+- `downloadTree jc task -> FS`: fetch an archive (tar or zip; gzip/xz/zstd are
+  detected and decompressed) and expand it into a tree.
+- `downloadOciImage jc task -> FS`: pull an OCI/Docker image into an OCI layout.
+
+Importing `build` also gives you its `download` and `job` modules' exported
+functions, since a package is compiled from every immediate child `.sp` file.
+
+## `build/paths`
+The PathSet constructors used in `.input` and `.output`:
+
+- `unit p -> Set`: the single path `p`.
+- `prefix p -> Set`: every path beginning with `p`.
+- `suffix s -> Set`: every path ending in `s`.
+
+## `linux`
+The Linux container executor (`stdlib/linux`).
+
+- `run jc cspec -> CSpawnResult`: run a container described by `cspec`, and
+  return its exit code plus the tree captured from its output mount.
+- `CSpec`: the container description: `init`, `args`, `env`, `wd`, `mounts`,
+  `network`, `stdin`, `stderr`, `stdout`.
+- `initMemfd fs`: run an executable from a flat single-file FS (copied into an
+  anonymous memfd).
+- `initPath p`: run the executable already at path `p` inside the container.
+- Mount sources: `snapshot fs`, `output`, `emptyDir`, `tmpfs n`, `devNull`,
+  `procfs`, `sysfs`, `cgroup2fs`, `devpts`.
+- `mount dst src -> Mount`: pin a source at a container path.
+- `net name backend`, `loopback`, `private`, `internet cap`: network interfaces.
+- stdio: `stdinNull`, `stdin ctx`, `stdout ctx`, `stderr ctx`, `outputLog`,
+  `outputClosed`, `stdinClosed`.
+- `fileAtPath jc root path -> FS`: pull a file out of a container tree.
+
+## `linux/dist/alpine`
+A pinned Alpine minirootfs: a small musl userland with the busybox shell.
+
+- `rootfs jc -> FS`: expand the pinned minirootfs tarball into a tree.
+- `fileAt jc path -> FS`: pull a single file out of it.
+- `version`, `arch`: the pinned release.
+
+## `linux/dist/debian`
+A pinned `library/debian` base image.  Like Alpine, but a full glibc userland.
+
+- `image jc -> FS`: pull the pinned image as an OCI layout.
+- `rootfs jc -> FS`: unpack the image's root filesystem.
+- `fileAt jc path -> FS`: pull a single file out of it.
+
+## `docker`
+- `pull jc task -> FS`: pull an OCI image.
+- `umoci jc -> FS`: the pinned umoci binary.
+- `rootfs jc img -> FS`: unpack a pulled image's root filesystem.
+
+## `go`
+The pinned Go toolchain.
+
+- `toolchain jc -> FS`, `rootfs jc dist -> FS`.
+- `build ctx modfs entrypoint modcache goos goarch -> FS`: compile a main
+  package into a static executable.
+- `test ctx modfs modcache goos goarch -> CSpawnResult`.
+- `spawn ...`: run one command in a Go container.
+
+## `zig`
+The pinned Zig toolchain.
+
+- `latest jc -> FS`: the pinned distribution.
+- `rootfs jc dist -> FS`.
+- `build jc src -> FS`: run `zig build` over `src`.
+- `run ctx args -> AnyValue`: run the compiler with stdio wired to the host.
+- `watch ctx stdin stdout stderr -> B8`.
+
+## `zig/mirrors`
+The Zig release pins and the mirror URLs used to fetch them: `version`, `hash`,
+`topDir`, `tarballName`, `urls`.
+
+## `mdbook`
+Renders a markdown book to static HTML, using the pinned static-musl mdbook
+release inside an Alpine container.  The environment (Alpine rootfs and mdbook)
+is mounted from constant snapshots, so only the book source changes between
+builds.
+
+- `tool jc -> FS`: the pinned mdbook distribution, re-rooted.
+- `build jc src book_toml summary -> FS`: render the markdown in `src`, with
+  `book_toml` as its `book.toml` and `summary` as `src/SUMMARY.md`, and return
+  the generated site.  The build faults if mdbook fails or produces no
+  `index.html`.
+
+## `sys`
+Types for the surrounding system context used by entrypoints (not by build
+planning files): `Ctx`, `ctxPort`, and the `NetBackend` choices.
+
+## `ns`
+Helpers for building namespaces (`NS`, `get`, `mkEntry`), used when a Spore
+entrypoint is handed its context as a namespace.

@@ -179,10 +179,16 @@ pub const Executor = struct {
         for (task.urls) |url| {
             const uri = std.Uri.parse(url) catch continue;
 
-            const archive = downloadBytes(jc, &client, uri) catch continue;
+            const archive = downloadBytes(jc, &client, uri) catch |err| {
+                std.log.warn("download.tree: {s}: {s}", .{ url, @errorName(err) });
+                continue;
+            };
             defer jc.allocator.free(archive);
 
-            if (!try oci.algoMatches(archive, task.hash, task.algo)) continue;
+            if (!try oci.algoMatches(archive, task.hash, task.algo)) {
+                std.log.warn("download.tree: {s}: hash mismatch", .{url});
+                continue;
+            }
 
             const root = switch (task.format) {
                 .tar => try extractTar(jc, archive),
@@ -461,7 +467,17 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     });
 
     while (try it.next()) |file| {
-        const name = try names.allocator().dupe(u8, file.name);
+        // Tar names may carry a leading "./" and directories a trailing "/"
+        // (Alpine's minirootfs uses both). Normalize so the stored paths match
+        // the rest of wantfs ("bin/sh", not "./bin/sh/"); the root "./" entry
+        // trims to "" and is skipped.
+        var trimmed = file.name;
+        while (std.mem.startsWith(u8, trimmed, "./")) trimmed = trimmed[2..];
+        while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') {
+            trimmed = trimmed[0 .. trimmed.len - 1];
+        }
+        if (trimmed.len == 0) continue;
+        const name = try names.allocator().dupe(u8, trimmed);
         switch (file.kind) {
             .file => {
                 var fbuf = std.Io.Writer.Allocating.init(jc.allocator);
@@ -471,8 +487,20 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
                 defer jc.allocator.free(data);
                 try w.putFile(jc.io, name, file.mode, data);
             },
-            .directory => try w.startFile(jc.io, name, file.mode),
-            .sym_link => {},
+            // Tar directory entries often carry only permission bits, so tag
+            // them with the directory type bits: materialize (and want.ls)
+            // tell directories apart by the mode's type bits, and the stored
+            // path has no trailing slash.
+            .directory => try w.startFile(jc.io, name, 0o040000 | (file.mode & 0o7777)),
+            // A symlink is stored as a regular file with the symlink type bits
+            // set and the link target as its contents (wantfs.porting), so
+            // distro rootfs tarballs (Alpine's /bin/sh and applet links, the
+            // musl loader) materialize with their symlinks intact. The target
+            // is duped into the names arena, which outlives the flush.
+            .sym_link => {
+                const target = try names.allocator().dupe(u8, file.link_name);
+                try w.putFile(jc.io, name, 0o120000 | (file.mode & 0o777), target);
+            },
         }
     }
 
