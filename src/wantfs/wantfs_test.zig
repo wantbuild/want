@@ -350,7 +350,7 @@ test "GitImporter imports a commit's tree as a root" {
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
-    const imp = wantfs.GitImporter.init(repo, mem.rw().wo());
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
     const root = try imp.importCommit(io, alloc, head);
 
     // The imported root must be readable back through the same store.
@@ -389,11 +389,71 @@ test "GitImporter reads packed objects through the git fallback" {
 
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
-    const imp = wantfs.GitImporter.init(repo, mem.rw().wo());
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
     const root = try imp.importCommit(io, alloc, head);
 
     const seg = try root.segment(io, mem.rw().wo());
     const data = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "packed.txt");
     defer alloc.free(data);
     try std.testing.expectEqualStrings("packed away\n", data);
+}
+
+test "GitImporter caches blob extents by object ID" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello from git\n" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "add", "." });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+
+    const repo = try git.Repo.init(tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    // The blob ID of hello.txt, read straight from the commit's tree.
+    const commit_obj = try repo.getObject(io, alloc, head);
+    const tree_id = switch (commit_obj) {
+        .commit => |c| c.tree,
+        else => unreachable,
+    };
+    const tree = switch (try repo.getObject(io, alloc, tree_id)) {
+        .tree => |t| t,
+        else => unreachable,
+    };
+    defer tree.deinit(alloc);
+    var blob_id: ?git.ID = null;
+    for (tree.entries) |e| {
+        if (std.mem.eql(u8, e.name, "hello.txt")) blob_id = e.value;
+    }
+    const id = blob_id.?;
+
+    const env = try testEnv(io, tmp.dir);
+    defer env.deinit();
+    var cache = try wantfs.GitImporter.Cache.init(env);
+    defer cache.deinit();
+
+    // A miss before the import.
+    try std.testing.expect((try cache.lookup(alloc, id)) == null);
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const imp = wantfs.GitImporter.init(repo, &cache, mem.rw().wo());
+    _ = try imp.importCommit(io, alloc, head);
+
+    // The import populated the cache under the blob ID, with extents that read
+    // back as the original contents.
+    const exts = (try cache.lookup(alloc, id)).?;
+    defer alloc.free(exts);
+    try std.testing.expectEqual(@as(usize, 1), exts.len);
+    const buf = try alloc.alloc(u8, exts[0].len);
+    defer alloc.free(buf);
+    const n = try mem.ro().get(io, exts[0].ref.cid, buf);
+    try std.testing.expectEqualStrings("hello from git\n", buf[0..n]);
 }

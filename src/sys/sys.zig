@@ -28,6 +28,10 @@ pub const System = struct {
     /// named LMDB database (a second table) in the same environment as the
     /// executor cache, so imported file extents survive across sessions.
     import_cache: wantfs.Importer.Cache,
+    /// git_import_cache is the shared, persistent git blob cache. It lives in
+    /// its own named LMDB database in the same environment, keyed by Git
+    /// object ID, so imported blob extents survive across sessions.
+    git_import_cache: wantfs.GitImporter.Cache,
 
     root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
@@ -59,9 +63,10 @@ pub const System = struct {
         try state_dir.createDirPath(io, "exec");
         const exec_dir = try state_dir.openDir(io, "exec", .{});
 
-        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 2 });
+        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 3 });
         const executor = try exec.Executor.init(io, lmdb_env, exec_dir);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
+        const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         var self = System{
             .execs = executor,
             .alloc = allocator,
@@ -70,6 +75,7 @@ pub const System = struct {
             .fsstore = fsstore,
             .lmdb_env = lmdb_env,
             .import_cache = import_cache,
+            .git_import_cache = git_import_cache,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
@@ -108,6 +114,7 @@ pub const System = struct {
         }
         self.ports.deinit();
         self.import_cache.deinit();
+        self.git_import_cache.deinit();
         self.execs.deinit(self.io);
         self.fsstore.deinit(self.io);
         self.alloc.destroy(self.fsstore);
@@ -135,11 +142,12 @@ pub const System = struct {
     }
 
     // gitImporter builds a GitImporter for the repository rooted at `dir`,
-    // sharing the system's blob store. `dir` must contain `.git`; the caller
-    // must keep the handle open for as long as the returned importer is used.
+    // sharing the system's persistent git blob cache and blob store. `dir` must
+    // contain `.git`; the caller must keep the handle open for as long as the
+    // returned importer is used.
     pub fn gitImporter(self: *System, dir: std.Io.Dir) !wantfs.GitImporter {
         const repo = try git.Repo.init(dir, self.io);
-        return wantfs.GitImporter.init(repo, self.fsstore.rw().wo());
+        return wantfs.GitImporter.init(repo, &self.git_import_cache, self.fsstore.rw().wo());
     }
 
     // spawn spawns a root job and immediately returns it.

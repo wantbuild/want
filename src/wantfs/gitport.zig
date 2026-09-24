@@ -1,7 +1,19 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const git = @import("git");
 const wantfs = @import("./wantfs.zig");
 const stores = @import("stores");
+
+// The persistent git blob cache needs LMDB, which is only available on hosted
+// targets: wasm builds pull in wantfs for its pure filesystem paths and cannot
+// link the LMDB C library. On wasm the git importer is never analyzed, so the C
+// sources are not compiled.
+const lmdb = if (builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64)
+    struct {}
+else
+    @import("lmdb");
+
+const Extent = wantfs.Extent;
 
 /// max_in_flight bounds how many blobs are fetched and posted concurrently.
 /// Packed-object fetches are `git cat-file` subprocesses, so a small window
@@ -26,11 +38,132 @@ const max_in_flight = 8;
 /// byte order wantfs requires. The imports therefore buffer entries in an
 /// `UnorderedWriter`, which restores strict key order on flush.
 pub const Importer = struct {
+    /// Cache is the persistent blob cache, backed by a named LMDB database (a
+    /// separate table in the runtime LMDB environment from the executor cache
+    /// and the filesystem importer cache). It maps a Git object ID to the
+    /// extents of a blob's contents as previously imported into a store. Blobs
+    /// are content-addressed and immutable, so the ID alone identifies the
+    /// contents and a cached entry never goes stale; only blobs are cached,
+    /// never trees or commits.
+    ///
+    /// Construct one over the runtime environment and hand it to `init`; the
+    /// environment is owned by the caller and must outlive the cache. The cache
+    /// is only as valid as the store the extents refer to: cached extents
+    /// reference blobs in that store, so a caller that drops the store must
+    /// clear the cache too.
+    pub const Cache = struct {
+        env: lmdb.Environment,
+        dbi: lmdb.Database.DBI,
+        /// lock serializes writes: LMDB permits only one writer at a time.
+        lock: std.Io.Mutex = .init,
+
+        /// database is the name of the named LMDB table holding git blob
+        /// entries. Opening it requires the environment to allow databases.
+        pub const database = "git_importer";
+
+        /// header_len is the fixed size of a cached value's header: the extent
+        /// count (u32).
+        const header_len = @sizeOf(u32);
+
+        /// extent_len is the serialized size of one extent: its content id
+        /// (u256) followed by its byte length (u32).
+        const extent_len = @sizeOf(u256) + @sizeOf(u32);
+
+        /// init opens (creating if necessary) the git importer's named
+        /// database in `env`. The handle is committed into the shared
+        /// environment so later transactions can reuse it directly.
+        pub fn init(env: lmdb.Environment) !Cache {
+            const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
+            errdefer txn.abort();
+            const db = try txn.database(database, .{ .create = true });
+            try txn.commit();
+            return .{ .env = env, .dbi = db.dbi };
+        }
+
+        /// deinit releases the cache. The LMDB environment is caller-owned and
+        /// is not closed here.
+        pub fn deinit(self: *Cache) void {
+            _ = self;
+        }
+
+        /// lookup returns the extents cached for the blob `id`, copying them
+        /// into `alloc`. It returns null on a miss.
+        pub fn lookup(self: *Cache, alloc: std.mem.Allocator, id: git.ID) !?[]const Extent {
+            var key_buf: [git.MAX_HEX_LEN]u8 = undefined;
+            const key = idBytes(id, &key_buf);
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+            defer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+            const raw = (try db.get(key)) orelse return null;
+            return try decode(alloc, raw);
+        }
+
+        /// put records `extents` for the blob `id`. Writes are serialized
+        /// because LMDB allows only one write transaction at a time.
+        pub fn put(self: *Cache, io: std.Io, id: git.ID, extents: []const Extent) !void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+
+            var key_buf: [git.MAX_HEX_LEN]u8 = undefined;
+            const key = idBytes(id, &key_buf);
+
+            const total = header_len + extents.len * extent_len;
+            const buf = try std.heap.page_allocator.alloc(u8, total);
+            defer std.heap.page_allocator.free(buf);
+            const value = encode(buf, extents);
+
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+            errdefer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+            try db.set(key, value);
+            try txn.commit();
+        }
+
+        /// decode validates `raw` and copies its extents into `alloc`.
+        fn decode(alloc: std.mem.Allocator, raw: []const u8) ![]const Extent {
+            if (raw.len < header_len) return error.InvalidGitImportCacheValue;
+            const count = std.mem.readInt(u32, raw[0..@sizeOf(u32)], .little);
+
+            const expected = header_len + @as(usize, count) * extent_len;
+            if (raw.len != expected) return error.InvalidGitImportCacheValue;
+
+            const exts = try alloc.alloc(Extent, count);
+            var off: usize = header_len;
+            for (exts) |*ext| {
+                const cid: u256 = @bitCast(raw[off..][0..@sizeOf(u256)].*);
+                const len = std.mem.readInt(u32, raw[off + @sizeOf(u256) ..][0..@sizeOf(u32)], .little);
+                ext.* = .{ .ref = .{ .cid = cid }, .len = len };
+                off += extent_len;
+            }
+            return exts;
+        }
+
+        /// encode writes the extents of an entry into `buf`, which must be at
+        /// least `header_len + extents.len * extent_len` long, and returns the
+        /// used slice.
+        fn encode(buf: []u8, extents: []const Extent) []const u8 {
+            std.debug.assert(buf.len >= header_len + extents.len * extent_len);
+            std.mem.writeInt(u32, buf[0..@sizeOf(u32)], @intCast(extents.len), .little);
+
+            var off: usize = header_len;
+            for (extents) |ext| {
+                const cid: [@sizeOf(u256)]u8 = @bitCast(ext.ref.cid);
+                @memcpy(buf[off..][0..@sizeOf(u256)], &cid);
+                std.mem.writeInt(u32, buf[off + @sizeOf(u256) ..][0..@sizeOf(u32)], ext.len, .little);
+                off += extent_len;
+            }
+            return buf[0 .. header_len + extents.len * extent_len];
+        }
+    };
+
     repo: git.Repo,
     dst: stores.WO,
+    /// cache is the persistent per-blob extent cache, or null for an import
+    /// that has no environment to persist into.
+    cache: ?*Cache,
 
-    pub fn init(r: git.Repo, dst: stores.WO) Importer {
-        return .{ .repo = r, .dst = dst };
+    pub fn init(r: git.Repo, cache: ?*Cache, dst: stores.WO) Importer {
+        return .{ .repo = r, .dst = dst, .cache = cache };
     }
 
     /// importCommit imports the tree of `commit_id` as a wantfs.Root rooted at
@@ -90,6 +223,7 @@ pub const Importer = struct {
                 0o100000, 0o120000 => try window.submit(.{
                     .repo = self.repo,
                     .io = io,
+                    .cache = self.cache,
                     .w = w,
                     .path = path,
                     .mode = entry.mode,
@@ -125,16 +259,28 @@ pub const Importer = struct {
 const BlobCtx = struct {
     repo: git.Repo,
     io: std.Io,
+    /// cache is the persistent blob cache, or null for a one-shot import.
+    cache: ?*Importer.Cache,
     w: *wantfs.UnorderedWriter,
     path: []const u8,
     mode: u32,
     id: git.ID,
 };
 
-/// importBlob fetches one blob and writes it as a file. It runs on a worker
-/// task: object bytes are transient page-allocated memory, and the writer/store
-/// locks make the shared writes safe.
+/// importBlob fetches one blob and writes it as a file, reusing the cached
+/// extents of a previously imported blob when present. It runs on a worker
+/// task: object bytes are transient page-allocated memory, and the
+/// writer/store locks make the shared writes safe.
 fn importBlob(ctx: BlobCtx) anyerror!void {
+    // Git blobs are content-addressed, so a cached entry never goes stale;
+    // reuse its extents without fetching the object at all.
+    if (ctx.cache) |cache| {
+        if (try cache.lookup(std.heap.page_allocator, ctx.id)) |extents| {
+            defer std.heap.page_allocator.free(extents);
+            return pushExtents(ctx.io, ctx.w, ctx.path, ctx.mode, extents);
+        }
+    }
+
     const a = std.heap.page_allocator;
     const obj = try ctx.repo.getObject(ctx.io, a, ctx.id);
     const data = switch (obj) {
@@ -142,9 +288,56 @@ fn importBlob(ctx: BlobCtx) anyerror!void {
         else => return error.ExpectedBlob,
     };
     defer a.free(data);
+
+    // Post the blob in MAX_BLOB_SIZE chunks, collecting its extents so they can
+    // be buffered and, when caching, recorded under the blob's object ID.
     // Symlinks (0o120000) are stored as regular files whose contents are the
     // link target, matching wantfs's materialize/import representation.
-    try ctx.w.putFile(ctx.io, ctx.path, ctx.mode, data);
+    var extents: std.ArrayList(Extent) = .empty;
+    defer extents.deinit(a);
+
+    var offset: usize = 0;
+    while (offset < data.len) {
+        const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
+        const cid = try wantfs.postBytes(ctx.io, ctx.w.dst, data[offset .. offset + n]);
+        try extents.append(a, .{ .ref = .{ .cid = cid }, .len = @intCast(n) });
+        offset += n;
+    }
+
+    try pushExtents(ctx.io, ctx.w, ctx.path, ctx.mode, extents.items);
+    if (ctx.cache) |cache| try cache.put(ctx.io, ctx.id, extents.items);
+}
+
+/// pushExtents writes the file at `path` with `mode`, buffering its info entry
+/// and one entry per extent. The path is borrowed; see
+/// UnorderedWriter.push.
+fn pushExtents(io: std.Io, w: *wantfs.UnorderedWriter, path: []const u8, mode: u32, extents: []const Extent) !void {
+    try w.startFile(io, path, mode);
+
+    var end_at: u64 = 0;
+    for (extents) |ext| {
+        end_at += ext.len;
+        try w.push(io, .{
+            .key = .{ .path = path, .end_at = end_at },
+            .value = .{ .extent = ext },
+        });
+    }
+}
+
+/// idBytes encodes a Git object ID as its raw big-endian bytes into `buf` and
+/// returns the used slice. A sha1 ID is 20 bytes, a sha256 ID 32; the length
+/// identifies the algorithm, so no tag is needed.
+fn idBytes(id: git.ID, buf: *[git.MAX_HEX_LEN]u8) []const u8 {
+    return switch (id) {
+        .sha1 => |v| blk: {
+            std.mem.writeInt(u160, buf[0..20], v, .big);
+            break :blk buf[0..20];
+        },
+        .sha256 => |v| blk: {
+            std.mem.writeInt(u256, buf[0..32], v, .big);
+            break :blk buf[0..32];
+        },
+    };
 }
 
 /// Window bounds the number of in-flight blob imports. A fixed ring of futures
