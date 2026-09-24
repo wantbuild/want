@@ -1657,6 +1657,27 @@ test "concat with an empty list does not shift the elements" {
     try expectValue(&r, result, myc.List(u32), want);
 }
 
+test "concat of lists whose elements carry refs syncs without a changed CID" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Concatenating two List[String] values must key the concatenated data
+    // blob by the element type's Run descriptor. LIST_CONCAT used to fall back
+    // to an Opaque element type for the key, so syncing the result as
+    // List[String] recomputed a different CID (CIDChanged).
+    const proc_value = try r.compileSymbol(".f = \\() (#List String) {(#concat ((#List String) [\"ab\"]) ((#List String) [\"cd\"]))}\n", "f");
+
+    const InputT = myc.Product(&.{});
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+    const want_items = [_]myc.String{
+        try myc.String.init(r.io(), r.wo(), "ab"),
+        try myc.String.init(r.io(), r.wo(), "cd"),
+    };
+    const want = try myc.List(myc.String).initPacked(r.io(), std.testing.allocator, r.wo(), want_items[0..]);
+    try expectValue(&r, result, myc.List(myc.String), want);
+}
+
 test "type application builds a product value from field literals" {
     var r = Runner.init();
     defer r.deinit();

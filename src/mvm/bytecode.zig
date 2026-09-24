@@ -468,11 +468,17 @@ pub fn compile(
                 }
                 if (inst.op == .LIST_CONCAT) {
                     // The data blob holds the inner lists' elements: its salt
-                    // keys off the innermost element type. Fall back to Opaque
-                    // when the operand's type does not expose a list element.
+                    // keys off the innermost element type. The raw operand
+                    // node's analyze type is used (not the aliased one): the
+                    // operand is a CRAFT whose value aliases to the packed
+                    // composite, while the craft's analyze type names the
+                    // Array[List[T], 2] whose element exposes T. Fall back to
+                    // Opaque only when the operand's type does not expose a
+                    // list element.
                     inst_out.aux_type = type_checker.anyType(.{ .opaque_ = .{} }) catch null;
-                    if (types[a0] == .array) {
-                        if (type_checker.heapType(types[a0].array.elem)) |m| {
+                    const operand_ty = types[ui - 1 - inst.arg0];
+                    if (operand_ty == .array) {
+                        if (type_checker.heapType(operand_ty.array.elem)) |m| {
                             var lmt = m;
                             defer lmt.deinit();
                             switch (lmt.x) {
