@@ -76,14 +76,11 @@ pub const Snapshot = struct {
         var w = wantfs.Writer.init(tmp, blobs.wo());
         defer w.deinit();
 
-        var byte_count: u32 = 0;
         var it = try src.map.iterator();
         defer it.deinit();
         while (try it.next()) |kv| {
             try w.push(io, .{ .key = kv.key, .value = kv.value });
-            byte_count +%= @intCast(kv.key.path.len);
         }
-        w.byte_count = byte_count;
 
         const segment = try w.flush(io);
         return Snapshot.create(alloc, segment, blobs.ro());

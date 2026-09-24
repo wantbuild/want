@@ -4,6 +4,7 @@ const git = @import("git");
 const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
 const want = @import("want");
+const wantfs = @import("wantfs");
 
 const exec_linux = sys.exec.linux;
 
@@ -145,6 +146,12 @@ pub fn main(init: std.process.Init) !void {
     };
     std.posix.sigaction(std.posix.SIG.INT, &sig_act, null);
     std.posix.sigaction(std.posix.SIG.TERM, &sig_act, null);
+
+    if (std.mem.eql(u8, command, "build-git")) {
+        const ref = if (args.len > 2) args[2] else "HEAD";
+        try buildGit(io, alloc, dir, &system, ref);
+        return;
+    }
 
     if (std.mem.eql(u8, command, "build")) {
         // spawnBuild reports "not a module" errors (with compile diagnostics)
@@ -330,6 +337,38 @@ fn execCommand(io: std.Io, alloc: std.mem.Allocator, bsys: *sys.System, args: []
     _ = try job.await();
 }
 
+/// buildGit is the `build-git` command: it resolves `ref` (the optional
+/// argument, defaulting to HEAD) in the current repository and imports that
+/// commit's tree into the system store via the wantfs GitImporter. The resolved
+/// object ID and a summary of the imported tree are logged.
+fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !void {
+    const repo = git.Repo.init(dir, io) catch |err| {
+        if (err == error.NotAGitRepository) {
+            std.log.err("build-git: current directory is not a git repository", .{});
+            std.process.exit(1);
+        }
+        return err;
+    };
+
+    const commit_id = repo.resolve(io, alloc, ref) catch |err| {
+        if (err == error.UnknownRevision) {
+            std.log.err("build-git: unknown revision '{s}'", .{ref});
+            std.process.exit(1);
+        }
+        return err;
+    };
+
+    var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
+    const hex = commit_id.hex(&hex_buf);
+    std.log.info("build-git: importing {s}...", .{hex});
+    const gitimp = wantfs.GitImporter.init(repo, system.fsstore.rw().wo());
+    const root = try gitimp.importCommit(io, alloc, commit_id);
+    std.log.info("build-git: imported {d} entries, {d} bytes", .{ root.item_count, root.byte_count });
+
+    // TODO: call want.build here.
+    // need to refactor WorkTree out of sys and expose importers from sys.System
+}
+
 fn printHelp(io: std.Io, program_name: []const u8) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_file_writer: std.Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
@@ -345,6 +384,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
+    try stdout_writer.writeAll("  build-git [ref]  build's a WANT module loaded from Git (default ref: HEAD)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.flush();
 }
@@ -363,7 +403,6 @@ pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTre
         "XDG_SESSION_TYPE=wayland",
         "TERM=xterm-256color",
     };
-    const wantfs = @import("wantfs");
     const initBin = try wantfs.importPath(io, bsys.alloc, s.wo(), program_path);
     var mounts = [_]exec_linux.CSpawnTask.Mount{
         .{ .dst = "/proc", .src = .procfs },

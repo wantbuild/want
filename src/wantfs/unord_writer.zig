@@ -18,14 +18,9 @@ const Map = ordered.BTreeMap(wantfs.Key, wantfs.Value, wantfs.Key.compare, 8);
 allocator: std.mem.Allocator,
 dst: stores.WO,
 map: Map,
-// Every buffered key's path, duped into self.allocator. The btree's keys
-// point into these allocations; the list is their single owner.
-paths: std.ArrayList([]const u8) = .empty,
-// The file receiving appendData: the most recently started file's owned path
-// (aliases an entry in paths) and its cumulative end_at.
-cur_path: ?[]const u8 = null,
-cur_end_at: u64 = 0,
-byte_count: u64 = 0,
+/// lock guards `map`, which may be pushed to from several tasks (e.g. parallel
+/// import futures) while a single flush reads it.
+lock: std.Io.Mutex = .init,
 
 pub fn init(allocator: std.mem.Allocator, dst: stores.WO) This {
     return .{ .allocator = allocator, .dst = dst, .map = Map.init(allocator) };
@@ -33,15 +28,17 @@ pub fn init(allocator: std.mem.Allocator, dst: stores.WO) This {
 
 pub fn deinit(self: *This) void {
     self.map.deinit();
-    for (self.paths.items) |p| self.allocator.free(p);
-    self.paths.deinit(self.allocator);
     self.* = undefined;
 }
 
-/// push buffers an entry; the path is duped into self.allocator. Extent data
-/// must already be posted to the store, and keys must be unique.
+/// push buffers an entry. Extent data must already be posted to the store, and
+/// keys must be unique.
+///
+/// The entry's path is **borrowed**: unlike `wantfs.Writer`, which only needs a
+/// path for the duration of the call, `UnorderedWriter` stores it in the btree
+/// and reads it again in `flush`. The caller must keep every pushed path valid
+/// until `flush` returns.
 pub fn push(self: *This, io: std.Io, ent: Entry) !void {
-    if (self.map.contains(ent.key)) return error.DuplicateKey;
     switch (ent.value) {
         .extent => |ext| {
             const exists = try self.dst.existsUnit(io, ext.ref.cid);
@@ -50,68 +47,54 @@ pub fn push(self: *This, io: std.Io, ent: Entry) !void {
         else => {},
     }
 
-    const owned_path = try self.allocator.dupe(u8, ent.key.path);
-    errdefer self.allocator.free(owned_path);
-    try self.paths.append(self.allocator, owned_path);
-    var key = ent.key;
-    key.path = owned_path;
-    self.map.put(key, ent.value) catch |err| {
-        _ = self.paths.pop();
-        return err;
-    };
+    self.lock.lockUncancelable(io);
+    defer self.lock.unlock(io);
+    if (self.map.contains(ent.key)) return error.DuplicateKey;
+    try self.map.put(ent.key, ent.value);
 }
 
-/// putFile appends a regular file at `path`, posting `data` as extents.
+/// putFile appends a regular file at `path`, posting `data` as extents. Posting
+/// (the expensive part) happens outside the lock; only the map insertions are
+/// serialized. The path is borrowed; see `push`.
 pub fn putFile(self: *This, io: std.Io, path: []const u8, mode: u32, data: []const u8) !void {
     try self.startFile(io, path, mode);
-    try self.appendData(io, data);
-}
 
-/// startFile begins a new file at `path`, posting its info entry. The path
-/// is duplicated and owned by the writer until deinit or flush. Files may be
-/// started in any order; ordering is restored at flush.
-pub fn startFile(self: *This, io: std.Io, path: []const u8, mode: u32) !void {
-    try self.push(io, .{
-        .key = .{ .path = path, .end_at = 0 },
-        .value = .{ .info = .{ .mode = mode } },
-    });
-    self.cur_path = self.paths.items[self.paths.items.len - 1];
-    self.cur_end_at = 0;
-}
-
-/// appendData posts `data` as one or more extents of the most recently
-/// started file.
-pub fn appendData(self: *This, io: std.Io, data: []const u8) !void {
-    if (data.len == 0) return;
-    const path = self.cur_path orelse return error.AppendWithoutFile;
-    var end_at = self.cur_end_at;
+    var end_at: u64 = 0;
     var offset: usize = 0;
     while (offset < data.len) {
         const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
         const cid = try wantfs.postBytes(io, self.dst, data[offset .. offset + n]);
         end_at += n;
-        self.byte_count += n;
         try self.push(io, .{
             .key = .{ .path = path, .end_at = end_at },
             .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },
         });
         offset += n;
     }
-    self.cur_end_at = end_at;
+}
+
+/// startFile begins a new file at `path`, posting its info entry. The path is
+/// borrowed; see `push`.
+pub fn startFile(self: *This, io: std.Io, path: []const u8, mode: u32) !void {
+    try self.push(io, .{
+        .key = .{ .path = path, .end_at = 0 },
+        .value = .{ .info = .{ .mode = mode } },
+    });
 }
 
 /// flush encodes the buffered entries in strictly increasing key order and
 /// produces a Segment referencing them.
 pub fn flush(self: *This, io: std.Io) !Segment {
+    self.lock.lockUncancelable(io);
+    defer self.lock.unlock(io);
+
     var w = wantfs.Writer.init(self.allocator, self.dst);
     defer w.deinit();
     var it = try self.map.iterator();
     defer it.deinit();
+    // Writer.push accumulates byte_count from every extent.
     while (try it.next()) |kv| {
         try w.push(io, .{ .key = kv.key, .value = kv.value });
     }
-    // Writer only accumulates byte_count in appendData; extents pushed
-    // directly bypass it, so carry our count over.
-    w.byte_count = self.byte_count;
     return try w.flush(io);
 }

@@ -14,7 +14,7 @@ const stores = @import("stores.zig");
 // The fast layer is duck-typed: it must expose
 //   get(io, cid, buf) !u32
 //   exists(io, cids) !bool
-//   put(cid, data) !void
+//   put(io, cid, data) !void
 // and, when used through a delete-supporting view,
 //   delete(io, cids) !void
 pub fn Cached(comptime Slow: type, comptime Fast: type) type {
@@ -46,7 +46,7 @@ pub fn Cached(comptime Slow: type, comptime Fast: type) type {
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
             if (n > 0) {
-                try self.fast.put(cid, buf[0..@intCast(n)]);
+                try self.fast.put(io, cid, buf[0..@intCast(n)]);
             }
             return n;
         }
@@ -202,7 +202,7 @@ test "fast put stores a blob at an arbitrary CID without hash validation" {
 
     // put trusts the caller's CID: the blob lands there even though it does
     // not match the keyed hash of its contents.
-    try fast.put(0xDEAD, "hello");
+    try fast.put(std.testing.io, 0xDEAD, "hello");
     var cids = [_]stores.CID{0xDEAD};
     try std.testing.expect(try fast.exists(std.testing.io, &cids));
 

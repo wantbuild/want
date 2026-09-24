@@ -2,6 +2,7 @@ const std = @import("std");
 const stores = @import("stores");
 const wantfs = @import("wantfs.zig");
 const zmyc = @import("zigcelium");
+const myc = @import("mycelium");
 
 const Entry = wantfs.Entry;
 const Segment = wantfs.Segment;
@@ -63,6 +64,10 @@ pub fn push(self: *This, io: std.Io, ent: Entry) !void {
         .extent => |ext| {
             const exists = try self.dst.existsUnit(io, ext.ref.cid);
             if (!exists) return error.ExtentRefIntegrity;
+            // byte_count is the total number of file-content bytes in the
+            // segment; every extent is added exactly once, whether it is
+            // pushed directly or via appendData.
+            self.byte_count += ext.len;
         },
         else => {},
     }
@@ -121,6 +126,32 @@ pub fn startFile(self: *This, io: std.Io, path: []const u8, mode: u32) !void {
     });
 }
 
+/// PostRet is returned by postData
+pub const PostRet = struct {
+    ext_count: usize,
+    byte_count: u64,
+};
+
+// postData is safe to call concurrently, but it has no effect on the writer state.
+// It writes to the store and returns an extent.
+// this can be used with push for concurrent uploads.
+pub fn postData(self: *@This(), io: std.Io, data: []const u8, exts: []wantfs.Extent) !PostRet {
+    var offset: usize = 0;
+    var ext_count = 0;
+    while (offset < data.len) {
+        if (ext_count >= exts.len) return error.ShortExtentOutputBuffer;
+        const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
+        const ext = try myc.String.init(io, self.dst, data[offset .. offset + n]);
+        exts[ext_count] = ext;
+        ext_count += 1;
+        offset += n;
+    }
+    return .{
+        .byte_count = @intCast(offset),
+        .ext_count = ext_count,
+    };
+}
+
 /// appendData posts `data` as one or more extents of the most recent file.
 pub fn appendData(self: *@This(), io: std.Io, data: []const u8) !void {
     if (data.len == 0) return;
@@ -131,7 +162,6 @@ pub fn appendData(self: *@This(), io: std.Io, data: []const u8) !void {
         const n = @min(data.len - offset, stores.MAX_BLOB_SIZE);
         const cid = try wantfs.postBytes(io, self.dst, data[offset .. offset + n]);
         end_at += n;
-        self.byte_count += n;
         try self.push(io, .{
             .key = .{ .path = self.prev_buf[0..self.prev_len], .end_at = end_at },
             .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(n) } },

@@ -405,6 +405,12 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     var w = wantfs.UnorderedWriter.init(jc.allocator, jc.store.wo());
     defer w.deinit();
 
+    // UnorderedWriter borrows paths until flush, but the tar iterator reuses
+    // its name buffer, so each name is copied into an arena that outlives the
+    // flush.
+    var names = std.heap.ArenaAllocator.init(jc.allocator);
+    defer names.deinit();
+
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     var it = std.tar.Iterator.init(&tar_reader, .{
@@ -413,6 +419,7 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     });
 
     while (try it.next()) |file| {
+        const name = try names.allocator().dupe(u8, file.name);
         switch (file.kind) {
             .file => {
                 var fbuf = std.Io.Writer.Allocating.init(jc.allocator);
@@ -420,9 +427,9 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
                 try it.streamRemaining(file, &fbuf.writer);
                 const data = try fbuf.toOwnedSlice();
                 defer jc.allocator.free(data);
-                try w.putFile(jc.io, file.name, file.mode, data);
+                try w.putFile(jc.io, name, file.mode, data);
             },
-            .directory => try w.startFile(jc.io, file.name, file.mode),
+            .directory => try w.startFile(jc.io, name, file.mode),
             .sym_link => {},
         }
     }
@@ -446,9 +453,15 @@ fn extractZip(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     var w = wantfs.UnorderedWriter.init(jc.allocator, jc.store.wo());
     defer w.deinit();
 
+    // UnorderedWriter borrows paths until flush, but extractZipEntry reads each
+    // name into a reused buffer, so names are copied into an arena that
+    // outlives the flush.
+    var names = std.heap.ArenaAllocator.init(jc.allocator);
+    defer names.deinit();
+
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     while (try it.next()) |entry| {
-        try extractZipEntry(jc, &fr, &w, entry, &name_buf);
+        try extractZipEntry(jc, &fr, &w, names.allocator(), entry, &name_buf);
     }
     return w.flush(jc.io);
 }
@@ -457,6 +470,7 @@ fn extractZipEntry(
     jc: *sys.JobCtx,
     fr: *std.Io.File.Reader,
     w: *wantfs.UnorderedWriter,
+    names: std.mem.Allocator,
     entry: std.zip.Iterator.Entry,
     name_buf: []u8,
 ) !void {
@@ -469,6 +483,9 @@ fn extractZipEntry(
     try fr.seekTo(entry.header_zip_offset + @sizeOf(std.zip.CentralDirectoryFileHeader));
     const filename = name_buf[0..entry.filename_len];
     try fr.interface.readSliceAll(filename);
+    // The name buffer is reused for the next entry, so copy the path into the
+    // caller's arena before handing it to the writer.
+    const path = try names.dupe(u8, filename);
 
     const local_data_offset = blk: {
         try fr.seekTo(entry.file_offset);
@@ -480,10 +497,10 @@ fn extractZipEntry(
     const data_offset = entry.file_offset + @sizeOf(std.zip.LocalFileHeader) + local_data_offset;
     try fr.seekTo(data_offset);
 
-    if (filename.len > 0 and filename[filename.len - 1] == '/') {
+    if (path.len > 0 and path[path.len - 1] == '/') {
         // Directory entries have no content. The trailing slash is preserved
         // so directory paths keep the archive's sorted byte order.
-        try w.startFile(jc.io, filename, 0o040755);
+        try w.startFile(jc.io, path, 0o040755);
         return;
     }
 
@@ -500,7 +517,7 @@ fn extractZipEntry(
     }
     const data = try sink.toOwnedSlice();
     defer jc.allocator.free(data);
-    try w.putFile(jc.io, filename, 0o100644, data);
+    try w.putFile(jc.io, path, 0o100644, data);
 }
 
 // downloadMatching downloads from `urls` in order until one of them matches

@@ -5,6 +5,9 @@ const stores = @import("stores.zig");
 pub const Mem = struct {
     blobs: std.AutoHashMap(stores.CID, []u8),
     allocator: std.mem.Allocator,
+    /// lock guards `blobs`. Mem may be posted to and read from concurrently
+    /// (e.g. parallel import tasks), and AutoHashMap is not thread-safe.
+    lock: std.Io.Mutex = .init,
 
     pub fn init(allocator: std.mem.Allocator) Mem {
         return .{
@@ -61,9 +64,11 @@ pub const Mem = struct {
     }
 
     pub fn get(self: *Mem, io: std.Io, cid: stores.CID, buf: []u8) anyerror!u32 {
-        _ = io;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
         if (self.blobs.get(cid)) |blob| {
             const n = @min(buf.len, blob.len);
+            // Copy under the lock: a concurrent delete frees the blob's bytes.
             @memcpy(buf[0..n], blob[0..n]);
             return @intCast(n);
         }
@@ -73,7 +78,9 @@ pub const Mem = struct {
     /// put stores `data` under `cid` as-is, without hashing. It exists for
     /// the read-through cache's fast layer, which warms blobs read from the
     /// slow layer at their existing CIDs; the CID is trusted, not derived.
-    pub fn put(self: *Mem, cid: stores.CID, data: []const u8) !void {
+    pub fn put(self: *Mem, io: std.Io, cid: stores.CID, data: []const u8) !void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
         const gop = try self.blobs.getOrPut(cid);
         if (!gop.found_existing) {
             gop.value_ptr.* = try self.allocator.dupe(u8, data);
@@ -81,7 +88,8 @@ pub const Mem = struct {
     }
 
     pub fn exists(self: *Mem, io: std.Io, cids: []const stores.CID) anyerror!bool {
-        _ = io;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
         for (cids) |cid| {
             if (!self.blobs.contains(cid)) return false;
         }
@@ -89,7 +97,8 @@ pub const Mem = struct {
     }
 
     pub fn delete(self: *Mem, io: std.Io, cids: []const stores.CID) anyerror!void {
-        _ = io;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
         for (cids) |cid| {
             if (self.blobs.fetchRemove(cid)) |kv| {
                 self.allocator.free(kv.value);
@@ -103,10 +112,10 @@ pub const Mem = struct {
     }
 
     fn postFn(ptr: *anyopaque, io: std.Io, key: stores.CID, data: []const u8) anyerror!stores.CID {
-        _ = io;
         const self: *Mem = @ptrCast(@alignCast(ptr));
+        // Hash outside the lock so parallel posts don't serialize on it.
         const cid = stores.hash(key, data);
-        try self.put(cid, data);
+        try self.put(io, cid, data);
         return cid;
     }
 

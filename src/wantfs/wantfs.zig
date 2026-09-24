@@ -4,6 +4,9 @@ const stores = @import("stores");
 const zmyc = @import("zigcelium");
 const Span = @import("span.zig").Span;
 
+const gitport = @import("gitport.zig");
+pub const GitImporter = gitport.Importer;
+
 // MAX_PATH_LEN
 pub const MAX_PATH_LEN = 4096;
 

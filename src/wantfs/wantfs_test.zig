@@ -4,6 +4,7 @@ const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const stores = @import("stores");
 const lmdb = @import("lmdb");
+const git = @import("git");
 
 test "fs entries roundtrip through wire format" {
     const allocator = std.testing.allocator;
@@ -308,4 +309,91 @@ test "import cache persists entries across environments" {
         try std.testing.expectEqual(@as(u256, 0xabad1dea), got[0].ref.cid);
         try std.testing.expectEqual(@as(u32, 128), got[0].len);
     }
+}
+
+/// runProcess runs `argv` with `dir` as the working directory and fails the
+/// test if the process exits non-zero.
+fn runProcess(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, argv: []const []const u8) !void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try std.Io.Dir.realPath(dir, io, &buf);
+    const res = try std.process.run(alloc, io, .{ .argv = argv, .cwd = .{ .path = buf[0..len] } });
+    defer {
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("command failed ({s}):\n{s}\n", .{ argv[0], res.stderr });
+        return error.CommandFailed;
+    }
+}
+
+test "GitImporter imports a commit's tree as a root" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello from git\n" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/nested.txt", .data = "nested\n" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "add", "." });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+
+    const repo = try git.Repo.init(tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const imp = wantfs.GitImporter.init(repo, mem.rw().wo());
+    const root = try imp.importCommit(io, alloc, head);
+
+    // The imported root must be readable back through the same store.
+    const seg = try root.segment(io, mem.rw().wo());
+    const hello = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "hello.txt");
+    defer alloc.free(hello);
+    try std.testing.expectEqualStrings("hello from git\n", hello);
+
+    const nested = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "sub/nested.txt");
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("nested\n", nested);
+}
+
+test "GitImporter reads packed objects through the git fallback" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "packed.txt", .data = "packed away\n" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "add", "." });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+    // Move every object into a pack (and drop the loose copies) so the loose
+    // lookup misses and the `git cat-file` fallback is exercised.
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "repack", "-a", "-d" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "prune-packed" });
+
+    const repo = try git.Repo.init(tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const imp = wantfs.GitImporter.init(repo, mem.rw().wo());
+    const root = try imp.importCommit(io, alloc, head);
+
+    const seg = try root.segment(io, mem.rw().wo());
+    const data = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "packed.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("packed away\n", data);
 }

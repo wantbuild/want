@@ -1,0 +1,214 @@
+const std = @import("std");
+const git = @import("git");
+const wantfs = @import("./wantfs.zig");
+const stores = @import("stores");
+
+/// max_in_flight bounds how many blobs are fetched and posted concurrently.
+/// Packed-object fetches are `git cat-file` subprocesses, so a small window
+/// overlaps spawn latency without thrashing; measured faster than larger
+/// windows (16, 32, 64, 128) on a packed repository.
+const max_in_flight = 8;
+
+/// Importer imports Git objects into a wantfs store.
+///
+/// It walks a commit's tree recursively and encodes the result as a
+/// `wantfs.Root`: one info entry per directory and per file, followed by each
+/// file's extents. File contents and entry blobs are posted to `dst`, so the
+/// caller must keep that store alive for as long as the returned Root is used.
+///
+/// Blob contents are fetched and posted by a bounded pool of worker tasks; the
+/// directory info entries are recorded by the walk itself. Both write into one
+/// `UnorderedWriter`, whose lock serializes the btree and whose flush restores
+/// strict key order.
+///
+/// Git tree entries are ordered for Git's own comparison rule (subtrees sort
+/// as if their name ended in `/`), which does not always match the plain
+/// byte order wantfs requires. The imports therefore buffer entries in an
+/// `UnorderedWriter`, which restores strict key order on flush.
+pub const Importer = struct {
+    repo: git.Repo,
+    dst: stores.WO,
+
+    pub fn init(r: git.Repo, dst: stores.WO) Importer {
+        return .{ .repo = r, .dst = dst };
+    }
+
+    /// importCommit imports the tree of `commit_id` as a wantfs.Root rooted at
+    /// the empty path.
+    pub fn importCommit(self: Importer, io: std.Io, a: std.mem.Allocator, commit_id: git.ID) !wantfs.Root {
+        const commit = try self.getCommit(io, a, commit_id);
+
+        var w = wantfs.UnorderedWriter.init(a, self.dst);
+        defer w.deinit();
+
+        // UnorderedWriter borrows paths until flush, so path bytes are
+        // allocated from an arena that outlives the flush and is discarded
+        // with it.
+        var paths = std.heap.ArenaAllocator.init(a);
+        defer paths.deinit();
+
+        // The window owns the worker futures; deinit cancels and waits for any
+        // still in flight before freeing them.
+        var window = try Window.init(a, io, max_in_flight);
+        defer window.deinit(a);
+
+        // A wantfs.Root must begin at the empty path, but a Git tree names
+        // only its children. Record the commit's root directory explicitly so
+        // the imported segment starts at "".
+        try w.push(io, .{
+            .key = .{ .path = "", .end_at = 0 },
+            .value = .{ .info = .{ .mode = 0o040755 } },
+        });
+        try self.importTree(io, a, paths.allocator(), &w, &window, "", commit.tree);
+        try window.drainAll();
+
+        const seg = try w.flush(io);
+        return seg.asRoot();
+    }
+
+    /// importTree imports the tree `tree_id` as the directory `prefix` (empty
+    /// at the root). Directory entries are pushed directly; files are submitted
+    /// to `window`. Paths are allocated from `paths` and must outlive `w`'s
+    /// flush, because the writer borrows them.
+    fn importTree(self: Importer, io: std.Io, a: std.mem.Allocator, paths: std.mem.Allocator, w: *wantfs.UnorderedWriter, window: *Window, prefix: []const u8, tree_id: git.ID) !void {
+        const tree = try self.getTree(io, a, tree_id);
+        defer tree.deinit(a);
+
+        for (tree.entries) |entry| {
+            const path = try joinPath(paths, prefix, entry.name);
+
+            switch (entry.mode & 0o170000) {
+                0o040000 => {
+                    // A subtree. Git records no permissions for a directory,
+                    // so use the conventional 0755.
+                    try w.push(io, .{
+                        .key = .{ .path = path, .end_at = 0 },
+                        .value = .{ .info = .{ .mode = 0o040755 } },
+                    });
+                    try self.importTree(io, a, paths, w, window, path, entry.value);
+                },
+                0o100000, 0o120000 => try window.submit(.{
+                    .repo = self.repo,
+                    .io = io,
+                    .w = w,
+                    .path = path,
+                    .mode = entry.mode,
+                    .id = entry.value,
+                }),
+                else => return error.UnsupportedGitMode,
+            }
+        }
+    }
+
+    /// getCommit fetches and parses the commit object `id`.
+    fn getCommit(self: Importer, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Commit {
+        const obj = try self.repo.getObject(io, a, id);
+        return switch (obj) {
+            .commit => |commit| commit,
+            else => error.ExpectedCommit,
+        };
+    }
+
+    /// getTree fetches and parses the tree object `id`. The caller owns the
+    /// returned entries and frees them with `git.Tree.deinit`.
+    fn getTree(self: Importer, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Tree {
+        const obj = try self.repo.getObject(io, a, id);
+        return switch (obj) {
+            .tree => |tree| tree,
+            else => error.ExpectedTree,
+        };
+    }
+};
+
+/// BlobCtx is one file's import work for a window task. `path` is borrowed from
+/// the caller's path arena and outlives the task.
+const BlobCtx = struct {
+    repo: git.Repo,
+    io: std.Io,
+    w: *wantfs.UnorderedWriter,
+    path: []const u8,
+    mode: u32,
+    id: git.ID,
+};
+
+/// importBlob fetches one blob and writes it as a file. It runs on a worker
+/// task: object bytes are transient page-allocated memory, and the writer/store
+/// locks make the shared writes safe.
+fn importBlob(ctx: BlobCtx) anyerror!void {
+    const a = std.heap.page_allocator;
+    const obj = try ctx.repo.getObject(ctx.io, a, ctx.id);
+    const data = switch (obj) {
+        .blob => |data| data,
+        else => return error.ExpectedBlob,
+    };
+    defer a.free(data);
+    // Symlinks (0o120000) are stored as regular files whose contents are the
+    // link target, matching wantfs's materialize/import representation.
+    try ctx.w.putFile(ctx.io, ctx.path, ctx.mode, data);
+}
+
+/// Window bounds the number of in-flight blob imports. A fixed ring of futures
+/// is reused in submission order: submitting while full first awaits the oldest
+/// future, so at most `futures.len` tasks run at once.
+const Window = struct {
+    io: std.Io,
+    futures: []std.Io.Future(anyerror!void),
+    head: usize = 0,
+    len: usize = 0,
+
+    fn init(a: std.mem.Allocator, io: std.Io, cap: usize) !Window {
+        return .{ .io = io, .futures = try a.alloc(std.Io.Future(anyerror!void), cap) };
+    }
+
+    /// deinit cancels and waits for any in-flight futures, then frees the ring.
+    fn deinit(self: *Window, a: std.mem.Allocator) void {
+        self.cancelAll();
+        a.free(self.futures);
+        self.* = undefined;
+    }
+
+    /// submit launches `ctx`, first awaiting the oldest future when the window
+    /// is full.
+    fn submit(self: *Window, ctx: BlobCtx) !void {
+        if (self.len == self.futures.len) try self.drainOne();
+        self.futures[(self.head + self.len) % self.futures.len] = std.Io.async(self.io, importBlob, .{ctx});
+        self.len += 1;
+    }
+
+    /// drainOne awaits the oldest in-flight future and returns its error.
+    fn drainOne(self: *Window) anyerror!void {
+        const f = &self.futures[self.head];
+        self.head = (self.head + 1) % self.futures.len;
+        self.len -= 1;
+        return f.await(self.io);
+    }
+
+    /// drainAll awaits every in-flight future, returning the first error once
+    /// all have completed.
+    fn drainAll(self: *Window) !void {
+        var first: ?anyerror = null;
+        while (self.len > 0) {
+            self.drainOne() catch |err| {
+                if (first == null) first = err;
+            };
+        }
+        if (first) |err| return err;
+    }
+
+    /// cancelAll cancels and waits for any futures still in flight. A no-op
+    /// once the window is empty.
+    fn cancelAll(self: *Window) void {
+        while (self.len > 0) {
+            const f = &self.futures[self.head];
+            f.cancel(self.io) catch {};
+            self.head = (self.head + 1) % self.futures.len;
+            self.len -= 1;
+        }
+    }
+};
+
+/// joinPath joins a directory prefix (empty at the root) with an entry name.
+fn joinPath(a: std.mem.Allocator, prefix: []const u8, name: []const u8) ![]u8 {
+    if (prefix.len == 0) return a.dupe(u8, name);
+    return std.fs.path.join(a, &.{ prefix, name });
+}

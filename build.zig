@@ -247,14 +247,18 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // `git` is the git worktree discovery helper used by `cmd` and `ui`.
+    // `git` is the git worktree discovery helper used by `cmd`, `ui`, and
+    // `wantfs`.
     const git_mod = b.addModule("git", .{
-        .root_source_file = b.path("src/git.zig"),
+        .root_source_file = b.path("src/git/git.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
         },
     });
+    // wantfs's git importer consumes the git module; wire the import after the
+    // fact since wantfs is declared above.
+    wantfs_mod.addImport("git", git_mod);
 
     // `ui` is the interactive UI. It depends on `sys`, `want`, `git`, and
     // raylib. It is only referenced by `cmd`, keeping `sys` free of any UI

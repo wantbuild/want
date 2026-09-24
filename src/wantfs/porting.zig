@@ -514,9 +514,6 @@ pub const Importer = struct {
                 .value = .{ .extent = ext },
             });
         }
-        // The extents are pushed directly, bypassing appendData's byte_count
-        // accumulation, so carry the file's size over.
-        w.byte_count = stat.size;
         return w.flush(io);
     }
 

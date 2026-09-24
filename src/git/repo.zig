@@ -1,0 +1,228 @@
+const std = @import("std");
+const git = @import("git.zig");
+
+const flate = std.compress.flate;
+
+const Repo = @This();
+
+/// dir is the directory containing .git
+dir: std.Io.Dir,
+
+pub fn init(dir: std.Io.Dir, io: std.Io) !Repo {
+    _ = dir.statFile(io, ".git", .{}) catch return error.NotAGitRepository;
+    return .{ .dir = dir };
+}
+
+pub fn getFirstRemoteUrl(self: Repo, alloc: std.mem.Allocator, io: std.Io) !?[]const u8 {
+    _ = self;
+    const page_alloc = std.heap.page_allocator;
+
+    const argv_remote = &[_][]const u8{ "git", "remote" };
+    const res_remote = std.process.run(page_alloc, io, .{ .argv = argv_remote }) catch {
+        return null;
+    };
+    defer {
+        page_alloc.free(res_remote.stdout);
+        page_alloc.free(res_remote.stderr);
+    }
+
+    if (res_remote.term != .exited or res_remote.term.exited != 0) {
+        return null;
+    }
+
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, res_remote.stdout, " \n\r\t"), '\n');
+    const first_remote = lines.next() orelse return null;
+    const remote_name = std.mem.trim(u8, first_remote, " \n\r\t");
+
+    if (remote_name.len == 0) return null;
+
+    const argv_url = &[_][]const u8{ "git", "remote", "get-url", remote_name };
+    const res_url = std.process.run(page_alloc, io, .{ .argv = argv_url }) catch {
+        return null;
+    };
+    defer {
+        page_alloc.free(res_url.stdout);
+        page_alloc.free(res_url.stderr);
+    }
+
+    if (res_url.term != .exited or res_url.term.exited != 0) {
+        return null;
+    }
+
+    const url_trim = std.mem.trim(u8, res_url.stdout, " \n\r\t");
+    return try alloc.dupe(u8, url_trim);
+}
+
+pub fn listWorktrees(self: Repo, a: std.mem.Allocator, io: std.Io) ![]git.WorkTree {
+    const argv = &[_][]const u8{ "git", "worktree", "list", "--porcelain" };
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.realPath(self.dir, io, &cwd_buf);
+    const cwd_str = cwd_buf[0..cwd_len];
+
+    const res = std.process.run(a, io, .{ .argv = argv, .cwd = .{ .path = cwd_str } }) catch |err| {
+        return err;
+    };
+    defer {
+        a.free(res.stdout);
+        a.free(res.stderr);
+    }
+
+    if (res.term != .exited or res.term.exited != 0) {
+        return error.GitCommandFailed;
+    }
+
+    var worktrees = std.ArrayList(git.WorkTree).empty;
+    errdefer {
+        for (worktrees.items) |wt| {
+            var m_wt = wt;
+            m_wt.dir.close(io);
+        }
+        worktrees.deinit(a);
+    }
+
+    var lines = std.mem.splitScalar(u8, res.stdout, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \r");
+        if (std.mem.startsWith(u8, trimmed, "worktree ")) {
+            const path = trimmed["worktree ".len..];
+            const wt_dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+            try worktrees.append(a, .{ .alloc = a, .dir = wt_dir, .cached_ignore = null });
+        }
+    }
+
+    return worktrees.toOwnedSlice(a);
+}
+
+/// getObject retrieves an object by ID.  The caller
+/// owns the returned memory.
+///
+/// Loose objects are read and inflated directly from `.git/objects` without
+/// spawning a process. Only when the object is packed (or otherwise not loose)
+/// does this fall back to `git cat-file`.
+pub fn getObject(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Object {
+    if (try r.readLooseObject(io, a, id)) |obj| return obj;
+    return r.getObjectFromGit(io, a, id);
+}
+
+/// readLooseObject tries to read `id` as a loose object at
+/// `.git/objects/<first two hex>/<remaining hex>`. Loose objects are stored
+/// zlib-compressed as `<type> <size>\0<payload>`, so a present file is read
+/// and inflated here, avoiding a `git cat-file` subprocess. Returns null when
+/// the object is not loose (packed, or otherwise absent) so the caller can use
+/// git. The caller owns the returned memory.
+fn readLooseObject(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !?git.Object {
+    var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
+    const hex = id.hex(&hex_buf);
+
+    // ".git/objects/" + "xx" + "/" + the remaining hex digits.
+    var path_buf: [96]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, ".git/objects/{s}/{s}", .{ hex[0..2], hex[2..] });
+
+    const compressed = r.dir.readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer a.free(compressed);
+
+    var in: std.Io.Reader = .fixed(compressed);
+    var decompress: flate.Decompress = .init(&in, .zlib, &.{});
+    const raw = decompress.reader.allocRemaining(a, .unlimited) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A corrupt or truncated loose file should not fail the lookup: fall
+        // back to git, which may have the object packed and, failing that,
+        // reports a clearer error than we could here.
+        else => return null,
+    };
+    defer a.free(raw);
+
+    return try parseLooseObject(a, id, raw);
+}
+
+/// parseLooseObject parses the inflated form of a loose object:
+/// `<type> <size>\0<payload>`. The caller owns the returned memory; blobs are
+/// copied into `a`.
+fn parseLooseObject(a: std.mem.Allocator, id: git.ID, raw: []const u8) !git.Object {
+    const space = std.mem.indexOfScalar(u8, raw, ' ') orelse return error.InvalidLooseObject;
+    const type_name = raw[0..space];
+
+    const after_type = raw[space + 1 ..];
+    const nul = std.mem.indexOfScalar(u8, after_type, 0) orelse return error.InvalidLooseObject;
+    const size = try std.fmt.parseInt(u64, after_type[0..nul], 10);
+    const content = after_type[nul + 1 ..];
+    if (size != content.len) return error.InvalidLooseObject;
+
+    if (std.mem.eql(u8, type_name, "blob")) return .{ .blob = try a.dupe(u8, content) };
+    if (std.mem.eql(u8, type_name, "commit")) return .{ .commit = try git.Commit.parse(content) };
+    // Trees are stored in their raw binary form, not git's pretty-printed one.
+    if (std.mem.eql(u8, type_name, "tree")) return .{ .tree = try git.Tree.parseRaw(a, content, id.byteLen()) };
+    return error.UnsupportedObjectType;
+}
+
+/// getObjectFromGit retrieves an object by ID by spawning `git cat-file`.
+/// The caller owns the returned memory.
+///
+/// This shells out to `git cat-file`: first to learn the object's type,
+/// then to fetch its contents.  For commits and trees the pretty-printed
+/// (`-p`) form is parsed; blobs are returned verbatim.
+fn getObjectFromGit(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Object {
+    var id_buf: [64]u8 = undefined;
+    const id_hex = id.hex(&id_buf);
+
+    const argv_type = &[_][]const u8{ "git", "cat-file", "-t", id_hex };
+    const res_type = try runGit(r, io, a, argv_type);
+    defer {
+        a.free(res_type.stdout);
+        a.free(res_type.stderr);
+    }
+    if (res_type.term != .exited or res_type.term.exited != 0) {
+        return error.GitCommandFailed;
+    }
+    const kind = std.mem.trim(u8, res_type.stdout, " \n\r\t");
+
+    const argv_cat = &[_][]const u8{ "git", "cat-file", "-p", id_hex };
+    const res = try runGit(r, io, a, argv_cat);
+    defer {
+        a.free(res.stdout);
+        a.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        return error.GitCommandFailed;
+    }
+
+    if (std.mem.eql(u8, kind, "blob")) {
+        return .{ .blob = try a.dupe(u8, res.stdout) };
+    }
+    if (std.mem.eql(u8, kind, "commit")) {
+        return .{ .commit = try git.Commit.parse(res.stdout) };
+    }
+    if (std.mem.eql(u8, kind, "tree")) {
+        return .{ .tree = try git.Tree.parse(a, res.stdout) };
+    }
+    return error.UnsupportedObjectType;
+}
+
+/// resolve resolves a revision (ref name, abbreviated SHA, etc.) to a full
+/// object ID by asking `git rev-parse`.
+pub fn resolve(r: Repo, io: std.Io, a: std.mem.Allocator, ref: []const u8) !git.ID {
+    const argv = &[_][]const u8{ "git", "rev-parse", "--verify", ref };
+    const res = try runGit(r, io, a, argv);
+    defer {
+        a.free(res.stdout);
+        a.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        return error.UnknownRevision;
+    }
+    return git.ID.parse(std.mem.trim(u8, res.stdout, " \n\r\t"));
+}
+
+/// runGit runs a git subcommand with the repository directory as its working
+/// directory and returns the raw result.  The caller owns `.stdout`/`.stderr`.
+fn runGit(r: Repo, io: std.Io, alloc: std.mem.Allocator, argv: []const []const u8) !std.process.RunResult {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.realPath(r.dir, io, &cwd_buf);
+    return std.process.run(alloc, io, .{
+        .argv = argv,
+        .cwd = .{ .path = cwd_buf[0..cwd_len] },
+    });
+}
