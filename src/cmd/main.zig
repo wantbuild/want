@@ -192,24 +192,6 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, command, "ui")) {
-        const repo = git.Repo.init(dir, io) catch |err| {
-            if (err == error.NotAGitRepository) {
-                var stdout_buffer: [4096]u8 = undefined;
-                var stdout_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stdout_buffer);
-                const stdout_writer = &stdout_file_writer.interface;
-                stdout_writer.writeAll("Error: current directory is not a git repository.\n") catch {};
-                stdout_writer.flush() catch {};
-                return;
-            }
-            return err;
-        };
-
-        var ui = try @import("ui").UI.init(&system, alloc, io, repo);
-        ui.run();
-        return;
-    }
-
     if (std.mem.eql(u8, command, "run")) {
         const opts = parseRunArgs(args[2..]) catch |err| {
             try printRunUsage(io, program_name, err);
@@ -423,7 +405,6 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  build   Import and build the current workspace\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
-    try stdout_writer.writeAll("  ui      Start the interactive UI\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");

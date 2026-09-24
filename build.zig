@@ -11,6 +11,11 @@ pub fn build(b: *std.Build) void {
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
 
+    // Debug builds keep DWARF for stack traces; release builds strip it by
+    // default (debug info is the bulk of the binary size). Pass -Dstrip=false
+    // to keep symbols in a release build, or -Dstrip=true to strip a Debug one.
+    const strip = b.option(bool, "strip", "Strip debug info from installed executables") orelse (optimize != .debug);
+
     // raylib_display selects raylib's Linux display backend. The default is
     // `wayland` (no X11); `x11` and `both` opt into X11, and `headless` builds
     // raylib's memory platform (a software framebuffer with no display or GL
@@ -206,7 +211,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // `sys` is the core system module. It must NOT depend on the UI (raylib);
-    // only the `cmd` module (the application entry point) pulls in the UI.
+    // only the `want_ui` entry point pulls in the UI.
     const sys_mod = b.addModule("sys", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -280,9 +285,9 @@ pub fn build(b: *std.Build) void {
     // `sys` builds a git.Repo for System.gitImporter; wire it after the fact too.
     sys_mod.addImport("git", git_mod);
 
-    // `ui` is the interactive UI. It depends on `sys`, `want`, `pipeline`,
-    // `git`, and raylib. It is only referenced by `cmd`, keeping `sys` free of
-    // any UI dependency.
+    // `ui` is the interactive UI library. It depends on `sys`, `want`,
+    // `pipeline`, `git`, and raylib. It must not be referenced by `cmd`, so the
+    // CLI never links raylib; only the `want_ui` entry point below pulls it in.
     const ui_mod = b.addModule("ui", .{
         .root_source_file = b.path("src/ui/ui.zig"),
         .target = target,
@@ -298,15 +303,15 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // `cmd` is the application entry point. It references `sys` and `ui` and
-    // is the only module that depends on the UI (raylib).
+    // `cmd` is the CLI entry point. It references `sys` and the build modules,
+    // but never the UI, so the `want` executable does not link raylib.
     const cmd_mod = b.addModule("cmd", .{
         .root_source_file = b.path("src/cmd/main.zig"),
         .target = target,
         .optimize = optimize,
+        .strip = strip,
         .imports = &.{
             .{ .name = "sys", .module = sys_mod },
-            .{ .name = "ui", .module = ui_mod },
             .{ .name = "git", .module = git_mod },
             .{ .name = "stores", .module = stores_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod },
@@ -315,6 +320,21 @@ pub fn build(b: *std.Build) void {
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "want", .module = want_mod },
             .{ .name = "pipeline", .module = pipeline_mod },
+        },
+        .error_tracing = true,
+    });
+
+    // `want_ui` is the interactive-UI entry point. It is the only module that
+    // pulls in `ui` and, transitively, raylib.
+    const want_ui_mod = b.addModule("want_ui", .{
+        .root_source_file = b.path("src/ui/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "git", .module = git_mod },
+            .{ .name = "ui", .module = ui_mod },
         },
         .error_tracing = true,
     });
@@ -417,14 +437,23 @@ pub fn build(b: *std.Build) void {
         .use_lld = false,
         .use_llvm = false,
     });
-    exe.root_module.linkLibrary(raylib_artifact);
     exe.step.dependOn(&embedded_bins.step);
+
+    const ui_exe = b.addExecutable(.{
+        .name = "want-ui",
+        .root_module = want_ui_mod,
+        .use_lld = false,
+        .use_llvm = false,
+    });
+    ui_exe.root_module.linkLibrary(raylib_artifact);
+    ui_exe.step.dependOn(&embedded_bins.step);
 
     // This declares intent for the executable to be installed into the
     // install prefix when running `zig build` (i.e. when executing the default
     // step). By default the install prefix is `zig-out/` but can be overridden
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
+    b.installArtifact(ui_exe);
     b.installArtifact(want_init_exe);
 
     // This creates a top level step. Top level steps have a name and can be
@@ -450,6 +479,13 @@ pub fn build(b: *std.Build) void {
     // This allows the user to pass arguments to the application in the build
     // command itself, like this: `zig build run -- arg1 arg2 etc`
     run_cmd.addPassthruArgs();
+
+    // `run-ui` builds and launches the interactive UI (`zig build run-ui`).
+    const run_ui_step = b.step("run-ui", "Run the interactive UI");
+    const run_ui_cmd = b.addRunArtifact(ui_exe);
+    run_ui_cmd.step.dependOn(b.getInstallStep());
+    run_ui_cmd.addPassthruArgs();
+    run_ui_step.dependOn(&run_ui_cmd.step);
 
     // One test artifact per root module. A test executable only covers a single
     // module, so each module gets its own. Building/running one of these only
@@ -604,6 +640,14 @@ pub fn build(b: *std.Build) void {
     });
     exe_check.step.dependOn(&embedded_bins.step);
     check_step.dependOn(&exe_check.step);
+
+    // `want_ui` is the installed UI entry point; check that it compiles too.
+    const ui_exe_check = b.addExecutable(.{
+        .name = "want-ui",
+        .root_module = want_ui_mod,
+    });
+    ui_exe_check.step.dependOn(&embedded_bins.step);
+    check_step.dependOn(&ui_exe_check.step);
 
     // The executables do not compile `test` blocks, so duplicate every test
     // artifact to type-check those too. `addTest` with no matching
