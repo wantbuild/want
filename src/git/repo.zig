@@ -108,8 +108,9 @@ pub fn getObject(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Obj
 /// `.git/objects/<first two hex>/<remaining hex>`. Loose objects are stored
 /// zlib-compressed as `<type> <size>\0<payload>`, so a present file is read
 /// and inflated here, avoiding a `git cat-file` subprocess. Returns null when
-/// the object is not loose (packed, or otherwise absent) so the caller can use
-/// git. The caller owns the returned memory.
+/// the object is not loose (packed, absent, or the repository is a linked
+/// worktree whose `.git` is a file rather than a directory) so the caller can
+/// use git. The caller owns the returned memory.
 fn readLooseObject(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !?git.Object {
     var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
     const hex = id.hex(&hex_buf);
@@ -120,6 +121,10 @@ fn readLooseObject(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !?git.
 
     const compressed = r.dir.readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return null,
+        // A linked worktree's `.git` is a file pointing at the real git dir,
+        // so `.git/objects/...` is not a path at all; let the caller fall
+        // back to `git cat-file`, which resolves the worktree correctly.
+        error.NotDir => return null,
         else => return err,
     };
     defer a.free(compressed);

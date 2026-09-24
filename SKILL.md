@@ -32,7 +32,7 @@ Lisp-like language that compiles to Mycelium values.
 | `want sp test <path>` | Build and run tests. `<path>` may be `./...` to run every module in the tree. |
 | `want sp fmt [-w] <dir>` | Check (or with `-w`, rewrite) formatting of `.sp` files. |
 | `want fmt [-w]` | Check/rewrite formatting of `.sp` **and** config (`.want`/`.wants`/`WANT`) files. |
-| `want build-git [ref]` | Import a git revision's tree into the system store (default `HEAD`). |
+| `want build-git [ref]` | Build the WANT module at a git revision's tree (default `HEAD`). |
 | `want config` | Print the resolved state directory (`WANT_STATE_DIR`). |
 | `want ui` | Interactive UI (must be run inside a git repo). |
 | `want help` | Usage. |

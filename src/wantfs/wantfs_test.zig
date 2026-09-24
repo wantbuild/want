@@ -398,6 +398,43 @@ test "GitImporter reads packed objects through the git fallback" {
     try std.testing.expectEqualStrings("packed away\n", data);
 }
 
+test "GitImporter imports from a linked worktree" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello from a worktree\n" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "add", "." });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+    // A linked worktree's `.git` is a file pointing at the main repository's
+    // gitdir; loose-object reads must fall back to `git cat-file` instead of
+    // failing to open `.git/objects/...`.
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "worktree", "add", "-q", "wt", "HEAD" });
+
+    const wt = try tmp.dir.openDir(io, "wt", .{ .iterate = true });
+    defer wt.close(io);
+
+    const repo = try git.Repo.init(wt, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const imp = wantfs.GitImporter.init(repo, null, mem.rw().wo());
+    const root = try imp.importCommit(io, alloc, head);
+
+    const seg = try root.segment(io, mem.rw().wo());
+    const data = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "hello.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hello from a worktree\n", data);
+}
+
 test "GitImporter caches blob extents by object ID" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

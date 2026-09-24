@@ -164,15 +164,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "build")) {
         var ws = try openWorkspace(io, &system);
         defer ws.deinit(alloc);
-        // spawnBuild reports "not a module" errors (with compile diagnostics)
-        // and plan/build failures (the op's Failure value, then per-violation
-        // plan errors) itself; exit non-zero without printing again.
-        want.spawnBuild(&system, ws.source()) catch |err| {
-            if (err == error.NotAModule or err == error.InvalidModuleConfig or
-                err == error.PlanFailed or err == error.InvalidPlan or
-                err == error.BuildFailed or err == error.DuplicateOutput) std.process.exit(1);
-            return err;
-        };
+        try runBuild(&system, ws.source());
         return;
     }
 
@@ -263,9 +255,27 @@ fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System) !want.w
     var ws = try openWorkspace(io, bys);
     defer ws.deinit(alloc);
     return want.buildWorkspace(bys, ws.source()) catch |err| {
-        if (err == error.NotAModule or err == error.InvalidModuleConfig or
-            err == error.PlanFailed or err == error.InvalidPlan or
-            err == error.BuildFailed or err == error.DuplicateOutput) std.process.exit(1);
+        if (isBuildFailure(err)) std.process.exit(1);
+        return err;
+    };
+}
+
+/// isBuildFailure reports whether `err` is one of the build failures the
+/// builder has already reported (a "not a module" error with compile
+/// diagnostics, the plan op's Failure value, per-violation plan errors, or a
+/// failed/ambiguous build). The CLI exits non-zero without printing again.
+fn isBuildFailure(err: anyerror) bool {
+    return err == error.NotAModule or err == error.InvalidModuleConfig or
+        err == error.PlanFailed or err == error.InvalidPlan or
+        err == error.BuildFailed or err == error.DuplicateOutput;
+}
+
+/// runBuild runs the workspace build from `source` and exits non-zero on a
+/// build failure the builder has already reported; any other error propagates
+/// to the caller. Outputs stay in the store; nothing is materialized on disk.
+fn runBuild(system: *sys.System, source: want.Source) !void {
+    want.spawnBuild(system, source) catch |err| {
+        if (isBuildFailure(err)) std.process.exit(1);
         return err;
     };
 }
@@ -348,32 +358,49 @@ fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
     try fw.interface.flush();
 }
 
-/// buildGit is the `build-git` command: it resolves `ref` (the optional
-/// argument, defaulting to HEAD) in the current repository and imports that
-/// commit's tree into the system store via the wantfs GitImporter. The resolved
-/// object ID and a summary of the imported tree are logged.
+/// buildGit is the `build-git` command: it imports the tree of `ref` (the
+/// optional argument, defaulting to HEAD) from the current repository into the
+/// system store, then builds it exactly as `want build` builds the workspace.
+/// Outputs stay in the store; nothing is materialized on disk.
 fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !void {
-    const gitimp = system.gitImporter(dir) catch |err| {
-        if (err == error.NotAGitRepository) {
+    const source = gitSource(io, alloc, dir, system, ref) catch |err| switch (err) {
+        error.NotAGitRepository => {
             std.log.err("build-git: current directory is not a git repository", .{});
             std.process.exit(1);
-        }
-        return err;
-    };
-
-    const commit_id = gitimp.repo.resolve(io, alloc, ref) catch |err| {
-        if (err == error.UnknownRevision) {
+        },
+        error.UnknownRevision => {
             std.log.err("build-git: unknown revision '{s}'", .{ref});
             std.process.exit(1);
-        }
-        return err;
+        },
+        else => return err,
     };
+    try runBuild(system, source);
+}
+
+/// gitSource imports the tree of `ref` from the repository rooted at `dir` into
+/// the system store and wraps it as a buildable `want.Source`. The ref is
+/// resolved with git, the commit's tree is imported through the system's
+/// persistent git blob cache, and the resulting root is exposed as a segment
+/// over the system store. `error.NotAGitRepository` and `error.UnknownRevision`
+/// are returned to the caller, which reports them.
+fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !want.Source {
+    const gitimp = try system.gitImporter(dir);
+    const commit_id = try gitimp.repo.resolve(io, alloc, ref);
 
     var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
     const hex = commit_id.hex(&hex_buf);
     std.log.info("build-git: importing {s}...", .{hex});
     const root = try gitimp.importCommit(io, alloc, commit_id);
     std.log.info("build-git: imported {d} entries, {d} bytes", .{ root.item_count, root.byte_count });
+
+    const rw = system.fsstore.rw();
+    const segment = try root.segment(io, rw.wo());
+    return .{
+        .ro = rw.ro(),
+        .wo = rw.wo(),
+        .rw = rw,
+        .segment = segment,
+    };
 }
 
 /// resolveStatePath returns the state directory path: the WANT_STATE_DIR
@@ -408,7 +435,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
-    try stdout_writer.writeAll("  build-git [ref]  build's a WANT module loaded from Git (default ref: HEAD)\n");
+    try stdout_writer.writeAll("  build-git [ref]  Build a WANT module loaded from Git (default ref: HEAD)\n");
     try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.flush();
@@ -439,4 +466,81 @@ fn tmpDir(io: std.Io, pat: []const u8) !std.Io.Dir {
     return std.Io.Dir.cwd().createDirPathOpen(io, path, .{
         .open_options = .{ .iterate = true },
     });
+}
+
+/// runGit runs `args` with `dir` as the working directory and fails the test
+/// if the process exits non-zero.
+fn runGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, args: []const []const u8) !void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try std.Io.Dir.realPath(dir, io, &path_buf);
+    const res = try std.process.run(alloc, io, .{
+        .argv = args,
+        .cwd = .{ .path = path_buf[0..path_len] },
+    });
+    defer {
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("git command failed:\n{s}\n", .{res.stderr});
+        return error.GitCommandFailed;
+    }
+}
+
+// gitUnitSnippet is a minimal unit wantfile whose do proc copies its single
+// input file to the derived output path, so a git-imported module builds end
+// to end through the pick op.
+const gitUnitSnippet =
+    \\ns = (#import "ns")
+    \\build = (#import "build")
+    \\.input = [{.unit = "./input.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "input.txt") }
+    \\
+;
+
+test "build-git imports a revision's tree and builds it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var repo_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer repo_tmp.cleanup();
+
+    try runGit(io, alloc, repo_tmp.dir, &.{ "git", "init", "-q" });
+    try repo_tmp.dir.writeFile(io, .{ .sub_path = "WANT", .data = "{.vcs = \"git\"}\n" });
+    try repo_tmp.dir.writeFile(io, .{ .sub_path = "input.txt", .data = "hi from git\n" });
+    try repo_tmp.dir.writeFile(io, .{ .sub_path = "hello.txt.want", .data = gitUnitSnippet });
+    try runGit(io, alloc, repo_tmp.dir, &.{ "git", "add", "." });
+    try runGit(io, alloc, repo_tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+
+    var state_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer state_tmp.cleanup();
+    var system = try sys.System.init(alloc, io, state_tmp.dir);
+    defer system.deinit();
+
+    // The git-imported tree is the build source; the derived output lands at
+    // hello.txt in the returned output tree.
+    const source = try gitSource(io, alloc, repo_tmp.dir, &system, "HEAD");
+    const out = try want.buildWorkspace(&system, source);
+    const data = try wantfs.readFileAlloc(io, alloc, system.fsstore.rw().ro(), out, "hello.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hi from git\n", data);
+}
+
+test "gitSource rejects a directory that is not a git repository" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var plain_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer plain_tmp.cleanup();
+
+    var state_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer state_tmp.cleanup();
+    var system = try sys.System.init(alloc, io, state_tmp.dir);
+    defer system.deinit();
+
+    try std.testing.expectError(error.NotAGitRepository, gitSource(io, alloc, plain_tmp.dir, &system, "HEAD"));
 }
