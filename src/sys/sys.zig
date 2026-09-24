@@ -64,7 +64,7 @@ pub const System = struct {
         const exec_dir = try state_dir.openDir(io, "exec", .{});
 
         const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 3 });
-        const executor = try exec.Executor.init(io, lmdb_env, exec_dir);
+        const executor = try exec.Executor.init(io, allocator, lmdb_env, exec_dir);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         var self = System{

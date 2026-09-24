@@ -13,6 +13,8 @@ pub const download = @import("download/download.zig");
 pub const spore = @import("spore/spore.zig");
 pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
+pub const Outcome = @import("singleflight.zig").Outcome;
+const SingleFlight = @import("singleflight.zig").SingleFlight;
 
 /// task_marshaller is the single Marshaller used to marshal and unmarshal
 /// every executor's task input and result. Structs/unions/enums are always
@@ -227,7 +229,13 @@ pub const Executor = struct {
     // results in it afterwards.
     cache: Cache,
 
-    pub fn init(io: std.Io, lmdb_env: lmdb.Environment, state_dir: std.Io.Dir) !Executor {
+    // flight collapses concurrent computations of the same Task into one. The
+    // cache is consulted before and again inside the per-Task flight, so a hit
+    // avoids synchronization entirely and a leader that just published is
+    // observed without recomputation. Distinct Tasks are independent.
+    flight: SingleFlight,
+
+    pub fn init(io: std.Io, alloc: std.mem.Allocator, lmdb_env: lmdb.Environment, state_dir: std.Io.Dir) !Executor {
         const cache = try Cache.init(lmdb_env);
         return .{
             .state_dir = state_dir,
@@ -238,10 +246,12 @@ pub const Executor = struct {
             .spore = Spore.Executor.init(try subStateDir(io, state_dir, "spore")),
             .want = want_exec.Executor.init(try subStateDir(io, state_dir, "want")),
             .cache = cache,
+            .flight = SingleFlight.init(alloc, io),
         };
     }
 
     pub fn deinit(self: *Executor, io: std.Io) void {
+        self.flight.deinit();
         self.cache.deinit();
         self.linux.state_dir.close(io);
         self.wasm.state_dir.close(io);
@@ -259,15 +269,35 @@ pub const Executor = struct {
 
             var op_buf: [128]u8 = undefined;
             const op = opName(jc, task, &op_buf);
+            const cacheable = shouldCache(op);
 
-            if (shouldCache(op)) {
-                const hit = self.cache.get(jc.io, task) catch |err| blk: {
-                    logCacheError("get", err);
-                    break :blk null;
-                };
-                if (hit) |entry| {
-                    logCacheHit(op, entry.fqid);
-                    return .{ .ok = entry.result };
+            // First cache probe, deliberately outside the single-flight: a hit
+            // is the common case and takes no synchronization.
+            if (cacheable) {
+                if (self.cacheLookup(op, jc.io, task)) |hit| return .{ .ok = hit.result };
+            }
+
+            // Collapse concurrent computations of this Task. Tasks under
+            // different keys proceed independently; only the brief map lock is
+            // shared.
+            const entry = try self.flight.begin(task);
+            defer entry.release();
+
+            if (!entry.leader) {
+                // A follower blocks until the leader publishes, then returns
+                // the leader's outcome verbatim. Its own cancellation unwinds
+                // without disturbing the leader or other followers.
+                const out = entry.wait(jc.io) catch |err| return err;
+                return out.toResult();
+            }
+
+            // Leader: re-check the cache inside the synchronized context. A
+            // prior leader may have completed and populated the cache between
+            // our first probe and begin, so we must not recompute it.
+            if (cacheable) {
+                if (self.cacheLookup(op, jc.io, task)) |hit| {
+                    entry.publish(.{ .result = .{ .ok = hit.result } });
+                    return .{ .ok = hit.result };
                 }
             }
 
@@ -279,19 +309,37 @@ pub const Executor = struct {
                 .spore => self.spore.exec(jc, task),
                 .want => self.want.exec(jc, task),
             };
-            const handled = try catchSystemError(jc, result);
+            const handled = catchSystemError(jc, result);
 
             // Cache store: only successful results are cached (the Cache
             // contract), and only for ops matched by shouldCache. Best-effort:
             // a failed write does not fail the job.
-            if (handled == .ok and shouldCache(op)) {
-                self.cache.put(jc.io, task, jc.job.fqid, handled.ok) catch |err| {
-                    logCacheError("put", err);
-                };
-            }
+            if (handled) |h| {
+                if (h == .ok and cacheable) {
+                    self.cache.put(jc.io, task, jc.job.fqid, h.ok) catch |err| {
+                        logCacheError("put", err);
+                    };
+                }
+            } else |_| {}
+
+            // Publish unconditionally, including the system-error branch, so
+            // followers never wait forever.
+            entry.publish(Outcome.from(handled));
             return handled;
         }
         return error.UnknownOp;
+    }
+
+    // cacheLookup probes the persistent cache for `task`, logging a hit. A
+    // failed read is treated as a miss (best-effort, matching Cache's
+    // contract): the op still executes.
+    fn cacheLookup(self: *Executor, op: []const u8, io: std.Io, task: sys.Task) ?Cache.Entry {
+        const hit = self.cache.get(io, task) catch |err| {
+            logCacheError("get", err);
+            return null;
+        };
+        if (hit) |e| logCacheHit(op, e.fqid);
+        return hit;
     }
 };
 
@@ -331,6 +379,7 @@ test {
     _ = @import("spore/spore.zig");
     _ = @import("want/want.zig");
     _ = @import("cache.zig");
+    _ = @import("singleflight.zig");
 }
 
 test "executor returns a pre-seeded cached download result" {
