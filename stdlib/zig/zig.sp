@@ -29,31 +29,33 @@ latest = \(jc: std.JobCtx) std.FS {
     (std.pickRoot jc dist topDir)
 }
 
-/// pkgFetchScript runs the dependency fetch. The source tree's zig-pkg
-/// directory is copied into the writable build package directory first, so a
-/// complete tree costs no network: `zig build --fetch` finds each pinned
-/// package already present and only fetches what is missing. A Debian userland
-/// supplies `sh` (the pinned Zig distribution has no shell); a fresh tmpfs at
-/// /etc gives a writable resolv.conf for the missing-package case (the network
-/// proxy forwards the UDP query to the real resolver). The single quotes
-/// inside are literal shell quoting (the spore string is delimited by double
-/// quotes).
-pkgFetchScript = (String "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; mkdir -p /out; cp -r /src/zig-pkg/. /out/ 2>/dev/null || true; exec /zig/zig build --fetch --pkg-dir /out")
+/// pkgFetchScript runs the dependency fetch. A Debian userland supplies `sh`
+/// (the pinned Zig distribution has no shell). `zig build --fetch` downloads
+/// the packages declared by build.zig.zon into /out; Zig verifies the
+/// git+https dependency URLs against the CA roots mounted at /etc/ssl/certs
+/// (the Debian base image ships none; see debian.caRoots). The container's /etc
+/// comes from the writable rootfs overlay, so writing resolv.conf there gives
+/// the container a resolver (the network proxy forwards the UDP query to the
+/// real resolver). The single quotes inside are literal shell quoting (the
+/// spore string is delimited by double quotes).
+pkgFetchScript = (String "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; mkdir -p /out; exec /zig/zig build --fetch --pkg-dir /out")
 
 /// fetchPkgs is the download.checked callback behind pkg: it takes the
 /// callback context (jobs + internet) and the opaque src (the module's source
-/// tree, including build.zig, build.zig.zon, vendor/ so path-dependencies
-/// resolve, and a pre-populated zig-pkg/ to seed from), and runs
-/// `zig build --fetch` in a network-enabled Debian container with the pinned
-/// Zig distribution at /zig. The fetched package directory is captured from
+/// tree, including build.zig, build.zig.zon, and vendor/ so path-dependencies
+/// resolve), and runs `zig build --fetch` in a network-enabled Debian
+/// container with the pinned Zig distribution at /zig. The pinned
+/// ca-certificates roots are mounted at /etc/ssl/certs so the fetch can verify
+/// the git+https dependencies. The fetched package directory is captured from
 /// the /out mount and returned. It is a capture-free Proc so the download
 /// executor can apply it directly.
 fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
-    jc   = dc.jobs
-    src  = (#unwrapAnyValue std.FS pin)
-    deb  = (debian.rootfs jc)
-    dist = (latest jc)
-    tool = (rootfs jc dist)
+    jc    = dc.jobs
+    src   = (#unwrapAnyValue std.FS pin)
+    deb   = (debian.rootfs jc)
+    roots = (debian.caRoots jc)
+    dist  = (latest jc)
+    tool  = (rootfs jc dist)
     res = (linux.run jc {
         .init    = (linux.initPath "/bin/sh")
         .args    = ["/bin/sh", "-c", pkgFetchScript]
@@ -67,7 +69,7 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
         .wd      = "/src"
         .mounts  = [
             (linux.mount "/" (linux.snapshot deb)),
-            (linux.mount "/etc" (linux.tmpfs 4294967295)),
+            (linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
             (linux.mount "/zig" (linux.snapshot tool)),
             (linux.mount "/src" (linux.snapshot src)),
             (linux.mount "/out" (linux.output)),

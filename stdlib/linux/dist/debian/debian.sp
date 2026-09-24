@@ -37,3 +37,31 @@ image = \(jc: build.JobCtx) build.FS {
 .fileAt = \(jc: build.JobCtx, path: String) build.FS {
     (build.fileAt jc (rootfs jc) path)
 }
+
+/// caDebURL and caDebHash pin the Debian ca-certificates package whose Mozilla
+/// roots caRoots returns. The Debian base image ships no CA bundle, so a
+/// container that verifies TLS (e.g. Zig fetching git+https dependencies) must
+/// be given a trust store. download.tree fetches the .deb over the host's
+/// network and verifies it against caDebHash before unpacking, so the roots
+/// are content-addressed. Moving the pin is an edit here: update the URL and
+/// hash together (bookworm's current ca-certificates).
+caDebURL  = (String "https://deb.debian.org/debian/pool/main/c/ca-certificates/ca-certificates_20230311+deb12u1_all.deb")
+caDebHash = (B256 @0d5f444f594e48c1e16a41d8fc628a09b24c658916a1274025c2330f2a802bed)
+
+/// caRootsDir is the directory inside the ca-certificates package holding the
+/// Mozilla trust anchors, one PEM certificate per file.
+caRootsDir = (String "usr/share/ca-certificates/mozilla")
+
+/// caRoots returns the Mozilla CA roots from the pinned ca-certificates package
+/// (see caDebURL) as a wantfs tree of PEM files. Mount it at /etc/ssl/certs in
+/// a container to give TLS clients a trust store: Zig scans that directory and
+/// loads every certificate it finds.
+.caRoots = \(jc: build.JobCtx) build.FS {
+    pkg = (build.downloadTree jc {
+        .urls   = ((#List String) [caDebURL])
+        .hash   = caDebHash
+        .algo   = "sha256"
+        .format = deb
+    })
+    (build.pickRoot jc pkg caRootsDir)
+}

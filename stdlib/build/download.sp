@@ -45,10 +45,11 @@ ns = (#import "ns")
 }
 
 /// ArchiveFormat names the archive container download.tree expands. The names
-/// mirror the host's download.ArchiveFormat enum (zip = 0, tar = 1); values
-/// are their positional indices. An Enum serializes as its base value, so it
-/// is a single bit here.
-.ArchiveFormat = (#enum 1 {zip, tar})
+/// mirror the host's download.ArchiveFormat enum (zip = 0, tar = 1, deb = 2);
+/// values are their positional indices. A deb is a Debian binary package (an
+/// ar archive around data.tar.*). An Enum serializes as its base value in the
+/// declared width, so it is two bits here.
+.ArchiveFormat = (#enum 2 {zip, tar, deb})
 
 /// TreeTask is the input to the download.tree operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, the

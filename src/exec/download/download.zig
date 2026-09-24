@@ -25,10 +25,12 @@ pub const FileTask = struct {
     algo: []const u8,
 };
 
-/// ArchiveFormat is the archive container used by a tree payload.
+/// ArchiveFormat is the archive container used by a tree payload. `deb` is a
+/// Debian binary package: an ar archive wrapping a `data.tar.*` member.
 pub const ArchiveFormat = enum {
     zip,
     tar,
+    deb,
 };
 
 /// TreeTask downloads an archive and expands it into a wantfs filesystem,
@@ -193,6 +195,7 @@ pub const Executor = struct {
             const root = switch (task.format) {
                 .tar => try extractTar(jc, archive),
                 .zip => try extractZip(jc, archive),
+                .deb => try extractDeb(jc, archive),
             };
             return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
         }
@@ -505,6 +508,35 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     }
 
     return w.flush(jc.io);
+}
+
+// extractDeb expands a Debian binary package (.deb) into a wantfs tree. A
+// .deb is an ar archive whose `data.tar.*` member holds the filesystem tree;
+// the member's own compression is detected by magic bytes (see extractTar).
+// ar members are 60-byte headers: name (16), mtime (12), uid (6), gid (6),
+// mode (8), size (10), then a "`\n" terminator, with member data padded to an
+// even offset.
+fn extractDeb(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
+    const magic = "!<arch>\n";
+    if (archive.len < magic.len or !std.mem.eql(u8, archive[0..magic.len], magic))
+        return error.NotADebArchive;
+
+    var off: usize = magic.len;
+    while (off + 60 <= archive.len) {
+        const header = archive[off..][0..60];
+        if (!std.mem.eql(u8, header[58..60], "`\n")) return error.BadDebHeader;
+        const size = std.fmt.parseInt(usize, std.mem.trim(u8, header[48..58], " "), 10) catch
+            return error.BadDebHeader;
+        const name = std.mem.trimEnd(u8, std.mem.trim(u8, header[0..16], " "), "/");
+        const data_start = off + 60;
+        const data_end = data_start + size;
+        if (data_end > archive.len) return error.TruncatedDebMember;
+        if (std.mem.startsWith(u8, name, "data.tar")) {
+            return extractTar(jc, archive[data_start..data_end]);
+        }
+        off = data_end + (size & 1);
+    }
+    return error.NoDataMember;
 }
 
 // extractZip expands a zip archive into a wantfs writer, returning the

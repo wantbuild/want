@@ -4,9 +4,9 @@ paths = (#import "build/paths")
 zig   = (#import "zig")
 
 // pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
-// package tree seeded from the module's zig-pkg/ and verified by
-// `zig build --fetch`. Moving the pin is an edit here.
-pkgHash = (B256 @a9c4df8261ad755dd7c3e47a91e3f28346fc41bf8f26a7a6da26b21770c2800f)
+// package tree `zig build --fetch` downloads from the dependencies in
+// build.zig.zon, audited by download.checked. Moving the pin is an edit here.
+pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
 
 .input = [
     (paths.unit "build.zig")
@@ -14,18 +14,17 @@ pkgHash = (B256 @a9c4df8261ad755dd7c3e47a91e3f28346fc41bf8f26a7a6da26b21770c2800
     (paths.prefix "src/")
     (paths.prefix "stdlib/")
     (paths.prefix "vendor/")
-    (paths.prefix "zig-pkg/")
 ]
 .do = \(ctx: build.Ctx) build.FS {
     // input is the filtered view of the filesystem based on needs, defined above
     input = ctx.input
     jc = ctx.jobs
 
-    // Fetch the Zig dependencies declared by build.zig.zon into a package
-    // directory, seeded from the module's zig-pkg/ and audited against the
-    // pinned checksum, then run the `binaries` build step with it mounted at
-    // /src/zig-pkg (ZIG_LOCAL_PKG_DIR). The step installs the release binary
-    // as want_amd64-linux, which the unit target shifts to
+    // Download the Zig dependencies declared by build.zig.zon into a package
+    // directory (over the network, audited against the pinned checksum), then
+    // run the `binaries` build step with it mounted at /src/zig-pkg
+    // (ZIG_LOCAL_PKG_DIR). The step installs the release binary as
+    // want_amd64-linux, which the unit target shifts to
     // build/execs/want_amd64-linux.
     pkgfs = (zig.pkg jc input pkgHash)
 

@@ -817,6 +817,13 @@ fn addLinuxWant(
         ) catch @panic("OOM")),
         .target = target,
     });
+    const git_mod = b.createModule(.{
+        .root_source_file = b.path("src/git/git.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+        },
+    });
     const sys_mod = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -837,6 +844,8 @@ fn addLinuxWant(
         },
         .error_tracing = false,
     });
+    wantfs_mod.addImport("git", git_mod);
+    sys_mod.addImport("git", git_mod);
     const want_mod = b.createModule(.{
         .root_source_file = b.path("src/want/root.zig"),
         .target = target,
@@ -852,14 +861,19 @@ fn addLinuxWant(
             .{ .name = "stdlib", .module = want_stdlib_mod },
         },
     });
-    const git_mod = b.createModule(.{
-        .root_source_file = b.path("src/git/git.zig"),
+    const pipeline_mod = b.createModule(.{
+        .root_source_file = b.path("src/pipeline/root.zig"),
         .target = target,
         .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
             .{ .name = "stores", .module = stores_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "wantignore", .module = wantignore_mod },
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "lmdb", .module = lmdb_module },
+            .{ .name = "want", .module = want_mod },
         },
     });
-    wantfs_mod.addImport("git", git_mod);
     const ui_mod = b.createModule(.{
         .root_source_file = b.path("src/ui/ui.zig"),
         .target = target,
@@ -871,6 +885,7 @@ fn addLinuxWant(
             .{ .name = "ordered", .module = ordered_module },
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "pipeline", .module = pipeline_mod },
         },
     });
     const cmd_mod = b.createModule(.{
@@ -887,6 +902,7 @@ fn addLinuxWant(
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "want", .module = want_mod },
+            .{ .name = "pipeline", .module = pipeline_mod },
         },
         .error_tracing = false,
         .strip = true,
