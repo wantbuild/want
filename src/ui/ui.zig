@@ -4,7 +4,7 @@ const root = @import("comp/root.zig");
 const framectx = @import("framectx.zig");
 const git = @import("git");
 const System = @import("sys").System;
-const WorkTree = @import("sys").WorkTree;
+const WorkTree = @import("pipeline").WorkTree;
 
 pub const State = struct {
     system: *System,
@@ -43,8 +43,13 @@ pub const UI = struct {
         var wts = try alloc.alloc(*WorkTree, git_wts.len);
         errdefer alloc.free(wts);
 
+        var created: usize = 0;
+        errdefer for (wts[0..created]) |wt| {
+            wt.destroy(alloc);
+        };
         for (git_wts, 0..) |gwt, i| {
-            wts[i] = try system.addDir(gwt.dir);
+            wts[i] = try WorkTree.createOn(system, gwt.dir);
+            created = i + 1;
         }
 
         const state_lock = try alloc.create(std.Io.Mutex);
@@ -97,6 +102,9 @@ pub const UI = struct {
 
         self.state.state_lock.*.lockUncancelable(self.state.io);
         self.state.root_state.deinit(self.state.alloc);
+        for (self.state.worktrees) |wt| {
+            wt.destroy(self.state.alloc);
+        }
         self.state.alloc.free(self.state.worktrees);
         self.state.state_lock.*.unlock(self.state.io);
         self.state.alloc.destroy(self.state.state_lock);

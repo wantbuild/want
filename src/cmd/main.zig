@@ -4,6 +4,7 @@ const git = @import("git");
 const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
 const want = @import("want");
+const pipeline = @import("pipeline");
 const wantfs = @import("wantfs");
 
 const exec_linux = sys.exec.linux;
@@ -154,10 +155,12 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "build")) {
+        var ws = try openWorkspace(io, &system);
+        defer ws.deinit(alloc);
         // spawnBuild reports "not a module" errors (with compile diagnostics)
         // and plan/build failures (the op's Failure value, then per-violation
         // plan errors) itself; exit non-zero without printing again.
-        want.spawnBuild(&system) catch |err| {
+        want.spawnBuild(&system, ws.source()) catch |err| {
             if (err == error.NotAModule or err == error.InvalidModuleConfig or
                 err == error.PlanFailed or err == error.InvalidPlan or
                 err == error.BuildFailed or err == error.DuplicateOutput) std.process.exit(1);
@@ -167,14 +170,14 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, command, "ls")) {
-        const out = try buildForQuery(&system);
+        const out = try buildForQuery(io, alloc, &system);
         try want.listOutput(&system, out, if (args.len > 2) args[2] else "");
         return;
     }
 
     if (std.mem.eql(u8, command, "cat")) {
         if (args.len < 3) return error.MissingArgument;
-        const out = try buildForQuery(&system);
+        const out = try buildForQuery(io, alloc, &system);
         want.catOutput(&system, out, args[2]) catch |err| {
             std.log.err("cat: no output file '{s}' ({s})", .{ args[2], @errorName(err) });
             std.process.exit(1);
@@ -200,18 +203,14 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    if (std.mem.eql(u8, command, "exec")) {
-        if (args.len < 3) return error.MissingArgument;
-        try execCommand(io, alloc, &system, args[2..]);
-        return;
-    }
-
     if (std.mem.eql(u8, command, "run")) {
         const opts = parseRunArgs(args[2..]) catch |err| {
             try printRunUsage(io, program_name, err);
             std.process.exit(2);
         };
-        try want.run(io, &system, opts.path, opts.net);
+        var ws = try openWorkspace(io, &system);
+        defer ws.deinit(alloc);
+        try want.run(io, &system, ws.source(), opts.path, opts.net);
         // A ^C while the container ran kills it and unwinds here; report the
         // interrupted status instead of success.
         if (interrupted.load(.seq_cst)) std.process.exit(130);
@@ -234,11 +233,47 @@ pub fn main(init: std.process.Init) !void {
     return error.UnknownCommand;
 }
 
+/// Workspace owns a mounted worktree for one CLI invocation (the CLI is
+/// single-shot). It exposes the source snapshot `want` builds from without
+/// `want` needing to know about the pipeline module.
+const Workspace = struct {
+    wt: *pipeline.WorkTree,
+    snap: pipeline.Handle,
+
+    fn deinit(self: *Workspace, alloc: std.mem.Allocator) void {
+        self.snap.deinit();
+        self.wt.destroy(alloc);
+    }
+
+    fn source(self: Workspace) want.Source {
+        return .{
+            .ro = self.snap.ro,
+            .wo = self.snap.wo(),
+            .rw = self.snap.rw(),
+            .segment = self.snap.segment(),
+        };
+    }
+};
+
+/// openWorkspace mounts the current working directory as a worktree and takes
+/// a snapshot of it.
+fn openWorkspace(io: std.Io, bsys: *sys.System) !Workspace {
+    var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
+    defer dir.close(io);
+    const wt = try pipeline.WorkTree.createOn(bsys, dir);
+    errdefer wt.destroy(bsys.alloc);
+    var snap = try wt.view(io, null);
+    errdefer snap.deinit();
+    return .{ .wt = wt, .snap = snap };
+}
+
 /// buildForQuery runs the workspace build and returns its output tree, for the
 /// read-only `ls`/`cat` commands. Build failures exit non-zero, matching
 /// `want build`.
-fn buildForQuery(bys: *sys.System) !want.wantfs.Segment {
-    return want.buildWorkspace(bys) catch |err| {
+fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System) !want.wantfs.Segment {
+    var ws = try openWorkspace(io, bys);
+    defer ws.deinit(alloc);
+    return want.buildWorkspace(bys, ws.source()) catch |err| {
         if (err == error.NotAModule or err == error.InvalidModuleConfig or
             err == error.PlanFailed or err == error.InvalidPlan or
             err == error.BuildFailed or err == error.DuplicateOutput) std.process.exit(1);
@@ -324,25 +359,12 @@ fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
     try fw.interface.flush();
 }
 
-fn execCommand(io: std.Io, alloc: std.mem.Allocator, bsys: *sys.System, args: []const [:0]const u8) !void {
-    if (args.len < 1) return error.MissingArgument;
-    const program_path = args[0];
-    var s = stores.Mem.init(alloc);
-    defer s.deinit();
-    var dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
-    defer dir.close(io);
-    const wt = try bsys.addDir(dir);
-    const spawned = try execTerminal(io, s.rw(), bsys, wt, program_path);
-    const job = spawned[1];
-    _ = try job.await();
-}
-
 /// buildGit is the `build-git` command: it resolves `ref` (the optional
 /// argument, defaulting to HEAD) in the current repository and imports that
 /// commit's tree into the system store via the wantfs GitImporter. The resolved
 /// object ID and a summary of the imported tree are logged.
 fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !void {
-    const repo = git.Repo.init(dir, io) catch |err| {
+    const gitimp = system.gitImporter(dir) catch |err| {
         if (err == error.NotAGitRepository) {
             std.log.err("build-git: current directory is not a git repository", .{});
             std.process.exit(1);
@@ -350,7 +372,7 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
         return err;
     };
 
-    const commit_id = repo.resolve(io, alloc, ref) catch |err| {
+    const commit_id = gitimp.repo.resolve(io, alloc, ref) catch |err| {
         if (err == error.UnknownRevision) {
             std.log.err("build-git: unknown revision '{s}'", .{ref});
             std.process.exit(1);
@@ -361,12 +383,8 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
     var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
     const hex = commit_id.hex(&hex_buf);
     std.log.info("build-git: importing {s}...", .{hex});
-    const gitimp = wantfs.GitImporter.init(repo, system.fsstore.rw().wo());
     const root = try gitimp.importCommit(io, alloc, commit_id);
     std.log.info("build-git: imported {d} entries, {d} bytes", .{ root.item_count, root.byte_count });
-
-    // TODO: call want.build here.
-    // need to refactor WorkTree out of sys and expose importers from sys.System
 }
 
 fn printHelp(io: std.Io, program_name: []const u8) !void {
@@ -380,7 +398,6 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
     try stdout_writer.writeAll("  ui      Start the interactive UI\n");
-    try stdout_writer.writeAll("  exec    Execute a binary within a container\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
@@ -390,51 +407,6 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
 }
 
 const stores = @import("stores");
-
-/// execTerminal runs a terminal
-pub fn execTerminal(io: std.Io, s: stores.RW, bsys: *sys.System, _: *sys.WorkTree, program_path: []const u8) !struct { sys.FQJobID, *sys.Job } {
-    const env: []const []const u8 = &.{
-        "PATH=/usr/bin:/usr/local/sbin",
-        "SHELL=/usr/bin/fish",
-        "HOME=/root",
-        "USER=root",
-        "XDG_RUNTIME_DIR=/run/user/0",
-        "WAYLAND_DISPLAY=wayland-1",
-        "XDG_SESSION_TYPE=wayland",
-        "TERM=xterm-256color",
-    };
-    const initBin = try wantfs.importPath(io, bsys.alloc, s.wo(), program_path);
-    var mounts = [_]exec_linux.CSpawnTask.Mount{
-        .{ .dst = "/proc", .src = .procfs },
-        .{ .dst = "/root", .src = .empty_dir },
-        .{ .dst = "/tmp", .src = .empty_dir },
-        .{ .dst = "/sys", .src = .sysfs },
-        .{ .dst = "/sys/fs/cgroup", .src = .cgroup2fs },
-        .{ .dst = "/dev", .src = .empty_dir },
-        .{ .dst = "/dev/pts", .src = .devpts },
-
-        .{ .dst = "/usr", .src = try exec_linux.createHostPathMountSrc(bsys, "/usr", .host_ro) },
-        .{ .dst = "/lib", .src = try exec_linux.createHostPathMountSrc(bsys, "/lib", .host_ro) },
-        .{ .dst = "/lib64", .src = try exec_linux.createHostPathMountSrc(bsys, "/lib64", .host_ro) },
-        .{ .dst = "/bin", .src = try exec_linux.createHostPathMountSrc(bsys, "/bin", .host_ro) },
-        .{ .dst = "/run", .src = try exec_linux.createHostPathMountSrc(bsys, "/run", .host_ro) },
-        // .{
-        //     .dst = "_",
-        //     .src = try exec_linux.createWorkTreeMountSrc(bsys, wt, .wtrw),
-        // },
-    };
-    const x = exec_linux.CSpawnTask{
-        .init = .{ .memfd = initBin },
-        .args = &.{program_path},
-        .env = env,
-        .wd = "/root",
-        .mounts = &mounts,
-        .stdin = .{ .attach = try bsys.add_port(.{ .stdin = std.Io.File.stdin() }) },
-        .stderr = .{ .log = {} },
-        .stdout = .{ .log = {} },
-    };
-    return try exec_linux.cspawn(io, bsys, s, x);
-}
 
 // tmpDir creates a new directory at /tmp/{pat}-{8 * base64 random characters}
 fn tmpDir(io: std.Io, pat: []const u8) !std.Io.Dir {

@@ -1,10 +1,10 @@
 const std = @import("std");
+const os = std.os;
 const ordered = @import("ordered");
-const livefs = @import("livefs.zig");
-const mycelium = @import("mycelium");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const wantignore = @import("wantignore");
+const sys = @import("sys");
 
 const compact_interval_ns = 200 * std.time.ns_per_ms;
 const staging_threshold = 256;
@@ -49,7 +49,7 @@ const Buffer = struct {
 /// It is deliberately minimal: just the encoded Segment plus the read handle
 /// of the store holding its transitive data (the entry wire blobs and every
 /// file extent). Snapshots share one backing store — the WorkTree's blob
-/// store, which for a System-managed worktree is the persistent FSStore — so
+/// store, which for a worktree built with `createOn` is the persistent FSStore — so
 /// publishing a new generation posts only the new wire entries and changed
 /// file blobs, and a Snapshot is a cheap, allocation-light value to keep
 /// alive. Old snapshots whose blobs were pruned elsewhere are content-
@@ -100,11 +100,216 @@ pub const Snapshot = struct {
     }
 };
 
+/// LiveFS watches a directory tree with inotify and hands changed paths to the
+/// worktree. It owns one real OS thread (the inotify poll/read loop is
+/// blocking, so it cannot run as an `Io` fiber) which pushes root-relative
+/// event paths onto a cross-thread-safe `Io.Queue`; `poll` drains that queue
+/// from the worktree's fiber.
+const LiveFS = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    thread: ?std.Thread,
+    ctx: *ThreadCtx,
+
+    const MAX_EVENTS = 64;
+
+    const ThreadCtx = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        inotify_fd: i32,
+        stop_pipe: [2]i32,
+        event_queue: std.Io.Queue([std.fs.max_path_bytes]u8),
+        event_queue_buf: [MAX_EVENTS][std.fs.max_path_bytes]u8,
+        wd_paths: std.AutoHashMapUnmanaged(i32, []const u8),
+    };
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !LiveFS {
+        var ctx = try allocator.create(ThreadCtx);
+        errdefer allocator.destroy(ctx);
+        ctx.* = .{
+            .allocator = allocator,
+            .io = io,
+            .inotify_fd = -1,
+            .stop_pipe = .{ -1, -1 },
+            .event_queue = undefined,
+            .event_queue_buf = undefined,
+            .wd_paths = .{},
+        };
+        ctx.event_queue = std.Io.Queue([std.fs.max_path_bytes]u8).init(&ctx.event_queue_buf);
+        errdefer {
+            deinitCtx(ctx);
+            allocator.destroy(ctx);
+        }
+
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_len = try std.Io.Dir.realPath(dir, io, &cwd_buf);
+        const wd_path = cwd_buf[0..cwd_len];
+
+        const ifd_raw = os.linux.inotify_init1(0);
+        if (@as(isize, @bitCast(ifd_raw)) < 0) return error.InotifyInitFailed;
+        ctx.inotify_fd = @intCast(ifd_raw);
+
+        var pipe_fds: [2]i32 = undefined;
+        const pipe_raw = os.linux.pipe(&pipe_fds);
+        if (@as(isize, @bitCast(pipe_raw)) < 0) return error.PipeFailed;
+        ctx.stop_pipe = pipe_fds;
+
+        try addWatch(ctx, wd_path, "");
+
+        var walk_dir = try std.Io.Dir.openDirAbsolute(io, wd_path, .{ .iterate = true });
+        defer walk_dir.close(io);
+
+        var walker = try walk_dir.walk(allocator);
+        defer walker.deinit();
+
+        while (try walker.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+
+            const abs_path_z = try std.fs.path.joinZ(allocator, &.{ wd_path, entry.path });
+            defer allocator.free(abs_path_z);
+
+            try addWatch(ctx, abs_path_z, entry.path);
+        }
+
+        // The inotify watcher is a blocking poll/read loop, so it must run on a
+        // real OS thread (not as an `Io` fiber). This is the single intentional
+        // raw thread — it is backend-independent and used under both Evented and
+        // Threaded. It hands events back to the loop via the cross-thread-safe
+        // `Io.Queue`; `poll()` drains that queue on the loop side asynchronously.
+        const thread = std.Thread.spawn(.{}, workerMain, .{ctx}) catch |err| {
+            // The errdefer above deinits and frees `ctx`.
+            return err;
+        };
+        return .{ .allocator = allocator, .io = io, .thread = thread, .ctx = ctx };
+    }
+
+    fn deinit(self: *LiveFS) void {
+        // Signal the watcher thread to stop (wakes its block on poll), then join.
+        if (self.ctx.stop_pipe[1] >= 0) {
+            _ = os.linux.write(self.ctx.stop_pipe[1], &.{1}, 1);
+        }
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+
+        deinitCtx(self.ctx);
+        self.allocator.destroy(self.ctx);
+        self.* = undefined;
+    }
+
+    fn poll(self: *LiveFS, buf: []u8) ?[]const u8 {
+        var items: [1][std.fs.max_path_bytes]u8 = undefined;
+        const n = self.ctx.event_queue.get(self.io, &items, 0) catch return null;
+        if (n == 0) return null;
+        const event_str = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&items[0])), 0);
+        @memcpy(buf[0..event_str.len], event_str);
+        return buf[0..event_str.len];
+    }
+
+    fn addWatch(ctx: *ThreadCtx, abs_dir_path: []const u8, rel_dir_path: []const u8) !void {
+        const abs_path_z = try ctx.allocator.dupeSentinel(u8, abs_dir_path, 0);
+        defer ctx.allocator.free(abs_path_z);
+
+        const mask = os.linux.IN.CLOSE_WRITE |
+            os.linux.IN.CREATE |
+            os.linux.IN.DELETE |
+            os.linux.IN.MOVED_TO |
+            os.linux.IN.MOVED_FROM |
+            os.linux.IN.DELETE_SELF |
+            os.linux.IN.MOVE_SELF;
+        const wd_raw = os.linux.inotify_add_watch(ctx.inotify_fd, abs_path_z.ptr, mask);
+        if (@as(isize, @bitCast(wd_raw)) < 0) return error.InotifyAddWatchFailed;
+        const wd: i32 = @intCast(wd_raw);
+
+        if (ctx.wd_paths.contains(wd)) return;
+        const rel_copy = try ctx.allocator.dupe(u8, rel_dir_path);
+        errdefer ctx.allocator.free(rel_copy);
+        try ctx.wd_paths.put(ctx.allocator, wd, rel_copy);
+    }
+
+    fn workerMain(ctx: *ThreadCtx) void {
+        defer ctx.event_queue.close(ctx.io);
+
+        var buf: [4096]u8 align(@alignOf(os.linux.inotify_event)) = undefined;
+
+        var fds = [_]os.linux.pollfd{
+            .{ .fd = ctx.inotify_fd, .events = os.linux.POLL.IN, .revents = 0 },
+            .{ .fd = ctx.stop_pipe[0], .events = os.linux.POLL.IN, .revents = 0 },
+        };
+
+        while (true) {
+            _ = os.linux.poll(@as([*]os.linux.pollfd, @ptrCast(&fds)), fds.len, -1);
+
+            if (fds[1].revents != 0) break;
+
+            if (fds[0].revents != 0) {
+                fds[0].revents = 0;
+                const n = os.linux.read(ctx.inotify_fd, @ptrCast(&buf), buf.len);
+                if (@as(isize, @bitCast(n)) < 0) break;
+
+                var ptr: [*]u8 = &buf;
+                const end_ptr = ptr + n;
+                while (@intFromPtr(ptr) < @intFromPtr(end_ptr)) {
+                    const event: *os.linux.inotify_event = @ptrCast(@alignCast(ptr));
+
+                    const dir_rel = ctx.wd_paths.get(event.wd) orelse "";
+                    const name_buf = ptr + @sizeOf(os.linux.inotify_event);
+                    const name = if (event.len > 0)
+                        std.mem.sliceTo(@as([*:0]u8, @ptrCast(name_buf)), 0)
+                    else
+                        "";
+
+                    if (name.len > 0) {
+                        var item: [std.fs.max_path_bytes]u8 = @splat(0);
+                        var cursor: usize = 0;
+                        if (dir_rel.len > 0) {
+                            if (dir_rel.len + 1 >= item.len) {
+                                ptr = @alignCast(ptr + @sizeOf(os.linux.inotify_event) + event.len);
+                                continue;
+                            }
+                            @memcpy(item[cursor .. cursor + dir_rel.len], dir_rel);
+                            cursor += dir_rel.len;
+                            item[cursor] = '/';
+                            cursor += 1;
+                        }
+                        if (cursor + name.len >= item.len) {
+                            ptr = @alignCast(ptr + @sizeOf(os.linux.inotify_event) + event.len);
+                            continue;
+                        }
+                        @memcpy(item[cursor .. cursor + name.len], name);
+                        cursor += name.len;
+                        item[cursor] = 0;
+
+                        _ = ctx.event_queue.putUncancelable(ctx.io, &.{item}, 0) catch {};
+                    }
+
+                    ptr = @alignCast(ptr + @sizeOf(os.linux.inotify_event) + event.len);
+                }
+            }
+        }
+    }
+
+    fn deinitCtx(ctx: *ThreadCtx) void {
+        var it = ctx.wd_paths.valueIterator();
+        while (it.next()) |rel_path| {
+            ctx.allocator.free(rel_path.*);
+        }
+        ctx.wd_paths.deinit(ctx.allocator);
+
+        if (ctx.inotify_fd >= 0) _ = os.linux.close(ctx.inotify_fd);
+        if (ctx.stop_pipe[0] >= 0) _ = os.linux.close(ctx.stop_pipe[0]);
+        if (ctx.stop_pipe[1] >= 0) _ = os.linux.close(ctx.stop_pipe[1]);
+    }
+};
+
 pub const WorkTree = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
+    /// dir is the watched import root. It is the importer's own directory
+    /// handle: the worktree owns it and closes it in deinit.
     dir: std.Io.Dir,
-    fs: livefs.LiveFS,
+    watcher: LiveFS,
     worker: ?std.Io.Future(void),
     stop: std.atomic.Value(bool),
 
@@ -119,66 +324,123 @@ pub const WorkTree = struct {
     cancel_views: bool,
     /// blobs is the store every snapshot's transitive data lives in: file
     /// extents (posted by the Importer during scans), entry wire blobs, and
-    /// anything derived through Handle.wo()/rw(). System-managed worktrees
-    /// share the persistent FSStore; tests back it with a Mem store.
+    /// anything derived through Handle.wo()/rw(). Worktrees built with
+    /// `createOn` share the persistent FSStore; tests back it with a Mem store.
     blobs: stores.RW,
-    /// import_cache backs the Importer: the absolute host path of a file ->
-    /// the extents of its contents as previously imported into blobs. It is
-    /// persistent (LMDB-backed) and shared across worktrees, owned by the
-    /// System; reusing it across scans skips re-reading files whose size and
-    /// mtime are unchanged. It is null when no cache is available.
-    import_cache: ?*wantfs.Importer.Cache,
     /// importer is the single importer this worktree reuses for every scan.
     /// It is rooted at `dir` and carries the `.wantignore` filter.
     importer: wantfs.Importer,
     /// ignore is the root `.wantignore` matcher. It backs the importer's
-    /// filter and is owned by the worktree for its whole lifetime.
-    ignore: wantignore.WantIgnore,
+    /// filter and is owned by the worktree for its whole lifetime. It is held
+    /// behind a stable heap pointer because the importer's filter closure
+    /// borrows it by address; a by-value field could move after the closure is
+    /// taken.
+    ignore: *wantignore.WantIgnore,
 
-    pub fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, blobs: stores.RW, import_cache: ?*wantfs.Importer.Cache) !void {
+    /// openRoot opens `dir` as an absolute, iterable handle so the worktree can
+    /// watch it and hand the importer a stable handle that outlives the
+    /// caller's own.
+    fn openRoot(io: std.Io, dir: std.Io.Dir) !std.Io.Dir {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         const path_len = try std.Io.Dir.realPath(dir, io, &path_buf);
-        const own_dir = try std.Io.Dir.openDirAbsolute(io, path_buf[0..path_len], .{ .iterate = true });
+        return std.Io.Dir.openDirAbsolute(io, path_buf[0..path_len], .{ .iterate = true });
+    }
 
-        var watcher = livefs.LiveFS.init(alloc, io, own_dir) catch |err| {
+    /// createOn builds a WorkTree rooted at `dir` using the System's persistent
+    /// importer cache and blob store. The caller owns the returned worktree and
+    /// must release it with `destroy`.
+    pub fn createOn(system: *sys.System, dir: std.Io.Dir) !*WorkTree {
+        const alloc = system.alloc;
+        const io = system.io;
+        const own_dir = try openRoot(io, dir);
+        const importer = system.dirImporter(own_dir, null) catch |err| {
             own_dir.close(io);
             return err;
         };
-
-        // The worktree owns its root `.wantignore` and the importer filter it
-        // backs. A missing file yields an empty matcher, so imports are simply
-        // not filtered.
-        const ignore = wantignore.WantIgnore.load(io, alloc, own_dir) catch |err| {
-            watcher.deinit();
+        const wt = alloc.create(WorkTree) catch |err| {
             own_dir.close(io);
+            return err;
+        };
+        errdefer alloc.destroy(wt);
+        try wt.init(alloc, io, system.fsstore.rw(), importer);
+        return wt;
+    }
+
+    /// createLocal builds a WorkTree whose importer is constructed directly
+    /// over `blobs` and an optional caller-owned cache, without a System. It is
+    /// the constructor used by tests and other non-System callers.
+    pub fn createLocal(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, blobs: stores.RW, cache: ?*wantfs.Importer.Cache) !*WorkTree {
+        const own_dir = try openRoot(io, dir);
+        const importer = wantfs.Importer.init(io, cache, blobs.wo(), own_dir, null) catch |err| {
+            own_dir.close(io);
+            return err;
+        };
+        const wt = alloc.create(WorkTree) catch |err| {
+            own_dir.close(io);
+            return err;
+        };
+        errdefer alloc.destroy(wt);
+        try wt.init(alloc, io, blobs, importer);
+        return wt;
+    }
+
+    /// init takes ownership of `importer` and its directory handle. It loads
+    /// the root `.wantignore` from that directory, wires it into the importer
+    /// as its filter, scans the tree once, and starts the watcher. On error
+    /// everything it took ownership of is released.
+    fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, blobs: stores.RW, importer: wantfs.Importer) !void {
+        const dir = importer.dir;
+
+        // The matcher is heap-stable: the importer's filter closure borrows it
+        // by address, so it must not move with the worktree.
+        const ignore = try alloc.create(wantignore.WantIgnore);
+        errdefer alloc.destroy(ignore);
+        ignore.* = try wantignore.WantIgnore.load(io, alloc, dir);
+        errdefer ignore.deinit(alloc);
+
+        var watcher = LiveFS.init(alloc, io, dir) catch |err| {
+            ignore.deinit(alloc);
+            alloc.destroy(ignore);
+            dir.close(io);
+            return err;
+        };
+
+        // Create the buffer before publishing `self` so a failure here can
+        // release the watcher without `deinit` ever seeing an undefined
+        // `self.buffer`.
+        const buffer = Buffer.create(alloc) catch |err| {
+            watcher.deinit();
+            ignore.deinit(alloc);
+            alloc.destroy(ignore);
+            dir.close(io);
             return err;
         };
 
         self.* = .{
             .alloc = alloc,
             .io = io,
-            .dir = own_dir,
-            .fs = watcher,
+            .dir = dir,
+            .watcher = watcher,
             .worker = null,
             .stop = .init(false),
             .lock = .init,
             .gen_cond = .init,
             .staging = .{},
-            .buffer = undefined,
+            .buffer = buffer,
             .snapshots = .{},
             .latest_gen = 0,
             .last_compact_ns = monoNowNs(),
             .cancel_views = false,
             .blobs = blobs,
-            .import_cache = import_cache,
-            .importer = undefined,
+            .importer = importer,
             .ignore = ignore,
         };
-        self.buffer = try Buffer.create(self.alloc);
-        self.importer = try wantfs.Importer.init(self.io, self.import_cache, self.blobs.wo(), self.dir, self.ignore.filter());
+        // Wire the `.wantignore` matcher into the importer now that both live
+        // at their final addresses.
+        self.importer.filter = ignore.filter();
+        errdefer self.deinit();
 
         self.scanIntoBuffer("", self.buffer) catch |err| {
-            self.deinit();
             return err;
         };
 
@@ -188,7 +450,7 @@ pub const WorkTree = struct {
         self.latest_gen = 1;
         try self.snapshots.put(self.alloc, self.latest_gen, initial);
 
-        self.worker = std.Io.async(self.io, workerMainAsync, .{self});
+        self.worker = std.Io.async(self.io, workerMain, .{self});
     }
 
     pub fn deinit(self: *WorkTree) void {
@@ -198,7 +460,7 @@ pub const WorkTree = struct {
             worker.await(self.io);
             self.worker = null;
         }
-        self.fs.deinit();
+        self.watcher.deinit();
 
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -212,8 +474,16 @@ pub const WorkTree = struct {
         self.snapshots.deinit(self.alloc);
         self.buffer.destroy(self.alloc);
         self.ignore.deinit(self.alloc);
+        self.alloc.destroy(self.ignore);
 
         self.dir.close(self.io);
+    }
+
+    /// destroy deinits the worktree and frees its allocation. Use it for
+    /// worktrees returned by `createOn`/`createLocal`.
+    pub fn destroy(self: *WorkTree, alloc: std.mem.Allocator) void {
+        self.deinit();
+        alloc.destroy(self);
     }
 
     pub fn compact(self: *WorkTree) !void {
@@ -278,7 +548,7 @@ pub const WorkTree = struct {
 
         while (!self.stop.load(.acquire)) {
             var saw_event = false;
-            while (self.fs.poll(&event_buf)) |path| {
+            while (self.watcher.poll(&event_buf)) |path| {
                 saw_event = true;
                 self.stageEvent(path) catch {};
             }
@@ -306,10 +576,6 @@ pub const WorkTree = struct {
         }
 
         self.compact() catch {};
-    }
-
-    fn workerMainAsync(self: *WorkTree) void {
-        workerMain(self);
     }
 
     fn stageEvent(self: *WorkTree, path: []const u8) !void {
@@ -605,9 +871,8 @@ test "txnfs snapshot lookup works" {
     var blob_store = stores.Mem.init(std.testing.allocator);
     defer blob_store.deinit();
 
-    var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
-    defer txnfs.deinit();
+    var txnfs = try WorkTree.createLocal(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
+    defer txnfs.destroy(std.testing.allocator);
 
     var snap = try txnfs.view(std.testing.io, null);
     defer snap.deinit();
@@ -627,9 +892,8 @@ test "background watcher stages and view compacts" {
     var blob_store = stores.Mem.init(std.testing.allocator);
     defer blob_store.deinit();
 
-    var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
-    defer txnfs.deinit();
+    var txnfs = try WorkTree.createLocal(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
+    defer txnfs.destroy(std.testing.allocator);
 
     var snap1 = try txnfs.view(std.testing.io, null);
     const g1 = snap1.gen;
@@ -659,9 +923,8 @@ test "view waits for next generation when after_gen is set" {
     var blob_store = stores.Mem.init(std.testing.allocator);
     defer blob_store.deinit();
 
-    var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
-    defer txnfs.deinit();
+    var txnfs = try WorkTree.createLocal(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
+    defer txnfs.destroy(std.testing.allocator);
 
     const start_gen = txnfs.generation();
 
@@ -699,9 +962,8 @@ test "large files are split into multiple extents" {
     var blob_store = stores.Mem.init(std.testing.allocator);
     defer blob_store.deinit();
 
-    var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
-    defer txnfs.deinit();
+    var txnfs = try WorkTree.createLocal(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
+    defer txnfs.destroy(std.testing.allocator);
 
     var snap = try txnfs.view(std.testing.io, null);
     defer snap.deinit();
@@ -744,9 +1006,8 @@ test "wantignore filters the worktree snapshot" {
     var blob_store = stores.Mem.init(std.testing.allocator);
     defer blob_store.deinit();
 
-    var txnfs: WorkTree = undefined;
-    try txnfs.init(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
-    defer txnfs.deinit();
+    var txnfs = try WorkTree.createLocal(std.testing.allocator, std.testing.io, tmp.dir, blob_store.rw(), null);
+    defer txnfs.destroy(std.testing.allocator);
 
     var snap = try txnfs.view(std.testing.io, null);
     defer snap.deinit();
@@ -781,9 +1042,8 @@ test "worktree importer writes extents to the shared cache by absolute path" {
     var blob_store = stores.Mem.init(alloc);
     defer blob_store.deinit();
 
-    var txnfs: WorkTree = undefined;
-    try txnfs.init(alloc, io, tmp.dir, blob_store.rw(), &cache);
-    defer txnfs.deinit();
+    var txnfs = try WorkTree.createLocal(alloc, io, tmp.dir, blob_store.rw(), &cache);
+    defer txnfs.destroy(std.testing.allocator);
 
     const st = try tmp.dir.statFile(io, "a.txt", .{});
     var key_buf: [std.fs.max_path_bytes + 1]u8 = undefined;

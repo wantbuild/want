@@ -146,9 +146,8 @@ pub fn build(b: *std.Build) void {
         },
     });
     // `wantignore` parses the root `.wantignore` file and matches import paths
-    // against it (gitignore semantics). It is its own module so both `sys`
-    // (which owns the importer/worktree) and `want` can use it without a
-    // module cycle.
+    // against it (gitignore semantics). It is its own module so `pipeline`
+    // (which owns the worktree) can use it without a module cycle.
     const wantignore_mod = b.addModule("wantignore", .{
         .root_source_file = b.path("src/wantignore/root.zig"),
         .target = target,
@@ -229,8 +228,10 @@ pub fn build(b: *std.Build) void {
         .error_tracing = true,
     });
 
-    // `want` is the build-system module. It depends on `sys` (for the System
-    // and wasm executor) and is used by `cmd` for the `build` command.
+    // `want` is the build-system module: it plans and runs builds from a source
+    // snapshot, owns PathSet, and provides the want-init task builder. It depends
+    // on `sys` (for the System and wasm executor) but not on `pipeline`: the
+    // dependency runs the other way, so `pipeline` can build on `want`.
     const want_mod = b.addModule("want", .{
         .root_source_file = b.path("src/want/root.zig"),
         .target = target,
@@ -241,9 +242,26 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "wantignore", .module = wantignore_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "stdlib", .module = want_stdlib_mod },
+        },
+    });
+
+    // `pipeline` is the continuous-build module. A WorkTree watches a directory
+    // and publishes snapshots of its contents; a Pipeline turns snapshot
+    // generations into build jobs. It depends on `want` for the PathSet query
+    // and the TaskBuilder interface.
+    const pipeline_mod = b.addModule("pipeline", .{
+        .root_source_file = b.path("src/pipeline/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "wantignore", .module = wantignore_mod },
+            .{ .name = "ordered", .module = ordered_module },
+            .{ .name = "lmdb", .module = lmdb_module },
+            .{ .name = "want", .module = want_mod },
         },
     });
 
@@ -259,16 +277,19 @@ pub fn build(b: *std.Build) void {
     // wantfs's git importer consumes the git module; wire the import after the
     // fact since wantfs is declared above.
     wantfs_mod.addImport("git", git_mod);
+    // `sys` builds a git.Repo for System.gitImporter; wire it after the fact too.
+    sys_mod.addImport("git", git_mod);
 
-    // `ui` is the interactive UI. It depends on `sys`, `want`, `git`, and
-    // raylib. It is only referenced by `cmd`, keeping `sys` free of any UI
-    // dependency.
+    // `ui` is the interactive UI. It depends on `sys`, `want`, `pipeline`,
+    // `git`, and raylib. It is only referenced by `cmd`, keeping `sys` free of
+    // any UI dependency.
     const ui_mod = b.addModule("ui", .{
         .root_source_file = b.path("src/ui/ui.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "sys", .module = sys_mod },
             .{ .name = "want", .module = want_mod },
+            .{ .name = "pipeline", .module = pipeline_mod },
             .{ .name = "git", .module = git_mod },
             .{ .name = "raylib", .module = raylib_module },
             .{ .name = "ordered", .module = ordered_module },
@@ -293,6 +314,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "want", .module = want_mod },
+            .{ .name = "pipeline", .module = pipeline_mod },
         },
         .error_tracing = true,
     });
@@ -473,10 +495,10 @@ pub fn build(b: *std.Build) void {
     mod_tests.step.dependOn(&embedded_bins.step);
 
     // `want_tests` covers src/want/test.zig, which runs the embedded
-    // `want-init.wasm` through the host wasm executor. The module root is
-    // `src/want/`, so the test's `@embedFile("embedded/want-init.wasm")`
-    // resolves to the in-module `src/want/embedded/want-init.wasm`.
-    // It depends on `embedded_bins` for the @embedFile of want-init.wasm.
+    // `want-init.wasm` through the host wasm executor. The test's
+    // `@embedFile("embedded/want-init.wasm")` resolves to
+    // `src/want/embedded/want-init.wasm`. It depends on `embedded_bins` for
+    // that @embedFile.
     const want_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/want/test.zig"),
@@ -497,6 +519,16 @@ pub fn build(b: *std.Build) void {
         }),
     });
     want_tests.step.dependOn(&embedded_bins.step);
+
+    // `pipeline_tests` runs the tests defined inside the `pipeline` library
+    // module itself (notably src/pipeline/worktree.zig). A test artifact only
+    // covers its own root module, so importing `pipeline` from `want_tests`
+    // would not run them. It depends on `embedded_bins` because its `sys`
+    // dependency embeds generated payload binaries.
+    const pipeline_tests = b.addTest(.{
+        .root_module = pipeline_mod,
+    });
+    pipeline_tests.step.dependOn(&embedded_bins.step);
 
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
@@ -529,10 +561,14 @@ pub fn build(b: *std.Build) void {
     const wantignore_step = b.step("wantignore", "Build and test the wantignore module");
     wantignore_step.dependOn(&b.addRunArtifact(wantignore_tests).step);
 
+    const pipeline_step = b.step("pipeline", "Build and test the pipeline module");
+    pipeline_step.dependOn(&b.addRunArtifact(pipeline_tests).step);
+
     // `want` covers both the `sys` library module (src/root.zig), the `want`
     // module test (src/want/test.zig runs want-init.wasm on the wasm executor),
     // and the application's `cmd` root module (src/cmd/main.zig), since a test
-    // executable only covers one module at a time.
+    // executable only covers one module at a time. The pipeline module has its
+    // own `pipeline` step.
     const want_step = b.step("want", "Build and test the sys, want, and cmd modules");
     want_step.dependOn(&b.addRunArtifact(mod_tests).step);
     want_step.dependOn(&b.addRunArtifact(want_tests).step);
@@ -550,6 +586,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(zigcelium_step);
     test_step.dependOn(wantfs_step);
     test_step.dependOn(wantignore_step);
+    test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
 
     // `check` is the step ZLS's build-on-save runs (`zig build check`). It
@@ -579,6 +616,7 @@ pub fn build(b: *std.Build) void {
         b.addTest(.{ .root_module = zigcelium_tests.root_module }),
         b.addTest(.{ .root_module = wantfs_tests.root_module }),
         b.addTest(.{ .root_module = wantignore_tests.root_module }),
+        b.addTest(.{ .root_module = pipeline_tests.root_module }),
         b.addTest(.{ .root_module = mod_tests.root_module }),
         b.addTest(.{ .root_module = want_tests.root_module }),
         b.addTest(.{ .root_module = exe_tests.root_module }),

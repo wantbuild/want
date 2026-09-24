@@ -4,9 +4,6 @@ const builtin = @import("builtin");
 const sys_root = @import("sys/root.zig");
 
 pub const System = sys_root.System;
-pub const WorkTree = sys_root.WorkTree;
-pub const Snapshot = sys_root.Snapshot;
-pub const Handle = sys_root.Handle;
 pub const Job = sys_root.Job;
 pub const Task = sys_root.Task;
 pub const JobInfo = sys_root.JobInfo;

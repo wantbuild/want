@@ -717,24 +717,6 @@ test "Module.load reports NotAModule when WANT is missing" {
     try std.testing.expectError(error.NotAModule, want.Module.load(io, alloc, store.rw(), root, null));
 }
 
-test "system and pipeline init/deinit workflow" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root.txt", .data = "ok" });
-
-    var system = try sys_mod.System.init(std.testing.allocator, std.testing.io, tmp.dir);
-    defer system.deinit();
-
-    const wt = try system.addDir(tmp.dir);
-
-    var pipeline: want.Pipeline = undefined;
-    try pipeline.init(&system, wt, std.testing.allocator);
-    defer pipeline.deinit();
-
-    try pipeline.setQuery(&.{});
-}
-
 test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

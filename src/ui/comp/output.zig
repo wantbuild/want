@@ -3,7 +3,7 @@ const framectx = @import("../framectx.zig");
 const job = @import("job.zig");
 const wantfs = @import("wantfs");
 const want = @import("want");
-const sys = @import("sys");
+const pipeline = @import("pipeline");
 
 const Output = @This();
 
@@ -11,7 +11,7 @@ pub fn draw(
     _: *Output,
     alloc: std.mem.Allocator,
     io: std.Io,
-    pipelines: *const std.AutoHashMapUnmanaged(*sys.WorkTree, *want.Pipeline),
+    pipelines: *const std.AutoHashMapUnmanaged(*pipeline.WorkTree, *pipeline.Pipeline),
     ctx: framectx.FrameCtx,
 ) void {
     var y: f32 = 8;
@@ -25,9 +25,9 @@ pub fn draw(
     var it = pipelines.iterator();
     while (it.next()) |entry| {
         const wt = entry.key_ptr.*;
-        const pipeline = entry.value_ptr.*;
+        const pl = entry.value_ptr.*;
 
-        const query = pipeline.getQuery(alloc) catch continue;
+        const query = pl.getQuery(alloc) catch continue;
         defer {
             for (query) |*q| @constCast(q).deinit(alloc);
             alloc.free(query);
@@ -44,9 +44,9 @@ pub fn draw(
             break :blk path_buf[0..n];
         };
 
-        const last_spawned = pipeline.latestSpawnedJob();
-        const last_done = pipeline.latestDoneJob();
-        const last_successful = pipeline.latestJob();
+        const last_spawned = pl.latestSpawnedJob();
+        const last_done = pl.latestDoneJob();
+        const last_successful = pl.latestJob();
 
         const query_line_count = lineCount(query_text);
 

@@ -1,23 +1,32 @@
 const std = @import("std");
-const wantfs = @import("wantfs");
-const zigcelium = @import("zigcelium");
-const pathset = @import("pathset.zig");
 const sys = @import("sys");
+const stores = @import("stores");
+const wantfs = @import("wantfs");
+const want = @import("want");
 
 const System = sys.System;
 const FQJobID = sys.FQJobID;
-const WorkTree = sys.WorkTree;
-const wasm = sys.exec.wasm;
-const want_init = @embedFile("embedded/want-init.wasm");
+const WorkTree = @import("worktree.zig").WorkTree;
+
+/// TaskBuilder builds the `sys.Task` a Pipeline spawns for one snapshot
+/// generation. It is supplied at runtime by the caller, so the pipeline module
+/// never has to know which program runs (or embed it). `ctx` is borrowed and
+/// opaque to the pipeline.
+pub const TaskBuilder = struct {
+    ctx: ?*anyopaque = null,
+    func: *const fn (ctx: ?*anyopaque, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, seg: wantfs.Segment) anyerror!sys.Task,
+};
 
 // Pipeline continuously builds a worktree, by spawning new jobs on System.
 // The caller is responsible for calling deinit.
 pub const Pipeline = struct {
     system: *System,
     wt: *WorkTree,
+    /// task builds the job to run for each new snapshot generation.
+    task: TaskBuilder,
     /// query is the build query: the any-of list of PathSet specs the
     /// pipeline builds for. Empty means nothing is selected.
-    query: []const pathset.PathSet = &.{},
+    query: []const want.PathSet = &.{},
     query_lock: std.Io.Mutex = .init,
     state_lock: std.Io.Mutex = .init,
     last_spawned: ?FQJobID = null,
@@ -26,16 +35,16 @@ pub const Pipeline = struct {
     worker: ?std.Io.Future(void),
     stop: std.atomic.Value(bool),
 
-    pub fn init(
-        self: *Pipeline,
-        system: *System,
-        wt: *WorkTree,
-        allocator: std.mem.Allocator,
-    ) !void {
-        _ = allocator;
+    /// init allocates a Pipeline on `system.alloc`, starts its worker, and
+    /// returns it. Release it with `deinit`, which frees the allocation.
+    pub fn init(system: *System, wt: *WorkTree, task: TaskBuilder) !*Pipeline {
+        const alloc = system.alloc;
+        const self = try alloc.create(Pipeline);
+        errdefer alloc.destroy(self);
         self.* = .{
             .system = system,
             .wt = wt,
+            .task = task,
             .query = &.{},
             .query_lock = .init,
             .state_lock = .init,
@@ -46,6 +55,7 @@ pub const Pipeline = struct {
             .stop = .init(false),
         };
         self.worker = std.Io.async(self.system.io, runAsync, .{self});
+        return self;
     }
 
     pub fn deinit(self: *Pipeline) void {
@@ -56,14 +66,17 @@ pub const Pipeline = struct {
             worker.await(self.system.io);
             self.worker = null;
         }
-        self.query_lock.lockUncancelable(self.system.io);
-        defer self.query_lock.unlock(self.system.io);
-        freeQuery(self.query, self.system.alloc);
+        const alloc = self.system.alloc;
+        const io = self.system.io;
+        self.query_lock.lockUncancelable(io);
+        freeQuery(self.query, alloc);
         self.query = &.{};
+        self.query_lock.unlock(io);
+        alloc.destroy(self);
     }
 
     // setQuery updates the build query, taking an owned copy of `query`.
-    pub fn setQuery(self: *Pipeline, query: []const pathset.PathSet) !void {
+    pub fn setQuery(self: *Pipeline, query: []const want.PathSet) !void {
         const query2 = try cloneQuery(query, self.system.alloc);
         std.log.info("pipeline query updated", .{});
         self.wt.cancelPendingViews();
@@ -75,7 +88,7 @@ pub const Pipeline = struct {
         self.wt.clearPendingViewsCancel();
     }
 
-    pub fn getQuery(self: *Pipeline, alloc: std.mem.Allocator) ![]pathset.PathSet {
+    pub fn getQuery(self: *Pipeline, alloc: std.mem.Allocator) ![]want.PathSet {
         self.query_lock.lockUncancelable(self.system.io);
         defer self.query_lock.unlock(self.system.io);
         return cloneQuery(self.query, alloc);
@@ -83,8 +96,8 @@ pub const Pipeline = struct {
 
     // cloneQuery deep-copies `query` (each PathSet and the slice itself)
     // into `alloc`.
-    fn cloneQuery(query: []const pathset.PathSet, alloc: std.mem.Allocator) ![]pathset.PathSet {
-        const out = try alloc.alloc(pathset.PathSet, query.len);
+    fn cloneQuery(query: []const want.PathSet, alloc: std.mem.Allocator) ![]want.PathSet {
+        const out = try alloc.alloc(want.PathSet, query.len);
         var done: usize = 0;
         errdefer freeQuery(out[0..done], alloc);
         for (query, 0..) |q, i| {
@@ -95,7 +108,7 @@ pub const Pipeline = struct {
     }
 
     // freeQuery releases a query list allocated by cloneQuery.
-    fn freeQuery(query: []const pathset.PathSet, alloc: std.mem.Allocator) void {
+    fn freeQuery(query: []const want.PathSet, alloc: std.mem.Allocator) void {
         if (query.len == 0) return;
         for (query) |*q| @constCast(q).deinit(alloc);
         alloc.free(query);
@@ -131,16 +144,8 @@ pub const Pipeline = struct {
             defer snap.deinit();
             last_gen = snap.gen;
 
-            const op = zigcelium.marshal([]const u8, self.system.io, snap.wo(), "wasm.run") catch continue;
-            const seg = snap.segment();
-            const seg_val = zigcelium.makeAnyValue(wantfs.Segment, self.system.io, snap.wo(), seg) catch continue;
-            const exec_task = wasm.Task{
-                .wasm_binary = want_init,
-                .input = seg_val,
-            };
-            const input = exec_task.toAnyValue(self.system.io, snap.wo()) catch continue;
-
-            const spawned = self.system.spawn(snap.ro, .{ .op_name = op, .input = input }) catch continue;
+            const task = self.task.func(self.task.ctx, self.system.io, self.system.alloc, snap.wo(), snap.segment()) catch continue;
+            const spawned = self.system.spawn(snap.ro, task) catch continue;
             self.state_lock.lockUncancelable(self.system.io);
             self.last_spawned = spawned[0];
             self.state_lock.unlock(self.system.io);
@@ -165,3 +170,21 @@ pub const Pipeline = struct {
         };
     }
 };
+
+test "pipeline init/deinit workflow" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root.txt", .data = "ok" });
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const wt = try WorkTree.createOn(&system, tmp.dir);
+    defer wt.destroy(std.testing.allocator);
+
+    const pl = try Pipeline.init(&system, wt, .{ .func = want.wasmTask });
+    defer pl.deinit();
+
+    try pl.setQuery(&.{});
+}

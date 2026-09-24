@@ -6,13 +6,12 @@ const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const lmdb = @import("lmdb");
+const git = @import("git");
 
 const Job = @import("job.zig").Job;
 const Task = @import("job.zig").Task;
 const JobLimits = @import("job.zig").JobLimits;
-const WorkTree = @import("worktree.zig").WorkTree;
 const CachedFS = @import("cachedfs.zig").CachedFS;
-const MemFS = wantfs.MemFS;
 
 const btree_branching_factor = 8;
 
@@ -32,11 +31,8 @@ pub const System = struct {
 
     root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
-    // watched_dirs are directories that are being continuously imported.
-    watched_dirs: WorkTreeHM = .{},
     ports: PortHM,
 
-    const WorkTreeHM = std.StringHashMapUnmanaged(*WorkTree);
     pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Resource);
 
@@ -77,7 +73,6 @@ pub const System = struct {
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
-            .watched_dirs = .{},
         };
         try self.runtime_dir.createDirPath(self.io, "root_job");
         return self;
@@ -102,14 +97,6 @@ pub const System = struct {
         }
         self.op_names.deinit(self.alloc);
 
-        var it = self.watched_dirs.iterator();
-        while (it.next()) |entry| {
-            self.alloc.free(entry.key_ptr.*);
-            const tfs = entry.value_ptr.*;
-            tfs.deinit();
-            self.alloc.destroy(tfs);
-        }
-        self.watched_dirs.deinit(self.alloc);
         var pit = self.ports.iterator();
         while (pit.next()) |entry| {
             // host ports carry an interned copy of their path (see add_port);
@@ -137,41 +124,22 @@ pub const System = struct {
         try self.op_names.put(self.alloc, task.op_name, op_name);
     }
 
-    // import is the first step in the build, it loads the directory into the system
-    // and returns an FS.
-    // memory referenced by FS is owned by the System.
-    pub fn import(self: *System, dir: std.Io.Dir) !MemFS {
-        var tfs: WorkTree = undefined;
-        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw(), &self.import_cache);
-        defer tfs.deinit();
-        return try tfs.exportFS(self.alloc);
+    // dirImporter builds an Importer rooted at `dir`, sharing the system's
+    // persistent importer cache and blob store. `filter` is an optional path
+    // predicate applied during walks (e.g. the worktree's `.wantignore`); it is
+    // borrowed and must outlive the returned importer. `dir` is likewise
+    // borrowed: the caller must keep the handle open for as long as the
+    // importer is used.
+    pub fn dirImporter(self: *System, dir: std.Io.Dir, filter: ?wantfs.Importer.Filter) !wantfs.Importer {
+        return wantfs.Importer.init(self.io, &self.import_cache, self.fsstore.rw().wo(), dir, filter);
     }
 
-    // add_dir adds a directory to the system.
-    // It returns a TxnFS, which can be used watched for changes.
-    pub fn addDir(self: *System, dir: std.Io.Dir) !*WorkTree {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path_len = try std.Io.Dir.realPath(dir, self.io, &path_buf);
-        const path = path_buf[0..path_len];
-
-        if (self.watched_dirs.get(path)) |existing| {
-            return existing;
-        }
-
-        const path_key = try self.alloc.dupe(u8, path);
-        errdefer self.alloc.free(path_key);
-
-        const tfs = try self.alloc.create(WorkTree);
-        errdefer self.alloc.destroy(tfs);
-
-        try tfs.init(self.alloc, self.io, dir, self.fsstore.rw(), &self.import_cache);
-        errdefer tfs.deinit();
-
-        try self.watched_dirs.put(self.alloc, path_key, tfs);
-        return tfs;
+    // gitImporter builds a GitImporter for the repository rooted at `dir`,
+    // sharing the system's blob store. `dir` must contain `.git`; the caller
+    // must keep the handle open for as long as the returned importer is used.
+    pub fn gitImporter(self: *System, dir: std.Io.Dir) !wantfs.GitImporter {
+        const repo = try git.Repo.init(dir, self.io);
+        return wantfs.GitImporter.init(repo, self.fsstore.rw().wo());
     }
 
     // spawn spawns a root job and immediately returns it.
@@ -342,10 +310,6 @@ pub const Resource = union(enum) {
     stdout: std.Io.File,
     /// stderr is the process's standard error stream.
     stderr: std.Io.File,
-    /// wtro is a read-only WorkTree
-    wt_ro: *WorkTree,
-    // wtrw is a read-write WorkTree
-    wt_rw: *WorkTree,
     host_ro: []const u8,
     host_rw: []const u8,
     /// internet grants the capability to reach the internet: a container tun

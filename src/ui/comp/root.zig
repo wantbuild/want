@@ -10,6 +10,7 @@ const framectx = @import("../framectx.zig");
 const git = @import("git");
 const wantfs = @import("wantfs");
 const want = @import("want");
+const pipeline = @import("pipeline");
 const sys = @import("sys");
 
 const filetree_min_width: f32 = 500;
@@ -89,7 +90,7 @@ pub const UserInput = union(enum) {
     focus_left,
     selection_changed,
     update_fs: struct {
-        wt: *sys.WorkTree,
+        wt: *pipeline.WorkTree,
         fs: wantfs.MemFS,
     },
 };
@@ -102,7 +103,7 @@ pub const Action = union(enum) {
     launch_tool: struct {
         // Both the path and handle are owned by the action
         path: []const u8,
-        snapshot: *sys.Handle,
+        snapshot: *pipeline.Handle,
     },
 };
 
@@ -119,13 +120,13 @@ pub const State = struct {
     keymap: KeyMap,
     selection_color: framectx.U32,
     system: *sys.System,
-    pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *want.Pipeline),
+    pipelines: std.AutoHashMapUnmanaged(*pipeline.WorkTree, *pipeline.Pipeline),
     font_size: f32,
     active_palette: PaletteType,
     palette_state: palette.State,
     repo_remote_url: ?[:0]const u8,
 
-    pub fn init(alloc: std.mem.Allocator, io: std.Io, repo: git.Repo, system: *sys.System, worktrees: []const *sys.WorkTree, state_lock: *std.Io.Mutex) !State {
+    pub fn init(alloc: std.mem.Allocator, io: std.Io, repo: git.Repo, system: *sys.System, worktrees: []const *pipeline.WorkTree, state_lock: *std.Io.Mutex) !State {
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd_len = try std.Io.Dir.realPath(repo.dir, io, &cwd_buf);
         const wd_path = try alloc.dupeSentinel(u8, cwd_buf[0..cwd_len], 0);
@@ -138,14 +139,13 @@ pub const State = struct {
             alloc.free(url);
         }
 
-        var pipelines: std.AutoHashMapUnmanaged(*sys.WorkTree, *want.Pipeline) = .{};
+        var pipelines: std.AutoHashMapUnmanaged(*pipeline.WorkTree, *pipeline.Pipeline) = .{};
         errdefer pipelines.deinit(alloc);
 
         for (worktrees) |wt| {
-            const pipeline = try alloc.create(want.Pipeline);
-            errdefer alloc.destroy(pipeline);
-            try pipeline.init(system, wt, alloc);
-            try pipelines.put(alloc, wt, pipeline);
+            const pl = try pipeline.Pipeline.init(system, wt, .{ .func = want.wasmTask });
+            errdefer pl.deinit();
+            try pipelines.put(alloc, wt, pl);
         }
 
         return .{
@@ -171,10 +171,7 @@ pub const State = struct {
 
     pub fn deinit(self: *State, alloc: std.mem.Allocator) void {
         var pit = self.pipelines.valueIterator();
-        while (pit.next()) |pipeline| {
-            pipeline.*.deinit();
-            alloc.destroy(pipeline.*);
-        }
+        while (pit.next()) |pl| pl.*.deinit();
         self.pipelines.deinit(alloc);
         self.watchlist_state.deinit(alloc);
         self.inspector_state.deinit(alloc);
@@ -211,7 +208,7 @@ pub const State = struct {
         const rel_path = self.file_view.currentSelectedPath() orelse "";
         const path_copy = alloc.dupe(u8, rel_path) catch return;
 
-        var handle_ptr: ?*sys.Handle = null;
+        var handle_ptr: ?*pipeline.Handle = null;
         if (self.primaryWorkTree()) |wt| {
             if (wt.view(io, null)) |handle| {
                 handle_ptr = handle.clone(alloc) catch null;
@@ -279,7 +276,7 @@ pub const State = struct {
         return std.mem.span(value);
     }
 
-    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, wt: *sys.WorkTree, fs: wantfs.MemFS) void {
+    fn applyUpdateFS(self: *State, alloc: std.mem.Allocator, io: std.Io, wt: *pipeline.WorkTree, fs: wantfs.MemFS) void {
         defer freeFS(alloc, fs);
         self.file_view.replaceFromFS(alloc, wt, fs) catch return;
         self.applySelectionChanged(alloc, io);
@@ -361,8 +358,8 @@ pub const State = struct {
         defer owned.deinit(alloc);
 
         var it = self.pipelines.valueIterator();
-        while (it.next()) |pipeline| {
-            pipeline.*.setQuery(owned.children) catch {};
+        while (it.next()) |pl| {
+            pl.*.setQuery(owned.children) catch {};
         }
     }
 
@@ -417,7 +414,7 @@ pub const State = struct {
         };
     }
 
-    pub fn primaryWorkTree(self: *const State) ?*sys.WorkTree {
+    pub fn primaryWorkTree(self: *const State) ?*pipeline.WorkTree {
         var it = self.pipelines.keyIterator();
         if (it.next()) |wt| return wt.*;
         return null;

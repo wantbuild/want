@@ -1,7 +1,4 @@
 pub const System = @import("sys.zig").System;
-pub const WorkTree = @import("worktree.zig").WorkTree;
-pub const Snapshot = @import("worktree.zig").Snapshot;
-pub const Handle = @import("worktree.zig").Handle;
 pub const Job = @import("job.zig").Job;
 pub const Task = @import("job.zig").Task;
 pub const JobInfo = @import("job.zig").JobInfo;

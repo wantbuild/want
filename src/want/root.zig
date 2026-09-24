@@ -26,7 +26,19 @@ pub const shapeResult = buildm.shapeResult;
 pub const freeBuiltFiles = buildm.freeBuiltFiles;
 pub const BuiltFile = buildm.BuiltFile;
 pub const PathSet = pathset.PathSet;
-pub const Pipeline = @import("pipeline.zig").Pipeline;
+/// wasmTask is the want-init task builder: it matches `pipeline.TaskBuilder`
+/// and runs the embedded want-init payload against a worktree snapshot.
+pub const wasmTask = @import("wasm_task.zig").task;
+
+/// Source is a snapshot of a workspace tree handed to `run`/`buildWorkspace`.
+/// The caller (e.g. `cmd`) owns the WorkTree it came from and must keep it
+/// alive for the duration; `want` never creates or owns one.
+pub const Source = struct {
+    ro: stores.RO,
+    wo: stores.WO,
+    rw: stores.RW,
+    segment: wantfs.Segment,
+};
 
 const spore_exec = sys.exec.spore;
 
@@ -36,34 +48,6 @@ const spore_exec = sys.exec.spore;
 // spore_stdlib) so `run` can hand it to a spore Builder alongside the
 // worktree source and the spore stdlib.
 pub const StdLib = spore.JSONSource.init(@import("stdlib").json);
-
-/// View mounts the current working directory and returns the worktree snapshot
-/// along with the `_/`-prefixed target path for `path`.
-const View = struct {
-    snap: sys.Handle,
-    target: []u8,
-
-    fn deinit(self: *View, allocator: std.mem.Allocator) void {
-        allocator.free(self.target);
-        self.snap.deinit();
-    }
-};
-
-fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
-    var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
-    defer dir.close(io);
-    const wt = try bsys.addDir(dir);
-    var snap = try wt.view(io, null);
-    errdefer snap.deinit();
-
-    // The worktree root lives under the "_/" namespace so user files can't
-    // collide with the standard library's top-level packages. The source's
-    // prefix strips "_/" before the unprefixed root is queried.
-    const target = try std.fmt.allocPrint(bsys.alloc, "_/{s}", .{path});
-    errdefer bsys.alloc.free(target);
-
-    return .{ .snap = snap, .target = target };
-}
 
 /// assembleCtx builds the build context namespace `run` hands to a spore
 /// program's `main`: the well-known keys (`sys`, `stdin`, `stdout`, `stderr`,
@@ -184,23 +168,27 @@ fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec
 /// populated with the sys, stdin, stdout, and stderr ports. When `net` is set,
 /// a `net/<ifname>` entry carries that backend so scripts can attach it to a
 /// specific container. Imports resolve against the worktree (under `_/`), the
-/// embedded want stdlib, and the spore stdlib. It mirrors `view`/`run` in
-/// src/cmd/spore.zig.
-pub fn run(io: std.Io, bsys: *sys.System, path: []const u8, net: ?NetSpec) !void {
+/// embedded want stdlib, and the spore stdlib. `source` is a snapshot of the
+/// caller's workspace.
+pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net: ?NetSpec) !void {
     const allocator = bsys.alloc;
-    var v = try view(io, bsys, path);
-    defer v.deinit(allocator);
 
-    const ro = v.snap.ro;
-    const wo = v.snap.wo();
+    // The worktree root lives under the "_/" namespace so user files can't
+    // collide with the standard library's top-level packages. The source's
+    // prefix strips "_/" before the unprefixed root is queried.
+    const target = try std.fmt.allocPrint(allocator, "_/{s}", .{path});
+    defer allocator.free(target);
+
+    const ro = source.ro;
+    const wo = source.wo;
 
     const stdlib_seg = try wantStdLibRoot(allocator, io, wo);
     const task = spore_exec.RunTask{
         .srcs = &.{
-            .{ .prefix = "_/", .root = v.snap.segment() },
+            .{ .prefix = "_/", .root = source.segment },
             .{ .prefix = "", .root = stdlib_seg },
         },
-        .path = v.target,
+        .path = target,
         .ns = try assembleCtx(io, bsys, wo, net),
     };
     const spawned = try spore_exec.spawnRun(io, bsys, ro, wo, task);
@@ -224,34 +212,31 @@ pub fn run(io: std.Io, bsys: *sys.System, path: []const u8, net: ?NetSpec) !void
     try stdout_writer.flush();
 }
 
-/// buildWorkspace is the `want build`/`want ls`/`want cat` entrypoint. It
-/// snapshots the current working directory into a wantfs tree and loads the
-/// module: the root WANT file is parsed into a ModuleConfig through spore's
-/// Builder.evalScript, and the tree is filtered down to the .want/.wants
-/// planning files. It then plans the build (DESIGN steps 2-3): every planning
-/// file is evaluated into targets by the want.plan op, and the resulting Plan
-/// is validated against the source tree and across targets. Finally it runs
-/// the build (DESIGN step 4) and returns the merged output tree.
+/// buildWorkspace is the `want build`/`want ls`/`want cat` entrypoint. It loads
+/// the module from the caller-supplied `source` snapshot: the root WANT file is
+/// parsed into a ModuleConfig through spore's Builder.evalScript, and the tree
+/// is filtered down to the .want/.wants planning files. It then plans the build
+/// (DESIGN steps 2-3): every planning file is evaluated into targets by the
+/// want.plan op, and the resulting Plan is validated against the source tree
+/// and across targets. Finally it runs the build (DESIGN step 4) and returns
+/// the merged output tree.
 ///
 /// The output is never written to disk: it lives in the system's content
 /// store, so `want ls`/`want cat` read it back by path. The caller must keep
 /// `jsys` alive while using the returned Root.
-pub fn buildWorkspace(jsys: *sys.System) !wantfs.Segment {
+pub fn buildWorkspace(jsys: *sys.System, source: Source) !wantfs.Segment {
     const io = jsys.io;
     const alloc = jsys.alloc;
-
-    var v = try view(io, jsys, "");
-    defer v.deinit(alloc);
 
     // The snapshot's blobs live in its own store, so reads and writes (the
     // parsed config and the filtered planning tree) go through that store's
     // RW handle.
-    const rw = v.snap.rw();
+    const rw = source.rw;
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    var mod = buildm.Module.load(io, alloc, rw, v.snap.segment(), &diags) catch |err| {
+    var mod = buildm.Module.load(io, alloc, rw, source.segment, &diags) catch |err| {
         if (err != error.NotAModule and err != error.InvalidModuleConfig) return err;
         switch (err) {
             error.NotAModule => std.log.err("not a module: no WANT file at the root of the current directory", .{}),
@@ -262,7 +247,7 @@ pub fn buildWorkspace(jsys: *sys.System) !wantfs.Segment {
             // Re-read the WANT source so the diagnostics carry line/column
             // positions. If the re-read fails, fall back to the bare
             // diagnostics render (byte offsets only).
-            const rendered = if (wantfs.readFileAlloc(io, alloc, rw.ro(), v.snap.segment(), buildm.MODULE_CONFIG_PATH)) |src| blk: {
+            const rendered = if (wantfs.readFileAlloc(io, alloc, rw.ro(), source.segment, buildm.MODULE_CONFIG_PATH)) |src| blk: {
                 defer alloc.free(src);
                 break :blk try buildm.renderDiags(alloc, src, &diags);
             } else |_| try diags.render(alloc);
@@ -281,7 +266,7 @@ pub fn buildWorkspace(jsys: *sys.System) !wantfs.Segment {
     // want stdlib is rendered as a wantfs tree in the snapshot store (the
     // store cfgfs lives in) so the plan op can import the .want files'
     // build/paths/zig packages.
-    const stdlib_root = try wantStdLibRoot(alloc, io, v.snap.wo());
+    const stdlib_root = try wantStdLibRoot(alloc, io, source.wo);
     var planned = try buildm.plan(jsys, rw, mod, stdlib_root);
     defer planned.deinit(alloc);
     std.log.info("plan ready: {d} target(s)", .{planned.targets.len});
@@ -296,8 +281,8 @@ pub fn buildWorkspace(jsys: *sys.System) !wantfs.Segment {
 /// spawnBuild is the `want build` entrypoint: it runs the workspace build and
 /// discards the returned output tree (the build's only on-disk effect is
 /// through the store; outputs are not materialized).
-pub fn spawnBuild(jsys: *sys.System) !void {
-    _ = try buildWorkspace(jsys);
+pub fn spawnBuild(jsys: *sys.System, source: Source) !void {
+    _ = try buildWorkspace(jsys, source);
 }
 
 /// Child is one immediate child of a listed directory: its name and whether it

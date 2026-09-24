@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("sys");
+const pipeline = @import("pipeline");
 const spore = @import("spore");
 const spore_exec = sys.exec.spore;
 const myc = @import("mycelium");
@@ -40,19 +41,22 @@ fn fmtCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 /// View mounts the current working directory and returns the worktree snapshot
 /// along with the `_/`-prefixed target path for `path`.
 const View = struct {
-    snap: sys.Handle,
+    wt: *pipeline.WorkTree,
+    snap: pipeline.Handle,
     target: []u8,
 
     fn deinit(self: *View, allocator: std.mem.Allocator) void {
         allocator.free(self.target);
         self.snap.deinit();
+        self.wt.destroy(allocator);
     }
 };
 
 fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
-    const wt = try bsys.addDir(dir);
+    const wt = try pipeline.WorkTree.createOn(bsys, dir);
+    errdefer wt.destroy(bsys.alloc);
     var snap = try wt.view(io, null);
     errdefer snap.deinit();
 
@@ -62,7 +66,7 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
     const target = try std.fmt.allocPrint(bsys.alloc, "_/{s}", .{path});
     errdefer bsys.alloc.free(target);
 
-    return .{ .snap = snap, .target = target };
+    return .{ .wt = wt, .snap = snap, .target = target };
 }
 
 fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {

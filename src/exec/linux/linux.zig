@@ -153,8 +153,6 @@ pub const Executor = struct {
                     break :blk switch (port) {
                         .host_ro => |path| .{ .dst = m.dst, .src = .{ .host_ro = path } },
                         .host_rw => |path| .{ .dst = m.dst, .src = .{ .host_rw = path } },
-                        .wt_ro => return error.WorkTreeMountsNotImplemented,
-                        .wt_rw => return error.WorkTreeMountsNotImplemented,
                         .sys => return error.SysPortNotImplemented,
                         .stdin => return error.StdinPortNotForMounts,
                         .stdout => return error.StdoutPortNotForMounts,
@@ -634,14 +632,6 @@ pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struc
         .input = try exec_root.task_marshaller.makeAnyValue(CSpawnTask, io, wo, x),
     };
     return try bsys.spawn(s.ro(), task);
-}
-
-pub fn createWorkTreeMountSrc(s: *sys.System, wt: *sys.WorkTree, perm: enum { wtrw, wtro }) !CSpawnTask.Mount.Src {
-    const mport = try s.add_port(switch (perm) {
-        .wtro => .{ .wt_ro = wt },
-        .wtrw => .{ .wt_rw = wt },
-    });
-    return .{ .port = mport };
 }
 
 pub fn createHostPathMountSrc(s: *sys.System, p: []const u8, perm: enum { host_rw, host_ro }) !CSpawnTask.Mount.Src {
