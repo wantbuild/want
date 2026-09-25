@@ -74,11 +74,13 @@ pub const SpawnReq = struct {
 
 /// JobReq is the JobCtx port's motor: what a VM program asks the host to do.
 /// `spawn` carries a SpawnReq; `inspect` and `awaitAny` operate on the 32-bit
-/// child job index (`sys.JobID`).
+/// child job index (`sys.JobID`). `limits` takes no payload and asks for the
+/// requesting job's own spawn-time ceiling.
 pub const JobReq = union(enum) {
     spawn: SpawnReq,
     inspect: sys.JobID,
     awaitAny: []const sys.JobID,
+    limits: void,
 };
 
 /// JobResp is the JobCtx port's sensor: the host's response. The active case
@@ -87,6 +89,7 @@ pub const JobResp = union(enum) {
     spawned: sys.JobID,
     inspected: JobState,
     awaited: sys.JobID,
+    limits: sys.Resources,
 };
 
 pub const OP_RUN = "mvm.run";
@@ -284,8 +287,9 @@ fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.An
 
 /// interactFn is the IOHandler callback built from a JobCtx + System. The sys
 /// (JobCtx) port's motor is a JobReq TaggedUnion and its sensor a JobResp
-/// TaggedUnion: spawn(Task) -> JobID, inspect(JobID) -> JobState, and
-/// awaitAny(List[JobID]) -> JobID, all on the 32-bit child job index.
+/// TaggedUnion: spawn(Task) -> JobID, inspect(JobID) -> JobState,
+/// awaitAny(List[JobID]) -> JobID, all on the 32-bit child job index, and
+/// limits() -> Resources, the requesting job's own ceiling.
 /// The stdin/stdout/stderr ports carry the host file they read from/write to
 /// (interning the port resolves it to the file): stdout/stderr write value's
 /// bytes to the file (returning Unit) and stdin reads a chunk from the file
@@ -302,7 +306,7 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
             defer arena.deinit();
             const alloc = arena.allocator();
 
-            // The motor is a JobReq TaggedUnion: spawn/inspect/awaitAny,
+            // The motor is a JobReq TaggedUnion: spawn/inspect/awaitAny/limits,
             // dispatched by its active case. The spore side uncrafts the Task
             // to its plain Product before the request, matching sys.Task
             // (task_marshaller never annotates it).
@@ -350,6 +354,11 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                 .awaitAny => |ids| await_blk: {
                     const id = try jc.awaitAny(ids);
                     break :await_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .awaited = id });
+                },
+                .limits => limits_blk: {
+                    // The caller's own spawn-time ceiling, so a child spawned
+                    // with it inherits the parent's limit unchanged.
+                    break :limits_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .limits = jc.limit() });
                 },
             };
         },
@@ -434,7 +443,7 @@ test "mvm.apply Task marshals and unmarshals" {
     try std.testing.expectEqual(myc.TypeCode.LIST, got.input._type.type2.code);
 }
 
-test "JobCtx port: spawn, awaitAny, inspect" {
+test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -451,7 +460,8 @@ test "JobCtx port: spawn, awaitAny, inspect" {
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
-    const parent = (try system.spawn(rw.ro(), parent_task, try sys.systemLimit()))[1];
+    const parent_limit = try sys.systemLimit();
+    const parent = (try system.spawn(rw.ro(), parent_task, parent_limit))[1];
 
     // The VM's read-through writable store; the request/response AnyValues are
     // posted here, as the bytecode INTERACT op would.
@@ -510,6 +520,18 @@ test "JobCtx port: spawn, awaitAny, inspect" {
     };
     const value = try zigcelium.unwrapAnyValue(u8, io, alloc, vm_store.ro(), ok);
     try std.testing.expectEqual(@as(u8, 42), value);
+
+    // limits() -> Resources: the requesting job's own spawn-time ceiling, the
+    // value a spore caller passes straight back to spawn to propagate it down.
+    const req_limits = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .limits = {} });
+    const resp_limits_av = try interactFn(@ptrCast(&jc), sys_port, req_limits, vm_store.rw());
+    const resp_limits = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_limits_av);
+    const got_limits = switch (resp_limits) {
+        .limits => |l| l,
+        else => return error.Unexpected,
+    };
+    try std.testing.expectEqual(parent_limit.memory, got_limits.memory);
+    try std.testing.expectEqual(parent_limit.cpu, got_limits.cpu);
 }
 
 test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {

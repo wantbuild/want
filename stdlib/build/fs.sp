@@ -52,7 +52,7 @@ mkPickTask = \(root: FS, path: String) PickTask {
 /// FS (the shape linux.cspawn's executable wants), or a directory's subtree
 /// becomes the new root.
 .pick = \(jc: JobCtx, root: FS, path: String) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "want.pick"
+    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) "want.pick"
         (#anyValue (mkPickTask root path)))))
 }
 
@@ -103,7 +103,7 @@ mkPlaceTask = \(ents: (#List PlaceEnt)) PlaceTask {
 /// want.place op: each entry's file becomes a file at its name. Mounting a
 /// file adds the name to its index prefix, so no file data is copied.
 .place = \(jc: JobCtx, ents: (#List PlaceEnt)) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "want.place"
+    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) "want.place"
         (#anyValue (mkPlaceTask ents)))))
 }
 
@@ -124,7 +124,7 @@ mkLsTask = \(root: FS, path: String) LsTask {
 /// list of names in ascending order. The path "" names the root of the tree.
 /// The host faults if path is not an existing directory.
 .ls = \(jc: JobCtx, root: FS, path: String) (#List String) {
-    (#unwrapAnyValue (#List String) (await jc (spawn jc (defaultLimits) "want.ls"
+    (#unwrapAnyValue (#List String) (await jc (spawn jc (limits jc) "want.ls"
         (#anyValue (mkLsTask root path)))))
 }
 
@@ -132,6 +132,6 @@ mkLsTask = \(root: FS, path: String) LsTask {
 /// operator. It is the value callers pass where a module cache is required but
 /// the module has no dependencies.
 .emptyDir = \(jc: JobCtx) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "want.emptyDir"
+    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) "want.emptyDir"
         (#anyValue ((#Product) {})))))
 }

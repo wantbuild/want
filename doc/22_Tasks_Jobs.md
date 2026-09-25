@@ -51,8 +51,10 @@ port has the type `build.JobCtx`, and a Task's `do` proc receives it on
 
 Through the port a computation can:
 
-- `spawn jc op input`: start a child Job for a Task and get its `JobID`
-  immediately.
+- `spawn jc limits op input`: start a child Job for a Task and get its `JobID`
+  immediately, under a resource ceiling.
+- `limits jc`: the current Job's resource ceiling. Spawning with it passes the
+  ceiling down unchanged.
 - `await jc id`: block until that child finishes and return its result; a child
   that failed faults the parent.
 - `inspect jc id`: check a child's state without blocking.

@@ -28,15 +28,6 @@ ns = (#import "std:ns")
 /// is in bytes; `cpu` is in microseconds per second (1_000_000 is one core).
 .Limits = (#Struct {.memory = B64 .cpu = B64})
 
-/// defaultLimits returns the ceiling every build spawn requests: 4 GiB of
-/// memory and 4 cores of CPU bandwidth.
-.defaultLimits = \() Limits {
-    {
-        .memory = (B64 4294967296)
-        .cpu = (B64 4000000)
-    }
-}
-
 /// SpawnReq is the spawn request payload: the child's limits and its task
 /// (the plain uncrafted `(Product String AnyValue)` the host's sys.Task
 /// marshals to).
@@ -45,12 +36,13 @@ ns = (#import "std:ns")
     .task   = (#Product String AnyValue)
 })
 
-/// JobReq is the JobCtx (sys) port motor: spawn a Task, inspect a JobID, or
-/// await any of a list of JobIDs.
+/// JobReq is the JobCtx (sys) port motor: spawn a Task, inspect a JobID,
+/// await any of a list of JobIDs, or read the current Job's own limits.
 .JobReq = (#TaggedUnion {
     .spawn    = SpawnReq
     .inspect  = JobID
     .awaitAny = (#List JobID)
+    .limits   = Unit
 })
 
 /// JobResp is the JobCtx (sys) port sensor: the response's active case
@@ -59,6 +51,7 @@ ns = (#import "std:ns")
     .spawned   = JobID
     .inspected = JobState
     .awaited   = JobID
+    .limits    = Limits
 })
 
 /// JobCtx is the build's job port: the capability a task needs to spawn child
@@ -78,7 +71,7 @@ mkTask = \(op: String, input: AnyValue) Task {
     (#unwrapAnyValue JobCtx ((ns.get ctx "sys") 1))
 }
 
-/// jobReqSpawn/jobReqInspect/jobReqAwaitAny build the JobReq motor cases.
+/// jobReqSpawn/jobReqInspect/jobReqAwaitAny/jobReqLimits build the JobReq motor cases.
 /// They give the union literals a declared return type, since a bare `{.case}`
 /// literal needs an expected TaggedUnion type.
 jobReqSpawn = \(limits: Limits, task: Task) JobReq {
@@ -91,6 +84,10 @@ jobReqInspect = \(id: JobID) JobReq {
 
 jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
     {.awaitAny = ids}
+}
+
+jobReqLimits = \() JobReq {
+    {.limits = {}}
 }
 
 /// spawn asks the host to run the operator op on input as a child job under
@@ -118,6 +115,16 @@ jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
     resp = (#interact jc (jobReqInspect id))
 
     (resp 1)
+}
+
+/// limits returns the current Job's spawn-time resource ceiling. Spawning a
+/// child with it passes the ceiling down unchanged, so no level of the job
+/// tree invents a limit of its own. The host answers with the `.limits` case
+/// (resp 3), whose payload is the Limits struct.
+.limits = \(jc: JobCtx) Limits {
+    resp = (#interact jc (jobReqLimits))
+
+    (resp 3)
 }
 
 /// failJob faults the machine with `av`. It is always invoked through an

@@ -254,7 +254,7 @@ sys   = (#import "sys")
 .run = \(jc: build.JobCtx, cspec: CSpec) CSpawnResult {
     (#unwrapAnyValue CSpawnResult (build.await
         jc
-        (build.spawn jc (build.defaultLimits)
+        (build.spawn jc (build.limits jc)
             "linux.cspawn"
             (#anyValue cspec)
         )

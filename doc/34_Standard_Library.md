@@ -31,12 +31,13 @@ The core of the build library (`stdlib/build`).
 - `JobCtx`: the jobs port used to spawn and await child Jobs.
 - `Task`, `JobID`, `JobState`, `JobResult`: the job system's wire types.
 - `Limits`: the resource ceiling a spawn requests for its child
-  (`(#Struct { .memory = B64 })`); `defaultLimits` is the 4 GiB every build
-  spawn uses.
+  (`(#Struct { .memory = B64 .cpu = B64 })`).
 
 ### Jobs
 - `spawn jc limits op input -> JobID`: start a child job for a Task under
   `limits`.
+- `limits jc -> Limits`: the current job's spawn-time ceiling. Passing it to
+  `spawn` propagates the ceiling down the tree unchanged.
 - `await jc id -> AnyValue`: wait for a child; a failed child faults the parent.
 - `inspect jc id -> JobState`: check a child without blocking.
 - `awaitAny jc ids -> JobID`: wait for any of several children.

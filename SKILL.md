@@ -256,8 +256,9 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 
 | Name | Description |
 | --- | --- |
-| `build.JobCtx` | `(#Port JobReq JobResp)`; spawn/await/inspect child jobs. |
-| `build.spawn` | `(spawn jc limits op input)` → `JobID`; enqueue work under a `Limits` ceiling (`build.defaultLimits` is 4 GiB). |
+| `build.JobCtx` | `(#Port JobReq JobResp)`; spawn/await/inspect child jobs and read their limits. |
+| `build.spawn` | `(spawn jc limits op input)` → `JobID`; enqueue work under a `Limits` ceiling. |
+| `build.limits` | `(limits jc)` → the current job's `Limits`; pass it to `spawn` to propagate the ceiling unchanged. |
 | `build.await` | `(await jc id)` blocks, returns the result (faults on error). |
 | `build.awaitAny` | `(awaitAny jc ids)` → the first `JobID` done. |
 | `build.inspect` | `(inspect jc id)` → `JobState` (non-blocking). |
