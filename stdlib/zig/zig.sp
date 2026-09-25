@@ -172,14 +172,21 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
     })
 }
 
-/// build runs the `binaries` build step over the source tree `src` (see
-/// buildArgs) and returns the captured output tree (the installed release
-/// binary, e.g. want_amd64-linux). The container's exit code is not checked
-/// here: a failed build yields whatever zig wrote before failing, which the
-/// caller observes as a missing or partial tree. Use checkExit when a failure
-/// must fault the build.
-.build = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS) std.FS {
-    res = (buildArgs jc src pkgfs ((#List String) ["binaries", "-Draylib_display=headless"]))
+/// build runs the `binaries` build step over the source tree `src` for the Zig
+/// target triple `target` (see buildArgs) and returns the captured output tree
+/// (the install prefix, containing the installed `want` binary). It builds with
+/// `ReleaseFast` for a static, self-contained release binary (e.g.
+/// `x86_64-linux-musl`). The container's exit code is not checked here: a
+/// failed build yields whatever zig wrote before failing, which the caller
+/// observes as a missing or partial tree. Use checkExit when a failure must
+/// fault the build.
+.build = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS, target: String) std.FS {
+    res = (buildArgs jc src pkgfs ((#List String) [
+        "binaries",
+        "-Draylib_display=headless",
+        (#concat "-Dtarget=" target),
+        "-Doptimize=ReleaseFast",
+    ]))
 
     ((res 1) 1)
 }

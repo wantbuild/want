@@ -206,11 +206,11 @@ test "linux.cspawn enforces the cpu limit" {
         .{ .dst = "/host", .src = try linux.createHostPathMountSrc(&system, host_abs, .host_rw) },
     };
 
-    // Spin for 2s of wall time under a quarter-core quota: an unthrottled
-    // process would consume ~2000ms of CPU; the capped one near 500ms.
+    // Spin for 1s of wall time under a quarter-core quota: an unthrottled
+    // process would consume ~1000ms of CPU; the capped one near 250ms.
     const cspawn_task = linux.CSpawnTask{
         .init = .{ .memfd = root },
-        .args = &.{ "payload", "spin", "/host/cpu.txt", "2000" },
+        .args = &.{ "payload", "spin", "/host/cpu.txt", "1000" },
         .env = &.{},
         .wd = "",
         .mounts = mounts[0..],
@@ -238,11 +238,11 @@ test "linux.cspawn enforces the cpu limit" {
     const data = try tmp.dir.readFile(io, "cpu.txt", &cpu_buf);
     const cpu_ms = try std.fmt.parseInt(u64, std.mem.trim(u8, data, " \n"), 10);
 
-    // The quota is 25% of a core over 2s, so CPU time should be well under the
-    // ~2000ms an unthrottled spin would burn. Allow generous slack for
-    // scheduler granularity.
+    // The quota is 25% of a core over 1s, so CPU time should be well under the
+    // ~1000ms an unthrottled spin would burn. Allow slack for scheduler
+    // granularity while staying below the unthrottled figure.
     try std.testing.expect(cpu_ms > 0);
-    try std.testing.expect(cpu_ms < 1500);
+    try std.testing.expect(cpu_ms < 700);
 }
 
 test "linux.cspawn snapshot mount materializes wantfs root into container" {
@@ -585,9 +585,9 @@ test "job is cancelled after exceeding max_duration" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    // A two-second ceiling, far shorter than the payload's 60-second loop.
+    // A one-second ceiling, far shorter than the payload's 60-second loop.
     var limit = try systemLimit();
-    limit.max_duration = 2;
+    limit.max_duration = 1;
 
     const result = try system.spawn(rw.ro(), task, limit);
     const job = result[1];

@@ -10,6 +10,10 @@ pub fn build(b: *std.Build) void {
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+    // is_native is false for a cross build (e.g. the `binaries` step's
+    // `-Dtarget=x86_64-linux-musl`). The self-hosted backend cannot emit error
+    // return tracing for non-native targets, so the modules turn it off there.
+    const is_native = target.query.isNative();
 
     // Debug builds keep DWARF for stack traces; release builds strip it by
     // default (debug info is the bulk of the binary size). Pass -Dstrip=false
@@ -230,7 +234,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zwasm", .module = zwasm_module },
             .{ .name = "lmdb", .module = lmdb_module },
         },
-        .error_tracing = true,
+        .error_tracing = is_native,
     });
 
     // `want` is the build-system module: it plans and runs builds from a source
@@ -321,7 +325,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "want", .module = want_mod },
             .{ .name = "pipeline", .module = pipeline_mod },
         },
-        .error_tracing = true,
+        .error_tracing = is_native,
     });
 
     // `want_ui` is the interactive-UI entry point. It is the only module that
@@ -336,7 +340,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "git", .module = git_mod },
             .{ .name = "ui", .module = ui_mod },
         },
-        .error_tracing = true,
+        .error_tracing = is_native,
     });
 
     // linuxTarget is used for builds which should always be for linux.
@@ -436,6 +440,11 @@ pub fn build(b: *std.Build) void {
         .root_module = cmd_mod,
         .use_lld = false,
         .use_llvm = false,
+        // The CLI is the artifact we ship and run inside bare containers, so
+        // link it statically on Linux. (The UI links raylib and the display
+        // libraries and stays dynamic; other OSes do not support static
+        // executables.)
+        .linkage = if (target.result.os.tag == .linux) .static else null,
     });
     exe.step.dependOn(&embedded_bins.step);
 
@@ -448,13 +457,16 @@ pub fn build(b: *std.Build) void {
     ui_exe.root_module.linkLibrary(raylib_artifact);
     ui_exe.step.dependOn(&embedded_bins.step);
 
-    // This declares intent for the executable to be installed into the
-    // install prefix when running `zig build` (i.e. when executing the default
-    // step). By default the install prefix is `zig-out/` but can be overridden
-    // by passing `--prefix` or `-p`.
+    // The default `zig build` installs exactly two host executables:
+    //   - `want`    the CLI (src/cmd/main.zig). It imports `sys`, `git`, and the
+    //               build modules, but never `ui`, so it does not link raylib.
+    //   - `want-ui` the interactive UI (src/ui/main.zig). It links raylib and
+    //               launches the UI immediately; it has no CLI dispatch.
+    // The WASI `want-init.wasm` and the shim/payload test binaries are inputs to
+    // `embedded_bins` (they are @embedFile'd into host modules), not installed
+    // artifacts.
     b.installArtifact(exe);
     b.installArtifact(ui_exe);
-    b.installArtifact(want_init_exe);
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
@@ -530,37 +542,66 @@ pub fn build(b: *std.Build) void {
     });
     mod_tests.step.dependOn(&embedded_bins.step);
 
-    // `want_tests` covers src/want/test.zig, which runs the embedded
+    // `want` tests cover src/want/test.zig, which runs the embedded
     // `want-init.wasm` through the host wasm executor. The test's
     // `@embedFile("embedded/want-init.wasm")` resolves to
-    // `src/want/embedded/want-init.wasm`. It depends on `embedded_bins` for
-    // that @embedFile.
-    const want_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/want/test.zig"),
-            .target = target,
-            .imports = &.{
-                .{ .name = "sys", .module = sys_mod },
-                .{ .name = "stores", .module = stores_mod },
-                .{ .name = "mycelium", .module = mycelium_mod },
-                .{ .name = "zigcelium", .module = zigcelium_mod },
-                .{ .name = "wantfs", .module = wantfs_mod },
-                .{ .name = "spore", .module = spore_mod },
-                .{ .name = "myccanon", .module = myccanon_mod },
-                .{ .name = "stdlib", .module = want_stdlib_mod },
-                .{ .name = "want", .module = want_mod },
-                .{ .name = "mvm", .module = mvm_mod },
-                .{ .name = "zwasm", .module = zwasm_module },
-            },
-        }),
+    // `src/want/embedded/want-init.wasm`, so every artifact depends on
+    // `embedded_bins`.
+    //
+    // The file's tests are split across several filtered artifacts because a
+    // single test artifact runs its tests serially, and this file was the long
+    // pole of `zig build test`. `wantTestFilterGuard` (defined below) fails the
+    // build at configure time if a test in the file matches no group, so a
+    // newly added test can never be silently skipped.
+    const want_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/want/test.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "spore", .module = spore_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+            .{ .name = "stdlib", .module = want_stdlib_mod },
+            .{ .name = "want", .module = want_mod },
+            .{ .name = "mvm", .module = mvm_mod },
+            .{ .name = "zwasm", .module = zwasm_module },
+        },
     });
-    want_tests.step.dependOn(&embedded_bins.step);
+    // One entry per test artifact. The union of all entries must cover every
+    // test name in src/want/test.zig; this is enforced by wantTestFilterGuard.
+    const want_test_filters = [_][]const []const u8{
+        // The stdlib descriptor test that dominated the suite's wall time.
+        &.{"Struct/TaggedUnion"},
+        // Stdlib parse/compile/tool tests plus the planning tests.
+        &.{
+            "embedded",      "importable", "packages compile",
+            "ctxPort",       "assembleCtx", "want-init",
+            "tool/",         "plan",       "Module.load",
+            "module config", "shapeResult",
+        },
+        // The build-integration tests. Naming these precisely keeps them
+        // disjoint from group 2 (e.g. the "build-context" test above).
+        &.{ "build runs", "build shifts", "build/execs", "build/test.want" },
+    };
+    wantTestFilterGuard(b, "src/want/test.zig", &want_test_filters);
+    const want_test_runs = blk: {
+        var runs: [want_test_filters.len]*std.Build.Step.Run = undefined;
+        for (want_test_filters, 0..) |filters, i| {
+            const t = b.addTest(.{ .root_module = want_test_mod, .filters = filters });
+            t.step.dependOn(&embedded_bins.step);
+            runs[i] = b.addRunArtifact(t);
+        }
+        break :blk runs;
+    };
 
     // `pipeline_tests` runs the tests defined inside the `pipeline` library
     // module itself (notably src/pipeline/worktree.zig). A test artifact only
-    // covers its own root module, so importing `pipeline` from `want_tests`
-    // would not run them. It depends on `embedded_bins` because its `sys`
-    // dependency embeds generated payload binaries.
+    // covers its own root module, so importing `pipeline` from the `want` test
+    // module would not run them. It depends on `embedded_bins` because its
+    // `sys` dependency embeds generated payload binaries.
     const pipeline_tests = b.addTest(.{
         .root_module = pipeline_mod,
     });
@@ -607,14 +648,18 @@ pub fn build(b: *std.Build) void {
     // own `pipeline` step.
     const want_step = b.step("want", "Build and test the sys, want, and cmd modules");
     want_step.dependOn(&b.addRunArtifact(mod_tests).step);
-    want_step.dependOn(&b.addRunArtifact(want_tests).step);
+    for (&want_test_runs) |run| want_step.dependOn(&run.step);
     want_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
-    // Aggregate `test` step: runs every module's tests (and installs the
-    // `want` executable). Each per-module step is independent, so they can run
-    // in parallel just like before.
+    // Aggregate `test` step: runs every module's tests, including the
+    // container and build-integration suites. Each per-module step is
+    // independent, so they run in parallel.
+    //
+    // It deliberately does NOT depend on the install step: compiling the
+    // `want`/`want-ui` executables (and, for the UI, raylib) is not needed to
+    // run tests, and coupling them made every library edit rebuild and link the
+    // UI. Use `zig build` or `build-git` to validate the executables.
     const test_step = b.step("test", "Run all tests");
-    test_step.dependOn(b.getInstallStep());
     test_step.dependOn(stores_step);
     test_step.dependOn(mycelium_step);
     test_step.dependOn(mvm_step);
@@ -625,297 +670,142 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
 
+    // The suites exercise the embedded standard libraries: `spore`/`mvm` embed
+    // the spore stdlib (src/spore/stdlib) and `want`/`cmd` embed the want stdlib
+    // (stdlib/). Both are generated from their `.sp` files at configure time
+    // (see embedDir, which registers the files with `dependOnFileContents`), so
+    // depend on the generation steps explicitly: an edit under either directory
+    // re-runs `test`, not only the module imports that happen to reach them.
+    test_step.dependOn(&stdlib_wf.step);
+    test_step.dependOn(&want_stdlib_wf.step);
+
+    // `test-fast` is the edit/compile inner loop: it runs only the fast,
+    // dependency-light module tests and skips the suites that dominate wall
+    // time (`pipeline`, and the `want`/`sys` container and build-integration
+    // tests). These modules do not embed the generated shim/payload binaries,
+    // so the step also avoids the `embedded_bins` rebuild. Use `zig build test`
+    // before committing.
+    const test_fast_step = b.step("test-fast", "Run the fast module tests (no containers or build integration)");
+    test_fast_step.dependOn(stores_step);
+    test_fast_step.dependOn(mycelium_step);
+    test_fast_step.dependOn(mvm_step);
+    test_fast_step.dependOn(spore_step);
+    test_fast_step.dependOn(zigcelium_step);
+    test_fast_step.dependOn(wantfs_step);
+    test_fast_step.dependOn(wantignore_step);
+
     // `check` is the step ZLS's build-on-save runs (`zig build check`). It
-    // compiles every first-party module and executable but never installs
-    // anything: each artifact below duplicates an installed or tested one and
-    // is deliberately kept out of `b.installArtifact`, so the compiler stops
-    // after semantic analysis instead of emitting a binary. This mirrors the
-    // ZLS build-on-save guide and keeps the step fast.
+    // compiles every first-party module, test, and executable but never
+    // installs or runs anything: each artifact below is deliberately a
+    // check-only duplicate kept out of `b.installArtifact`/`addRunArtifact`, so
+    // the build runner invokes the compiler with `-fno-emit-bin` and it stops
+    // after semantic analysis instead of code-generating and linking. That is
+    // what keeps the step fast. The set is driven from the same module lists
+    // the real artifacts use, so coverage cannot drift.
     const check_step = b.step("check", "Check that the project compiles");
 
-    // `cmd` is the installed entry point; check only that it compiles.
-    const exe_check = b.addExecutable(.{
-        .name = "want",
-        .root_module = cmd_mod,
-    });
-    exe_check.step.dependOn(&embedded_bins.step);
-    check_step.dependOn(&exe_check.step);
-
-    // `want_ui` is the installed UI entry point; check that it compiles too.
-    const ui_exe_check = b.addExecutable(.{
-        .name = "want-ui",
-        .root_module = want_ui_mod,
-    });
-    ui_exe_check.step.dependOn(&embedded_bins.step);
-    check_step.dependOn(&ui_exe_check.step);
-
-    // The executables do not compile `test` blocks, so duplicate every test
-    // artifact to type-check those too. `addTest` with no matching
-    // `addRunArtifact` only compiles; it never runs the tests.
-    const check_tests = [_]*std.Build.Step.Compile{
-        b.addTest(.{ .root_module = stores_tests.root_module }),
-        b.addTest(.{ .root_module = mycelium_tests.root_module }),
-        b.addTest(.{ .root_module = mvm_tests.root_module }),
-        b.addTest(.{ .root_module = spore_tests.root_module }),
-        b.addTest(.{ .root_module = zigcelium_tests.root_module }),
-        b.addTest(.{ .root_module = wantfs_tests.root_module }),
-        b.addTest(.{ .root_module = wantignore_tests.root_module }),
-        b.addTest(.{ .root_module = pipeline_tests.root_module }),
-        b.addTest(.{ .root_module = mod_tests.root_module }),
-        b.addTest(.{ .root_module = want_tests.root_module }),
-        b.addTest(.{ .root_module = exe_tests.root_module }),
+    // Entry points: the two installed executables.
+    const check_exes = [_]struct { name: []const u8, module: *std.Build.Module }{
+        .{ .name = "want", .module = cmd_mod },
+        .{ .name = "want-ui", .module = want_ui_mod },
     };
-    for (check_tests) |check_test| {
-        // Several tests `@embedFile` the generated shim/payload/want-init
-        // binaries, so make sure `embedded_bins` has produced them first.
-        check_test.step.dependOn(&embedded_bins.step);
-        check_step.dependOn(&check_test.step);
+    for (check_exes) |spec| {
+        const check = b.addExecutable(.{ .name = spec.name, .root_module = spec.module });
+        check.step.dependOn(&embedded_bins.step);
+        check_step.dependOn(&check.step);
     }
 
-    // `binaries` builds the release `want` executable for linux amd64 (static
-    // musl) and installs it as `want_amd64-linux`. The graph is rebuilt because
-    // the C dependencies (raylib, lmdb, zwasm) and the modules that import them
-    // are target-scoped and the whole build must use the release optimization;
-    // error return tracing is off and the output is stripped, keeping the
-    // release artifact small.
-    const binaries_step = b.step("binaries", "Build the release want binary for linux amd64");
-    const bin_exe = addLinuxWant(
-        b,
-        b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl }),
-        .ReleaseFast,
-        &embedded_bins.step,
-        stdlib_json,
-        want_stdlib_json,
-    );
-    const install_bin = b.addInstallFile(bin_exe.getEmittedBin(), "want_amd64-linux");
+    // Every test root. Executables do not compile `test` blocks, so each root
+    // is duplicated as a check-only `addTest` (no matching `addRunArtifact`, so
+    // the tests are type-checked but never run). Several @embedFile the
+    // generated shim/payload/want-init binaries, hence the `embedded_bins`
+    // dependency.
+    const check_test_modules = [_]*std.Build.Module{
+        stores_tests.root_module,
+        mycelium_tests.root_module,
+        mvm_tests.root_module,
+        spore_tests.root_module,
+        zigcelium_tests.root_module,
+        wantfs_tests.root_module,
+        wantignore_tests.root_module,
+        pipeline_tests.root_module,
+        mod_tests.root_module,
+        want_test_mod,
+        exe_tests.root_module,
+    };
+    for (check_test_modules) |module| {
+        const check = b.addTest(.{ .root_module = module });
+        check.step.dependOn(&embedded_bins.step);
+        check_step.dependOn(&check.step);
+    }
+
+    // `binaries` installs the static CLI for the requested `-Dtarget` as
+    // `want`. It exists for the project's own build (`build/execs.want` via the
+    // stdlib `zig.build`), which runs it once per release target in a pinned
+    // container (a bare Zig tarball with no system libc, so it passes a `musl`
+    // target and `-Doptimize=ReleaseFast`) and republishes the result under the
+    // platform name `want_<os>_<arch>`. Keeping the installed name stable means
+    // the release target list and its naming live entirely in `build/execs.want`.
+    const binaries_step = b.step("binaries", "Install the static want CLI for the requested target");
+    const install_bin = b.addInstallFile(exe.getEmittedBin(), "want");
     binaries_step.dependOn(&install_bin.step);
 }
 
-/// addLinuxWant builds the `want` executable for `target` and returns it. It
-/// mirrors the native module graph in `build`, but every module is
-/// target-scoped and built with `optimize`, with error return tracing off (the
-/// self-hosted backend cannot emit it for non-native architectures) and the
-/// binary stripped. Only the modules reachable from `cmd` are created; the
-/// wasm payloads/embedded binaries are shared with the native build via
-/// `embedded_bins`.
-fn addLinuxWant(
-    b: *std.Build,
-    target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
-    embedded_bins: *std.Build.Step,
-    stdlib_json: []const u8,
-    want_stdlib_json: []const u8,
-) *std.Build.Step.Compile {
-    // Memory-platform raylib has no display/GL system dependencies, which is
-    // what lets it cross-compile; it is the same config the container build
-    // uses.
-    const raylib_dep = b.dependency("raylib_zig", .{
-        .target = target,
-        .optimize = optimize,
-        .platform = .memory,
-        .config = "-std=c11 -I.",
-    });
-    const raylib_module = raylib_dep.module("raylib");
-    const raylib_artifact = raylib_dep.artifact("raylib");
-    const ordered_dep = b.dependency("ordered", .{});
-    const ordered_module = ordered_dep.module("ordered");
-    const zwasm_dep = b.dependency("zwasm", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const zwasm_module = zwasm_dep.module("zwasm");
-    const lmdb_dep = b.dependency("lmdb", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const lmdb_module = lmdb_dep.module("lmdb");
+/// wantTestFilterGuard panics at configure time if any `test "..."` declared in
+/// `path` matches none of `groups`, or matches more than one. The build splits
+/// a module's tests across filtered artifacts so they run in parallel; the
+/// guard keeps the partition exact so a test is neither silently skipped nor
+/// run twice. Only the simple `test "name"` form is understood, which is all
+/// the test file uses.
+fn wantTestFilterGuard(b: *std.Build, path: []const u8, groups: []const []const []const u8) void {
+    b.dependOnFileContents(b.path(path));
+    const io = b.graph.io;
+    const root = b.root.openDir(io, ".", .{}) catch |err| {
+        std.debug.panic("want test filter guard: cannot open build root: {s}", .{@errorName(err)});
+    };
+    defer root.close(io);
+    const src = root.readFileAlloc(io, path, b.allocator, .unlimited) catch |err| {
+        std.debug.panic("want test filter guard: cannot read {s}: {s}", .{ path, @errorName(err) });
+    };
+    defer b.allocator.free(src);
 
-    const stores_mod = b.createModule(.{
-        .root_source_file = b.path("src/stores/stores.zig"),
-        .target = target,
-    });
-    const mycelium_mod = b.createModule(.{
-        .root_source_file = b.path("src/mycelium/mycelium.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-        },
-    });
-    const zigcelium_mod = b.createModule(.{
-        .root_source_file = b.path("src/zigcelium/zigcelium.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-        },
-    });
-    const myccanon_mod = b.createModule(.{
-        .root_source_file = b.path("src/myccanon/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-        },
-    });
-    zigcelium_mod.addImport("myccanon", myccanon_mod);
-    const mvm_mod = b.createModule(.{
-        .root_source_file = b.path("src/mvm/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-        },
-    });
-    const wantfs_mod = b.createModule(.{
-        .root_source_file = b.path("src/wantfs/wantfs.zig"),
-        .target = target,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "ordered", .module = ordered_module },
-            .{ .name = "lmdb", .module = lmdb_module },
-        },
-    });
-    const wantignore_mod = b.createModule(.{
-        .root_source_file = b.path("src/wantignore/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "wantfs", .module = wantfs_mod },
-        },
-    });
-    const spore_stdlib_wf = b.addWriteFiles();
-    const spore_stdlib_mod = b.createModule(.{
-        .root_source_file = spore_stdlib_wf.add("spore_stdlib.zig", std.fmt.allocPrint(
-            b.allocator,
-            "pub const json = \\\\{s}\n;\n",
-            .{stdlib_json},
-        ) catch @panic("OOM")),
-        .target = target,
-    });
-    const spore_mod = b.createModule(.{
-        .root_source_file = b.path("src/spore/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "mvm", .module = mvm_mod },
-            .{ .name = "spore_stdlib", .module = spore_stdlib_mod },
-            .{ .name = "myccanon", .module = myccanon_mod },
-        },
-    });
-    const want_stdlib_wf = b.addWriteFiles();
-    const want_stdlib_mod = b.createModule(.{
-        .root_source_file = want_stdlib_wf.add("want_stdlib.zig", std.fmt.allocPrint(
-            b.allocator,
-            "pub const json = \\\\{s}\n;\n",
-            .{want_stdlib_json},
-        ) catch @panic("OOM")),
-        .target = target,
-    });
-    const git_mod = b.createModule(.{
-        .root_source_file = b.path("src/git/git.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "stores", .module = stores_mod },
-        },
-    });
-    const sys_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .link_libc = true,
-        .link_libcpp = false,
-        .imports = &.{
-            .{ .name = "ordered", .module = ordered_module },
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "myccanon", .module = myccanon_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "mvm", .module = mvm_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "wantignore", .module = wantignore_mod },
-            .{ .name = "spore", .module = spore_mod },
-            .{ .name = "zwasm", .module = zwasm_module },
-            .{ .name = "lmdb", .module = lmdb_module },
-        },
-        .error_tracing = false,
-    });
-    wantfs_mod.addImport("git", git_mod);
-    sys_mod.addImport("git", git_mod);
-    const want_mod = b.createModule(.{
-        .root_source_file = b.path("src/want/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "myccanon", .module = myccanon_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "wantignore", .module = wantignore_mod },
-            .{ .name = "spore", .module = spore_mod },
-            .{ .name = "stdlib", .module = want_stdlib_mod },
-        },
-    });
-    const pipeline_mod = b.createModule(.{
-        .root_source_file = b.path("src/pipeline/root.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "wantignore", .module = wantignore_mod },
-            .{ .name = "ordered", .module = ordered_module },
-            .{ .name = "lmdb", .module = lmdb_module },
-            .{ .name = "want", .module = want_mod },
-        },
-    });
-    const ui_mod = b.createModule(.{
-        .root_source_file = b.path("src/ui/ui.zig"),
-        .target = target,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "want", .module = want_mod },
-            .{ .name = "git", .module = git_mod },
-            .{ .name = "raylib", .module = raylib_module },
-            .{ .name = "ordered", .module = ordered_module },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "pipeline", .module = pipeline_mod },
-        },
-    });
-    const cmd_mod = b.createModule(.{
-        .root_source_file = b.path("src/cmd/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "sys", .module = sys_mod },
-            .{ .name = "ui", .module = ui_mod },
-            .{ .name = "git", .module = git_mod },
-            .{ .name = "stores", .module = stores_mod },
-            .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "wantfs", .module = wantfs_mod },
-            .{ .name = "mycelium", .module = mycelium_mod },
-            .{ .name = "spore", .module = spore_mod },
-            .{ .name = "want", .module = want_mod },
-            .{ .name = "pipeline", .module = pipeline_mod },
-        },
-        .error_tracing = false,
-        .strip = true,
-    });
-    const exe = b.addExecutable(.{
-        .name = "want",
-        .root_module = cmd_mod,
-        .use_lld = false,
-        .use_llvm = false,
-    });
-    exe.root_module.linkLibrary(raylib_artifact);
-    exe.step.dependOn(embedded_bins);
-    return exe;
+    var it = std.mem.splitScalar(u8, src, '\n');
+    var test_count: usize = 0;
+    while (it.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.startsWith(u8, trimmed, "test \"")) continue;
+        const rest = trimmed["test \"".len..];
+        const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+        const name = rest[0..end];
+        test_count += 1;
+
+        var matches: usize = 0;
+        for (groups) |group| {
+            var group_matches = false;
+            for (group) |filter| {
+                if (std.mem.indexOf(u8, name, filter) != null) {
+                    group_matches = true;
+                    break;
+                }
+            }
+            if (group_matches) matches += 1;
+        }
+        if (matches == 0) {
+            std.debug.panic(
+                "test not covered by any filter group in build.zig (it would not run): \"{s}\"",
+                .{name},
+            );
+        }
+        if (matches > 1) {
+            std.debug.panic(
+                "test matches {d} filter groups in build.zig (it would run {d} times): \"{s}\"",
+                .{ matches, matches, name },
+            );
+        }
+    }
+    if (test_count == 0) {
+        std.debug.panic("want test filter guard: no tests found in {s}", .{path});
+    }
 }
 
 const FileEntry = struct {

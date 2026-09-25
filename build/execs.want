@@ -1,4 +1,5 @@
-// this file evaluates to a directory of executable binaries
+// this file evaluates to a directory of executable binaries: one static `want`
+// CLI per release platform, published under its platform name.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:zig")
@@ -7,6 +8,21 @@ zig   = (#import "want:zig")
 // package tree `zig build --fetch` downloads from the dependencies in
 // build.zig.zon, audited by download.checked. Moving the pin is an edit here.
 pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
+
+/// Target is one release platform. `triple` is the Zig target the CLI is
+/// cross-compiled for; `os` and `arch` name the published binary
+/// `want_<os>_<arch>` (the shape compiler_test.zig documents).
+///
+/// Add rows to `targets` to release more platforms. NOTE: build.zig derives
+/// its embedded Linux payloads (`want-shim`, `want-payload-test`) from the
+/// *host* arch and writes them to fixed `src/embedded/` paths, so only targets
+/// matching the host arch are correct today. Adding a non-host arch requires
+/// target-scoped embedded payloads.
+Target = (#Struct {
+    .os     = String
+    .arch   = String
+    .triple = String
+})
 
 .input = [
     (paths.unit "build.zig")
@@ -20,13 +36,22 @@ pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d0038
     input = ctx.input
     jc = ctx.jobs
 
-    // Download the Zig dependencies declared by build.zig.zon into a package
-    // directory (over the network, audited against the pinned checksum), then
-    // run the `binaries` build step with it mounted at /src/zig-pkg
-    // (ZIG_LOCAL_PKG_DIR). The step installs the release binary as
-    // want_amd64-linux, which the unit target shifts to
-    // build/execs/want_amd64-linux.
+    // Download the Zig dependencies declared by build.zig.zon once; the same
+    // package directory is mounted at /src/zig-pkg (ZIG_LOCAL_PKG_DIR) for
+    // every target's build.
     pkgfs = (zig.pkg jc input pkgHash)
 
-    (zig.build jc input pkgfs)
+    // targets is the release matrix: every platform to build and publish.
+    targets = ((#List Target) [
+        {.os = "linux" .arch = "amd64" .triple = "x86_64-linux-musl"},
+    ])
+
+    // Build each target in its own container and mount its binary under
+    // want_<os>_<arch>.
+    ents = (#map targets \(t: Target) build.PlaceEnt {
+        out = (zig.build jc input pkgfs t.triple)
+        (build.ent (#flatten (#list ["want_" t.os "_" t.arch])) (build.fileAt jc out "want"))
+    })
+
+    (build.place jc ents)
 }
