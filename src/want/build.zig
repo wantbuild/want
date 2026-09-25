@@ -28,7 +28,7 @@ pub const ModuleConfig = struct {
     /// config can be reported with the reason; parse returns
     /// error.CompileFailed in that case.
     pub fn parse(io: std.Io, alloc: std.mem.Allocator, dst: stores.WO, data: []const u8, diags: ?*spore.Diagnostics) !ModuleConfig {
-        var builder = spore.Builder.init(alloc, &.{});
+        var builder = try spore.Builder.init(alloc, &.{});
         defer builder.deinit();
         return builder.evalScriptD(ModuleConfig, diags, io, alloc, dst, data);
     }
@@ -283,7 +283,7 @@ pub fn planUnvalidated(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wan
     const io = jsys.io;
     const alloc = jsys.alloc;
 
-    const task = sys.exec.want_exec.PlanTask{ .cfgfs = mod.cfgfs, .stdlib = stdlib };
+    const task = sys.exec.want_exec.PlanTask{ .cfgfs = mod.cfgfs, .srcfs = mod.srcfs, .stdlib = stdlib };
     const op_name = try zigcelium.marshal([]const u8, io, s.wo(), sys.exec.want_exec.OP_PLAN);
     const input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, s.wo(), task);
     const spawned = try jsys.spawn(s.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());

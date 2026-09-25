@@ -41,12 +41,15 @@ pub const PlaceTask = struct {
 
 /// PlanTask plans a build from a module's planning tree. `cfgfs` is the
 /// module's filtered filesystem, which only contains the .want/.wants files
-/// relevant for planning (Module.cfgfs). `stdlib` is the embedded want
-/// standard library (stdlib/) rendered as a wantfs tree: the planning files
-/// import its packages (`build`, `build/paths`, `zig`, ...). The spore
-/// standard library is appended by the Builder.
+/// relevant for planning (Module.cfgfs). `srcfs` is the module's full source
+/// tree: a planning file is an ordinary member of it, so its unqualified
+/// imports resolve against it. `stdlib` is the embedded want standard library
+/// (stdlib/) rendered as a wantfs tree: planning files import its packages as
+/// `want:build`, `want:build/paths`, `want:zig`, and so on. The spore
+/// standard library is appended by the Builder under `std:`.
 pub const PlanTask = struct {
     cfgfs: wantfs.Segment,
+    srcfs: wantfs.Segment,
     stdlib: wantfs.Segment,
 };
 
@@ -397,44 +400,6 @@ pub const Executor = struct {
     }
 };
 
-/// DirSource resolves a planning file's imports: `path` is tried as-is
-/// against `inner` (the embedded want stdlib), then retried under the file's
-/// directory, so `(#import "paths")` from build/execs.want finds the
-/// stdlib's build/paths package. The spore standard library is appended by
-/// the Builder separately.
-const DirSource = struct {
-    dir: []const u8,
-    inner: spore.Source,
-
-    fn source(self: *DirSource) spore.Source {
-        return .{ .data = @ptrCast(self), .func = dirImportFn, .is_file = dirIsFileFn };
-    }
-
-    fn import(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!spore.FileSlice {
-        const self: *DirSource = @ptrCast(@alignCast(data));
-        if (self.inner.import(io, alloc, path)) |fs| return fs else |_| {}
-        const rel = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.dir, path });
-        defer alloc.free(rel);
-        return self.inner.import(io, alloc, rel);
-    }
-
-    fn isFile(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool {
-        const self: *DirSource = @ptrCast(@alignCast(data));
-        if (self.inner.isFile(io, alloc, path)) |f| return f else |_| {}
-        const rel = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ self.dir, path });
-        defer alloc.free(rel);
-        return self.inner.isFile(io, alloc, rel);
-    }
-};
-
-fn dirImportFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!spore.FileSlice {
-    return DirSource.import(data, io, alloc, path);
-}
-
-fn dirIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []const u8) anyerror!bool {
-    return DirSource.isFile(data, io, alloc, path);
-}
-
 /// fileDir returns the directory component of `path` (everything up to the
 /// last slash), or "" when the path has none.
 fn fileDir(path: []const u8) []const u8 {
@@ -488,17 +453,24 @@ fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
 /// evalPlanningFile evaluates one .want/.wants file against the shape `T`
 /// (UnitFile or MultiFile). The file compiles as a spore Body: import
 /// bindings and type defs lower compile-time, and its exports name T's
-/// fields. Imports resolve against the embedded stdlib, retried under the
-/// file's own directory (DirSource). The result's blobs are synced into the
+/// fields. A planning file is an ordinary member of the module source, so its
+/// unqualified imports resolve against `task.srcfs`; stdlib packages are named
+/// explicitly (`want:build`, `std:ns`). The result's blobs are synced into the
 /// job store (evalScriptD's dst), so the do Procs outlive the evaluation.
 fn evalPlanningFile(comptime T: type, jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlanTask, path: []const u8, src: []const u8, diags: *spore.Diagnostics) !T {
+    _ = path;
     const io = jc.io;
 
-    var wf = spore.WantFSSource.init(jc.store.ro(), task.stdlib);
-    var ds = DirSource{ .dir = fileDir(path), .inner = wf.source() };
-    const srcs = [_]spore.Source{ds.source()};
+    // The module source is unnamed, so module-relative imports work. The want
+    // stdlib is namespaced under "want:"; the spore stdlib is appended under
+    // "std:" by the Builder.
+    var mod_wf = spore.WantFSSource.init(jc.store.ro(), task.srcfs);
+    var want_wf = spore.WantFSSource.init(jc.store.ro(), task.stdlib);
+    var want_src = want_wf.source();
+    want_src.prefix = "want:";
+    const srcs = [_]spore.Source{ mod_wf.source(), want_src };
 
-    var builder = spore.Builder.init(alloc, srcs[0..]);
+    var builder = try spore.Builder.init(alloc, srcs[0..]);
     defer builder.deinit();
     return try builder.evalScriptD(T, diags, io, alloc, jc.store.wo(), src);
 }

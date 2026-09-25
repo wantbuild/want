@@ -1,4 +1,4 @@
-ns = (#import "ns")
+ns = (#import "std:ns")
 
 /// Ctx is the system context: the namespace `want run` hands to a tool
 /// entrypoint. Unlike the hermetic build context (build.Ctx), a system context

@@ -3,9 +3,13 @@
 // load the image, run it, build a tiny image from a Dockerfile, run the built
 // image, and save it to the output mount. Outputs the built image as an OCI
 // layout directory at stdlib/test/podman_smoke.
-build  = (#import "build")
-linux  = (#import "linux")
-docker = (#import "docker")
+// NOTE: the "want:" prefixes below are only needed because this file is
+// planned as part of the root module, which has no submodules yet. Once
+// submodules are supported, a file inside the stdlib module should be able to
+// import its sibling stdlib packages without a prefix.
+build  = (#import "want:build")
+linux  = (#import "want:linux")
+docker = (#import "want:docker")
 
 /// amd64Digest is the x86_64 image manifest digest for
 /// quay.io/podman/stable:latest.

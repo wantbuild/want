@@ -24,7 +24,7 @@ test "builder builds a simple multi-file module" {
 
     // Set up the Builder backed by that Segment.
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     const module = try buildExpectClean(&builder, &store, "");
@@ -77,11 +77,11 @@ test "builder resolves imports and references alias definitions" {
     // module.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"std:bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // The main module defines B8 and Alias, referencing symbols from the
@@ -91,7 +91,7 @@ test "builder resolves imports and references alias definitions" {
     try std.testing.expectEqual(@as(usize, 2), module.ns.len);
 
     // The imported bits package was compiled and cached too.
-    const bits_mod = builder.modules.get("bits").?;
+    const bits_mod = builder.modules.get("std:bits").?;
     try std.testing.expectEqual(@as(usize, 4), bits_mod.ns.len);
 }
 
@@ -108,11 +108,11 @@ test "builder import binding symbol is user-chosen" {
     // module and `alias.B8` resolves to the bits package's B8.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"std:bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     const module = try buildExpectClean(&builder, &store, "pkg");
@@ -127,10 +127,10 @@ test "builder compiles the ns stdlib package" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    var builder = spore.Builder.init(allocator, &.{});
+    var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    _ = try buildExpectClean(&builder, &store, "ns");
+    _ = try buildExpectClean(&builder, &store, "std:ns");
 }
 
 test "lambda body calls an imported ns.get without a local alias" {
@@ -149,11 +149,11 @@ test "lambda body calls an imported ns.get without a local alias" {
     // module build.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"std:ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // Compiles cleanly: zero diagnostics.
@@ -177,7 +177,7 @@ test "builder rejects import cycles" {
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     try std.testing.expectError(error.ImportCycle, buildExpectClean(&builder, &store, "pkg"));
@@ -208,7 +208,7 @@ test "imported type alias resolves in a type position" {
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // Compiles cleanly: zero diagnostics, and every def defined by b. Use and
@@ -248,7 +248,7 @@ test "cross-package typed product compiles cleanly" {
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     const module = try buildExpectClean(&builder, &store, "b");
@@ -283,7 +283,7 @@ test "build_test includes _test.sp sources" {
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     // A regular build excludes the _test.sp file: only X is defined.
@@ -313,7 +313,7 @@ test "builder evalScript evaluates the last expression" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    var builder = spore.Builder.init(allocator, &.{});
+    var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
     const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), ".f = \\() B8 {7}\n(f)\n");
@@ -328,10 +328,10 @@ test "builder evalScript resolves stdlib imports" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    var builder = spore.Builder.init(allocator, &.{});
+    var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "bits = (#import \"bits\")\n.f = \\() bits.B8 {9}\n(f)\n");
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "bits = (#import \"std:bits\")\n.f = \\() bits.B8 {9}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 9), v);
 }
 
@@ -343,7 +343,7 @@ test "builder evalScript unmarshals a trailing list literal" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    var builder = spore.Builder.init(allocator, &.{});
+    var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
     const strs = try builder.evalScript([]const []const u8, std.testing.io, allocator, store.wo(), "[\"a\", \"b\", \"c\"]\n");
@@ -361,7 +361,7 @@ test "sync a proc whose body boxes a zero-width value" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    var builder = spore.Builder.init(allocator, &.{});
+    var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
     const P = myc.Proc(myc.AnyValue, myc.AnyValue);
@@ -377,7 +377,7 @@ test "sync a proc whose body boxes a type descriptor" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    var builder = spore.Builder.init(allocator, &.{});
+    var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
     const P = myc.Proc(myc.AnyValue, myc.AnyType);
@@ -398,11 +398,11 @@ test "builder build compiles a file path as a script" {
     // script mode, so its last expression becomes the module's `""` entry.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"bits\")\n\\() bits.B8 {9}\n");
+    try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"std:bits\")\n\\() bits.B8 {9}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));

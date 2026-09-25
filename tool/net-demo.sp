@@ -1,7 +1,7 @@
-build  = (#import "build")
-linux  = (#import "linux")
-debian = (#import "linux/dist/debian")
-sys    = (#import "sys")
+build  = (#import "want:build")
+linux  = (#import "want:linux")
+debian = (#import "want:linux/dist/debian")
+sys    = (#import "want:sys")
 
 /// main is the network demo: like bash.sp it pulls the pinned Debian
 /// image, unpacks its rootfs, and runs bash in a fresh container with stdio

@@ -268,7 +268,7 @@ test "want.place mounts files at names, in name order" {
 // runPlan spawns a want.plan job through the System's combined executor and
 // returns the resulting wire Plan, allocated from `alloc`.
 fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Segment, stdlib: wantfs.Segment) !want_exec.Plan {
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .stdlib = stdlib };
+    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
 
@@ -292,7 +292,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
 // proc (its declared out type conforms to AnyValue, so the unit body is
 // wrapped with #anyValue).
 const planningSnippet =
-    \\ns = (#import "ns")
+    \\ns = (#import "std:ns")
     \\.input = []
     \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
     \\
@@ -301,7 +301,7 @@ const planningSnippet =
 // multiSnippet is a .wants file body that compiles against the MultiFile
 // shape: one target with empty input and output lists and an inert do proc.
 const multiSnippet =
-    \\ns = (#import "ns")
+    \\ns = (#import "std:ns")
     \\.targets = [{.input = [] .output = [] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
     \\
 ;
@@ -364,9 +364,9 @@ test "want.plan parses a target's needs specs" {
     const wo = rw.wo();
 
     // The stdlib tree holds a paths package under build/. The planning file
-    // (also in build/) imports it as "paths": resolved under the file's
-    // directory (build/) when the bare name fails. The package's Set cases
-    // mirror the wire PathSpec's (unit/prefix/suffix, in order).
+    // (also in build/) imports it explicitly as "want:build/paths". The
+    // package's Set cases mirror the wire PathSpec's (unit/prefix/suffix, in
+    // order).
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     try sw.putFile(std.testing.io, "build/paths/paths.sp", 0o100644,
@@ -387,8 +387,8 @@ test "want.plan parses a target's needs specs" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
-        \\paths = (#import "paths")
-        \\ns = (#import "ns")
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "std:ns")
         \\.input = [(paths.unit "build.zig"), (paths.prefix "stdlib/")]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\
@@ -420,9 +420,8 @@ test "want.plan derives a .wants file's targets" {
     const rw = system.fsstore.rw();
     const wo = rw.wo();
 
-    // The stdlib tree holds a paths package under proto/ (resolved under the
-    // planning file's directory when the bare name fails), declaring the
-    // unit/prefix/suffix spec cases.
+    // The stdlib tree holds a paths package under proto/, imported explicitly
+    // as "want:proto/paths", declaring the unit/prefix/suffix spec cases.
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     try sw.putFile(std.testing.io, "proto/paths/paths.sp", 0o100644,
@@ -443,8 +442,8 @@ test "want.plan derives a .wants file's targets" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "proto/api.wants", 0o100644,
-        \\paths = (#import "paths")
-        \\ns = (#import "ns")
+        \\paths = (#import "want:proto/paths")
+        \\ns = (#import "std:ns")
         \\.targets = [
         \\  {.input = [(paths.unit "src/api.proto")] .output = [(paths.suffix ".pb.go")]
         \\   .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
@@ -488,7 +487,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
-        \\ns = (#import "ns")
+        \\ns = (#import "std:ns")
         \\.input = [{.unit = "./input.txt"} {.prefix = "src/"}]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\
@@ -522,7 +521,7 @@ test "want.plan rejects an absolute input path" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
-        \\ns = (#import "ns")
+        \\ns = (#import "std:ns")
         \\.input = [{.unit = "/etc/passwd"}]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\
@@ -532,7 +531,7 @@ test "want.plan rejects an absolute input path" {
     defer sw.deinit();
     const stdlib = try sw.flush(std.testing.io);
 
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .stdlib = stdlib };
+    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
@@ -570,7 +569,7 @@ test "want.plan rejects a .. input path" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
-        \\ns = (#import "ns")
+        \\ns = (#import "std:ns")
         \\.input = [{.unit = "../secret.txt"}]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\
@@ -580,7 +579,7 @@ test "want.plan rejects a .. input path" {
     defer sw.deinit();
     const stdlib = try sw.flush(std.testing.io);
 
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .stdlib = stdlib };
+    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
@@ -625,7 +624,7 @@ test "want.plan reports a planning file's compile diagnostics" {
     defer sw.deinit();
     const stdlib = try sw.flush(std.testing.io);
 
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .stdlib = stdlib };
+    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };

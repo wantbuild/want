@@ -9,9 +9,18 @@ const spore = @import("root.zig");
 
 // StdLib is the standard library source, embedded at compile time as a
 // JSONSource whose keys are package paths relative to the stdlib root. The
-// Builder appends it as the last source, so imports of standard library
-// packages resolve without callers naming it explicitly.
+// Builder appends it automatically, namespaced under "std:", so imports of
+// standard library packages are written "std:<path>".
 const StdLib = JSONSource.init(@import("spore_stdlib").json);
+
+// stdLibSource returns the embedded spore standard library as a Source
+// namespaced under "std:". Callers that list sources explicitly use this so
+// the stdlib is reachable as "std:<path>" and never as an unnamed catch-all.
+pub fn stdLibSource() Source {
+    var s = StdLib.source();
+    s.prefix = "std:";
+    return s;
+}
 
 const File = compiler.File;
 const FileSlice = compiler.FileSlice;
@@ -23,8 +32,13 @@ const preamble = compiler.preamble;
 const ModuleImporter = compiler.ModuleImporter;
 
 // Source resolves a package path to the source files that make it up. It is
-// a vtable-erased callback; holding types keep whatever state they need. A
-// `prefix` namespaces the paths this source owns.
+// a vtable-erased callback; holding types keep whatever state they need.
+//
+// A `prefix` namespaces the paths this source owns. Standard libraries use
+// "std:" and "want:"; the worktree is unnamed (prefix ""), so its paths are
+// module-relative. An import may name a source explicitly with its prefix
+// (e.g. "std:ns", "want:build"); without a prefix it resolves in the source
+// that contains the importing file (see Builder.qualify).
 pub const Source = struct {
     prefix: []const u8 = "",
     data: *anyopaque,
@@ -221,18 +235,30 @@ fn jsonIsFileFn(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, path: []
     return j.isFile(io, alloc, path);
 }
 
+// sourceName returns the namespace name a source prefix registers under: the
+// part before the first ':', or the whole prefix when it has no colon. The
+// unnamed worktree ("") registers under "".
+fn sourceName(prefix: []const u8) []const u8 {
+    return prefix[0 .. std.mem.indexOfScalar(u8, prefix, ':') orelse prefix.len];
+}
+
 // Builder builds a Module from a set of sources, recursively compiling every
 // imported package. `srcs` are external importers referencing state owned by
-// the caller; the standard library is appended as the last source
-// automatically. Compiled modules are cached in `modules`, keyed by package
-// path, and imports resolve against that map via a single ModuleImporter
-// callback.
+// the caller; the spore standard library is appended automatically under the
+// "std:" prefix. Compiled modules are cached in `modules`/`test_modules`,
+// keyed by their canonical (prefixed) package path, and imports resolve
+// against those maps via a ModuleImporter callback.
 pub const Builder = struct {
     const Self = @This();
 
     allocator: std.mem.Allocator,
     srcs: []const Source,
     stdlib: Source,
+    /// sources indexes `srcs` (plus the appended stdlib) by the part of each
+    /// source's prefix before ':' — "std", "want", or "" for the unnamed
+    /// worktree — so an explicit "name:path" import is a single hash lookup.
+    /// Keys are slices of the sources' prefixes and so are not owned here.
+    sources: std.StringHashMap(Source),
     modules: std.StringHashMap(Module),
     /// test_modules caches build_test builds (which include `_test.sp`
     /// sources) keyed by package path, kept separate so the two build modes
@@ -240,18 +266,27 @@ pub const Builder = struct {
     test_modules: std.StringHashMap(Module),
     building: std.StringHashMap(void),
 
-    pub fn init(allocator: std.mem.Allocator, srcs: []const Source) Self {
-        return .{
+    pub fn init(allocator: std.mem.Allocator, srcs: []const Source) !Self {
+        var self = Self{
             .allocator = allocator,
             .srcs = srcs,
-            .stdlib = StdLib.source(),
+            .stdlib = stdLibSource(),
+            .sources = std.StringHashMap(Source).init(allocator),
             .modules = std.StringHashMap(Module).init(allocator),
             .test_modules = std.StringHashMap(Module).init(allocator),
             .building = std.StringHashMap(void).init(allocator),
         };
+        errdefer self.deinit();
+        for (srcs) |src| {
+            try self.sources.put(sourceName(src.prefix), src);
+        }
+        try self.sources.put(sourceName(self.stdlib.prefix), self.stdlib);
+        return self;
     }
 
     pub fn deinit(self: *Self) void {
+        self.sources.deinit();
+
         var it = self.modules.keyIterator();
         while (it.next()) |key| self.allocator.free(key.*);
         self.modules.deinit();
@@ -314,12 +349,17 @@ pub const Builder = struct {
         // A fresh Builder over the same sources, so every module it compiles
         // is posted into `store`. A module cached on `self` could reference
         // blobs that exist only in another store.
-        var deps = Builder.init(alloc, self.srcs);
+        var deps = try Builder.init(alloc, self.srcs);
         defer deps.deinit();
+
+        // The script belongs to the first source (the caller's primary source),
+        // so its unqualified imports resolve there.
+        const current: ?Source = if (self.srcs.len > 0) self.srcs[0] else null;
 
         const file = File{ .name = "", .contents = script };
 
-        var comp = Compiler.init(alloc, preamble, deps.moduleImporter());
+        var imp_ctx = ImportCtx{ .builder = &deps, .source = current };
+        var comp = Compiler.init(alloc, preamble, importerFor(&imp_ctx));
         defer comp.deinit();
 
         // Build every imported package into `store` first, so imports resolve
@@ -328,7 +368,9 @@ pub const Builder = struct {
         const imports = try comp.scanImports(alloc, files[0..]);
         defer freeImportSlice(alloc, imports);
         for (imports) |dep| {
-            _ = try deps.buildPath(io, ro, wo, dep, diags, false);
+            const q = try deps.qualify(current, dep);
+            defer alloc.free(q);
+            _ = try deps.buildPath(io, ro, wo, q, diags, false);
         }
 
         const av = try comp.compileScript(T, io, wo, ro, file, diags);
@@ -346,15 +388,43 @@ pub const Builder = struct {
         return try m.unmarshal(T, alloc, io, ro, result);
     }
 
-    // pathIsFile reports whether `path` resolves to a single source file in
-    // one of the Builder's sources (or its standard library). The source order
-    // mirrors loadRawFileSlice: the first source that resolves the path decides.
-    fn pathIsFile(self: *Self, io: std.Io, path: []const u8) !bool {
-        for (self.srcs) |src| {
-            if (src.isFile(io, self.allocator, path)) |f| return f else |_| {}
+    // sourceFor returns the source that owns `path`: a "name:path" import
+    // selects the source registered under `name`; an unqualified path selects
+    // the unnamed worktree source. Returns null when nothing can own it.
+    fn sourceFor(self: *Self, path: []const u8) ?Source {
+        if (self.qualifiedName(path)) |name| {
+            if (self.sources.get(name)) |src| return src;
         }
-        if (self.stdlib.isFile(io, self.allocator, path)) |f| return f else |_| {}
-        return false;
+        return self.sources.get("");
+    }
+
+    // qualifiedName returns the source name a path selects, or null when the
+    // path is unqualified. A path is qualified when it has a non-empty part
+    // before its first ':' that names a registered source.
+    fn qualifiedName(self: *Self, path: []const u8) ?[]const u8 {
+        const i = std.mem.indexOfScalar(u8, path, ':') orelse return null;
+        const name = path[0..i];
+        if (name.len == 0) return null;
+        if (!self.sources.contains(name)) return null;
+        return name;
+    }
+
+    // qualify resolves `path` against the importing source: a path that names a
+    // source explicitly ("std:...", "want:...") is kept as-is; otherwise the
+    // current source's prefix is prepended (a no-op for the unnamed worktree).
+    // The result is owned by the Builder's allocator.
+    fn qualify(self: *Self, current: ?Source, path: []const u8) ![]u8 {
+        if (self.qualifiedName(path) != null) return self.allocator.dupe(u8, path);
+        const prefix = if (current) |c| c.prefix else "";
+        return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, path });
+    }
+
+    // pathIsFile reports whether `path` resolves to a single source file in the
+    // source that owns it. A path naming a directory/package (or absent) reports
+    // false, so build falls through to package compilation.
+    fn pathIsFile(self: *Self, io: std.Io, path: []const u8) !bool {
+        const src = self.sourceFor(path) orelse return false;
+        return src.isFile(io, self.allocator, path) catch return false;
     }
 
     // buildScript compiles the file at `path` in script mode and returns a
@@ -364,11 +434,13 @@ pub const Builder = struct {
     // first, exactly like build. A trailing lambda therefore becomes the
     // module's main Proc, ready for spore.run.
     fn buildScript(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
+        const current = self.sourceFor(path);
         const files = try self.loadRawFileSlice(io, path);
         defer freeFileSlice(self.allocator, files);
         if (files.len != 1) return error.ImportNotFound;
 
-        var comp = Compiler.init(self.allocator, preamble, self.moduleImporter());
+        var imp_ctx = ImportCtx{ .builder = self, .source = current };
+        var comp = Compiler.init(self.allocator, preamble, importerFor(&imp_ctx));
         defer comp.deinit();
 
         // Build every imported package into the store first, so imports resolve
@@ -376,22 +448,18 @@ pub const Builder = struct {
         const imports = try comp.scanImports(self.allocator, files);
         defer freeImportSlice(self.allocator, imports);
         for (imports) |dep| {
-            _ = try self.buildPath(io, ro, wo, dep, diags, false);
+            const q = try self.qualify(current, dep);
+            defer self.allocator.free(q);
+            _ = try self.buildPath(io, ro, wo, q, diags, false);
         }
 
         return comp.compileScriptModule(io, wo, ro, files[0].contents, diags);
     }
 
-    // moduleImporter returns the single ModuleImporter callback, which looks
-    // package paths up in the Builder's cached modules.
-    fn moduleImporter(self: *Self) ModuleImporter {
-        return .{ .data = @ptrCast(self), .func = dirImportFn };
-    }
-
-    // loadFileSlice resolves `path` to its source files by trying each of the
-    // Builder's sources in order, then the standard library last. When
-    // `include_tests` is false, files whose names end in `_test.sp` are
-    // filtered out of the result, so a regular build never compiles tests.
+    // loadFileSlice resolves `path` to its source files via the source that
+    // owns it. When `include_tests` is false, files whose names end in
+    // `_test.sp` are filtered out of the result, so a regular build never
+    // compiles tests.
     fn loadFileSlice(self: *Self, io: std.Io, path: []const u8, include_tests: bool) !FileSlice {
         const fs = try self.loadRawFileSlice(io, path);
         if (include_tests) return fs;
@@ -400,15 +468,8 @@ pub const Builder = struct {
     }
 
     fn loadRawFileSlice(self: *Self, io: std.Io, path: []const u8) !FileSlice {
-        for (self.srcs) |src| {
-            if (src.import(io, self.allocator, path)) |fs| {
-                return fs;
-            } else |_| {}
-        }
-        if (self.stdlib.import(io, self.allocator, path)) |fs| {
-            return fs;
-        } else |_| {}
-        return error.ImportNotFound;
+        const src = self.sourceFor(path) orelse return error.ImportNotFound;
+        return src.import(io, self.allocator, path);
     }
 
     // buildPath builds (or returns the cached) Module for `path`, recursively
@@ -424,6 +485,8 @@ pub const Builder = struct {
             return error.ImportCycle;
         }
 
+        const current = self.sourceFor(path);
+
         const file_slice = try self.loadFileSlice(io, path, include_tests);
         defer freeFileSlice(self.allocator, file_slice);
 
@@ -434,7 +497,8 @@ pub const Builder = struct {
             return err;
         };
 
-        var comp = Compiler.init(self.allocator, preamble, self.moduleImporter());
+        var imp_ctx = ImportCtx{ .builder = self, .source = current };
+        var comp = Compiler.init(self.allocator, preamble, importerFor(&imp_ctx));
         defer comp.deinit();
 
         // Recursively build every imported package before compiling so that
@@ -443,7 +507,9 @@ pub const Builder = struct {
         const imports = try comp.scanImports(self.allocator, file_slice);
         defer freeImportSlice(self.allocator, imports);
         for (imports) |dep| {
-            _ = try self.buildPath(io, ro, wo, dep, diags, include_tests);
+            const q = try self.qualify(current, dep);
+            defer self.allocator.free(q);
+            _ = try self.buildPath(io, ro, wo, q, diags, include_tests);
         }
 
         const mod = try comp.compile(io, wo, ro, file_slice, diags);
@@ -459,13 +525,31 @@ pub const Builder = struct {
     }
 };
 
-// dirImportFn is the ModuleImporter callback for a Builder: it looks the
-// package path up among the Builder's already-compiled modules.
+// ImportCtx is the per-Compiler importer context: the Builder to look modules
+// up in and the source that owns the module currently being compiled, so an
+// unqualified import resolves in that same source.
+const ImportCtx = struct {
+    builder: *Builder,
+    source: ?Source,
+};
+
+// importerFor returns the ModuleImporter bound to `ctx`. The context must
+// outlive the Compiler it is attached to.
+fn importerFor(ctx: *ImportCtx) ModuleImporter {
+    return .{ .data = @ptrCast(ctx), .func = dirImportFn };
+}
+
+// dirImportFn is the ModuleImporter callback for a Builder: it qualifies the
+// compiler-supplied package path against the importing source, then looks it
+// up among the Builder's already-compiled modules.
 fn dirImportFn(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!Module {
     _ = io;
     _ = wo;
-    const b: *Builder = @ptrCast(@alignCast(data));
-    return b.modules.get(pkgpath) orelse b.test_modules.get(pkgpath) orelse error.ImportNotFound;
+    const ctx: *ImportCtx = @ptrCast(@alignCast(data));
+    const b = ctx.builder;
+    const key = try b.qualify(ctx.source, pkgpath);
+    defer b.allocator.free(key);
+    return b.modules.get(key) orelse b.test_modules.get(key) orelse error.ImportNotFound;
 }
 
 // filterTestSlices returns a new FileSlice containing only `files` whose names

@@ -2198,7 +2198,7 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     const root = try w.flush(std.testing.io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = spore.Builder.init(allocator, &.{wf.source()});
+    var builder = try spore.Builder.init(allocator, &.{wf.source()});
     defer builder.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));

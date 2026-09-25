@@ -37,7 +37,7 @@ abc123
 A name with one or more `.`s is a DotPair: a sequence of symbols separated
 by dots, e.g. `alpha.beta` or `alpha.beta.gamma`. Its first segments name an
 imported module and the segment after the module names one of its exports:
-`bits = (#import "bits")` makes `bits.b8Add` and `bits.NS` available. When
+`bits = (#import "std:bits")` makes `bits.b8Add` and `bits.NS` available. When
 the whole dotted name does not resolve to an import, its first segment is a
 value and each following segment names a field of a `#Struct` or the active
 case of a `#TaggedUnion`, e.g. `point.x` or `shape.circle`. Empty segments
@@ -276,7 +276,9 @@ Import a module by path and bind it to a symbol. The module's exported
 symbols become available as qualified symbols (QSymbols) `symbol.name`
 anywhere in the file. The binding is a top-level assignment whose value is
 `(#import "path")`; the symbol is the qualifier and is not itself a value. The
-import must name exactly one path.
+import must name exactly one path. A standard library is selected with its
+namespace prefix (`want:`, `std:`); a path with no colon resolves in the same
+source as the importing file.
 ```spore
 mymodule = (#import "path/to/mymodule")
 // mymodule.aFunction, mymodule.aConstant, mymodule.aType

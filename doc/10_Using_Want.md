@@ -30,8 +30,8 @@ A target is declared by a file ending in `.want`.  Create a file named
 `hello.txt.want` at the root of your module, and fill it with the following:
 
 ```spore
-build = (#import "build")
-paths = (#import "build/paths")
+build = (#import "want:build")
+paths = (#import "want:build/paths")
 
 .input = [
     (paths.unit "./input.txt")

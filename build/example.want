@@ -1,5 +1,5 @@
-build = (#import "build")
-paths = (#import "build/paths")
+build = (#import "want:build")
+paths = (#import "want:build/paths")
 
 .input = [
     (paths.unit "./execs") // depend on the output build/execs.want

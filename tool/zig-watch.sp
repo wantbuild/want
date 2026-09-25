@@ -1,5 +1,5 @@
-zig   = (#import "zig")
-sys   = (#import "sys")
+zig   = (#import "want:zig")
+sys   = (#import "want:sys")
 
 /// main runs `zig build --watch` on the current working directory inside a
 /// container running the Zig distribution pinned in the zig stdlib, with the

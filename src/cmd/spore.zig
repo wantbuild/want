@@ -39,7 +39,7 @@ fn fmtCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 }
 
 /// View mounts the current working directory and returns the worktree snapshot
-/// along with the `_/`-prefixed target path for `path`.
+/// along with the target path for `path`.
 const View = struct {
     wt: *pipeline.WorkTree,
     snap: pipeline.Handle,
@@ -60,10 +60,9 @@ fn view(io: std.Io, bsys: *sys.System, path: []const u8) !View {
     var snap = try wt.view(io, null);
     errdefer snap.deinit();
 
-    // The worktree root lives under the "_/" namespace so user files can't
-    // collide with the standard library's top-level packages. The source's
-    // prefix strips "_/" before the unprefixed root is queried.
-    const target = try std.fmt.allocPrint(bsys.alloc, "_/{s}", .{path});
+    // The worktree is the unnamed source, so the target path is module-relative
+    // as given.
+    const target = try bsys.alloc.dupe(u8, path);
     errdefer bsys.alloc.free(target);
 
     return .{ .wt = wt, .snap = snap, .target = target };
@@ -79,26 +78,24 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     const ro = v.snap.ro;
     const wo = v.snap.wo();
 
-    // Reconstruct the compile sources (the worktree under "_/" plus the
-    // standard library) and print the entrypoint's AST. Printing is a CLI
-    // concern: the compile op is pure and never writes to shared stdout.
+    // Reconstruct the compile sources (the unnamed worktree plus the standard
+    // library) and print the entrypoint's AST. Printing is a CLI concern: the
+    // compile op is pure and never writes to shared stdout.
     const srcs: []spore.Source = try allocator.alloc(spore.Source, 2);
     defer allocator.free(srcs);
     var wf = try allocator.create(spore.WantFSSource);
     defer allocator.destroy(wf);
     wf.* = spore.WantFSSource.init(ro, v.snap.segment());
-    var entrypoint = wf.source();
-    entrypoint.prefix = "_/";
-    srcs[0] = entrypoint;
-    srcs[1] = spore.StdLib.source();
+    srcs[0] = wf.source();
+    srcs[1] = spore.stdLibSource();
 
-    var builder = spore.Builder.init(allocator, srcs);
+    var builder = try spore.Builder.init(allocator, srcs);
     defer builder.deinit();
     var build_diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer build_diags.deinit();
     _ = try builder.build(io, ro, wo, v.target, &build_diags);
 
-    const files = try entrypoint.import(io, allocator, v.target);
+    const files = try srcs[0].import(io, allocator, v.target);
     defer {
         for (files) |file| {
             allocator.free(file.name);
@@ -134,12 +131,12 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 
     const spawned = if (std.mem.eql(u8, path, "./..."))
         try spore_exec.spawnRunAllTests(io, bsys, v.snap.ro, v.snap.wo(), .{
-            .srcs = &.{.{ .prefix = "_/", .root = v.snap.segment() }},
+            .srcs = &.{.{ .prefix = "", .root = v.snap.segment() }},
             .path = v.target,
         })
     else
         try spore_exec.spawnRunTests(io, bsys, v.snap.ro, v.snap.wo(), .{
-            .srcs = &.{.{ .prefix = "_/", .root = v.snap.segment() }},
+            .srcs = &.{.{ .prefix = "", .root = v.snap.segment() }},
             .path = v.target,
         });
     const job = spawned[1];
@@ -225,7 +222,7 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 
     const ns = try spore_exec.emptyNS(io, v.snap.wo());
     const task = spore_exec.RunTask{
-        .srcs = &.{.{ .prefix = "_/", .root = v.snap.segment() }},
+        .srcs = &.{.{ .prefix = "", .root = v.snap.segment() }},
         .path = v.target,
         .ns = ns,
     };

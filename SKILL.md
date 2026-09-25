@@ -90,26 +90,30 @@ A **package** is a directory of `.sp` files. Every `.sp` file directly inside
 it contributes to one shared namespace (top-level definitions must be unique
 across the package). A single `.sp` file used as an entrypoint is a script.
 
-Imports are top-level assignments:
+Imports are top-level assignments. A standard-library package is named with
+its namespace prefix; an import without a colon resolves in the source of the
+importing file:
 
 ```spore
-build = (#import "build")          // want stdlib package "build"
-paths = (#import "build/paths")    // subpackage
-ns    = (#import "ns")             // spore stdlib package
+build = (#import "want:build")          // want stdlib package "build"
+paths = (#import "want:build/paths")    // subpackage
+ns    = (#import "std:ns")              // spore stdlib package
+util  = (#import "src/util")            // a package in your own module
 ```
 
-Resolution order:
+Resolution:
 
-1. The worktree (under the `_/` namespace) for `want run`/`want sp`.
-2. The embedded **want standard library** (`stdlib/`, package paths relative
-   to it, e.g. `build/paths`).
-3. The **spore standard library** (`ns`, `bits`, `strings`, `testing`).
+- `want:<path>` selects the embedded **want standard library** (`stdlib/`,
+  package paths relative to it, e.g. `build/paths`).
+- `std:<path>` selects the **spore standard library** (`bits`, `strings`, `ns`,
+  `testing`).
+- No colon selects the **same source** as the importing file: a module-relative
+  path for worktree files, or a sibling package for a file inside a standard
+  library. The worktree is unnamed; there is no `_/` prefix.
 
-Planning files (`.want`/`.wants`) are a special case: they import against the
-embedded want stdlib (with a fallback to their own directory beneath it, so
-`(#import "paths")` inside `build/execs.want` finds `build/paths`) plus the
-spore stdlib. They cannot import arbitrary worktree packages; depend on other
-build outputs through `.input` pathsets instead.
+Planning files (`.want`/`.wants`) are ordinary members of the module source, so
+they can import other packages in the module without a prefix and reach the
+standard libraries with `want:`/`std:`.
 
 A package path resolves either to a directory/package or to a single `.sp`
 file. `*_test.sp` files are excluded from normal builds and included only for
@@ -171,8 +175,8 @@ must declare `.input`, `.output`, and `.do`:
 
 ```spore
 // protobuf.wants
-build = (#import "build")
-paths = (#import "build/paths")
+build = (#import "want:build")
+paths = (#import "want:build/paths")
 
 .targets = [
     {
@@ -237,8 +241,8 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 
 ## 6. The want standard library (`stdlib/`)
 
-`#import "build"` gives one namespace merging `build.sp`, `job.sp`, `fs.sp`,
-and `download.sp`. Common members:
+`#import "want:build"` gives one namespace merging `build.sp`, `job.sp`,
+`fs.sp`, and `download.sp`. Common members:
 
 ### Build context — `build`
 
@@ -281,7 +285,7 @@ and `download.sp`. Common members:
 | `build.FileTask`, `build.TreeTask`, `build.OCIImageTask` | Task structs (`urls`, `hash`, `algo`, and for trees `format`). |
 | `build.ArchiveFormat` | `#enum 1 {zip, tar}`. |
 
-### Pathsets — `#import "build/paths"`
+### Pathsets — `#import "want:build/paths"`
 
 `paths.unit`, `paths.prefix`, `paths.suffix` (section 3).
 
@@ -369,7 +373,7 @@ shape.circle         // active case of a tagged union
 Imports:
 
 ```spore
-build = (#import "build")
+build = (#import "want:build")
 ```
 
 ### Types
@@ -417,7 +421,7 @@ All intrinsics start with `#`. Common ones:
 
 | Intrinsic | Description |
 | --- | --- |
-| `(#import "path")` | Import a package; assign it to a symbol. |
+| `(#import "path")` | Import a package; assign it to a symbol. `want:`/`std:` select a standard library; no prefix means the importing file's own source. |
 | `(#macro (params) body)` | Compile-time macro. |
 | `(#test "desc" proc)` | Register a test; the runner runs every `test/…`. |
 | `(#match input {v: expr, ...})` | Compare `input` against each arm value with `#eq`; first match wins. All arms share a type. |

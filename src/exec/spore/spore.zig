@@ -227,8 +227,8 @@ fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Sour
     const ro = jc.store.ro();
 
     // Each source becomes a WantFSSource carrying the prefix it was told to
-    // live under. The standard library is appended as the final source, so the
-    // caller only names the sources it actually owns.
+    // live under. The standard library is appended as the final source under
+    // "std:", so the caller only names the sources it actually owns.
     const srcs: []spore.Source = try alloc.alloc(spore.Source, srcs_input.len + 1);
     var entrypoint: ?spore.Source = null;
     for (srcs_input, 0..) |s, i| {
@@ -236,14 +236,22 @@ fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Sour
         wf.* = spore.WantFSSource.init(ro, s.root);
         var src = wf.source();
         src.prefix = s.prefix;
-        if (std.mem.startsWith(u8, path, src.prefix)) {
+        // Prefer an explicit (non-empty) prefix match; the unnamed source owns
+        // any module-relative path.
+        if (src.prefix.len != 0 and std.mem.startsWith(u8, path, src.prefix)) {
+            entrypoint = src;
+        } else if (src.prefix.len == 0 and entrypoint == null) {
             entrypoint = src;
         }
         srcs[i] = src;
     }
-    srcs[srcs_input.len] = spore.StdLib.source();
+    srcs[srcs_input.len] = spore.stdLibSource();
+    // Fall back to the stdlib source when the entrypoint names no listed
+    // source (e.g. a run of a `std:` package); entrypoint is otherwise only a
+    // sanity check that the path resolved.
+    if (entrypoint == null) entrypoint = srcs[srcs_input.len];
 
-    var builder = spore.Builder.init(alloc, srcs);
+    var builder = try spore.Builder.init(alloc, srcs);
     defer builder.deinit();
     const mod = if (include_tests)
         try builder.build_test(io, ro, jc.store.wo(), path, diags)
@@ -524,8 +532,8 @@ fn collectTestModulePaths(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, s
         var pit = parents.iterator();
         while (pit.next()) |kv| {
             const parent = kv.key_ptr.*;
-            // The prefix already carries its trailing slash (e.g. "_/"), so the
-            // module path is simply the prefix plus the relative dir.
+            // The module path is the source's prefix plus the relative dir; an
+            // unnamed source contributes the relative dir alone.
             const full = if (src.prefix.len > 0)
                 try std.fmt.allocPrint(alloc, "{s}{s}", .{ src.prefix, parent })
             else

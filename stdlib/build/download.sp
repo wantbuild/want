@@ -1,4 +1,4 @@
-ns = (#import "ns")
+ns = (#import "std:ns")
 
 /// DownloadCtx is the context handed to a download.checked callback: the job
 /// port it uses to spawn network-capable child jobs, and the internet

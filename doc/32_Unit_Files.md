@@ -5,8 +5,8 @@ Unit files end in `.want`.  Each unit file declares a single Target.
 A unit file is a Spore body with two exports:
 
 ```spore
-build = (#import "build")
-paths = (#import "build/paths")
+build = (#import "want:build")
+paths = (#import "want:build/paths")
 
 .input = [
     (paths.unit "./input.txt")
@@ -49,8 +49,8 @@ Inputs implicitly exclude the target's own output path.
 `fetch.want` downloads a pinned Alpine minirootfs and returns it:
 
 ```spore
-build   = (#import "build")
-alpine  = (#import "linux/dist/alpine")
+build   = (#import "want:build")
+alpine  = (#import "want:linux/dist/alpine")
 
 .input = []
 .do = \(ctx: build.Ctx) build.FS {

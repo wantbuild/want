@@ -1,6 +1,6 @@
-build  = (#import "build")
-mdbook = (#import "mdbook")
-paths  = (#import "build/paths")
+build  = (#import "want:build")
+mdbook = (#import "want:mdbook")
+paths  = (#import "want:build/paths")
 
 // The doc site: every markdown file under doc/ is the book source, and the
 // unit target's output lands at build/doc/ (index.html and friends), which is

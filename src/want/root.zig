@@ -49,6 +49,15 @@ const spore_exec = sys.exec.spore;
 // worktree source and the spore stdlib.
 pub const StdLib = spore.JSONSource.init(@import("stdlib").json);
 
+// stdLibSource returns the embedded want standard library as a spore Source
+// namespaced under "want:", so callers import its packages as "want:build",
+// "want:linux", and so on.
+pub fn stdLibSource() spore.Source {
+    var s = StdLib.source();
+    s.prefix = "want:";
+    return s;
+}
+
 /// assembleCtx builds the build context namespace `run` hands to a spore
 /// program's `main`: the well-known keys (`sys`, `stdin`, `stdout`, `stderr`,
 /// `cwd`) mapped to their interned ports. `cwd` is a host_rw port for the
@@ -167,17 +176,12 @@ fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec
 /// directory), handing its `main` a build context namespace (`assembleCtx`)
 /// populated with the sys, stdin, stdout, and stderr ports. When `net` is set,
 /// a `net/<ifname>` entry carries that backend so scripts can attach it to a
-/// specific container. Imports resolve against the worktree (under `_/`), the
-/// embedded want stdlib, and the spore stdlib. `source` is a snapshot of the
+/// specific container. Imports resolve against the worktree (unnamed, so
+/// module-relative paths work unqualified), the embedded want stdlib
+/// (`want:`), and the spore stdlib (`std:`). `source` is a snapshot of the
 /// caller's workspace.
 pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net: ?NetSpec) !void {
     const allocator = bsys.alloc;
-
-    // The worktree root lives under the "_/" namespace so user files can't
-    // collide with the standard library's top-level packages. The source's
-    // prefix strips "_/" before the unprefixed root is queried.
-    const target = try std.fmt.allocPrint(allocator, "_/{s}", .{path});
-    defer allocator.free(target);
 
     const ro = source.ro;
     const wo = source.wo;
@@ -185,10 +189,10 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
     const stdlib_seg = try wantStdLibRoot(allocator, io, wo);
     const task = spore_exec.RunTask{
         .srcs = &.{
-            .{ .prefix = "_/", .root = source.segment },
-            .{ .prefix = "", .root = stdlib_seg },
+            .{ .prefix = "", .root = source.segment },
+            .{ .prefix = "want:", .root = stdlib_seg },
         },
-        .path = target,
+        .path = path,
         .ns = try assembleCtx(io, bsys, wo, net),
     };
     const spawned = try spore_exec.spawnRun(io, bsys, ro, wo, task);

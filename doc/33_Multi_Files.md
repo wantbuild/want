@@ -6,8 +6,8 @@ of Targets, and each Target must declare the paths it is allowed to write.
 A multi file is a Spore body with a single export, `.targets`:
 
 ```spore
-build = (#import "build")
-paths = (#import "build/paths")
+build = (#import "want:build")
+paths = (#import "want:build/paths")
 
 .targets = [
   {
