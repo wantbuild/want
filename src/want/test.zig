@@ -1075,6 +1075,33 @@ test "build/execs.want wires zig.pkg into zig.build" {
     try std.testing.expect(plan.targets[0].do.prog.has_data);
 }
 
+test "build/test.want wires zig.pkg into zig.buildArgs" {
+    const alloc = std.testing.allocator;
+
+    // The live test.want fetches the module's Zig dependencies with zig.pkg
+    // (audited against the pinned pkgHash) and runs the `test` build step with
+    // zig.buildArgs. Planning it verifies the wiring type-checks without
+    // running the network fetch or the tests.
+    const srcdir = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
+    defer srcdir.close(std.testing.io);
+    const data = try srcdir.readFileAlloc(std.testing.io, "build/test.want", alloc, .unlimited);
+    defer alloc.free(data);
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "build/test.want", .data = data },
+    });
+    defer f.deinit(alloc);
+
+    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
+    defer plan.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
+    try std.testing.expectEqualStrings("build/test.want", plan.targets[0].src);
+    // The do proc compiled to a real Proc.
+    try std.testing.expect(plan.targets[0].do.prog.has_data);
+}
+
 test "shapeResult rejects an undeclared output path" {
     const alloc = std.testing.allocator;
     var store = stores.Mem.init(alloc);

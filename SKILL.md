@@ -294,7 +294,8 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 
 | Package | What it provides |
 | --- | --- |
-| `zig` | `zig.rootfs`, `zig.build jc src` (fetches the pinned distribution and runs `zig build`), `zig.run ctx args`, `zig.watch ctx stdin stdout stderr`. |
+| `zig` | `zig.rootfs`, `zig.buildArgs jc src pkgfs args` (runs arbitrary `zig build` steps; `zig.build jc src pkgfs` is the `binaries` shorthand), `zig.checkExit`, `zig.run ctx args`, `zig.watch ctx stdin stdout stderr`. |
+| `git` | `git.tool jc` — a pinned static git binary, mountable on `PATH` (set `GIT_TEMPLATE_DIR` to an existing dir). |
 | `go` | `go.build`, `go.test`, `go.testBinaries`, `go.GOOS_*`, `go.GOARCH_*`; the toolchain is pinned in `go/go-version.sp`. |
 | `linux` | Container spawning plus mounts, stdio, and network helpers (see the `linux` table below). |
 | `docker` | `docker.pull`, `docker.rootfs`, `docker.fileAt` (OCI image → rootfs, via umoci). |

@@ -1,0 +1,41 @@
+// Runs the project's test suite (`zig build test`) as a build target, so the
+// same hermetic container that builds the release binary can gate on the tests.
+// The test output streams to the build log, and the target faults if any test
+// fails; its output tree is the install prefix captured from the container.
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+zig   = (#import "want:zig")
+
+// pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
+// package tree `zig build --fetch` downloads from the dependencies in
+// build.zig.zon, audited by download.checked. It is the same pin as
+// build/execs.want; moving it is an edit in both files.
+pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
+
+.input = [
+    (paths.unit "build.zig")
+    (paths.unit "build.zig.zon")
+    (paths.prefix "src/")
+    (paths.prefix "stdlib/")
+    (paths.prefix "vendor/")
+    (paths.prefix "tool/")
+    (paths.prefix "build/")
+]
+.do = \(ctx: build.Ctx) build.FS {
+    input = ctx.input
+    jc = ctx.jobs
+
+    // Download the Zig dependencies declared by build.zig.zon into a package
+    // directory (audited against the pinned checksum), then run the `test`
+    // build step with it mounted at /src/zig-pkg (ZIG_LOCAL_PKG_DIR). The
+    // input carries tool/ and build/ because the test suite reads those files
+    // (tool scripts and planning files). Run headless so the UI target does not
+    // need a Wayland/X11 dev stack, and with -j1 so compile parallelism cannot
+    // exhaust the container's memory budget while nested containers run.
+    pkgfs = (zig.pkg jc input pkgHash)
+    res = (zig.buildArgs jc input pkgfs ((#List String) ["test", "-Draylib_display=headless", "-j1"]))
+
+    _ = (zig.checkExit (res 0))
+
+    ((res 1) 1)
+}

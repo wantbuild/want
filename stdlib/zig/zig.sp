@@ -1,4 +1,5 @@
 std    = (#import "build")
+git    = (#import "git")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 ns     = (#import "std:ns")
@@ -103,60 +104,100 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
     })
 }
 
-/// build runs the `binaries` build step over the source tree `src` in a
-/// container and returns the captured output tree (the installed release
-/// binary, e.g. want_amd64-linux). The container root is the pinned Zig
-/// distribution; the source is mounted at /src, the fetched package directory
-/// `pkgfs` (see pkg) is mounted at /src/zig-pkg (the value ZIG_LOCAL_PKG_DIR
-/// names), the install prefix /out is an output-capture mount (its contents
-/// come back as the result's first output), and /tmp holds the caches. The
-/// container's exit code is not checked here: a failed build yields whatever
-/// zig wrote before failing, which the caller observes as a missing or partial
-/// tree.
-.build = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS) std.FS {
+/// buildFlags are the fixed `zig build` arguments appended after the caller's
+/// arguments: the build file inside the mounted source, the install prefix on
+/// the output-capture mount, and the local cache directory. Dependencies are
+/// read from the mounted zig-pkg directory (ZIG_LOCAL_PKG_DIR), never the
+/// network.
+buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/out", "--cache-dir", "/tmp/zig-cache"])
+
+/// buildArgs runs an arbitrary `zig build` command over the source tree `src`
+/// and returns the CSpawnResult: the container's exit code plus the output tree
+/// captured from the /out install mount. `args` are the arguments passed after
+/// `zig build` (for example ["test"] or ["binaries",
+/// "-Draylib_display=headless"]); the fixed --build-file, --prefix, and
+/// --cache-dir flags follow (see buildFlags).
+///
+/// The container root is the pinned Debian base: steps like `test` link and
+/// run executables against a libc userland, which the bare Zig distribution
+/// does not provide. The pinned Zig distribution is mounted at /zig, the source
+/// at /src, the fetched package directory `pkgfs` (see pkg) at /src/zig-pkg
+/// (the value ZIG_LOCAL_PKG_DIR names), and /out is an output-capture mount.
+/// /tmp holds the caches. The container has no network, so build steps may only
+/// use dependencies already in `pkgfs` or the source tree. stdout/stderr stream
+/// to the job log.
+.buildArgs = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS, args: (#List String)) linux.CSpawnResult {
+    deb  = (debian.rootfs jc)
     dist = (latest jc)
     tool = (rootfs jc dist)
-    res  = (linux.run jc {
-        .init    = (linux.initPath "/zig")
-        .args    = [
-            "/zig",
-            "build",
-            "binaries",
-            "--build-file",
-            "/src/build.zig",
-            "--prefix",
-            "/out",
-            "--cache-dir",
-            "/tmp/zig-cache",
-            "-Draylib_display=headless",
-        ]
+    gitt = (git.tool jc)
+
+    (linux.run jc {
+        .init    = (linux.initPath "/zig/zig")
+        .args    = (#concat ((#List String) ["/zig/zig", "build"]) (#concat args buildFlags))
         .env     = [
-            "PATH=/usr/bin:/bin",
-            "ZIG_EXE=/zig",
+            "PATH=/git:/usr/bin:/bin",
             "HOME=/tmp",
             "TMPDIR=/tmp",
             "XDG_CACHE_HOME=/tmp/cache",
             "ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global",
             "ZIG_LOCAL_PKG_DIR=/src/zig-pkg",
+            // The static git ships no templates directory; point it at an
+            // existing empty directory so git does not warn on every run.
+            "GIT_TEMPLATE_DIR=/tmp",
         ]
         .wd      = "/src"
         .mounts  = [
-            (linux.mount "/" (linux.snapshot tool)),
+            (linux.mount "/" (linux.snapshot deb)),
+            (linux.mount "/git" (linux.snapshot gitt)),
+            (linux.mount "/zig" (linux.snapshot tool)),
             (linux.mount "/src" (linux.snapshot src)),
             (linux.mount "/src/zig-pkg" (linux.snapshot pkgfs)),
             (linux.mount "/out" (linux.output)),
             (linux.mount "/tmp" (linux.tmpfs 4294967295)),
             (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
+            (linux.mount "/sys" (linux.sysfs)),
+            (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
+            (linux.mount "/dev" (linux.devnodes)),
+            (linux.mount "/dev/pts" (linux.devpts)),
+            (linux.mount "/dev/shm" (linux.tmpfs 268435456)),
+            (linux.mount "/run" (linux.emptyDir)),
         ]
-        .network = []
+        .network = [
+            (linux.net "lo" (linux.loopback)),
+        ]
         .stdin   = (linux.stdinNull)
         .stderr  = (linux.outputLog)
         .stdout  = (linux.outputLog)
     })
+}
+
+/// build runs the `binaries` build step over the source tree `src` (see
+/// buildArgs) and returns the captured output tree (the installed release
+/// binary, e.g. want_amd64-linux). The container's exit code is not checked
+/// here: a failed build yields whatever zig wrote before failing, which the
+/// caller observes as a missing or partial tree. Use checkExit when a failure
+/// must fault the build.
+.build = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS) std.FS {
+    res = (buildArgs jc src pkgfs ((#List String) ["binaries", "-Draylib_display=headless"]))
 
     ((res 1) 1)
+}
+
+/// zigFailed faults with `av`. It is only reached through an APPLY on a taken
+/// #match arm, so an unselected arm cannot panic.
+zigFailed = \(av: AnyValue) Unit {
+    (#panic av)
+}
+
+/// checkExit faults unless `code` is zero. It turns a non-zero `zig build` exit
+/// (for example a failing test) into a failed task instead of a silently
+/// accepted output tree.
+.checkExit = \(code: B8) Unit {
+    (#match (#eq code (B8 0)) {
+        0: (#apply zigFailed (#anyValue (String "zig: build exited with a non-zero status"))),
+        1: {},
+    })
 }
 
 /// run spawns the zig compiler inside a minimal container whose root is the

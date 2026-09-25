@@ -115,7 +115,7 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
     const abs_root = abs_buf[0..abs_len];
     try mountRootfsForConfig(io, alloc, root, abs_root, cfg.mounts);
 
-    try enterRoot(root);
+    try enterRoot(io, root);
     // now mount everything that needs to be after the container.
     try applyMountsAfterEnter(io, alloc, cfg.mounts);
     try setHostname("");
@@ -537,6 +537,29 @@ fn applyMountConfigsBeforeEnter(io: std.Io, alloc: std.mem.Allocator, root: []co
                 try prepareMountTarget(io, "/dev/null", dst_in_root);
                 try mountRaw("/dev/null", dst_in_root, null, linux.MS.BIND, null);
             },
+            // Virtual filesystems are mounted before pivot_root, not after:
+            // mounting procfs (and friends) after pivot_root fails with EPERM,
+            // while mounting them at the root-prefixed path beforehand works.
+            .procfs => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                try mountRaw("proc", dst_in_root, "proc", 0, null);
+            },
+            .sysfs => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                try mountRaw("", dst_in_root, "sysfs", 0, null);
+            },
+            .cgroup2fs => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                try mountRaw("", dst_in_root, "cgroup2", 0, null);
+            },
+            .devpts => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                try mountRaw("", dst_in_root, "devpts", 0, "newinstance,ptmxmode=0666");
+            },
+            .devtmpfs => {
+                try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                try mountRaw("", dst_in_root, "devtmpfs", 0, "mode=755");
+            },
             // devnodes binds the standard host device nodes into dst (expected
             // /dev) and mounts a message-queue filesystem at dst/mqueue. A user
             // namespace cannot mknod device nodes or mount devtmpfs, so
@@ -577,26 +600,6 @@ fn applyMountsAfterEnter(io: std.Io, _: std.mem.Allocator, mounts: []const Mount
         try validateDestination(mount_cfg.dst);
         const dst = mount_cfg.dst;
         switch (mount_cfg.src) {
-            .procfs => {
-                try std.Io.Dir.cwd().createDirPath(io, mount_cfg.dst);
-                try mountRaw("proc", mount_cfg.dst, "proc", 0, null);
-            },
-            .sysfs => {
-                try std.Io.Dir.cwd().createDirPath(io, mount_cfg.dst);
-                try mountRaw("", mount_cfg.dst, "sysfs", 0, null);
-            },
-            .cgroup2fs => {
-                try std.Io.Dir.cwd().createDirPath(io, mount_cfg.dst);
-                try mountRaw("", mount_cfg.dst, "cgroup2", 0, null);
-            },
-            .devpts => {
-                try std.Io.Dir.cwd().createDirPath(io, dst);
-                try mountRaw("", dst, "devpts", 0, "newinstance,ptmxmode=0666");
-            },
-            .devtmpfs => {
-                try std.Io.Dir.cwd().createDirPath(io, dst);
-                try mountRaw("", dst, "devtmpfs", 0, "mode=755");
-            },
             .symlink => |target| {
                 const parent = std.fs.path.dirname(dst) orelse return error.InvalidMountDestination;
                 try std.Io.Dir.cwd().createDirPath(io, parent);
@@ -633,12 +636,43 @@ fn prepareMountTarget(io: std.Io, src: []const u8, dst: []const u8) !void {
     file.close(io);
 }
 
-fn enterRoot(root: []const u8) !void {
+/// enterRoot makes the container's root the process root using pivot_root(2)
+/// rather than chroot(2). Linux returns EPERM for unshare(CLONE_NEWUSER) from
+/// inside a chroot whose root is not on the initial root filesystem, so a
+/// chrooted container cannot create a user namespace and therefore cannot
+/// spawn nested containers. pivot_root changes the root mount without setting
+/// the chroot flag, so nested containers work. cwd is already the new root (a
+/// mount point established by mountRootfsForConfig); the old root is stacked
+/// at .oldroot and detached.
+fn enterRoot(io: std.Io, root: []const u8) !void {
+    // pivot_root requires the new root and its parent to be private mounts; a
+    // shared parent would propagate the move and be rejected.
+    try mountRaw(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, null);
+
+    // Stack the old root under the new root at .oldroot, then detach it. The
+    // pivot_root(".", ".") shorthand leaves the process rooted on the detached
+    // old root, which makes subsequent mounts (e.g. procfs) fail with EPERM; a
+    // named put_old directory avoids that.
+    const old_rel = try std.heap.page_allocator.dupeSentinel(u8, ".oldroot", 0);
+    defer std.heap.page_allocator.free(old_rel);
+    try std.Io.Dir.cwd().createDirPath(io, old_rel);
+
     const root_z = try std.heap.page_allocator.dupeSentinel(u8, root, 0);
     defer std.heap.page_allocator.free(root_z);
+    try checkSyscall(linux.chdir(root_z.ptr));
 
-    try checkSyscall(linux.chroot(root_z.ptr));
-    try checkSyscall(linux.chdir("/"));
+    const dot_z = try std.heap.page_allocator.dupeSentinel(u8, ".", 0);
+    defer std.heap.page_allocator.free(dot_z);
+    try checkSyscall(linux.pivot_root(dot_z.ptr, old_rel.ptr));
+
+    const old_abs = try std.heap.page_allocator.dupeSentinel(u8, "/.oldroot", 0);
+    defer std.heap.page_allocator.free(old_abs);
+    try checkSyscall(linux.umount2(old_abs.ptr, linux.MNT.DETACH));
+    _ = linux.rmdir(old_abs.ptr);
+
+    const slash_z = try std.heap.page_allocator.dupeSentinel(u8, "/", 0);
+    defer std.heap.page_allocator.free(slash_z);
+    try checkSyscall(linux.chdir(slash_z.ptr));
 }
 
 fn closeExtraFds(io: std.Io, cfg: ContainerConfig) !void {

@@ -389,8 +389,10 @@ pub const Executor = struct {
 };
 
 /// applyLimitsScope places `pid` (the container shim) in a transient systemd
-/// user scope with hard MemoryMax and CPUQuotaPerSecUSec caps, so the kernel
-/// enforces `limits` on the container and all of its descendants. This is how
+/// user scope with hard MemoryMax, MemorySwapMax=0, and CPUQuotaPerSecUSec
+/// caps, so the kernel enforces `limits` on the container and all of its
+/// descendants. MemorySwapMax=0 is what makes the memory cap biting: without
+/// it the cgroup swaps instead of being OOM-killed. This is how
 /// rootless podman applies limits: the systemd user manager, not the
 /// container's user namespace, owns the cgroup (the kernel forbids cgroup
 /// management from a non-initial user namespace). On any failure it prints an
@@ -427,7 +429,7 @@ fn applyLimitsScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limits: sys.Reso
     // Count the properties we will actually send so the `a(sv)` array length
     // matches; PIDs and CollectMode are always present.
     var prop_count: usize = 2;
-    if (limits.memory > 0) prop_count += 1;
+    if (limits.memory > 0) prop_count += 2;
     if (limits.cpu > 0) prop_count += 1;
     var count_buf: [8]u8 = undefined;
     const count_str = try std.fmt.bufPrint(&count_buf, "{d}", .{prop_count});
@@ -466,6 +468,14 @@ fn applyLimitsScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limits: sys.Reso
         argv[n] = "MemoryMax";
         argv[n + 1] = "t";
         argv[n + 2] = mem_str;
+        n += 3;
+        // MemorySwapMax=0 makes the cap hard. Without it the cgroup can push
+        // pages to swap instead of hitting MemoryMax, so an over-allocating
+        // payload is never OOM-killed and can drive the host into swap thrash
+        // or a host-wide OOM. With it, the kernel kills the container.
+        argv[n] = "MemorySwapMax";
+        argv[n + 1] = "t";
+        argv[n + 2] = "0";
         n += 3;
     }
     if (limits.cpu > 0) {

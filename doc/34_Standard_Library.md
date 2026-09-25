@@ -113,6 +113,13 @@ A pinned `library/debian` base image.  Like Alpine, but a full glibc userland.
 - `umoci jc -> FS`: the pinned umoci binary.
 - `rootfs jc img -> FS`: unpack a pulled image's root filesystem.
 
+## `git`
+A pinned static git build (`darkvertex/static-git`), used to give a container a
+git binary with no package manager or network.
+
+- `tool jc -> FS`: the expanded static git tree (`git` at its root). Mount it on
+  `PATH` (e.g. at `/git`) and set `GIT_TEMPLATE_DIR` to an existing directory.
+
 ## `go`
 The pinned Go toolchain.
 
@@ -127,7 +134,12 @@ The pinned Zig toolchain.
 
 - `latest jc -> FS`: the pinned distribution.
 - `rootfs jc dist -> FS`.
-- `build jc src -> FS`: run `zig build` over `src`.
+- `buildArgs jc src pkgfs args -> CSpawnResult`: run `zig build` with arbitrary
+  `args` (e.g. `test`) over `src`, mounting `pkgfs` for dependencies; returns the
+  exit code plus the captured output tree.
+- `build jc src pkgfs -> FS`: run the `binaries` step and return its output
+  tree.
+- `checkExit code -> Unit`: fault the build unless `code` is zero.
 - `run ctx args -> AnyValue`: run the compiler with stdio wired to the host.
 - `watch ctx stdin stdout stderr -> B8`.
 
