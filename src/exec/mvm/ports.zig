@@ -6,7 +6,7 @@ pub const Port = union(enum) {
     in_stream: myc.Port(myc.Size, myc.String),
     out_stream: myc.Port(myc.String, myc.Unit),
 
-    pub fn init(token: u256, r: sys.Resource) !Port {
+    pub fn init(token: u256, r: sys.Capability) !Port {
         switch (r) {
             .stdin => .{ .in_stream = .{ .token = token } },
             else => return error.CannotMakePort,

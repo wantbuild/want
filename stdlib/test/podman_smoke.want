@@ -3,15 +3,15 @@
 // load the image, run it, build a tiny image from a Dockerfile, run the built
 // image, and save it to the output mount. Outputs the built image as an OCI
 // layout directory at stdlib/test/podman_smoke.
-build = (#import "build")
-linux = (#import "linux")
+build  = (#import "build")
+linux  = (#import "linux")
 docker = (#import "docker")
 
 /// amd64Digest is the x86_64 image manifest digest for
 /// quay.io/podman/stable:latest.
-amd64Digest = \() B256 { @21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490ad0039ebd }
+amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490ad0039ebd}
 
-debianDigest = \() B256 { @5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867 }
+debianDigest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867}
 
 script = \() String {
     "P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
@@ -26,7 +26,7 @@ script = \() String {
 }
 
 .input = []
-.do = \(ctx: build.Ctx) build.FS {
+.do    = \(ctx: build.Ctx) build.FS {
     jc    = ctx.jobs
     pimg  = (docker.pull jc {
         .url  = "https://quay.io/v2/"
@@ -65,5 +65,6 @@ script = \() String {
         .stderr  = (linux.outputLog)
         .stdout  = (linux.outputLog)
     })
+
     ((res 1) 1)
 }

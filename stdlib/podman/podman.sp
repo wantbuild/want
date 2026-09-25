@@ -1,5 +1,5 @@
-bld = (#import "build")
-linux = (#import "linux")
+bld    = (#import "build")
+linux  = (#import "linux")
 docker = (#import "docker")
 
 /// podman runs podman inside a want linux.cspawn container. Images are OCI
@@ -16,7 +16,7 @@ docker = (#import "docker")
 /// quay.io/podman/stable:latest. resolveManifest does not filter a multi-arch
 /// index by architecture (the first entry is arm64), so pin the per-arch
 /// manifest digest.
-amd64Digest = \() B256 { @21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490ad0039ebd }
+amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490ad0039ebd}
 
 /// Image is an OCI image layout directory: index.json, oci-layout, blobs/.
 .Image = bld.FS
@@ -76,9 +76,13 @@ runScript = \() String {
     res  = (linux.run jc {
         .init    = (linux.initPath "/bin/sh")
         .args    = ["/bin/sh", "-c", (buildScript)]
-        .env     = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "IMAGE=/images/base",
-                    (#flatten (#list ["BASE=" spec.base.name])),
-                    (#flatten (#list ["DOCKERFILE=" spec.dockerfile]))]
+        .env     = [
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME=/root",
+            "IMAGE=/images/base",
+            (#flatten (#list ["BASE=", spec.base.name])),
+            (#flatten (#list ["DOCKERFILE=", spec.dockerfile])),
+        ]
         .wd      = "/"
         .network = []
         .mounts  = [
@@ -100,6 +104,7 @@ runScript = \() String {
         .stderr  = (linux.outputLog)
         .stdout  = (linux.outputLog)
     })
+
     ((res 1) 1)
 }
 
@@ -114,12 +119,17 @@ runScript = \() String {
 /// the container's exit code and the captured output root.
 .run = \(jc: bld.JobCtx, spec: RunSpec) linux.CSpawnResult {
     tool = (toolchain jc)
+
     (linux.run jc {
         .init    = (linux.initPath "/bin/sh")
         .args    = ["/bin/sh", "-c", (runScript)]
-        .env     = ["PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "IMAGE=/images/base",
-                    (#flatten (#list ["BASE=" spec.image.name])),
-                    (#flatten (#list ["CMD=" spec.cmd]))]
+        .env     = [
+            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME=/root",
+            "IMAGE=/images/base",
+            (#flatten (#list ["BASE=", spec.image.name])),
+            (#flatten (#list ["CMD=", spec.cmd])),
+        ]
         .wd      = "/"
         .network = []
         .mounts  = [

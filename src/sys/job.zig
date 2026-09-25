@@ -2,8 +2,15 @@ const std = @import("std");
 const builtin = @import("builtin");
 const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
+const resource = @import("resource.zig");
+const Resources = resource.Resources;
+const ResourceSet = resource.ResourceSet;
 const myc = @import("mycelium");
 const stores = @import("stores");
+
+/// ClaimError is what acquiring a resource claim can fail with: cancellation
+/// while blocked, or a request larger than the job's limit.
+pub const ClaimError = std.Io.Cancelable || error{ResourceLimitExceeded};
 
 // Task is a well-defined unit of work.
 pub const Task = packed struct {
@@ -18,11 +25,6 @@ pub const Task = packed struct {
 pub const Result = union(enum) {
     ok: myc.AnyValue,
     err: myc.AnyValue,
-};
-
-pub const JobLimits = struct {
-    // max_mem_bytes is the maximum number of bytes the Job can use.
-    max_mem_bytes: u32,
 };
 
 // JobInfo is a sumary of all the Job information
@@ -60,10 +62,19 @@ pub const Job = struct {
     fqid: FQJobID,
     created_at: u64,
 
-    children: std.ArrayList(Job) = .empty,
+    /// parent is the job that spawned this one (null for a root job). Claims
+    /// walk it up to the root.
+    parent: ?*Job,
+    /// limit is the ceiling set at spawn: neither this job nor its subtree may
+    /// hold more than this.
+    limit: Resources,
+    /// budget is one semaphore per resource, capacity = limit, tracking how
+    /// much this job's subtree currently holds.
+    budget: ResourceSet,
+
+    children: std.ArrayList(*Job) = .empty,
     future: ?Future = null,
     done: ?JobInfo.Done = null,
-    limits: JobLimits,
 
     log_writers: ?std.StringHashMapUnmanaged(*LogWriter) = null,
     log_readers: ?std.StringHashMapUnmanaged(*LogReader) = null,
@@ -75,14 +86,16 @@ pub const Job = struct {
     /// future cannot interrupt a waitpid, so the container must die first.
     kill_pgid: std.atomic.Value(i32) = .init(0),
 
-    pub fn init(system: *System, dir: std.Io.Dir, ro: stores.RO, task: Task, fqid: FQJobID, limit: JobLimits) !Job {
+    pub fn init(system: *System, parent: ?*Job, dir: std.Io.Dir, ro: stores.RO, task: Task, fqid: FQJobID, limit: Resources) !Job {
         try dir.writeFile(system.io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) });
         return .{
             .fqid = fqid,
             .created_at = fqid.created_at,
             .dir = dir,
             .input_store = ro,
-            .limits = limit,
+            .parent = parent,
+            .limit = limit,
+            .budget = ResourceSet.init(system.io, limit),
             .system = system,
             .task = task,
             .children = .empty,
@@ -91,7 +104,7 @@ pub const Job = struct {
         };
     }
 
-    pub fn initDone(system: *System, dir: std.Io.Dir, fqid: FQJobID, limit: JobLimits) !Job {
+    pub fn initDone(system: *System, dir: std.Io.Dir, fqid: FQJobID, limit: Resources) !Job {
         const stat = try dir.stat(system.io);
         const created_at: u64 = @intCast(stat.ctime.toMilliseconds());
 
@@ -102,7 +115,7 @@ pub const Job = struct {
         var task: Task = undefined;
         @memcpy(std.mem.asBytes(&task), task_data);
 
-        var children = std.ArrayList(Job).empty;
+        var children = std.ArrayList(*Job).empty;
 
         var children_buf: [4096]u8 = undefined;
         if (dir.readFile(system.io, "children", &children_buf)) |children_data| {
@@ -121,7 +134,12 @@ pub const Job = struct {
                         std.log.err("failed to load child job {s}", .{hex_name[0..]});
                         continue;
                     };
-                    const child_job = Job.initDone(system, child_dir, child_fqid, limit) catch |err| {
+                    const child_job = system.alloc.create(Job) catch {
+                        child_dir.close(system.io);
+                        continue;
+                    };
+                    child_job.* = Job.initDone(system, child_dir, child_fqid, limit) catch |err| {
+                        system.alloc.destroy(child_job);
                         child_dir.close(system.io);
                         std.log.err("failed to init done child job {s}: {any}", .{ hex_name[0..], err });
                         continue;
@@ -136,7 +154,9 @@ pub const Job = struct {
             .created_at = created_at,
             .dir = dir,
             .input_store = undefined,
-            .limits = limit,
+            .parent = null,
+            .limit = limit,
+            .budget = ResourceSet.init(system.io, limit),
             .system = system,
             .task = task,
             .children = children,
@@ -170,8 +190,9 @@ pub const Job = struct {
             }
             log_readers.deinit(self.system.alloc);
         }
-        for (self.children.items) |*child| {
+        for (self.children.items) |child| {
             child.deinit();
+            self.system.alloc.destroy(child);
         }
         self.children.deinit(self.system.alloc);
         self.dir.close(self.system.io);
@@ -333,12 +354,43 @@ pub const Job = struct {
         return result;
     }
 
-    // spawn creates a child Job, with this Job as the parent.
-    pub fn spawn(self: *Job, task: Task) !JobID {
-        const spawned = try self.system._spawn(self, self.input_store, task);
-        const child_ptr = spawned[1];
-        defer self.system.alloc.destroy(child_ptr);
-        try self.children.append(self.system.alloc, child_ptr.*);
+    /// acquire claims `resources` for this job, pulling them from the root
+    /// down: every job on the parent chain (root first, then this job) reserves
+    /// the amount, so no ancestor's subtree ever exceeds its limit. It blocks
+    /// until every level has capacity. The returned Reservation releases the
+    /// same amount back up the chain.
+    pub fn acquire(self: *Job, resources: Resources) ClaimError!Reservation {
+        if (resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
+        try self.acquireUp(resources);
+        return .{ .job = self, .resources = resources };
+    }
+
+    fn acquireUp(self: *Job, resources: Resources) std.Io.Cancelable!void {
+        if (self.parent) |parent| {
+            try parent.acquireUp(resources);
+            self.budget.acquire(resources) catch |err| {
+                parent.releaseUp(resources);
+                return err;
+            };
+        } else {
+            try self.budget.acquire(resources);
+        }
+    }
+
+    fn releaseUp(self: *Job, resources: Resources) void {
+        if (self.parent) |parent| parent.releaseUp(resources);
+        self.budget.release(resources);
+    }
+
+    // spawn creates a child Job, with this Job as the parent. `limit` is the
+    // child's ceiling and may not exceed this job's limit.
+    pub fn spawn(self: *Job, task: Task, limit: Resources) !JobID {
+        const child = (try self.system._spawn(self, self.input_store, task, limit))[1];
+        errdefer {
+            child.deinit();
+            self.system.alloc.destroy(child);
+        }
+        try self.children.append(self.system.alloc, child);
         return @as(JobID, @intCast(self.children.items.len - 1));
     }
 
@@ -346,7 +398,7 @@ pub const Job = struct {
     pub fn getChild(self: *Job, id: JobID) !*Job {
         const index: usize = @intCast(id);
         if (index >= self.children.items.len) return error.InvalidJobID;
-        return &self.children.items[index];
+        return self.children.items[index];
     }
 
     // openLog opens a log stream.
@@ -466,6 +518,18 @@ pub const Job = struct {
     }
 };
 
+/// Reservation is a held resource claim on a job. It releases the same amount
+/// back up the parent chain when released; callers must release it exactly once
+/// (typically via `defer`).
+pub const Reservation = struct {
+    job: *Job,
+    resources: Resources,
+
+    pub fn release(self: Reservation) void {
+        self.job.releaseUp(self.resources);
+    }
+};
+
 pub const JobCtx = struct {
     job: *Job,
     io: std.Io,
@@ -473,8 +537,19 @@ pub const JobCtx = struct {
     store: stores.RW,
     output: ?Result = null,
 
-    pub fn spawn(self: *JobCtx, task: Task) !JobID {
-        return try self.job.spawn(task);
+    pub fn spawn(self: *JobCtx, task: Task, child_limit: Resources) !JobID {
+        return try self.job.spawn(task, child_limit);
+    }
+
+    /// limit returns this job's spawn-time resource ceiling.
+    pub fn limit(self: *JobCtx) Resources {
+        return self.job.limit;
+    }
+
+    /// claim reserves resources on this job, pulling from the root down. The
+    /// executor calls this around the work that needs the resources.
+    pub fn claim(self: *JobCtx, resources: Resources) ClaimError!Reservation {
+        return try self.job.acquire(resources);
     }
 
     pub fn inspect(self: *JobCtx, id: JobID) !JobInfo {

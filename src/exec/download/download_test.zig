@@ -126,7 +126,7 @@ test "download.checked injects internet and verifies the callback FS" {
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), task);
+    const spawned = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v,
@@ -162,7 +162,7 @@ test "download.checked reports the actual checksum on mismatch" {
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), task);
+    const spawned = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const res = try spawned[1].await();
     const err_val = switch (res) {
         .ok => return error.Unexpected,
@@ -213,7 +213,7 @@ test "system spawns download.oci_image root job" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const job = result[1];
 
     const got = job.await();
@@ -277,7 +277,7 @@ test "system spawns download.file root job" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const job = result[1];
 
     const got = job.await();
@@ -326,7 +326,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const job = result[1];
 
     const res = job.await() catch |err| {
@@ -412,7 +412,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .input = input,
         };
 
-        const result = try system.spawn(rw.ro(), task);
+        const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
         const job = result[1];
 
         const res = job.await() catch |err| {
@@ -466,7 +466,7 @@ test "download.oci_image pulls a container image from a mock registry" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const job = result[1];
 
     const res = try job.await();
@@ -630,7 +630,7 @@ test "extractTar expands xz and zstd compressed archives" {
     // A bare Job is constructed (not spawned) solely to satisfy JobCtx; it owns
     // no resources (children/future/log writers are all empty), so `deinit` is
     // not required here — tmp.cleanup() reclaims the job directory.
-    var job = try sys.Job.init(&system, tmp.dir, rw.ro(), std.mem.zeroes(sys.Task), .{ .created_at = 0, .random = 0 }, .{ .max_mem_bytes = 1024 * 1024 });
+    var job = try sys.Job.init(&system, null, tmp.dir, rw.ro(), std.mem.zeroes(sys.Task), .{ .created_at = 0, .random = 0 }, try sys.systemLimit());
 
     for ([_][]const u8{ &xzTar, &zstdTar }) |archive| {
         var jc = sys.JobCtx{

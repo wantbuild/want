@@ -10,7 +10,8 @@ const git = @import("git");
 
 const Job = @import("job.zig").Job;
 const Task = @import("job.zig").Task;
-const JobLimits = @import("job.zig").JobLimits;
+const Resources = @import("resource.zig").Resources;
+const systemLimit = @import("resource.zig").systemLimit;
 const CachedFS = @import("cachedfs.zig").CachedFS;
 
 const btree_branching_factor = 8;
@@ -38,7 +39,7 @@ pub const System = struct {
     ports: PortHM,
 
     pub const MycPort = myc.Port(void, void);
-    const PortHM = std.AutoHashMap(MycPort, Resource);
+    const PortHM = std.AutoHashMap(MycPort, Capability);
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
         try state_dir.createDirPath(io, "blob");
@@ -150,13 +151,18 @@ pub const System = struct {
         return wantfs.GitImporter.init(repo, &self.git_import_cache, self.fsstore.rw().wo());
     }
 
-    // spawn spawns a root job and immediately returns it.
-    pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
+    // spawn spawns a root job with the given resource limit and returns it.
+    pub fn spawn(self: *System, ro: stores.RO, task: Task, limit: Resources) !struct { FQJobID, *Job } {
         try zigcelium.sync(Task, self.io, self.alloc, ro, self.fsstore.rw().wo(), task);
-        return _spawn(self, null, self.fsstore.rw().ro(), task);
+        return _spawn(self, null, self.fsstore.rw().ro(), task, limit);
     }
 
-    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
+    pub fn _spawn(self: *System, parent: ?*Job, ro: stores.RO, task: Task, limit: Resources) !struct { FQJobID, *Job } {
+        // A child may not exceed its parent's ceiling.
+        if (parent) |p| {
+            if (limit.memory > p.limit.memory) return error.ResourceLimitExceeded;
+        }
+
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
@@ -195,7 +201,7 @@ pub const System = struct {
         }
 
         const root_job = try self.alloc.create(Job);
-        root_job.* = try Job.init(self, job_dir, ro, task, fqid, .{ .max_mem_bytes = 1024 * 1024 });
+        root_job.* = try Job.init(self, parent, job_dir, ro, task, fqid, limit);
         errdefer root_job.deinit();
         if (parent == null) {
             try self.root_job_cache.put(fqid, root_job);
@@ -260,20 +266,20 @@ pub const System = struct {
         const root_job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(root_job);
 
-        root_job.* = try Job.initDone(self, sub_dir, id, .{ .max_mem_bytes = 1024 * 1024 });
+        root_job.* = try Job.initDone(self, sub_dir, id, try systemLimit());
         try self.root_job_cache.put(id, root_job);
         return root_job;
     }
 
     /// add_port adds a port to the system.
     /// Ports give access to additional resources on the host.
-    pub fn add_port(self: *System, port: Resource) !MycPort {
+    pub fn add_port(self: *System, port: Capability) !MycPort {
         if (port == .sys) {
             return .{ .token = 0 };
         }
         var ret: MycPort = .{ .token = 0 };
         try self.io.randomSecure(std.mem.asBytes(&ret));
-        const port2: Resource = switch (port) {
+        const port2: Capability = switch (port) {
             .host_ro => |p| .{ .host_ro = try self.intern_bytes(p) },
             .host_rw => |p| .{ .host_rw = try self.intern_bytes(p) },
             else => port,
@@ -288,7 +294,7 @@ pub const System = struct {
         return internal;
     }
 
-    pub fn get_port(self: System, port: MycPort) ?Resource {
+    pub fn get_port(self: System, port: MycPort) ?Capability {
         if (port.token == 0) {
             return .sys;
         }
@@ -306,11 +312,11 @@ pub const System = struct {
     }
 };
 
-/// Resource represents access to an external resource.
+/// Capability represents access to an external resource.
 /// The System can intern ports representing resources
 /// and return myc.Port's as tokens.
 /// myc.Ports can be included arbitrarily in task data.
-pub const Resource = union(enum) {
+pub const Capability = union(enum) {
     sys,
     /// stdin is the process's standard input stream.
     stdin: std.Io.File,

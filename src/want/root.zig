@@ -65,7 +65,7 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) 
     defer cwd_dir.close(io);
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     const cwd_len = try std.Io.Dir.realPath(cwd_dir, io, &cwd_buf);
-    const known = [_]struct { key: []const u8, port: sys.Resource }{
+    const known = [_]struct { key: []const u8, port: sys.Capability }{
         .{ .key = "sys", .port = .sys },
         .{ .key = "stdin", .port = .{ .stdin = std.Io.File.stdin() } },
         .{ .key = "stdout", .port = .{ .stdout = std.Io.File.stdout() } },
@@ -433,7 +433,7 @@ pub fn build(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.Plan
                 .env = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.BuildCtx, io, s.wo(), ctx),
             }),
         };
-        const spawned = try jsys.spawn(s.ro(), run_task);
+        const spawned = try jsys.spawn(s.ro(), run_task, try sys.systemLimit());
         try running.append(.{ .t = t, .job = spawned[1] });
         std.log.info("build: spawned job for target from {s}", .{t.src});
     }

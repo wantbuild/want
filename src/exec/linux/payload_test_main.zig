@@ -47,6 +47,19 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(42);
     }
 
+    if (std.mem.eql(u8, args[1], "alloc")) {
+        // alloc <mib>: allocate and fault in <mib> MiB, then exit 0. Under a
+        // memory cap the kernel OOM-kills the process instead.
+        if (args.len < 3) return error.InvalidArguments;
+        const mib = try std.fmt.parseInt(usize, args[2], 10);
+        const buf = try std.heap.page_allocator.alloc(u8, mib * 1024 * 1024);
+        defer std.heap.page_allocator.free(buf);
+        var i: usize = 0;
+        while (i < buf.len) : (i += 4096) buf[i] = 1;
+        std.mem.doNotOptimizeAway(buf);
+        return;
+    }
+
     if (std.mem.eql(u8, args[1], "iface")) {
         // iface <name>: exits 0 iff the named interface exists and is up.
         if (args.len < 3) return error.InvalidArguments;

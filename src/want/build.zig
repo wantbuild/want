@@ -286,7 +286,7 @@ pub fn planUnvalidated(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wan
     const task = sys.exec.want_exec.PlanTask{ .cfgfs = mod.cfgfs, .stdlib = stdlib };
     const op_name = try zigcelium.marshal([]const u8, io, s.wo(), sys.exec.want_exec.OP_PLAN);
     const input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, s.wo(), task);
-    const spawned = try jsys.spawn(s.ro(), .{ .op_name = op_name, .input = input });
+    const spawned = try jsys.spawn(s.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());
     std.log.info("spawned want.plan job {s}", .{spawned[0].toString()});
 
     const res = try spawned[1].await();

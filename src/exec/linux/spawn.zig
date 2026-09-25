@@ -49,6 +49,10 @@ pub const SpawnConfig = struct {
     /// Slot `main` is reserved for the payload; spawn() picks the lowest free
     /// slot >= 3 whose entry is .closed (or beyond fds.len).
     fds: []const FDConfig,
+    /// gate_fd is an inherited pipe read end the shim blocks on before forking
+    /// the container init, so the init always inherits the memory cgroup the
+    /// spawner set up. null means no gate.
+    gate_fd: ?i32 = null,
 };
 
 pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.process.Child {
@@ -182,6 +186,12 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         .path => |p| .{ .path = p },
     };
 
+    // Relocate the gate fd if it collides with the payload slot; it is read by
+    // the shim before the fork and closed there, and is deliberately NOT added
+    // to the keep-list so closeExtraFds reaps it from the container.
+    var gate_fd: config.ShimFD = -1;
+    if (cfg.gate_fd) |g| gate_fd = @intCast(try shimFdFor(&relocated, g, main_fd));
+
     const container_cfg = ContainerConfig{
         .main = main,
         .args = cfg.args,
@@ -190,6 +200,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         .network = networks.items,
         .wd = cfg.wd,
         .fds = shim_fds.items,
+        .gate_fd = gate_fd,
     };
 
     for (container_cfg.fds) |fd_num| {
@@ -210,13 +221,16 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     try std.json.Stringify.value(container_cfg, .{}, &json_buf.writer);
 
     const argv = [_][]const u8{ shim_path, json_buf.written() };
-    return std.process.spawn(io, .{
+    const spawned = try std.process.spawn(io, .{
         .argv = argv[0..],
         .cwd = .{ .dir = cfg.root },
         .stdin = stdio.stdin,
         .stdout = stdio.stdout,
         .stderr = stdio.stderr,
     });
+    // The child holds its own copy of the gate read end now; drop the parent's.
+    if (gate_fd >= 0) closeFd(gate_fd);
+    return spawned;
 }
 
 fn fdConfigToStdIo(fds: []const FDConfig, slot: usize) std.process.SpawnOptions.StdIo {

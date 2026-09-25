@@ -253,7 +253,7 @@ and `download.sp`. Common members:
 | Name | Description |
 | --- | --- |
 | `build.JobCtx` | `(#Port JobReq JobResp)`; spawn/await/inspect child jobs. |
-| `build.spawn` | `(spawn jc op input)` → `JobID`; enqueue work. |
+| `build.spawn` | `(spawn jc limits op input)` → `JobID`; enqueue work under a `Limits` ceiling (`build.defaultLimits` is 4 GiB). |
 | `build.await` | `(await jc id)` blocks, returns the result (faults on error). |
 | `build.awaitAny` | `(awaitAny jc ids)` → the first `JobID` done. |
 | `build.inspect` | `(inspect jc id)` → `JobState` (non-blocking). |

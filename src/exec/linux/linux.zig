@@ -60,6 +60,13 @@ pub const Executor = struct {
         const io = jc.io;
         const ro = jc.store.ro();
 
+        // Claim the job's whole memory limit for the container's run. The claim
+        // pulls from the root down, so the build never holds more than its
+        // limit; the same value becomes the container's cgroup cap.
+        const mem = jc.limit().memory;
+        const claim = try jc.claim(.{ .memory = mem });
+        defer claim.release();
+
         // A cspawn may declare at most one output mount. Count before any
         // staging, snapshotting, or forking so the error is observable without
         // ever launching a container.
@@ -278,6 +285,21 @@ pub const Executor = struct {
         };
         try fds.append(alloc, stderr_fd);
 
+        // Fork gate: the shim blocks before forking the init until we have
+        // placed it in a cgroup with the task's memory cap, so the init cannot
+        // race into an uncapped cgroup. We release the gate by closing the pipe
+        // write end after the scope is (or is not) applied.
+        var gate: ?[2]std.posix.fd_t = null;
+        var pipe_fds: [2]std.posix.fd_t = undefined;
+        switch (std.posix.errno(linux.pipe(&pipe_fds))) {
+            .SUCCESS => gate = pipe_fds,
+            else => |e| std.debug.print(
+                "warning: container memory limit ({d} bytes) not enforced: cannot create fork gate: {s}\n",
+                .{ mem, @tagName(e) },
+            ),
+        }
+        if (gate) |g| _ = linux.fcntl(g[1], linux.F.SETFD, linux.FD_CLOEXEC);
+
         const cfg = SpawnConfig{
             .main = main,
             .args = task.args,
@@ -287,9 +309,26 @@ pub const Executor = struct {
             .network = networks.items,
             .wd = task.wd,
             .fds = fds.items,
+            .gate_fd = if (gate) |g| g[0] else null,
         };
 
-        var child = try spawn_mod.spawn(io, alloc, cfg);
+        // spawn() closes the read end in this process once the shim holds a
+        // copy. On spawn failure, close both ends here.
+        var child = spawn_mod.spawn(io, alloc, cfg) catch |err| {
+            if (gate) |g| {
+                _ = linux.close(g[0]);
+                _ = linux.close(g[1]);
+            }
+            return err;
+        };
+
+        // Place the shim in a cgroup with the task's hard memory cap, then
+        // release the gate. Best-effort: a host without a systemd user manager
+        // gets a loud warning and runs the container uncapped.
+        if (gate) |g| {
+            applyMemoryScope(io, jc, @intCast(child.id.?), mem);
+            _ = linux.close(g[1]);
+        }
 
         // The parent no longer holds the shim's end of each network socketpair:
         // the spawned shim inherited it. Closing here means the host end sees
@@ -348,6 +387,98 @@ pub const Executor = struct {
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue(CSpawnResult, io, wo, result) };
     }
 };
+
+/// applyMemoryScope places `pid` (the container shim) in a transient systemd
+/// user scope with a hard MemoryMax cap, so the kernel enforces `limit` on the
+/// container and all of its descendants. This is how rootless podman applies
+/// limits: the systemd user manager, not the container's user namespace, owns
+/// the cgroup (the kernel forbids cgroup management from a non-initial user
+/// namespace). On any failure it prints an obvious warning and returns; the
+/// container then runs uncapped.
+fn applyMemoryScope(io: std.Io, jc: *sys.JobCtx, pid: i32, limit: u64) void {
+    applyMemoryScopeInner(io, jc, pid, limit) catch |err| {
+        std.debug.print(
+            "warning: container {d} memory limit ({d} bytes) not enforced: {s}\n",
+            .{ pid, limit, @errorName(err) },
+        );
+    };
+}
+
+fn applyMemoryScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limit: u64) !void {
+    const uid = linux.getuid();
+    var addr_arg_buf: [80]u8 = undefined;
+    const addr_arg = try std.fmt.bufPrint(&addr_arg_buf, "--address=unix:path=/run/user/{d}/bus", .{uid});
+
+    // A unique, valid unit name derived from the job id; CollectMode reaps it
+    // once the container exits.
+    const hex = jc.job.fqid.toString();
+    var unit_buf: [64]u8 = undefined;
+    const unit = try std.fmt.bufPrint(&unit_buf, "want-{s}.scope", .{hex[0..]});
+
+    var pid_buf: [16]u8 = undefined;
+    const pid_str = try std.fmt.bufPrint(&pid_buf, "{d}", .{pid});
+    var limit_buf: [24]u8 = undefined;
+    const limit_str = try std.fmt.bufPrint(&limit_buf, "{d}", .{limit});
+
+    // StartTransientUnit(name, mode, properties, aux): a scope holding `pid`
+    // with MemoryMax set and no swap, plus CollectMode so systemd removes it
+    // when it empties.
+    const argv = [_][]const u8{
+        "busctl",
+        addr_arg,
+        "call",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        unit,
+        "fail",
+        "3",
+        "PIDs",
+        "au",
+        "1",
+        pid_str,
+        "MemoryMax",
+        "t",
+        limit_str,
+        "CollectMode",
+        "s",
+        "inactive-or-failed",
+        "0",
+    };
+    var child = try std.process.spawn(io, .{
+        .argv = argv[0..],
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code != 0) return error.SystemdScopeFailed,
+        else => return error.SystemdScopeFailed,
+    }
+
+    // StartTransientUnit only enqueues a job; wait until the shim actually
+    // shows up in the scope before the caller releases the fork gate, so the
+    // container init cannot be forked into the old, uncapped cgroup.
+    try waitForScope(io, pid, unit);
+}
+
+fn waitForScope(io: std.Io, pid: i32, unit: []const u8) !void {
+    var path_buf: [64]u8 = undefined;
+    const proc_path = try std.fmt.bufPrint(&path_buf, "/proc/{d}/cgroup", .{pid});
+    var attempts: usize = 0;
+    while (attempts < 200) : (attempts += 1) {
+        var buf: [512]u8 = undefined;
+        var f = std.Io.Dir.openFileAbsolute(io, proc_path, .{}) catch return error.ShimGone;
+        const n = f.readStreaming(io, &.{&buf}) catch 0;
+        f.close(io);
+        if (std.mem.indexOf(u8, buf[0..n], unit) != null) return;
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+    }
+    return error.ScopeNotApplied;
+}
 
 // createStagingDir allocates a fresh empty directory `sub/<n>` under the job
 // dir and returns it opened for iteration.
@@ -634,7 +765,7 @@ pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struc
         .op_name = try zigcelium.marshal([]const u8, io, wo, "linux.cspawn"),
         .input = try exec_root.task_marshaller.makeAnyValue(CSpawnTask, io, wo, x),
     };
-    return try bsys.spawn(s.ro(), task);
+    return try bsys.spawn(s.ro(), task, try sys.systemLimit());
 }
 
 pub fn createHostPathMountSrc(s: *sys.System, p: []const u8, perm: enum { host_rw, host_ro }) !CSpawnTask.Mount.Src {

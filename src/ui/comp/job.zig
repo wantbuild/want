@@ -665,7 +665,7 @@ fn drawJobChildren(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: 
 
     var content_h: f32 = 0;
     if (expanded) {
-        for (job.children.items) |*child| {
+        for (job.children.items) |child| {
             content_h += nodeHeight(forrest, root_id, child, ctx, false, true);
         }
     }
@@ -677,7 +677,7 @@ fn drawJobChildren(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: 
     vps.beginClip();
     var inner_y: f32 = viewport_region.y - vps.offsetY();
     if (expanded) {
-        for (job.children.items, 0..) |*child, child_idx| {
+        for (job.children.items, 0..) |child, child_idx| {
             if (inner_y > viewport_region.y + viewport_region.h) break;
 
             const child_h = nodeHeight(forrest, root_id, child, ctx, false, true);

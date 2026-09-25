@@ -663,6 +663,17 @@ test "proc call with B32 param infers literal width" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
+test "B64 number literals above 32 bits compile" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Values wider than a word emit at 64 bits, both as a bare literal widened
+    // by the expected type and as an explicit (B64 v) constant, so u64-valued
+    // fields are settable from Spore.
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() B64 {4294967296}\n.g = \\() B64 {(B64 8589934592)}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
 test "preamble macro is available globally" {
     var d = fresh();
     defer d.store.deinit();

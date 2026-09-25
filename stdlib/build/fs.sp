@@ -12,7 +12,7 @@ Value  = (#TaggedUnion {
 })
 
 /// KeyDelta is the difference between two keys
-KeyDelta   = (#Struct {
+KeyDelta = (#Struct {
     .append       = String
     .backup       = B16
     .padding      = B16
@@ -31,8 +31,8 @@ WireIndex = (#Struct {
     .item_count = B64
     .byte_count = B64
 })
-.Segment = (#Struct {.idx = WireIndex})
-.FS      = Segment
+.Segment  = (#Struct {.idx = WireIndex})
+.FS       = Segment
 
 /// PickTask is the input to the want.pick operator: the FS to pick from
 /// and the path whose file (or directory subtree) becomes the new root. The
@@ -52,7 +52,7 @@ mkPickTask = \(root: FS, path: String) PickTask {
 /// FS (the shape linux.cspawn's executable wants), or a directory's subtree
 /// becomes the new root.
 .pick = \(jc: JobCtx, root: FS, path: String) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "want.pick"
+    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "want.pick"
         (#anyValue (mkPickTask root path)))))
 }
 
@@ -103,7 +103,7 @@ mkPlaceTask = \(ents: (#List PlaceEnt)) PlaceTask {
 /// want.place op: each entry's file becomes a file at its name. Mounting a
 /// file adds the name to its index prefix, so no file data is copied.
 .place = \(jc: JobCtx, ents: (#List PlaceEnt)) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "want.place"
+    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "want.place"
         (#anyValue (mkPlaceTask ents)))))
 }
 
@@ -124,7 +124,7 @@ mkLsTask = \(root: FS, path: String) LsTask {
 /// list of names in ascending order. The path "" names the root of the tree.
 /// The host faults if path is not an existing directory.
 .ls = \(jc: JobCtx, root: FS, path: String) (#List String) {
-    (#unwrapAnyValue (#List String) (await jc (spawn jc "want.ls"
+    (#unwrapAnyValue (#List String) (await jc (spawn jc (defaultLimits) "want.ls"
         (#anyValue (mkLsTask root path)))))
 }
 
@@ -132,6 +132,6 @@ mkLsTask = \(root: FS, path: String) LsTask {
 /// operator. It is the value callers pass where a module cache is required but
 /// the module has no dependencies.
 .emptyDir = \(jc: JobCtx) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "want.emptyDir"
+    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "want.emptyDir"
         (#anyValue ((#Product) {})))))
 }

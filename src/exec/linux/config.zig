@@ -109,4 +109,10 @@ pub const ContainerConfig = struct {
     /// 1 in this slice will be the 1 fd (aka stdout)
     /// 2 in this slice will be the 2 fd (aka stderr)
     fds: []ShimFD,
+    /// gate_fd is an inherited pipe read end the shim blocks on before it forks
+    /// the container init. The spawner releases it (by closing the write end)
+    /// only once the container's memory cgroup has been set up, so the init
+    /// inherits the cgroup instead of racing into an uncapped one. -1 means no
+    /// gate (the lower-level spawn API).
+    gate_fd: ShimFD = -1,
 };

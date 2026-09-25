@@ -72,6 +72,12 @@ pub fn enterContainer(io: std.Io, alloc: std.mem.Allocator, cfg: ContainerConfig
 
     try setupNetwork(cfg.network);
 
+    // Wait for the spawner to finish setting up the container's memory cgroup
+    // so the forked init inherits it. The spawner releases the gate by closing
+    // the pipe's write end (EOF); if it could not set a cgroup it still releases
+    // the gate, and the container runs uncapped.
+    try waitGate(cfg.gate_fd);
+
     const pid = linux.fork();
     switch (std.posix.errno(pid)) {
         .SUCCESS => {
@@ -478,6 +484,24 @@ fn mountTmpfsRoot(root: []const u8) !void {
     // large enough for an unpacked rootfs, not just ephemeral state.
     try mountRaw("tmpfs", root, "tmpfs", 0, "size=256m");
     try mountRaw(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, null);
+}
+
+/// waitGate blocks until the spawner releases the fork gate (by closing the
+/// pipe's write end) or closes the fd. It runs after network setup and before
+/// the fork, so the container init is forked only once the spawner has placed
+/// the shim in its memory cgroup. A negative fd means no gate.
+fn waitGate(fd: config.ShimFD) !void {
+    if (fd < 0) return;
+    defer closeFd(fd);
+    var buf: [1]u8 = undefined;
+    while (true) {
+        const rc = linux.read(fd, &buf, 1);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => |e| return errnoToError(e),
+        }
+    }
 }
 
 fn applyMountConfigsBeforeEnter(io: std.Io, alloc: std.mem.Allocator, root: []const u8, mounts: []const MountConfig) !void {

@@ -64,12 +64,19 @@ pub const JobState = union(enum) {
     done: JobResult,
 };
 
+/// SpawnReq is a JobCtx spawn request: the child's resource ceiling plus the
+/// plain `sys.Task` Product (task_marshaller never annotates sys.Task),
+/// matching build.sp's spawn shape.
+pub const SpawnReq = struct {
+    limits: sys.Resources,
+    task: sys.Task,
+};
+
 /// JobReq is the JobCtx port's motor: what a VM program asks the host to do.
-/// `spawn` carries the plain `sys.Task` Product (task_marshaller never
-/// annotates sys.Task), matching build.sp's uncrafted Task shape. `inspect`
-/// and `awaitAny` operate on the 32-bit child job index (`sys.JobID`).
+/// `spawn` carries a SpawnReq; `inspect` and `awaitAny` operate on the 32-bit
+/// child job index (`sys.JobID`).
 pub const JobReq = union(enum) {
-    spawn: sys.Task,
+    spawn: SpawnReq,
     inspect: sys.JobID,
     awaitAny: []const sys.JobID,
 };
@@ -301,7 +308,7 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
             // (task_marshaller never annotates it).
             const req = try exec_root.task_marshaller.unwrapAnyValue(JobReq, io, alloc, store.ro(), value);
             break :sys_blk switch (req) {
-                .spawn => |task| spawn_blk: {
+                .spawn => |spawn_req| spawn_blk: {
                     // The marshalled task's value blobs live in the VM's
                     // writable store, while the type descriptors it references
                     // were posted at compile time into the shared system store.
@@ -310,7 +317,7 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                     // its input (content-addressed and idempotent).
                     var overlay = stores.OverlayRO{ .a = store.ro(), .b = jc.store.ro() };
                     try value.sync(io, alloc, overlay.ro(), jc.store.wo());
-                    const id = try jc.spawn(task);
+                    const id = try jc.spawn(spawn_req.task, spawn_req.limits);
                     const child = try jc.job.getChild(id);
                     try child.start();
                     break :spawn_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .spawned = id });
@@ -384,7 +391,7 @@ pub fn spawn(
         .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task);
+    return try bsys.spawn(ro, task, try sys.systemLimit());
 }
 
 test "mvm.apply Task marshals and unmarshals" {
@@ -444,7 +451,7 @@ test "JobCtx port: spawn, awaitAny, inspect" {
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
-    const parent = (try system.spawn(rw.ro(), parent_task))[1];
+    const parent = (try system.spawn(rw.ro(), parent_task, try sys.systemLimit()))[1];
 
     // The VM's read-through writable store; the request/response AnyValues are
     // posted here, as the bytecode INTERACT op would.
@@ -466,7 +473,7 @@ test "JobCtx port: spawn, awaitAny, inspect" {
     };
 
     // spawn(Task) -> JobID
-    const req_spawn = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .spawn = child_task });
+    const req_spawn = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .spawn = .{ .limits = try sys.systemLimit(), .task = child_task } });
     const resp_spawn_av = try interactFn(@ptrCast(&jc), sys_port, req_spawn, vm_store.rw());
     const resp_spawn = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_spawn_av);
     const id = switch (resp_spawn) {
@@ -575,7 +582,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
         .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
     };
 
-    const spawned = try system.spawn(rw.ro(), stask);
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v,

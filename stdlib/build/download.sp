@@ -25,7 +25,7 @@ ns = (#import "ns")
 /// `task.hash`. On a checksum mismatch the job faults with a Failure naming
 /// the actual checksum, so the caller can update the pinned value.
 .downloadChecked = \(jc: JobCtx, task: CheckedTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "download.checked" (#anyValue task))))
+    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "download.checked" (#anyValue task))))
 }
 
 /// FileTask is the input to the download.file operator: a set of URLs to try
@@ -41,7 +41,7 @@ ns = (#import "ns")
 /// `task.hash`) and returns it as an FS. The task is sent as an annotated
 /// Struct so the host can address its fields by name.
 .downloadFile = \(jc: JobCtx, task: FileTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "download.file" (#anyValue task))))
+    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "download.file" (#anyValue task))))
 }
 
 /// ArchiveFormat names the archive container download.tree expands. The names
@@ -65,7 +65,7 @@ ns = (#import "ns")
 /// downloadTree fetches an archive from one of the URLs (verified against
 /// the hash), expands it into a wantfs tree, and returns the resulting FS.
 .downloadTree = \(jc: JobCtx, task: TreeTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "download.tree" (#anyValue task))))
+    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "download.tree" (#anyValue task))))
 }
 
 /// OCIImageTask pulls a container image from a registry and writes it into a
@@ -82,5 +82,5 @@ ns = (#import "ns")
 /// downloadOciImage pulls the OCI image described by the task and returns it
 /// as a read-only OCI layout FS.
 .downloadOciImage = \(jc: JobCtx, task: OCIImageTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc "download.oci_image" (#anyValue task))))
+    (#unwrapAnyValue FS (await jc (spawn jc (defaultLimits) "download.oci_image" (#anyValue task))))
 }

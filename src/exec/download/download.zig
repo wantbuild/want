@@ -340,7 +340,7 @@ pub const Executor = struct {
             .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
             .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
         };
-        const id = try jc.spawn(apply_task);
+        const id = try jc.spawn(apply_task, jc.limit());
         const child = try jc.job.getChild(id);
         try child.start();
         const res = try child.await();

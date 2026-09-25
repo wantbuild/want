@@ -23,11 +23,27 @@ ns = (#import "ns")
     .done    = JobResult
 })
 
+/// Limits is the resource ceiling a spawn requests for the child job. The host
+/// enforces it as the child's hard maximum and pulls claims from it.
+.Limits = (#Struct {.memory = B64})
+
+/// defaultLimits returns the ceiling every build spawn requests: 4 GiB.
+.defaultLimits = \() Limits {
+    {.memory = (B64 4294967296)}
+}
+
+/// SpawnReq is the spawn request payload: the child's limits and its task
+/// (the plain uncrafted `(Product String AnyValue)` the host's sys.Task
+/// marshals to).
+.SpawnReq = (#Struct {
+    .limits = Limits
+    .task   = (#Product String AnyValue)
+})
+
 /// JobReq is the JobCtx (sys) port motor: spawn a Task, inspect a JobID, or
-/// await any of a list of JobIDs. The spawn payload is the plain uncrafted
-/// `(Product String AnyValue)` shape the host's sys.Task marshals to.
+/// await any of a list of JobIDs.
 .JobReq = (#TaggedUnion {
-    .spawn    = (#Product String AnyValue)
+    .spawn    = SpawnReq
     .inspect  = JobID
     .awaitAny = (#List JobID)
 })
@@ -60,8 +76,8 @@ mkTask = \(op: String, input: AnyValue) Task {
 /// jobReqSpawn/jobReqInspect/jobReqAwaitAny build the JobReq motor cases.
 /// They give the union literals a declared return type, since a bare `{.case}`
 /// literal needs an expected TaggedUnion type.
-jobReqSpawn = \(task: Task) JobReq {
-    {.spawn = (#uncraft task)}
+jobReqSpawn = \(limits: Limits, task: Task) JobReq {
+    {.spawn = {.limits = limits .task = (#uncraft task)}}
 }
 
 jobReqInspect = \(id: JobID) JobReq {
@@ -72,13 +88,13 @@ jobReqAwaitAny = \(ids: (#List JobID)) JobReq {
     {.awaitAny = ids}
 }
 
-/// spawn asks the host to run the operator op on input as a child job,
-/// returning the child's JobID immediately. The task is uncrafted to its
-/// plain Product[String, AnyValue] so the host's sys.Task matches. The host
+/// spawn asks the host to run the operator op on input as a child job under
+/// `limits`, returning the child's JobID immediately. The task is uncrafted to
+/// its plain Product[String, AnyValue] so the host's sys.Task matches. The host
 /// answers a spawn request with the `.spawned` case, so its payload (`resp 0`)
 /// is the JobID.
-.spawn = \(jc: JobCtx, op: String, input: AnyValue) JobID {
-    resp = (#interact jc (jobReqSpawn (mkTask op input)))
+.spawn = \(jc: JobCtx, limits: Limits, op: String, input: AnyValue) JobID {
+    resp = (#interact jc (jobReqSpawn limits (mkTask op input)))
 
     (resp 0)
 }

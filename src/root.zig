@@ -12,7 +12,11 @@ pub const Result = sys_root.Result;
 pub const JobID = sys_root.JobID;
 pub const LogReader = sys_root.LogReader;
 pub const FQJobID = sys_root.FQJobID;
+pub const Capability = sys_root.Capability;
 pub const Resource = sys_root.Resource;
+pub const Resources = sys_root.Resources;
+pub const ResourceSet = sys_root.ResourceSet;
+pub const systemLimit = sys_root.systemLimit;
 pub const UnmarshalTaskResult = sys_root.UnmarshalTaskResult;
 pub const unmarshalTask = sys_root.unmarshalTask;
 

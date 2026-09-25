@@ -7,7 +7,11 @@ pub const Result = @import("job.zig").Result;
 pub const JobID = @import("job.zig").JobID;
 pub const LogReader = @import("job.zig").LogReader;
 pub const FQJobID = @import("sys.zig").FQJobID;
-pub const Resource = @import("sys.zig").Resource;
+pub const Capability = @import("sys.zig").Capability;
+pub const Resource = @import("resource.zig").Resource;
+pub const Resources = @import("resource.zig").Resources;
+pub const ResourceSet = @import("resource.zig").ResourceSet;
+pub const systemLimit = @import("resource.zig").systemLimit;
 
 const std = @import("std");
 const myc = @import("mycelium");
@@ -63,4 +67,5 @@ pub fn unmarshalTask(
 test {
     std.testing.refAllDecls(@This());
     _ = @import("test.zig");
+    _ = @import("resource.zig");
 }

@@ -7,6 +7,7 @@ const wantfs = @import("wantfs");
 const linux = @import("../exec/linux/linux.zig");
 const zmyc = @import("zigcelium");
 const exec_root = @import("../exec/root.zig");
+const systemLimit = @import("resource.zig").systemLimit;
 
 /// importTmpFile imports the file `sub_path` within `dir` into the store.
 /// wantfs.importPath requires an absolute host path, so the sub_path is
@@ -38,7 +39,7 @@ test "system spawns mvm.identity task and awaits result" {
         .input = input,
     };
 
-    const result = try system.spawn(mem.ro(), task);
+    const result = try system.spawn(mem.ro(), task, try systemLimit());
     const job = result[1];
 
     const res = try job.await();
@@ -101,12 +102,9 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     };
 
     // Spawn and await.
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const job = result[1];
-    const res = job.await() catch |err| {
-        std.debug.print("cspawn job failed: {s}\n", .{@errorName(err)});
-        return err;
-    };
+    const res = try job.await();
     const got = switch (res) {
         .ok => |v| v,
         .err => return error.Unexpected,
@@ -116,6 +114,58 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     // the payload should succeed (exit 0).
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+}
+
+test "linux.cspawn enforces the memory limit" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // Enforcement runs through a systemd user scope; without a user bus the
+    // spawner downgrades to an uncapped container, so skip rather than assert.
+    {
+        const uid = std.os.linux.getuid();
+        var bus_buf: [64]u8 = undefined;
+        const bus = try std.fmt.bufPrint(&bus_buf, "/run/user/{d}/bus", .{uid});
+        std.Io.Dir.accessAbsolute(std.testing.io, bus, .{}) catch return error.SkipZigTest;
+    }
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
+    const root = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
+
+    // A 64 MiB job limit, with a payload that faults in 256 MiB: the kernel
+    // must OOM-kill it, so the container exits non-zero.
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = root },
+        .args = &.{ "payload", "alloc", "256" },
+        .env = &.{},
+        .wd = "",
+        .mounts = &.{},
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task, .{ .memory = 64 * 1024 * 1024 });
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    try std.testing.expect(cspawn_result.exit_code != 0);
 }
 
 test "linux.cspawn snapshot mount materializes wantfs root into container" {
@@ -167,7 +217,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -230,7 +280,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -296,7 +346,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -355,7 +405,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const job = result[1];
 
     // Wait until the container is up and the executor has registered the
@@ -462,6 +512,11 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     };
     var fut = try io.concurrent(Serve.run, .{ io, &server });
 
+    // The client is the container, which may never connect (e.g. when the
+    // container cannot start). Cancel the accept future on every exit path,
+    // including a skipped test, so the server thread never outlives the test.
+    defer _ = fut.cancel(io) catch {};
+
     const cap = try system.add_port(.{ .internet = {} });
     var networks = [_]linux.CSpawnTask.NetworkConfig{
         .{ .name = "tun0", .backend = .{ .internet = cap } },
@@ -489,10 +544,9 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const job = result[1];
     const res = try job.await();
-    _ = fut.cancel(io) catch {};
 
     const got = switch (res) {
         .ok => |v| v,
@@ -557,7 +611,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v,
@@ -615,7 +669,7 @@ test "linux.cspawn wires no network unless --net is set" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v,
@@ -670,7 +724,7 @@ test "linux.cspawn names the tun interface from the task" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task);
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v,
@@ -725,7 +779,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
             const op_list = try zmyc.marshal([]const u8, std.testing.io, wo_, "linux.cspawn");
             const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo_, cspawn_task);
             const task = Task{ .op_name = op_list, .input = input };
-            const result = try sys_.spawn(ro, task);
+            const result = try sys_.spawn(ro, task, try systemLimit());
             return try result[1].await();
         }
     };

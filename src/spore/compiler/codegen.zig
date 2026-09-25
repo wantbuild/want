@@ -112,12 +112,13 @@ pub const proc_input_flag: u24 = 1;
 pub const LambdaKind = enum { auto, closure, proc };
 
 /// numWidth returns the smallest bit width that can hold `v`: 1 bit for 0/1,
-/// 8 for a byte, 16 for a short, otherwise 32.
-pub fn numWidth(v: u32) u8 {
+/// 8 for a byte, 16 for a short, 32 for a word, otherwise 64.
+pub fn numWidth(v: u64) u8 {
     if (v <= 1) return 1;
     if (v <= 0xFF) return 8;
     if (v <= 0xFFFF) return 16;
-    return 32;
+    if (v <= 0xFFFF_FFFF) return 32;
+    return 64;
 }
 
 /// Code is a compiled expression: the program node it lowered to plus its
@@ -355,9 +356,9 @@ pub fn flatParamType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *cons
 
 /// fitsWidth reports whether value `v` can be represented at bit width `w`
 /// without truncation.
-pub fn fitsWidth(v: u32, w: u16) bool {
-    if (w >= 32) return true;
-    return v < (@as(u32, 1) << @intCast(w));
+pub fn fitsWidth(v: u64, w: u16) bool {
+    if (w >= 64) return true;
+    return v < (@as(u64, 1) << @intCast(w));
 }
 
 /// boundParam builds the scope Code for a lambda parameter bound to `node`:
@@ -527,14 +528,14 @@ pub const Gen = struct {
     /// recorded structurally rather than posted, so small values add no
     /// descriptors to the store. `bits` may be 0, yielding an empty (0-bit)
     /// Array used as a Ctx placeholder.
-    fn imm(self: *Gen, io: std.Io, wo: stores.WO, bits: u32, v: u32) !myc.Builder.Node {
-        if (bits > 32) return error.InvalidImmediate;
+    fn imm(self: *Gen, io: std.Io, wo: stores.WO, bits: u32, v: u64) !myc.Builder.Node {
+        if (bits > 64) return error.InvalidImmediate;
         const at = try anyTypeFor(io, wo, try bitWidthTy(io, wo, bits));
-        var buf: [4]u8 = undefined;
+        var buf: [8]u8 = undefined;
         @memset(&buf, 0);
         // Copy `bits` low bits of `v`, little-endian.
         for (0..bits) |k| {
-            const b: u32 = (v >> @intCast(k)) & 1;
+            const b: u64 = (v >> @intCast(k)) & 1;
             buf[k / 8] |= @as(u8, @intCast(b)) << @intCast(k % 8);
         }
         return self.addConst(buf[0 .. (bits + 7) / 8], at);
@@ -1274,7 +1275,7 @@ fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
 /// otherwise CannotInfer.
 pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.AST, s: []const u8, expected: ?myc.DynType) anyerror!Code {
     _ = .{ io, wo, diags, node };
-    const v = try std.fmt.parseInt(u32, s, 0);
+    const v = try std.fmt.parseInt(u64, s, 0);
     if (expected) |exp| {
         switch (classifyExpected(exp)) {
             .any => {},

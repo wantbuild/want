@@ -73,16 +73,10 @@ checkExit = \(code: B8) Unit {
 .build = \(jc: b.JobCtx, src: b.FS, book_toml: String, summary: String) b.FS {
     rootfs = (alpine.rootfs jc)
     toolfs = (tool jc)
-
-    res = (linux.run jc {
+    res    = (linux.run jc {
         .init    = (linux.initPath "/bin/sh")
-        .args    = ["sh" "-c" script]
-        .env     = [
-            "PATH=/bin:/usr/bin"
-            "HOME=/tmp"
-            (#concat "BOOK_TOML=" book_toml)
-            (#concat "BOOK_SUMMARY=" summary)
-        ]
+        .args    = ["sh", "-c", script]
+        .env     = ["PATH=/bin:/usr/bin", "HOME=/tmp", (#concat "BOOK_TOML=" book_toml), (#concat "BOOK_SUMMARY=" summary)]
         .wd      = "/"
         .mounts  = [
             (linux.mount "/" (linux.snapshot rootfs)),
@@ -99,9 +93,7 @@ checkExit = \(code: B8) Unit {
         .stderr  = (linux.outputLog)
         .stdout  = (linux.outputLog)
     })
-
-    site = ((res 1) 1)
-
+    site   = ((res 1) 1)
     _ = (checkExit (res 0))
     _ = (b.fileAt jc site "index.html")
 

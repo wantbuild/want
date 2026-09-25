@@ -20,7 +20,7 @@ fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_pt
     const jc = caller.data(sys.JobCtx);
     const mem = caller.memory() orelse return 1;
     const op_name_bytes = mem.sliceAt(op_name_ptr, op_name_len) catch return 1;
-    
+
     const op_name_cid = jc.post(op_name_bytes) catch return 1;
     const op_name_list = myc.String{ .ref = .{ .cid = op_name_cid }, .len = op_name_len };
 
@@ -33,7 +33,7 @@ fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_pt
         .input = input_any_value,
     };
 
-    const job_id = jc.spawn(task) catch return 1;
+    const job_id = jc.spawn(task, jc.limit()) catch return 1;
     mem.write(out_job_id_ptr, job_id) catch return 1;
     return 0;
 }
@@ -41,7 +41,7 @@ fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_pt
 fn hostInspect(caller: *zwasm.Caller, job_id: u32, out_ptr: u32) u32 {
     const jc = caller.data(sys.JobCtx);
     const mem = caller.memory() orelse return 1;
-    
+
     const info = jc.inspect(job_id) catch return 1;
     const is_done: u8 = switch (info.state) {
         .done => 1,
@@ -82,10 +82,10 @@ fn hostYield(caller: *zwasm.Caller, watching_ptr: u32, changed_ptr: u32, len: u3
 fn hostPost(caller: *zwasm.Caller, data_ptr: u32, data_len: u32, out_cid_ptr: u32) u32 {
     const jc = caller.data(sys.JobCtx);
     const mem = caller.memory() orelse return 1;
-    
+
     const data_bytes = mem.sliceAt(data_ptr, data_len) catch return 1;
     const cid = jc.post(data_bytes) catch return 1;
-    
+
     const out_cid_bytes = mem.sliceAt(out_cid_ptr, @sizeOf(stores.CID)) catch return 1;
     @memcpy(out_cid_bytes, std.mem.asBytes(&cid));
     return 0;

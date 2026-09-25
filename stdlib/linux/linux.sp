@@ -252,7 +252,13 @@ sys   = (#import "sys")
 /// to). Network interfaces come from the spec; `want run --net` additionally
 /// attaches an observe-only interface at the executor.
 .run = \(jc: build.JobCtx, cspec: CSpec) CSpawnResult {
-    (#unwrapAnyValue CSpawnResult (build.await jc (build.spawn jc "linux.cspawn" (#anyValue cspec))))
+    (#unwrapAnyValue CSpawnResult (build.await
+        jc
+        (build.spawn jc (build.defaultLimits)
+            "linux.cspawn"
+            (#anyValue cspec)
+        )
+    ))
 }
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

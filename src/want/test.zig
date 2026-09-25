@@ -423,7 +423,7 @@ test "assembleCtx interns the well-known build-context ports" {
 
     try std.testing.expectEqual(@as(usize, 6), entries.len);
 
-    const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys_mod.Resource) }{
+    const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys_mod.Capability) }{
         .{ .key = "sys", .tag = .sys },
         .{ .key = "stdin", .tag = .stdin },
         .{ .key = "stdout", .tag = .stdout },
@@ -506,7 +506,7 @@ test "want-init runs on the wasm executor and logs top-level directories" {
         .input = input,
     };
 
-    const spawned = try system.spawn(mem_store.ro(), task);
+    const spawned = try system.spawn(mem_store.ro(), task, try sys.systemLimit());
     const job = spawned[1];
 
     const res = try job.await();

@@ -9,8 +9,7 @@ sys    = (#import "sys")
 /// container's exit code is returned.
 
 \(ctx: sys.Ctx) AnyValue {
-    jc = (build.jobctx ctx)
-
+    jc     = (build.jobctx ctx)
     rootfs = (debian.rootfs jc)
     res    = (linux.run jc {
         .init    = (linux.initMemfd (build.fileAt jc rootfs "/usr/bin/bash"))

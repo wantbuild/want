@@ -117,7 +117,7 @@ fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segmen
         .input = input,
     };
 
-    const spawned = try system.spawn(ro, stask);
+    const spawned = try system.spawn(ro, stask, try sys.systemLimit());
     const job = spawned[1];
     const res = try job.await();
     const got = switch (res) {
@@ -189,7 +189,7 @@ test "want.pick reports FileNotFound for a missing path" {
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, rw.wo(), task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), stask);
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const job = spawned[1];
     try std.testing.expectError(error.FileNotFound, job.await());
 }
@@ -202,7 +202,7 @@ fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []const wan
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlaceTask, std.testing.io, wo, task);
 
     const stask = sys.Task{ .op_name = op_list, .input = input };
-    const spawned = try system.spawn(ro, stask);
+    const spawned = try system.spawn(ro, stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v,
@@ -277,7 +277,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
         .input = input,
     };
 
-    const spawned = try system.spawn(ro, stask);
+    const spawned = try system.spawn(ro, stask, try sys.systemLimit());
     const job = spawned[1];
     const res = try job.await();
     const got = switch (res) {
@@ -537,7 +537,7 @@ test "want.plan rejects an absolute input path" {
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), stask);
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const err_val = switch (res) {
         .ok => return error.Unexpected,
@@ -585,7 +585,7 @@ test "want.plan rejects a .. input path" {
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), stask);
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const err_val = switch (res) {
         .ok => return error.Unexpected,
@@ -630,7 +630,7 @@ test "want.plan reports a planning file's compile diagnostics" {
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), stask);
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const err_val = switch (res) {
         .ok => return error.Unexpected,
@@ -670,7 +670,7 @@ fn runLs(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: store
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.LsTask, std.testing.io, wo, task);
 
     const stask = sys.Task{ .op_name = op_list, .input = input };
-    const spawned = try system.spawn(ro, stask);
+    const spawned = try system.spawn(ro, stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v,
@@ -744,7 +744,7 @@ test "want.ls reports NotADirectory for a file path" {
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.LsTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), stask);
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     // NotADirectory is an application error: it is marshalled into the job's
     // Result.err rather than propagated as a system error.
@@ -766,7 +766,7 @@ test "want.emptyDir returns a root with no entries" {
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.EmptyDirTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), stask);
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v,
