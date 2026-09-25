@@ -77,7 +77,7 @@ test "builder resolves imports and references alias definitions" {
     // module.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"std:bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "bits = (#import \"core:bits\")\n.B8 = bits.B8\n.Alias = bits.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -91,7 +91,7 @@ test "builder resolves imports and references alias definitions" {
     try std.testing.expectEqual(@as(usize, 2), module.ns.len);
 
     // The imported bits package was compiled and cached too.
-    const bits_mod = builder.modules.get("std:bits").?;
+    const bits_mod = builder.modules.get("core:bits").?;
     try std.testing.expectEqual(@as(usize, 4), bits_mod.ns.len);
 }
 
@@ -108,7 +108,7 @@ test "builder import binding symbol is user-chosen" {
     // module and `alias.B8` resolves to the bits package's B8.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"std:bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "alias = (#import \"core:bits\")\n.B8 = alias.B8\n.B16 = alias.B16\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -130,7 +130,7 @@ test "builder compiles the ns stdlib package" {
     var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    _ = try buildExpectClean(&builder, &store, "std:ns");
+    _ = try buildExpectClean(&builder, &store, "core:ns");
 }
 
 test "lambda body calls an imported ns.get without a local alias" {
@@ -149,7 +149,7 @@ test "lambda body calls an imported ns.get without a local alias" {
     // module build.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"std:ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
+    try w.putFile(io, "pkg/main.sp", 0o100644, "ns = (#import \"core:ns\")\n.lookup = \\(ns: ns.NS, name: String) (Maybe AnyValue) {\n    (ns.get ns name)\n}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
@@ -331,7 +331,7 @@ test "builder evalScript resolves stdlib imports" {
     var builder = try spore.Builder.init(allocator, &.{});
     defer builder.deinit();
 
-    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "bits = (#import \"std:bits\")\n.f = \\() bits.B8 {9}\n(f)\n");
+    const v = try builder.evalScript(u8, std.testing.io, allocator, store.wo(), "bits = (#import \"core:bits\")\n.f = \\() bits.B8 {9}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 9), v);
 }
 
@@ -398,7 +398,7 @@ test "builder build compiles a file path as a script" {
     // script mode, so its last expression becomes the module's `""` entry.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"std:bits\")\n\\() bits.B8 {9}\n");
+    try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"core:bits\")\n\\() bits.B8 {9}\n");
     const root = try w.flush(io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);

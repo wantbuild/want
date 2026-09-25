@@ -1,5 +1,5 @@
 build = (#import "build")
-ns    = (#import "std:ns")
+ns    = (#import "core:ns")
 sys   = (#import "sys")
 
 /// MountSrc is the tagged union of mount sources, matching CSpawnTask's

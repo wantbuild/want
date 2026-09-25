@@ -228,7 +228,7 @@ fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Sour
 
     // Each source becomes a WantFSSource carrying the prefix it was told to
     // live under. The standard library is appended as the final source under
-    // "std:", so the caller only names the sources it actually owns.
+    // "core:", so the caller only names the sources it actually owns.
     const srcs: []spore.Source = try alloc.alloc(spore.Source, srcs_input.len + 1);
     var entrypoint: ?spore.Source = null;
     for (srcs_input, 0..) |s, i| {
@@ -247,7 +247,7 @@ fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Sour
     }
     srcs[srcs_input.len] = spore.stdLibSource();
     // Fall back to the stdlib source when the entrypoint names no listed
-    // source (e.g. a run of a `std:` package); entrypoint is otherwise only a
+    // source (e.g. a run of a `core:` package); entrypoint is otherwise only a
     // sanity check that the path resolved.
     if (entrypoint == null) entrypoint = srcs[srcs_input.len];
 

@@ -3,7 +3,7 @@
 Want ships a standard library of Spore packages that a planning file can
 import.  An import names a package (a directory of `.sp` files) or a single
 file.  Standard-library packages are namespaced: the want standard library is
-`want:` and the spore standard library is `std:`.  An import with no colon
+`want:` and the spore standard library is `core:`.  An import with no colon
 resolves in the same source as the importing file — a module-relative path in
 your module, or a sibling package within a standard library:
 
@@ -11,7 +11,7 @@ your module, or a sibling package within a standard library:
 build = (#import "want:build")
 linux = (#import "want:linux")
 paths = (#import "want:build/paths")
-ns    = (#import "std:ns")
+ns    = (#import "core:ns")
 ```
 
 Callers are responsible for spawning and awaiting Jobs through their job port;

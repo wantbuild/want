@@ -843,7 +843,7 @@ const PlanFixture = struct {
 
 // unitSnippet is a minimal .want file body: no inputs and an inert do proc.
 const planUnitSnippet =
-    \\ns = (#import "std:ns")
+    \\ns = (#import "core:ns")
     \\.input = []
     \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
     \\
@@ -855,7 +855,7 @@ test "plan validates a module and describes its targets" {
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "gen.wants", .data =
         \\paths = (#import "want:build/paths")
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.targets = [{.input = [] .output = [(paths.unit "out.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
         \\
         },
@@ -886,12 +886,12 @@ test "plan resolves a planning file's unqualified module import" {
 
     // A planning file is an ordinary member of the module source, so it can
     // import another package in the module with a bare, colon-less path. The
-    // spore stdlib still needs its "std:" prefix.
+    // spore stdlib still needs its "core:" prefix.
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "hello.txt.want", .data =
         \\util = (#import "util")
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.input = []
         \\.do = \(ctx: ns.NS) AnyValue { (util.answer) }
         \\
@@ -936,7 +936,7 @@ test "plan rejects targets with overlapping outputs" {
         // The multi file declares the same output the unit file derives...
         .{ .path = "gen.wants", .data =
         \\paths = (#import "want:build/paths")
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.targets = [{.input = [] .output = [(paths.unit "out.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
         \\
         },
@@ -958,7 +958,7 @@ test "plan rejects targets with overlapping outputs" {
 // the whole build pipeline (input tree, context, sub-jobs, result shaping)
 // runs end to end.
 const buildUnitSnippet =
-    \\ns = (#import "std:ns")
+    \\ns = (#import "core:ns")
     \\build = (#import "want:build")
     \\.input = [{.unit = "./input.txt"}]
     \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "input.txt") }
@@ -969,7 +969,7 @@ const buildUnitSnippet =
 // beneath the derived output path (hello.txt/blob), exercising the
 // directory case of the unit-output shift.
 const buildTreeSnippet =
-    \\ns = (#import "std:ns")
+    \\ns = (#import "core:ns")
     \\build = (#import "want:build")
     \\.input = [{.unit = "./input.txt"}]
     \\.do = \(ctx: build.Ctx) build.FS {
@@ -1024,7 +1024,7 @@ test "build runs a multi target with suffix outputs" {
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "seed.txt", .data = "seed" },
         .{ .path = "sub/gen.wants", .data =
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\build = (#import "want:build")
         \\paths = (#import "want:build/paths")
         \\.targets = [{.input = [(paths.unit "seed.txt")] .output = [(paths.suffix ".gen")]

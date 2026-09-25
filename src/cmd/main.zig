@@ -491,7 +491,7 @@ fn runGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, args: []const [
 // input file to the derived output path, so a git-imported module builds end
 // to end through the pick op.
 const gitUnitSnippet =
-    \\ns = (#import "std:ns")
+    \\ns = (#import "core:ns")
     \\build = (#import "want:build")
     \\.input = [{.unit = "./input.txt"}]
     \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "input.txt") }

@@ -46,7 +46,7 @@ pub const PlaceTask = struct {
 /// imports resolve against it. `stdlib` is the embedded want standard library
 /// (stdlib/) rendered as a wantfs tree: planning files import its packages as
 /// `want:build`, `want:build/paths`, `want:zig`, and so on. The spore
-/// standard library is appended by the Builder under `std:`.
+/// standard library is appended by the Builder under `core:`.
 pub const PlanTask = struct {
     cfgfs: wantfs.Segment,
     srcfs: wantfs.Segment,
@@ -455,7 +455,7 @@ fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
 /// bindings and type defs lower compile-time, and its exports name T's
 /// fields. A planning file is an ordinary member of the module source, so its
 /// unqualified imports resolve against `task.srcfs`; stdlib packages are named
-/// explicitly (`want:build`, `std:ns`). The result's blobs are synced into the
+/// explicitly (`want:build`, `core:ns`). The result's blobs are synced into the
 /// job store (evalScriptD's dst), so the do Procs outlive the evaluation.
 fn evalPlanningFile(comptime T: type, jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlanTask, path: []const u8, src: []const u8, diags: *spore.Diagnostics) !T {
     _ = path;
@@ -463,7 +463,7 @@ fn evalPlanningFile(comptime T: type, jc: *sys.JobCtx, alloc: std.mem.Allocator,
 
     // The module source is unnamed, so module-relative imports work. The want
     // stdlib is namespaced under "want:"; the spore stdlib is appended under
-    // "std:" by the Builder.
+    // "core:" by the Builder.
     var mod_wf = spore.WantFSSource.init(jc.store.ro(), task.srcfs);
     var want_wf = spore.WantFSSource.init(jc.store.ro(), task.stdlib);
     var want_src = want_wf.source();

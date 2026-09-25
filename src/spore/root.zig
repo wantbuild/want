@@ -30,13 +30,13 @@ pub const Module = @import("module.zig");
 
 // StdLib is the standard library source, embedded at compile time as a
 // JSONSource whose keys are package paths relative to the stdlib root. The
-// Builder appends it automatically, namespaced under "std:", so imports of
-// standard library packages are written "std:<path>". Callers that list
+// Builder appends it automatically, namespaced under "core:", so imports of
+// standard library packages are written "core:<path>". Callers that list
 // sources explicitly use stdLibSource() (below) rather than StdLib.source().
 pub const StdLib = JSONSource.init(@import("spore_stdlib").json);
 
 // stdLibSource returns the embedded spore standard library as a Source
-// namespaced under "std:".
+// namespaced under "core:".
 pub const stdLibSource = build.stdLibSource;
 
 test {

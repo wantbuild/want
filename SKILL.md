@@ -97,7 +97,7 @@ importing file:
 ```spore
 build = (#import "want:build")          // want stdlib package "build"
 paths = (#import "want:build/paths")    // subpackage
-ns    = (#import "std:ns")              // spore stdlib package
+ns    = (#import "core:ns")              // spore stdlib package
 util  = (#import "src/util")            // a package in your own module
 ```
 
@@ -105,7 +105,7 @@ Resolution:
 
 - `want:<path>` selects the embedded **want standard library** (`stdlib/`,
   package paths relative to it, e.g. `build/paths`).
-- `std:<path>` selects the **spore standard library** (`bits`, `strings`, `ns`,
+- `core:<path>` selects the **spore standard library** (`bits`, `strings`, `ns`,
   `testing`).
 - No colon selects the **same source** as the importing file: a module-relative
   path for worktree files, or a sibling package for a file inside a standard
@@ -113,7 +113,7 @@ Resolution:
 
 Planning files (`.want`/`.wants`) are ordinary members of the module source, so
 they can import other packages in the module without a prefix and reach the
-standard libraries with `want:`/`std:`.
+standard libraries with `want:`/`core:`.
 
 A package path resolves either to a directory/package or to a single `.sp`
 file. `*_test.sp` files are excluded from normal builds and included only for
@@ -423,7 +423,7 @@ All intrinsics start with `#`. Common ones:
 
 | Intrinsic | Description |
 | --- | --- |
-| `(#import "path")` | Import a package; assign it to a symbol. `want:`/`std:` select a standard library; no prefix means the importing file's own source. |
+| `(#import "path")` | Import a package; assign it to a symbol. `want:`/`core:` select a standard library; no prefix means the importing file's own source. |
 | `(#macro (params) body)` | Compile-time macro. |
 | `(#test "desc" proc)` | Register a test; the runner runs every `test/…`. |
 | `(#match input {v: expr, ...})` | Compare `input` against each arm value with `#eq`; first match wins. All arms share a type. |

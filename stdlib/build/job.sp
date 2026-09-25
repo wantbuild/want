@@ -1,4 +1,4 @@
-ns = (#import "std:ns")
+ns = (#import "core:ns")
 
 /// Task is a well-defined unit of work handed to the host: the operator name
 /// and the operator's input value. The field order mirrors sys.Task.

@@ -292,7 +292,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
 // proc (its declared out type conforms to AnyValue, so the unit body is
 // wrapped with #anyValue).
 const planningSnippet =
-    \\ns = (#import "std:ns")
+    \\ns = (#import "core:ns")
     \\.input = []
     \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
     \\
@@ -301,7 +301,7 @@ const planningSnippet =
 // multiSnippet is a .wants file body that compiles against the MultiFile
 // shape: one target with empty input and output lists and an inert do proc.
 const multiSnippet =
-    \\ns = (#import "std:ns")
+    \\ns = (#import "core:ns")
     \\.targets = [{.input = [] .output = [] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
     \\
 ;
@@ -388,7 +388,7 @@ test "want.plan parses a target's needs specs" {
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\paths = (#import "want:build/paths")
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.input = [(paths.unit "build.zig"), (paths.prefix "stdlib/")]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\
@@ -443,7 +443,7 @@ test "want.plan derives a .wants file's targets" {
     defer w.deinit();
     try w.putFile(std.testing.io, "proto/api.wants", 0o100644,
         \\paths = (#import "want:proto/paths")
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.targets = [
         \\  {.input = [(paths.unit "src/api.proto")] .output = [(paths.suffix ".pb.go")]
         \\   .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
@@ -487,7 +487,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.input = [{.unit = "./input.txt"} {.prefix = "src/"}]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\
@@ -521,7 +521,7 @@ test "want.plan rejects an absolute input path" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.input = [{.unit = "/etc/passwd"}]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\
@@ -569,7 +569,7 @@ test "want.plan rejects a .. input path" {
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
-        \\ns = (#import "std:ns")
+        \\ns = (#import "core:ns")
         \\.input = [{.unit = "../secret.txt"}]
         \\.do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }
         \\

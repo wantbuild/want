@@ -2,7 +2,7 @@ std    = (#import "build")
 git    = (#import "git")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
-ns     = (#import "std:ns")
+ns     = (#import "core:ns")
 sys    = (#import "sys")
 
 /// latest fetches the pinned Zig distribution tracked by mirrors.sp through

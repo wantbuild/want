@@ -178,7 +178,7 @@ fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec
 /// a `net/<ifname>` entry carries that backend so scripts can attach it to a
 /// specific container. Imports resolve against the worktree (unnamed, so
 /// module-relative paths work unqualified), the embedded want stdlib
-/// (`want:`), and the spore stdlib (`std:`). `source` is a snapshot of the
+/// (`want:`), and the spore stdlib (`core:`). `source` is a snapshot of the
 /// caller's workspace.
 pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net: ?NetSpec) !void {
     const allocator = bsys.alloc;

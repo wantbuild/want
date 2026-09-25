@@ -9,16 +9,16 @@ const spore = @import("root.zig");
 
 // StdLib is the standard library source, embedded at compile time as a
 // JSONSource whose keys are package paths relative to the stdlib root. The
-// Builder appends it automatically, namespaced under "std:", so imports of
-// standard library packages are written "std:<path>".
+// Builder appends it automatically, namespaced under "core:", so imports of
+// standard library packages are written "core:<path>".
 const StdLib = JSONSource.init(@import("spore_stdlib").json);
 
 // stdLibSource returns the embedded spore standard library as a Source
-// namespaced under "std:". Callers that list sources explicitly use this so
-// the stdlib is reachable as "std:<path>" and never as an unnamed catch-all.
+// namespaced under "core:". Callers that list sources explicitly use this so
+// the stdlib is reachable as "core:<path>" and never as an unnamed catch-all.
 pub fn stdLibSource() Source {
     var s = StdLib.source();
-    s.prefix = "std:";
+    s.prefix = "core:";
     return s;
 }
 
@@ -35,9 +35,9 @@ const ModuleImporter = compiler.ModuleImporter;
 // a vtable-erased callback; holding types keep whatever state they need.
 //
 // A `prefix` namespaces the paths this source owns. Standard libraries use
-// "std:" and "want:"; the worktree is unnamed (prefix ""), so its paths are
+// "core:" and "want:"; the worktree is unnamed (prefix ""), so its paths are
 // module-relative. An import may name a source explicitly with its prefix
-// (e.g. "std:ns", "want:build"); without a prefix it resolves in the source
+// (e.g. "core:ns", "want:build"); without a prefix it resolves in the source
 // that contains the importing file (see Builder.qualify).
 pub const Source = struct {
     prefix: []const u8 = "",
@@ -245,7 +245,7 @@ fn sourceName(prefix: []const u8) []const u8 {
 // Builder builds a Module from a set of sources, recursively compiling every
 // imported package. `srcs` are external importers referencing state owned by
 // the caller; the spore standard library is appended automatically under the
-// "std:" prefix. Compiled modules are cached in `modules`/`test_modules`,
+// "core:" prefix. Compiled modules are cached in `modules`/`test_modules`,
 // keyed by their canonical (prefixed) package path, and imports resolve
 // against those maps via a ModuleImporter callback.
 pub const Builder = struct {
@@ -255,7 +255,7 @@ pub const Builder = struct {
     srcs: []const Source,
     stdlib: Source,
     /// sources indexes `srcs` (plus the appended stdlib) by the part of each
-    /// source's prefix before ':' — "std", "want", or "" for the unnamed
+    /// source's prefix before ':' — "core", "want", or "" for the unnamed
     /// worktree — so an explicit "name:path" import is a single hash lookup.
     /// Keys are slices of the sources' prefixes and so are not owned here.
     sources: std.StringHashMap(Source),
@@ -410,7 +410,7 @@ pub const Builder = struct {
     }
 
     // qualify resolves `path` against the importing source: a path that names a
-    // source explicitly ("std:...", "want:...") is kept as-is; otherwise the
+    // source explicitly ("core:...", "want:...") is kept as-is; otherwise the
     // current source's prefix is prepended (a no-op for the unnamed worktree).
     // The result is owned by the Builder's allocator.
     fn qualify(self: *Self, current: ?Source, path: []const u8) ![]u8 {
