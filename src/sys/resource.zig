@@ -19,6 +19,10 @@ pub const Resources = struct {
     /// full core is `cpu_per_core` (1_000_000); values may exceed it, so
     /// 2_000_000 is two cores.
     cpu: u64 = 0,
+    /// max_duration is a wall-clock ceiling in seconds on how long a Job may
+    /// run. A Job running longer than this is cancelled automatically. Zero
+    /// means no ceiling: the Job runs until it finishes or is cancelled.
+    max_duration: u64 = 0,
 };
 
 /// cpu_per_core is one core's CPU bandwidth (100%) in microseconds per second.

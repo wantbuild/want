@@ -532,6 +532,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     };
     try std.testing.expectEqual(parent_limit.memory, got_limits.memory);
     try std.testing.expectEqual(parent_limit.cpu, got_limits.cpu);
+    try std.testing.expectEqual(parent_limit.max_duration, got_limits.max_duration);
 }
 
 test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {

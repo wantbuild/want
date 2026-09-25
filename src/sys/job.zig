@@ -224,10 +224,7 @@ pub const Job = struct {
     pub fn cancel(self: *Job) void {
         // A blocked container wait cannot be interrupted by the future's
         // cancellation; kill the container so the wait returns.
-        const pgid = self.kill_pgid.swap(0, .seq_cst);
-        if (pgid != 0) {
-            std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
-        }
+        self.killContainer();
         if (self.future) |*future| {
             _ = future.cancel(self.system.io) catch {};
             self.future = null;
@@ -235,6 +232,17 @@ pub const Job = struct {
                 .result = error.Canceled,
                 .done_at = std.Io.Timestamp.now(self.system.io, .real),
             };
+        }
+    }
+
+    /// killContainer kills the process group of a long-running container the
+    /// executor is waiting on (if any). A blocked waitpid is not an Io
+    /// cancellation point, so cancellation must unblock it by killing the
+    /// container first. Clears the target so it is killed at most once.
+    fn killContainer(self: *Job) void {
+        const pgid = self.kill_pgid.swap(0, .seq_cst);
+        if (pgid != 0) {
+            std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
         }
     }
 
@@ -344,7 +352,7 @@ pub const Job = struct {
     }
 
     fn runAsync(self: *Job) anyerror!Result {
-        const result = self.run();
+        const result = self.runWithTimeout();
         self.system.lock.lockUncancelable(self.system.io);
         self.done = .{
             .result = result,
@@ -352,6 +360,59 @@ pub const Job = struct {
         };
         self.system.lock.unlock(self.system.io);
         return result;
+    }
+
+    /// runWork is the Select task that runs the job body.
+    fn runWork(self: *Job) anyerror!Result {
+        return self.run();
+    }
+
+    /// sleepMaxDuration is the Select task that fires when the job has been
+    /// running for longer than its max_duration ceiling.
+    fn sleepMaxDuration(self: *Job) void {
+        // Clamp rather than overflow: an out-of-range ceiling means "no
+        // practical deadline", which is the same as the i64 maximum.
+        const secs: i64 = @intCast(@min(self.limit.max_duration, @as(u64, std.math.maxInt(i64))));
+        std.Io.sleep(self.system.io, std.Io.Duration.fromSeconds(secs), .awake) catch {};
+    }
+
+    /// runWithTimeout runs the job body, racing it against its max_duration
+    /// limit when one is set. If the limit elapses first, the job is cancelled:
+    /// its container is killed so a blocked wait observes the cancellation, the
+    /// losing task is cancelled, and error.Canceled is returned. Select is
+    /// threadsafe and owns both tasks, so no concurrent access to the job's
+    /// future handle is needed.
+    fn runWithTimeout(self: *Job) anyerror!Result {
+        if (self.limit.max_duration == 0) return self.run();
+
+        const Race = union(enum) {
+            work: anyerror!Result,
+            timeout: void,
+        };
+        var storage: [2]Race = undefined;
+        var select = std.Io.Select(Race).init(self.system.io, &storage);
+        select.async(.work, runWork, .{self});
+        select.async(.timeout, sleepMaxDuration, .{self});
+
+        const first = select.await() catch |err| {
+            // The outer future was cancelled while we waited; tear down the
+            // remaining task and propagate.
+            select.cancelDiscard();
+            return err;
+        };
+        const timed_out = switch (first) {
+            .work => false,
+            .timeout => true,
+        };
+        if (timed_out) {
+            std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.max_duration, self.created_at });
+            self.killContainer();
+        }
+        select.cancelDiscard();
+        return switch (first) {
+            .work => |r| r,
+            .timeout => error.Canceled,
+        };
     }
 
     /// acquire claims `resources` for this job, pulling them from the root
