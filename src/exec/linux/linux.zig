@@ -60,11 +60,11 @@ pub const Executor = struct {
         const io = jc.io;
         const ro = jc.store.ro();
 
-        // Claim the job's whole memory limit for the container's run. The claim
-        // pulls from the root down, so the build never holds more than its
-        // limit; the same value becomes the container's cgroup cap.
-        const mem = jc.limit().memory;
-        const claim = try jc.claim(.{ .memory = mem });
+        // Claim the job's whole memory and CPU limit for the container's run.
+        // The claim pulls from the root down, so the build never holds more
+        // than its limit; the same values become the container's cgroup caps.
+        const limits = jc.limit();
+        const claim = try jc.claim(limits);
         defer claim.release();
 
         // A cspawn may declare at most one output mount. Count before any
@@ -286,16 +286,16 @@ pub const Executor = struct {
         try fds.append(alloc, stderr_fd);
 
         // Fork gate: the shim blocks before forking the init until we have
-        // placed it in a cgroup with the task's memory cap, so the init cannot
-        // race into an uncapped cgroup. We release the gate by closing the pipe
-        // write end after the scope is (or is not) applied.
+        // placed it in a cgroup with the task's memory and CPU caps, so the
+        // init cannot race into an uncapped cgroup. We release the gate by
+        // closing the pipe write end after the scope is (or is not) applied.
         var gate: ?[2]std.posix.fd_t = null;
         var pipe_fds: [2]std.posix.fd_t = undefined;
         switch (std.posix.errno(linux.pipe(&pipe_fds))) {
             .SUCCESS => gate = pipe_fds,
             else => |e| std.debug.print(
-                "warning: container memory limit ({d} bytes) not enforced: cannot create fork gate: {s}\n",
-                .{ mem, @tagName(e) },
+                "warning: container limits (memory {d} bytes, cpu {d} us/s) not enforced: cannot create fork gate: {s}\n",
+                .{ limits.memory, limits.cpu, @tagName(e) },
             ),
         }
         if (gate) |g| _ = linux.fcntl(g[1], linux.F.SETFD, linux.FD_CLOEXEC);
@@ -322,11 +322,11 @@ pub const Executor = struct {
             return err;
         };
 
-        // Place the shim in a cgroup with the task's hard memory cap, then
-        // release the gate. Best-effort: a host without a systemd user manager
-        // gets a loud warning and runs the container uncapped.
+        // Place the shim in a cgroup with the task's hard memory and CPU caps,
+        // then release the gate. Best-effort: a host without a systemd user
+        // manager gets a loud warning and runs the container uncapped.
         if (gate) |g| {
-            applyMemoryScope(io, jc, @intCast(child.id.?), mem);
+            applyLimitsScope(io, jc, @intCast(child.id.?), limits);
             _ = linux.close(g[1]);
         }
 
@@ -388,23 +388,23 @@ pub const Executor = struct {
     }
 };
 
-/// applyMemoryScope places `pid` (the container shim) in a transient systemd
-/// user scope with a hard MemoryMax cap, so the kernel enforces `limit` on the
-/// container and all of its descendants. This is how rootless podman applies
-/// limits: the systemd user manager, not the container's user namespace, owns
-/// the cgroup (the kernel forbids cgroup management from a non-initial user
-/// namespace). On any failure it prints an obvious warning and returns; the
-/// container then runs uncapped.
-fn applyMemoryScope(io: std.Io, jc: *sys.JobCtx, pid: i32, limit: u64) void {
-    applyMemoryScopeInner(io, jc, pid, limit) catch |err| {
+/// applyLimitsScope places `pid` (the container shim) in a transient systemd
+/// user scope with hard MemoryMax and CPUQuotaPerSecUSec caps, so the kernel
+/// enforces `limits` on the container and all of its descendants. This is how
+/// rootless podman applies limits: the systemd user manager, not the
+/// container's user namespace, owns the cgroup (the kernel forbids cgroup
+/// management from a non-initial user namespace). On any failure it prints an
+/// obvious warning and returns; the container then runs uncapped.
+fn applyLimitsScope(io: std.Io, jc: *sys.JobCtx, pid: i32, limits: sys.Resources) void {
+    applyLimitsScopeInner(io, jc, pid, limits) catch |err| {
         std.debug.print(
-            "warning: container {d} memory limit ({d} bytes) not enforced: {s}\n",
-            .{ pid, limit, @errorName(err) },
+            "warning: container {d} limits (memory {d} bytes, cpu {d} us/s) not enforced: {s}\n",
+            .{ pid, limits.memory, limits.cpu, @errorName(err) },
         );
     };
 }
 
-fn applyMemoryScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limit: u64) !void {
+fn applyLimitsScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limits: sys.Resources) !void {
     const uid = linux.getuid();
     var addr_arg_buf: [80]u8 = undefined;
     const addr_arg = try std.fmt.bufPrint(&addr_arg_buf, "--address=unix:path=/run/user/{d}/bus", .{uid});
@@ -417,13 +417,27 @@ fn applyMemoryScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limit: u64) !voi
 
     var pid_buf: [16]u8 = undefined;
     const pid_str = try std.fmt.bufPrint(&pid_buf, "{d}", .{pid});
-    var limit_buf: [24]u8 = undefined;
-    const limit_str = try std.fmt.bufPrint(&limit_buf, "{d}", .{limit});
+    var mem_buf: [24]u8 = undefined;
+    const mem_str = try std.fmt.bufPrint(&mem_buf, "{d}", .{limits.memory});
+    var cpu_buf: [24]u8 = undefined;
+    const cpu_str = try std.fmt.bufPrint(&cpu_buf, "{d}", .{sys.roundCpuQuota(limits.cpu)});
+
+    // A property is only sent when it is set to a positive value: systemd
+    // rejects CPUQuotaPerSecUSec=0, and a zero memory cap would be meaningless.
+    // Count the properties we will actually send so the `a(sv)` array length
+    // matches; PIDs and CollectMode are always present.
+    var prop_count: usize = 2;
+    if (limits.memory > 0) prop_count += 1;
+    if (limits.cpu > 0) prop_count += 1;
+    var count_buf: [8]u8 = undefined;
+    const count_str = try std.fmt.bufPrint(&count_buf, "{d}", .{prop_count});
 
     // StartTransientUnit(name, mode, properties, aux): a scope holding `pid`
-    // with MemoryMax set and no swap, plus CollectMode so systemd removes it
-    // when it empties.
-    const argv = [_][]const u8{
+    // with MemoryMax and CPUQuotaPerSecUSec set, plus CollectMode so systemd
+    // removes it when it empties. Properties are (name, variant-type, value)
+    // triples; the fixed prefix is followed by `prop_count` triples and the
+    // empty `aux` array ("0").
+    const prefix = [_][]const u8{
         "busctl",
         addr_arg,
         "call",
@@ -434,21 +448,41 @@ fn applyMemoryScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limit: u64) !voi
         "ssa(sv)a(sa(sv))",
         unit,
         "fail",
-        "3",
-        "PIDs",
-        "au",
-        "1",
-        pid_str,
-        "MemoryMax",
-        "t",
-        limit_str,
-        "CollectMode",
-        "s",
-        "inactive-or-failed",
-        "0",
     };
+    var argv: [32][]const u8 = undefined;
+    var n: usize = 0;
+    for (prefix) |a| {
+        argv[n] = a;
+        n += 1;
+    }
+    argv[n] = count_str;
+    n += 1;
+    argv[n] = "PIDs";
+    argv[n + 1] = "au";
+    argv[n + 2] = "1";
+    argv[n + 3] = pid_str;
+    n += 4;
+    if (limits.memory > 0) {
+        argv[n] = "MemoryMax";
+        argv[n + 1] = "t";
+        argv[n + 2] = mem_str;
+        n += 3;
+    }
+    if (limits.cpu > 0) {
+        argv[n] = "CPUQuotaPerSecUSec";
+        argv[n + 1] = "t";
+        argv[n + 2] = cpu_str;
+        n += 3;
+    }
+    argv[n] = "CollectMode";
+    argv[n + 1] = "s";
+    argv[n + 2] = "inactive-or-failed";
+    n += 3;
+    argv[n] = "0";
+    n += 1;
+
     var child = try std.process.spawn(io, .{
-        .argv = argv[0..],
+        .argv = argv[0..n],
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .inherit,

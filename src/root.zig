@@ -17,6 +17,8 @@ pub const Resource = sys_root.Resource;
 pub const Resources = sys_root.Resources;
 pub const ResourceSet = sys_root.ResourceSet;
 pub const systemLimit = sys_root.systemLimit;
+pub const cpu_per_core = sys_root.cpu_per_core;
+pub const roundCpuQuota = sys_root.roundCpuQuota;
 pub const UnmarshalTaskResult = sys_root.UnmarshalTaskResult;
 pub const unmarshalTask = sys_root.unmarshalTask;
 

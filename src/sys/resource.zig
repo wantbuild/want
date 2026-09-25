@@ -2,24 +2,58 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 /// Resource identifies a class of limited resource that Jobs contend for.
-/// memory is measured in bytes.
+/// memory is measured in bytes; cpu in microseconds per second.
 pub const Resource = enum {
     memory,
+    cpu,
 };
 
 /// Resources is a set of resource amounts. It is used both as a Job's
 /// spawn-time limit and as the amount an executor claims. A limit is a
 /// ceiling: a Job may use less than (but never more than) its limit.
 pub const Resources = struct {
+    /// memory is a byte ceiling.
     memory: u64 = 0,
+    /// cpu is a CPU bandwidth ceiling in microseconds per second, the unit
+    /// systemd's CPUQuotaPerSecUSec property and cgroup v2's cpu.max use. One
+    /// full core is `cpu_per_core` (1_000_000); values may exceed it, so
+    /// 2_000_000 is two cores.
+    cpu: u64 = 0,
 };
 
-/// systemLimit returns about 75% of the host's total memory, used as the
-/// ceiling for a root job. It is read from the system rather than hard-coded,
-/// so a root build may use most of the machine without exhausting it.
+/// cpu_per_core is one core's CPU bandwidth (100%) in microseconds per second.
+/// It is the unit systemd and the kernel's cpu.max use, and the multiplier
+/// that lets a limit span multiple cores.
+pub const cpu_per_core: u64 = 1_000_000;
+
+/// root_num/root_den is the share of each host resource a root job may use.
+/// Memory and CPU both derive from this one rule, so changing it moves both.
+const root_num: u64 = 3;
+const root_den: u64 = 4;
+
+/// rootShare returns root_num/root_den of `total`. It is the single place the
+/// root allocation rule is applied, so memory and CPU stay in step.
+fn rootShare(total: u64) u64 {
+    return total / root_den * root_num;
+}
+
+/// systemLimit returns about 75% of the host's total memory and CPU, used as
+/// the ceiling for a root job. It is read from the system rather than
+/// hard-coded, so a root build may use most of the machine without exhausting
+/// it.
 pub fn systemLimit() !Resources {
-    const total = try std.process.totalSystemMemory();
-    return .{ .memory = total / 4 * 3 };
+    const cpus: u64 = @intCast(try std.Thread.getCpuCount());
+    return .{
+        .memory = rootShare(try std.process.totalSystemMemory()),
+        .cpu = rootShare(cpus * cpu_per_core),
+    };
+}
+
+/// roundCpuQuota rounds a CPU quota up to the next 10_000 microseconds per
+/// second (1%). systemd normalizes CPUQuota to whole percentages, so rounding
+/// keeps the value the kernel enforces equal to the value we requested.
+pub fn roundCpuQuota(quota: u64) u64 {
+    return (quota + 9_999) / 10_000 * 10_000;
 }
 
 /// Semaphore is a weighted counting semaphore. Unlike std.Io.Semaphore, which
@@ -76,17 +110,28 @@ pub const Semaphore = struct {
 /// a claim walks from the root down, acquiring on every job on the path.
 pub const ResourceSet = struct {
     memory: Semaphore,
+    cpu: Semaphore,
 
     pub fn init(io: std.Io, limit: Resources) ResourceSet {
-        return .{ .memory = Semaphore.init(io, limit.memory) };
+        return .{
+            .memory = Semaphore.init(io, limit.memory),
+            .cpu = Semaphore.init(io, limit.cpu),
+        };
     }
 
+    /// acquire reserves `amount` from every resource pool. Resources are taken
+    /// in a fixed order (memory before cpu), and all acquirers use the same
+    /// order, so two contenders for the same pools cannot deadlock. If a later
+    /// acquire is cancelled, the earlier reservations are released.
     pub fn acquire(self: *ResourceSet, amount: Resources) std.Io.Cancelable!void {
         try self.memory.acquire(amount.memory);
+        errdefer self.memory.release(amount.memory);
+        try self.cpu.acquire(amount.cpu);
     }
 
     pub fn release(self: *ResourceSet, amount: Resources) void {
         self.memory.release(amount.memory);
+        self.cpu.release(amount.cpu);
     }
 };
 
@@ -135,9 +180,35 @@ test "acquire blocks until capacity is released" {
 }
 
 test "resource set tracks a job's limit" {
-    var set = ResourceSet.init(std.testing.io, .{ .memory = 1 << 20 });
-    try set.acquire(.{ .memory = 4096 });
+    var set = ResourceSet.init(std.testing.io, .{ .memory = 1 << 20, .cpu = 4 * cpu_per_core });
+    try set.acquire(.{ .memory = 4096, .cpu = cpu_per_core });
     try std.testing.expectEqual(@as(u64, 4096), set.memory.used);
-    set.release(.{ .memory = 4096 });
+    try std.testing.expectEqual(@as(u64, cpu_per_core), set.cpu.used);
+    set.release(.{ .memory = 4096, .cpu = cpu_per_core });
     try std.testing.expectEqual(@as(u64, 0), set.memory.used);
+    try std.testing.expectEqual(@as(u64, 0), set.cpu.used);
+}
+
+test "cpu reservations are tracked independently of memory" {
+    var set = ResourceSet.init(std.testing.io, .{ .memory = 1 << 20, .cpu = 2 * cpu_per_core });
+    try set.acquire(.{ .memory = 512, .cpu = 2 * cpu_per_core });
+    try std.testing.expectEqual(@as(u64, 512), set.memory.used);
+    try std.testing.expectEqual(@as(u64, 2 * cpu_per_core), set.cpu.used);
+    set.release(.{ .memory = 512, .cpu = 2 * cpu_per_core });
+    try std.testing.expectEqual(@as(u64, 0), set.memory.used);
+    try std.testing.expectEqual(@as(u64, 0), set.cpu.used);
+}
+
+test "systemLimit shares one 75% rule across memory and cpu" {
+    const limit = try systemLimit();
+    const cpus: u64 = @intCast(try std.Thread.getCpuCount());
+    const total_mem = try std.process.totalSystemMemory();
+    try std.testing.expectEqual(total_mem / 4 * 3, limit.memory);
+    try std.testing.expectEqual(cpus * cpu_per_core / 4 * 3, limit.cpu);
+}
+
+test "roundCpuQuota rounds up to whole percent" {
+    try std.testing.expectEqual(@as(u64, 1_000_000), roundCpuQuota(1_000_000));
+    try std.testing.expectEqual(@as(u64, 1_000_000), roundCpuQuota(999_999));
+    try std.testing.expectEqual(@as(u64, 10_000), roundCpuQuota(1));
 }

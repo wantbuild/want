@@ -161,6 +161,7 @@ pub const System = struct {
         // A child may not exceed its parent's ceiling.
         if (parent) |p| {
             if (limit.memory > p.limit.memory) return error.ResourceLimitExceeded;
+            if (limit.cpu > p.limit.cpu) return error.ResourceLimitExceeded;
         }
 
         self.lock.lockUncancelable(self.io);

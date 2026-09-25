@@ -361,6 +361,7 @@ pub const Job = struct {
     /// same amount back up the chain.
     pub fn acquire(self: *Job, resources: Resources) ClaimError!Reservation {
         if (resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
+        if (resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
         try self.acquireUp(resources);
         return .{ .job = self, .resources = resources };
     }

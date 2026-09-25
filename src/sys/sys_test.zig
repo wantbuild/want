@@ -168,6 +168,83 @@ test "linux.cspawn enforces the memory limit" {
     try std.testing.expect(cspawn_result.exit_code != 0);
 }
 
+test "linux.cspawn enforces the cpu limit" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // Like the memory test, enforcement runs through a systemd user scope;
+    // without a user bus the spawner downgrades to an uncapped container, so
+    // skip rather than assert.
+    {
+        const uid = std.os.linux.getuid();
+        var bus_buf: [64]u8 = undefined;
+        const bus = try std.fmt.bufPrint(&bus_buf, "/run/user/{d}/bus", .{uid});
+        std.Io.Dir.accessAbsolute(std.testing.io, bus, .{}) catch return error.SkipZigTest;
+    }
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    // The host staging dir is bind-mounted at /host so the payload can write
+    // the CPU time it observed.
+    var host_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const host_abs_len = try tmp.dir.realPath(io, &host_abs_buf);
+    const host_abs = host_abs_buf[0..host_abs_len];
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/host", .src = try linux.createHostPathMountSrc(&system, host_abs, .host_rw) },
+    };
+
+    // Spin for 2s of wall time under a quarter-core quota: an unthrottled
+    // process would consume ~2000ms of CPU; the capped one near 500ms.
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = root },
+        .args = &.{ "payload", "spin", "/host/cpu.txt", "2000" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    // A quarter of one core (250_000 microseconds per second), which fits
+    // comfortably under the root's 75% budget on any host.
+    const result = try system.spawn(rw.ro(), task, .{ .memory = 256 * 1024 * 1024, .cpu = 250_000 });
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+
+    var cpu_buf: [32]u8 = undefined;
+    const data = try tmp.dir.readFile(io, "cpu.txt", &cpu_buf);
+    const cpu_ms = try std.fmt.parseInt(u64, std.mem.trim(u8, data, " \n"), 10);
+
+    // The quota is 25% of a core over 2s, so CPU time should be well under the
+    // ~2000ms an unthrottled spin would burn. Allow generous slack for
+    // scheduler granularity.
+    try std.testing.expect(cpu_ms > 0);
+    try std.testing.expect(cpu_ms < 1500);
+}
+
 test "linux.cspawn snapshot mount materializes wantfs root into container" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
 

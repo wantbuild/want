@@ -47,6 +47,39 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(42);
     }
 
+    if (std.mem.eql(u8, args[1], "spin")) {
+        // spin <path> <millis>: touch <path> (so the spawner knows the
+        // container is up), busy-loop for <millis> of wall time, then rewrite
+        // <path> with the CPU milliseconds the process actually consumed. Used
+        // to assert a CPU quota throttles the container: with a quota below one
+        // core the reported CPU time is a fraction of the wall time.
+        if (args.len < 4) return error.InvalidArguments;
+        const millis = try std.fmt.parseInt(u64, args[3], 10);
+
+        {
+            var file = try std.Io.Dir.createFileAbsolute(io, args[2], .{ .read = true, .truncate = true });
+            defer file.close(io);
+            try file.writeStreamingAll(io, "up\n");
+        }
+
+        const cpu_start = processCpuNanos();
+        const wall_start = std.Io.Timestamp.now(io, .awake).nanoseconds;
+        const deadline = wall_start + @as(i96, @intCast(millis)) * std.time.ns_per_ms;
+        while (std.Io.Timestamp.now(io, .awake).nanoseconds < deadline) {
+            var x: u64 = 0;
+            for (0..1024) |i| x +%= i;
+            std.mem.doNotOptimizeAway(x);
+        }
+        const cpu_end = processCpuNanos();
+
+        var cpu_buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&cpu_buf, "{d}\n", .{(cpu_end - cpu_start) / std.time.ns_per_ms});
+        var out = try std.Io.Dir.createFileAbsolute(io, args[2], .{ .read = true, .truncate = true });
+        defer out.close(io);
+        try out.writeStreamingAll(io, text);
+        return;
+    }
+
     if (std.mem.eql(u8, args[1], "alloc")) {
         // alloc <mib>: allocate and fault in <mib> MiB, then exit 0. Under a
         // memory cap the kernel OOM-kills the process instead.
@@ -150,6 +183,15 @@ pub fn main(init: std.process.Init) !void {
     var file = try std.Io.Dir.createFileAbsolute(io, args[1], .{ .read = true, .truncate = true });
     defer file.close(io);
     try file.writeStreamingAll(io, "spawn-ok\n");
+}
+
+/// processCpuNanos returns the calling process's consumed CPU time in
+/// nanoseconds (user + system), or 0 if the clock is unavailable.
+fn processCpuNanos() u64 {
+    var ts: std.os.linux.timespec = undefined;
+    const rc = std.os.linux.clock_gettime(.PROCESS_CPUTIME_ID, &ts);
+    if (std.posix.errno(rc) != .SUCCESS) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 fn parseIpv4(s: []const u8) ![4]u8 {

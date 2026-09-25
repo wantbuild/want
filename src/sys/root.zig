@@ -12,6 +12,8 @@ pub const Resource = @import("resource.zig").Resource;
 pub const Resources = @import("resource.zig").Resources;
 pub const ResourceSet = @import("resource.zig").ResourceSet;
 pub const systemLimit = @import("resource.zig").systemLimit;
+pub const cpu_per_core = @import("resource.zig").cpu_per_core;
+pub const roundCpuQuota = @import("resource.zig").roundCpuQuota;
 
 const std = @import("std");
 const myc = @import("mycelium");

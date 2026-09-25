@@ -24,12 +24,17 @@ ns = (#import "ns")
 })
 
 /// Limits is the resource ceiling a spawn requests for the child job. The host
-/// enforces it as the child's hard maximum and pulls claims from it.
-.Limits = (#Struct {.memory = B64})
+/// enforces it as the child's hard maximum and pulls claims from it. `memory`
+/// is in bytes; `cpu` is in microseconds per second (1_000_000 is one core).
+.Limits = (#Struct {.memory = B64 .cpu = B64})
 
-/// defaultLimits returns the ceiling every build spawn requests: 4 GiB.
+/// defaultLimits returns the ceiling every build spawn requests: 4 GiB of
+/// memory and 4 cores of CPU bandwidth.
 .defaultLimits = \() Limits {
-    {.memory = (B64 4294967296)}
+    {
+        .memory = (B64 4294967296)
+        .cpu = (B64 4000000)
+    }
 }
 
 /// SpawnReq is the spawn request payload: the child's limits and its task
