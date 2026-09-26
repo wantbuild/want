@@ -441,10 +441,15 @@ pub fn build(b: *std.Build) void {
         .use_lld = false,
         .use_llvm = false,
         // The CLI is the artifact we ship and run inside bare containers, so
-        // link it statically on Linux. (The UI links raylib and the display
-        // libraries and stays dynamic; other OSes do not support static
-        // executables.)
-        .linkage = if (target.result.os.tag == .linux) .static else null,
+        // link it statically — but only for musl targets. A static glibc
+        // binary cannot load NSS modules: getaddrinfo dlopens libnss_*.so at
+        // runtime, and on hosts whose nsswitch.conf routes `hosts` through
+        // nss-resolve (e.g. systemd-resolved) that segfaults, taking the whole
+        // build down on the first download. musl's resolver is self-contained,
+        // so a static musl CLI resolves hosts correctly; native glibc builds
+        // stay dynamic. (The UI links raylib and the display libraries and
+        // stays dynamic; other OSes do not support static executables.)
+        .linkage = if (target.result.os.tag == .linux and target.result.abi == .musl) .static else null,
     });
     exe.step.dependOn(&embedded_bins.step);
 
@@ -467,6 +472,15 @@ pub fn build(b: *std.Build) void {
     // artifacts.
     b.installArtifact(exe);
     b.installArtifact(ui_exe);
+
+    // `cli` installs only the `want` CLI, skipping `want-ui` and raylib. The
+    // bootstrap script (`./want.sh`) uses it so a plain `./want.sh` never pays
+    // to build or link the UI; the default step still installs both
+    // executables. `build-git` and `want-ui` remain the ways to validate the
+    // UI artifact.
+    const cli_step = b.step("cli", "Install only the want CLI (no UI/raylib)");
+    const install_cli = b.addInstallArtifact(exe, .{});
+    cli_step.dependOn(&install_cli.step);
 
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
@@ -577,9 +591,9 @@ pub fn build(b: *std.Build) void {
         &.{"Struct/TaggedUnion"},
         // Stdlib parse/compile/tool tests plus the planning tests.
         &.{
-            "embedded",      "importable", "packages compile",
+            "embedded",      "importable",  "packages compile",
             "ctxPort",       "assembleCtx", "want-init",
-            "tool/",         "plan",       "Module.load",
+            "tool/",         "plan",        "Module.load",
             "module config", "shapeResult",
         },
         // The build-integration tests. Naming these precisely keeps them
@@ -746,9 +760,9 @@ pub fn build(b: *std.Build) void {
     // target and `-Doptimize=ReleaseFast`) and republishes the result under the
     // platform name `want_<os>_<arch>`. Keeping the installed name stable means
     // the release target list and its naming live entirely in `build/execs.want`.
-    const binaries_step = b.step("binaries", "Install the static want CLI for the requested target");
+    const exe_step = b.step("exe", "Install the static want CLI for the requested target");
     const install_bin = b.addInstallFile(exe.getEmittedBin(), "want");
-    binaries_step.dependOn(&install_bin.step);
+    exe_step.dependOn(&install_bin.step);
 }
 
 /// wantTestFilterGuard panics at configure time if any `test "..."` declared in

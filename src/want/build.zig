@@ -46,6 +46,14 @@ pub const Module = struct {
     /// cfgfs is a filtered version of the filesystem, which only contains the
     /// .want/.wants files relevant for planning.
     cfgfs: wantfs.Segment,
+    /// plansrc is the subset of srcfs that the plan can actually reach: the
+    /// module's spore package sources (`.sp` files). It is the source the
+    /// want.plan op reads for a planning file's unqualified imports, and it
+    /// keys that op's cache. Only `.sp` paths are importable (WantFSSource
+    /// rejects everything else), so excluding the rest cannot change a plan —
+    /// but it does stop an unrelated edit (a .zig source, a doc, a build
+    /// script) from invalidating a cached plan.
+    plansrc: wantfs.Segment,
     /// modcfg is the ModuleConfig, parsed from the src.
     modcfg: ModuleConfig,
 
@@ -68,7 +76,8 @@ pub const Module = struct {
         errdefer modcfg.deinit(alloc);
 
         const cfgfs = try filterCfgFS(io, alloc, s, seg);
-        return .{ .modcfg = modcfg, .srcfs = seg, .cfgfs = cfgfs };
+        const plansrc = try filterPlanFS(io, alloc, s, seg);
+        return .{ .modcfg = modcfg, .srcfs = seg, .cfgfs = cfgfs, .plansrc = plansrc };
     }
 
     /// cfgFSPred selects the entries which participate in planning: every
@@ -104,6 +113,23 @@ pub const Module = struct {
         const cfgfs = try w.flush(io);
         std.log.info("planning tree: {d} file(s), {d} entries", .{ file_count, cfgfs.idx.item_count });
         return cfgfs;
+    }
+
+    /// planSrcPred selects the entries the plan can import: spore package
+    /// sources, the only paths a planning file's imports resolve to
+    /// (WantFSSource.load/isFile reject anything not ending in .sp). Extents
+    /// share their file's path, so the suffix test covers them too.
+    fn planSrcPred(ent: wantfs.Entry) bool {
+        return std.mem.endsWith(u8, ent.key.path, ".sp");
+    }
+
+    /// filterPlanFS builds a fresh wantfs tree in `s` containing only the
+    /// module's .sp sources (see plansrc). Extent blobs are content-addressed
+    /// and shared by reference, so nothing is re-read or re-posted.
+    fn filterPlanFS(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment) !wantfs.Segment {
+        const plansrc = try wantfs.filter(io, alloc, s, seg, &planSrcPred);
+        std.log.info("plan source: {d} entries", .{plansrc.idx.item_count});
+        return plansrc;
     }
 };
 
@@ -276,14 +302,19 @@ pub fn plan(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment
 /// want.plan op evaluates the module's planning files (`mod.cfgfs`) into a
 /// wire Plan, each target carrying its provenance (the planning file), its
 /// module-root-relative inputs, and its outputs in the frame of the
-/// planning file's directory. The wire Plan is converted with planFromWire
-/// and returned unvalidated; `plan` wraps this with validation (DESIGN
-/// step 3).
+/// planning file's directory. The op reads a planning file's unqualified
+/// imports from `mod.plansrc` (the importable `.sp` subset), so its task
+/// cache — and therefore the plan — survives edits to files the plan cannot
+/// reach. The wire Plan is converted with planFromWire and returned
+/// unvalidated; `plan` wraps this with validation (DESIGN step 3).
 pub fn planUnvalidated(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment) !Plan {
     const io = jsys.io;
     const alloc = jsys.alloc;
 
-    const task = sys.exec.want_exec.PlanTask{ .cfgfs = mod.cfgfs, .srcfs = mod.srcfs, .stdlib = stdlib };
+    // The plan is keyed on the planning files and only the importable module
+    // sources (plansrc), not the whole tree, so edits a planning file cannot
+    // reach leave the cached plan (and its target list and do Procs) intact.
+    const task = sys.exec.want_exec.PlanTask{ .cfgfs = mod.cfgfs, .srcfs = mod.plansrc, .stdlib = stdlib };
     const op_name = try zigcelium.marshal([]const u8, io, s.wo(), sys.exec.want_exec.OP_PLAN);
     const input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, s.wo(), task);
     const spawned = try jsys.spawn(s.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());

@@ -41,12 +41,15 @@ pub const PlaceTask = struct {
 
 /// PlanTask plans a build from a module's planning tree. `cfgfs` is the
 /// module's filtered filesystem, which only contains the .want/.wants files
-/// relevant for planning (Module.cfgfs). `srcfs` is the module's full source
-/// tree: a planning file is an ordinary member of it, so its unqualified
-/// imports resolve against it. `stdlib` is the embedded want standard library
-/// (stdlib/) rendered as a wantfs tree: planning files import its packages as
-/// `want:build`, `want:build/paths`, `want:zig`, and so on. The spore
-/// standard library is appended by the Builder under `core:`.
+/// relevant for planning (Module.cfgfs). `srcfs` is the module's importable
+/// source tree (Module.plansrc): a planning file's unqualified imports
+/// resolve against it. It carries only the module's `.sp` package sources —
+/// the only paths such an import can name — which also keys this op's task
+/// cache, so an edit to a file the plan cannot reach leaves a cached plan
+/// intact. `stdlib` is the embedded want standard library (stdlib/) rendered
+/// as a wantfs tree: planning files import its packages as `want:build`,
+/// `want:build/paths`, `want:zig`, and so on. The spore standard library is
+/// appended by the Builder under `core:`.
 pub const PlanTask = struct {
     cfgfs: wantfs.Segment,
     srcfs: wantfs.Segment,

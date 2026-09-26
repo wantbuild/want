@@ -695,6 +695,7 @@ test "Module.load parses the root WANT and filters planning files" {
     try w.putFile(io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
     try w.putFile(io, "build/app.want", 0o100644, "1\n");
     try w.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
+    try w.putFile(io, "src/util/util.sp", 0o100644, "x = 1\n");
     const root = try w.flush(io);
 
     var mod = try want.Module.load(io, alloc, store.rw(), root, null);
@@ -712,6 +713,18 @@ test "Module.load parses the root WANT and filters planning files" {
         if (entry.key.end_at == 0) info_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), info_count);
+
+    // plansrc keeps only the importable .sp sources: the .want file and the
+    // .zig source are not importable, so they are excluded. That is what lets
+    // an unrelated edit keep the cached plan (the op is keyed on plansrc).
+    var pit = try wantfs.Iter.init(io, alloc, store.ro(), mod.plansrc, .{});
+    defer pit.deinit();
+    var plan_count: usize = 0;
+    while (try pit.next(io)) |entry| {
+        try std.testing.expectEqualStrings("src/util/util.sp", entry.key.path);
+        if (entry.key.end_at == 0) plan_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), plan_count);
 }
 
 test "Module.load reports NotAModule when WANT is missing" {
