@@ -5,6 +5,7 @@ const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const mvm = @import("mvm");
 const compiler = @import("compiler/compiler.zig");
+const compilation = @import("compilation.zig");
 const spore = @import("root.zig");
 
 // StdLib is the standard library source, embedded at compile time as a
@@ -25,11 +26,65 @@ pub fn stdLibSource() Source {
 const File = compiler.File;
 const FileSlice = compiler.FileSlice;
 const Module = spore.Module;
-const Compiler = compiler.Compiler;
 
 const Diagnostics = compiler.Diagnostics;
-const preamble = compiler.preamble;
-const ModuleImporter = compiler.ModuleImporter;
+
+// LockedAllocator wraps an allocator with a std.Io.Mutex so the Builder's
+// concurrent build tasks can allocate even when the underlying allocator
+// (e.g. an ArenaAllocator supplied by a caller) is not thread-safe. It is a
+// thin pass-through: only the vtable entry points take the lock.
+const LockedAllocator = struct {
+    child: std.mem.Allocator,
+    io: std.Io,
+    mutex: std.Io.Mutex = .init,
+
+    fn allocator(self: *LockedAllocator) std.mem.Allocator {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    const vtable = std.mem.Allocator.VTable{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn lock(self: *LockedAllocator) void {
+        self.mutex.lockUncancelable(self.io);
+    }
+
+    fn unlock(self: *LockedAllocator) void {
+        self.mutex.unlock(self.io);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        return self.child.vtable.alloc(self.child.ptr, len, alignment, ra);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        return self.child.vtable.resize(self.child.ptr, memory, alignment, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        return self.child.vtable.remap(self.child.ptr, memory, alignment, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *LockedAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
+        self.child.vtable.free(self.child.ptr, memory, alignment, ra);
+    }
+};
 
 // Source resolves a package path to the source files that make it up. It is
 // a vtable-erased callback; holding types keep whatever state they need.
@@ -245,11 +300,25 @@ fn sourceName(prefix: []const u8) []const u8 {
 // Builder builds a Module from a set of sources, recursively compiling every
 // imported package. `srcs` are external importers referencing state owned by
 // the caller; the spore standard library is appended automatically under the
-// "core:" prefix. Compiled modules are cached in `modules`/`test_modules`,
-// keyed by their canonical (prefixed) package path, and imports resolve
-// against those maps via a ModuleImporter callback.
+// "core:" prefix.
+//
+// The Builder owns the build graph: it loads source files, asks its
+// Compilation service to find each package's imports, builds every import
+// concurrently (std.Io), and then asks the Compilation to compile the package
+// given its already-compiled imports. Compiled modules are cached in
+// `modules`/`test_modules`, keyed by their canonical (prefixed) package path.
+//
+// Compilation is the compiler-service abstraction (see compilation.zig): the
+// in-process LocalCompilation by default, or a JobCompilation that routes
+// compilation through a JobCtx. The Builder never references the job system,
+// so spore stays independent of the want build infrastructure.
 pub const Builder = struct {
     const Self = @This();
+
+    /// Compilation is the compiler-service vtable the Builder drives.
+    pub const Compilation = compilation.Compilation;
+    /// ImportTable is the Builder-owned map of a package's compiled imports.
+    pub const ImportTable = compilation.Compilation.ImportTable;
 
     allocator: std.mem.Allocator,
     srcs: []const Source,
@@ -259,22 +328,46 @@ pub const Builder = struct {
     /// worktree — so an explicit "name:path" import is a single hash lookup.
     /// Keys are slices of the sources' prefixes and so are not owned here.
     sources: std.StringHashMap(Source),
+    /// compilation is the compiler service the Builder drives. When the
+    /// Builder constructed its own LocalCompilation, `owns_compilation` is
+    /// set and deinit frees it; an injected service is owned by its caller.
+    compilation: Compilation,
+    owns_compilation: bool = false,
     modules: std.StringHashMap(Module),
     /// test_modules caches build_test builds (which include `_test.sp`
     /// sources) keyed by package path, kept separate so the two build modes
     /// never return each other's (differently filtered) modules.
     test_modules: std.StringHashMap(Module),
-    building: std.StringHashMap(void),
+    /// lock guards modules/test_modules and every per-build context's
+    /// in-flight set, condition, and diagnostics merge. It is shared across a
+    /// build's concurrent tasks; the persistent caches it also protects live
+    /// as long as the Builder.
+    lock: std.Io.Mutex = .init,
 
+    /// init constructs a Builder driving the in-process LocalCompilation over
+    /// `srcs`. The standard library is appended automatically.
     pub fn init(allocator: std.mem.Allocator, srcs: []const Source) !Self {
+        const lc = try allocator.create(compilation.LocalCompilation);
+        errdefer allocator.destroy(lc);
+        lc.* = compilation.LocalCompilation.init(allocator);
+        var self = try initWithCompilation(allocator, srcs, lc.compilation());
+        self.owns_compilation = true;
+        return self;
+    }
+
+    /// initWithCompilation constructs a Builder driving the caller-supplied
+    /// compiler service. The service (and its backing state, e.g. the JobCtx
+    /// a JobCompilation wraps) must outlive the Builder; the Builder does not
+    /// deinit it.
+    pub fn initWithCompilation(allocator: std.mem.Allocator, srcs: []const Source, service: Compilation) !Self {
         var self = Self{
             .allocator = allocator,
             .srcs = srcs,
             .stdlib = stdLibSource(),
             .sources = std.StringHashMap(Source).init(allocator),
+            .compilation = service,
             .modules = std.StringHashMap(Module).init(allocator),
             .test_modules = std.StringHashMap(Module).init(allocator),
-            .building = std.StringHashMap(void).init(allocator),
         };
         errdefer self.deinit();
         for (srcs) |src| {
@@ -285,19 +378,11 @@ pub const Builder = struct {
     }
 
     pub fn deinit(self: *Self) void {
+        if (self.owns_compilation) self.compilation.deinit(self.allocator);
         self.sources.deinit();
 
-        var it = self.modules.keyIterator();
-        while (it.next()) |key| self.allocator.free(key.*);
-        self.modules.deinit();
-
-        var tit = self.test_modules.keyIterator();
-        while (tit.next()) |key| self.allocator.free(key.*);
-        self.test_modules.deinit();
-
-        var bit = self.building.keyIterator();
-        while (bit.next()) |key| self.allocator.free(key.*);
-        self.building.deinit();
+        freeModuleMap(self.allocator, &self.modules);
+        freeModuleMap(self.allocator, &self.test_modules);
     }
 
     // build compiles the package at `path` and returns its Module. Source files
@@ -308,17 +393,25 @@ pub const Builder = struct {
     // A `path` that resolves to a source file (rather than a directory/package)
     // is compiled in script mode: its last top-level expression is the entry.
     pub fn build(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
-        if (try self.pathIsFile(io, path)) {
-            return self.buildScript(io, ro, wo, path, diags);
+        var ctx = BuildCtx.init(self, io, ro, wo, diags);
+        defer ctx.deinit();
+        try ctx.setup();
+        try self.checkRootCycles(&ctx, path, false);
+        if (try self.pathIsFile(io, ctx.galloc, path)) {
+            return self.buildScript(&ctx, path, null);
         }
-        return self.buildPath(io, ro, wo, path, diags, false);
+        return self.buildPath(&ctx, path, false, null);
     }
 
     // build_test compiles the package at `path` like build, but includes
     // `_test.sp` sources, so the returned Module carries the package's test
     // Procs (populating `tests`) ready for a test runner.
     pub fn build_test(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
-        return self.buildPath(io, ro, wo, path, diags, true);
+        var ctx = BuildCtx.init(self, io, ro, wo, diags);
+        defer ctx.deinit();
+        try ctx.setup();
+        try self.checkRootCycles(&ctx, path, true);
+        return self.buildPath(&ctx, path, true, null);
     }
 
     // evalScript compiles `script` as a single-file script and evaluates its
@@ -346,42 +439,40 @@ pub const Builder = struct {
         defer internal.deinit();
         const diags: *Diagnostics = out orelse &internal;
 
-        // A fresh Builder over the same sources, so every module it compiles
-        // is posted into `store`. A module cached on `self` could reference
-        // blobs that exist only in another store.
-        var deps = try Builder.init(alloc, self.srcs);
-        defer deps.deinit();
+        // A fresh build context (with fresh caches) over the private store: a
+        // module cached on `self` could reference blobs that exist only in
+        // another store.
+        var ctx = BuildCtx.init(self, io, ro, wo, diags);
+        ctx.setFresh(alloc);
+        defer ctx.deinit();
+        try ctx.setup();
 
-        // The script belongs to the first source (the caller's primary source),
-        // so its unqualified imports resolve there.
+        // The script belongs to the first source (the caller's primary
+        // source), so its unqualified imports resolve there.
         const current: ?Source = if (self.srcs.len > 0) self.srcs[0] else null;
-
         const file = File{ .name = "", .contents = script };
-
-        var imp_ctx = ImportCtx{ .builder = &deps, .source = current };
-        var comp = Compiler.init(alloc, preamble, importerFor(&imp_ctx));
-        defer comp.deinit();
-
-        // Build every imported package into `store` first, so imports resolve
-        // as pure lookups during the script compile.
         const files = [_]File{file};
-        const imports = try comp.scanImports(alloc, files[0..]);
-        defer freeImportSlice(alloc, imports);
-        for (imports) |dep| {
-            const q = try deps.qualify(current, dep);
-            defer alloc.free(q);
-            _ = try deps.buildPath(io, ro, wo, q, diags, false);
+
+        // Build every imported package into the private store first, then
+        // compile the script against the expected result type.
+        const imports = try self.compilation.scanImports(io, ctx.galloc, files[0..]);
+        defer freeImportSlice(ctx.galloc, imports);
+        {
+            var seen = std.StringHashMap(void).init(ctx.alloc);
+            defer seen.deinit();
+            try self.checkCycles(&ctx, current, "", imports, false, null, &seen);
         }
+        const table = try self.buildImportTable(&ctx, current, "", imports, false, null);
+        defer ctx.alloc.free(table);
 
-        const av = try comp.compileScript(T, io, wo, ro, file, diags);
-        if (diags.count() > 0) return error.CompileFailed;
-
-        // The compiler returns Lazy[MT], where MT is T's marshaled mycelium type
-        // under the marshaller T declares (default: plain). Unwrap it, run it
-        // on the mvm, sync the mycelium result into `dst` (so its referenced
-        // blobs outlive this call), then unmarshal it back into a Zig T.
         const m: zmyc.Marshaller = comptime zmyc.marshallerOf(T);
         const MT = m.typeOfMarshal(T);
+        const expected_at = try zmyc.deriveAnyType(MT, io, wo);
+        const av = try self.compilation.compileScript(io, ctx.galloc, ro, wo, file, expected_at, .{ .entries = table }, diags);
+
+        // Unwrap the Lazy[MT], run it on the mvm, sync the mycelium result into
+        // `dst` (so its referenced blobs outlive this call), then unmarshal it
+        // back into a Zig T.
         const lazy = try m.unwrapAnyValue(myc.Lazy(MT), io, alloc, ro, av);
         const result = try mvm.doEval(MT, io, alloc, ro, wo, lazy);
         try m.sync(MT, io, alloc, ro, dst, result);
@@ -412,19 +503,19 @@ pub const Builder = struct {
     // qualify resolves `path` against the importing source: a path that names a
     // source explicitly ("core:...", "want:...") is kept as-is; otherwise the
     // current source's prefix is prepended (a no-op for the unnamed worktree).
-    // The result is owned by the Builder's allocator.
-    fn qualify(self: *Self, current: ?Source, path: []const u8) ![]u8 {
-        if (self.qualifiedName(path) != null) return self.allocator.dupe(u8, path);
+    // The result is owned by `alloc`.
+    fn qualify(self: *Self, alloc: std.mem.Allocator, current: ?Source, path: []const u8) ![]u8 {
+        if (self.qualifiedName(path) != null) return alloc.dupe(u8, path);
         const prefix = if (current) |c| c.prefix else "";
-        return std.fmt.allocPrint(self.allocator, "{s}{s}", .{ prefix, path });
+        return std.fmt.allocPrint(alloc, "{s}{s}", .{ prefix, path });
     }
 
     // pathIsFile reports whether `path` resolves to a single source file in the
     // source that owns it. A path naming a directory/package (or absent) reports
     // false, so build falls through to package compilation.
-    fn pathIsFile(self: *Self, io: std.Io, path: []const u8) !bool {
+    fn pathIsFile(self: *Self, io: std.Io, alloc: std.mem.Allocator, path: []const u8) !bool {
         const src = self.sourceFor(path) orelse return false;
-        return src.isFile(io, self.allocator, path) catch return false;
+        return src.isFile(io, alloc, path) catch return false;
     }
 
     // buildScript compiles the file at `path` in script mode and returns a
@@ -433,123 +524,382 @@ pub const Builder = struct {
     // the standard library; the imported packages are built into the same store
     // first, exactly like build. A trailing lambda therefore becomes the
     // module's main Proc, ready for spore.run.
-    fn buildScript(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
+    fn buildScript(self: *Self, ctx: *BuildCtx, path: []const u8, chain: ?*const Chain) !Module {
         const current = self.sourceFor(path);
-        const files = try self.loadRawFileSlice(io, path);
-        defer freeFileSlice(self.allocator, files);
+        const files = try self.loadRawFileSlice(ctx, path);
+        defer freeFileSlice(ctx.galloc, files);
         if (files.len != 1) return error.ImportNotFound;
-
-        var imp_ctx = ImportCtx{ .builder = self, .source = current };
-        var comp = Compiler.init(self.allocator, preamble, importerFor(&imp_ctx));
-        defer comp.deinit();
-
-        // Build every imported package into the store first, so imports resolve
-        // as pure lookups during the script compile.
-        const imports = try comp.scanImports(self.allocator, files);
-        defer freeImportSlice(self.allocator, imports);
-        for (imports) |dep| {
-            const q = try self.qualify(current, dep);
-            defer self.allocator.free(q);
-            _ = try self.buildPath(io, ro, wo, q, diags, false);
-        }
-
-        return comp.compileScriptModule(io, wo, ro, files[0].contents, diags);
+        return self.compileFiles(ctx, current, path, files, false, .script, chain);
     }
 
     // loadFileSlice resolves `path` to its source files via the source that
     // owns it. When `include_tests` is false, files whose names end in
     // `_test.sp` are filtered out of the result, so a regular build never
     // compiles tests.
-    fn loadFileSlice(self: *Self, io: std.Io, path: []const u8, include_tests: bool) !FileSlice {
-        const fs = try self.loadRawFileSlice(io, path);
+    fn loadFileSlice(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool) !FileSlice {
+        const fs = try self.loadRawFileSlice(ctx, path);
         if (include_tests) return fs;
-        defer freeFileSlice(self.allocator, fs);
-        return filterTestSlices(self.allocator, fs);
+        defer freeFileSlice(ctx.galloc, fs);
+        return filterTestSlices(ctx.galloc, fs);
     }
 
-    fn loadRawFileSlice(self: *Self, io: std.Io, path: []const u8) !FileSlice {
+    fn loadRawFileSlice(self: *Self, ctx: *BuildCtx, path: []const u8) !FileSlice {
         const src = self.sourceFor(path) orelse return error.ImportNotFound;
-        return src.import(io, self.allocator, path);
+        return src.import(ctx.io, ctx.galloc, path);
     }
 
     // buildPath builds (or returns the cached) Module for `path`, recursively
-    // building any imported packages first. Paths currently being built are
-    // tracked in `building` so import cycles fail instead of recursing forever.
-    // Diagnostic details of a failed compilation are written to `diags`.
-    fn buildPath(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics, include_tests: bool) !Module {
-        const cache = if (include_tests) &self.test_modules else &self.modules;
+    // building any imported packages first. Concurrent requests for the same
+    // path share one build via the context's in-flight map; `chain` names the
+    // package's ancestors so import cycles fail instead of self-waiting.
+    // Diagnostic details of a failed compilation are written to ctx.diags.
+    fn buildPath(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool, chain: ?*const Chain) anyerror!Module {
+        const cache = if (include_tests) ctx.test_modules else ctx.modules;
+        try self.lock.lock(ctx.io);
         if (cache.get(path)) |mod| {
+            self.lock.unlock(ctx.io);
             return mod;
         }
-        if (self.building.contains(path)) {
-            return error.ImportCycle;
+        if (ctx.inflight.get(path)) |slot| {
+            while (!slot.done) {
+                ctx.cond.wait(ctx.io, &self.lock) catch |err| {
+                    self.lock.unlock(ctx.io);
+                    return err;
+                };
+            }
+            const res = slot.result;
+            self.lock.unlock(ctx.io);
+            return res;
         }
 
+        const slot = ctx.alloc.create(Slot) catch |err| {
+            self.lock.unlock(ctx.io);
+            return err;
+        };
+        slot.* = .{};
+        const ikey = ctx.alloc.dupe(u8, path) catch |err| {
+            self.lock.unlock(ctx.io);
+            return err;
+        };
+        ctx.inflight.put(ikey, slot) catch |err| {
+            self.lock.unlock(ctx.io);
+            return err;
+        };
+        self.lock.unlock(ctx.io);
+
+        const res = self.buildPathWork(ctx, path, include_tests, chain);
+
+        self.lock.lockUncancelable(ctx.io);
+        slot.result = res;
+        slot.done = true;
+        if (res) |mod| {
+            const owned = ctx.galloc.dupe(u8, path) catch null;
+            if (owned) |k| cache.put(k, mod) catch ctx.galloc.free(k);
+        } else |_| {}
+        _ = ctx.inflight.remove(path);
+        ctx.cond.broadcast(ctx.io);
+        self.lock.unlock(ctx.io);
+        return res;
+    }
+
+    fn buildPathWork(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool, chain: ?*const Chain) anyerror!Module {
         const current = self.sourceFor(path);
+        const file_slice = try self.loadFileSlice(ctx, path, include_tests);
+        defer freeFileSlice(ctx.galloc, file_slice);
+        return self.compileFiles(ctx, current, path, file_slice, include_tests, .module, chain);
+    }
 
-        const file_slice = try self.loadFileSlice(io, path, include_tests);
-        defer freeFileSlice(self.allocator, file_slice);
+    // compileFiles scans `files` for imports, builds every import concurrently
+    // (recursing through buildPath), and then compiles the package with the
+    // resulting import table.
+    fn compileFiles(
+        self: *Self,
+        ctx: *BuildCtx,
+        current: ?Source,
+        path: []const u8,
+        files: FileSlice,
+        include_tests: bool,
+        mode: Compilation.Mode,
+        chain: ?*const Chain,
+    ) anyerror!Module {
+        const imports = try self.compilation.scanImports(ctx.io, ctx.galloc, files);
+        defer freeImportSlice(ctx.galloc, imports);
 
-        // Mark this path as in-progress before recursing into imports.
-        const key = try self.allocator.dupe(u8, path);
-        self.building.put(key, {}) catch |err| {
-            self.allocator.free(key);
+        const table = try self.buildImportTable(ctx, current, path, imports, include_tests, chain);
+        defer ctx.alloc.free(table);
+
+        var local = Diagnostics.init(std.heap.ArenaAllocator.init(ctx.galloc));
+        defer local.deinit();
+        const mod = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, mode, &local) catch |err| {
+            self.mergeDiags(ctx, &local);
             return err;
         };
+        // A package build fails on compile diagnostics; a single-file script
+        // build historically returned the (possibly partial) module with its
+        // diagnostics recorded, so preserve that contract.
+        if (mode == .module and local.count() > 0) {
+            self.mergeDiags(ctx, &local);
+            return error.CompileFailed;
+        }
+        if (local.count() > 0) self.mergeDiags(ctx, &local);
+        return mod;
+    }
 
-        var imp_ctx = ImportCtx{ .builder = self, .source = current };
-        var comp = Compiler.init(self.allocator, preamble, importerFor(&imp_ctx));
-        defer comp.deinit();
+    // checkRootCycles walks the full reachable import graph from the build
+    // root and fails with error.ImportCycle if it contains a cycle. It runs
+    // before any parallel building: a cycle that reaches the same module
+    // through two independent paths (e.g. pkg imports both a and b, and a and
+    // b import each other) would otherwise deadlock two tasks waiting on each
+    // other's in-flight build. A depth-first walk with an explicit ancestor
+    // chain detects such cycles; `seen` keeps each module's subtree to one
+    // visit.
+    fn checkRootCycles(self: *Self, ctx: *BuildCtx, path: []const u8, include_tests: bool) !void {
+        const current = self.sourceFor(path);
+        const files = if (try self.pathIsFile(ctx.io, ctx.galloc, path))
+            try self.loadRawFileSlice(ctx, path)
+        else
+            try self.loadFileSlice(ctx, path, include_tests);
+        defer freeFileSlice(ctx.galloc, files);
+        const imports = try self.compilation.scanImports(ctx.io, ctx.galloc, files);
+        defer freeImportSlice(ctx.galloc, imports);
 
-        // Recursively build every imported package before compiling so that
-        // imports resolve purely as lookups during compilation. A failing
-        // import propagates its diagnostics straight up via `diags`.
-        const imports = try comp.scanImports(self.allocator, file_slice);
-        defer freeImportSlice(self.allocator, imports);
-        for (imports) |dep| {
-            const q = try self.qualify(current, dep);
-            defer self.allocator.free(q);
-            _ = try self.buildPath(io, ro, wo, q, diags, include_tests);
+        var seen = std.StringHashMap(void).init(ctx.alloc);
+        defer seen.deinit();
+        try self.checkCycles(ctx, current, path, imports, include_tests, null, &seen);
+    }
+
+    fn checkCycles(
+        self: *Self,
+        ctx: *BuildCtx,
+        current: ?Source,
+        parent_path: []const u8,
+        imports: [][]const u8,
+        include_tests: bool,
+        chain: ?*const Chain,
+        seen: *std.StringHashMap(void),
+    ) anyerror!void {
+        const here = Chain{ .path = parent_path, .parent = chain };
+        for (imports) |raw| {
+            const q = try self.qualify(ctx.galloc, current, raw);
+            defer ctx.galloc.free(q);
+            if (here.contains(q)) return error.ImportCycle;
+            if (seen.contains(q)) continue;
+            try seen.put(try ctx.alloc.dupe(u8, q), {});
+
+            const sub_current = self.sourceFor(q);
+            const sub_files = if (try self.pathIsFile(ctx.io, ctx.galloc, q))
+                try self.loadRawFileSlice(ctx, q)
+            else
+                try self.loadFileSlice(ctx, q, include_tests);
+            defer freeFileSlice(ctx.galloc, sub_files);
+            const sub_imports = try self.compilation.scanImports(ctx.io, ctx.galloc, sub_files);
+            defer freeImportSlice(ctx.galloc, sub_imports);
+            try self.checkCycles(ctx, sub_current, q, sub_imports, include_tests, &here, seen);
+        }
+    }
+
+    // buildImportTable builds every raw import of a package concurrently and
+    // returns the ImportTable keyed by raw import path. `parent_path` names the
+    // importing package for cycle detection; `chain` is its ancestors.
+    fn buildImportTable(
+        self: *Self,
+        ctx: *BuildCtx,
+        current: ?Source,
+        parent_path: []const u8,
+        imports: [][]const u8,
+        include_tests: bool,
+        chain: ?*const Chain,
+    ) anyerror![]ImportTable.Entry {
+        const table = try ctx.alloc.alloc(ImportTable.Entry, imports.len);
+        errdefer ctx.alloc.free(table);
+        const qpaths = try ctx.alloc.alloc([]const u8, imports.len);
+        errdefer ctx.alloc.free(qpaths);
+
+        const here = Chain{ .path = parent_path, .parent = chain };
+        // Resolve paths and detect cycles before starting any task, so a cycle
+        // is an error rather than a wait on an in-flight ancestor.
+        for (imports, 0..) |raw, i| {
+            const q = try self.qualify(ctx.galloc, current, raw);
+            const qdup = ctx.alloc.dupe(u8, q) catch |err| {
+                ctx.galloc.free(q);
+                return err;
+            };
+            ctx.galloc.free(q);
+            if (here.contains(qdup)) return error.ImportCycle;
+            qpaths[i] = qdup;
         }
 
-        const mod = try comp.compile(io, wo, ro, file_slice, diags);
-        if (diags.count() > 0) return error.CompileFailed;
+        const jobs = try ctx.alloc.alloc(ImportJob, imports.len);
+        errdefer ctx.alloc.free(jobs);
+        var group: std.Io.Group = .init;
+        for (imports, 0..) |raw, i| {
+            table[i] = .{ .raw_path = raw, .module = undefined };
+            jobs[i] = .{
+                .builder = self,
+                .ctx = ctx,
+                .path = qpaths[i],
+                .include_tests = include_tests,
+                .chain = &here,
+                .out = &table[i].module,
+                .err = null,
+            };
+            group.async(ctx.io, buildImportTask, .{&jobs[i]});
+        }
+        try group.await(ctx.io);
+        for (jobs) |*job| {
+            if (job.err) |err| return err;
+        }
+        return table;
+    }
 
-        // Transfer the owned key from the in-progress set to the module cache.
-        _ = self.building.remove(path);
-        cache.put(key, mod) catch |err| {
-            self.allocator.free(key);
-            return err;
-        };
-        return mod;
+    // mergeDiags copies `src`'s diagnostics into the build's shared
+    // diagnostics under the Builder lock (each concurrent compile has its own
+    // Diagnostics, so merging serializes the shared arena).
+    fn mergeDiags(self: *Self, ctx: *BuildCtx, src: *const Diagnostics) void {
+        if (src.count() == 0) return;
+        self.lock.lockUncancelable(ctx.io);
+        defer self.lock.unlock(ctx.io);
+        for (src.items.items) |d| {
+            ctx.diags.append(d.msg, d.beg, d.end) catch {};
+        }
     }
 };
 
-// ImportCtx is the per-Compiler importer context: the Builder to look modules
-// up in and the source that owns the module currently being compiled, so an
-// unqualified import resolves in that same source.
-const ImportCtx = struct {
-    builder: *Builder,
-    source: ?Source,
+// BuildCtx is the per-build-call context shared by a build's concurrent tasks.
+// It holds the caller's store handles, a locked allocator (`galloc`) over the
+// Builder's allocator for thread-safe general allocation, an arena (`alloc`)
+// for graph metadata that lives until the call ends, the in-flight map of
+// builds in progress, and the condition used to wait on them.
+const BuildCtx = struct {
+    io: std.Io,
+    ro: stores.RO,
+    wo: stores.WO,
+    diags: *Diagnostics,
+    modules: *std.StringHashMap(Module),
+    test_modules: *std.StringHashMap(Module),
+    base_allocator: std.mem.Allocator,
+
+    arena: std.heap.ArenaAllocator = undefined,
+    arena_locked: LockedAllocator = undefined,
+    self_locked: LockedAllocator = undefined,
+
+    /// alloc is the per-call arena allocator for graph metadata.
+    alloc: std.mem.Allocator = undefined,
+    /// galloc is a locked allocator over the Builder's allocator, safe to use
+    /// from concurrent tasks.
+    galloc: std.mem.Allocator = undefined,
+
+    inflight: std.StringHashMap(*Slot) = undefined,
+    cond: std.Io.Condition = .init,
+    _setup: bool = false,
+
+    /// When setFresh was called, the context owns private module caches (used
+    /// by evalScript, whose modules reference a private store); deinit frees
+    /// their keys.
+    owns_caches: bool = false,
+    local_modules: std.StringHashMap(Module) = undefined,
+    local_test_modules: std.StringHashMap(Module) = undefined,
+
+    fn init(builder: *Builder, io: std.Io, ro: stores.RO, wo: stores.WO, diags: *Diagnostics) BuildCtx {
+        return .{
+            .io = io,
+            .ro = ro,
+            .wo = wo,
+            .diags = diags,
+            .modules = &builder.modules,
+            .test_modules = &builder.test_modules,
+            .base_allocator = builder.allocator,
+        };
+    }
+
+    /// setup wires the allocation wrappers. It must be called on a BuildCtx at
+    /// its final address: the allocator handles it produces point back into
+    /// this struct, so the context must not be moved afterward.
+    fn setup(self: *BuildCtx) !void {
+        // The arena is backed by the (possibly not thread-safe) builder
+        // allocator; `arena_locked` serializes access to it, and `self_locked`
+        // serializes the builder allocator for everything else.
+        self.arena = std.heap.ArenaAllocator.init(self.base_allocator);
+        self.arena_locked = .{ .child = self.arena.allocator(), .io = self.io };
+        self.self_locked = .{ .child = self.base_allocator, .io = self.io };
+        self.alloc = self.arena_locked.allocator();
+        self.galloc = self.self_locked.allocator();
+        self.inflight = std.StringHashMap(*Slot).init(self.alloc);
+        self._setup = true;
+    }
+
+    /// setFresh gives the context its own module caches instead of the
+    /// Builder's persistent ones. It must be called at the context's final
+    /// address (the cache pointers reference `self`), and before setup.
+    fn setFresh(self: *BuildCtx, allocator: std.mem.Allocator) void {
+        self.local_modules = std.StringHashMap(Module).init(allocator);
+        self.local_test_modules = std.StringHashMap(Module).init(allocator);
+        self.modules = &self.local_modules;
+        self.test_modules = &self.local_test_modules;
+        self.owns_caches = true;
+    }
+
+    fn deinit(self: *BuildCtx) void {
+        if (self.owns_caches) {
+            freeModuleMap(self.base_allocator, &self.local_modules);
+            freeModuleMap(self.base_allocator, &self.local_test_modules);
+            self.owns_caches = false;
+        }
+        if (self._setup) {
+            self.inflight.deinit();
+            self.arena.deinit();
+            self._setup = false;
+        }
+    }
 };
 
-// importerFor returns the ModuleImporter bound to `ctx`. The context must
-// outlive the Compiler it is attached to.
-fn importerFor(ctx: *ImportCtx) ModuleImporter {
-    return .{ .data = @ptrCast(ctx), .func = dirImportFn };
+// Slot is the in-flight record for one package build. The owner fills `result`
+// and sets `done`, then broadcasts; concurrent requesters wait on `done` and
+// read `result`. Slots live in the build context's arena.
+const Slot = struct {
+    done: bool = false,
+    result: anyerror!Module = error.BuildNotDone,
+};
+
+// Chain is an ancestor list for import-cycle detection, threaded through the
+// build graph on the stack. `path` is the package's qualified build path.
+const Chain = struct {
+    path: []const u8,
+    parent: ?*const Chain,
+
+    fn contains(self: *const Chain, path: []const u8) bool {
+        var it: ?*const Chain = self;
+        while (it) |c| : (it = c.parent) {
+            if (std.mem.eql(u8, c.path, path)) return true;
+        }
+        return false;
+    }
+};
+
+// ImportJob is one concurrent import build: it recurses into `path` and stores
+// either its Module or its error for compileFiles to collect.
+const ImportJob = struct {
+    builder: *Builder,
+    ctx: *BuildCtx,
+    path: []const u8,
+    include_tests: bool,
+    chain: *const Chain,
+    out: *Module,
+    err: ?anyerror = null,
+};
+
+fn buildImportTask(job: *ImportJob) std.Io.Cancelable!void {
+    job.out.* = job.builder.buildPath(job.ctx, job.path, job.include_tests, job.chain) catch |err| {
+        job.err = err;
+        return;
+    };
 }
 
-// dirImportFn is the ModuleImporter callback for a Builder: it qualifies the
-// compiler-supplied package path against the importing source, then looks it
-// up among the Builder's already-compiled modules.
-fn dirImportFn(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!Module {
-    _ = io;
-    _ = wo;
-    const ctx: *ImportCtx = @ptrCast(@alignCast(data));
-    const b = ctx.builder;
-    const key = try b.qualify(ctx.source, pkgpath);
-    defer b.allocator.free(key);
-    return b.modules.get(key) orelse b.test_modules.get(key) orelse error.ImportNotFound;
+// freeModuleMap frees the owned keys of a module cache, then deinits it.
+fn freeModuleMap(alloc: std.mem.Allocator, map: *std.StringHashMap(Module)) void {
+    var it = map.keyIterator();
+    while (it.next()) |key| alloc.free(key.*);
+    map.deinit();
 }
 
 // filterTestSlices returns a new FileSlice containing only `files` whose names

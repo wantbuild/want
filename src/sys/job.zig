@@ -73,6 +73,12 @@ pub const Job = struct {
     budget: ResourceSet,
 
     children: std.ArrayList(*Job) = .empty,
+    /// children_lock guards the in-memory `children` list. A Job may be
+    /// spawned into from several threads at once (e.g. a spore Builder that
+    /// compiles imports concurrently), so appends and lookups must not race on
+    /// the ArrayList's reallocation. The on-disk children record is written
+    /// under the System lock by `_spawn`.
+    children_lock: std.Io.Mutex = .init,
     future: ?Future = null,
     done: ?JobInfo.Done = null,
 
@@ -452,12 +458,18 @@ pub const Job = struct {
             child.deinit();
             self.system.alloc.destroy(child);
         }
+        self.children_lock.lockUncancelable(self.system.io);
+        defer self.children_lock.unlock(self.system.io);
         try self.children.append(self.system.alloc, child);
         return @as(JobID, @intCast(self.children.items.len - 1));
     }
 
-    // getChild lookups a child job by id
+    // getChild lookups a child job by id. The returned Job is heap-allocated
+    // and stays valid as long as the parent (even if `children` reallocates),
+    // so callers may use it after releasing the lock.
     pub fn getChild(self: *Job, id: JobID) !*Job {
+        self.children_lock.lockUncancelable(self.system.io);
+        defer self.children_lock.unlock(self.system.io);
         const index: usize = @intCast(id);
         if (index >= self.children.items.len) return error.InvalidJobID;
         return self.children.items[index];

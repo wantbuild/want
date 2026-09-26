@@ -84,6 +84,11 @@ pub const load = values.load;
 pub const isValue = values.isValue;
 pub const sync = values.sync_value;
 pub const fingerprint = values.fingerprint;
+/// asBytes is std.mem.asBytes, but correct for packed structs: it sizes to
+/// the packed bit size (dropping trailing @sizeOf padding) and masks the high
+/// bit-padding of the last byte. It is the canonical byte image a value is
+/// posted under.
+pub const asBytes = values.asBytes;
 
 pub const String = values.String;
 pub const Byte = values.Byte;

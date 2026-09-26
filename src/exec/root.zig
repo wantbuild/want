@@ -11,6 +11,7 @@ pub const wasm = @import("wasm/wasm.zig");
 pub const mvm = @import("mvm/mvm.zig");
 pub const download = @import("download/download.zig");
 pub const spore = @import("spore/spore.zig");
+pub const SporeCompilation = @import("spore/compilation.zig").JobCompilation;
 pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
 pub const Outcome = @import("singleflight.zig").Outcome;
@@ -377,6 +378,7 @@ test {
     _ = @import("download/download.zig");
     _ = @import("download/download_test.zig");
     _ = @import("spore/spore.zig");
+    _ = @import("spore/compilation.zig");
     _ = @import("want/want.zig");
     _ = @import("cache.zig");
     _ = @import("singleflight.zig");

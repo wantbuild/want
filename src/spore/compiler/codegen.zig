@@ -983,7 +983,14 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 /// Distinct Struct or TaggedUnion — its exports name the fields/cases (a
 /// `.want` file's `.input`/`.do`). `diag_beg`/`diag_end` locate
 /// internal-checker diagnostics.
-pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, body: ast_mod.AST.Body, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
+/// compileScriptProgramAt is compileScriptProgram with the expected result
+/// type given as an already-posted `myc.AnyType` descriptor instead of a
+/// comptime Zig type. This is the type-erased entry point a Compilation
+/// service uses (the caller knows `T` and derives `expected_at` from it, but
+/// the service signature cannot name `T`). The returned Lazy's output
+/// descriptor is exactly `expected_at`, so it matches
+/// `unwrapAnyValue(myc.Lazy(MT))` for the caller's `MT`.
+pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, body: ast_mod.AST.Body, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, expected_at: myc.AnyType, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
@@ -998,14 +1005,28 @@ pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io
     // dedicated arena holds it for the duration of the expression's compile.
     var expected_arena = std.heap.ArenaAllocator.init(alloc);
     defer expected_arena.deinit();
-    const expected = try scriptExpectedType(T, io, wo, ro, expected_arena.allocator());
-    // The script is a Lazy whose output is the expression's marshaled type.
-    const out_at = if (expected) |et| try anyTypeFor(io, wo, et) else try anyTypeFor(io, wo, .{ .any_value = .{} });
-    const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
+    const expected: ?myc.DynType = try typeFromAnyType(expected_arena.allocator(), io, ro, expected_at);
+    // The script is a Lazy whose output is `expected_at`.
+    const ctx: myc.ProgCtx = .{ .lazy = .{ .out = expected_at } };
 
     const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body, expected, ctx, diag_beg, diag_end, true);
 
-    return makeLazyValue(T, zctx, io, anyprog);
+    // Wrap the AnyProg as a Lazy at runtime, exactly as makeLazyValue(T, ...)
+    // would for the T whose marshaled descriptor is `expected_at`: derive the
+    // Lazy descriptor, then post the program blob keyed by that descriptor's
+    // cid (storeKey of a Lazy value), which is the key AnyValue.sync uses.
+    const at = try (myc.DynType{ .lazy = .{ .out = expected_at } }).toAnyType(io, wo);
+    var prog = anyprog;
+    const cid = try wo.post(io, at.ref.cid, std.mem.asBytes(&prog));
+    return .{ .ref = .{ .cid = cid }, ._type = at };
+}
+
+/// compileScriptProgram is compileScriptProgramAt with the expected result
+/// type named as a comptime Zig type `T`: its marshaled descriptor is derived
+/// and used as the expected output.
+pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, body: ast_mod.AST.Body, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
+    const expected_at = try zmyc.deriveAnyType(scriptMarshaledType(T), io, wo);
+    return compileScriptProgramAt(ro, zctx, io, wo, alloc, diags, body, diag_beg, diag_end, values, builtins, file_scope, macros, asts, expected_at, analyzer);
 }
 
 /// scriptMarshaledType is the mycelium (marshaled) type a script result of Zig

@@ -10,7 +10,7 @@ const compiler = @import("compiler/compiler.zig");
 pub const Compiler = compiler.Compiler;
 pub const File = compiler.File;
 pub const FileSlice = compiler.FileSlice;
-pub const ModuleImporter = compiler.ModuleImporter;
+pub const ImportMap = compiler.ImportMap;
 pub const Diagnostic = compiler.Diagnostic;
 pub const Diagnostics = compiler.Diagnostics;
 pub const CompileError = compiler.CompileError;
@@ -25,6 +25,8 @@ pub const Source = build.Source;
 pub const WantFSSource = build.WantFSSource;
 pub const JSONSource = build.JSONSource;
 pub const Builder = build.Builder;
+pub const Compilation = build.Builder.Compilation;
+pub const LocalCompilation = @import("compilation.zig").LocalCompilation;
 
 pub const Module = @import("module.zig");
 
@@ -40,6 +42,7 @@ pub const StdLib = JSONSource.init(@import("spore_stdlib").json);
 pub const stdLibSource = build.stdLibSource;
 
 test {
+    _ = @import("compilation.zig");
     _ = @import("compiler/compiler_test.zig");
     _ = @import("parser_test.zig");
     _ = @import("print.zig");

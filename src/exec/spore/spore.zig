@@ -8,6 +8,7 @@ const wantfs = @import("wantfs");
 const spore = @import("spore");
 const myccanon = @import("myccanon");
 const mvm = @import("../mvm/mvm.zig");
+const job_compilation = @import("compilation.zig");
 
 /// Source is a filesystem root plus the prefix its files live under. Every
 /// spore task names the sources to build from; the standard library is added
@@ -56,11 +57,56 @@ pub const RunAllTestsTask = struct {
     path: []const u8,
 };
 
+/// CompileFile is one source file of a CompileTask.
+pub const CompileFile = struct {
+    name: []const u8,
+    contents: []const u8,
+};
+
+/// CompileImport is one already-compiled import of a CompileTask, keyed by the
+/// import path exactly as spelled in the importing source.
+pub const CompileImport = struct {
+    raw_path: []const u8,
+    module: spore.Module,
+};
+
+/// CompileTask compiles one package's `files` against its already-compiled
+/// `imports` (the spore Builder owns the build graph and recursion, so the job
+/// does not recurse). `script` is 1 to compile the single file as a script
+/// (last-expression entrypoint), else 0 for a package module.
+pub const CompileTask = struct {
+    files: []const CompileFile,
+    imports: []const CompileImport,
+    script: u1 = 0,
+};
+
+/// CompileScriptTask compiles one script against `expected` (a posted AnyType
+/// descriptor), resolving imports from `imports`, and returns the compiled
+/// Lazy AnyValue.
+pub const CompileScriptTask = struct {
+    script: []const u8,
+    expected: myc.AnyType,
+    imports: []const CompileImport,
+};
+
+/// makeTask builds the sys.Task for a spore op: the op name marshalled as a
+/// String and the input marshalled as its task AnyValue, both into `wo`. It is
+/// the one place op tasks are constructed, so a task's identity (its cache
+/// key) is defined identically for callers and tests.
+pub fn makeTask(io: std.Io, wo: stores.WO, op: []const u8, comptime T: type, input: T) !sys.Task {
+    return .{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, op),
+        .input = try exec_root.task_marshaller.makeAnyValue(T, io, wo, input),
+    };
+}
+
 pub const OP_BUILD = "spore.build";
 pub const OP_RUN = "spore.run";
 pub const OP_BUILD_TEST = "spore.build_test";
 pub const OP_RUN_TESTS = "spore.run_tests";
 pub const OP_RUN_ALL_TESTS = "spore.run_all_tests";
+pub const OP_COMPILE = "spore.compile";
+pub const OP_COMPILE_SCRIPT = "spore.compile_script";
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
@@ -75,6 +121,8 @@ pub const Executor = struct {
         OP_BUILD_TEST,
         OP_RUN_TESTS,
         OP_RUN_ALL_TESTS,
+        OP_COMPILE,
+        OP_COMPILE_SCRIPT,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -96,6 +144,8 @@ pub const Executor = struct {
                 .{ "build_test", OP_BUILD_TEST, BuildTestTask },
                 .{ "run_tests", OP_RUN_TESTS, RunTestsTask },
                 .{ "run_all_tests", OP_RUN_ALL_TESTS, RunAllTestsTask },
+                .{ "compile", OP_COMPILE, CompileTask },
+                .{ "compile_script", OP_COMPILE_SCRIPT, CompileScriptTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -109,6 +159,8 @@ pub const Executor = struct {
             .build_test => |t| buildTestOp(jc, alloc, t),
             .run_tests => |t| runTestsOp(jc, alloc, t),
             .run_all_tests => |t| runAllTestsOp(jc, alloc, t),
+            .compile => |t| compileOp(jc, alloc, t),
+            .compile_script => |t| compileScriptOp(jc, alloc, t),
         };
     }
 };
@@ -251,7 +303,12 @@ fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Sour
     // sanity check that the path resolved.
     if (entrypoint == null) entrypoint = srcs[srcs_input.len];
 
-    var builder = try spore.Builder.init(alloc, srcs);
+    // Drive the build graph through JobCompilation: each package is compiled
+    // by a `spore.compile` child job, so it is cached (task-keyed) and shared
+    // across every build in the System. A module is recompiled only when its
+    // own files or one of its dependencies' compiled modules change.
+    var jobc = job_compilation.JobCompilation.init(jc);
+    var builder = try spore.Builder.initWithCompilation(alloc, srcs, jobc.compilation());
     defer builder.deinit();
     const mod = if (include_tests)
         try builder.build_test(io, ro, jc.store.wo(), path, diags)
@@ -336,6 +393,56 @@ fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTestTask) !sys
         return err;
     };
     return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) };
+}
+
+// compileOp compiles one package's files against its already-compiled imports
+// using the in-process LocalCompilation. The spore Builder owns the graph, so
+// this op does not recurse; it is the job-backed half of the spore Compilation
+// service.
+fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result {
+    const io = jc.io;
+    const wo = jc.store.wo();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+
+    const files = try alloc.alloc(spore.File, t.files.len);
+    for (t.files, 0..) |f, i| files[i] = .{ .name = f.name, .contents = f.contents };
+    const entries = try alloc.alloc(spore.Compilation.ImportTable.Entry, t.imports.len);
+    for (t.imports, 0..) |im, i| entries[i] = .{ .raw_path = im.raw_path, .module = im.module };
+
+    var lc = spore.LocalCompilation.init(alloc);
+    const c = lc.compilation();
+    const mode: spore.Compilation.Mode = if (t.script == 1) .script else .module;
+    const mod = c.compile(io, alloc, jc.store.ro(), wo, files, .{ .entries = entries }, mode, &diags) catch |err| {
+        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
+        return err;
+    };
+    if (diags.count() > 0) return .{ .err = try appFailure(jc, error.CompileFailed, &diags) };
+    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, mod) };
+}
+
+// compileScriptOp compiles one script against a posted expected type,
+// resolving imports from the task, and returns the compiled Lazy AnyValue.
+fn compileScriptOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileScriptTask) !sys.Result {
+    const io = jc.io;
+    const wo = jc.store.wo();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+
+    const entries = try alloc.alloc(spore.Compilation.ImportTable.Entry, t.imports.len);
+    for (t.imports, 0..) |im, i| entries[i] = .{ .raw_path = im.raw_path, .module = im.module };
+
+    var lc = spore.LocalCompilation.init(alloc);
+    const c = lc.compilation();
+    const file = spore.File{ .name = "", .contents = t.script };
+    const av = c.compileScript(io, alloc, jc.store.ro(), wo, file, t.expected, .{ .entries = entries }, &diags) catch |err| {
+        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
+        return err;
+    };
+    if (diags.count() > 0) return .{ .err = try appFailure(jc, error.CompileFailed, &diags) };
+    return .{ .ok = av };
 }
 
 /// TestSpawner is the per-test concurrency hook passed to
@@ -1025,6 +1132,58 @@ test "spore.build returns a marshalled Module" {
     _ = try mod.main(std.testing.io, std.testing.allocator, rw.ro());
 }
 
+test "spore.build compiles a module through a cached spore.compile job" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var w = wantfs.Writer.init(alloc, rw.wo());
+    defer w.deinit();
+    try w.startFile(io, "app", 0o040000);
+    try w.putFile(io, "app/app.sp", 0o100644, "d = (#import \"dep\")\n.use = d.sentinel\n");
+    try w.startFile(io, "dep", 0o040000);
+    try w.putFile(io, "dep/dep.sp", 0o100644, ".real = 1\n");
+    const root = try w.flush(io);
+
+    // Compile a sentinel "dep" module (exporting `.sentinel`, not `.real`) and
+    // seed it as dep's spore.compile result. app imports `dep.sentinel`, so the
+    // build succeeds only if the Builder takes dep from the per-module cache
+    // instead of recompiling it from dep.sp.
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+    var lc = spore.LocalCompilation.init(alloc);
+    const sentinel_files = [_]spore.File{.{ .name = "dep.sp", .contents = ".sentinel = 1\n" }};
+    const sentinel_mod = try lc.compilation().compile(io, alloc, rw.ro(), rw.wo(), sentinel_files[0..], .{ .entries = &.{} }, .module, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const dep_files = [_]CompileFile{.{ .name = "dep.sp", .contents = ".real = 1\n" }};
+    const dep_task = try makeTask(io, rw.wo(), OP_COMPILE, CompileTask, CompileTask{
+        .files = dep_files[0..],
+        .imports = &.{},
+        .script = 0,
+    });
+    const sentinel_av = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, rw.wo(), sentinel_mod);
+    try system.execs.cache.put(io, dep_task, sys.FQJobID{ .created_at = 1, .random = 2 }, sentinel_av);
+
+    const task = BuildTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app" };
+    const spawned = try spawnBuild(io, &system, rw.ro(), rw.wo(), task);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const mod = try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, rw.ro(), got);
+    // app compiled against the cached sentinel, so `.use` resolved and app
+    // carries its single export.
+    try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
+}
+
 const runSnippet = struct {
     fn run(tmp: std.testing.TmpDir, source: []const u8, comptime T: type, expected: T) !void {
         var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
@@ -1119,19 +1278,6 @@ test "spore.run reads a regular input parameter" {
     try runSnippet.run(tmp, ".id = \\(a: B8) B8 {a}\n.f = \\() AnyValue {(#anyValue (id 5))}\nf\n", u8, @as(u8, 5));
 }
 
-// failingImport is a ModuleImporter that rejects every import: the tests
-// using it compile single-file programs with no imports, so an import
-// reaching the importer is a bug.
-fn failingImport(data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!spore.Module {
-    _ = data;
-    _ = io;
-    _ = wo;
-    _ = pkgpath;
-    return error.UnexpectedImport;
-}
-
-const failing_importer = spore.ModuleImporter{ .data = undefined, .func = failingImport };
-
 test "mvm.apply runs a proc synced from a foreign store" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1151,7 +1297,9 @@ test "mvm.apply runs a proc synced from a foreign store" {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    var compiler = spore.Compiler.init(alloc, spore.preamble, failing_importer);
+    var no_imports = spore.ImportMap.init(alloc);
+    defer no_imports.deinit();
+    var compiler = spore.Compiler.init(alloc, spore.preamble, no_imports);
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = ".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n" }};
     const mod = try compiler.compile(std.testing.io, src.wo(), src.ro(), files[0..], &diags);

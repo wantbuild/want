@@ -41,21 +41,21 @@ pub const SingleFlight = struct {
     mutex: std.Io.Mutex = .init,
     inflight: std.HashMapUnmanaged(sys.Task, *Call, KeyContext, 80) = .{},
 
-    /// KeyContext hashes and compares Tasks by their raw bytes, the same
-    /// identity the persistent Cache uses (`std.mem.asBytes(&task)` is its
-    /// LMDB key), so single-flight and caching agree on what "the same Task"
-    /// means. Task is a packed struct of stationary fields, so the byte image
-    /// is a faithful key.
+    /// KeyContext hashes and compares Tasks by `myc.asBytes`, the same
+    /// canonical image the persistent Cache uses as its LMDB key, so
+    /// single-flight and caching agree on what "the same Task" means. That
+    /// image excludes the trailing padding `@sizeOf(Task)` carries, so two
+    /// independently built identical Tasks key the same.
     const KeyContext = struct {
         pub fn hash(_: KeyContext, key: sys.Task) u64 {
             var k = key;
-            return std.hash.Wyhash.hash(0, std.mem.asBytes(&k));
+            return std.hash.Wyhash.hash(0, myc.asBytes(sys.Task, &k));
         }
 
         pub fn eql(_: KeyContext, a: sys.Task, b: sys.Task) bool {
             var aa = a;
             var bb = b;
-            return std.mem.eql(u8, std.mem.asBytes(&aa), std.mem.asBytes(&bb));
+            return std.mem.eql(u8, myc.asBytes(sys.Task, &aa), myc.asBytes(sys.Task, &bb));
         }
     };
 

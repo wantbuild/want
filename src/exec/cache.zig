@@ -34,7 +34,8 @@ pub const Cache = struct {
 
     // get returns the cached entry for `task`, or null if absent.
     pub fn get(self: *Cache, io: std.Io, task: sys.Task) !?Entry {
-        const key = std.mem.asBytes(&task);
+        var t = task;
+        const key = myc.asBytes(sys.Task, &t);
         const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
         defer txn.abort();
         const value = (try txn.get(key)) orelse return null;
@@ -47,7 +48,8 @@ pub const Cache = struct {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
 
-        const key = std.mem.asBytes(&task);
+        var t = task;
+        const key = myc.asBytes(sys.Task, &t);
         var value_buf: [@sizeOf(zigcelium.typeOfMarshal(Entry))]u8 = undefined;
         const value = try serialize(io, .{ .fqid = fqid, .result = result }, &value_buf);
 

@@ -48,12 +48,11 @@ pub const File = struct {
 
 pub const FileSlice = []const File;
 
-pub const ModuleImportFn = *const fn (data: *anyopaque, io: std.Io, wo: stores.WO, pkgpath: []const u8) anyerror!Module;
-
-pub const ModuleImporter = struct {
-    data: *anyopaque,
-    func: ModuleImportFn,
-};
+/// ImportMap is the string-keyed map of already-compiled modules a compile
+/// resolves its imports against. Keys are package paths exactly as spelled in
+/// the importing source; the Builder populates it (using scanImports to find
+/// the required keys), and a missing entry is error.ImportNotFound.
+pub const ImportMap = std.StringHashMap(Module);
 
 /// Tests are exported in the module namespace as `test/<description>`: each
 /// `(test ...)` directive registers its Proc under that name, so a runner
@@ -147,7 +146,10 @@ pub const Compiler = struct {
     allocator: std.mem.Allocator,
     parser: Parser,
     preamble: []const u8,
-    import_source: ModuleImporter,
+    /// imports maps raw import paths to the modules already compiled for them.
+    /// The map (and its backing storage) is owned by the caller and must
+    /// outlive the Compiler.
+    imports: ImportMap,
     /// ro is the current compilation's read side of the store; Gen uses it
     /// to size craft exemplars. Set at the start of compile/compileSnippet.
     ro: stores.RO = undefined,
@@ -156,12 +158,12 @@ pub const Compiler = struct {
     /// (e.g. an imported module) is analyzed only once.
     analyzer: myc.Analyzer,
 
-    pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, import_source: ModuleImporter) Self {
+    pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, imports: ImportMap) Self {
         return .{
             .allocator = allocator,
             .parser = Parser.init(std.heap.ArenaAllocator.init(allocator)),
             .preamble = preamble_text,
-            .import_source = import_source,
+            .imports = imports,
             .analyzer = myc.Analyzer.init(allocator),
         };
     }
@@ -495,8 +497,9 @@ pub const Compiler = struct {
         // The label is always a regular Symbol by grammar: assignments are
         // only formed when a Symbol is followed by `=`.
         if (scope.hasModule(sym) or ast_index.contains(sym)) return error.DuplicateSymbol;
+        _ = wo;
         const pkgpath = try importPath(children);
-        const mod = try (self.import_source.func)(self.import_source.data, io, wo, pkgpath);
+        const mod = self.imports.get(pkgpath) orelse return error.ImportNotFound;
         try scope.addModule(sym);
         try self.dumpModule(io, ro, scope, sym, mod);
     }
@@ -593,6 +596,15 @@ pub const Compiler = struct {
     /// statement); Newline and Comment nodes are layout. Diagnostics are
     /// recorded in `diags`; a failed script returns error.CompileFailed.
     pub fn compileScript(self: *Self, comptime T: type, io: std.Io, wo: stores.WO, ro: stores.RO, file: File, diags: *Diagnostics) !myc.AnyValue {
+        const expected_at = try zmyc.deriveAnyType(codegen.scriptMarshaledType(T), io, wo);
+        return self.compileScriptAt(io, wo, ro, file, expected_at, diags);
+    }
+
+    /// compileScriptAt is compileScript with the expected result type given as
+    /// an already-posted `myc.AnyType` descriptor rather than a comptime Zig
+    /// type. It is the type-erased entry point a Compilation service calls;
+    /// the caller derives `expected_at` from the `T` it will unmarshal.
+    pub fn compileScriptAt(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, file: File, expected_at: myc.AnyType, diags: *Diagnostics) !myc.AnyValue {
         self.ro = ro;
         if (std.mem.indexOfScalar(u8, file.name, '/') != null) {
             return error.NestedFileName;
@@ -695,7 +707,7 @@ pub const Compiler = struct {
             },
         };
 
-        const lazy_av = codegen.compileScriptProgram(T, ro, &zctx, io, wo, self.allocator, diags, prog_body.items, ast.beg, ast.end, &values_index, &builtins, &scope, &macro_index, &ast_index, &self.analyzer) catch |e| {
+        const lazy_av = codegen.compileScriptProgramAt(ro, &zctx, io, wo, self.allocator, diags, prog_body.items, ast.beg, ast.end, &values_index, &builtins, &scope, &macro_index, &ast_index, expected_at, &self.analyzer) catch |e| {
             // A body whose statements all failed to compile (or which holds
             // neither exports usable as a struct value nor a final
             // expression) is the old "no trailing expression" failure.
