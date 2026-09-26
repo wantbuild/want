@@ -52,7 +52,7 @@ script = \() String {
         .wd      = "/"
         .network = []
         .mounts  = [
-            (linux.mount "/" (linux.snapshot proot)),
+            (linux.mount "/" (linux.overlay (linux.snapshot proot) (linux.tmpfs 10000000))),
             (linux.mount "/images/debian" (linux.snapshot dimg)),
             (linux.mount "/out" (linux.output)),
             (linux.mount "/proc" (linux.procfs)),

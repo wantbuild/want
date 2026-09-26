@@ -27,7 +27,7 @@ sys    = (#import "want:sys")
         .wd      = "/"
         .network = []
         .mounts  = [
-            (linux.mount "/" (linux.snapshot rootfs)),
+            (linux.mount "/" (linux.overlay (linux.snapshot rootfs) (linux.tmpfs 10000000))),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/sys" (linux.sysfs)),
             (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),

@@ -126,8 +126,9 @@ pub const Executor = struct {
         var fds: std.ArrayList(spawn_mod.FDConfig) = .empty;
         defer fds.deinit(alloc);
 
-        // Cached snapshot base dirs opened for overlay mounting; kept open for
-        // the container run so the shim's inherited fd stays valid.
+        // Overlay layer dirs (cached snapshot lowers, drive uppers, ...) opened
+        // for overlay mounting; kept open for the container run so the shim's
+        // inherited fds stay valid.
         var overlay_dirs: std.ArrayList(std.Io.Dir) = .empty;
         defer {
             for (overlay_dirs.items) |*d| d.close(io);
@@ -165,9 +166,28 @@ pub const Executor = struct {
                     break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
                 },
                 .snapshot => |root| blk: {
+                    // A snapshot is read-only: bind its cached materialization
+                    // read-only. Callers that need to write into it compose an
+                    // overlay over the snapshot (see .overlay), so additions
+                    // land on an explicit upper rather than a hidden tmpfs.
                     const dir = try snapshotCacheDir(io, alloc, self.state_dir, ro, root);
-                    try overlay_dirs.append(alloc, dir);
-                    break :blk .{ .dst = m.dst, .src = .{ .overlay = @intCast(dir.handle) } };
+                    const abs_path = try realDirPath(io, alloc, dir);
+                    dir.close(io);
+                    break :blk .{ .dst = m.dst, .src = .{ .host_ro = abs_path } };
+                },
+                .overlay => |ov| blk: {
+                    // The layers are recursive mount sources carried as
+                    // AnyValues; decode each and resolve it by role to a lower
+                    // directory and a writable upper. Directories stay open for
+                    // the run so their inherited fds outlive the spawn.
+                    const rlayer = try exec_root.task_marshaller.unwrapAnyValue(CSpawnTask.Mount.Src, io, alloc, ro, ov.rlayer);
+                    const wlayer = try exec_root.task_marshaller.unwrapAnyValue(CSpawnTask.Mount.Src, io, alloc, ro, ov.wlayer);
+                    const lower = try resolveLowerLayer(io, alloc, self.state_dir, jc, ro, rlayer, &overlay_dirs);
+                    const upper = try resolveUpperLayer(io, alloc, jc, wlayer, &overlay_dirs, &drive_count);
+                    break :blk .{ .dst = m.dst, .src = .{ .overlay = .{
+                        .lower = @intCast(lower.handle),
+                        .upper = upper,
+                    } } };
                 },
                 .output => blk: {
                     const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-out", sync_out_count);
@@ -555,6 +575,77 @@ fn createStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, s
     return job_dir.openDir(io, path, .{ .iterate = true });
 }
 
+// resolveLowerLayer turns a mount source used as an overlay's read-only lower
+// into an open host directory. A snapshot resolves through its cached
+// materialization (reused across runs); a port opens the host directory it
+// names. The returned directory is appended to `keep` so its fd stays open
+// until the container has been spawned and the shim has mounted the overlay.
+// A `drive` is rejected: an overlay's lower is read-only, so a fresh writable
+// scratch dir there would only be wasted.
+fn resolveLowerLayer(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    state_dir: std.Io.Dir,
+    jc: *sys.JobCtx,
+    ro: stores.RO,
+    src: CSpawnTask.Mount.Src,
+    keep: *std.ArrayList(std.Io.Dir),
+) !std.Io.Dir {
+    switch (src) {
+        .snapshot => |root| {
+            const dir = try snapshotCacheDir(io, alloc, state_dir, ro, root);
+            try keep.append(alloc, dir);
+            return dir;
+        },
+        .port => |p| {
+            const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+            const path = switch (port) {
+                .host_ro => |path| path,
+                .host_rw => |path| path,
+                else => return error.UnsupportedOverlayLower,
+            };
+            const dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+            try keep.append(alloc, dir);
+            return dir;
+        },
+        else => return error.UnsupportedOverlayLower,
+    }
+}
+
+// resolveUpperLayer turns a mount source used as an overlay's writable upper
+// into the shim's upper spec: a drive (or a host_rw port) becomes a host
+// directory kept open for the run; a tmpfs becomes a bounded tmpfs the shim
+// mounts at the destination. A snapshot is rejected: snapshots are read-only.
+fn resolveUpperLayer(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    jc: *sys.JobCtx,
+    src: CSpawnTask.Mount.Src,
+    keep: *std.ArrayList(std.Io.Dir),
+    drive_count: *u32,
+) !config.OverlayUpper {
+    switch (src) {
+        .drive => {
+            const dir = try createDriveDir(io, jc.job.dir, drive_count.*);
+            drive_count.* += 1;
+            try keep.append(alloc, dir);
+            return .{ .dir = @intCast(dir.handle) };
+        },
+        .tmpfs => |max_size| return .{ .tmpfs = max_size },
+        .port => |p| {
+            const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+            const path = switch (port) {
+                .host_rw => |path| path,
+                else => return error.UnsupportedOverlayUpper,
+            };
+            const dir = try std.Io.Dir.openDirAbsolute(io, path, .{});
+            try keep.append(alloc, dir);
+            return .{ .dir = @intCast(dir.handle) };
+        },
+        else => return error.UnsupportedOverlayUpper,
+    }
+}
+
 // createDriveDir allocates a fresh empty `drive-<n>` directory under the job
 // dir and returns it opened for iteration. Drives are numbered so a task may
 // declare more than one; the cleanup defer removes each `drive-<n>`.
@@ -788,6 +879,19 @@ pub const CSpawnTask = struct {
             /// contents never occupy RAM, so jobs that need scratch space
             /// should use a drive rather than a large root tmpfs.
             drive: u64,
+            /// overlay mounts an overlayfs: `rlayer` is the read-only lower
+            /// layer and `wlayer` is the writable upper, both themselves mount
+            /// sources (e.g. a snapshot lower with a drive upper). The layers
+            /// are carried as AnyValues so the source is recursive without a
+            /// recursive Zig type; the executor decodes each into a Src.
+            overlay: Overlay,
+        };
+
+        /// Overlay is the payload of an `.overlay` mount: the read-only and
+        /// writable layers, each the marshalled `Src` of the recursive mount.
+        pub const Overlay = struct {
+            rlayer: myc.AnyValue,
+            wlayer: myc.AnyValue,
         };
 
         dst: []const u8,

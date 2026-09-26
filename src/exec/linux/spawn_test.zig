@@ -264,7 +264,7 @@ test "spawn overlay mount serves a read-only lower and isolates writes" {
         var argv = [_][]const u8{ "payload", "cat", "/ov/src.txt", "/rw/copied.txt" };
         const mounts = [_]linux_cfg.MountConfig{
             .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
-            .{ .dst = "/ov", .src = .{ .overlay = @intCast(lower.dir.handle) } },
+            .{ .dst = "/ov", .src = .{ .overlay = .{ .lower = @intCast(lower.dir.handle), .upper = .{ .tmpfs = 10 * 1024 * 1024 } } } },
         };
         const cfg = spawn_mod.SpawnConfig{
             .main = .{ .memfd = payload_binary },
@@ -293,7 +293,7 @@ test "spawn overlay mount serves a read-only lower and isolates writes" {
     {
         var argv = [_][]const u8{ "payload", "/ov/new.txt" };
         const mounts = [_]linux_cfg.MountConfig{
-            .{ .dst = "/ov", .src = .{ .overlay = @intCast(lower.dir.handle) } },
+            .{ .dst = "/ov", .src = .{ .overlay = .{ .lower = @intCast(lower.dir.handle), .upper = .{ .tmpfs = 10 * 1024 * 1024 } } } },
         };
         const cfg = spawn_mod.SpawnConfig{
             .main = .{ .memfd = payload_binary },

@@ -79,7 +79,7 @@ checkExit = \(code: B8) Unit {
         .env     = ["PATH=/bin:/usr/bin", "HOME=/tmp", (#concat "BOOK_TOML=" book_toml), (#concat "BOOK_SUMMARY=" summary)]
         .wd      = "/"
         .mounts  = [
-            (linux.mount "/" (linux.snapshot rootfs)),
+            (linux.mount "/" (linux.overlay (linux.snapshot rootfs) (linux.tmpfs 10000000))),
             (linux.mount "/opt/mdbook" (linux.snapshot toolfs)),
             (linux.mount "/src" (linux.snapshot src)),
             (linux.mount "/output" (linux.output)),

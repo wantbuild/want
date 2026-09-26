@@ -86,8 +86,10 @@ The Linux container executor (`stdlib/linux`).
 - `initMemfd fs`: run an executable from a flat single-file FS (copied into an
   anonymous memfd).
 - `initPath p`: run the executable already at path `p` inside the container.
-- Mount sources: `snapshot fs`, `output`, `emptyDir`, `tmpfs n`, `devNull`,
-  `procfs`, `sysfs`, `cgroup2fs`, `devpts`.
+- Mount sources: `snapshot fs` (read-only), `output`, `emptyDir`, `tmpfs n`,
+  `drive n`, `overlay rlayer wlayer` (lower may be a `snapshot`/`drive`; upper
+  must be a writable `drive`/`tmpfs`), `devNull`, `procfs`, `sysfs`,
+  `cgroup2fs`, `devpts`.
 - `mount dst src -> Mount`: pin a source at a container path.
 - `net name backend`, `loopback`, `private`, `internet cap`: network interfaces.
 - stdio: `stdinNull`, `stdin ctx`, `stdout ctx`, `stderr ctx`, `outputLog`,

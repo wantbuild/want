@@ -69,7 +69,9 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
         ]
         .wd      = "/src"
         .mounts  = [
-            (linux.mount "/" (linux.snapshot deb)),
+            // The root is writable: the snapshot is the read-only lower and a
+            // small tmpfs upper takes the container's rootfs writes.
+            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
             (linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
             (linux.mount "/zig" (linux.snapshot tool)),
             (linux.mount "/src" (linux.snapshot src)),
@@ -124,12 +126,19 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 ///
 /// The container root is the pinned Debian base: steps like `test` link and
 /// run executables against a libc userland, which the bare Zig distribution
-/// does not provide. The pinned Zig distribution is mounted at /zig, the source
-/// at /src, the fetched package directory `pkgfs` (see pkg) at /src/zig-pkg
-/// (the value ZIG_LOCAL_PKG_DIR names), and /out is an output-capture mount.
-/// /tmp holds the caches. The container has no network, so build steps may only
-/// use dependencies already in `pkgfs` or the source tree. stdout/stderr stream
-/// to the job log.
+/// does not provide. The pinned Zig distribution is mounted at /zig, the
+/// fetched package directory `pkgfs` (see pkg) at /src/zig-pkg (the value
+/// ZIG_LOCAL_PKG_DIR names), and /out is an output-capture mount. /tmp (HOME
+/// and the caches) is a drive.
+///
+/// The source at /src is an overlay: the cached snapshot is the read-only
+/// lower layer and a 1 GB drive is the writable upper. `zig build` writes its
+/// generated embedded payloads (via addCopyFileToSource) and its .zig-cache
+/// back into the tree; those additions land on the drive, so the snapshot
+/// stays read-only, the source's materialization cache is reused across runs,
+/// and the small root tmpfs is never involved. The container has no network, so
+/// build steps may only use dependencies already in `pkgfs` or the source
+/// tree. stdout/stderr stream to the job log.
 .buildArgs = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS, args: (#List String)) linux.CSpawnResult {
     deb  = (debian.rootfs jc)
     dist = (latest jc)
@@ -152,10 +161,17 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
         ]
         .wd      = "/src"
         .mounts  = [
-            (linux.mount "/" (linux.snapshot deb)),
+            // The root is writable: the snapshot is the read-only lower and a
+            // small tmpfs upper takes the container's rootfs writes.
+            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
             (linux.mount "/git" (linux.snapshot gitt)),
             (linux.mount "/zig" (linux.snapshot tool)),
-            (linux.mount "/src" (linux.snapshot src)),
+            // The source is an overlay: the cached snapshot is the read-only
+            // lower, and a 1 GB drive is the writable upper. `zig build` writes
+            // its generated embedded payloads and .zig-cache back into the
+            // tree; those additions land on the drive, so the snapshot stays
+            // untouched and the small root tmpfs is not involved.
+            (linux.mount "/src" (linux.overlay (linux.snapshot src) (linux.drive 1073741824))),
             (linux.mount "/src/zig-pkg" (linux.snapshot pkgfs)),
             (linux.mount "/out" (linux.output)),
             // The build cache (/tmp) is on a drive: a host-disk-backed scratch
@@ -227,7 +243,7 @@ zigFailed = \(av: AnyValue) Unit {
         .env     = ["PATH=/usr/bin", "HOME=/root"]
         .wd      = "/"
         .mounts  = [
-            (linux.mount "/" (linux.snapshot tool)),
+            (linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.tmpfs 10000000))),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),
             (linux.mount "/tmp" (linux.emptyDir)),
@@ -275,7 +291,9 @@ StdIO = (#Port Unit Unit)
         ]
         .wd      = "/workspace"
         .mounts  = [
-            (linux.mount "/" (linux.snapshot deb)),
+            // The root is writable: the snapshot is the read-only lower and a
+            // small tmpfs upper takes the container's rootfs writes.
+            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
             (linux.mount "/zig" (linux.snapshot tool)),
             (linux.mountPort "/workspace" (sys.ctxPort ctx "cwd")),
             (linux.mount "/proc" (linux.procfs)),

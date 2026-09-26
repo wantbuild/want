@@ -135,12 +135,23 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
                 // and closed, so closeExtraFds does not reap it.
                 try shim_fds.append(alloc, shim_fd);
             },
-            .overlay => |ofd| {
-                const shim_fd = try shimFdFor(&relocated, @intCast(ofd), main_fd);
-                try mounts.append(alloc, .{ .dst = mc.dst, .src = .{ .overlay = @intCast(shim_fd) } });
-                // Keep the lower directory open until the shim has mounted the
-                // overlay; the shim closes it immediately after the mount.
-                try shim_fds.append(alloc, shim_fd);
+            .overlay => |oc| {
+                const lower = try shimFdFor(&relocated, @intCast(oc.lower), main_fd);
+                try shim_fds.append(alloc, lower);
+                const upper: config.OverlayUpper = switch (oc.upper) {
+                    .tmpfs => |n| .{ .tmpfs = n },
+                    .dir => |fd| blk: {
+                        const u = try shimFdFor(&relocated, @intCast(fd), main_fd);
+                        try shim_fds.append(alloc, u);
+                        break :blk .{ .dir = @intCast(u) };
+                    },
+                };
+                try mounts.append(alloc, .{ .dst = mc.dst, .src = .{ .overlay = .{
+                    .lower = @intCast(lower),
+                    .upper = upper,
+                } } });
+                // Keep the layer directories open until the shim has mounted
+                // the overlay; the shim closes them immediately after.
             },
             else => try mounts.append(alloc, mc),
         }

@@ -310,7 +310,7 @@ Key `linux` helpers:
 | `linux.initMemfd fs` | Run an executable supplied as a flat single-file FS (memfd). |
 | `linux.initPath "/path"` | Run an executable already in the container root (needed by self-reexecing payloads like zig). |
 | `linux.mount dst src`, `linux.mountPort dst port` | Mount an FS or host port at a container path. |
-| `linux.snapshot fs`, `linux.output`, `linux.emptyDir`, `linux.tmpfs n`, `linux.devNull`, `linux.procfs`, `linux.sysfs`, `linux.cgroup2fs`, `linux.devpts` | Mount sources. |
+| `linux.snapshot fs` (read-only), `linux.output`, `linux.emptyDir`, `linux.tmpfs n`, `linux.drive n`, `linux.overlay rlayer wlayer`, `linux.devNull`, `linux.procfs`, `linux.sysfs`, `linux.cgroup2fs`, `linux.devpts` | Mount sources. |
 | `linux.stdin ctx`, `.stdout ctx`, `.stderr ctx`, `linux.stdinNull` | Stdio wiring. |
 | `linux.outputLog` | Capture a stream into the job log. |
 | `linux.net name backend`, `linux.loopback`, `linux.private`, `linux.internet cap`, `linux.netLogged sink` | Network interfaces. |

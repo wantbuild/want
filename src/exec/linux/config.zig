@@ -24,13 +24,31 @@ pub const MountConfig = struct {
         /// tmpfs. The referenced fd names an inherited fd presented to the
         /// shim by the spawning process.
         seeded: ShimFD,
-        /// overlay mounts an overlayfs at dst whose lower (read-only) layer is
-        /// the directory at the referenced (inherited) ShimFD. The shim owns a
-        /// writable upper/work pair so the container never modifies the base
-        /// directory, which stays read-only. The fd names an inherited fd
-        /// presented to the shim by the spawning process.
-        overlay: ShimFD,
+        /// overlay mounts an overlayfs at dst. `lower` (an inherited ShimFD)
+        /// is the read-only base directory and `upper` names the writable
+        /// layer. The lower base stays read-only; the shim owns the upper/work
+        /// pair, either on a bounded tmpfs or on the caller's host directory
+        /// (e.g. a drive).
+        overlay: OverlayConfig,
     },
+};
+
+/// OverlayConfig is the payload of an overlay mount: the read-only lower
+/// directory, named by an inherited ShimFD, plus the writable upper.
+pub const OverlayConfig = struct {
+    lower: ShimFD,
+    upper: OverlayUpper,
+};
+
+/// OverlayUpper is where an overlay's additions go.
+pub const OverlayUpper = union(enum) {
+    /// tmpfs is a fresh tmpfs of this many bytes, mounted at the overlay's
+    /// destination (the root tmpfs when the destination is "/"). TMPFS IS RAM,
+    /// so this is for genuinely small scratch; use dir for real scratch.
+    tmpfs: u32,
+    /// dir is a host directory, named by an inherited ShimFD, that holds the
+    /// overlay's upper/work pair (e.g. a drive).
+    dir: ShimFD,
 };
 
 pub const TmpFSConfig = struct {

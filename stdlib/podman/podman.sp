@@ -86,7 +86,7 @@ runScript = \() String {
         .wd      = "/"
         .network = []
         .mounts  = [
-            (linux.mount "/" (linux.snapshot tool)),
+            (linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.tmpfs 10000000))),
             (linux.mount "/context" (linux.snapshot spec.context)),
             (linux.mount "/images/base" (linux.snapshot spec.base.image)),
             (linux.mount "/out" (linux.output)),
@@ -133,7 +133,7 @@ runScript = \() String {
         .wd      = "/"
         .network = []
         .mounts  = [
-            (linux.mount "/" (linux.snapshot tool)),
+            (linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.tmpfs 10000000))),
             (linux.mount "/images/base" (linux.snapshot spec.image.image)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/sys" (linux.sysfs)),

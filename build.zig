@@ -760,9 +760,9 @@ pub fn build(b: *std.Build) void {
     // target and `-Doptimize=ReleaseFast`) and republishes the result under the
     // platform name `want_<os>_<arch>`. Keeping the installed name stable means
     // the release target list and its naming live entirely in `build/execs.want`.
-    const exe_step = b.step("exe", "Install the static want CLI for the requested target");
+    const binaries_step = b.step("binaries", "Install the static want CLI for the requested target");
     const install_bin = b.addInstallFile(exe.getEmittedBin(), "want");
-    exe_step.dependOn(&install_bin.step);
+    binaries_step.dependOn(&install_bin.step);
 }
 
 /// wantTestFilterGuard panics at configure time if any `test "..."` declared in

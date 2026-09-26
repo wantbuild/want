@@ -2,10 +2,18 @@ build = (#import "build")
 ns    = (#import "core:ns")
 sys   = (#import "sys")
 
+/// Overlay is the payload of an overlay mount: the read-only lower layer and
+/// the writable upper layer, each itself a mount source. They are carried as
+/// AnyValues so MountSrc can nest without a recursive type.
+.Overlay = (#Struct {
+    .rlayer = AnyValue
+    .wlayer = AnyValue
+})
+
 /// MountSrc is the tagged union of mount sources, matching CSpawnTask's
 /// Mount.Src: a snapshot of an existing FS, a writable output capture, a fresh
-/// empty_dir/procfs/sysfs/cgroup2fs/devpts, a tmpfs, or a host-disk-backed
-/// drive.
+/// empty_dir/procfs/sysfs/cgroup2fs/devpts, a tmpfs, a host-disk-backed drive,
+/// or an overlay of two other mount sources.
 .MountSrc = (#TaggedUnion {
     .snapshot  = build.FS
     .output    = Unit
@@ -19,6 +27,7 @@ sys   = (#import "sys")
     .devnull   = Unit
     .devnodes  = Unit
     .drive     = B64
+    .overlay   = Overlay
 })
 
 /// Mount pins a container path to a source. It is a Struct (as is every
@@ -137,7 +146,10 @@ sys   = (#import "sys")
     .output    = OutputRoot
 })
 
-/// snapshot mounts an existing FS, materialized into the container.
+/// snapshot mounts an existing FS read-only, materialized into the container.
+/// The materialization is cached by content, so constant snapshots are reused
+/// across runs. To let a container write additions into a snapshot, compose an
+/// overlay over it: `(linux.overlay (linux.snapshot base) upper)`.
 .snapshot = \(root: build.FS) MountSrc {
     {.snapshot = root}
 }
@@ -166,6 +178,17 @@ sys   = (#import "sys")
 /// here. A task may declare more than one drive; they are numbered in order.
 .drive = \(size: B64) MountSrc {
     {.drive = size}
+}
+
+/// overlay mounts an overlayfs with `rlayer` as its read-only lower layer and
+/// `wlayer` as its writable upper. It keeps the lower's snapshot caching while
+/// sending additions to `wlayer`, which must be writable: a `drive` (host disk,
+/// e.g. `(linux.drive 1073741824)`) or a `tmpfs` (small scratch). For example
+/// `(linux.mount "/src" (linux.overlay (linux.snapshot src) (linux.drive 1073741824)))`.
+/// `snapshot` may not be used as the upper, and `tmpfs` may not be used as the
+/// lower.
+.overlay = \(rlayer: MountSrc, wlayer: MountSrc) MountSrc {
+    {.overlay = {.rlayer = (#anyValue rlayer) .wlayer = (#anyValue wlayer)}}
 }
 
 /// devNull binds the executor's /dev/null onto the container path: a null

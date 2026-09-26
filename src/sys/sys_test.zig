@@ -692,6 +692,93 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     try std.testing.expectError(error.FileNotFound, job.dir.openDir(io, "drive-1", .{}));
 }
 
+test "linux.cspawn overlay mount round-trips through the marshaller" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+    const wo = mem.wo();
+
+    // The layers are recursive mount sources carried as AnyValues; the round
+    // trip proves the descriptor nesting composes and each layer decodes back.
+    const Src = linux.CSpawnTask.Mount.Src;
+    const rlayer = try exec_root.task_marshaller.makeAnyValue(Src, io, wo, Src{ .drive = 1 });
+    const wlayer = try exec_root.task_marshaller.makeAnyValue(Src, io, wo, Src{ .drive = 2 });
+    const src = Src{ .overlay = .{ .rlayer = rlayer, .wlayer = wlayer } };
+
+    const av = try exec_root.task_marshaller.makeAnyValue(Src, io, wo, src);
+    const back = try exec_root.task_marshaller.unwrapAnyValue(Src, io, alloc, mem.ro(), av);
+    try std.testing.expect(back == .overlay);
+    const r = try exec_root.task_marshaller.unwrapAnyValue(Src, io, alloc, mem.ro(), back.overlay.rlayer);
+    const w = try exec_root.task_marshaller.unwrapAnyValue(Src, io, alloc, mem.ro(), back.overlay.wlayer);
+    try std.testing.expect(r == .drive and r.drive == 1);
+    try std.testing.expect(w == .drive and w.drive == 2);
+}
+
+test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    // The read-only lower is a snapshot holding seed.txt; the writable upper is
+    // a tmpfs. `cat` reading the seed through the overlay and writing a copy to
+    // the upper proves both layers work (exit 0), without needing write access
+    // to the snapshot.
+    try tmp.dir.createDirPath(io, "lower");
+    try tmp.dir.writeFile(io, .{ .sub_path = "lower/seed.txt", .data = "seeded\n" });
+    const lower = try importTmpFile(io, alloc, wo, tmp.dir, "lower");
+    const rlayer = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask.Mount.Src, io, wo, linux.CSpawnTask.Mount.Src{ .snapshot = lower });
+    const wlayer = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask.Mount.Src, io, wo, linux.CSpawnTask.Mount.Src{ .tmpfs = 64 * 1024 * 1024 });
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/mnt", .src = .{ .overlay = .{ .rlayer = rlayer, .wlayer = wlayer } } },
+    };
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = root },
+        .args = &.{ "payload", "cat", "/mnt/seed.txt", "/mnt/out.txt" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+    if (cspawn_result.exit_code != 0) {
+        var log_buf: [2048]u8 = undefined;
+        if (result[1].dir.readFile(io, "log/stderr", &log_buf)) |data| {
+            std.debug.print("overlay container stderr:\n{s}\n", .{data});
+        } else |_| {}
+    }
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+}
+
 test "linux.cspawn proxies outbound TCP through a tun interface" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // The test needs the host's TUN device; skip where it is unavailable.

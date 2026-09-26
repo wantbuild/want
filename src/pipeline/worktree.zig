@@ -136,10 +136,9 @@ const LiveFS = struct {
             .wd_paths = .{},
         };
         ctx.event_queue = std.Io.Queue([std.fs.max_path_bytes]u8).init(&ctx.event_queue_buf);
-        errdefer {
-            deinitCtx(ctx);
-            allocator.destroy(ctx);
-        }
+        // Release `ctx`'s resources on a later failure; `ctx` itself is freed
+        // by the errdefer above (a second destroy here would double-free).
+        errdefer deinitCtx(ctx);
 
         var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
         const cwd_len = try std.Io.Dir.realPath(dir, io, &cwd_buf);
@@ -391,30 +390,29 @@ pub const WorkTree = struct {
     fn init(self: *WorkTree, alloc: std.mem.Allocator, io: std.Io, blobs: stores.RW, importer: wantfs.Importer) !void {
         const dir = importer.dir;
 
-        // The matcher is heap-stable: the importer's filter closure borrows it
-        // by address, so it must not move with the worktree.
-        const ignore = try alloc.create(wantignore.WantIgnore);
-        errdefer alloc.destroy(ignore);
-        ignore.* = try wantignore.WantIgnore.load(io, alloc, dir);
-        errdefer ignore.deinit(alloc);
+        // Build the owned components before publishing `self`. These errdefers
+        // are scoped to the block, so a failure inside it releases each
+        // component exactly once; once the block completes they are cancelled
+        // and the components are owned by `self`, which `self.deinit` releases.
+        var ignore: *wantignore.WantIgnore = undefined;
+        var watcher: LiveFS = undefined;
+        var buffer: *Buffer = undefined;
+        {
+            errdefer dir.close(io);
 
-        var watcher = LiveFS.init(alloc, io, dir) catch |err| {
-            ignore.deinit(alloc);
-            alloc.destroy(ignore);
-            dir.close(io);
-            return err;
-        };
+            // The matcher is heap-stable: the importer's filter closure borrows
+            // it by address, so it must not move with the worktree.
+            ignore = try alloc.create(wantignore.WantIgnore);
+            errdefer alloc.destroy(ignore);
+            ignore.* = try wantignore.WantIgnore.load(io, alloc, dir);
+            errdefer ignore.deinit(alloc);
 
-        // Create the buffer before publishing `self` so a failure here can
-        // release the watcher without `deinit` ever seeing an undefined
-        // `self.buffer`.
-        const buffer = Buffer.create(alloc) catch |err| {
-            watcher.deinit();
-            ignore.deinit(alloc);
-            alloc.destroy(ignore);
-            dir.close(io);
-            return err;
-        };
+            watcher = try LiveFS.init(alloc, io, dir);
+            errdefer watcher.deinit();
+
+            buffer = try Buffer.create(alloc);
+            errdefer buffer.destroy(alloc);
+        }
 
         self.* = .{
             .alloc = alloc,
@@ -440,9 +438,7 @@ pub const WorkTree = struct {
         self.importer.filter = ignore.filter();
         errdefer self.deinit();
 
-        self.scanIntoBuffer("", self.buffer) catch |err| {
-            return err;
-        };
+        try self.scanIntoBuffer("", self.buffer);
 
         const initial = try Snapshot.createFromBuffer(self.alloc, self.io, self.buffer, self.blobs);
         errdefer initial.destroy(self.alloc);

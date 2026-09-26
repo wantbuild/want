@@ -54,10 +54,12 @@ spawn = \(ctx: sys.Ctx, modfs: b.FS, modcache: b.FS, goos: String, goarch: Strin
         ]
         .wd      = "/src"
         .mounts  = [
-            (linux.mount "/" (linux.snapshot deb)),
+            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
             (linux.mount "/usr/local/go" (linux.snapshot tool)),
             (linux.mount "/src" (linux.snapshot modfs)),
-            (linux.mount "/go/pkg/mod" (linux.snapshot modcache)),
+            // Go writes lock files into the module cache, so it needs a
+            // writable upper over the read-only cache snapshot.
+            (linux.mount "/go/pkg/mod" (linux.overlay (linux.snapshot modcache) (linux.tmpfs 10000000))),
             (linux.mount "/out" (linux.output)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),

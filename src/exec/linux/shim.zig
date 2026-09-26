@@ -361,24 +361,26 @@ fn chdirPath(path: []const u8) !void {
 }
 
 // applyOverlayMounts establishes every `.overlay` mount. Each overlay uses the
-// read-only directory named by an inherited fd as its lower layer; the writable
-// upper and work directories live on the tmpfs mounted at the destination (the
-// root tmpfs for "/"), so the base directory is never modified. The lower fd is
-// closed once the overlay is mounted so the payload never inherits it.
+// read-only directory named by `lower` (an inherited fd) as its lower layer.
+// Its writable upper/work pair lives on the base named by `upper`: a host
+// directory (e.g. a drive) reopened in this namespace, or a small tmpfs the
+// shim mounts at the destination (the root tmpfs for "/"). The lower is never
+// modified; the layer fds are closed once the overlay is mounted so the payload
+// never inherits them.
 fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, abs_root: []const u8, mounts: []const MountConfig) !void {
-    // Open a handle on the root tmpfs before any overlay is stacked. Every
-    // overlay's upper/work directories live on a tmpfs, but once the "/" overlay
-    // is mounted, resolving such a path through the parent overlay yields a
-    // dentry on the overlay's superblock, which overlayfs rejects as an upper
-    // layer (EINVAL). Naming the directories through this fd — and through a
-    // fresh fd for each per-destination tmpfs — keeps path resolution on the
-    // raw tmpfs underneath the overlay.
+    // Open a handle on the root tmpfs before any overlay is stacked. The
+    // shim-managed uppers' work directories live on a tmpfs, but once the "/"
+    // overlay is mounted, resolving such a path through the parent overlay
+    // yields a dentry on the overlay's superblock, which overlayfs rejects as
+    // an upper layer (EINVAL). Naming the directories through this fd — and
+    // through a fresh fd for each per-destination tmpfs — keeps path resolution
+    // on the raw tmpfs underneath the overlay.
     var root_tmpfs = try std.Io.Dir.cwd().openDir(io, root, .{});
     defer root_tmpfs.close(io);
 
     for (mounts) |mount_cfg| {
-        const lower_fd: i32 = switch (mount_cfg.src) {
-            .overlay => |fd| @intCast(fd),
+        const oc: config.OverlayConfig = switch (mount_cfg.src) {
+            .overlay => |o| o,
             else => continue,
         };
         try validateDestination(mount_cfg.dst);
@@ -386,20 +388,39 @@ fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, ab
         const dst_in_root = try std.mem.concat(alloc, u8, &.{ root, mount_cfg.dst });
         defer alloc.free(dst_in_root);
 
-        // The writable upper layer for this destination. "/" uses the root
-        // tmpfs mounted by mountTmpfsRoot; any other destination gets its own
-        // tmpfs so the upper layer is bounded. The default is deliberately
-        // small (10 MB): TMPFS IS RAM, so a job that needs real scratch space
-        // should mount a drive (a host-disk-backed directory) instead.
+        // The base directory that holds this overlay's .upper/.work pair. A
+        // dir upper is a host directory (e.g. a drive) reopened in this
+        // namespace. A tmpfs upper mounts a fresh tmpfs at the destination
+        // (except "/", which reuses the root tmpfs). TMPFS IS RAM, so callers
+        // that need real scratch pass a drive instead.
         var base_dir: ?std.Io.Dir = null;
         defer if (base_dir) |*d| d.close(io);
         var base_fd: i32 = root_tmpfs.handle;
-        if (!std.mem.eql(u8, mount_cfg.dst, "/")) {
-            try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
-            try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, "size=10m,mode=755");
-            base_dir = try std.Io.Dir.cwd().openDir(io, dst_in_root, .{});
-            base_fd = base_dir.?.handle;
+        var base_owned = false;
+        switch (oc.upper) {
+            .dir => |fd| {
+                base_fd = try reopenFd(fd);
+                base_owned = true;
+            },
+            .tmpfs => |size| {
+                if (std.mem.eql(u8, mount_cfg.dst, "/")) {
+                    // The root tmpfs mounted by mountTmpfsRoot is already the
+                    // "/" overlay's upper base, so `size` does not apply here;
+                    // a caller that needs a larger "/" upper passes a drive.
+                    base_fd = root_tmpfs.handle;
+                } else {
+                    try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
+                    var sz_buf: [64]u8 = undefined;
+                    const data = try std.fmt.bufPrint(&sz_buf, "size={d},mode=755", .{size});
+                    try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, data);
+                    base_dir = try std.Io.Dir.cwd().openDir(io, dst_in_root, .{});
+                    base_fd = base_dir.?.handle;
+                }
+            },
         }
+
+        // The overlay mount target must exist even when the base is elsewhere.
+        try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
 
         var up_buf: [64]u8 = undefined;
         const upper = try std.fmt.bufPrint(&up_buf, "/proc/self/fd/{d}/.upper", .{base_fd});
@@ -408,27 +429,16 @@ fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, ab
         try std.Io.Dir.cwd().createDirPath(io, upper);
         try std.Io.Dir.cwd().createDirPath(io, work);
 
-        // The lower fd was opened by the spawning process, outside this user
-        // namespace. overlayfs rejects a lower layer whose fd was opened by a
-        // process in a different user namespace (EINVAL), so re-open the same
-        // directory here and use the fresh fd. The `/` snapshot's fd references
-        // the readonly overlay lower in the executor's runtime dir, so the path
-        // is always resolvable before chroot.
-        var proc_buf: [64]u8 = undefined;
-        const proc_path = try std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{lower_fd});
-        const proc_z = try std.heap.page_allocator.dupeSentinel(u8, proc_path, 0);
-        defer std.heap.page_allocator.free(proc_z);
-        var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const link_n = linux.readlinkat(linux.AT.FDCWD, proc_z.ptr, &link_buf, link_buf.len);
-        try checkSyscall(link_n);
-        const lower_fd2 = try openatFd(linux.AT.FDCWD, link_buf[0..@intCast(link_n)], .{
-            .ACCMODE = .RDONLY,
-            .DIRECTORY = true,
-        });
+        // The layer fds were opened by the spawning process, outside this user
+        // namespace. overlayfs rejects a layer whose fd was opened by a process
+        // in a different user namespace (EINVAL), so re-open each here. The
+        // lower fd references the read-only snapshot in the executor's runtime
+        // dir, so the path is always resolvable before chroot.
+        const lower_fd2 = try reopenFd(oc.lower);
 
         // lowerdir names the fresh fd via /proc/self/fd (this process's fd
-        // table); userxattr is required because the upper is tmpfs and we lack
-        // CAP_SYS_ADMIN over the trusted.* xattr namespace in a user namespace.
+        // table); userxattr is required because we lack CAP_SYS_ADMIN over the
+        // trusted.* xattr namespace in a user namespace.
         const data = try std.fmt.allocPrint(
             alloc,
             "lowerdir=/proc/self/fd/{d},upperdir={s},workdir={s},userxattr",
@@ -444,7 +454,12 @@ fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, ab
         try chdirPath(abs_root);
 
         closeFd(lower_fd2);
-        closeFd(lower_fd);
+        if (base_owned) closeFd(base_fd);
+        closeFd(oc.lower);
+        switch (oc.upper) {
+            .dir => |fd| closeFd(fd),
+            .tmpfs => {},
+        }
     }
 }
 
@@ -827,6 +842,27 @@ const DirIter = struct {
         return .{ .type = ent.type, .name = name[0..trimmed] };
     }
 };
+
+/// reopenFd re-opens the directory named by an inherited `fd` in this process
+/// (and therefore this user namespace), returning the fresh fd. overlayfs
+/// rejects a layer whose fd was opened by a process in another user namespace,
+/// and the caller's fds always are, so every overlay lower/upper is reopened
+/// through its /proc/self/fd path before the mount. The fd is read-only:
+/// opening a directory O_RDWR is EISDIR, and the mode does not restrict
+/// resolving paths under /proc/self/fd/<fd> or mkdir'ing the upper/work there.
+fn reopenFd(fd: i32) !i32 {
+    var proc_buf: [64]u8 = undefined;
+    const proc_path = try std.fmt.bufPrint(&proc_buf, "/proc/self/fd/{d}", .{fd});
+    const proc_z = try std.heap.page_allocator.dupeSentinel(u8, proc_path, 0);
+    defer std.heap.page_allocator.free(proc_z);
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const link_n = linux.readlinkat(linux.AT.FDCWD, proc_z.ptr, &link_buf, link_buf.len);
+    try checkSyscall(link_n);
+    return openatFd(linux.AT.FDCWD, link_buf[0..@intCast(link_n)], .{
+        .ACCMODE = .RDONLY,
+        .DIRECTORY = true,
+    });
+}
 
 fn openatFd(dirfd: i32, path: []const u8, flags: linux.O) !i32 {
     const z = try std.heap.page_allocator.dupeSentinel(u8, path, 0);

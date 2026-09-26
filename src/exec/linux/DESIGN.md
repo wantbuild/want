@@ -36,27 +36,39 @@ the shim's form:
 
 | src | meaning |
 | --- | --- |
-| `snapshot` | read-only overlayfs: the FS is materialized under the executor runtime dir and used as the overlay lower; the upper/work live on a tmpfs. |
+| `snapshot` | read-only: the FS is materialized under the executor runtime dir (cached by content) and bind-mounted read-only. To write additions into a snapshot, compose an `overlay` whose lower is the snapshot. |
 | `output` | a writable host-backed staging dir, captured back into wantfs after the payload exits. |
 | `port` | a host directory bound from the build/system context (`host_ro`/`host_rw`), e.g. `cwd`, `devnull`. |
 | `empty_dir` | a fresh empty directory (on the in-memory root tmpfs). |
 | `tmpfs` | a fresh tmpfs with a caller-supplied byte limit. |
 | `drive` | a fresh host-disk-backed scratch directory `drive-<n>` under the job dir, bound read-write and removed when the task ends. Never occupies RAM; the `size` parameter is advisory (not enforced). |
+| `overlay` | an overlayfs whose read-only lower and writable upper are each another mount source (e.g. a cached `snapshot` lower with a `drive` or `tmpfs` upper). The lower must be read-only (`snapshot` or a port); the upper must be writable (`drive`/`tmpfs`/`host_rw` port). Keeps snapshot materialization cached while sending additions to a chosen backing store. |
 | `devpts` | a fresh devpts instance (`newinstance`). |
 | `devnull` | binds the shim's `/dev/null`; a null device without a caller-named host path. |
 | `devnodes` | binds the standard host device nodes and mounts `mqueue`; see below. |
 | `procfs`/`sysfs`/`cgroup2fs` | fresh procfs/sysfs/cgroup2 mounts. |
 
-Overlay upper/work directories are kept on the raw tmpfs underneath the root
-overlay (named through a pinned fd) so they never resolve through another
+A plain `snapshot` is a read-only bind, so it never hands out writability by
+accident. An `overlay`'s upper is explicit: a `dir` upper reopens a caller
+directory (a drive, or a `host_rw` port) and keeps `.upper`/`.work` there; a
+`tmpfs` upper mounts a fresh bounded tmpfs at the destination (the root tmpfs
+for `/`), named through a pinned fd so it never resolves through another
 overlay's superblock; see `applyOverlayMounts`. The executor translates a
 `drive` into an ordinary `host_rw` bind before the shim runs, so the shim has no
 drive-specific code.
 
-Because tmpfs is RAM, the *default* tmpfs sizes are deliberately small (~10 MB):
-the container root (also the `/` overlay upper), per-destination overlay uppers,
-and seeded mounts. Callers that need real scratch space mount a `drive` instead;
-the explicit `tmpfs` mount still takes whatever size the caller names.
+Mount destinations are created before their mount is placed, so a destination
+that does not already exist must be creatable. A read-only `snapshot` therefore
+only accepts nested mounts whose paths already exist in the snapshot (e.g. a
+tool tree under an unchanged `/etc`); a container root that needs new
+mountpoints under it (the usual case) uses an `overlay` so the targets can be
+created in its upper.
+
+Because tmpfs is RAM, tmpfs uppers are deliberately small. The container root
+(also the `/` overlay upper) and other tmpfs uppers default to ~10 MB; callers
+that need real scratch give the overlay a `drive` upper instead, or name a
+larger `tmpfs`. An `overlay` with a drive upper is the way to make a whole tree
+writable without materializing it into RAM.
 
 ## Devices
 
