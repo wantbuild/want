@@ -388,13 +388,15 @@ fn applyOverlayMounts(io: std.Io, alloc: std.mem.Allocator, root: []const u8, ab
 
         // The writable upper layer for this destination. "/" uses the root
         // tmpfs mounted by mountTmpfsRoot; any other destination gets its own
-        // tmpfs so the upper layer is bounded.
+        // tmpfs so the upper layer is bounded. The default is deliberately
+        // small (10 MB): TMPFS IS RAM, so a job that needs real scratch space
+        // should mount a drive (a host-disk-backed directory) instead.
         var base_dir: ?std.Io.Dir = null;
         defer if (base_dir) |*d| d.close(io);
         var base_fd: i32 = root_tmpfs.handle;
         if (!std.mem.eql(u8, mount_cfg.dst, "/")) {
             try std.Io.Dir.cwd().createDirPath(io, dst_in_root);
-            try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, "size=1g,mode=755");
+            try mountRaw("tmpfs", dst_in_root, "tmpfs", 0, "size=10m,mode=755");
             base_dir = try std.Io.Dir.cwd().openDir(io, dst_in_root, .{});
             base_fd = base_dir.?.handle;
         }
@@ -479,10 +481,12 @@ fn writeAbsoluteFile(io: std.Io, path: []const u8, contents: []const u8) !void {
 }
 
 fn mountTmpfsRoot(root: []const u8) !void {
-    // The root tmpfs also serves as the destination for a "/" snapshot mount
-    // (a container whose root filesystem is seeded directly), so it must be
-    // large enough for an unpacked rootfs, not just ephemeral state.
-    try mountRaw("tmpfs", root, "tmpfs", 0, "size=256m");
+    // The root tmpfs is also the upper layer for a "/" snapshot overlay. It is
+    // deliberately small (10 MB) because tmpfs is RAM: the container's rootfs
+    // lower is read-only, and a job that needs real writable scratch space
+    // should mount a drive (a host-disk-backed directory) rather than depend on
+    // a large in-memory root.
+    try mountRaw("tmpfs", root, "tmpfs", 0, "size=10m");
     try mountRaw(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, null);
 }
 
@@ -713,10 +717,10 @@ fn seedSeededMounts(io: std.Io, mounts: []const config.MountConfig) !void {
                     try copyTreeFromFd(@intCast(fd), "/");
                 } else {
                     try std.Io.Dir.cwd().createDirPath(io, mc.dst);
-                    // Seeded mounts can carry whole toolchains (e.g. a Zig
-                    // distribution mounted beside a Debian root), so size the
-                    // tmpfs for an unpacked tree rather than a small seed.
-                    try mountRaw("tmpfs", mc.dst, "tmpfs", 0, "size=1g,mode=755");
+                    // A seeded mount is a small read-only base copied into RAM;
+                    // keep it modest (10 MB) because tmpfs is memory. A job that
+                    // needs large writable scratch space should mount a drive.
+                    try mountRaw("tmpfs", mc.dst, "tmpfs", 0, "size=10m,mode=755");
                     try copyTreeFromFd(@intCast(fd), mc.dst);
                 }
                 // The donor directory's contents have been copied; close it so

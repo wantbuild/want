@@ -414,12 +414,17 @@ test "spawn execs a payload by path within the container root" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // Host staging dir containing the payload binary, seeded into the
-    // container at /bin so the init can be exec'd by path.
+    // Host staging dir containing the payload binary, bound read-only into the
+    // container at /bin so the init can be exec'd by path. A bind (not a seeded
+    // tmpfs copy) is used because the payload is larger than the small default
+    // tmpfs; the container needs no writable /bin.
     var staging = std.testing.tmpDir(.{ .iterate = true });
     defer staging.cleanup();
     try staging.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
     try staging.dir.setFilePermissions(io, "payload", .fromMode(0o755), .{});
+
+    const staging_abs = try tmpDirAbsolute(alloc, &staging);
+    defer alloc.free(staging_abs);
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -436,7 +441,7 @@ test "spawn execs a payload by path within the container root" {
     var argv = [_][]const u8{ "/bin/payload", "/rw/path.txt" };
     const mounts = [_]linux_cfg.MountConfig{
         .{ .dst = "/rw", .src = .{ .host_rw = host_out } },
-        .{ .dst = "/bin", .src = .{ .seeded = @intCast(staging.dir.handle) } },
+        .{ .dst = "/bin", .src = .{ .host_ro = staging_abs } },
     };
 
     var rootfs = std.testing.tmpDir(.{ .iterate = true });

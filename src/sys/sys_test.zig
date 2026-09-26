@@ -605,6 +605,93 @@ test "job is cancelled after exceeding max_duration" {
     try std.testing.expectError(error.Canceled, job.await());
 }
 
+// dirGone reports whether `name` under `dir` no longer exists.
+fn dirGone(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+    if (dir.openDir(io, name, .{})) |d| {
+        d.close(io);
+        return false;
+    } else |err| {
+        return err == error.FileNotFound;
+    }
+}
+
+test "linux.cspawn drive mounts are host-backed and cleaned up" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    // Two drives exercise the numbered scratch naming (drive-0, drive-1).
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/d0", .src = .{ .drive = 8 * 1024 * 1024 } },
+        .{ .dst = "/d1", .src = .{ .drive = 8 * 1024 * 1024 } },
+    };
+
+    // The payload marks /d0/up.txt and then loops until killed, so the test can
+    // observe the write on the host side and end the job deterministically.
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = root },
+        .args = &.{ "payload", "sleep", "/d0/up.txt", "60" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const job = result[1];
+
+    // The container's write must land in the job's host-backed scratch dir
+    // (drive-0), proving the drive is a disk bind rather than tmpfs.
+    var observed = false;
+    for (0..250) |_| {
+        var up_buf: [8]u8 = undefined;
+        if (job.dir.readFile(io, "drive-0/up.txt", &up_buf)) |data| {
+            if (std.mem.eql(u8, data, "up\n")) {
+                observed = true;
+                break;
+            }
+        } else |_| {}
+        _ = std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+    }
+    try std.testing.expect(observed);
+
+    // End the container deterministically; the executor's cleanup then removes
+    // both numbered drive dirs.
+    job.cancel();
+
+    var cleaned = false;
+    for (0..500) |_| {
+        if (dirGone(io, job.dir, "drive-0") and dirGone(io, job.dir, "drive-1")) {
+            cleaned = true;
+            break;
+        }
+        _ = std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(cleaned);
+    try std.testing.expectError(error.FileNotFound, job.dir.openDir(io, "drive-0", .{}));
+    try std.testing.expectError(error.FileNotFound, job.dir.openDir(io, "drive-1", .{}));
+}
+
 test "linux.cspawn proxies outbound TCP through a tun interface" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     // The test needs the host's TUN device; skip where it is unavailable.

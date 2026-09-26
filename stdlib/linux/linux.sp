@@ -3,8 +3,9 @@ ns    = (#import "core:ns")
 sys   = (#import "sys")
 
 /// MountSrc is the tagged union of mount sources, matching CSpawnTask's
-/// Mount.Src: a snapshot of an existing FS, a writable output capture, or a
-/// fresh empty_dir/procfs/sysfs/cgroup2fs/devpts.
+/// Mount.Src: a snapshot of an existing FS, a writable output capture, a fresh
+/// empty_dir/procfs/sysfs/cgroup2fs/devpts, a tmpfs, or a host-disk-backed
+/// drive.
 .MountSrc = (#TaggedUnion {
     .snapshot  = build.FS
     .output    = Unit
@@ -17,6 +18,7 @@ sys   = (#import "sys")
     .tmpfs     = B32
     .devnull   = Unit
     .devnodes  = Unit
+    .drive     = B64
 })
 
 /// Mount pins a container path to a source. It is a Struct (as is every
@@ -151,9 +153,19 @@ sys   = (#import "sys")
     {.empty_dir = {}}
 }
 
-/// tmpfs mounts a fresh tmpfs limited to `max_size` bytes.
+/// tmpfs mounts a fresh tmpfs limited to `max_size` bytes. tmpfs is RAM, so
+/// keep this for small, genuinely ephemeral state; use drive for real scratch.
 .tmpfs = \(max_size: B32) MountSrc {
     {.tmpfs = max_size}
+}
+
+/// drive mounts a fresh empty directory backed by the host disk (created under
+/// the job's runtime dir as `drive-<n>` and removed when the task ends). `size`
+/// is the intended capacity in bytes (currently advisory). Unlike tmpfs, its
+/// contents never occupy RAM, so large caches (e.g. a Zig build cache) live
+/// here. A task may declare more than one drive; they are numbered in order.
+.drive = \(size: B64) MountSrc {
+    {.drive = size}
 }
 
 /// devNull binds the executor's /dev/null onto the container path: a null

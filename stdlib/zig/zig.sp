@@ -64,8 +64,8 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
             "HOME=/tmp",
             "TMPDIR=/tmp",
             "ZIG_LOCAL_PKG_DIR=/out",
-            "ZIG_LOCAL_CACHE_DIR=/tmp/zig-cache",
-            "ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global",
+            "ZIG_LOCAL_CACHE_DIR=/state/zig-cache",
+            "ZIG_GLOBAL_CACHE_DIR=/state/zig-global",
         ]
         .wd      = "/src"
         .mounts  = [
@@ -74,7 +74,11 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
             (linux.mount "/zig" (linux.snapshot tool)),
             (linux.mount "/src" (linux.snapshot src)),
             (linux.mount "/out" (linux.output)),
-            (linux.mount "/tmp" (linux.tmpfs 4294967295)),
+            // The fetch cache (/state) is on a drive: a host-disk-backed scratch
+            // directory removed when the task ends. It replaces a multi-GB
+            // tmpfs, so downloaded packages do not occupy RAM.
+            (linux.mount "/state" (linux.drive 8589934592)),
+            (linux.mount "/tmp" (linux.tmpfs 10000000)), // 10 MB tmpfs
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),
             (linux.mount "/dev/null" (linux.devNull)),
@@ -154,7 +158,10 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
             (linux.mount "/src" (linux.snapshot src)),
             (linux.mount "/src/zig-pkg" (linux.snapshot pkgfs)),
             (linux.mount "/out" (linux.output)),
-            (linux.mount "/tmp" (linux.tmpfs 4294967295)),
+            // The build cache (/tmp) is on a drive: a host-disk-backed scratch
+            // directory removed when the task ends, instead of a multi-GB
+            // tmpfs that would consume RAM.
+            (linux.mount "/tmp" (linux.drive 8589934592)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/sys" (linux.sysfs)),
             (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),

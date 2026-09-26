@@ -39,8 +39,9 @@ the shim's form:
 | `snapshot` | read-only overlayfs: the FS is materialized under the executor runtime dir and used as the overlay lower; the upper/work live on a tmpfs. |
 | `output` | a writable host-backed staging dir, captured back into wantfs after the payload exits. |
 | `port` | a host directory bound from the build/system context (`host_ro`/`host_rw`), e.g. `cwd`, `devnull`. |
-| `empty_dir` | a fresh empty directory. |
-| `tmpfs` | a fresh tmpfs with a byte limit. |
+| `empty_dir` | a fresh empty directory (on the in-memory root tmpfs). |
+| `tmpfs` | a fresh tmpfs with a caller-supplied byte limit. |
+| `drive` | a fresh host-disk-backed scratch directory `drive-<n>` under the job dir, bound read-write and removed when the task ends. Never occupies RAM; the `size` parameter is advisory (not enforced). |
 | `devpts` | a fresh devpts instance (`newinstance`). |
 | `devnull` | binds the shim's `/dev/null`; a null device without a caller-named host path. |
 | `devnodes` | binds the standard host device nodes and mounts `mqueue`; see below. |
@@ -48,7 +49,14 @@ the shim's form:
 
 Overlay upper/work directories are kept on the raw tmpfs underneath the root
 overlay (named through a pinned fd) so they never resolve through another
-overlay's superblock; see `applyOverlayMounts`.
+overlay's superblock; see `applyOverlayMounts`. The executor translates a
+`drive` into an ordinary `host_rw` bind before the shim runs, so the shim has no
+drive-specific code.
+
+Because tmpfs is RAM, the *default* tmpfs sizes are deliberately small (~10 MB):
+the container root (also the `/` overlay upper), per-destination overlay uppers,
+and seeded mounts. Callers that need real scratch space mount a `drive` instead;
+the explicit `tmpfs` mount still takes whatever size the caller names.
 
 ## Devices
 
@@ -114,3 +122,7 @@ cgroup namespaces. The trust boundary is the host user that runs `want`:
 
 - Device cgroup delegation or an explicit device allowlist per task.
 - Cgroup delegation so runtimes can enforce resource limits.
+- Enforce the `drive` size. A hard per-mount disk cap needs either a loop-backed
+  filesystem image or a FUSE passthrough with a byte quota; neither is available
+  to an unprivileged userns today (loop and block mounts require
+  `CAP_SYS_ADMIN` in the initial namespace, and FUSE needs a userspace server).

@@ -79,15 +79,27 @@ pub const Executor = struct {
         }
         if (output_mount_count > 1) return error.TooManyOutputMounts;
 
+        // drive_count is how many `drive-<n>` scratch dirs have been created so
+        // far. It is declared before the cleanup defer below, which removes
+        // each of them.
+        var drive_count: u32 = 0;
+
         // The container rootfs and the staging dirs seeded from snapshot
-        // mounts (sync-in) or captured from output mounts (sync-out) are
-        // scratch: they live only for the duration of the container run. Drop
-        // them on the way out, success or failure, so repeated runs do not
-        // accumulate whole rootfs copies in the runtime directory.
+        // mounts (sync-in), captured from output mounts (sync-out), or mounted
+        // as disk-backed drives are scratch: they live only for the duration of
+        // the container run. Drop them on the way out, success or failure, so
+        // repeated runs do not accumulate whole rootfs copies in the runtime
+        // directory.
         defer {
             jc.job.dir.deleteTree(io, "rootfs") catch {};
             jc.job.dir.deleteTree(io, "sync-in") catch {};
             jc.job.dir.deleteTree(io, "sync-out") catch {};
+            var d: u32 = 0;
+            while (d < drive_count) : (d += 1) {
+                var name_buf: [32]u8 = undefined;
+                const name = std.fmt.bufPrint(&name_buf, "drive-{d}", .{d}) catch break;
+                jc.job.dir.deleteTree(io, name) catch {};
+            }
         }
 
         // Resolve the main payload: the memfd variant reads the executable's
@@ -142,6 +154,16 @@ pub const Executor = struct {
                 .tmpfs => |max_size| .{ .dst = m.dst, .src = .{ .tmpfs = .{ .max_size = @intCast(max_size) } } },
                 .devnull => .{ .dst = m.dst, .src = .devnull },
                 .devnodes => .{ .dst = m.dst, .src = .devnodes },
+                // A drive becomes a bind of a fresh, empty host-disk directory.
+                // The shim never learns it was a drive: it is presented as
+                // host_rw, which is exactly what it is. `size` is advisory.
+                .drive => blk: {
+                    const dir = try createDriveDir(io, jc.job.dir, drive_count);
+                    defer dir.close(io);
+                    drive_count += 1;
+                    const abs_path = try realDirPath(io, alloc, dir);
+                    break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
+                },
                 .snapshot => |root| blk: {
                     const dir = try snapshotCacheDir(io, alloc, self.state_dir, ro, root);
                     try overlay_dirs.append(alloc, dir);
@@ -533,6 +555,16 @@ fn createStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, s
     return job_dir.openDir(io, path, .{ .iterate = true });
 }
 
+// createDriveDir allocates a fresh empty `drive-<n>` directory under the job
+// dir and returns it opened for iteration. Drives are numbered so a task may
+// declare more than one; the cleanup defer removes each `drive-<n>`.
+fn createDriveDir(io: std.Io, job_dir: std.Io.Dir, n: u32) !std.Io.Dir {
+    var name_buf: [32]u8 = undefined;
+    const name = try std.fmt.bufPrint(&name_buf, "drive-{d}", .{n});
+    try job_dir.createDirPath(io, name);
+    return job_dir.openDir(io, name, .{ .iterate = true });
+}
+
 // realDirPath resolves `dir` to an absolute host filesystem path.
 fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -749,6 +781,13 @@ pub const CSpawnTask = struct {
             devnull,
             /// devnodes binds the standard host device nodes and mqueue.
             devnodes,
+            /// drive mounts a fresh, empty, writable directory backed by the
+            /// host disk (created under the job's runtime dir as `drive-<n>`)
+            /// and removed when the task ends. `size` is the intended capacity
+            /// in bytes (currently advisory; see DESIGN.md). Unlike tmpfs, its
+            /// contents never occupy RAM, so jobs that need scratch space
+            /// should use a drive rather than a large root tmpfs.
+            drive: u64,
         };
 
         dst: []const u8,

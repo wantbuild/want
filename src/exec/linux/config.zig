@@ -19,7 +19,7 @@ pub const MountConfig = struct {
         /// mknod device nodes or mount devtmpfs. See DESIGN.md.
         devnodes,
         symlink: []const u8,
-        /// seeded mounts a fresh 100MB tmpfs at dst, then copies the contents
+        /// seeded mounts a fresh 10MB tmpfs at dst, then copies the contents
         /// of the directory at the referenced (inherited) ShimFD into that
         /// tmpfs. The referenced fd names an inherited fd presented to the
         /// shim by the spawning process.
