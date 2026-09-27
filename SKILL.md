@@ -274,6 +274,7 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `build.place` | `(place jc ents)` mount single-file FSs at names. |
 | `build.ent` | `(ent name file)` → one placement entry (`PlaceEnt`). |
 | `build.ls` | `(ls jc root path)` → immediate child names of a directory. |
+| `build.filterPaths` | `(filterPaths jc root set)` → FS with only the entries the PathSet contains. |
 | `build.emptyDir` | An empty FS (use where a cache is required but empty). |
 
 ### Downloads — `build` (`download.sp`)
@@ -288,7 +289,7 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 
 ### Pathsets — `#import "want:build/paths"`
 
-`paths.unit`, `paths.prefix`, `paths.suffix` (section 3).
+`paths.Set` (the PathSet type), `paths.unit`, `paths.prefix`, `paths.suffix` (section 3).
 
 ### Language/toolchain helpers
 

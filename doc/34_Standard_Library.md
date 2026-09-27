@@ -57,6 +57,9 @@ The core of the build library (`stdlib/build`).
   ])
   ```
 - `ls jc root path -> (#List String)`: the immediate children of a directory.
+- `filterPaths jc root set -> FS`: keep only the entries of `root` whose path
+  the PathSet `set` contains; entry paths are unchanged, so the filtered tree
+  is not re-rooted.
 - `emptyDir jc -> FS`: a tree with no entries.
 
 ### Downloads
@@ -72,6 +75,9 @@ functions, since a package is compiled from every immediate child `.sp` file.
 ## `build/paths`
 The PathSet constructors used in `.input` and `.output`:
 
+- `Set`: the PathSet tagged union itself
+  (`(#TaggedUnion {.unit = String .prefix = String .suffix = String})`), the
+  parameter type of `build.filterPaths`.
 - `unit p -> Set`: the single path `p`.
 - `prefix p -> Set`: every path beginning with `p`.
 - `suffix s -> Set`: every path ending in `s`.

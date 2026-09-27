@@ -12,6 +12,7 @@ pub const OP_PLACE = "want.place";
 pub const OP_PLAN = "want.plan";
 pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
+pub const OP_FILTER_PATHS = "want.filterPaths";
 
 /// Planning file extensions (DESIGN): a unit-wantfile declares one implicit
 /// target; a multi-wantfile declares a list of targets.
@@ -64,6 +65,17 @@ pub const PathSpec = union(enum) {
     unit: []const u8,
     prefix: []const u8,
     suffix: []const u8,
+
+    /// contains reports whether `path` lies in the set this spec names, with
+    /// the same unit/prefix/suffix semantics as the want module's
+    /// pathset.PathSet and the spore stdlib's build/paths Set.
+    pub fn contains(self: PathSpec, path: []const u8) bool {
+        return switch (self) {
+            .unit => |p| std.mem.eql(u8, p, path),
+            .prefix => |p| std.mem.startsWith(u8, path, p),
+            .suffix => |p| std.mem.endsWith(u8, path, p),
+        };
+    }
 };
 
 /// LsTask lists the immediate children of `path` within `root`. An empty path
@@ -76,6 +88,15 @@ pub const LsTask = struct {
 /// EmptyDirTask takes no input (a Unit-shaped task) and yields an empty
 /// wantfs.Segment.
 pub const EmptyDirTask = struct {};
+
+/// FilterPathsTask is the input to the want.filterPaths operator: the FS to
+/// filter and the single PathSet selecting the entries to keep. It mirrors
+/// the wire FilterPathsTask in the build stdlib, whose field order is
+/// `(#Struct {.root = FS .paths = Set})`.
+pub const FilterPathsTask = struct {
+    root: wantfs.Segment,
+    paths: PathSpec,
+};
 
 /// JobPort is the typed jobs-system port a build context carries: the
 /// capability to spawn/await child jobs. Its descriptor is
@@ -187,6 +208,7 @@ pub const Executor = struct {
         OP_PLAN,
         OP_LS,
         OP_EMPTY_DIR,
+        OP_FILTER_PATHS,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -208,6 +230,7 @@ pub const Executor = struct {
                 .{ "plan", OP_PLAN, PlanTask },
                 .{ "ls", OP_LS, LsTask },
                 .{ "empty_dir", OP_EMPTY_DIR, EmptyDirTask },
+                .{ "filter_paths", OP_FILTER_PATHS, FilterPathsTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -221,6 +244,7 @@ pub const Executor = struct {
             .plan => |t| try execPlan(jc, alloc, t),
             .ls => |t| try execLs(jc, alloc, t),
             .empty_dir => |t| try execEmptyDir(jc, alloc, t),
+            .filter_paths => |t| try execFilterPaths(jc, alloc, t),
         };
     }
 
@@ -398,6 +422,27 @@ pub const Executor = struct {
         const io = jc.io;
         var w = wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
+        const seg = try w.flush(io);
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) };
+    }
+
+    /// execFilterPaths keeps only the entries of `task.root` whose path the
+    /// PathSet `task.paths` contains, producing a fresh Segment. Entry paths
+    /// are unchanged (the tree is filtered, not re-rooted), and extent blobs
+    /// are content-addressed and shared by reference, so nothing is re-read or
+    /// re-posted.
+    pub fn execFilterPaths(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: FilterPathsTask) !sys.Result {
+        const io = jc.io;
+        var it = try wantfs.Iter.init(io, alloc, jc.store.ro(), task.root, .{});
+        defer it.deinit();
+        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        defer w.deinit();
+
+        while (try it.next(io)) |entry| {
+            if (!task.paths.contains(entry.key.path)) continue;
+            try w.push(io, entry);
+        }
+
         const seg = try w.flush(io);
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) };
     }

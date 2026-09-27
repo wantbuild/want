@@ -1,3 +1,5 @@
+paths = (#import "build/paths")
+
 /// Segment is the wire form of a wantfs.Segment: a contiguous region of a
 /// filesystem, marshalled with the myccanon Struct annotations every
 /// marshaller now applies. The field and case order mirrors wantfs.Segment's
@@ -126,6 +128,27 @@ mkLsTask = \(root: FS, path: String) LsTask {
 .ls = \(jc: JobCtx, root: FS, path: String) (#List String) {
     (#unwrapAnyValue (#List String) (await jc (spawn jc (limits jc) "want.ls"
         (#anyValue (mkLsTask root path)))))
+}
+
+/// FilterPathsTask is the input to the want.filterPaths operator: the FS to
+/// filter and the PathSet selecting the entries to keep. The field order
+/// mirrors the host's want.FilterPathsTask.
+.FilterPathsTask = (#Struct {
+    .root  = FS
+    .paths = paths.Set
+})
+
+/// mkFilterPathsTask builds a filterPaths task from an FS and its PathSet.
+mkFilterPathsTask = \(root: FS, set: paths.Set) FilterPathsTask {
+    {.root = root .paths = set}
+}
+
+/// filterPaths keeps only the entries of root whose path the set contains,
+/// through the host want.filterPaths op. Entry paths are unchanged; the tree
+/// is filtered, not re-rooted.
+.filterPaths = \(jc: JobCtx, root: FS, set: paths.Set) FS {
+    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) "want.filterPaths"
+        (#anyValue (mkFilterPathsTask root set)))))
 }
 
 /// emptyDir returns an empty filesystem tree through the want.emptyDir

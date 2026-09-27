@@ -13,6 +13,7 @@ test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_PLAN, want_exec.Executor.op_names[2]);
     try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[3]);
     try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[4]);
+    try std.testing.expectEqualStrings(want_exec.OP_FILTER_PATHS, want_exec.Executor.op_names[5]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -22,7 +23,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 5), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 6), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -773,4 +774,124 @@ test "want.emptyDir returns a root with no entries" {
     };
     const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u64, 0), seg.idx.item_count);
+}
+
+// runFilterPaths spawns a want.filterPaths job through the System's combined
+// executor and returns the resulting Segment.
+fn runFilterPaths(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, paths: want_exec.PathSpec) !wantfs.Segment {
+    const task = want_exec.FilterPathsTask{ .root = seg, .paths = paths };
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_FILTER_PATHS);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.FilterPathsTask, std.testing.io, wo, task);
+
+    const stask = sys.Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const spawned = try system.spawn(ro, stask, try sys.systemLimit());
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
+}
+
+test "want.filterPaths keeps only the path a unit spec names" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildTree(wo);
+    const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .unit = "etc/passwd" });
+
+    var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), filtered);
+    defer freeTree(&files);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    // The kept entry keeps its original path: filtering does not re-root.
+    try std.testing.expectEqualStrings("etc/passwd", files.items[0].path);
+    try std.testing.expectEqualStrings("root:x:0:0:\n", files.items[0].data.items);
+}
+
+test "want.filterPaths keeps every file under a prefix" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildTree(wo);
+    const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .prefix = "usr/bin/" });
+
+    var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), filtered);
+    defer freeTree(&files);
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("usr/bin/bash", files.items[0].path);
+    try std.testing.expectEqualStrings("bash-content", files.items[0].data.items);
+    try std.testing.expectEqualStrings("usr/bin/foo", files.items[1].path);
+    try std.testing.expectEqualStrings("foo-content", files.items[1].data.items);
+}
+
+test "want.filterPaths keeps every file ending in a suffix" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildTree(wo);
+    const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .suffix = "/bash" });
+
+    var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), filtered);
+    defer freeTree(&files);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("usr/bin/bash", files.items[0].path);
+}
+
+test "want.filterPaths drops directory entries a prefix does not name" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // The tree has a root file, two directories, and a nested file. Prefix
+    // "sub/" names the nested file but not its "sub" directory entry.
+    const root = try buildLsTree(wo);
+    const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .prefix = "sub/" });
+
+    var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), filtered);
+    defer freeTree(&files);
+    try std.testing.expectEqual(@as(usize, 1), files.items.len);
+    try std.testing.expectEqualStrings("sub/b.txt", files.items[0].path);
+    try std.testing.expectEqualStrings("world", files.items[0].data.items);
+}
+
+test "want.filterPaths yields an empty tree when nothing matches" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const root = try buildTree(wo);
+    const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .suffix = ".nope" });
+    try std.testing.expectEqual(@as(u64, 0), filtered.idx.item_count);
 }

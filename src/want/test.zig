@@ -203,6 +203,16 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(place_at, host_place);
 
+    // want.filterPaths's FilterPathsTask: the FS to filter plus a
+    // build/paths Set (the host's PathSpec).
+    const filter_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "FilterPathsTask");
+    const host_filter = try zigcelium.deriveAnyType(
+        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.FilterPathsTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(filter_at, host_filter);
+
     // build.Ctx: the Struct a target's do proc runs against, carrying the
     // typed jobs port and the input tree. The host marshals want_exec.BuildCtx
     // as the mvm.run env, so the two descriptors must be byte-identical.

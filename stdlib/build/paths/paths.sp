@@ -2,7 +2,7 @@
 /// single file (unit), every path under a prefix, or every path ending in a
 /// suffix. A target's input list is implicitly OR'd: the target reads any
 /// path one of its specs contains.
-Set = (#TaggedUnion {
+.Set = (#TaggedUnion {
     .unit   = String
     .prefix = String
     .suffix = String
