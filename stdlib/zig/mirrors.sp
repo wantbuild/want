@@ -7,16 +7,16 @@
 /// to this file: update version, hash, topDir, and tarballName together.
 
 /// version is the pinned Zig release.
-.version = "0.17.0-dev.2131+d08989840"
+.version = "0.17.0-dev.2307+392b17125"
 
 /// hash is the sha256 of the x86_64-linux tarball for `version`.
-hash = (B256 @e603f7b256d78d1f3899e83624b609b5cb04652c3641094892313769551587b0)
+hash = (B256 @a0e55986b6db42f6f81b70bc2c0e3bd88e6d804ffaa4ecc496e661ed05e6908d)
 
 /// topDir is the directory the tarball unpacks into.
-topDir = (String "zig-x86_64-linux-0.17.0-dev.2131+d08989840")
+topDir = (String "zig-x86_64-linux-0.17.0-dev.2307+392b17125")
 
 /// tarballName is the x86_64-linux tarball's file name, shared by every mirror.
-tarballName = (String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz")
+tarballName = (String "zig-x86_64-linux-0.17.0-dev.2307+392b17125.tar.xz")
 
 /// mirrors are the community mirror base URLs, in the order the download tries
 /// them. These are the mirrors listed at

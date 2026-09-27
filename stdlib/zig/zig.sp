@@ -23,7 +23,7 @@ latest = \(jc: std.JobCtx) std.FS {
 }
 
 /// rootfs re-roots the downloaded distribution so its top-level directory
-/// (e.g. "zig-x86_64-linux-0.17.0-dev.2131+d08989840") becomes the container
+/// (e.g. "zig-x86_64-linux-0.17.0-dev.2307+392b17125") becomes the container
 /// root. The zig toolchain is fully self-contained (a statically-linked `zig`
 /// binary plus its bundled lib/), so this re-rooted tree is all a container
 /// needs to run zig.

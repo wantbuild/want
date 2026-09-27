@@ -1,5 +1,5 @@
 .{
-    .minimum_zig_version = "0.17.0-dev.2056+79a9897cd",
+    .minimum_zig_version = "0.17.0-dev.2307+392b17125",
     // `raylib_zig` points at the Zig 0.17 port branch on the miker2049 fork
     // (upstream raylib-zig PR #347 not yet merged); it pulls in the 0.17-ported
     // `raylib` (miker2049/raylib#zig-17) and `zemscripten`
