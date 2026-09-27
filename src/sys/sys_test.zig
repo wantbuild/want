@@ -692,6 +692,81 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     try std.testing.expectError(error.FileNotFound, job.dir.openDir(io, "drive-1", .{}));
 }
 
+/// runPayload spawns the embedded test payload through linux.cspawn with
+/// `mounts` and `args`, awaits the container, and returns its exit code.
+fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.Mount, args: []const []const u8) !u8 {
+    const io = std.testing.io;
+    const rw = system.fsstore.rw();
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = root },
+        .args = args,
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts,
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+    const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, rw.wo(), cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, std.testing.allocator, rw.ro(), got);
+    return cspawn_result.exit_code;
+}
+
+test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const payload_binary = @embedFile("../embedded/want-payload-test");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    // The executor persists named caches by default, so naming a cache is the
+    // task's explicit opt-in to sharing state across runs.
+    try std.testing.expectEqual(linux.CacheMode.dirty, system.execs.linux.cache_mode);
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/c", .src = .{ .cache = "it-cache" } },
+    };
+
+    // The first dirty run writes a file under the cache mount.
+    const write_args = [_][]const u8{ "payload", "/c/state.txt" };
+    try std.testing.expectEqual(@as(u8, 0), try runPayload(&system, root, &mounts, write_args[0..]));
+
+    // The write landed in the linux executor's state dir, not in the job dir.
+    var host_buf: [16]u8 = undefined;
+    const host_data = try tmp.dir.readFile(io, "exec/linux/cache/v1/it-cache/state.txt", &host_buf);
+    try std.testing.expectEqualStrings("spawn-ok\n", host_data);
+
+    // A second dirty run observes the persisted file.
+    const check_args = [_][]const u8{ "payload", "check", "/c/state.txt", "spawn-ok\n" };
+    try std.testing.expectEqual(@as(u8, 0), try runPayload(&system, root, &mounts, check_args[0..]));
+
+    // Empty mode gives a fresh empty directory, so the same check fails. The
+    // task is bit-identical to the dirty check above, which also proves the
+    // result cache skipped it: a cached hit would have returned 0.
+    system.execs.linux.cache_mode = .empty;
+    try std.testing.expectEqual(@as(u8, 1), try runPayload(&system, root, &mounts, check_args[0..]));
+}
+
 test "linux.cspawn overlay mount round-trips through the marshaller" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -778,6 +853,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     }
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
+
 
 test "linux.cspawn proxies outbound TCP through a tun interface" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;

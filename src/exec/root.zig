@@ -270,7 +270,7 @@ pub const Executor = struct {
 
             var op_buf: [128]u8 = undefined;
             const op = opName(jc, task, &op_buf);
-            const cacheable = shouldCache(op);
+            const cacheable = shouldCache(op) and !taskUsesCache(jc, op, task);
 
             // First cache probe, deliberately outside the single-flight: a hit
             // is the common case and takes no synchronization.
@@ -350,6 +350,15 @@ pub const Executor = struct {
 pub fn shouldCache(op: []const u8) bool {
     if (std.mem.eql(u8, op, "want.build")) return false;
     return true;
+}
+
+// taskUsesCache reports whether `task` declares a cache mount and is therefore
+// non-hermetic: its result can depend on state that persists across runs, so
+// reusing a prior result (or storing this one for later) is unsound. Only
+// linux.cspawn carries mounts, so every other op returns false.
+fn taskUsesCache(jc: *sys.JobCtx, op: []const u8, task: sys.Task) bool {
+    if (!std.mem.eql(u8, op, "linux.cspawn")) return false;
+    return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
 }
 
 // opName resolves the task's op name bytes into `buf`. Best-effort: an

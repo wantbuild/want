@@ -42,6 +42,7 @@ the shim's form:
 | `empty_dir` | a fresh empty directory (on the in-memory root tmpfs). |
 | `tmpfs` | a fresh tmpfs with a caller-supplied byte limit. |
 | `drive` | a fresh host-disk-backed scratch directory `drive-<n>` under the job dir, bound read-write and removed when the task ends. Never occupies RAM; the `size` parameter is advisory (not enforced). |
+| `cache` | a named shared volume. With `cache_mode = empty` it is a fresh empty directory per mount; with `cache_mode = dirty` (the default) it is a persistent directory under the executor's state dir, bound read-write and shared across runs. Never occupies RAM. See below. |
 | `overlay` | an overlayfs whose read-only lower and writable upper are each another mount source (e.g. a cached `snapshot` lower with a `drive` or `tmpfs` upper). The lower must be read-only (`snapshot` or a port); the upper must be writable (`drive`/`tmpfs`/`host_rw` port). Keeps snapshot materialization cached while sending additions to a chosen backing store. |
 | `devpts` | a fresh devpts instance (`newinstance`). |
 | `devnull` | binds the shim's `/dev/null`; a null device without a caller-named host path. |
@@ -69,6 +70,32 @@ Because tmpfs is RAM, tmpfs uppers are deliberately small. The container root
 that need real scratch give the overlay a `drive` upper instead, or name a
 larger `tmpfs`. An `overlay` with a drive upper is the way to make a whole tree
 writable without materializing it into RAM.
+
+## Cache volumes
+
+A `cache` mount names a shared volume instead of describing one: `(linux.cache
+"zig-build")`. The executor's `cache_mode` decides what the name resolves to:
+
+- `empty` — a fresh `empty_dir` per mount. The run is hermetic with respect to
+  caches: nothing written under the mount survives the container.
+- `dirty` — a persistent directory at
+  `{WANT_STATE_DIR}/exec/linux/cache/v1/<name>`, created on first use and bound
+  read-write. Every task that names the same cache sees the same directory,
+  across runs and concurrently, which is what makes a build cache useful. The
+  directory is never removed by the task cleanup (unlike a `drive`).
+
+The default is `dirty`: naming a cache is the explicit opt-in to sharing state
+across runs. A task that wants hermeticity can either avoid cache mounts or be
+run with the executor's `cache_mode` set to `empty`.
+
+Cache names come from untrusted task specs, so they are validated before any
+path is opened: non-empty, at most 255 bytes, drawn from `[A-Za-z0-9._-]`, and
+never `.` or `..`. This confines every cache to the executor's state dir.
+
+Because a task with a cache mount is non-hermetic, the executor's result cache
+skips `linux.cspawn` tasks that declare one (see `taskUsesCache`): their result
+is neither served from nor stored in the task cache. Concurrency is the caller's
+responsibility — two containers sharing a cache see each other's writes.
 
 ## Devices
 
@@ -123,7 +150,9 @@ cgroup namespaces. The trust boundary is the host user that runs `want`:
   `/dev/tty` is the exception with real exposure, hence the substitution.
 - **Host paths are explicit capabilities.** `host_ro`/`host_rw` mounts only
   come from ports the caller was given (`cwd`, `devnull`, worktrees); a script
-  cannot mount an arbitrary host path it was not handed.
+  cannot mount an arbitrary host path it was not handed. A `cache` mount is the
+  one executor-chosen host path: its name is validated and resolved beneath the
+  executor's state dir, never taken as a path.
 - **No network by default.** A container gets only the interfaces its spec
   names. `internet` requires an internet capability port and is proxied through
   a userspace TUN stack (`net.zig`); `private`/`loopback` need no capability.
@@ -134,6 +163,8 @@ cgroup namespaces. The trust boundary is the host user that runs `want`:
 
 - Device cgroup delegation or an explicit device allowlist per task.
 - Cgroup delegation so runtimes can enforce resource limits.
+- Cache eviction. Dirty caches grow without bound; listing and pruning them is
+  left to the user for now (`{WANT_STATE_DIR}/exec/linux/cache/v1`).
 - Enforce the `drive` size. A hard per-mount disk cap needs either a loop-backed
   filesystem image or a FUSE passthrough with a byte quota; neither is available
   to an unprivileged userns today (loop and block mounts require

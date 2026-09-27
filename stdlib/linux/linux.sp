@@ -13,7 +13,7 @@ sys   = (#import "sys")
 /// MountSrc is the tagged union of mount sources, matching CSpawnTask's
 /// Mount.Src: a snapshot of an existing FS, a writable output capture, a fresh
 /// empty_dir/procfs/sysfs/cgroup2fs/devpts, a tmpfs, a host-disk-backed drive,
-/// or an overlay of two other mount sources.
+/// a named shared cache, or an overlay of two other mount sources.
 .MountSrc = (#TaggedUnion {
     .snapshot  = build.FS
     .output    = Unit
@@ -27,6 +27,7 @@ sys   = (#import "sys")
     .devnull   = Unit
     .devnodes  = Unit
     .drive     = B64
+    .cache     = String
     .overlay   = Overlay
 })
 
@@ -178,6 +179,15 @@ sys   = (#import "sys")
 /// here. A task may declare more than one drive; they are numbered in order.
 .drive = \(size: B64) MountSrc {
     {.drive = size}
+}
+
+/// cache mounts the named shared cache volume. Whether it is hermetic (a fresh
+/// empty directory each run) or persistent across runs is the host executor's
+/// cache_mode, not the task's choice: name a cache when the program is willing
+/// to reuse state across runs in exchange for speed. The name identifies the
+/// volume and must be a simple name (letters, digits, `_`, `.`, `-`).
+.cache = \(name: String) MountSrc {
+    {.cache = name}
 }
 
 /// overlay mounts an overlayfs with `rlayer` as its read-only lower layer and

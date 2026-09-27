@@ -79,9 +79,10 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
             (linux.mount "/zig" (linux.snapshot tool)),
             (linux.mount "/src" (linux.snapshot manifest)),
             (linux.mount "/out" (linux.output)),
-            // The fetch cache (/state) is on a drive: a host-disk-backed scratch
-            // directory removed when the task ends. It replaces a multi-GB
-            // tmpfs, so downloaded packages do not occupy RAM.
+            // The fetch caches stay per-run (a drive), unlike the build caches
+            // in buildArgs: the returned package tree is content-pinned by
+            // download.checked, and a warm Zig cache can produce a slightly
+            // different tree, which the pin rejects as a checksum mismatch.
             (linux.mount "/state" (linux.drive 8589934592)),
             (linux.mount "/tmp" (linux.tmpfs 10000000)), // 10 MB tmpfs
             (linux.mount "/proc" (linux.procfs)),
@@ -101,29 +102,32 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
 
 /// pkg fetches the Zig dependencies declared by the build.zig.zon in the
 /// source tree `src` and returns the resulting zig-pkg directory as a
-/// build.FS. The fetch task carries only build.zig.zon — the manifest is the
-/// sole input `zig build --fetch` reads — so editing any other file in `src`
-/// keeps the same task and its cached package directory instead of refetching.
-/// The fetch runs in a network-enabled container and its result is audited by
-/// download.checked against `hash`: on a checksum mismatch the build faults
-/// with a Failure naming the actual checksum, which should be pasted back into
-/// the caller's pin.
+/// build.FS. The fetch task carries the module's manifests — the root
+/// build.zig.zon and the build.zig.zon of every path dependency it names
+/// (e.g. this module's `vendor/`) — because `zig build --fetch` resolves each
+/// path dependency's manifest to discover the remote dependencies it brings
+/// in. Editing any other file in `src` keeps the same task and its cached
+/// package directory instead of refetching. The fetch runs in a
+/// network-enabled container and its result is audited by download.checked
+/// against `hash`: on a checksum mismatch the build faults with a Failure
+/// naming the actual checksum, which should be pasted back into the caller's
+/// pin.
 .pkg = \(jc: std.JobCtx, src: std.FS, hash: B256) std.FS {
-    manifest = (std.filterPaths jc src (paths.unit "build.zig.zon"))
+    manifests = (std.filterPaths jc src (paths.suffix "build.zig.zon"))
 
     (std.downloadChecked jc {
         .fs    = fetchPkgs
-        .input = (#anyValue manifest)
+        .input = (#anyValue manifests)
         .hash  = hash
     })
 }
 
 /// buildFlags are the fixed `zig build` arguments appended after the caller's
 /// arguments: the build file inside the mounted source, the install prefix on
-/// the output-capture mount, and the local cache directory. Dependencies are
-/// read from the mounted zig-pkg directory (ZIG_LOCAL_PKG_DIR), never the
-/// network.
-buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/out", "--cache-dir", "/tmp/zig-cache"])
+/// the output-capture mount, and the local cache directory (a named cache
+/// volume; see buildArgs). Dependencies are read from the mounted zig-pkg
+/// directory (ZIG_LOCAL_PKG_DIR), never the network.
+buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/out", "--cache-dir", "/cache/local"])
 
 /// buildArgs runs an arbitrary `zig build` command over the source tree `src`
 /// and returns the CSpawnResult: the container's exit code plus the output tree
@@ -136,17 +140,20 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// run executables against a libc userland, which the bare Zig distribution
 /// does not provide. The pinned Zig distribution is mounted at /zig, the
 /// fetched package directory `pkgfs` (see pkg) at /src/zig-pkg (the value
-/// ZIG_LOCAL_PKG_DIR names), and /out is an output-capture mount. /tmp (HOME
-/// and the caches) is a drive.
+/// ZIG_LOCAL_PKG_DIR names), and /out is an output-capture mount. /tmp is
+/// scratch (HOME, TMPDIR, git templates). The Zig local cache (--cache-dir)
+/// and global cache are named cache volumes that persist across runs, so a
+/// rebuild after some inputs change reuses compiled artifacts instead of
+/// recompiling everything.
 ///
 /// The source at /src is an overlay: the cached snapshot is the read-only
 /// lower layer and a 1 GB drive is the writable upper. `zig build` writes its
-/// generated embedded payloads (via addCopyFileToSource) and its .zig-cache
-/// back into the tree; those additions land on the drive, so the snapshot
-/// stays read-only, the source's materialization cache is reused across runs,
-/// and the small root tmpfs is never involved. The container has no network, so
-/// build steps may only use dependencies already in `pkgfs` or the source
-/// tree. stdout/stderr stream to the job log.
+/// generated embedded payloads (via addCopyFileToSource) back into the tree;
+/// those additions land on the drive, so the snapshot stays read-only, the
+/// source's materialization cache is reused across runs, and the small root
+/// tmpfs is never involved. The container has no network, so build steps may
+/// only use dependencies already in `pkgfs` or the source tree. stdout/stderr
+/// stream to the job log.
 .buildArgs = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS, args: (#List String)) linux.CSpawnResult {
     deb  = (debian.rootfs jc)
     dist = (latest jc)
@@ -161,7 +168,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
             "HOME=/tmp",
             "TMPDIR=/tmp",
             "XDG_CACHE_HOME=/tmp/cache",
-            "ZIG_GLOBAL_CACHE_DIR=/tmp/zig-global",
+            "ZIG_GLOBAL_CACHE_DIR=/cache/global",
             "ZIG_LOCAL_PKG_DIR=/src/zig-pkg",
             // The static git ships no templates directory; point it at an
             // existing empty directory so git does not warn on every run.
@@ -176,15 +183,21 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
             (linux.mount "/zig" (linux.snapshot tool)),
             // The source is an overlay: the cached snapshot is the read-only
             // lower, and a 1 GB drive is the writable upper. `zig build` writes
-            // its generated embedded payloads and .zig-cache back into the
-            // tree; those additions land on the drive, so the snapshot stays
-            // untouched and the small root tmpfs is not involved.
+            // its generated embedded payloads back into the tree; those
+            // additions land on the drive, so the snapshot stays untouched and
+            // the small root tmpfs is not involved.
             (linux.mount "/src" (linux.overlay (linux.snapshot src) (linux.drive 1073741824))),
             (linux.mount "/src/zig-pkg" (linux.snapshot pkgfs)),
             (linux.mount "/out" (linux.output)),
-            // The build cache (/tmp) is on a drive: a host-disk-backed scratch
-            // directory removed when the task ends, instead of a multi-GB
-            // tmpfs that would consume RAM.
+            // The Zig build caches are named cache volumes shared across runs:
+            // the local cache (--cache-dir) holds this project's compiled
+            // artifacts, and the global cache holds compiler outputs reused
+            // across projects. Persisting them is what makes an incremental
+            // `want build` skip recompilation.
+            (linux.mount "/cache/local" (linux.cache "zig-local")),
+            (linux.mount "/cache/global" (linux.cache "zig-global")),
+            // /tmp stays scratch (HOME, TMPDIR, git templates), so it is a
+            // drive removed when the task ends rather than a persistent cache.
             (linux.mount "/tmp" (linux.drive 8589934592)),
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/sys" (linux.sysfs)),

@@ -20,8 +20,18 @@ const net = @import("net.zig");
 /// async-signal-safe, so it cannot walk the job tree.
 pub var active_container_pgid = std.atomic.Value(i32).init(0);
 
+/// CacheMode selects how `cache` mounts are backed. `.empty` gives each cache
+/// mount a fresh, empty directory, so a run is hermetic with respect to
+/// caches; `.dirty` binds a persistent directory under the executor's state
+/// dir, shared by name across runs. See DESIGN.md.
+pub const CacheMode = enum { empty, dirty };
+
 pub const Executor = struct {
     state_dir: std.Io.Dir,
+    /// cache_mode is the policy for `cache` mounts. It defaults to `.dirty`:
+    /// only a task that explicitly declares a cache mount opts into state
+    /// shared across runs, and naming a cache is that opt-in.
+    cache_mode: CacheMode = .dirty,
 
     pub fn init(state_dir: std.Io.Dir) Executor {
         return .{ .state_dir = state_dir };
@@ -164,6 +174,21 @@ pub const Executor = struct {
                     drive_count += 1;
                     const abs_path = try realDirPath(io, alloc, dir);
                     break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
+                },
+                // A cache is a named shared volume. In empty mode it becomes a
+                // fresh empty directory each run; in dirty mode it is a bind
+                // of a persistent directory named by `name` under the
+                // executor's state dir, shared across runs. As with a drive,
+                // the shim only ever sees the resolved source (empty_dir or
+                // host_rw).
+                .cache => |name| switch (self.cache_mode) {
+                    .empty => .{ .dst = m.dst, .src = .empty_dir },
+                    .dirty => blk: {
+                        const dir = try openCacheDir(io, self.state_dir, name);
+                        defer dir.close(io);
+                        const abs_path = try realDirPath(io, alloc, dir);
+                        break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
+                    },
                 },
                 .snapshot => |root| blk: {
                     // A snapshot is read-only: bind its cached materialization
@@ -656,6 +681,35 @@ fn createDriveDir(io: std.Io, job_dir: std.Io.Dir, n: u32) !std.Io.Dir {
     return job_dir.openDir(io, name, .{ .iterate = true });
 }
 
+/// openCacheDir opens (creating if needed) the persistent directory backing
+/// the cache named `name`, under {executor state dir}/cache/v1. Unlike a
+/// drive, the returned directory is never removed by the task cleanup: it
+/// outlives the run and is shared by every task that names the same cache.
+fn openCacheDir(io: std.Io, state_dir: std.Io.Dir, name: []const u8) !std.Io.Dir {
+    try validateCacheName(name);
+    const root_path = "cache/v1";
+    try state_dir.createDirPath(io, root_path);
+    var root = try state_dir.openDir(io, root_path, .{});
+    defer root.close(io);
+    try root.createDirPath(io, name);
+    return root.openDir(io, name, .{ .iterate = true });
+}
+
+/// validateCacheName rejects names that would escape the cache root or are
+/// otherwise unusable as a directory name. A cache name arrives in an
+/// untrusted task spec, so it is validated before any filesystem operation:
+/// without this, `..` or an embedded `/` would let a spec name an arbitrary
+/// path. The accepted set is intentionally narrow: a non-empty name of at
+/// most 255 bytes drawn from [A-Za-z0-9._-], and neither "." nor "..".
+fn validateCacheName(name: []const u8) !void {
+    if (name.len == 0 or name.len > 255) return error.InvalidCacheName;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidCacheName;
+    for (name) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '_' or c == '-';
+        if (!ok) return error.InvalidCacheName;
+    }
+}
+
 // realDirPath resolves `dir` to an absolute host filesystem path.
 fn realDirPath(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir) ![]u8 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -879,6 +933,12 @@ pub const CSpawnTask = struct {
             /// contents never occupy RAM, so jobs that need scratch space
             /// should use a drive rather than a large root tmpfs.
             drive: u64,
+            /// cache mounts a named shared volume. The executor's cache_mode
+            /// decides the backing: `.empty` gives a fresh, empty directory
+            /// (hermetic); `.dirty` binds a persistent directory under the
+            /// executor's state dir, shared by name across runs and tasks. See
+            /// DESIGN.md.
+            cache: []const u8,
             /// overlay mounts an overlayfs: `rlayer` is the read-only lower
             /// layer and `wlayer` is the writable upper, both themselves mount
             /// sources (e.g. a snapshot lower with a drive upper). The layers
@@ -963,7 +1023,56 @@ pub fn createHostPathMountSrc(s: *sys.System, p: []const u8, perm: enum { host_r
     return .{ .port = mport };
 }
 
+/// taskUsesCache reports whether a linux.cspawn task declares any `cache`
+/// mount. Such a task is non-hermetic: its result may depend on state that
+/// persists across runs, so it must not be served from (or stored in) the
+/// executor's result cache. The input is decoded into a scratch arena; an
+/// input that cannot be decoded is reported as using a cache so a malformed
+/// task is never cached.
+pub fn taskUsesCache(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, task: sys.Task) bool {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const t = sys.unmarshalTask(
+        .{.{ "cspawn", "linux.cspawn", CSpawnTask }},
+        exec_root.task_marshaller,
+        arena.allocator(),
+        io,
+        ro,
+        task,
+    ) catch return true;
+    switch (t) {
+        .cspawn => |spawn_task| {
+            for (spawn_task.mounts) |m| {
+                switch (m.src) {
+                    .cache => return true,
+                    else => {},
+                }
+            }
+        },
+    }
+    return false;
+}
+
 test {
     std.testing.refAllDecls(@This());
     _ = @import("spawn_test.zig");
+}
+
+test "validateCacheName accepts safe names and rejects path escapes" {
+    try validateCacheName("zig-build");
+    try validateCacheName("a.b_c-1");
+    try validateCacheName("0");
+
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName(""));
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName("."));
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName(".."));
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName("a/b"));
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName("../escape"));
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName("/etc"));
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName("a b"));
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName("a\x00b"));
+
+    var long: [256]u8 = @splat('a');
+    try validateCacheName(long[0..255]);
+    try std.testing.expectError(error.InvalidCacheName, validateCacheName(long[0..]));
 }
