@@ -19,12 +19,15 @@ pub const renderDiags = buildm.renderDiags;
 pub const planFromWire = buildm.planFromWire;
 pub const plan = buildm.plan;
 pub const planUnvalidated = buildm.planUnvalidated;
+pub const planUnvalidatedSink = buildm.planUnvalidatedSink;
 pub const validatePlan = buildm.validatePlan;
 pub const logPlan = buildm.logPlan;
 pub const filterInputTree = buildm.filterInputTree;
 pub const shapeResult = buildm.shapeResult;
 pub const freeBuiltFiles = buildm.freeBuiltFiles;
 pub const BuiltFile = buildm.BuiltFile;
+pub const RootJob = buildm.RootJob;
+pub const JobSink = buildm.JobSink;
 pub const PathSet = pathset.PathSet;
 /// wasmTask is the want-init task builder: it matches `pipeline.TaskBuilder`
 /// and runs the embedded want-init payload against a worktree snapshot.
@@ -217,69 +220,18 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
 }
 
 /// buildWorkspace is the `want build`/`want ls`/`want cat` entrypoint. It loads
-/// the module from the caller-supplied `source` snapshot: the root WANT file is
-/// parsed into a ModuleConfig through spore's Builder.evalScript, and the tree
-/// is filtered down to the .want/.wants planning files. It then plans the build
-/// (DESIGN steps 2-3): every planning file is evaluated into targets by the
-/// want.plan op, and the resulting Plan is validated against the source tree
-/// and across targets. Finally it runs the build (DESIGN step 4) and returns
-/// the merged output tree.
+/// the module from the caller-supplied `source` snapshot, plans the build, and
+/// runs it (DESIGN steps 1-4), returning the merged output tree. It is a thin
+/// wrapper over WBS for callers that do not need to inspect the build while it
+/// runs.
 ///
 /// The output is never written to disk: it lives in the system's content
 /// store, so `want ls`/`want cat` read it back by path. The caller must keep
-/// `jsys` alive while using the returned Root.
+/// `jsys` alive while using the returned Segment.
 pub fn buildWorkspace(jsys: *sys.System, source: Source) !wantfs.Segment {
-    const io = jsys.io;
-    const alloc = jsys.alloc;
-
-    // The snapshot's blobs live in its own store, so reads and writes (the
-    // parsed config and the filtered planning tree) go through that store's
-    // RW handle.
-    const rw = source.rw;
-
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-    defer diags.deinit();
-
-    var mod = buildm.Module.load(io, alloc, rw, source.segment, &diags) catch |err| {
-        if (err != error.NotAModule and err != error.InvalidModuleConfig) return err;
-        switch (err) {
-            error.NotAModule => std.log.err("not a module: no WANT file at the root of the current directory", .{}),
-            error.InvalidModuleConfig => std.log.err("not a module: the WANT file is not a valid module config", .{}),
-            else => unreachable,
-        }
-        if (diags.count() > 0) {
-            // Re-read the WANT source so the diagnostics carry line/column
-            // positions. If the re-read fails, fall back to the bare
-            // diagnostics render (byte offsets only).
-            const rendered = if (wantfs.readFileAlloc(io, alloc, rw.ro(), source.segment, buildm.MODULE_CONFIG_PATH)) |src| blk: {
-                defer alloc.free(src);
-                break :blk try buildm.renderDiags(alloc, src, &diags);
-            } else |_| try diags.render(alloc);
-            defer alloc.free(rendered);
-            std.log.err("{s}", .{rendered});
-        }
-        return err;
-    };
-    defer mod.modcfg.deinit(alloc);
-
-    std.log.info("parsed module config: vcs={s}", .{mod.modcfg.vcs});
-
-    // Plan the build (DESIGN steps 2-3): the want.plan job evaluates every
-    // .want/.wants file into targets, and the result is validated against
-    // the source tree and across targets before anything runs. The embedded
-    // want stdlib is rendered as a wantfs tree in the snapshot store (the
-    // store cfgfs lives in) so the plan op can import the .want files'
-    // build/paths/zig packages.
-    const stdlib_root = try wantStdLibRoot(alloc, io, source.wo);
-    var planned = try buildm.plan(jsys, rw, mod, stdlib_root);
-    defer planned.deinit(alloc);
-    std.log.info("plan ready: {d} target(s)", .{planned.targets.len});
-    try buildm.logPlan(alloc, planned);
-
-    // Run the build (DESIGN step 4): every target's do proc executes as an
-    // mvm.run job against its own build context, and the shaped results are
-    // merged into the build's output tree, which is returned.
-    return try build(jsys, rw, mod, planned);
+    var wbs = try WBS.load(jsys, source);
+    defer wbs.deinit();
+    return wbs.run();
 }
 
 /// spawnBuild is the `want build` entrypoint: it runs the workspace build and
@@ -288,6 +240,155 @@ pub fn buildWorkspace(jsys: *sys.System, source: Source) !wantfs.Segment {
 pub fn spawnBuild(jsys: *sys.System, source: Source) !void {
     _ = try buildWorkspace(jsys, source);
 }
+
+/// WBS is one build invocation: the system it runs on, the module it loaded,
+/// the plan it derived, and the root jobs that carry the plan out. It retains
+/// the intermediate results (the parsed module config, the plan, per-target
+/// jobs, and the merged output) so callers — notably the CLI's tty renderer —
+/// can inspect a build while it runs and after it finishes. The system and the
+/// jobs are borrowed; the jobs live until the system is deinitialized.
+pub const WBS = struct {
+    system: *sys.System,
+    source: Source,
+    /// stdlib is the embedded want stdlib rendered into the snapshot store.
+    stdlib: wantfs.Segment,
+    /// mod is the loaded module (srcfs, cfgfs, plansrc, modcfg).
+    mod: buildm.Module,
+    /// plan is set once planning and validation succeed.
+    plan: ?buildm.Plan = null,
+    /// plan_job is the root job that evaluated the planning files.
+    plan_job: ?buildm.RootJob = null,
+    /// target_jobs holds one root job per planned target, in plan order.
+    target_jobs: std.ArrayListUnmanaged(buildm.RootJob) = .empty,
+    /// output is the merged build output, set after a successful run.
+    output: ?wantfs.Segment = null,
+    /// lock guards plan_job, target_jobs, and plan while a renderer reads them
+    /// on another thread. The build thread takes it only around mutations.
+    lock: std.Io.Mutex = .init,
+
+    /// load parses the module config from `source` and renders the embedded
+    /// want stdlib into the snapshot store, the same way `want build` does
+    /// before planning. Errors match `buildWorkspace`: error.NotAModule when
+    /// the WANT file is missing and error.InvalidModuleConfig when it does not
+    /// parse (compile diagnostics are logged, as today).
+    pub fn load(system: *sys.System, source: Source) !WBS {
+        const io = system.io;
+        const alloc = system.alloc;
+        const rw = source.rw;
+
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+        defer diags.deinit();
+
+        var mod = buildm.Module.load(io, alloc, rw, source.segment, &diags) catch |err| {
+            if (err != error.NotAModule and err != error.InvalidModuleConfig) return err;
+            switch (err) {
+                error.NotAModule => std.log.err("not a module: no WANT file at the root of the current directory", .{}),
+                error.InvalidModuleConfig => std.log.err("not a module: the WANT file is not a valid module config", .{}),
+                else => unreachable,
+            }
+            if (diags.count() > 0) {
+                // Re-read the WANT source so the diagnostics carry line/column
+                // positions. If the re-read fails, fall back to the bare
+                // diagnostics render (byte offsets only).
+                const rendered = if (wantfs.readFileAlloc(io, alloc, rw.ro(), source.segment, buildm.MODULE_CONFIG_PATH)) |src| blk: {
+                    defer alloc.free(src);
+                    break :blk try buildm.renderDiags(alloc, src, &diags);
+                } else |_| try diags.render(alloc);
+                defer alloc.free(rendered);
+                std.log.err("{s}", .{rendered});
+            }
+            return err;
+        };
+        errdefer mod.modcfg.deinit(alloc);
+
+        const stdlib = try wantStdLibRoot(alloc, io, source.wo);
+        return .{
+            .system = system,
+            .source = source,
+            .stdlib = stdlib,
+            .mod = mod,
+        };
+    }
+
+    /// deinit frees the module config, the plan, and the job list. The output
+    /// Segment and the `*sys.Job`s are owned elsewhere (the system store and
+    /// the system's job cache) and are not freed here.
+    pub fn deinit(self: *WBS) void {
+        const alloc = self.system.alloc;
+        if (self.plan) |*p| p.deinit(alloc);
+        self.plan = null;
+        self.target_jobs.deinit(alloc);
+        self.mod.modcfg.deinit(alloc);
+    }
+
+    /// run plans and builds the module (DESIGN steps 2-4) and returns the
+    /// merged output tree, exactly as `buildWorkspace` does. Failures match
+    /// `buildWorkspace`: error.PlanFailed, error.InvalidPlan, error.BuildFailed,
+    /// error.DuplicateOutput, plus any system error.
+    pub fn run(self: *WBS) !wantfs.Segment {
+        const system = self.system;
+        const io = system.io;
+        const alloc = system.alloc;
+        const rw = self.source.rw;
+
+        std.log.info("parsed module config: vcs={s}", .{self.mod.modcfg.vcs});
+
+        // The plan op reports its root job through the sink before it is
+        // awaited, so a renderer watching `roots` sees the plan phase live.
+        var planned = try buildm.planUnvalidatedSink(system, rw, self.mod, self.stdlib, .{
+            .ctx = self,
+            .add = addPlanJob,
+        });
+        var adopted = false;
+        errdefer if (!adopted) planned.deinit(alloc);
+
+        if (try buildm.validatePlan(io, alloc, rw.ro(), self.mod, planned)) |issues| {
+            defer alloc.free(issues);
+            std.log.err("{s}", .{issues});
+            return error.InvalidPlan;
+        }
+        std.log.info("plan ready: {d} target(s)", .{planned.targets.len});
+        try buildm.logPlan(alloc, planned);
+
+        self.plan = planned;
+        adopted = true;
+
+        const out = try buildSink(system, rw, self.mod, self.plan.?, .{
+            .ctx = self,
+            .add = addTargetJob,
+        });
+        self.output = out;
+        return out;
+    }
+
+    /// roots copies this invocation's root jobs, plan job first, under the
+    /// lock. The returned slice is `alloc`-owned; each RootJob borrows the
+    /// plan's strings and the system's jobs.
+    pub fn roots(self: *WBS, alloc: std.mem.Allocator) ![]buildm.RootJob {
+        self.lock.lockUncancelable(self.system.io);
+        defer self.lock.unlock(self.system.io);
+
+        var out = std.ArrayListUnmanaged(buildm.RootJob).empty;
+        errdefer out.deinit(alloc);
+        if (self.plan_job) |p| try out.append(alloc, p);
+        try out.appendSlice(alloc, self.target_jobs.items);
+        return out.toOwnedSlice(alloc);
+    }
+
+    fn addPlanJob(ctx: ?*anyopaque, job: buildm.RootJob) void {
+        const self: *WBS = @ptrCast(@alignCast(ctx.?));
+        self.lock.lockUncancelable(self.system.io);
+        defer self.lock.unlock(self.system.io);
+        self.plan_job = job;
+    }
+
+    fn addTargetJob(ctx: ?*anyopaque, job: buildm.RootJob) void {
+        const self: *WBS = @ptrCast(@alignCast(ctx.?));
+        self.lock.lockUncancelable(self.system.io);
+        defer self.lock.unlock(self.system.io);
+        self.target_jobs.append(self.system.alloc, job) catch {};
+    }
+};
 
 /// Child is one immediate child of a listed directory: its name and whether it
 /// is a directory.
@@ -420,6 +521,13 @@ fn assembleBuildCtx(bsys: *sys.System, input_tree: wantfs.Segment) !sys.exec.wan
 /// target failure is logged with its Failure value; after all targets
 /// finish, any failure yields error.BuildFailed.
 pub fn build(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.Plan) !wantfs.Segment {
+    return buildSink(jsys, s, mod, p, .{});
+}
+
+/// buildSink is build, additionally reporting each target's root job to
+/// `sink` as it is spawned (before it is awaited), so callers tracking a
+/// build's jobs can watch the target phase live.
+pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.Plan, sink: buildm.JobSink) !wantfs.Segment {
     const io = jsys.io;
     const alloc = jsys.alloc;
 
@@ -427,7 +535,7 @@ pub fn build(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.Plan
     var running = std.array_list.Managed(Running).init(alloc);
     defer running.deinit();
 
-    for (p.targets) |t| {
+    for (p.targets, 0..) |t, i| {
         const input_tree = try buildm.filterInputTree(io, alloc, s, mod.srcfs, t);
         const ctx = try assembleBuildCtx(jsys, input_tree);
         const run_task = sys.Task{
@@ -438,6 +546,12 @@ pub fn build(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.Plan
             }),
         };
         const spawned = try jsys.spawn(s.ro(), run_task, try sys.systemLimit());
+        sink.add(sink.ctx, .{
+            .id = spawned[0],
+            .job = spawned[1],
+            .src = t.src,
+            .target = &p.targets[i],
+        });
         try running.append(.{ .t = t, .job = spawned[1] });
         std.log.info("build: spawned job for target from {s}", .{t.src});
     }

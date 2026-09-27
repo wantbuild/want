@@ -1,0 +1,22 @@
+//! tui is the CLI's terminal renderer: while a build runs on stdout is a tty,
+//! it paints a live tree of the jobs this invocation spawned (the plan job,
+//! one root job per target, and every descendant), with a fixed top bar
+//! showing the build's start time, an OK counter, running/failed counts, and
+//! elapsed time. Failed jobs stay rendered with a red x in the left margin.
+//!
+//! The module is deliberately free of raylib (and of the `ui` module) so the
+//! static CLI can link it; it depends only on `sys` and `want`.
+
+pub const Reporter = @import("reporter.zig").Reporter;
+pub const Finish = @import("reporter.zig").Finish;
+pub const model = @import("model.zig");
+pub const render = @import("render.zig");
+
+test {
+    // Force analysis (and therefore test collection) of every file in the
+    // module: a bare `pub const x = @import(...)` does not pull in a file's
+    // tests on its own.
+    _ = @import("model.zig");
+    _ = @import("render.zig");
+    _ = @import("reporter.zig");
+}

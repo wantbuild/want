@@ -6,6 +6,7 @@ const fmt_cmd = @import("fmt.zig");
 const want = @import("want");
 const pipeline = @import("pipeline");
 const wantfs = @import("wantfs");
+const tui = @import("tui");
 
 const exec_linux = sys.exec.linux;
 
@@ -13,6 +14,17 @@ const exec_linux = sys.exec.linux;
 /// container was active (the handler killed it; the command unwinds and the
 /// CLI exits with the interrupted status).
 var interrupted = std.atomic.Value(bool).init(false);
+
+/// active_reporter is the live tty job-tree renderer, when one is running. The
+/// logger and the signal handler consult it; it is null whenever no build is
+/// being rendered on a tty.
+var active_reporter: std.atomic.Value(?*tui.Reporter) = .init(null);
+
+/// log_level is the runtime log filter, configured by WANT_LOG_LEVEL. It
+/// defaults to errors only: normal builds stay quiet (the tty job tree carries
+/// progress), and `WANT_LOG_LEVEL=info`/`debug` restores the chattier output.
+/// It is written once in main before any thread exists and read-only after.
+var log_level: std.log.Level = .err;
 
 /// program_io and program_start are shared with timedLogFn, which has no io
 /// parameter of its own: main sets them (before anything logs) so every
@@ -23,12 +35,46 @@ var program_start: std.Io.Timestamp = undefined;
 
 pub const std_options: std.Options = .{
     .logFn = timedLogFn,
+    // Compile in every level so WANT_LOG_LEVEL can raise verbosity at runtime
+    // in release builds too (their default ceiling is only .info); timedLogFn
+    // applies the runtime filter.
+    .log_level = .debug,
 };
+
+/// LogLevelSetting is parseLogLevel's result: the level to use, and the
+/// unrecognized WANT_LOG_LEVEL value (if any) so main can report it.
+const LogLevelSetting = struct {
+    level: std.log.Level,
+    bad: ?[]const u8 = null,
+};
+
+/// parseLogLevel interprets WANT_LOG_LEVEL, accepting error/err, warn/warning,
+/// info, and debug case-insensitively. An unset or unrecognized value selects
+/// errors only; unrecognized values are returned in `bad`.
+fn parseLogLevel(value: ?[]const u8) LogLevelSetting {
+    const text = value orelse return .{ .level = .err };
+    if (std.ascii.eqlIgnoreCase(text, "error") or std.ascii.eqlIgnoreCase(text, "err")) return .{ .level = .err };
+    if (std.ascii.eqlIgnoreCase(text, "warn") or std.ascii.eqlIgnoreCase(text, "warning")) return .{ .level = .warn };
+    if (std.ascii.eqlIgnoreCase(text, "info")) return .{ .level = .info };
+    if (std.ascii.eqlIgnoreCase(text, "debug")) return .{ .level = .debug };
+    return .{ .level = .err, .bad = text };
+}
+
+/// logEnabled reports whether a message at `level` passes the WANT_LOG_LEVEL
+/// filter.
+fn logEnabled(level: std.log.Level) bool {
+    return @backingInt(level) <= @backingInt(log_level);
+}
 
 /// timedLogFn is std.log's default terminal formatter with the elapsed
 /// seconds since program start prepended to each line: a dim timestamp, then
-/// the colored level (and scope, when set), then the message.
+/// the colored level (and scope, when set), then the message. Messages above
+/// the WANT_LOG_LEVEL filter (default: errors only) are dropped. When a tty
+/// job tree is live, the tree region is erased first and repainted on the next
+/// frame, so log lines scroll above the tree instead of corrupting it.
 fn timedLogFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_literal), comptime format: []const u8, args: anytype) void {
+    if (!logEnabled(level)) return;
+
     const elapsed = program_start.durationTo(std.Io.Timestamp.now(program_io, .awake)).nanoseconds;
     const seconds: f64 = @as(f64, @floatFromInt(elapsed)) / std.time.ns_per_s;
 
@@ -38,6 +84,12 @@ fn timedLogFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_liter
     var buffer: [256]u8 = undefined;
     const stderr = std.debug.lockStderr(&buffer).terminal();
     defer std.debug.unlockStderr();
+
+    // logBegin/logEnd hold the reporter's lock across the whole line, so a
+    // frame cannot repaint between the erase and the message.
+    const reporter = active_reporter.load(.acquire);
+    if (reporter) |r| r.logBegin();
+    defer if (reporter) |r| r.logEnd();
 
     stderr.setColor(.dim) catch {};
     stderr.writer.print("[{d: >7.3}s] ", .{seconds}) catch {};
@@ -60,9 +112,12 @@ fn timedLogFn(comptime level: std.log.Level, comptime scope: @TypeOf(.enum_liter
 
 /// cliSignalHandler implements Ctrl-C for the CLI: if a container is running,
 /// kill it (the executor's blocking wait then returns and the command
-/// unwinds); otherwise exit directly. Only swap/kill happen here, keeping
-/// the handler async-signal-safe.
+/// unwinds); otherwise erase any live job-tree region and exit directly. Only
+/// swap/kill and an async-signal-safe erase happen here.
 fn cliSignalHandler(sig: std.posix.SIG) callconv(.c) void {
+    const reporter = active_reporter.load(.seq_cst);
+    if (reporter) |r| r.eraseForSignal();
+
     const pgid = exec_linux.active_container_pgid.swap(0, .seq_cst);
     if (pgid != 0) {
         std.posix.kill(-pgid, std.posix.SIG.KILL) catch {};
@@ -75,6 +130,11 @@ fn cliSignalHandler(sig: std.posix.SIG) callconv(.c) void {
 
 pub fn main(init: std.process.Init) !void {
     const alloc: std.mem.Allocator = init.gpa;
+
+    // WANT_LOG_LEVEL selects the CLI's log verbosity (default: errors only).
+    // Parse it before any thread exists; timedLogFn reads the global.
+    const log_setting = parseLogLevel(init.environ_map.get("WANT_LOG_LEVEL"));
+    log_level = log_setting.level;
 
     // Io.Evented (io_uring) has no networking yet (netLookup/netConnectIp/
     // net_send/net_write are stubs returning error.NetworkDown / panicking in
@@ -104,6 +164,16 @@ pub fn main(init: std.process.Init) !void {
     // since program start (see timedLogFn).
     program_io = io;
     program_start = std.Io.Timestamp.now(io, .awake);
+
+    // Report an unrecognized WANT_LOG_LEVEL directly (not through std.log, so
+    // it is visible even though the fallback level is errors only).
+    if (log_setting.bad) |bad| {
+        var stderr_buffer: [256]u8 = undefined;
+        var stderr_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);
+        const w = &stderr_writer.interface;
+        w.print("want: unknown WANT_LOG_LEVEL '{s}'; expected error, warn, info, or debug (using error)\n", .{bad}) catch {};
+        w.flush() catch {};
+    }
 
     const args = try init.minimal.args.toSlice(alloc);
     defer alloc.free(args);
@@ -156,29 +226,33 @@ pub fn main(init: std.process.Init) !void {
     std.posix.sigaction(std.posix.SIG.TERM, &sig_act, null);
 
     if (std.mem.eql(u8, command, "build-git")) {
-        const ref = if (args.len > 2) args[2] else "HEAD";
-        try buildGit(io, alloc, dir, &system, ref);
+        const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
+        const ref = commandArg(args[2..]) orelse "HEAD";
+        try buildGit(io, alloc, dir, &system, ref, tty_opts);
         return;
     }
 
     if (std.mem.eql(u8, command, "build")) {
+        const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
         var ws = try openWorkspace(io, &system);
         defer ws.deinit(alloc);
-        try runBuild(&system, ws.source());
+        try runBuild(&system, ws.source(), tty_opts);
         return;
     }
 
     if (std.mem.eql(u8, command, "ls")) {
-        const out = try buildForQuery(io, alloc, &system);
-        try want.listOutput(&system, out, if (args.len > 2) args[2] else "");
+        const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
+        const out = try buildForQuery(io, alloc, &system, tty_opts);
+        try want.listOutput(&system, out, commandArg(args[2..]) orelse "");
         return;
     }
 
     if (std.mem.eql(u8, command, "cat")) {
-        if (args.len < 3) return error.MissingArgument;
-        const out = try buildForQuery(io, alloc, &system);
-        want.catOutput(&system, out, args[2]) catch |err| {
-            std.log.err("cat: no output file '{s}' ({s})", .{ args[2], @errorName(err) });
+        const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
+        const path = commandArg(args[2..]) orelse return error.MissingArgument;
+        const out = try buildForQuery(io, alloc, &system, tty_opts);
+        want.catOutput(&system, out, path) catch |err| {
+            std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
             std.process.exit(1);
         };
         return;
@@ -248,16 +322,91 @@ fn openWorkspace(io: std.Io, bsys: *sys.System) !Workspace {
     return .{ .wt = wt, .snap = snap };
 }
 
+/// TtyOpts is the per-command decision on whether (and how) to render the
+/// live job tree: stdout must be a tty, the terminal must not be dumb, and
+/// `--no-tty` must be absent. Colors additionally require NO_COLOR to be
+/// unset.
+const TtyOpts = struct {
+    enabled: bool,
+    color: bool,
+};
+
+/// ttyOptions decides whether a command should render the live job tree.
+fn ttyOptions(io: std.Io, environ_map: anytype, args: []const [:0]const u8) TtyOpts {
+    if (hasFlag(args, "--no-tty")) return .{ .enabled = false, .color = false };
+    if (environ_map.get("TERM")) |term| {
+        if (std.mem.eql(u8, term, "dumb")) return .{ .enabled = false, .color = false };
+    }
+    const is_tty = std.Io.File.stdout().isTty(io) catch false;
+    const no_color = if (environ_map.get("NO_COLOR")) |v| v.len > 0 else false;
+    return .{ .enabled = is_tty, .color = is_tty and !no_color };
+}
+
+fn hasFlag(args: []const [:0]const u8, flag: []const u8) bool {
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, flag)) return true;
+    }
+    return false;
+}
+
+/// commandArg returns the first command argument that is not the `--no-tty`
+/// flag, so `ls`/`cat` keep their positional path and `build-git` its ref.
+fn commandArg(args: []const [:0]const u8) ?[]const u8 {
+    for (args) |arg| {
+        if (!std.mem.eql(u8, arg, "--no-tty")) return arg;
+    }
+    return null;
+}
+
+/// startReporter starts the live job-tree renderer for `wbs` when tty output
+/// is enabled and registers it with the logger and signal handler. Returns
+/// null when rendering is disabled or the renderer cannot start.
+fn startReporter(bys: *sys.System, wbs: *want.WBS, started_ms: i128, opts: TtyOpts) ?*tui.Reporter {
+    if (!opts.enabled) return null;
+    const rep = tui.Reporter.start(bys.alloc, bys.io, bys, wbs, started_ms, opts.color) catch return null;
+    active_reporter.store(rep, .release);
+    return rep;
+}
+
+/// finishReporter unregisters the reporter (so later log lines cannot disturb
+/// a frozen frame) and ends it: erase on success, freeze on failure. Idempotent
+/// with deinitReporter.
+fn finishReporter(rep: ?*tui.Reporter, status: tui.Finish) void {
+    if (rep) |r| {
+        active_reporter.store(null, .release);
+        r.finish(status);
+    }
+}
+
+fn deinitReporter(rep: ?*tui.Reporter) void {
+    if (rep) |r| r.deinit();
+}
+
 /// buildForQuery runs the workspace build and returns its output tree, for the
 /// read-only `ls`/`cat` commands. Build failures exit non-zero, matching
-/// `want build`.
-fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System) !want.wantfs.Segment {
+/// `want build`. A tty build renders the live job tree on stdout and erases it
+/// before the caller writes the query's output.
+fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System, tty_opts: TtyOpts) !want.wantfs.Segment {
     var ws = try openWorkspace(io, bys);
     defer ws.deinit(alloc);
-    return want.buildWorkspace(bys, ws.source()) catch |err| {
+
+    const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    var wbs = want.WBS.load(bys, ws.source()) catch |err| {
         if (isBuildFailure(err)) std.process.exit(1);
         return err;
     };
+    defer wbs.deinit();
+
+    const rep = startReporter(bys, &wbs, started_ms, tty_opts);
+    defer deinitReporter(rep);
+
+    const out = wbs.run() catch |err| {
+        finishReporter(rep, .failed);
+        if (isBuildFailure(err)) std.process.exit(1);
+        return err;
+    };
+    finishReporter(rep, .ok);
+    return out;
 }
 
 /// isBuildFailure reports whether `err` is one of the build failures the
@@ -273,11 +422,28 @@ fn isBuildFailure(err: anyerror) bool {
 /// runBuild runs the workspace build from `source` and exits non-zero on a
 /// build failure the builder has already reported; any other error propagates
 /// to the caller. Outputs stay in the store; nothing is materialized on disk.
-fn runBuild(system: *sys.System, source: want.Source) !void {
-    want.spawnBuild(system, source) catch |err| {
+/// When tty output is enabled the live job tree renders on stdout: erased on
+/// success, frozen on failure.
+fn runBuild(system: *sys.System, source: want.Source, tty_opts: TtyOpts) !void {
+    const io = system.io;
+    const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+
+    var wbs = want.WBS.load(system, source) catch |err| {
         if (isBuildFailure(err)) std.process.exit(1);
         return err;
     };
+    defer wbs.deinit();
+
+    const rep = startReporter(system, &wbs, started_ms, tty_opts);
+    defer deinitReporter(rep);
+
+    if (wbs.run()) |_| {
+        finishReporter(rep, .ok);
+    } else |err| {
+        finishReporter(rep, .failed);
+        if (isBuildFailure(err)) std.process.exit(1);
+        return err;
+    }
 }
 
 const RunOptions = struct {
@@ -362,7 +528,7 @@ fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
 /// optional argument, defaulting to HEAD) from the current repository into the
 /// system store, then builds it exactly as `want build` builds the workspace.
 /// Outputs stay in the store; nothing is materialized on disk.
-fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !void {
+fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8, tty_opts: TtyOpts) !void {
     const source = gitSource(io, alloc, dir, system, ref) catch |err| switch (err) {
         error.NotAGitRepository => {
             std.log.err("build-git: current directory is not a git repository", .{});
@@ -374,7 +540,7 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
         },
         else => return err,
     };
-    try runBuild(system, source);
+    try runBuild(system, source, tty_opts);
 }
 
 /// gitSource imports the tree of `ref` from the repository rooted at `dir` into
@@ -429,7 +595,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
 
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
-    try stdout_writer.writeAll("  build   Import and build the current workspace\n");
+    try stdout_writer.writeAll("  build   Import and build the current workspace (--no-tty disables the job tree)\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
@@ -438,6 +604,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.writeAll("  build-git [ref]  Build a WANT module loaded from Git (default ref: HEAD)\n");
     try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
+    try stdout_writer.writeAll("\nOn a tty, build/ls/cat/build-git render a live job tree on stdout.\n");
     try stdout_writer.flush();
 }
 
@@ -543,4 +710,49 @@ test "gitSource rejects a directory that is not a git repository" {
     defer system.deinit();
 
     try std.testing.expectError(error.NotAGitRepository, gitSource(io, alloc, plain_tmp.dir, &system, "HEAD"));
+}
+
+test "parseLogLevel defaults to errors and accepts level names" {
+    const Case = struct {
+        value: ?[]const u8,
+        level: std.log.Level,
+        bad: bool,
+    };
+    const cases = [_]Case{
+        .{ .value = null, .level = .err, .bad = false },
+        .{ .value = "error", .level = .err, .bad = false },
+        .{ .value = "ERR", .level = .err, .bad = false },
+        .{ .value = "warn", .level = .warn, .bad = false },
+        .{ .value = "Warning", .level = .warn, .bad = false },
+        .{ .value = "info", .level = .info, .bad = false },
+        .{ .value = "debug", .level = .debug, .bad = false },
+        // Anything else is errors-only, and flagged so main can report it.
+        .{ .value = "", .level = .err, .bad = true },
+        .{ .value = "trace", .level = .err, .bad = true },
+    };
+
+    for (cases) |case| {
+        const got = parseLogLevel(case.value);
+        try std.testing.expectEqual(case.level, got.level);
+        try std.testing.expectEqual(case.bad, got.bad != null);
+    }
+}
+
+test "log filtering honors the runtime level" {
+    const prev = log_level;
+    defer log_level = prev;
+
+    log_level = .err;
+    try std.testing.expect(logEnabled(.err));
+    try std.testing.expect(!logEnabled(.warn));
+    try std.testing.expect(!logEnabled(.info));
+    try std.testing.expect(!logEnabled(.debug));
+
+    log_level = .info;
+    try std.testing.expect(logEnabled(.warn));
+    try std.testing.expect(logEnabled(.info));
+    try std.testing.expect(!logEnabled(.debug));
+
+    log_level = .debug;
+    try std.testing.expect(logEnabled(.debug));
 }

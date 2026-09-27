@@ -1021,6 +1021,59 @@ test "build runs a trivial unit target" {
     try std.testing.expectEqualStrings("hi\n", data);
 }
 
+test "WBS records the plan and target jobs" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "hello.txt.want", .data = buildUnitSnippet },
+        .{ .path = "input.txt", .data = "hi\n" },
+    });
+    defer f.deinit(alloc);
+
+    const rw = f.system.fsstore.rw();
+    const source = want.Source{ .ro = rw.ro(), .wo = rw.wo(), .rw = rw, .segment = f.mod.srcfs };
+
+    var wbs = try want.WBS.load(&f.system, source);
+    defer wbs.deinit();
+
+    // Nothing is recorded before the build starts.
+    {
+        const roots = try wbs.roots(alloc);
+        defer alloc.free(roots);
+        try std.testing.expectEqual(@as(usize, 0), roots.len);
+    }
+
+    const out = try wbs.run();
+    const data = try wantfs.readFileAlloc(io, alloc, rw.ro(), out, "hello.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("hi\n", data);
+
+    // The WBS retains the plan job and one root job per target, with the
+    // planning file each target came from.
+    const roots = try wbs.roots(alloc);
+    defer alloc.free(roots);
+    try std.testing.expectEqual(@as(usize, 2), roots.len);
+    try std.testing.expectEqualStrings("want.plan", roots[0].src);
+    try std.testing.expectEqualStrings("hello.txt.want", roots[1].src);
+
+    // The retained plan is the same one the target job points into.
+    try std.testing.expect(wbs.plan != null);
+    try std.testing.expectEqual(@as(usize, 1), wbs.plan.?.targets.len);
+    try std.testing.expect(roots[1].target == &wbs.plan.?.targets[0]);
+
+    // Both root jobs finished (and are readable after the build).
+    try std.testing.expect(switch ((try roots[0].job.info()).state) {
+        .done => true,
+        .running => false,
+    });
+    try std.testing.expect(switch ((try roots[1].job.info()).state) {
+        .done => true,
+        .running => false,
+    });
+}
+
 test "build shifts a unit target's tree under its output" {
     const alloc = std.testing.allocator;
     var f = try PlanFixture.init(alloc, &.{

@@ -23,7 +23,7 @@ Lisp-like language that compiles to Mycelium values.
 
 | Command | Purpose |
 | --- | --- |
-| `want build` | Load the module in the current directory, plan, and build all targets. |
+| `want build` | Load the module in the current directory, plan, and build all targets. On a tty, renders the live job tree (`--no-tty` disables). |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
 | `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
@@ -42,6 +42,25 @@ Environment:
 - `WANT_STATE_DIR` — where Want stores its content cache, job dirs, and task
   cache. Defaults to `$HOME/.want`. Point it at a roomier filesystem when the
   default is too small. `want config` prints the resolved value.
+- `WANT_LOG_LEVEL` — CLI log verbosity: `error` (the default), `warn`,
+  `info`, or `debug`, case-insensitive (`err` and `warning` are accepted too).
+  `info` restores the per-job log lines; anything unrecognized falls back to
+  `error` with a notice on stderr.
+- `NO_COLOR` — disables color in the tty job tree (the tree still renders).
+- `TERM=dumb` — disables the tty job tree, as does a non-tty stdout.
+
+**Live job tree.** On a tty, `build`, `build-git`, `ls`, and `cat` render a
+live job tree on stdout while they run. Every line — starting with the build's
+own root line — follows the same pattern: a state glyph and the elapsed time
+in the left margin, then the rest. The root line reads
+`⠋[2.600s] want build · started <UTC> · OK: <n> · run: <n> · fail: <n>`, and
+each job spawned by this invocation (the `want.plan` root, one `mvm.run` root
+per target, and their descendants) follows with its op, planning file, job ID,
+and input/result refs. The glyph is a spinner while the job runs (`⠋[1.200s]`)
+and a check with the total duration once it finishes (`✓[30.001s]`; a red `x`
+for failures). Failed jobs stay rendered even when the tree is cut to the
+terminal. std.log lines keep streaming on stderr, scrolling above the tree.
+Pass `--no-tty` to force plain log output.
 
 **Outputs are not written to your working tree.** `want build` computes the
 output tree into the content store; `want ls`/`want cat` read it back. To put a

@@ -1,0 +1,615 @@
+//! Pure rendering of a job-tree snapshot into the terminal frame: a fixed top
+//! bar (build start time, OK/running/failed counters, elapsed) followed by one
+//! indented line per job. No I/O, so the whole thing is unit-testable.
+
+const std = @import("std");
+const model = @import("model.zig");
+
+/// Glyphs for the left margin state column.
+const glyph_ok = "✓";
+const glyph_failed = "✗";
+const glyph_unavailable = "?";
+const spinners = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
+
+/// ANSI colors. Only emitted when Options.color is set; NO_COLOR handling is
+/// the caller's job (the CLI).
+const col_dim = "\x1b[2m";
+const col_reset = "\x1b[0m";
+const col_green = "\x1b[32m";
+const col_yellow = "\x1b[33m";
+const col_bold_red = "\x1b[1;31m";
+
+pub const Options = struct {
+    width: usize = 80,
+    max_lines: usize = 24,
+    color: bool = false,
+    /// spinner is the animation frame; the reporter increments it per paint.
+    spinner: usize = 0,
+};
+
+/// render formats one frame: the top bar plus the tree, newline-separated with
+/// no trailing newline. Every line fits `opts.width` display columns, and at
+/// most `opts.max_lines` lines are produced. Failed jobs are kept even when
+/// the tree must be cut to fit.
+pub fn render(alloc: std.mem.Allocator, snap: *const model.Snapshot, opts: Options) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+
+    // One duration width for the whole frame, so the build's root line and
+    // every job line have their bodies start in the same column.
+    const dur_width = durationWidth(snap);
+
+    try renderBar(&out, alloc, snap, opts, dur_width);
+    const tree_budget = if (opts.max_lines > 0) opts.max_lines - 1 else 0;
+    if (tree_budget > 0) try renderTree(&out, alloc, snap, opts, tree_budget, dur_width);
+    return out.toOwnedSlice(alloc);
+}
+
+/// buildElapsedMs is the whole build's elapsed time: now minus the start time
+/// the CLI captured when the build command began.
+fn buildElapsedMs(snap: *const model.Snapshot) u64 {
+    const ms = snap.now_ms - snap.started_ms;
+    return if (ms <= 0) 0 else @intCast(ms);
+}
+
+/// renderBar draws the build's own line: the root of the tree, following the
+/// same `{state}[time] body` pattern as every job. The body carries the start
+/// time and the OK/running/failed counters.
+fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *const model.Snapshot, opts: Options, dur_width: usize) !void {
+    const counts = snap.counts();
+    var bar = std.Io.Writer.Allocating.init(alloc);
+    defer bar.deinit();
+
+    var time_buf: [48]u8 = undefined;
+    const started = formatUtcMs(&time_buf, snap.started_ms);
+    var dur_buf: [24]u8 = undefined;
+    const dur = formatDurationMs(&dur_buf, buildElapsedMs(snap));
+
+    // The build is running until every job has finished; a failure freezes
+    // the frame with the root marked failed.
+    const root_state: model.State = if (counts.failed > 0)
+        .failed
+    else if (counts.running > 0 or counts.total == 0)
+        .running
+    else
+        .ok;
+    const glyph = switch (root_state) {
+        .ok => glyph_ok,
+        .failed => glyph_failed,
+        .running => spinners[opts.spinner % spinners.len],
+    };
+
+    if (opts.color) {
+        switch (root_state) {
+            .failed => try bar.writer.writeAll(col_bold_red),
+            .ok => try bar.writer.writeAll(col_green),
+            .running => try bar.writer.writeAll(col_yellow),
+        }
+    }
+    try bar.writer.writeAll(glyph);
+    if (opts.color) try bar.writer.writeAll(col_reset);
+
+    try bar.writer.writeByte('[');
+    var pad = dur_width -| dur.len;
+    while (pad > 0) : (pad -= 1) try bar.writer.writeByte(' ');
+    try bar.writer.print("{s}s] ", .{dur});
+
+    if (opts.color) try bar.writer.writeAll(col_dim);
+    try bar.writer.writeAll("want build · started ");
+    try bar.writer.writeAll(started);
+    try bar.writer.writeAll(" · ");
+    if (opts.color) try bar.writer.writeAll(col_reset);
+    if (opts.color and counts.ok > 0) try bar.writer.writeAll(col_green);
+    try bar.writer.print("OK: {d}", .{counts.ok});
+    if (opts.color) try bar.writer.writeAll(col_reset);
+    try bar.writer.writeAll(" · ");
+    if (opts.color and counts.running > 0) try bar.writer.writeAll(col_yellow);
+    try bar.writer.print("run: {d}", .{counts.running});
+    if (opts.color) try bar.writer.writeAll(col_reset);
+    try bar.writer.writeAll(" · ");
+    if (opts.color and counts.failed > 0) try bar.writer.writeAll(col_bold_red);
+    try bar.writer.print("fail: {d}", .{counts.failed});
+    if (opts.color) try bar.writer.writeAll(col_reset);
+
+    const bar_line = try truncateAnsi(alloc, bar.written(), opts.width);
+    defer alloc.free(bar_line);
+    try appendLine(out, alloc, bar_line);
+}
+
+/// Entry is one flattened tree node with the bookkeeping the render needs:
+/// where it sits in the tree and whether a failure lies at or below it.
+const Entry = struct {
+    node: *const model.Node,
+    depth: usize,
+    parent: ?usize,
+    sibling: usize,
+    on_failure_path: bool = false,
+};
+
+fn renderTree(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *const model.Snapshot, opts: Options, budget: usize, dur_width: usize) !void {
+    var entries = std.ArrayListUnmanaged(Entry).empty;
+    defer entries.deinit(alloc);
+    for (snap.roots, 0..) |*root, i| {
+        try flatten(&entries, alloc, root, 0, null, i);
+    }
+    if (entries.items.len == 0) return;
+
+    // A failure keeps itself and its ancestors rendered even when the tree
+    // does not fit, so a red x can never scroll out of the visible frame.
+    for (entries.items) |*entry| {
+        if (entry.node.state != .failed) continue;
+        entry.on_failure_path = true;
+        var parent = entry.parent;
+        while (parent) |p| {
+            if (entries.items[p].on_failure_path) break;
+            entries.items[p].on_failure_path = true;
+            parent = entries.items[p].parent;
+        }
+    }
+
+    const rendered = try alloc.alloc(bool, entries.items.len);
+    defer alloc.free(rendered);
+    @memset(rendered, false);
+    var selected: usize = 0;
+
+    // Reserve a line for the "… +N more" summary when the tree must be cut.
+    const complete = entries.items.len <= budget;
+    const cap = if (complete) budget else if (budget >= 2) budget - 1 else budget;
+
+    // Failures win the first slots (their ancestors follow as context), then
+    // the rest of the tree fills the remaining slots in DFS order.
+    for (entries.items, 0..) |entry, i| {
+        if (selected >= cap) break;
+        if (entry.node.state != .failed) continue;
+        rendered[i] = true;
+        selected += 1;
+    }
+    for (entries.items, 0..) |entry, i| {
+        if (selected >= cap) break;
+        if (!entry.on_failure_path or rendered[i]) continue;
+        rendered[i] = true;
+        selected += 1;
+    }
+    for (entries.items, 0..) |_, i| {
+        if (selected >= cap) break;
+        if (rendered[i]) continue;
+        rendered[i] = true;
+        selected += 1;
+    }
+
+    // next_sibling[i] is the index of the next rendered sibling of entry i,
+    // which decides whether it draws a `├─` or a `└─` connector.
+    const next_sibling = try alloc.alloc(?usize, entries.items.len);
+    defer alloc.free(next_sibling);
+    @memset(next_sibling, null);
+    {
+        var last_for_parent = std.AutoHashMapUnmanaged(usize, usize){};
+        defer last_for_parent.deinit(alloc);
+        var i = entries.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (!rendered[i]) continue;
+            const parent_key = entries.items[i].parent orelse entries.items.len; // roots share a synthetic parent
+            if (last_for_parent.get(parent_key)) |later| next_sibling[i] = later;
+            try last_for_parent.put(alloc, parent_key, i);
+        }
+    }
+
+    const stack = try alloc.alloc(bool, countDepth(entries.items) + 1);
+    defer alloc.free(stack);
+    @memset(stack, false);
+
+    for (entries.items, 0..) |entry, i| {
+        if (!rendered[i]) continue;
+
+        var prefix = std.ArrayListUnmanaged(u8).empty;
+        defer prefix.deinit(alloc);
+        if (entry.depth > 0) {
+            var a: usize = 1;
+            while (a < entry.depth) : (a += 1) {
+                try prefix.appendSlice(alloc, if (stack[a]) "│  " else "   ");
+            }
+            try prefix.appendSlice(alloc, if (next_sibling[i] != null) "├─ " else "└─ ");
+        }
+        stack[entry.depth] = next_sibling[i] != null;
+
+        try appendNodeLine(out, alloc, entry.node, prefix.items, snap.now_ms, dur_width, opts);
+    }
+
+    if (entries.items.len > selected and selected < budget) {
+        var summary: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&summary, "… +{d} more job(s), {d} failed", .{
+            entries.items.len - selected,
+            countHiddenFailures(entries.items, rendered),
+        }) catch "…";
+        try appendLine(out, alloc, truncateWidth(text, opts.width));
+    }
+}
+
+fn countDepth(entries: []const Entry) usize {
+    var max_depth: usize = 0;
+    for (entries) |entry| max_depth = @max(max_depth, entry.depth);
+    return max_depth;
+}
+
+fn countHiddenFailures(entries: []const Entry, rendered: []const bool) usize {
+    var n: usize = 0;
+    for (entries, 0..) |entry, i| {
+        if (!rendered[i] and entry.node.state == .failed) n += 1;
+    }
+    return n;
+}
+
+fn flatten(
+    entries: *std.ArrayListUnmanaged(Entry),
+    alloc: std.mem.Allocator,
+    node: *const model.Node,
+    depth: usize,
+    parent: ?usize,
+    sibling: usize,
+) !void {
+    try entries.append(alloc, .{
+        .node = node,
+        .depth = depth,
+        .parent = parent,
+        .sibling = sibling,
+    });
+    const self_idx = entries.items.len - 1;
+    for (node.children, 0..) |*child, i| {
+        try flatten(entries, alloc, child, depth + 1, self_idx, i);
+    }
+}
+
+fn appendNodeLine(
+    out: *std.ArrayListUnmanaged(u8),
+    alloc: std.mem.Allocator,
+    node: *const model.Node,
+    prefix: []const u8,
+    now_ms: i128,
+    dur_width: usize,
+    opts: Options,
+) !void {
+    var rest = std.Io.Writer.Allocating.init(alloc);
+    defer rest.deinit();
+
+    try rest.writer.writeAll(node.op);
+    if (node.label.len > 0 and !std.mem.eql(u8, node.label, node.op)) {
+        try rest.writer.print("  {s}", .{node.label});
+    }
+    try rest.writer.print("  job={x:0>8}", .{@as(u32, @truncate(node.random))});
+    var ref_buf: [64]u8 = undefined;
+    try rest.writer.print("  in={s}", .{formatRef(&ref_buf, node.input_cid)});
+    if (node.result_cid) |cid| {
+        var rbuf: [64]u8 = undefined;
+        try rest.writer.print("  out={s}", .{formatRef(&rbuf, cid)});
+    }
+    if (node.label.len > 0 and !std.mem.eql(u8, node.label, node.op)) {
+        // A target root: describe what the plan says it writes and reads.
+        try rest.writer.print("  [{s}]", .{if (node.target_unit) "unit" else "multi"});
+        if (node.target_root.len > 0) try rest.writer.print("  root \"{s}\"", .{node.target_root});
+        if (node.target_out.len > 0) try rest.writer.print("  writes {s}", .{node.target_out});
+        if (node.target_in.len > 0) try rest.writer.print("  reads {s}", .{node.target_in});
+    }
+    if (node.children.len > 0) {
+        try rest.writer.print("  ({d} children)", .{node.children.len});
+    }
+
+    const glyph = switch (node.state) {
+        .ok => glyph_ok,
+        .failed => glyph_failed,
+        .running => spinners[opts.spinner % spinners.len],
+    };
+
+    // The left margin is the state glyph followed by the job's elapsed time in
+    // brackets: a spinner while it runs, a check (or x) once it finishes, and
+    // the duration either way. The number is right-aligned to the widest
+    // duration in the frame so the bodies line up.
+    var dur_buf: [24]u8 = undefined;
+    const dur = formatDurationMs(&dur_buf, node.elapsedMs(now_ms));
+    var margin_buf: [64]u8 = undefined;
+    var mi: usize = 0;
+    margin_buf[mi] = '[';
+    mi += 1;
+    var pad = dur_width -| dur.len;
+    while (pad > 0) : (pad -= 1) {
+        margin_buf[mi] = ' ';
+        mi += 1;
+    }
+    @memcpy(margin_buf[mi..][0..dur.len], dur);
+    mi += dur.len;
+    margin_buf[mi] = 's';
+    mi += 1;
+    margin_buf[mi] = ']';
+    mi += 1;
+    const margin = margin_buf[0..mi];
+
+    // Width: prefix + glyph + margin + space + the rest, truncated to the
+    // terminal. The prefix and margin are plain text, and `rest` is truncated
+    // before any color codes are added, so a cut can never land inside an
+    // escape sequence.
+    const prefix_trunc = truncateWidth(prefix, opts.width -| 2);
+    const fixed_w = displayWidth(prefix_trunc) + 1 + margin.len + 1;
+    const avail = opts.width -| fixed_w;
+    const rest_trunc = truncateWidth(rest.written(), avail);
+
+    var line = std.ArrayListUnmanaged(u8).empty;
+    defer line.deinit(alloc);
+    try line.appendSlice(alloc, prefix_trunc);
+    if (opts.color) {
+        switch (node.state) {
+            .failed => try line.appendSlice(alloc, col_bold_red),
+            .ok => try line.appendSlice(alloc, col_green),
+            .running => try line.appendSlice(alloc, col_yellow),
+        }
+    }
+    try line.appendSlice(alloc, glyph);
+    if (opts.color) try line.appendSlice(alloc, col_reset);
+    try line.appendSlice(alloc, margin);
+    try line.append(alloc, ' ');
+    try line.appendSlice(alloc, rest_trunc);
+
+    try appendLine(out, alloc, line.items);
+}
+
+fn appendLine(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, line: []const u8) !void {
+    if (out.items.len > 0) try out.append(alloc, '\n');
+    try out.appendSlice(alloc, line);
+}
+
+/// formatRef renders the short form of a content ID: `@` plus its first 8 hex
+/// digits.
+fn formatRef(buf: []u8, cid: u256) []const u8 {
+    var full: [64]u8 = undefined;
+    const hex = std.fmt.bufPrint(&full, "{x:0>64}", .{cid}) catch return "@?";
+    return std.fmt.bufPrint(buf, "@{s}", .{hex[0..8]}) catch "@?";
+}
+
+/// formatUtcMs renders a wall-clock millisecond timestamp as
+/// `YYYY-MM-DD HH:MM:SSZ` (UTC; the std epoch has no timezone database).
+fn formatUtcMs(buf: []u8, ms: i128) []const u8 {
+    const secs_i = @divTrunc(ms, std.time.ms_per_s);
+    const secs: u64 = if (secs_i < 0) 0 else @intCast(secs_i);
+    const epoch = std.time.epoch.EpochSeconds{ .secs = secs };
+    const day = epoch.getEpochDay();
+    const day_secs = epoch.getDaySeconds();
+    const year_day = day.calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        day_secs.getHoursIntoDay(),
+        day_secs.getMinutesIntoHour(),
+        day_secs.getSecondsIntoMinute(),
+    }) catch "????-??-?? ??:??:??Z";
+}
+
+/// formatDurationMs renders a duration for a left margin: seconds with
+/// millisecond precision (`1.200`, `30.001`, `0.041`). The margin adds the `s`
+/// suffix.
+fn formatDurationMs(buf: []u8, ms: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}.{d:0>3}", .{ ms / 1000, ms % 1000 }) catch "?";
+}
+
+/// durationWidth returns the formatted width of the longest duration in the
+/// frame — the build's own elapsed time and every job's (at least `1.200`'s 5
+/// columns) — so the bodies of every line start in the same column.
+fn durationWidth(snap: *const model.Snapshot) usize {
+    var root_buf: [24]u8 = undefined;
+    var width: usize = formatDurationMs(&root_buf, buildElapsedMs(snap)).len;
+    width = @max(width, 5);
+    for (snap.roots) |*root| width = @max(width, nodeDurationWidth(root, snap.now_ms));
+    return width;
+}
+
+fn nodeDurationWidth(node: *const model.Node, now_ms: i128) usize {
+    var buf: [24]u8 = undefined;
+    var width: usize = formatDurationMs(&buf, node.elapsedMs(now_ms)).len;
+    for (node.children) |*child| width = @max(width, nodeDurationWidth(child, now_ms));
+    return width;
+}
+
+/// ansiEnd returns the index just past the escape sequence starting at `i`
+/// (`ESC [ ... final`); ordinary bytes return i + 1.
+fn ansiEnd(s: []const u8, i: usize) usize {
+    if (s[i] != 0x1b) return i + 1;
+    var j = i + 1;
+    if (j < s.len and s[j] == '[') {
+        j += 1;
+        while (j < s.len and !(s[j] >= 0x40 and s[j] <= 0x7e)) : (j += 1) {}
+        if (j < s.len) j += 1;
+    }
+    return j;
+}
+
+/// truncateAnsi cuts a line that may contain SGR color sequences to
+/// `max_cols` display columns. Sequences are copied whole and count as zero
+/// columns; if the cut leaves a color open, a reset is appended.
+fn truncateAnsi(alloc: std.mem.Allocator, s: []const u8, max_cols: usize) ![]const u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    var cols: usize = 0;
+    var i: usize = 0;
+    var open = false;
+    while (i < s.len) {
+        if (s[i] == 0x1b) {
+            const end = ansiEnd(s, i);
+            if (cols > max_cols) break;
+            try out.appendSlice(alloc, s[i..end]);
+            if (s[end - 1] == 'm') open = !std.mem.eql(u8, s[i..end], col_reset);
+            i = end;
+            continue;
+        }
+        if (cols >= max_cols) break;
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + len > s.len) break;
+        try out.appendSlice(alloc, s[i .. i + len]);
+        i += len;
+        cols += 1;
+    }
+    if (open) try out.appendSlice(alloc, col_reset);
+    return out.toOwnedSlice(alloc);
+}
+
+/// displayWidth counts display columns as UTF-8 codepoints, ignoring ANSI
+/// escape sequences; every glyph this renderer emits is single-width.
+fn displayWidth(s: []const u8) usize {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == 0x1b) {
+            i = ansiEnd(s, i);
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i += @min(len, s.len - i);
+        cols += 1;
+    }
+    return cols;
+}
+
+/// truncateWidth cuts `s` to at most `max_cols` display columns, never
+/// splitting a codepoint.
+fn truncateWidth(s: []const u8, max_cols: usize) []const u8 {
+    var cols: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and cols < max_cols) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + len > s.len) break;
+        i += len;
+        cols += 1;
+    }
+    return s[0..i];
+}
+
+// -- tests ---------------------------------------------------------------
+
+const testing = std.testing;
+
+fn testLeaf(state: model.State, op: []const u8) model.Node {
+    return .{
+        .created_at = 1,
+        .random = 0xdead_beef,
+        .op = op,
+        .state = state,
+        .created_ms = 1000,
+        .done_ms = if (state == .running) null else 1200,
+        .input_cid = 0x1234_5678_9abc_def0,
+        .result_cid = if (state == .running) null else 0xaaaa_bbbb_cccc_dddd,
+    };
+}
+
+test "render draws the build root line with the counters and start time" {
+    var roots = [_]model.Node{ testLeaf(.ok, "want.plan"), testLeaf(.failed, "mvm.run") };
+    const snap = model.Snapshot{ .started_ms = 1_000_000, .now_ms = 3_600_000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // The build itself is the root line: failed glyph, total duration in the
+    // left margin, then the start time and counters.
+    try testing.expect(std.mem.indexOf(u8, text, "✗[2600.000s] want build · started 1970-01-01 00:16:40Z") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "OK: 1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "run: 0") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "fail: 1") != null);
+    // Both jobs have a line (failed roots stay rendered).
+    try testing.expect(std.mem.indexOf(u8, text, "want.plan") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "mvm.run") != null);
+}
+
+test "render draws the build root with a spinner while it runs" {
+    var roots = [_]model.Node{testLeaf(.running, "want.plan")};
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 1000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    try testing.expect(std.mem.startsWith(u8, text, "⠋[1.000s] want build · started 1970-01-01 00:00:00Z"));
+}
+
+test "render puts each job's elapsed time in the left margin behind its state" {
+    var running = [_]model.Node{testLeaf(.running, "want.pick")};
+    var roots = [_]model.Node{testLeaf(.ok, "want.plan")};
+    roots[0].children = &running;
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 1400, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // A finished job keeps its total duration next to the check.
+    try testing.expect(std.mem.indexOf(u8, text, "✓[0.200s] want.plan") != null);
+    // A running job shows a spinner frame and the time so far.
+    try testing.expect(std.mem.indexOf(u8, text, "[0.400s] want.pick") != null);
+    // The duration is not repeated in the body.
+    try testing.expect(std.mem.indexOf(u8, text, "want.plan  0.2") == null);
+}
+
+test "render aligns durations to the widest in the frame" {
+    var nodes = [_]model.Node{ testLeaf(.ok, "fast"), testLeaf(.ok, "slow") };
+    nodes[0].created_ms = 0;
+    nodes[0].done_ms = 1200;
+    nodes[1].created_ms = 0;
+    nodes[1].done_ms = 30_001;
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 31_000, .roots = &nodes };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    try testing.expect(std.mem.indexOf(u8, text, "✓[ 1.200s] fast") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "✓[30.001s] slow") != null);
+}
+
+test "render keeps failures visible when the tree is capped" {
+    var kids = [_]model.Node{
+        testLeaf(.ok, "child-a"),
+        testLeaf(.ok, "child-b"),
+        testLeaf(.failed, "child-c"),
+    };
+    var roots = [_]model.Node{testLeaf(.ok, "root")};
+    roots[0].children = &kids;
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    // Budget of 3 lines: bar + two tree lines + summary. The failure must be
+    // one of them even though it is last in DFS order.
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 3 });
+    defer testing.allocator.free(text);
+
+    try testing.expect(std.mem.indexOf(u8, text, "child-c") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "more job(s)") != null);
+}
+
+test "render truncates lines to the requested width" {
+    var roots = [_]model.Node{testLeaf(.ok, "a-very-long-operation-name-that-will-not-fit")};
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    inline for (.{ false, true }) |color| {
+        const text = try render(testing.allocator, &snap, .{ .width = 40, .max_lines = 10, .color = color });
+        defer testing.allocator.free(text);
+
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            try testing.expect(displayWidth(line) <= 40);
+            // Every escape sequence is complete: never cut mid-code, and
+            // never leave a color open at end of line.
+            var i: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, line, i, 0x1b)) |esc| {
+                const end = ansiEnd(line, esc);
+                try testing.expect(end > esc + 1);
+                try testing.expect(end <= line.len);
+                i = end;
+            }
+        }
+    }
+}
+
+test "render omits ANSI codes when color is disabled" {
+    var roots = [_]model.Node{testLeaf(.failed, "mvm.run")};
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    const plain = try render(testing.allocator, &snap, .{ .width = 120, .max_lines = 10, .color = false });
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOfScalar(u8, plain, 0x1b) == null);
+
+    const colored = try render(testing.allocator, &snap, .{ .width = 120, .max_lines = 10, .color = true });
+    defer testing.allocator.free(colored);
+    try testing.expect(std.mem.indexOfScalar(u8, colored, 0x1b) != null);
+    try testing.expect(std.mem.indexOf(u8, colored, glyph_failed) != null);
+}

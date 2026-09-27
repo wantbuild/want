@@ -161,6 +161,31 @@ pub const Target = struct {
     do: sys.exec.want_exec.Work,
 };
 
+/// RootJob describes a root job spawned by a build: its identity, the job
+/// itself, the planning file it came from (a literal for the plan op), and the
+/// plan target it computes (null for the plan job). `src` and `target` are
+/// borrowed from the plan, which must outlive any use of them.
+pub const RootJob = struct {
+    id: sys.FQJobID,
+    job: *sys.Job,
+    src: []const u8,
+    target: ?*const Target = null,
+};
+
+/// JobSink observes root jobs as they are spawned, before they are awaited, so
+/// a caller (the CLI's tty renderer) can watch a build live. `add` runs on the
+/// spawning thread and must not block for long; it is called once per root
+/// job, in spawn order.
+pub const JobSink = struct {
+    ctx: ?*anyopaque = null,
+    add: *const fn (ctx: ?*anyopaque, job: RootJob) void = noop,
+
+    fn noop(ctx: ?*anyopaque, job: RootJob) void {
+        _ = ctx;
+        _ = job;
+    }
+};
+
 /// Plan is the set of targets that need to be built
 pub const Plan = struct {
     targets: []const Target,
@@ -308,6 +333,14 @@ pub fn plan(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment
 /// reach. The wire Plan is converted with planFromWire and returned
 /// unvalidated; `plan` wraps this with validation (DESIGN step 3).
 pub fn planUnvalidated(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment) !Plan {
+    return planUnvalidatedSink(jsys, s, mod, stdlib, .{});
+}
+
+/// planUnvalidatedSink is planUnvalidated, additionally reporting the spawned
+/// plan root job to `sink` before awaiting it, so callers tracking a build's
+/// jobs can observe the plan phase as it runs. Without the sink it is exactly
+/// planUnvalidated.
+pub fn planUnvalidatedSink(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment, sink: JobSink) !Plan {
     const io = jsys.io;
     const alloc = jsys.alloc;
 
@@ -319,6 +352,7 @@ pub fn planUnvalidated(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wan
     const input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, s.wo(), task);
     const spawned = try jsys.spawn(s.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());
     std.log.info("spawned want.plan job {s}", .{spawned[0].toString()});
+    sink.add(sink.ctx, .{ .id = spawned[0], .job = spawned[1], .src = "want.plan" });
 
     const res = try spawned[1].await();
     const got = switch (res) {

@@ -307,6 +307,17 @@ pub fn build(b: *std.Build) void {
         },
     });
 
+    // `tui` is the CLI's terminal job-tree renderer. It depends on `sys` and
+    // `want` but not on `ui`/raylib, so the static CLI can link it.
+    const tui_mod = b.addModule("tui", .{
+        .root_source_file = b.path("src/tui/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "want", .module = want_mod },
+        },
+    });
+
     // `cmd` is the CLI entry point. It references `sys` and the build modules,
     // but never the UI, so the `want` executable does not link raylib.
     const cmd_mod = b.addModule("cmd", .{
@@ -324,6 +335,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "want", .module = want_mod },
             .{ .name = "pipeline", .module = pipeline_mod },
+            .{ .name = "tui", .module = tui_mod },
         },
         .error_tracing = is_native,
     });
@@ -551,6 +563,12 @@ pub fn build(b: *std.Build) void {
     const wantignore_tests = b.addTest(.{
         .root_module = wantignore_mod,
     });
+    // `tui` tests are pure: rendering, snapshot classification, and terminal
+    // framing need no tty and no containers.
+    const tui_tests = b.addTest(.{
+        .root_module = tui_mod,
+    });
+    tui_tests.step.dependOn(&embedded_bins.step);
     const mod_tests = b.addTest(.{
         .root_module = sys_mod,
     });
@@ -652,6 +670,9 @@ pub fn build(b: *std.Build) void {
     const wantignore_step = b.step("wantignore", "Build and test the wantignore module");
     wantignore_step.dependOn(&b.addRunArtifact(wantignore_tests).step);
 
+    const tui_step = b.step("tui", "Build and test the terminal renderer module");
+    tui_step.dependOn(&b.addRunArtifact(tui_tests).step);
+
     const pipeline_step = b.step("pipeline", "Build and test the pipeline module");
     pipeline_step.dependOn(&b.addRunArtifact(pipeline_tests).step);
 
@@ -681,6 +702,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(zigcelium_step);
     test_step.dependOn(wantfs_step);
     test_step.dependOn(wantignore_step);
+    test_step.dependOn(tui_step);
     test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
 
@@ -707,6 +729,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(zigcelium_step);
     test_fast_step.dependOn(wantfs_step);
     test_fast_step.dependOn(wantignore_step);
+    test_fast_step.dependOn(tui_step);
 
     // `check` is the step ZLS's build-on-save runs (`zig build check`). It
     // compiles every first-party module, test, and executable but never
@@ -742,6 +765,7 @@ pub fn build(b: *std.Build) void {
         zigcelium_tests.root_module,
         wantfs_tests.root_module,
         wantignore_tests.root_module,
+        tui_tests.root_module,
         pipeline_tests.root_module,
         mod_tests.root_module,
         want_test_mod,

@@ -4,4 +4,5 @@
 - `zig build test` is the test suite.  Run this while making changes.
 - `./want.sh build-git` is CI.  This must pass before merging, it builds all project artifacts.
 - The environment variable `WANT_STATE_DIR` can be used to change where want stores its state (defaults to `$HOME/.want`; `want config` prints it).
+- The environment variable `WANT_LOG_LEVEL` sets CLI log verbosity: `error` (default), `warn`, `info`, or `debug`. Use `info` to see the per-job log lines again while developing.
 - `std.Io` before `std.mem.Allocator` in argument lists.
