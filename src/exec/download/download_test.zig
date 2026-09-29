@@ -8,6 +8,7 @@ const wantfs = @import("wantfs");
 const download = @import("download.zig");
 const oci = @import("oci.zig");
 const oci_mock = @import("oci_mock.zig");
+const http_mock = @import("http_mock.zig");
 
 // Set to `true` to run the download tests that fetch from remote servers
 // (raw.githubusercontent.com / github.com). They are skipped by default so
@@ -288,6 +289,225 @@ test "system spawns download.file root job" {
     } else |err| {
         try std.testing.expect(err != error.UnknownOp);
     }
+}
+
+// TestContent is one generated payload plus the keyed-BLAKE3 CID the download
+// executor uses to verify it.
+const TestContent = struct {
+    data: []u8,
+    cid: stores.CID,
+};
+
+// testContent fills a buffer with a deterministic pattern and returns it with
+// its keyed-BLAKE3 (zero key) content address.
+fn testContent(alloc: std.mem.Allocator, len: usize) !TestContent {
+    const data = try alloc.alloc(u8, len);
+    errdefer alloc.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(data, &digest, .{ .key = @as([32]u8, @splat(0)) });
+    return .{ .data = data, .cid = @bitCast(digest) };
+}
+
+// downloadFileBytes runs a download.file task for `urls` (which must serve
+// the content addressed by `expected`) through the system and returns the
+// downloaded bytes.
+fn downloadFileBytes(alloc: std.mem.Allocator, urls: [][]const u8, expected: stores.CID) ![]u8 {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const file_task = download.FileTask{
+        .urls = urls,
+        .hash = expected,
+        .algo = "blake3",
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.DownloadFailed,
+    };
+
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, alloc, rw.ro(), got);
+    return wantfs.readFileAlloc(std.testing.io, alloc, rw.ro(), root, "");
+}
+
+// mockUrls returns "<base>/a" and "<base>/b" for a started mock server; every
+// path serves the same content.
+fn mockUrls(alloc: std.mem.Allocator, base: []const u8) ![2][]const u8 {
+    return .{
+        try std.fmt.allocPrint(alloc, "{s}/a", .{base}),
+        try std.fmt.allocPrint(alloc, "{s}/b", .{base}),
+    };
+}
+
+test "download.file stitches chunked downloads from multiple URLs" {
+    // More than two chunks with the 1 MiB chunk size, so several ranges are
+    // fetched and stitched back together in order.
+    const content = try testContent(std.testing.allocator, 3 * (1 << 20) + 123);
+    defer std.testing.allocator.free(content.data);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", content.data);
+    defer server.deinit();
+    try server.start();
+
+    var urls = try mockUrls(std.testing.allocator, server.base_host);
+    defer {
+        std.testing.allocator.free(urls[0]);
+        std.testing.allocator.free(urls[1]);
+    }
+
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualSlices(u8, content.data, got);
+
+    // The parallel path ran: at least one HEAD probe (the probes race) and
+    // exactly one range request per chunk, with no full-body GET fallback.
+    try std.testing.expect(server.head_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(usize, 4), server.range_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
+}
+
+test "download.file falls back to a full GET when HEAD is rejected" {
+    const content = try testContent(std.testing.allocator, 2 * (1 << 20) + 17);
+    defer std.testing.allocator.free(content.data);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", content.data);
+    server.reject_head = true;
+    defer server.deinit();
+    try server.start();
+
+    var urls = try mockUrls(std.testing.allocator, server.base_host);
+    defer {
+        std.testing.allocator.free(urls[0]);
+        std.testing.allocator.free(urls[1]);
+    }
+
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualSlices(u8, content.data, got);
+
+    // The size probe found no usable HEAD, so nothing was fetched by range.
+    try std.testing.expect(server.head_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(usize, 0), server.range_count.load(.acquire));
+    try std.testing.expect(server.full_count.load(.acquire) >= 1);
+}
+
+test "download.file falls back to a full GET when the server ignores ranges" {
+    const content = try testContent(std.testing.allocator, 2 * (1 << 20) + 17);
+    defer std.testing.allocator.free(content.data);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", content.data);
+    server.ignore_range = true;
+    defer server.deinit();
+    try server.start();
+
+    var urls = try mockUrls(std.testing.allocator, server.base_host);
+    defer {
+        std.testing.allocator.free(urls[0]);
+        std.testing.allocator.free(urls[1]);
+    }
+
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualSlices(u8, content.data, got);
+
+    // The HEAD probe worked, but every range request was answered with a full
+    // 200, so the parallel attempt was abandoned for the GET fallback.
+    try std.testing.expect(server.head_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(usize, 0), server.range_count.load(.acquire));
+    try std.testing.expect(server.full_count.load(.acquire) >= 2);
+}
+
+test "download.file proceeds past an unreachable URL" {
+    const content = try testContent(std.testing.allocator, 2 * (1 << 20) + 5);
+    defer std.testing.allocator.free(content.data);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", content.data);
+    defer server.deinit();
+    try server.start();
+
+    const url = try std.fmt.allocPrint(std.testing.allocator, "{s}/a", .{server.base_host});
+    defer std.testing.allocator.free(url);
+
+    // The discard port has no listener, so the chunks assigned to it fail;
+    // it is then dropped and every chunk is served by range from the live
+    // URL, with no fallback to a full-body GET.
+    var urls = [_][]const u8{ "http://127.0.0.1:9/", url };
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualSlices(u8, content.data, got);
+    try std.testing.expect(server.range_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
+}
+
+test "download.tree stitches chunks from multiple URLs" {
+    // The xz tar fixture is smaller than one chunk, so the parallel tree path
+    // runs a single range request; the point is that execTree routes the
+    // multi-URL download through the chunked path and expands the stitched
+    // archive.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(&xzTar, &digest, .{ .key = @as([32]u8, @splat(0)) });
+    const expected: stores.CID = @bitCast(digest);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", &xzTar);
+    defer server.deinit();
+    try server.start();
+
+    var urls = try mockUrls(std.testing.allocator, server.base_host);
+    defer {
+        std.testing.allocator.free(urls[0]);
+        std.testing.allocator.free(urls[1]);
+    }
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const tree_task = download.TreeTask{
+        .urls = urls[0..],
+        .hash = expected,
+        .algo = "blake3",
+        .format = .tar,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.tree");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.DownloadFailed,
+    };
+
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
+    defer std.testing.allocator.free(entries);
+    try std.testing.expect(entries.len >= 4);
+
+    // The parallel path ran: at least one HEAD probe (the probes race) and a
+    // range GET, with no full-body GET.
+    try std.testing.expect(server.head_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(usize, 1), server.range_count.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
 }
 
 test "download.file fetches go.mod from the pinned blobcache commit" {

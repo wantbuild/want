@@ -12,6 +12,23 @@ const Blake3 = std.crypto.hash.Blake3;
 
 const blake3_salt: [32]u8 = @splat(0);
 
+/// chunk_size is the byte range of one parallel-download chunk. 1 MiB keeps
+/// a handful of in-flight chunks within a few MiB while staying large enough
+/// that per-request overhead is negligible.
+const chunk_size: u64 = 1 << 20;
+
+/// chunk_stack_size is the stack size for the chunk-fetch worker threads,
+/// created via a dedicated `std.Io.Threaded`. The default is 16 MiB, and a
+/// 512 KiB stack was not enough for a TLS handshake in debug builds (the
+/// worker faults inside `std.crypto.tls.Client.init`), so 1 MiB leaves margin
+/// while staying small; the workers read bodies into owned heap buffers, not
+/// the stack.
+const chunk_stack_size = 1 << 20;
+
+/// max_chunk_workers caps how many range requests a parallel download keeps
+/// in flight, bounding peak memory at roughly (max_chunk_workers + 1) chunks.
+const max_chunk_workers = 8;
+
 pub const FileTask = struct {
     /// each URL must have one of the following schemas
     /// http
@@ -171,14 +188,36 @@ pub const Executor = struct {
 
     /// execTree downloads an archive matching task.hash and expands it into a
     /// wantfs filesystem, returning its root marshalled as an AnyValue.
+    ///
+    /// With more than one URL the archive is first attempted as a parallel
+    /// chunked download (see downloadMatching); if that is not possible the
+    /// archive is fetched whole, trying URLs in a random order until one
+    /// matches task.hash.
     pub fn execTree(jc: *sys.JobCtx, task: TreeTask) !sys.Result {
+        const order = try randomOrder(jc, task.urls.len);
+        defer jc.allocator.free(order);
+
+        if (task.urls.len > 1) {
+            const archive: ?[]u8 = if (std.mem.eql(u8, task.algo, "blake3"))
+                try parallelBytes(Blake3, jc, task.urls, order, task.hash, .{ .key = blake3_salt })
+            else if (std.mem.eql(u8, task.algo, "sha256"))
+                try parallelBytes(sha2.Sha256, jc, task.urls, order, task.hash, .{})
+            else
+                return error.UnsupportedAlgorithm;
+            if (archive) |bytes| {
+                defer jc.allocator.free(bytes);
+                return try treeResult(jc, bytes, task.format);
+            }
+        }
+
         var client = std.http.Client{
             .allocator = jc.allocator,
             .io = jc.io,
         };
         defer client.deinit();
 
-        for (task.urls) |url| {
+        for (order) |i| {
+            const url = task.urls[i];
             const uri = std.Uri.parse(url) catch continue;
 
             const archive = downloadBytes(jc, &client, uri) catch |err| {
@@ -192,12 +231,7 @@ pub const Executor = struct {
                 continue;
             }
 
-            const root = switch (task.format) {
-                .tar => try extractTar(jc, archive),
-                .zip => try extractZip(jc, archive),
-                .deb => try extractDeb(jc, archive),
-            };
-            return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
+            return try treeResult(jc, archive, task.format);
         }
         return error.NoUrlMatchesHash;
     }
@@ -412,6 +446,17 @@ fn downloadBytes(jc: *sys.JobCtx, client: *std.http.Client, uri: std.Uri) ![]u8 
     return sink.toOwnedSlice();
 }
 
+// treeResult expands a hash-verified archive into wantfs and wraps the
+// resulting root as the op's AnyValue result.
+fn treeResult(jc: *sys.JobCtx, archive: []const u8, format: ArchiveFormat) !sys.Result {
+    const root = switch (format) {
+        .tar => try extractTar(jc, archive),
+        .zip => try extractZip(jc, archive),
+        .deb => try extractDeb(jc, archive),
+    };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
+}
+
 // extractTar expands a (optionally compressed) tar archive into a wantfs
 // writer, returning the resulting Segment. The archive container is detected by
 // magic bytes: gzip (.tar.gz), xz (.tar.xz), zstd (.tar.zst), or a plain
@@ -622,34 +667,551 @@ fn extractZipEntry(
     try w.putFile(jc.io, path, 0o100644, data);
 }
 
-// downloadMatching downloads from `urls` in order until one of them matches
-// `expected` hash, streaming the content into wantfs. It returns the imported
-// Segment, or error.NoUrlMatchesHash if none match.
+// randomOrder returns a random permutation of [0, n). Both the URL a chunk
+// is assigned to and the order full-body GETs are tried in vary between
+// attempts, so no mirror is always picked first.
+fn randomOrder(jc: *sys.JobCtx, n: usize) ![]usize {
+    const order = try jc.allocator.alloc(usize, n);
+    for (order, 0..) |*o, i| o.* = i;
+    var i = n;
+    while (i > 1) {
+        i -= 1;
+        var r: u64 = undefined;
+        jc.io.random(std.mem.asBytes(&r));
+        const j = @as(usize, @intCast(r % (i + 1)));
+        std.mem.swap(usize, &order[i], &order[j]);
+    }
+    return order;
+}
+
+// downloadMatching downloads from `urls` until one of them matches `expected`
+// hash, streaming the content into wantfs and returning the imported Segment
+// (error.NoUrlMatchesHash if none match).
+//
+// With more than one URL the file is first tried as a parallel chunked
+// download: the size comes from a HEAD request, byte ranges are assigned to
+// the URLs round-robin, and the chunks are fetched concurrently on
+// small-stack threads and stitched together in order. Servers that reject
+// HEAD or ignore range requests, and chunk failures or hash mismatches, fall
+// back to full-body GETs tried in random order.
 fn downloadMatching(
     jc: *sys.JobCtx,
     urls: [][]const u8,
     expected: stores.CID,
     algo: []const u8,
 ) !wantfs.Segment {
+    const order = try randomOrder(jc, urls.len);
+    defer jc.allocator.free(order);
+
+    if (urls.len > 1) {
+        const parallel: ?wantfs.Segment = if (std.mem.eql(u8, algo, "blake3"))
+            try parallelFile(Blake3, jc, urls, order, expected, .{ .key = blake3_salt })
+        else if (std.mem.eql(u8, algo, "sha256"))
+            try parallelFile(sha2.Sha256, jc, urls, order, expected, .{})
+        else
+            return error.UnsupportedAlgorithm;
+        if (parallel) |root| return root;
+    }
+
     var client = std.http.Client{
         .allocator = jc.allocator,
         .io = jc.io,
     };
     defer client.deinit();
 
-    for (urls) |url| {
-        const uri = std.Uri.parse(url) catch continue;
+    // Full-body GETs as the fallback (and as the only path with one URL),
+    // in random order. A failed URL is recorded and the next one is tried; if
+    // none matches, the last failure (or NoUrlMatchesHash when every URL
+    // answered but served other bytes) is reported.
+    var last_err: ?anyerror = null;
+    for (order) |i| {
+        const url = urls[i];
 
-        const root = if (std.mem.eql(u8, algo, "blake3"))
-            try streamFile(Blake3, jc, &client, uri, expected, .{ .key = blake3_salt })
+        const attempt = if (std.mem.eql(u8, algo, "blake3"))
+            streamMatching(Blake3, jc, &client, url, expected, .{ .key = blake3_salt })
         else if (std.mem.eql(u8, algo, "sha256"))
-            try streamFile(sha2.Sha256, jc, &client, uri, expected, .{})
+            streamMatching(sha2.Sha256, jc, &client, url, expected, .{})
         else
             return error.UnsupportedAlgorithm;
 
+        const root = attempt catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => |e| {
+                std.log.warn("download: {s}: {s}", .{ url, @errorName(e) });
+                last_err = e;
+                continue;
+            },
+        };
         if (root) |rb| return rb;
     }
+    if (last_err) |err| return err;
     return error.NoUrlMatchesHash;
+}
+
+// streamMatching parses one URL and runs the full-body GET path for it.
+fn streamMatching(
+    comptime H: type,
+    jc: *sys.JobCtx,
+    client: *std.http.Client,
+    url: []const u8,
+    expected: stores.CID,
+    init_opts: H.Options,
+) !?wantfs.Segment {
+    const uri = std.Uri.parse(url) catch return null;
+    return streamFile(H, jc, client, uri, expected, init_opts);
+}
+
+// Chunk is one byte range of a file together with the first URL (as a
+// position in the attempt's random order) to serve it. Chunks are stitched
+// back together in index order.
+const Chunk = struct {
+    first: usize,
+    start: u64,
+    len: usize,
+};
+
+// ChunkReq is the work item handed to one chunk-fetch task. `urls` is the
+// task's URL list, `order` a random permutation of its indices, and `live` a
+// per-URL flag a task clears when a URL turns out not to serve ranges (or
+// fails outright), so later chunks skip it. `alloc` owns the returned buffer.
+const ChunkReq = struct {
+    client: *std.http.Client,
+    urls: [][]const u8,
+    order: []const usize,
+    live: []std.atomic.Value(bool),
+    first: usize,
+    start: u64,
+    len: usize,
+    alloc: std.mem.Allocator,
+};
+
+// ChunkConsumer receives stitched chunks in file order while the parallel
+// fetch is in flight. `data` is borrowed only for the call.
+const ChunkConsumer = struct {
+    ctx: *anyopaque,
+    consume: *const fn (ctx: *anyopaque, data: []const u8) anyerror!void,
+};
+
+// HashedConsumer folds each chunk into a running hash before handing it to
+// the wrapped consumer.
+fn HashedConsumer(comptime H: type) type {
+    return struct {
+        hasher: *H,
+        inner: ChunkConsumer,
+
+        fn consume(ctx: *anyopaque, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.hasher.update(data);
+            try self.inner.consume(self.inner.ctx, data);
+        }
+    };
+}
+
+// probeContentLength HEADs every URL concurrently and returns the first
+// usable identity-encoded content-length, or null when none answers with one.
+// Racing the probes keeps one slow or hung mirror from stalling the download
+// behind it; the remaining probes are canceled as soon as one answers.
+fn probeContentLength(
+    jc: *sys.JobCtx,
+    io: std.Io,
+    client: *std.http.Client,
+    urls: [][]const u8,
+    order: []const usize,
+) !?u64 {
+    const HeadOutcome = struct {
+        url: []const u8,
+        len: ?u64 = null,
+        err: ?anyerror = null,
+    };
+    const U = union(enum) { probe: HeadOutcome };
+    const ProbeReq = struct {
+        client: *std.http.Client,
+        url: []const u8,
+
+        fn run(req: @This()) HeadOutcome {
+            const len = headContentLength(req.client, req.url) catch |err| {
+                return .{ .url = req.url, .err = err };
+            };
+            return .{ .url = req.url, .len = len };
+        }
+    };
+
+    const buffer = try jc.allocator.alloc(U, urls.len);
+    defer jc.allocator.free(buffer);
+
+    var select = std.Io.Select(U).init(io, buffer);
+    // The outcome values own no resources, so any probes still running when
+    // this returns (including one hung on an unresponsive mirror) are
+    // discarded after cancelation.
+    defer select.cancelDiscard();
+    for (order) |i| {
+        try select.concurrent(.probe, ProbeReq.run, .{ProbeReq{ .client = client, .url = urls[i] }});
+    }
+
+    var found: ?u64 = null;
+    var remaining = urls.len;
+    while (remaining > 0) : (remaining -= 1) {
+        const got = try select.await();
+        const outcome = switch (got) {
+            .probe => |p| p,
+        };
+        if (outcome.len) |len| {
+            found = len;
+            break;
+        }
+        if (outcome.err) |err| {
+            std.log.warn("download: HEAD {s}: {s}", .{ outcome.url, @errorName(err) });
+        }
+    }
+    return found;
+}
+
+// headContentLength issues a HEAD request and returns the content-length when
+// the server answers OK with an identity encoding, or null when it does not.
+fn headContentLength(client: *std.http.Client, url: []const u8) !?u64 {
+    const uri = std.Uri.parse(url) catch return null;
+    var req = try client.request(.HEAD, uri, .{});
+    defer req.deinit();
+    try req.sendBodiless();
+
+    var redirect_buf: [8 * 1024]u8 = undefined;
+    const response = try req.receiveHead(&redirect_buf);
+    if (response.head.status != .ok) return null;
+    // A content coding would make byte offsets into the response body differ
+    // from offsets into the file.
+    if (response.head.content_encoding != .identity) return null;
+    return response.head.content_length;
+}
+
+// chunkWorkers picks how many range requests to keep in flight: enough to
+// exercise several URLs, no more than the logical CPU count, and never above
+// max_chunk_workers.
+fn chunkWorkers(chunk_count: usize) usize {
+    const cpu = std.Thread.getCpuCount() catch max_chunk_workers;
+    return @max(1, @min(chunk_count, @min(@max(cpu, 2), max_chunk_workers)));
+}
+
+// fetchChunk downloads one chunk, starting at `req.first` in the attempt's
+// random URL order and moving to the next URL whenever one fails. A URL that
+// ignores Range (answers 200), names the wrong range, or fails outright is
+// marked not-live so the remaining chunks stop trying it. Only a chunk that
+// no URL could serve reports an error, which makes the caller fall back to
+// full-body GETs.
+fn fetchChunk(req: ChunkReq) anyerror![]u8 {
+    var attempt: usize = 0;
+    var last_err: ?anyerror = null;
+    while (attempt < req.order.len) : (attempt += 1) {
+        const url_index = req.order[(req.first + attempt) % req.order.len];
+        if (!req.live[url_index].load(.acquire)) continue;
+        const data = fetchRange(req.client, req.urls[url_index], req.start, req.len, req.alloc) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => |e| {
+                req.live[url_index].store(false, .release);
+                std.log.warn("download: range {s}: {s}; dropping URL", .{ req.urls[url_index], @errorName(e) });
+                last_err = e;
+                continue;
+            },
+        };
+        return data;
+    }
+    return last_err orelse error.NoUrlSupportsRange;
+}
+
+// fetchRange downloads the byte range [start, start+len) from `url` and
+// returns the owned bytes. A reused keep-alive connection may have been closed
+// by the server (error.HttpConnectionClosing); the pool discards that
+// connection on failure, so one retry opens a fresh one rather than blaming
+// the URL.
+fn fetchRange(
+    client: *std.http.Client,
+    url: []const u8,
+    start: u64,
+    len: usize,
+    alloc: std.mem.Allocator,
+) anyerror![]u8 {
+    var attempts: usize = 0;
+    while (true) : (attempts += 1) {
+        return fetchRangeOnce(client, url, start, len, alloc) catch |err| {
+            if (err == error.HttpConnectionClosing and attempts == 0) continue;
+            return err;
+        };
+    }
+}
+
+// fetchRangeOnce is one attempt at fetchRange. It insists on a 206 response
+// carrying exactly the requested range: a server that ignores Range (200) or
+// answers with a different range reports error.RangeUnsupported.
+fn fetchRangeOnce(
+    client: *std.http.Client,
+    url: []const u8,
+    start: u64,
+    len: usize,
+    alloc: std.mem.Allocator,
+) anyerror![]u8 {
+    const uri = std.Uri.parse(url) catch return error.RangeUnsupported;
+    var range_buf: [64]u8 = undefined;
+    const end = start + @as(u64, @intCast(len)) - 1;
+    const range = try std.fmt.bufPrint(&range_buf, "bytes={d}-{d}", .{ start, end });
+    const headers = [_]std.http.Header{.{ .name = "range", .value = range }};
+
+    var request = try client.request(.GET, uri, .{
+        // Ask for no content coding: range offsets into a compressed
+        // representation are not the file's offsets.
+        .headers = .{ .accept_encoding = .omit },
+        .extra_headers = &headers,
+    });
+    defer request.deinit();
+    try request.sendBodiless();
+
+    var redirect_buf: [8 * 1024]u8 = undefined;
+    var response = try request.receiveHead(&redirect_buf);
+    if (response.head.status != .partial_content) return error.RangeUnsupported;
+    if (response.head.content_encoding != .identity) return error.RangeUnsupported;
+    const n = response.head.content_length orelse return error.RangeUnsupported;
+    if (n != @as(u64, @intCast(len))) return error.RangeUnsupported;
+    if (!contentRangeMatches(response.head.bytes, start, end)) return error.RangeUnsupported;
+
+    const data = try alloc.alloc(u8, len);
+    errdefer alloc.free(data);
+    var transfer_buf: [8 * 1024]u8 = undefined;
+    const body = response.reader(&transfer_buf);
+    body.readSliceAll(data) catch |err| switch (err) {
+        // A protocol-level truncation has a specific body error; a plain
+        // connection failure does not, so fall back to ReadFailed.
+        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+        error.EndOfStream => return error.ShortBody,
+    };
+    return data;
+}
+
+// contentRangeMatches reports whether the response head's Content-Range
+// header names exactly [start, end], so a 206 that describes some other range
+// is never stitched into the file.
+fn contentRangeMatches(head_bytes: []const u8, start: u64, end: u64) bool {
+    var lines = std.mem.splitSequence(u8, head_bytes, "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, line[0..colon], " \t"), "content-range")) continue;
+        var value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (!std.mem.startsWith(u8, value, "bytes ")) return false;
+        value = value["bytes ".len..];
+        const slash = std.mem.findScalar(u8, value, '/') orelse return false;
+        const range = value[0..slash];
+        const dash = std.mem.findScalar(u8, range, '-') orelse return false;
+        const got_start = std.fmt.parseInt(u64, range[0..dash], 10) catch return false;
+        const got_end = std.fmt.parseInt(u64, range[dash + 1 ..], 10) catch return false;
+        return got_start == start and got_end == end;
+    }
+    return false;
+}
+
+// runChunks fetches `chunks` with up to `workers` range requests in flight and
+// hands the bytes to `sink` in index order. Every chunk task is awaited or
+// canceled before this returns, so no request outlives the call. `urls` and
+// `order` are the attempt's URL list and its random permutation; `live` is the
+// shared per-URL flag set that chunk tasks clear.
+fn runChunks(
+    jc: *sys.JobCtx,
+    io: std.Io,
+    client: *std.http.Client,
+    urls: [][]const u8,
+    order: []const usize,
+    live: []std.atomic.Value(bool),
+    chunks: []const Chunk,
+    workers: usize,
+    sink: ChunkConsumer,
+) !void {
+    var futures: [max_chunk_workers]std.Io.Future(anyerror![]u8) = undefined;
+    var submitted: usize = 0;
+    var consumed: usize = 0;
+
+    // On any failure (including one from the sink), cancel the requests that
+    // are still in flight and free any that had already completed.
+    errdefer {
+        var i = consumed;
+        while (i < submitted) : (i += 1) {
+            if (futures[i % workers].cancel(io)) |data| {
+                jc.allocator.free(data);
+            } else |_| {}
+        }
+    }
+
+    while (consumed < chunks.len) {
+        while (submitted < chunks.len and submitted - consumed < workers) {
+            const chunk = chunks[submitted];
+            futures[submitted % workers] = try std.Io.concurrent(io, fetchChunk, .{ChunkReq{
+                .client = client,
+                .urls = urls,
+                .order = order,
+                .live = live,
+                .first = chunk.first,
+                .start = chunk.start,
+                .len = chunk.len,
+                .alloc = jc.allocator,
+            }});
+            submitted += 1;
+        }
+
+        // Chunks complete out of order but are stitched in file order: the
+        // window keeps at most `workers` chunk buffers alive, and each buffer
+        // is freed as soon as the sink has consumed it.
+        const data = futures[consumed % workers].await(io) catch |err| {
+            const chunk = chunks[consumed];
+            std.log.warn("download: chunk bytes {d}..{d}: {s}", .{
+                chunk.start, chunk.start + chunk.len, @errorName(err),
+            });
+            return err;
+        };
+        consumed += 1;
+        defer jc.allocator.free(data);
+        try sink.consume(sink.ctx, data);
+    }
+}
+
+// parallelAttempt tries to download the whole file as concurrent range
+// requests, folding the chunks in order into `H` and passing them to `sink`.
+// A URL that ignores Range or fails is dropped and the chunk retried on the
+// next URL. It returns true only when the stitched content hashed to
+// `expected`; false means the caller should fall back to full-body GETs (no
+// URL allowed HEAD, no live URL could serve a chunk, or the bytes did not
+// match). `urls` must have at least two entries.
+fn parallelAttempt(
+    comptime H: type,
+    jc: *sys.JobCtx,
+    urls: [][]const u8,
+    order: []const usize,
+    expected: stores.CID,
+    init_opts: H.Options,
+    sink: ChunkConsumer,
+) !bool {
+    // A dedicated Threaded instance runs the probes and chunk workers on
+    // small stacks (the process-wide io's workers use the default 16 MiB). It
+    // lives only for this attempt, so the fallback runs on the job's own io.
+    // The concurrency limit covers a HEAD probe per URL plus the chunk window.
+    var threaded = std.Io.Threaded.init(jc.allocator, .{
+        .stack_size = chunk_stack_size,
+        .concurrent_limit = .limited(@max(max_chunk_workers, urls.len)),
+    });
+    defer threaded.deinit();
+    const tio = threaded.io();
+
+    var client = std.http.Client{ .allocator = jc.allocator, .io = tio };
+    defer client.deinit();
+
+    const total = probeContentLength(jc, tio, &client, urls, order) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => |e| {
+            std.log.warn("download: parallel probe: {s}; falling back", .{@errorName(e)});
+            return false;
+        },
+    } orelse {
+        std.log.warn("download: no URL supports HEAD; falling back", .{});
+        return false;
+    };
+
+    const chunk_count: usize = @intCast((total + chunk_size - 1) / chunk_size);
+    std.log.info("download: {d} bytes from {d} urls in {d} chunks", .{ total, urls.len, chunk_count });
+
+    // live marks the URLs that can still serve ranges. A chunk that finds its
+    // URL ignoring Range clears the flag and retries the next one, so one bad
+    // mirror does not sink the whole chunked attempt.
+    const live = try jc.allocator.alloc(std.atomic.Value(bool), urls.len);
+    defer jc.allocator.free(live);
+    for (live) |*l| l.* = .init(true);
+
+    const chunks = try jc.allocator.alloc(Chunk, chunk_count);
+    defer jc.allocator.free(chunks);
+    for (chunks, 0..) |*chunk, i| {
+        const start = @as(u64, @intCast(i)) * chunk_size;
+        chunk.* = .{
+            .first = i % urls.len,
+            .start = start,
+            .len = @intCast(@min(chunk_size, total - start)),
+        };
+        // At WANT_LOG_LEVEL=info this lists which URL each range starts on, so
+        // the mirror distribution is visible while developing; a range that
+        // fails is retried on the next live URL and logged when dropped.
+        std.log.info("download: chunk {d}/{d} bytes {d}..{d} <- {s}", .{
+            i + 1, chunk_count, chunk.start, chunk.start + chunk.len, urls[order[chunk.first]],
+        });
+    }
+
+    var hasher = H.init(init_opts);
+    var hashed = HashedConsumer(H){ .hasher = &hasher, .inner = sink };
+    runChunks(jc, tio, &client, urls, order, live, chunks, chunkWorkers(chunks.len), .{
+        .ctx = &hashed,
+        .consume = HashedConsumer(H).consume,
+    }) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => |e| {
+            std.log.warn("download: parallel fetch: {s}; falling back", .{@errorName(e)});
+            return false;
+        },
+    };
+
+    return @as(stores.CID, @bitCast(finalDigest(H, &hasher))) == expected;
+}
+
+// parallelFile attempts the multi-URL chunked download of one file, streaming
+// the stitched bytes into wantfs. It returns the imported Segment when the
+// content matches `expected`, or null when the caller should fall back.
+fn parallelFile(
+    comptime H: type,
+    jc: *sys.JobCtx,
+    urls: [][]const u8,
+    order: []const usize,
+    expected: stores.CID,
+    init_opts: H.Options,
+) !?wantfs.Segment {
+    var w = wantfs.Writer.init(jc.allocator, jc.store.wo());
+    defer w.deinit();
+    try w.startFile(jc.io, "", 0o100644);
+
+    const Sink = struct {
+        writer: *wantfs.Writer,
+        jc: *sys.JobCtx,
+
+        fn consume(ctx: *anyopaque, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.writer.appendData(self.jc.io, data);
+        }
+    };
+    var sink = Sink{ .writer = &w, .jc = jc };
+    if (!try parallelAttempt(H, jc, urls, order, expected, init_opts, .{
+        .ctx = &sink,
+        .consume = Sink.consume,
+    })) return null;
+    return try w.flush(jc.io);
+}
+
+// parallelBytes attempts the multi-URL chunked download of one file into
+// memory. It returns the stitched (hash-verified) bytes, or null when the
+// caller should fall back.
+fn parallelBytes(
+    comptime H: type,
+    jc: *sys.JobCtx,
+    urls: [][]const u8,
+    order: []const usize,
+    expected: stores.CID,
+    init_opts: H.Options,
+) !?[]u8 {
+    var out = std.Io.Writer.Allocating.init(jc.allocator);
+    defer out.deinit();
+
+    const Sink = struct {
+        writer: *std.Io.Writer,
+
+        fn consume(ctx: *anyopaque, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.writer.writeAll(data);
+        }
+    };
+    var sink = Sink{ .writer = &out.writer };
+    if (!try parallelAttempt(H, jc, urls, order, expected, init_opts, .{
+        .ctx = &sink,
+        .consume = Sink.consume,
+    })) return null;
+    return try out.toOwnedSlice();
 }
 
 // streamFile downloads `uri` and streams the response body into wantfs while a
