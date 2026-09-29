@@ -45,6 +45,28 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, args[1], "subid-scratch")) {
+        // subid-scratch <dir>: create <dir> and a file inside it owned by
+        // container id 1, i.e. the caller's first subordinate id on the host.
+        // This is the shape a container runtime leaves behind in host-backed
+        // scratch, which only mapped root can remove. Exits 2 when id 1 is
+        // unmapped (the single-id fallback), so cleanup tests can skip.
+        if (args.len < 3) return error.InvalidArguments;
+
+        try std.Io.Dir.cwd().createDirPath(io, args[2]);
+        // std.Io.Dir.setFileOwner is not implemented on every Io backend, so
+        // chown through the syscall directly.
+        const dir_z = try alloc.dupeSentinel(u8, args[2], 0);
+        if (std.posix.errno(std.os.linux.fchownat(std.os.linux.AT.FDCWD, dir_z.ptr, 1, 1, 0)) != .SUCCESS) std.process.exit(2);
+        try std.Io.Dir.cwd().setFilePermissions(io, args[2], .fromMode(0o700), .{});
+
+        const file_path = try std.fmt.allocPrint(alloc, "{s}/f", .{args[2]});
+        var file = try std.Io.Dir.createFileAbsolute(io, file_path, .{ .read = true, .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, "subid\n");
+        return;
+    }
+
     if (std.mem.eql(u8, args[1], "sleep")) {
         // sleep <path> <seconds>: touch <path> (so the spawner knows the
         // container is up), then loop until killed. Used by cancellation and

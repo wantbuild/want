@@ -15,13 +15,24 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     setupLifecycle();
+
+    const args = try init.minimal.args.toSlice(alloc);
+    if (args.len < 2) return error.InvalidArguments;
+
+    // Cleanup mode: `want-shim -cleanup <json>` removes the host paths named
+    // by the JSON as mapped root. The executor falls back to it when it cannot
+    // delete container scratch itself: with subordinate ids mapped, files the
+    // container wrote are owned by subuids on the host, and the directories
+    // they own deny the unprivileged caller entry.
+    if (std.mem.eql(u8, args[1], "-cleanup")) {
+        if (args.len < 3) return error.InvalidArguments;
+        return cleanupPaths(io, alloc, args[2]);
+    }
+
     checkWorkingDirEmpty(io) catch |e| {
         std.debug.print("ERROR: working directory is not empty: {}\n", .{e});
         return e;
     };
-
-    const args = try init.minimal.args.toSlice(alloc);
-    if (args.len < 2) return error.InvalidArguments;
 
     const parsed = try std.json.parseFromSlice(ContainerConfig, alloc, args[1], .{});
     const cfg = parsed.value;
@@ -329,6 +340,16 @@ fn sendFd(sock_fd: i32, fd: i32) !void {
 }
 
 pub fn setupNamespaces(io: std.Io) !void {
+    try setupUserNamespace(io);
+    try unshareRemainingNamespaces();
+}
+
+/// setupUserNamespace creates the user namespace and installs the id mapping
+/// the shim runs under: the caller's own id at 0 plus, when the host offers
+/// them, the caller's subordinate ids above it. The process ends as mapped
+/// root. Container setup adds the remaining namespaces afterwards; cleanup
+/// mode uses this alone, so it can remove files created as any mapped id.
+fn setupUserNamespace(io: std.Io) !void {
     const outer_uid = linux.getuid();
     const outer_gid = linux.getgid();
 
@@ -343,7 +364,6 @@ pub fn setupNamespaces(io: std.Io) !void {
         try unshareUserNamespace();
         try writeMirroredMappings(io, uid_map, gid_map);
         try switchToMappedRoot();
-        try unshareRemainingNamespaces();
         return;
     }
 
@@ -351,15 +371,41 @@ pub fn setupNamespaces(io: std.Io) !void {
     // helpers map more than uid 0, which images whose USER is not root (e.g.
     // postgres) need. Without /etc/subuid, /etc/subgid, or the helpers, fall
     // back to mapping only the caller's own id.
-    if (try unshareWithSubids(io, outer_uid, outer_gid)) {
-        try unshareRemainingNamespaces();
-        return;
-    }
+    if (try unshareWithSubids(io, outer_uid, outer_gid)) return;
 
     try unshareUserNamespace();
     try writeUserMappings(io, outer_uid, outer_gid);
     try switchToMappedRoot();
-    try unshareRemainingNamespaces();
+}
+
+/// CleanupConfig is the wire format for the shim's cleanup mode: the absolute
+/// host paths the executor wants removed. Paths come from the executor's own
+/// job directory, never from a task.
+const CleanupConfig = struct {
+    paths: []const []const u8,
+};
+
+/// cleanupPaths removes the host paths named by `json` after entering the same
+/// user namespace mapping a container run would get. That mapping is what
+/// makes the removal possible: files the container created as a mapped id are
+/// owned on the host by the caller's subordinate ids, which the unprivileged
+/// caller cannot traverse, while mapped root owns — and can remove — every id
+/// the container could have used. Failures are reported and exit non-zero so
+/// the caller can warn about whatever is left.
+fn cleanupPaths(io: std.Io, alloc: std.mem.Allocator, json: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(CleanupConfig, alloc, json, .{});
+    defer parsed.deinit();
+
+    try setupUserNamespace(io);
+
+    var failed = false;
+    for (parsed.value.paths) |path| {
+        std.Io.Dir.cwd().deleteTree(io, path) catch |err| {
+            std.debug.print("want-shim: cannot remove container scratch {s}: {s}\n", .{ path, @errorName(err) });
+            failed = true;
+        };
+    }
+    if (failed) linux.exit_group(1);
 }
 
 /// SubidRange is one subordinate-id allocation: `count` ids starting at

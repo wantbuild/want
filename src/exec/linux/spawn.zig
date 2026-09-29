@@ -244,6 +244,39 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     return spawned;
 }
 
+/// cleanup removes the host directories named by `paths` (container scratch:
+/// drives, output staging) through the shim's cleanup mode: a process that
+/// enters the same user namespace mapping a container run gets, running as
+/// mapped root. The caller may not be able to do this itself: with subordinate
+/// ids mapped, files the container wrote are owned by the caller's subuids on
+/// the host, and a directory they own denies the unprivileged caller entry.
+pub fn cleanup(io: std.Io, alloc: std.mem.Allocator, paths: []const []const u8) !void {
+    if (paths.len == 0) return;
+
+    var json_buf: std.Io.Writer.Allocating = .init(alloc);
+    defer json_buf.deinit();
+    try std.json.Stringify.value(.{ .paths = paths }, .{}, &json_buf.writer);
+
+    const shim_fd = try createExecutableMemfd("want-shim", shim_binary);
+    defer closeFd(shim_fd);
+
+    var shim_path_buf: [64]u8 = undefined;
+    const shim_path = try std.fmt.bufPrint(&shim_path_buf, "/proc/self/fd/{d}", .{shim_fd});
+
+    const argv = [_][]const u8{ shim_path, "-cleanup", json_buf.written() };
+    var child = try std.process.spawn(io, .{
+        .argv = argv[0..],
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .inherit,
+    });
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code != 0) return error.CleanupFailed,
+        else => return error.CleanupFailed,
+    }
+}
+
 fn fdConfigToStdIo(fds: []const FDConfig, slot: usize) std.process.SpawnOptions.StdIo {
     if (slot >= fds.len) return .close;
     return switch (fds[slot]) {

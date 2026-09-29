@@ -99,18 +99,10 @@ pub const Executor = struct {
         // as disk-backed drives are scratch: they live only for the duration of
         // the container run. Drop them on the way out, success or failure, so
         // repeated runs do not accumulate whole rootfs copies in the runtime
-        // directory.
-        defer {
-            jc.job.dir.deleteTree(io, "rootfs") catch {};
-            jc.job.dir.deleteTree(io, "sync-in") catch {};
-            jc.job.dir.deleteTree(io, "sync-out") catch {};
-            var d: u32 = 0;
-            while (d < drive_count) : (d += 1) {
-                var name_buf: [32]u8 = undefined;
-                const name = std.fmt.bufPrint(&name_buf, "drive-{d}", .{d}) catch break;
-                jc.job.dir.deleteTree(io, name) catch {};
-            }
-        }
+        // directory. Files written by container ids mapped from subordinate
+        // ids cannot be removed by this process; cleanupScratch falls back to
+        // the shim's cleanup mode for those.
+        defer cleanupScratch(io, alloc, jc.job.dir, drive_count);
 
         // Resolve the main payload: the memfd variant reads the executable's
         // bytes out of the wantfs root (spawn copies them into a memfd); the
@@ -679,6 +671,56 @@ fn createDriveDir(io: std.Io, job_dir: std.Io.Dir, n: u32) !std.Io.Dir {
     const name = try std.fmt.bufPrint(&name_buf, "drive-{d}", .{n});
     try job_dir.createDirPath(io, name);
     return job_dir.openDir(io, name, .{ .iterate = true });
+}
+
+// cleanupScratch removes the job's container scratch dirs: `rootfs` (the
+// shim's cwd mountpoint; the root filesystem itself lives on a tmpfs in RAM),
+// the legacy `sync-in`, the `sync-out` output staging dir, and each
+// `drive-<n>`. A plain deleteTree handles everything the caller owns; a path
+// it cannot remove is retried by the shim's cleanup mode, because files the
+// container wrote through a mapped subordinate id are owned by that subuid on
+// the host, and a directory owned by a subuid denies the caller entry. Either
+// way cleanup is best-effort: the job's result is already computed, so a
+// failure is reported and leaves the path in place rather than failing the
+// job.
+fn cleanupScratch(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, drive_count: u32) void {
+    // The cleanup shim resolves the paths itself, after entering the user
+    // namespace, so build absolute paths rather than passing dir handles.
+    const job_path = realDirPath(io, alloc, job_dir) catch |err| {
+        std.debug.print("warning: container scratch not cleaned: cannot resolve job dir: {s}\n", .{@errorName(err)});
+        return;
+    };
+
+    var paths: std.ArrayList([]const u8) = .empty;
+    for ([_][]const u8{ "rootfs", "sync-in", "sync-out" }) |name| {
+        const path = std.fs.path.join(alloc, &.{ job_path, name }) catch return;
+        paths.append(alloc, path) catch return;
+    }
+    var d: u32 = 0;
+    while (d < drive_count) : (d += 1) {
+        var name_buf: [32]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "drive-{d}", .{d}) catch break;
+        const path = std.fs.path.join(alloc, &.{ job_path, name }) catch return;
+        paths.append(alloc, path) catch return;
+    }
+
+    // First pass: delete directly. This is the common case, and it covers
+    // every path the caller owns without paying for a namespace setup. A path
+    // that is already gone is not an error (deleteTree reports missing paths
+    // as success).
+    var stuck: std.ArrayList([]const u8) = .empty;
+    for (paths.items) |path| {
+        std.Io.Dir.cwd().deleteTree(io, path) catch stuck.append(alloc, path) catch {};
+    }
+    if (stuck.items.len == 0) return;
+
+    // Second pass: hand the leftovers to a shim in cleanup mode, which enters
+    // the container's id mapping and removes them as mapped root. If this
+    // still fails, name what is left so it can be removed by hand.
+    spawn_mod.cleanup(io, alloc, stuck.items) catch |err| {
+        std.debug.print("warning: container scratch not fully removed: {s}\n", .{@errorName(err)});
+        for (stuck.items) |path| std.debug.print("  left behind: {s}\n", .{path});
+    };
 }
 
 /// openCacheDir opens (creating if needed) the persistent directory backing

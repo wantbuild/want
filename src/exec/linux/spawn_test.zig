@@ -1142,6 +1142,67 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     try std.testing.expectError(error.FileNotFound, job.dir.openDir(io, "drive-1", .{}));
 }
 
+test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/d0", .src = .{ .drive = 8 * 1024 * 1024 } },
+    };
+
+    // The payload chowns a directory under the drive to container id 1 (the
+    // host's first subordinate id) and writes a file inside it. On the host
+    // that directory is owned by the subuid and mode 0700, so the caller
+    // cannot descend into it; only a process in the container's id mapping
+    // can remove it.
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = root },
+        .args = &.{ "payload", "subid-scratch", "/d0/scratch" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const job = result[1];
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
+
+    // Exit 2 means id 1 is unmapped: the host has no /etc/subuid range or no
+    // newuidmap/newgidmap, so the container cannot create subuid-owned scratch.
+    if (cspawn_result.exit_code == 2) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
+
+    // The executor's cleanup ran before the job completed and must have removed
+    // the whole drive, subuid-owned directory included.
+    try std.testing.expect(dirGone(io, job.dir, "drive-0"));
+}
+
 /// runPayload spawns the embedded test payload through linux.cspawn with
 /// `mounts` and `args`, awaits the container, and returns its exit code.
 fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.Mount, args: []const []const u8) !u8 {

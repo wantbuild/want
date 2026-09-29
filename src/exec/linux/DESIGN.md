@@ -127,6 +127,26 @@ skips `linux.cspawn` tasks that declare one (see `taskUsesCache`): their result
 is neither served from nor stored in the task cache. Concurrency is the caller's
 responsibility — two containers sharing a cache see each other's writes.
 
+## Scratch cleanup
+
+The executor removes its scratch — `rootfs`, the `sync-out` staging dir, and
+every `drive-<n>` — whenever a `linux.cspawn` task ends, success or failure,
+before the job's result is recorded. A plain recursive delete is tried first,
+which covers everything the caller owns. It fails when the container mapped
+subordinate ids and wrote as a non-root user: those files are owned on the host
+by the caller's subuids, and a directory they own denies the unprivileged
+caller entry, so the tree cannot be traversed. The paths the plain delete could
+not remove are then handed to a `want-shim -cleanup` helper, which enters the
+same user namespace mapping the container had and removes them as mapped root;
+inside that namespace every id the container could have written as is mapped,
+and mapped root overrides DAC on those ids. A `cache` volume is still never
+removed.
+
+Cleanup is best-effort: if the helper also fails, the paths that remain are
+reported on stderr, but the job's result stands. The helper only runs for
+leftovers, so a run that wrote nothing as a mapped non-root id pays no
+namespace setup.
+
 ## Devices
 
 Runtimes such as `crun` (used by podman) expect a populated `/dev`, and in a
