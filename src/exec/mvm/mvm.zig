@@ -25,7 +25,7 @@ pub const NSEntry = zigcelium.assertType(struct {
 pub const ns_marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{NSEntry} };
 
 /// NS is a marshallable namespace: a list of key/value entries, the same
-/// representation the spore Builder produces.
+/// representation the spore Session produces.
 pub const NS = myc.List(ns_marshaller.typeOfMarshal(NSEntry));
 
 pub const Task = struct {

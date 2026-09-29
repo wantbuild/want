@@ -12,7 +12,7 @@ const job_compilation = @import("compilation.zig");
 
 /// Source is a filesystem root plus the prefix its files live under. Every
 /// spore task names the sources to build from; the standard library is added
-/// implicitly by the Builder, so it need not be listed.
+/// implicitly by the Session, so it need not be listed.
 pub const Source = struct {
     prefix: []const u8,
     root: wantfs.Segment,
@@ -71,7 +71,7 @@ pub const CompileImport = struct {
 };
 
 /// CompileTask compiles one package's `files` against its already-compiled
-/// `imports` (the spore Builder owns the build graph and recursion, so the job
+/// `imports` (the spore Session owns the build graph and recursion, so the job
 /// does not recurse). `script` is 1 to compile the single file as a script
 /// (last-expression entrypoint), else 0 for a package module.
 pub const CompileTask = struct {
@@ -237,10 +237,50 @@ pub fn spawnRunAllTests(
     return try bsys.spawn(ro, task, try sys.systemLimit());
 }
 
-const Built = struct {
-    mod: spore.Module,
-    entrypoint: spore.Source,
-};
+// build compiles the module at `t.path` from `t.srcs`. When compilation
+// produces diagnostics (an error in the sources), the details are written to
+// `diags` before error.CompileFailed is returned.
+fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !spore.Module {
+    return buildImpl(jc, alloc, srcs_input, path, diags, false);
+}
+
+// buildTest is build, but with `_test.sp` sources included, so the returned
+// Module carries the package's tests ready for a test runner.
+fn buildTest(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !spore.Module {
+    return buildImpl(jc, alloc, srcs_input, path, diags, true);
+}
+
+fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics, include_tests: bool) !spore.Module {
+    const io = jc.io;
+
+    // Each source becomes a WantFSSource carrying the prefix it was told to
+    // live under. The Session appends the standard library under "core:", so
+    // the caller only names the sources it actually owns.
+    const srcs: []spore.Source = try alloc.alloc(spore.Source, srcs_input.len);
+    for (srcs_input, 0..) |s, i| {
+        const wf = try alloc.create(spore.WantFSSource);
+        wf.* = spore.WantFSSource.init(jc.store.ro(), s.root);
+        var src = wf.source();
+        src.prefix = s.prefix;
+        srcs[i] = src;
+    }
+
+    // Drive the build graph through JobCompilation: each package is compiled
+    // by a `spore.compile` child job, so it is cached (task-keyed) and shared
+    // across every build in the System. A module is recompiled only when its
+    // own files or one of its dependencies' compiled modules change. The
+    // session is bound to the job store, so the compiled modules land there.
+    var jobc = job_compilation.JobCompilation.init(jc.*);
+    var session = try spore.Session.init(alloc, srcs, .{
+        .store = jc.store,
+        .compilation = jobc.compilation(),
+    });
+    defer session.deinit();
+    return if (include_tests)
+        try session.build_test(io, path, diags)
+    else
+        try session.build(io, path, diags);
+}
 
 // Failure is the marshalled application error carried in sys.Result.err. It
 // mirrors the top-level Failure shape (a product of code/message/trace
@@ -259,63 +299,6 @@ const PlainFailure = struct {
     message: []const u8,
     trace: []const u8,
 };
-
-// build compiles the module at `t.path` from `t.srcs`, returning the built
-// Module and the Source that owns the entrypoint. When compilation produces
-// diagnostics (an error in the sources), the details are written to `diags`
-// before error.CompileFailed is returned.
-fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !Built {
-    return buildImpl(jc, alloc, srcs_input, path, diags, false);
-}
-
-// buildTest is build, but with `_test.sp` sources included, so the returned
-// Module carries the package's tests ready for a test runner.
-fn buildTest(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !Built {
-    return buildImpl(jc, alloc, srcs_input, path, diags, true);
-}
-
-fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics, include_tests: bool) !Built {
-    const io = jc.io;
-    const ro = jc.store.ro();
-
-    // Each source becomes a WantFSSource carrying the prefix it was told to
-    // live under. The standard library is appended as the final source under
-    // "core:", so the caller only names the sources it actually owns.
-    const srcs: []spore.Source = try alloc.alloc(spore.Source, srcs_input.len + 1);
-    var entrypoint: ?spore.Source = null;
-    for (srcs_input, 0..) |s, i| {
-        const wf = try alloc.create(spore.WantFSSource);
-        wf.* = spore.WantFSSource.init(ro, s.root);
-        var src = wf.source();
-        src.prefix = s.prefix;
-        // Prefer an explicit (non-empty) prefix match; the unnamed source owns
-        // any module-relative path.
-        if (src.prefix.len != 0 and std.mem.startsWith(u8, path, src.prefix)) {
-            entrypoint = src;
-        } else if (src.prefix.len == 0 and entrypoint == null) {
-            entrypoint = src;
-        }
-        srcs[i] = src;
-    }
-    srcs[srcs_input.len] = spore.stdLibSource();
-    // Fall back to the stdlib source when the entrypoint names no listed
-    // source (e.g. a run of a `core:` package); entrypoint is otherwise only a
-    // sanity check that the path resolved.
-    if (entrypoint == null) entrypoint = srcs[srcs_input.len];
-
-    // Drive the build graph through JobCompilation: each package is compiled
-    // by a `spore.compile` child job, so it is cached (task-keyed) and shared
-    // across every build in the System. A module is recompiled only when its
-    // own files or one of its dependencies' compiled modules change.
-    var jobc = job_compilation.JobCompilation.init(jc.*);
-    var builder = try spore.Builder.initWithCompilation(alloc, srcs, jobc.compilation());
-    defer builder.deinit();
-    const mod = if (include_tests)
-        try builder.build_test(io, ro, jc.store.wo(), path, diags)
-    else
-        try builder.build(io, ro, jc.store.wo(), path, diags);
-    return .{ .mod = mod, .entrypoint = entrypoint.? };
-}
 
 // appFailure marshals a compile failure into a Failure AnyValue whose message
 // carries the rendered diagnostics.
@@ -363,20 +346,20 @@ fn notAProcFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, value: myc.AnyValu
 // to the shared process stdout: ops run as (possibly nested) jobs, and
 // writing to stdout from a job would corrupt a test runner's --listen
 // protocol. The `want sp build` command prints the module's AST directly via
-// the spore Builder instead.
+// the spore Session instead.
 fn buildOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const b = build(jc, alloc, t.srcs, t.path, &diags) catch |err| {
+    const mod = build(jc, alloc, t.srcs, t.path, &diags) catch |err| {
         // Surface compilation diagnostics in the failure value so the caller
         // sees more than just the error code.
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
-    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) } };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, mod) } };
 }
 
 // buildTestOp compiles the package at `t.path` including its `_test.sp`
@@ -388,15 +371,15 @@ fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTestTask) !sys
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const b = buildTest(jc, alloc, t.srcs, t.path, &diags) catch |err| {
+    const mod = buildTest(jc, alloc, t.srcs, t.path, &diags) catch |err| {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
-    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) } };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, mod) } };
 }
 
 // compileOp compiles one package's files against its already-compiled imports
-// using the in-process LocalCompilation. The spore Builder owns the graph, so
+// using the in-process LocalCompilation. The spore Session owns the graph, so
 // this op does not recurse; it is the job-backed half of the spore Compilation
 // service.
 fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result {
@@ -446,7 +429,7 @@ fn compileScriptOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileScriptTa
 }
 
 /// TestSpawner is the per-test concurrency hook passed to
-/// spore.test_runner.runTests.
+/// spore.Session.runTests.
 const TestSpawner = struct {
     jc: *sys.JobCtx,
 };
@@ -460,7 +443,7 @@ const TestSpawn = struct {
     id: sys.JobID,
 };
 
-fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.AnyValue) anyerror!spore.test_runner.Spawned {
+fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.AnyValue) anyerror!spore.Session.Spawned {
     const ts: *TestSpawner = @ptrCast(@alignCast(data));
     const jc = ts.jc;
 
@@ -483,14 +466,14 @@ fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.A
     return @ptrCast(h);
 }
 
-fn testStart(data: *anyopaque, spawned: spore.test_runner.Spawned) anyerror!void {
+fn testStart(data: *anyopaque, spawned: spore.Session.Spawned) anyerror!void {
     _ = data;
     const h: *TestSpawn = @ptrCast(@alignCast(spawned));
     const child = try h.jc.job.getChild(h.id);
     try child.start();
 }
 
-fn testWait(data: *anyopaque, io: std.Io, spawned: spore.test_runner.Spawned) anyerror!spore.test_runner.WaitResult {
+fn testWait(data: *anyopaque, io: std.Io, spawned: spore.Session.Spawned) anyerror!spore.Session.WaitResult {
     _ = data;
     _ = io;
     const h: *TestSpawn = @ptrCast(@alignCast(spawned));
@@ -505,7 +488,7 @@ fn testWait(data: *anyopaque, io: std.Io, spawned: spore.test_runner.Spawned) an
 
 // runTestsOp builds the module at `t.path` (including `_test.sp` sources, as a
 // spore.build_test child job) and then runs every test through the
-// test-running logic in spore.test_runner, spawning a concurrent mvm.apply
+// test-running logic in spore.Session, spawning a concurrent mvm.apply
 // child job per test as the spawner. The result is the marshalled
 // `(List (Product String TestOutcome))`.
 fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.Result {
@@ -529,14 +512,14 @@ fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.R
     };
 
     var ts = TestSpawner{ .jc = jc };
-    const runner = spore.test_runner.Runner{
+    const runner = spore.Session.Runner{
         .data = @ptrCast(&ts),
         .spawn = testSpawn,
         .start = testStart,
         .wait = testWait,
     };
-    const result = try spore.test_runner.runTests(alloc, io, ro, wo, mod, runner);
-    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.RunResult, io, wo, result) } };
+    const result = try spore.Session.runTests(alloc, io, ro, wo, mod, runner);
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Session.RunResult, io, wo, result) } };
 }
 
 /// ModuleRun bundles a module's path (fully prefixed) with the id of its
@@ -587,7 +570,7 @@ fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunAllTestsTask) 
     }
 
     // Await each and marshal the aggregated groups.
-    const groups = try alloc.alloc(spore.test_runner.ModuleResults, paths.len);
+    const groups = try alloc.alloc(spore.Session.ModuleResults, paths.len);
     defer alloc.free(groups);
     for (paths, 0..) |_, i| {
         const child = try jc.job.getChild(runs[i].id);
@@ -596,16 +579,16 @@ fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunAllTestsTask) 
         groups[i] = switch (res) {
             .ok => |v| .{
                 .module = module,
-                .results = try exec_root.task_marshaller.unwrapAnyValue(spore.test_runner.RunResult, io, alloc, ro, v.value),
+                .results = try exec_root.task_marshaller.unwrapAnyValue(spore.Session.RunResult, io, alloc, ro, v.value),
             },
             .err => |e| .{
                 .module = module,
-                .results = try spore.test_runner.failRunResult(io, alloc, ro, wo, runs[i].path, e),
+                .results = try spore.Session.failRunResult(io, alloc, ro, wo, runs[i].path, e),
             },
         };
     }
-    const all = try zigcelium.marshal([]spore.test_runner.ModuleResults, io, wo, groups);
-    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.AllResults, io, wo, all) } };
+    const all = try zigcelium.marshal([]spore.Session.ModuleResults, io, wo, groups);
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Session.AllResults, io, wo, all) } };
 }
 
 /// collectTestModulePaths walks each source root and returns the prefixed
@@ -1153,7 +1136,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
 
     // Compile a sentinel "dep" module (exporting `.sentinel`, not `.real`) and
     // seed it as dep's spore.compile result. app imports `dep.sentinel`, so the
-    // build succeeds only if the Builder takes dep from the per-module cache
+    // build succeeds only if the Session takes dep from the per-module cache
     // instead of recompiling it from dep.sp.
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
@@ -1297,23 +1280,14 @@ test "mvm.apply runs a proc synced from a foreign store" {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    var no_imports = spore.ImportMap.init(alloc);
-    defer no_imports.deinit();
-    var compiler = spore.Compiler.init(alloc, spore.preamble, no_imports);
-    defer compiler.deinit();
+    var lc = spore.LocalCompilation.init(alloc);
+    const c = lc.compilation();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = ".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n" }};
-    const mod = try compiler.compile(std.testing.io, src.wo(), src.ro(), files[0..], &diags);
+    const mod = try c.compile(std.testing.io, alloc, src.ro(), src.wo(), files[0..], .{ .entries = &.{} }, .module, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
-    const entries = try zigcelium.unmarshal([]spore.NSEntry, alloc, std.testing.io, src.ro(), mod.ns);
-    defer alloc.free(entries);
-    var found: ?myc.AnyValue = null;
-    for (entries) |e| {
-        const key = try zigcelium.unmarshal([]u8, alloc, std.testing.io, src.ro(), e.key);
-        defer alloc.free(key);
-        if (std.mem.eql(u8, key, "m")) found = e.value;
-    }
-    const proc_value = found orelse return error.SymbolNotFound;
+    const proc_value = (try myccanon.nsGet(std.testing.io, alloc, src.ro(), mod.ns, "m")) orelse
+        return error.SymbolNotFound;
 
     const apply_task = mvm.ApplyTask{
         .main = proc_value,
@@ -1376,7 +1350,7 @@ test "spore.run_tests runs passing and failing tests" {
         .err => return error.Unexpected,
     };
 
-    const entries = try spore.test_runner.unmarshalResult(alloc, io, rw.ro(), got);
+    const entries = try spore.Session.unmarshalResult(alloc, io, rw.ro(), got);
     defer alloc.free(entries);
     try std.testing.expectEqual(@as(usize, 2), entries.len);
 
@@ -1431,7 +1405,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
         .err => return error.Unexpected,
     };
 
-    const groups = try zigcelium.unwrapAnyValue([]spore.test_runner.ModuleResults, io, alloc, rw.ro(), got);
+    const groups = try zigcelium.unwrapAnyValue([]spore.Session.ModuleResults, io, alloc, rw.ro(), got);
     defer alloc.free(groups);
     try std.testing.expectEqual(@as(usize, 2), groups.len);
 
@@ -1440,7 +1414,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     for (groups) |g| {
         const module = try zigcelium.unmarshal([]u8, alloc, io, rw.ro(), g.module);
         defer alloc.free(module);
-        const results = try zigcelium.unmarshal([]spore.test_runner.TestEntry, alloc, io, rw.ro(), g.results);
+        const results = try zigcelium.unmarshal([]spore.Session.TestEntry, alloc, io, rw.ro(), g.results);
         defer alloc.free(results);
         if (std.mem.eql(u8, module, "a")) {
             try std.testing.expectEqual(@as(usize, 1), results.len);
@@ -1476,7 +1450,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
     // Materialize the spore standard library (including each package's
     // _test.sp) into a root and treat it as the sole source, so
     // spore.run_all_tests walks the stdlib's modules.
-    const stdlib_seg = try materializeStdlibSegment(alloc, io, rw.wo(), spore.StdLib.data);
+    const stdlib_seg = try materializeStdlibSegment(alloc, io, rw.wo(), spore.Session.StdLib.data);
     const task = RunAllTestsTask{ .srcs = &.{.{ .prefix = "", .root = stdlib_seg }}, .path = "" };
     const stask = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_ALL_TESTS),
@@ -1490,7 +1464,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
         .err => return error.Unexpected,
     };
 
-    const groups = try zigcelium.unwrapAnyValue([]spore.test_runner.ModuleResults, io, alloc, rw.ro(), got);
+    const groups = try zigcelium.unwrapAnyValue([]spore.Session.ModuleResults, io, alloc, rw.ro(), got);
     defer alloc.free(groups);
     // bits, ns, strings, and testing each carry a no-op test.
     try std.testing.expectEqual(@as(usize, 4), groups.len);
@@ -1500,7 +1474,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
     for (groups) |g| {
         const module = try zigcelium.unmarshal([]u8, alloc, io, rw.ro(), g.module);
         defer alloc.free(module);
-        const results = try zigcelium.unmarshal([]spore.test_runner.TestEntry, alloc, io, rw.ro(), g.results);
+        const results = try zigcelium.unmarshal([]spore.Session.TestEntry, alloc, io, rw.ro(), g.results);
         defer alloc.free(results);
         try std.testing.expectEqual(@as(usize, 1), results.len);
         try std.testing.expectEqual(@as(u32, 0), results[0].outcome.tag);

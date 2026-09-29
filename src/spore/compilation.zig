@@ -1,5 +1,5 @@
-//! Compilation is the compiler-service abstraction the spore Builder talks
-//! to. It is a vtable-erased interface (like build.Source): the Builder owns
+//! Compilation is the compiler-service abstraction the spore Session talks
+//! to. It is a vtable-erased interface (like build.Source): the Session owns
 //! the build graph, source loading, module cache, and diagnostics, and asks
 //! the Compilation only to (a) find a package's direct imports and (b)
 //! compile one package given its already-compiled imports.
@@ -11,9 +11,9 @@
 //!     outside this module (and outside the spore module), so no spore
 //!     component depends on the want job system.
 //!
-//! Both operations write into Builder-owned memory: `scanImports` allocates
-//! its result from the Builder's allocator, and `compile`/`compileScript`
-//! post their value into the store the Builder passes in (using the Builder's
+//! Both operations write into Session-owned memory: `scanImports` allocates
+//! its result from the Session's allocator, and `compile`/`compileScript`
+//! post their value into the store the Session passes in (using the Session's
 //! allocator for temporaries).
 const std = @import("std");
 const stores = @import("stores");
@@ -40,7 +40,7 @@ pub const Compilation = struct {
     /// ImportTable maps an import path exactly as spelled in the importing
     /// source to the Module already compiled for it. The compiler asks for
     /// imports by their raw spelling, so keys are raw paths (not qualified
-    /// with the importing source's prefix); the Builder built each entry by
+    /// with the importing source's prefix); the Session built each entry by
     /// qualifying the raw path and recursing.
     pub const ImportTable = struct {
         entries: []const Entry,
@@ -60,7 +60,7 @@ pub const Compilation = struct {
 
     pub const VTable = struct {
         /// scanImports returns the direct imports of `files`, one entry per
-        /// distinct raw import path, allocated from `alloc` (Builder-owned).
+        /// distinct raw import path, allocated from `alloc` (Session-owned).
         scanImports: *const fn (
             data: *anyopaque,
             io: std.Io,

@@ -688,7 +688,7 @@ fn nestedRoot(nested: []const []const u8, path: []const u8) ?[]const u8 {
 }
 
 /// Build is state of a running Build: one module and its submodules. The
-/// spore compilation service and Builder live in the Planner
+/// spore compilation service and Session live in the Planner
 /// (src/want/planner.zig), which runs the planning pass inside the module's
 /// want.plan job; each submodule is built by its own want.build job.
 ///

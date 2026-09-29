@@ -87,11 +87,11 @@ test "want stdlib packages compile cleanly" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    // The want stdlib is the external source; the Builder appends the spore
+    // The want stdlib is the external source; the Session appends the spore
     // stdlib (ns, bits, strings) automatically.
     const want_src = want.STDLIB_SOURCE();
-    var builder = try spore.Builder.init(alloc, &.{want_src});
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{want_src}, .{ .store = store.rw() });
+    defer session.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
@@ -99,7 +99,7 @@ test "want stdlib packages compile cleanly" {
     // docker, linux, and zig import build; a clean compile proves the FS type,
     // Task, spawn, pick, and the CSpec container shape all type-check.
     for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman" }) |pkg| {
-        const mod = builder.build(std.testing.io, store.ro(), store.wo(), pkg, &diags) catch |err| {
+        const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
                 defer alloc.free(rendered);
@@ -111,18 +111,15 @@ test "want stdlib packages compile cleanly" {
     }
 }
 
-/// resolveStdlibType compiles `pkg` against the want stdlib and returns the
-/// AnyType descriptor bound to `name`.
-fn resolveStdlibType(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, pkg: []const u8, name: []const u8) !myc.AnyType {
-    const want_src = want.STDLIB_SOURCE();
-    var builder = try spore.Builder.init(alloc, &.{want_src});
-    defer builder.deinit();
-
+/// resolveStdlibType compiles `pkg` against the want stdlib through `session`
+/// and returns the AnyType descriptor bound to `name`. The returned
+/// descriptor references the session's store, so the session must outlive it.
+fn resolveStdlibType(io: std.Io, alloc: std.mem.Allocator, session: *spore.Session, pkg: []const u8, name: []const u8) !myc.AnyType {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = try builder.build(io, ro, wo, pkg, &diags);
-    const av = (try myccanon.nsGet(io, alloc, ro, mod.ns, name)) orelse return error.NoSuchType;
-    return try myc.load(myc.AnyType, io, ro, .{ .cid = av.ref.cid });
+    const mod = try session.build(io, pkg, &diags);
+    const av = (try myccanon.nsGet(io, alloc, session.ro(), mod.ns, name)) orelse return error.NoSuchType;
+    return try myc.load(myc.AnyType, io, session.ro(), .{ .cid = av.ref.cid });
 }
 
 fn expectSameAnyType(a: myc.AnyType, b: myc.AnyType) !void {
@@ -138,8 +135,8 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
     const io = std.testing.io;
-    const ro = store.ro();
-    const wo = store.wo();
+    var session = try spore.Session.init(alloc, &.{want.STDLIB_SOURCE()}, .{ .store = store.rw() });
+    defer session.deinit();
 
     // Every executor boundary now annotates all nested structs/unions, so the
     // spore stdlib must declare the same shapes or the host's unwrapAnyValue
@@ -147,7 +144,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // wantfs.Segment, reached as a task input (linux.cspawn Init.memfd) and as a
     // result (download.*, want.pick, wasm.run).
-    const fs_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "FS");
+    const fs_at = try resolveStdlibType(io, alloc, &session, "want:build", "FS");
     const host_fs = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(wantfs.Segment),
         io,
@@ -157,7 +154,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // linux.cspawn's CSpawnTask, including its nested Init/Mount/MountSrc/
     // Input/Output Structs and TaggedUnions.
-    const cspec_at = try resolveStdlibType(io, alloc, ro, wo, "want:linux", "CSpec");
+    const cspec_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpec");
     const host_cspec = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.linux.CSpawnTask),
         io,
@@ -166,7 +163,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(cspec_at, host_cspec);
 
     // linux.cspawn's CSpawnResult, the result spore reads back from a run.
-    const csresult_at = try resolveStdlibType(io, alloc, ro, wo, "want:linux", "CSpawnResult");
+    const csresult_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpawnResult");
     const host_csresult = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.linux.CSpawnResult),
         io,
@@ -175,7 +172,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(csresult_at, host_csresult);
 
     // download.ArchiveFormat, an Enum Distinct over a 1-bit base.
-    const arch_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "ArchiveFormat");
+    const arch_at = try resolveStdlibType(io, alloc, &session, "want:build", "ArchiveFormat");
     const host_arch = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.ArchiveFormat),
         io,
@@ -184,7 +181,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(arch_at, host_arch);
 
     // download.TreeTask now carries the ArchiveFormat enum.
-    const tree_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "TreeTask");
+    const tree_at = try resolveStdlibType(io, alloc, &session, "want:build", "TreeTask");
     const host_tree = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.TreeTask),
         io,
@@ -194,7 +191,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // want.place's PlaceTask: a list of {name, single-file FS}, constructed
     // by spore and unwrapped by the host want.place op.
-    const place_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "PlaceTask");
+    const place_at = try resolveStdlibType(io, alloc, &session, "want:build", "PlaceTask");
     const host_place = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.PlaceTask),
         io,
@@ -204,7 +201,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // want.filterPaths's FilterPathsTask: the FS to filter plus a
     // build/paths Set (the host's PathSet).
-    const filter_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "FilterPathsTask");
+    const filter_at = try resolveStdlibType(io, alloc, &session, "want:build", "FilterPathsTask");
     const host_filter = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.FilterPathsTask),
         io,
@@ -215,7 +212,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // build.Ctx: the Struct a target's do proc runs against, carrying the
     // typed jobs port and the input tree. The host marshals want_exec.BuildCtx
     // as the mvm.run env, so the two descriptors must be byte-identical.
-    const ctx_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "Ctx");
+    const ctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "Ctx");
     const host_ctx = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(want.BuildCtx),
         io,
@@ -225,7 +222,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // download.DownloadCtx: the Struct a download.checked callback runs
     // against, carrying the internet capability port and the jobs port.
-    const dctx_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "DownloadCtx");
+    const dctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "DownloadCtx");
     const host_dctx = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.DownloadCtx),
         io,
@@ -236,7 +233,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // download.CheckedTask: the download.checked input. Its fs Proc takes
     // Product[DownloadCtx, AnyValue] and returns an FS, and the task carries
     // the opaque input AnyValue plus the pinned checksum.
-    const ctask_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "CheckedTask");
+    const ctask_at = try resolveStdlibType(io, alloc, &session, "want:build", "CheckedTask");
     const host_ctask = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.CheckedTask),
         io,
@@ -247,7 +244,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // The JobCtx port's motor/sensor TaggedUnions (and their nested
     // JobState/JobResult). The spore side constructs the motor from these
     // shapes and the host unwrapAnyValue descriptor-checks it.
-    const req_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "JobReq");
+    const req_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobReq");
     const host_req = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobReq),
         io,
@@ -255,7 +252,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(req_at, host_req);
 
-    const resp_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "JobResp");
+    const resp_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobResp");
     const host_resp = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobResp),
         io,
@@ -263,7 +260,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(resp_at, host_resp);
 
-    const state_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "JobState");
+    const state_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobState");
     const host_state = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobState),
         io,
@@ -271,7 +268,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(state_at, host_state);
 
-    const result_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "JobResult");
+    const result_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobResult");
     const host_result = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobResult),
         io,
@@ -310,11 +307,11 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     const app = spore.JSONSource.init(try json.toOwnedSlice());
 
     const want_src = want.STDLIB_SOURCE();
-    var builder = try spore.Builder.init(alloc, &.{ app.source(), want_src });
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{ app.source(), want_src }, .{ .store = store.rw() });
+    defer session.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = builder.build(io, ro, wo, "app", &diags) catch |err| {
+    const mod = session.build(io, "app", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -376,11 +373,11 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
     const app = spore.JSONSource.init(try json.toOwnedSlice());
 
     const want_src = want.STDLIB_SOURCE();
-    var builder = try spore.Builder.init(alloc, &.{ app.source(), want_src });
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{ app.source(), want_src }, .{ .store = store.rw() });
+    defer session.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = builder.build(io, ro, wo, "app", &diags) catch |err| {
+    const mod = session.build(io, "app", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -445,12 +442,12 @@ test "tool/bash.sp compiles against the want stdlib" {
     var wf = try alloc.create(spore.WantFSSource);
     wf.* = spore.WantFSSource.init(store.ro(), root);
 
-    var builder = try spore.Builder.init(alloc, &.{ want_src, wf.source() });
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{ want_src, wf.source() }, .{ .store = store.rw() });
+    defer session.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "tool/bash.sp", &diags) catch |err| {
+    const mod = session.build(std.testing.io, "tool/bash.sp", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -489,12 +486,12 @@ test "tool/net-demo.sp compiles against the want stdlib" {
     var wf = try alloc.create(spore.WantFSSource);
     wf.* = spore.WantFSSource.init(store.ro(), root);
 
-    var builder = try spore.Builder.init(alloc, &.{ want_src, wf.source() });
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{ want_src, wf.source() }, .{ .store = store.rw() });
+    defer session.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = builder.build(std.testing.io, store.ro(), store.wo(), "tool/net-demo.sp", &diags) catch |err| {
+    const mod = session.build(std.testing.io, "tool/net-demo.sp", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -533,14 +530,14 @@ test "tool/zig-watch.sp compiles against the want stdlib" {
     var wf = try alloc.create(spore.WantFSSource);
     wf.* = spore.WantFSSource.init(store.ro(), root);
 
-    var builder = try spore.Builder.init(alloc, &.{ want_src, wf.source() });
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{ want_src, wf.source() }, .{ .store = store.rw() });
+    defer session.deinit();
 
     var diag_arena = std.heap.ArenaAllocator.init(alloc);
     defer diag_arena.deinit();
     var diags = spore.Diagnostics.init(diag_arena);
     defer diags.deinit();
-    const mod = builder.build(io, store.ro(), store.wo(), "tool/zig-watch.sp", &diags) catch |err| {
+    const mod = session.build(io, "tool/zig-watch.sp", &diags) catch |err| {
         if (diags.count() > 0) {
             const rendered = try diags.render(alloc);
             defer alloc.free(rendered);
@@ -569,13 +566,11 @@ test "module config parses the root WANT via spore evalScript" {
     // The script's final table is name-keyed: ModuleConfig marshals as an
     // annotated Distinct Struct. This is the compile the plan job runs for the
     // root WANT.
-    var builder = try spore.Builder.init(alloc, &.{});
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    var session = spore.EvalSession.init(alloc);
-    defer session.deinit();
-    var cfg = try builder.evalScriptD(&session, want.ModuleConfig, &diags, io, alloc, alloc, store.wo(), "{.vcs = \"git\"}\n");
+    var cfg = try session.evalScriptD(want.ModuleConfig, &diags, io, alloc, alloc, "{.vcs = \"git\"}\n");
     defer cfg.deinit(alloc);
 
     try std.testing.expectEqualStrings("git", cfg.vcs);

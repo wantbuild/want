@@ -3,9 +3,7 @@ const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const compiler = @import("compiler/compiler.zig");
-const spore = @import("root.zig");
-
-const Module = spore.Module;
+const Module = @import("module.zig");
 
 /// TestOutcomeT is the marshalled form of the spore `testing.TestOutcome` type:
 /// a `(Sum {pass: Unit, fail: AnyValue})`. A passing test is case 0 with a

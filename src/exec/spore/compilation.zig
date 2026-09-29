@@ -2,10 +2,10 @@
 //! Each compile is a `spore.compile` / `spore.compile_script` child job, so
 //! compilation is cached, single-flighted, observable, and resource-limited
 //! like any other job. It lives outside the spore module (which must not
-//! depend on the want job system); the Builder only sees the erased
+//! depend on the want job system); the Session only sees the erased
 //! spore.Compilation vtable.
 //!
-//! The Builder owns the build graph and passes each package's already-loaded
+//! The Session owns the build graph and passes each package's already-loaded
 //! files and already-compiled imports in the task. The job does not recurse.
 const std = @import("std");
 const sys = @import("sys");
@@ -19,7 +19,7 @@ const exec_spore = @import("spore.zig");
 
 /// JobCompilation wraps a JobCtx as a spore Compilation service. The handle
 /// owns a copy of the JobCtx (a JobCtx is a plain handle around its Job); the
-/// Job it wraps must outlive the handle. The Builder's store must be the
+/// Job it wraps must outlive the handle. The Session's store must be the
 /// job's store (the job reads the task's files/imports from its input store
 /// and posts its result into the job store).
 pub const JobCompilation = struct {
@@ -153,10 +153,10 @@ pub const JobCompilation = struct {
     }
 };
 
-// toCompileImports converts the Builder's import table into the wire form,
-// syncing each module from the Builder's store (`ro`) into the job store
-// (`dst`). The Builder's store normally IS the job store, so each sync is a
-// cheap existence check; evalScript's private store is the exception.
+// toCompileImports converts the Session's import table into the wire form,
+// syncing each module from the Session's store (`ro`) into the job store
+// (`dst`). The Session's store normally IS the job store, so each sync is a
+// cheap existence check.
 fn toCompileImports(
     io: std.Io,
     alloc: std.mem.Allocator,
@@ -225,18 +225,21 @@ test "JobCompilation compiles a module and a script through jobs" {
     var jobc = JobCompilation.init(jc);
 
     var wf = spore.WantFSSource.init(rw.ro(), root);
-    var builder = try spore.Builder.initWithCompilation(alloc, &.{wf.source()}, jobc.compilation());
-    defer builder.deinit();
+    var session = try spore.Session.init(alloc, &.{wf.source()}, .{
+        .store = rw,
+        .compilation = jobc.compilation(),
+    });
+    defer session.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    const mod = try builder.build(io, rw.ro(), rw.wo(), "lib", &diags);
+    const mod = try session.build(io, "lib", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     // lib exports one symbol (`.y`); its imported file compiled into the same
     // module, so the module has a populated namespace.
     try std.testing.expect(mod.ns.len > 0);
 
     // evalScript routes through compile_script with an expected result type.
-    const v = try builder.evalScript(u8, io, alloc, rw.wo(), ".f = \\() B8 {7}\n(f)\n");
+    const v = try session.evalScript(u8, io, alloc, ".f = \\() B8 {7}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 7), v);
 }

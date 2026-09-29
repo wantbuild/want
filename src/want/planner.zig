@@ -1,16 +1,16 @@
-//! Planner is state of one planning pass. Its spore Builder (spb) compiles
-//! spore sources through `jc`: every package compile is a cached
+//! Planner is state of one planning pass. Its spore Session (session)
+//! compiles spore sources through `jc`: every package compile is a cached
 //! spore.compile child job (the JobCompilation that exec/spore drives), so
-//! planning compiles cache and render like any other job. spb resolves
-//! module-relative (unqualified) imports against an unnamed source over
-//! `cfgfs`, and the embedded want stdlib under "want:"; the spore stdlib is
-//! appended automatically under "core:".
+//! planning compiles cache and render like any other job. The session
+//! resolves module-relative (unqualified) imports against an unnamed source
+//! over `cfgfs`, and the embedded want stdlib under "want:"; the spore stdlib
+//! is appended automatically under "core:".
 //!
 //! run walks `cfgfs` for the module config at the root and the .want/.wants
 //! planning files, and compiles each one asynchronously against its shape
 //! (ModuleConfig, UnitFile, or MultiFile).
 //!
-//! The Job it wraps must outlive the Planner; deinit releases the Builder
+//! The Job it wraps must outlive the Planner; deinit releases the Session
 //! and everything it borrows.
 
 const std = @import("std");
@@ -40,28 +40,27 @@ cfgfs: wantfs.Segment,
 /// lifetime.
 submods: []const []const u8,
 /// alloc is where the Planner's host data comes from: the parsed planning
-/// files, the derived targets, the Builder, and the diagnostics. It is
+/// files, the derived targets, the Session, and the diagnostics. It is
 /// expected to be an arena the caller releases once the Plan has been
 /// marshalled (the Plan's only durable form is its marshalled value). It must
 /// be safe to use from the concurrent parse tasks (a thread-safe arena).
 alloc: std.mem.Allocator,
 
 // Begin Derived Setup
-/// compilation is the compiler service behind spb: a JobCompilation over
-/// jc. Heap-allocated, like the Builder's own LocalCompilation, so the
-/// pointer spb holds into it stays valid if the Planner is moved.
+/// compilation is the compiler service behind session: a JobCompilation over
+/// jc. Heap-allocated so the pointer the session holds into it stays valid if
+/// the Planner is moved.
 compilation: *sys.exec.SporeCompilation,
-/// wf backs spb's unnamed worktree source; heap-allocated for the same
+/// wf backs session's unnamed worktree source; heap-allocated for the same
 /// reason as compilation.
 wf: *spore.WantFSSource,
-/// srcs is the source list spb borrows for its lifetime.
+/// srcs is the source list session borrows for its lifetime.
 srcs: []spore.Source,
-spb: spore.Builder,
-/// session is the shared store and module cache behind every planning file's
-/// script eval, so their common imports compile once for the whole pass (see
-/// spore.EvalSession). Heap-allocated like compilation and wf, so the pointer
-/// the eval contexts take stays valid if the Planner is moved.
-session: *spore.EvalSession,
+/// session is the spore Session behind every planning file's script eval. Its
+/// store is the job store and its module cache is shared, so the import graph
+/// the planning files have in common is compiled once for the whole pass.
+/// Heap-allocated so the pointer stays valid if the Planner is moved.
+session: *spore.Session,
 
 // Begin Planning state
 /// modcfg is the module config parsed from the root WANT file; null until
@@ -88,7 +87,7 @@ pub fn init(jc: sys.JobCtx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, sub
         if (std.mem.order(u8, submods[i - 1], submods[i]) != .lt) return error.SubmodsNotSorted;
     }
 
-    // The Builder retains pointers into its compilation service and its
+    // The Session retains pointers into its compilation service and its
     // source list, so both live on the heap rather than inline: a Planner
     // may be moved (returned by value, copied) without dangling them.
     const jobcomp = try alloc.create(sys.exec.SporeCompilation);
@@ -107,21 +106,23 @@ pub fn init(jc: sys.JobCtx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, sub
     srcs[0] = wf.source();
     srcs[1] = stdLibSource();
 
-    // The Builder and the eval session allocate churn (source slices, compiler
-    // and VM scratch, module caches) that they free themselves. That churn
-    // must not go through the caller's plan arena: an arena only reclaims at
-    // reset, so every eval's scratch would accumulate until the plan job ends.
-    // The job allocator really frees.
+    // The session allocates churn (source slices, compiler and VM scratch,
+    // module caches) that it frees itself. That churn must not go through the
+    // caller's plan arena: an arena only reclaims at reset, so every eval's
+    // scratch would accumulate until the plan job ends. The job allocator
+    // really frees.
     const work = jc.allocator;
-    const spb = try spore.Builder.initWithCompilation(work, srcs, jobcomp.compilation());
 
-    // One session for the whole pass: every planning file's eval shares its
-    // store and module cache, so the import graph they have in common is
-    // compiled and marshalled once instead of once per file. The session's
-    // allocator is the Builder's allocator, which owns the cache keys.
-    const session = try work.create(spore.EvalSession);
+    // One session for the whole pass: its store (the job store) and module
+    // cache are shared, so the import graph the planning files have in common
+    // is compiled once. Binding the job store also makes JobCompilation's
+    // input and result syncs existence checks instead of copies.
+    const session = try work.create(spore.Session);
     errdefer work.destroy(session);
-    session.* = spore.EvalSession.init(work);
+    session.* = try spore.Session.init(work, srcs, .{
+        .store = jc.store,
+        .compilation = jobcomp.compilation(),
+    });
 
     return .{
         .jc = jc,
@@ -131,20 +132,18 @@ pub fn init(jc: sys.JobCtx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, sub
         .compilation = jobcomp,
         .wf = wf,
         .srcs = srcs,
-        .spb = spb,
         .session = session,
         .diagnostics = std.array_list.Managed([]u8).init(alloc),
     };
 }
 
-/// deinit releases the Builder, its compiler service, its source list, and
+/// deinit releases the Session, its compiler service, its source list, and
 /// the collected diagnostics. The JobCtx is copied into the Planner and is
 /// left untouched.
 pub fn deinit(self: *Self) void {
     const alloc = self.alloc;
     self.session.deinit();
     self.jc.allocator.destroy(self.session);
-    self.spb.deinit();
     alloc.free(self.srcs);
     alloc.destroy(self.wf);
     alloc.destroy(self.compilation);
@@ -204,7 +203,7 @@ fn isPlanningFile(path: []const u8) bool {
 }
 
 /// parseFile compiles the planning input at `path` as a script through the
-/// Planner's spore Builder: the root WANT file against ModuleConfig, a .wants
+/// Planner's spore Session: the root WANT file against ModuleConfig, a .wants
 /// file against MultiFile, and a .want file against UnitFile. The file's
 /// source is read from cfgfs. `path` is borrowed from run, which owns the
 /// copy and keeps it alive until the parse is awaited. The result's blobs are
@@ -223,20 +222,20 @@ fn parseFile(self: *Self, path: []const u8) anyerror!Parsed {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
     defer diags.deinit();
     if (std.mem.eql(u8, path, models.MODULE_CONFIG_PATH)) {
-        const cfg = self.spb.evalScriptD(self.session, models.ModuleConfig, &diags, io, scratch, alloc, self.jc.store.wo(), src) catch |err| switch (err) {
+        const cfg = self.session.evalScriptD(models.ModuleConfig, &diags, io, scratch, alloc, src) catch |err| switch (err) {
             error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
             else => return err,
         };
         return .{ .config = cfg };
     }
     if (std.mem.endsWith(u8, path, models.WANTS_EXT)) {
-        const file = self.spb.evalScriptD(self.session, models.MultiFile, &diags, io, scratch, alloc, self.jc.store.wo(), src) catch |err| switch (err) {
+        const file = self.session.evalScriptD(models.MultiFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
             error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
             else => return err,
         };
         return .{ .multi = file };
     }
-    const file = self.spb.evalScriptD(self.session, models.UnitFile, &diags, io, scratch, alloc, self.jc.store.wo(), src) catch |err| switch (err) {
+    const file = self.session.evalScriptD(models.UnitFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
         error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
         else => return err,
     };
@@ -278,7 +277,7 @@ fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
 /// run derives the build Plan from the module's planning tree. The wantfs.Iter
 /// walk is serial: each planning input it encounters (the module config at the
 /// root and every .want/.wants file) is started with io.async through the
-/// spore Builder, and the futures are then awaited together. Merging happens
+/// spore Session, and the futures are then awaited together. Merging happens
 /// in file order — the order the files were started — so the Plan's targets
 /// are deterministic: one target per unit file, one per entry of a multi
 /// file's .targets list. Each target carries its provenance (defined_at), its
@@ -332,7 +331,7 @@ pub fn run(self: *Self) !models.Plan {
     for (futures.items, 0..) |*future, i| {
         const path = paths.items[i];
         // Every parse task is awaited even after an earlier failure: a task
-        // still running when run returns would touch the Planner (its Builder,
+        // still running when run returns would touch the Planner (its Session,
         // its store, its allocator) after the caller released it. The first
         // error is kept and fails the plan below.
         const parsed = future.await(io) catch |err| {
@@ -880,7 +879,7 @@ fn freeSpecs(alloc: std.mem.Allocator, specs: []const pathset.PathSet) void {
 /// StdLib is the want standard library: a JSONSource whose keys are package
 /// paths relative to the top-level stdlib/ (e.g. "build/build.sp") and whose
 /// values are the package sources. It is embedded in the want module so a
-/// Planner can hand it to its spore Builder (and render it into a store).
+/// Planner can hand it to its spore Session (and render it into a store).
 pub const StdLib = spore.JSONSource.init(@import("stdlib").json);
 
 /// stdLibSource returns the embedded want standard library as a spore Source
@@ -895,7 +894,7 @@ pub fn stdLibSource() spore.Source {
 /// wantStdLibRoot renders the embedded want stdlib (StdLib) into a
 /// wantfs.Segment in `wo`, so callers can hand it to a want.plan job as a
 /// wantfs tree. The spore stdlib is appended automatically by the spore
-/// Builder.
+/// Session.
 pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !wantfs.Segment {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, StdLib.data, .{});
     defer parsed.deinit();

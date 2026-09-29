@@ -95,7 +95,7 @@ pub const Job = struct {
 
     children: std.ArrayList(*Job) = .empty,
     /// children_lock guards the in-memory `children` list. A Job may be
-    /// spawned into from several threads at once (e.g. a spore Builder that
+    /// spawned into from several threads at once (e.g. a spore Session that
     /// compiles imports concurrently), so appends and lookups must not race on
     /// the ArrayList's reallocation. The on-disk children record is written
     /// under the System lock by `_spawn`.

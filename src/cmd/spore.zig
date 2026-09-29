@@ -8,8 +8,6 @@ const zmyc = @import("zigcelium");
 const stores = @import("stores");
 const fmt_cmd = @import("fmt.zig");
 
-const spore_test = spore.test_runner;
-
 /// main dispatches the `want sp` command. `args` are the arguments following
 /// `sp` on the command line; the first is the subcommand name.
 pub fn main(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
@@ -76,24 +74,23 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 
     const allocator = bsys.alloc;
     const ro = v.snap.ro;
-    const wo = v.snap.wo();
 
-    // Reconstruct the compile sources (the unnamed worktree plus the standard
-    // library) and print the entrypoint's AST. Printing is a CLI concern: the
-    // compile op is pure and never writes to shared stdout.
-    const srcs: []spore.Source = try allocator.alloc(spore.Source, 2);
+    // Reconstruct the compile sources (the unnamed worktree; the Session
+    // appends the standard library) and print the entrypoint's AST. Printing
+    // is a CLI concern: the compile op is pure and never writes to shared
+    // stdout.
+    const srcs: []spore.Source = try allocator.alloc(spore.Source, 1);
     defer allocator.free(srcs);
     var wf = try allocator.create(spore.WantFSSource);
     defer allocator.destroy(wf);
     wf.* = spore.WantFSSource.init(ro, v.snap.segment());
     srcs[0] = wf.source();
-    srcs[1] = spore.stdLibSource();
 
-    var builder = try spore.Builder.init(allocator, srcs);
-    defer builder.deinit();
+    var session = try spore.Session.init(allocator, srcs, .{ .store = v.snap.rw() });
+    defer session.deinit();
     var build_diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer build_diags.deinit();
-    _ = try builder.build(io, ro, wo, v.target, &build_diags);
+    _ = try session.build(io, v.target, &build_diags);
 
     const files = try srcs[0].import(io, allocator, v.target);
     defer {
@@ -165,7 +162,7 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
 /// name and outcome, followed by a pass/fail summary.
 fn printTestResults(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO, value: myc.AnyValue) !void {
     const alloc = bsys.alloc;
-    const entries = try spore_test.unmarshalResult(alloc, io, ro, value);
+    const entries = try spore.Session.unmarshalResult(alloc, io, ro, value);
     defer alloc.free(entries);
 
     var passed: usize = 0;
@@ -188,7 +185,7 @@ fn printTestResults(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores
 /// prints each module's tests, followed by a total pass/fail summary.
 fn printTestAll(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO, value: myc.AnyValue) !void {
     const alloc = bsys.alloc;
-    const groups = try zmyc.unwrapAnyValue([]spore_test.ModuleResults, io, alloc, ro, value);
+    const groups = try zmyc.unwrapAnyValue([]spore.Session.ModuleResults, io, alloc, ro, value);
     defer alloc.free(groups);
 
     var total_passed: usize = 0;
@@ -198,7 +195,7 @@ fn printTestAll(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO,
         defer alloc.free(module);
         try w.print("{s}:\n", .{module});
 
-        const results = try zmyc.unmarshal([]spore_test.TestEntry, alloc, io, ro, g.results);
+        const results = try zmyc.unmarshal([]spore.Session.TestEntry, alloc, io, ro, g.results);
         defer alloc.free(results);
         for (results) |entry| {
             const name = try zmyc.unmarshal([]u8, alloc, io, ro, entry.name);

@@ -1,5 +1,6 @@
 const std = @import("std");
 const spore = @import("../root.zig");
+const compiler_mod = @import("compiler.zig");
 const stores = @import("stores");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
@@ -9,8 +10,8 @@ const mvm = @import("mvm");
 
 /// emptyImports is an ImportMap with no entries: compiling a source that
 /// imports anything fails with error.ImportNotFound.
-fn emptyImports() spore.ImportMap {
-    return spore.ImportMap.init(std.testing.allocator);
+fn emptyImports() compiler_mod.ImportMap {
+    return compiler_mod.ImportMap.init(std.testing.allocator);
 }
 
 /// emptyModule is a compiled module with no exported symbols, for import
@@ -25,7 +26,7 @@ fn emptyModule(io: std.Io, wo: stores.WO) !spore.Module {
 /// compileSource compiles a single-file package, writing diagnostics into
 /// `diags` (owned by the caller, which must keep the `store` alive).
 fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const u8) !spore.Module {
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
     const out = compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], diags);
@@ -35,7 +36,7 @@ fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const 
 /// evalScript compiles `source` as a single-file script and evaluates its last
 /// expression, unmarshalling the result into the Zig type `T`.
 fn evalScript(store: *stores.Mem, diags: *spore.Diagnostics, comptime T: type, source: []const u8) !T {
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const file = spore.File{ .name = "a.sp", .contents = source };
     const av = try compiler.compileScript(T, std.testing.io, store.wo(), store.ro(), file, diags);
@@ -49,7 +50,7 @@ fn evalScript(store: *stores.Mem, diags: *spore.Diagnostics, comptime T: type, s
 /// compileFiles compiles a multi-file package, writing diagnostics into
 /// `diags` (owned by the caller, which must keep the `store` alive).
 fn compileFiles(store: *stores.Mem, diags: *spore.Diagnostics, files: []const spore.File) !spore.Module {
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     return compiler.compile(std.testing.io, store.wo(), store.ro(), files, diags);
 }
@@ -80,7 +81,7 @@ test "compiler empty package" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
     const files: [0]spore.File = .{};
-    var compiler = spore.Compiler.init(allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], &diags);
 
@@ -104,11 +105,11 @@ test "compiler import binding" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    var imports = spore.ImportMap.init(std.testing.allocator);
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
     defer imports.deinit();
     try imports.put("foo/path", try emptyModule(std.testing.io, d.store.wo()));
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = "foo = (#import \"foo/path\")\n" }};
     const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &d.diags);
@@ -121,11 +122,11 @@ test "compiler rejects a duplicate import binding" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    var imports = spore.ImportMap.init(std.testing.allocator);
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
     defer imports.deinit();
     try imports.put("foo", try emptyModule(std.testing.io, d.store.wo()));
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = "foo = (#import \"foo\")\nfoo = (#import \"bar\")\n" }};
     _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &d.diags);
@@ -180,7 +181,7 @@ test "stdlib strings compiles" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const files: [0]spore.File = .{};
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &d.diags);
 
@@ -1153,7 +1154,7 @@ const Runner = struct {
     /// compileModule compiles a single-file package, writing diagnostics
     /// into `diags`.
     fn compileModule(self: *Runner, source: []const u8, diags: *spore.Diagnostics) !spore.Module {
-        var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+        var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
         defer compiler.deinit();
 
         const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
@@ -2202,12 +2203,12 @@ test "cross-package String into an AnyValue parameter erases without BitLengthMi
     const root = try w.flush(std.testing.io);
 
     var wf = spore.WantFSSource.init(store.ro(), root);
-    var builder = try spore.Builder.init(allocator, &.{wf.source()});
-    defer builder.deinit();
+    var session = try spore.Session.init(allocator, &.{wf.source()}, .{ .store = store.rw() });
+    defer session.deinit();
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
-    const mod = try builder.build(std.testing.io, store.ro(), store.wo(), "b", &diags);
+    const mod = try session.build(std.testing.io, "b", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const go_value = blk: {
@@ -2604,11 +2605,11 @@ test "structs and tagged unions resolve from a foreign module" {
         ".Shape = (#TaggedUnion {.circle = B16 .square = B32})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 
-    var imports = spore.ImportMap.init(std.testing.allocator);
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
     defer imports.deinit();
     try imports.put("a", mod_a);
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "b.sp", .contents = "a = (#import \"a\")\n" ++
         ".getx = \\(p: a.Point) B8 {p.x}\n" ++
@@ -2651,7 +2652,7 @@ test "compileScript records diagnostics for a bad final expression" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {missing}\n(f)\n" };
     try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
@@ -2664,7 +2665,7 @@ test "compileScript names an undefined symbol" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {missing}\n(f)\n" };
     try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
@@ -2682,7 +2683,7 @@ test "compileScript names an undefined qualified symbol" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     // A call whose head is an unknown dotted name (an unimported package's
     // proc, say) and a bare qualified reference; both name the whole path.
@@ -2752,7 +2753,7 @@ test "compileScript requires a trailing expression" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {1}\n" };
     try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
@@ -2835,11 +2836,11 @@ test "compileScript compiles a body with type defs and import bindings" {
     );
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
-    var imports = spore.ImportMap.init(std.testing.allocator);
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
     defer imports.deinit();
     try imports.put("paths", mod);
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
     defer compiler.deinit();
 
     // The .want shape: import bindings and type defs lower compile-time;
@@ -2881,7 +2882,7 @@ test "compileScriptModule stores a trailing lambda's Proc under the empty key" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const source = ".f = \\() B8 {7}\nf\n";
     const mod = try compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), source, &diags);
@@ -2898,7 +2899,7 @@ test "compileScriptModule stores a non-proc trailing value as-is" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const mod = try compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), "42\n", &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -2913,7 +2914,7 @@ test "compileScriptModule requires a trailing expression" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = spore.Compiler.init(std.testing.allocator, spore.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     try std.testing.expectError(
         error.CompileFailed,

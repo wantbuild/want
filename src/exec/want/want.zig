@@ -158,11 +158,11 @@ pub const Executor = struct {
 
     /// execBuild runs the whole build of the module rooted at `task.srcfs`
     /// inside the job: want.Build owns the build state (module config, plan,
-    /// and the spore Builder) and its run returns the build output. A build
+    /// and the spore Session) and its run returns the build output. A build
     /// whose targets failed (all_ok false) passes the Output as the job's err
     /// value, so the failure propagates while the per-target results stay
     /// readable from the payload. The build's compiles go through the
-    /// Builder's JobCompilation, so they are cached spore.compile child jobs
+    /// Session's JobCompilation, so they are cached spore.compile child jobs
     /// of `jc`.
     pub fn execBuild(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: BuildTask) !sys.Result {
         _ = alloc;
@@ -207,7 +207,7 @@ pub const Executor = struct {
     /// specs) in the Planner, which become the Failure's message here.
     pub fn execPlan(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlanTask) !sys.Result {
         // The Planner's host data (decoded submodule roots, parsed planning
-        // files, the derived targets, the Builder) lives in one arena,
+        // files, the derived targets, the Session) lives in one arena,
         // released when the job finishes: the Plan is marshalled into the
         // store before then. The parse tasks run concurrently, so the arena
         // must be thread-safe.

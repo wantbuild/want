@@ -6,30 +6,23 @@ const zmyc = @import("zigcelium");
 const mvm = @import("mvm");
 const compiler = @import("compiler/compiler.zig");
 const compilation = @import("compilation.zig");
-const spore = @import("root.zig");
-
-// StdLib is the standard library source, embedded at compile time as a
-// JSONSource whose keys are package paths relative to the stdlib root. The
-// Builder appends it automatically, namespaced under "core:", so imports of
-// standard library packages are written "core:<path>".
-const StdLib = JSONSource.init(@import("spore_stdlib").json);
+const test_runner = @import("test.zig");
 
 // stdLibSource returns the embedded spore standard library as a Source
-// namespaced under "core:". Callers that list sources explicitly use this so
-// the stdlib is reachable as "core:<path>" and never as an unnamed catch-all.
-pub fn stdLibSource() Source {
-    var s = StdLib.source();
+// namespaced under "core:".
+fn stdLibSource() Source {
+    var s = Session.StdLib.source();
     s.prefix = "core:";
     return s;
 }
 
 const File = compiler.File;
 const FileSlice = compiler.FileSlice;
-const Module = spore.Module;
+const Module = @import("module.zig");
 
 const Diagnostics = compiler.Diagnostics;
 
-// LockedAllocator wraps an allocator with a std.Io.Mutex so the Builder's
+// LockedAllocator wraps an allocator with a std.Io.Mutex so the Session's
 // concurrent build tasks can allocate even when the underlying allocator
 // (e.g. an ArenaAllocator supplied by a caller) is not thread-safe. It is a
 // thin pass-through: only the vtable entry points take the lock.
@@ -93,7 +86,7 @@ const LockedAllocator = struct {
 // "core:" and "want:"; the worktree is unnamed (prefix ""), so its paths are
 // module-relative. An import may name a source explicitly with its prefix
 // (e.g. "core:ns", "want:build"); without a prefix it resolves in the source
-// that contains the importing file (see Builder.qualify).
+// that contains the importing file (see Session.qualify).
 pub const Source = struct {
     prefix: []const u8 = "",
     data: *anyopaque,
@@ -297,28 +290,57 @@ fn sourceName(prefix: []const u8) []const u8 {
     return prefix[0 .. std.mem.indexOfScalar(u8, prefix, ':') orelse prefix.len];
 }
 
-// Builder builds a Module from a set of sources, recursively compiling every
-// imported package. `srcs` are external importers referencing state owned by
-// the caller; the spore standard library is appended automatically under the
-// "core:" prefix.
+// Session is the top-level type for working with a set of spore sources: it
+// owns the source registry, the compiler service, one store, and the module
+// caches, and exposes build and eval operations over them. `srcs` are
+// external sources referencing state owned by the caller; the spore standard
+// library is appended automatically under the "core:" prefix.
 //
-// The Builder owns the build graph: it loads source files, asks its
+// The Session owns the build graph: it loads source files, asks its
 // Compilation service to find each package's imports, builds every import
 // concurrently (std.Io), and then asks the Compilation to compile the package
 // given its already-compiled imports. Compiled modules are cached in
 // `modules`/`test_modules`, keyed by their canonical (prefixed) package path.
 //
+// Every build and eval compiles into the session's store: reads resolve
+// imports through it and writes post the new modules into it, so the caches
+// and the store are always coherent. Callers that want compiled modules in a
+// particular store (e.g. the job store backing a spore.compile job) pass that
+// store at init; a Module references its session's store and so must not
+// outlive it.
+//
 // Compilation is the compiler-service abstraction (see compilation.zig): the
 // in-process LocalCompilation by default, or a JobCompilation that routes
-// compilation through a JobCtx. The Builder never references the job system,
+// compilation through a JobCtx. The Session never references the job system,
 // so spore stays independent of the want build infrastructure.
-pub const Builder = struct {
+pub const Session = struct {
     const Self = @This();
 
-    /// Compilation is the compiler-service vtable the Builder drives.
+    /// Compilation is the compiler-service vtable the Session drives.
     pub const Compilation = compilation.Compilation;
-    /// ImportTable is the Builder-owned map of a package's compiled imports.
+    /// ImportTable is the Session-owned map of a package's compiled imports.
     pub const ImportTable = compilation.Compilation.ImportTable;
+
+    /// StdLib is the embedded spore standard library: a JSONSource whose keys
+    /// are package paths relative to the stdlib root. init appends it
+    /// automatically, namespaced under "core:", so imports of standard library
+    /// packages are written "core:<path>". It stays public for callers that
+    /// need the raw stdlib tree rather than a Source.
+    pub const StdLib = JSONSource.init(@import("spore_stdlib").json);
+
+    /// Options selects the session's store and compiler service.
+    pub const Options = struct {
+        /// store receives every module the session compiles. It must outlive
+        /// the session and every Module it produced; with JobCompilation it
+        /// must be the job store (the job reads its inputs from, and posts
+        /// its results into, that store).
+        store: stores.RW,
+        /// compilation is the compiler service the session drives. Null: the
+        /// session creates and owns a LocalCompilation. A supplied service
+        /// (e.g. JobCompilation wrapping a JobCtx) is borrowed and must
+        /// outlive the session.
+        compilation: ?Compilation = null,
+    };
 
     allocator: std.mem.Allocator,
     srcs: []const Source,
@@ -328,11 +350,14 @@ pub const Builder = struct {
     /// worktree — so an explicit "name:path" import is a single hash lookup.
     /// Keys are slices of the sources' prefixes and so are not owned here.
     sources: std.StringHashMap(Source),
-    /// compilation is the compiler service the Builder drives. When the
-    /// Builder constructed its own LocalCompilation, `owns_compilation` is
+    /// compilation is the compiler service the Session drives. When the
+    /// Session constructed its own LocalCompilation, `owns_compilation` is
     /// set and deinit frees it; an injected service is owned by its caller.
     compilation: Compilation,
     owns_compilation: bool = false,
+    /// store is the read-write store every compile and eval works against.
+    /// It is borrowed from the caller: the Session never frees it.
+    store: stores.RW,
     modules: std.StringHashMap(Module),
     /// test_modules caches build_test builds (which include `_test.sp`
     /// sources) keyed by package path, kept separate so the two build modes
@@ -341,31 +366,44 @@ pub const Builder = struct {
     /// lock guards modules/test_modules and every per-build context's
     /// in-flight set, condition, and diagnostics merge. It is shared across a
     /// build's concurrent tasks; the persistent caches it also protects live
-    /// as long as the Builder.
+    /// as long as the Session.
     lock: std.Io.Mutex = .init,
 
-    /// init constructs a Builder driving the in-process LocalCompilation over
-    /// `srcs`. The standard library is appended automatically.
-    pub fn init(allocator: std.mem.Allocator, srcs: []const Source) !Self {
-        const lc = try allocator.create(compilation.LocalCompilation);
-        errdefer allocator.destroy(lc);
-        lc.* = compilation.LocalCompilation.init(allocator);
-        var self = try initWithCompilation(allocator, srcs, lc.compilation());
-        self.owns_compilation = true;
-        return self;
-    }
+    // Test running is implemented in test.zig; its API is exposed here so the
+    // top-level surface stays small. The ro/wo parameters these functions take
+    // are the store the module and its results live in (normally the
+    // session's own store).
+    pub const TestOutcomeT = test_runner.TestOutcomeT;
+    pub const TestEntry = test_runner.TestEntry;
+    pub const RunResult = test_runner.RunResult;
+    pub const ModuleResults = test_runner.ModuleResults;
+    pub const AllResults = test_runner.AllResults;
+    pub const Spawned = test_runner.Spawned;
+    pub const WaitResult = test_runner.WaitResult;
+    pub const Runner = test_runner.Runner;
+    pub const runTests = test_runner.runTests;
+    pub const unmarshalResult = test_runner.unmarshalResult;
+    pub const failRunResult = test_runner.failRunResult;
 
-    /// initWithCompilation constructs a Builder driving the caller-supplied
-    /// compiler service. The service (and its backing state, e.g. the JobCtx
-    /// a JobCompilation wraps) must outlive the Builder; the Builder does not
-    /// deinit it.
-    pub fn initWithCompilation(allocator: std.mem.Allocator, srcs: []const Source, service: Compilation) !Self {
+    /// init constructs a Session over `srcs` with the given options. The
+    /// standard library is appended automatically.
+    pub fn init(allocator: std.mem.Allocator, srcs: []const Source, options: Options) !Self {
+        var owns_compilation = false;
+        const comp = options.compilation orelse blk: {
+            const lc = try allocator.create(compilation.LocalCompilation);
+            errdefer allocator.destroy(lc);
+            lc.* = compilation.LocalCompilation.init(allocator);
+            owns_compilation = true;
+            break :blk lc.compilation();
+        };
         var self = Self{
             .allocator = allocator,
             .srcs = srcs,
             .stdlib = stdLibSource(),
             .sources = std.StringHashMap(Source).init(allocator),
-            .compilation = service,
+            .compilation = comp,
+            .owns_compilation = owns_compilation,
+            .store = options.store,
             .modules = std.StringHashMap(Module).init(allocator),
             .test_modules = std.StringHashMap(Module).init(allocator),
         };
@@ -385,15 +423,25 @@ pub const Builder = struct {
         freeModuleMap(self.allocator, &self.test_modules);
     }
 
-    // build compiles the package at `path` and returns its Module. Source files
-    // come from the Builder's `srcs`, modules are marshalled into `wo`, and `ro`
-    // is the read handle for the same store (used to resolve imported symbols).
-    // When the compilation fails (diagnostics are produced), `diags` is
-    // populated with the error details and error.CompileFailed is returned.
-    // A `path` that resolves to a source file (rather than a directory/package)
-    // is compiled in script mode: its last top-level expression is the entry.
-    pub fn build(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
-        var ctx = BuildCtx.init(self, io, ro, wo, diags);
+    /// ro returns the read handle of the session's store.
+    pub fn ro(self: *Self) stores.RO {
+        return self.store.ro();
+    }
+
+    /// wo returns the write handle of the session's store.
+    pub fn wo(self: *Self) stores.WO {
+        return self.store.wo();
+    }
+
+    // build compiles the package at `path` and returns its Module. Source
+    // files come from the Session's `srcs`; modules are marshalled into the
+    // session's store. When the compilation fails (diagnostics are produced),
+    // `diags` is populated with the error details and error.CompileFailed is
+    // returned. A `path` that resolves to a source file (rather than a
+    // directory/package) is compiled in script mode: its last top-level
+    // expression is the entry.
+    pub fn build(self: *Self, io: std.Io, path: []const u8, diags: *Diagnostics) !Module {
+        var ctx = BuildCtx.init(self, io, self.ro(), self.wo(), diags);
         defer ctx.deinit();
         try ctx.setup();
         try self.checkRootCycles(&ctx, path, false);
@@ -406,8 +454,8 @@ pub const Builder = struct {
     // build_test compiles the package at `path` like build, but includes
     // `_test.sp` sources, so the returned Module carries the package's test
     // Procs (populating `tests`) ready for a test runner.
-    pub fn build_test(self: *Self, io: std.Io, ro: stores.RO, wo: stores.WO, path: []const u8, diags: *Diagnostics) !Module {
-        var ctx = BuildCtx.init(self, io, ro, wo, diags);
+    pub fn build_test(self: *Self, io: std.Io, path: []const u8, diags: *Diagnostics) !Module {
+        var ctx = BuildCtx.init(self, io, self.ro(), self.wo(), diags);
         defer ctx.deinit();
         try ctx.setup();
         try self.checkRootCycles(&ctx, path, true);
@@ -418,23 +466,19 @@ pub const Builder = struct {
     // last top-level expression, returning the result unmarshalled into the Zig
     // type `T`. `T`'s marshaled mycelium type is passed to the compiler as the
     // expected result type, so context-typed literals (lists, tables, structs)
-    // infer correctly. Imports are resolved from the Builder's sources and the
+    // infer correctly. Imports are resolved from the Session's sources and the
     // standard library; the script and its dependencies are compiled and run in
-    // a private in-memory store, while the mycelium result (and its referenced
-    // blobs) are copied into `dst` before returning.
-    pub fn evalScript(self: *Self, comptime T: type, io: std.Io, alloc: std.mem.Allocator, dst: stores.WO, script: []const u8) !T {
-        // One-shot: a throwaway session for callers that eval a single script.
-        // One allocator serves both scratch and result here, as before.
-        var session = EvalSession.init(self.allocator);
-        defer session.deinit();
-        return self.evalScriptD(&session, T, null, io, alloc, alloc, dst, script);
+    // the session's store, and the mycelium result lives there too.
+    pub fn evalScript(self: *Self, comptime T: type, io: std.Io, alloc: std.mem.Allocator, script: []const u8) !T {
+        // One allocator serves both scratch and result for one-shot evals.
+        return self.evalScriptD(T, null, io, alloc, alloc, script);
     }
 
-    // evalScriptD is evalScript with an optional diagnostics out-param and a
-    // caller-owned EvalSession: when `out` is set, compile diagnostics are
-    // recorded into it (the caller owns and deinits it) so a failed script can
-    // be reported with the reason. Evals that pass the same session share its
-    // store and module cache, so their common imports compile once.
+    // evalScriptD is evalScript with an optional diagnostics out-param: when
+    // `out` is set, compile diagnostics are recorded into it (the caller owns
+    // and deinits it) so a failed script can be reported with the reason.
+    // Evals on one Session share its store and module cache, so their common
+    // imports compile once.
     //
     // `scratch` backs everything the eval frees before returning: the VM's
     // state, unwrap copies, marshalling buffers, and the diagnostics arena. It
@@ -442,9 +486,9 @@ pub const Builder = struct {
     // scope arena: with a plan-lifetime arena every eval's VM would accumulate
     // there. `result_alloc` owns the unmarshalled result, which the caller
     // keeps (the plan arena).
-    pub fn evalScriptD(self: *Self, session: *EvalSession, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, dst: stores.WO, script: []const u8) !T {
-        const ro = session.ro();
-        const wo = session.wo();
+    pub fn evalScriptD(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, script: []const u8) !T {
+        const store_ro = self.ro();
+        const store_wo = self.wo();
 
         var internal = Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
         defer internal.deinit();
@@ -452,8 +496,7 @@ pub const Builder = struct {
 
         // The session owns the caches and the store they reference; this
         // context only borrows them for the call.
-        var ctx = BuildCtx.init(self, io, ro, wo, diags);
-        ctx.setSession(session);
+        var ctx = BuildCtx.init(self, io, store_ro, store_wo, diags);
         defer ctx.deinit();
         try ctx.setup();
 
@@ -463,7 +506,7 @@ pub const Builder = struct {
         const file = File{ .name = "", .contents = script };
         const files = [_]File{file};
 
-        // Build every imported package into the private store first, then
+        // Build every imported package into the session store first, then
         // compile the script against the expected result type.
         const imports = try self.compilation.scanImports(io, ctx.galloc, files[0..]);
         defer freeImportSlice(ctx.galloc, imports);
@@ -477,17 +520,16 @@ pub const Builder = struct {
 
         const m: zmyc.Marshaller = comptime zmyc.marshallerOf(T);
         const MT = m.typeOfMarshal(T);
-        const expected_at = try zmyc.deriveAnyType(MT, io, wo);
-        const av = try self.compilation.compileScript(io, ctx.galloc, ro, wo, file, expected_at, .{ .entries = table }, diags);
+        const expected_at = try zmyc.deriveAnyType(MT, io, store_wo);
+        const av = try self.compilation.compileScript(io, ctx.galloc, store_ro, store_wo, file, expected_at, .{ .entries = table }, diags);
 
-        // Unwrap the Lazy[MT], run it on the mvm, sync the mycelium result into
-        // `dst` (so its referenced blobs outlive this call), then unmarshal it
-        // back into a Zig T. The VM and the copies are scratch; only the
-        // unmarshalled result is allocated from `result_alloc`.
-        const lazy = try m.unwrapAnyValue(myc.Lazy(MT), io, scratch, ro, av);
-        const value = try mvm.doEval(MT, io, scratch, ro, wo, lazy);
-        try m.sync(MT, io, scratch, ro, dst, value);
-        return try m.unmarshal(T, result_alloc, io, ro, value);
+        // Unwrap the Lazy[MT], run it on the mvm (which posts the result into
+        // the session store), then unmarshal it back into a Zig T. The VM and
+        // the copies are scratch; only the unmarshalled result is allocated
+        // from `result_alloc`.
+        const lazy = try m.unwrapAnyValue(myc.Lazy(MT), io, scratch, store_ro, av);
+        const value = try mvm.doEval(MT, io, scratch, store_ro, store_wo, lazy);
+        return try m.unmarshal(T, result_alloc, io, store_ro, value);
     }
 
     // sourceFor returns the source that owns `path`: a "name:path" import
@@ -531,7 +573,7 @@ pub const Builder = struct {
 
     // buildScript compiles the file at `path` in script mode and returns a
     // Module whose `""` entry is the compiled value of the script's last
-    // top-level expression. Imports are resolved from the Builder's sources and
+    // top-level expression. Imports are resolved from the Session's sources and
     // the standard library; the imported packages are built into the same store
     // first, exactly like build. A trailing lambda therefore becomes the
     // module's main Proc, ready for spore.run.
@@ -752,7 +794,7 @@ pub const Builder = struct {
         for (imports, 0..) |raw, i| {
             table[i] = .{ .raw_path = raw, .module = undefined };
             jobs[i] = .{
-                .builder = self,
+                .session = self,
                 .ctx = ctx,
                 .path = qpaths[i],
                 .include_tests = include_tests,
@@ -770,7 +812,7 @@ pub const Builder = struct {
     }
 
     // mergeDiags copies `src`'s diagnostics into the build's shared
-    // diagnostics under the Builder lock (each concurrent compile has its own
+    // diagnostics under the Session lock (each concurrent compile has its own
     // Diagnostics, so merging serializes the shared arena).
     fn mergeDiags(self: *Self, ctx: *BuildCtx, src: *const Diagnostics) void {
         if (src.count() == 0) return;
@@ -782,47 +824,9 @@ pub const Builder = struct {
     }
 };
 
-/// EvalSession is the shared state behind a run of script evals: one store and
-/// one module cache. Planning files that share imports therefore compile and
-/// marshal the import graph once, not once per file. Modules compiled in a
-/// session reference blobs in the session store, so the store and the caches
-/// must outlive every eval that used them. A session is safe to use from
-/// concurrent evals (the store and the caches are lock-protected by the
-/// Builder), and its allocator must be the Builder's allocator, which owns the
-/// cache keys.
-pub const EvalSession = struct {
-    allocator: std.mem.Allocator,
-    store: stores.Mem,
-    modules: std.StringHashMap(Module),
-    test_modules: std.StringHashMap(Module),
-
-    pub fn init(allocator: std.mem.Allocator) EvalSession {
-        return .{
-            .allocator = allocator,
-            .store = stores.Mem.init(allocator),
-            .modules = std.StringHashMap(Module).init(allocator),
-            .test_modules = std.StringHashMap(Module).init(allocator),
-        };
-    }
-
-    pub fn deinit(self: *EvalSession) void {
-        freeModuleMap(self.allocator, &self.modules);
-        freeModuleMap(self.allocator, &self.test_modules);
-        self.store.deinit();
-    }
-
-    pub fn ro(self: *EvalSession) stores.RO {
-        return self.store.ro();
-    }
-
-    pub fn wo(self: *EvalSession) stores.WO {
-        return self.store.wo();
-    }
-};
-
 // BuildCtx is the per-build-call context shared by a build's concurrent tasks.
-// It holds the caller's store handles, a locked allocator (`galloc`) over the
-// Builder's allocator for thread-safe general allocation, an arena (`alloc`)
+// It holds the session's store handles, a locked allocator (`galloc`) over the
+// Session's allocator for thread-safe general allocation, an arena (`alloc`)
 // for graph metadata that lives until the call ends, the in-flight map of
 // builds in progress, and the condition used to wait on them.
 const BuildCtx = struct {
@@ -840,7 +844,7 @@ const BuildCtx = struct {
 
     /// alloc is the per-call arena allocator for graph metadata.
     alloc: std.mem.Allocator = undefined,
-    /// galloc is a locked allocator over the Builder's allocator, safe to use
+    /// galloc is a locked allocator over the Session's allocator, safe to use
     /// from concurrent tasks.
     galloc: std.mem.Allocator = undefined,
 
@@ -848,15 +852,15 @@ const BuildCtx = struct {
     cond: std.Io.Condition = .init,
     _setup: bool = false,
 
-    fn init(builder: *Builder, io: std.Io, ro: stores.RO, wo: stores.WO, diags: *Diagnostics) BuildCtx {
+    fn init(session: *Session, io: std.Io, ro: stores.RO, wo: stores.WO, diags: *Diagnostics) BuildCtx {
         return .{
             .io = io,
             .ro = ro,
             .wo = wo,
             .diags = diags,
-            .modules = &builder.modules,
-            .test_modules = &builder.test_modules,
-            .base_allocator = builder.allocator,
+            .modules = &session.modules,
+            .test_modules = &session.test_modules,
+            .base_allocator = session.allocator,
         };
     }
 
@@ -864,9 +868,9 @@ const BuildCtx = struct {
     /// its final address: the allocator handles it produces point back into
     /// this struct, so the context must not be moved afterward.
     fn setup(self: *BuildCtx) !void {
-        // The arena is backed by the (possibly not thread-safe) builder
+        // The arena is backed by the (possibly not thread-safe) session
         // allocator; `arena_locked` serializes access to it, and `self_locked`
-        // serializes the builder allocator for everything else.
+        // serializes the session allocator for everything else.
         self.arena = std.heap.ArenaAllocator.init(self.base_allocator);
         self.arena_locked = .{ .child = self.arena.allocator(), .io = self.io };
         self.self_locked = .{ .child = self.base_allocator, .io = self.io };
@@ -874,16 +878,6 @@ const BuildCtx = struct {
         self.galloc = self.self_locked.allocator();
         self.inflight = std.StringHashMap(*Slot).init(self.alloc);
         self._setup = true;
-    }
-
-    /// setSession points the context's module caches at a shared EvalSession
-    /// instead of the Builder's persistent ones. The session owns and frees
-    /// them (and the store they were compiled into); deinit must not. It must
-    /// be called at the context's final address (the cache pointers reference
-    /// `self`), and before setup.
-    fn setSession(self: *BuildCtx, session: *EvalSession) void {
-        self.modules = &session.modules;
-        self.test_modules = &session.test_modules;
     }
 
     fn deinit(self: *BuildCtx) void {
@@ -921,7 +915,7 @@ const Chain = struct {
 // ImportJob is one concurrent import build: it recurses into `path` and stores
 // either its Module or its error for compileFiles to collect.
 const ImportJob = struct {
-    builder: *Builder,
+    session: *Session,
     ctx: *BuildCtx,
     path: []const u8,
     include_tests: bool,
@@ -931,7 +925,7 @@ const ImportJob = struct {
 };
 
 fn buildImportTask(job: *ImportJob) std.Io.Cancelable!void {
-    job.out.* = job.builder.buildPath(job.ctx, job.path, job.include_tests, job.chain) catch |err| {
+    job.out.* = job.session.buildPath(job.ctx, job.path, job.include_tests, job.chain) catch |err| {
         job.err = err;
         return;
     };
