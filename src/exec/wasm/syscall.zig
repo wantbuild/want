@@ -34,6 +34,9 @@ fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_pt
     };
 
     const job_id = jc.spawn(task, jc.limit()) catch return 1;
+    // Spawning a job through the port admits it immediately, matching the mvm
+    // job port: a guest that yields on a child expects it to run.
+    jc.start(job_id) catch return 1;
     mem.write(out_job_id_ptr, job_id) catch return 1;
     return 0;
 }
@@ -45,7 +48,7 @@ fn hostInspect(caller: *zwasm.Caller, job_id: u32, out_ptr: u32) u32 {
     const info = jc.inspect(job_id) catch return 1;
     const is_done: u8 = switch (info.state) {
         .done => 1,
-        .queued, .running => 0,
+        .spawned, .queued, .running => 0,
     };
     mem.write(out_ptr, @as(u8, is_done)) catch return 1;
     return 0;

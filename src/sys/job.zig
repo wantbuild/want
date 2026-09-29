@@ -36,14 +36,33 @@ pub const Result = union(enum) {
     };
 };
 
+/// JobState is the position of a Job in the state machine.
+/// - A Job enters spawned when it is first spawned as a default.
+/// - After start is called, the Job enters queued.
+/// - When an executor has the Job, it enters running,
+/// - When a Job has finished (either errored or OK), then it moves to done.
+pub const JobState = enum(u2) {
+    /// The job exists and is occupying memory
+    spawned = 0,
+    /// The job is queued to run, but no resources other than it's spot in the queue have been allocated.
+    queued = 1,
+    /// The job has been picked up by an executor which has allocated resources for the job.
+    running = 2,
+    /// The job has succeed or failed, an output is available.
+    /// All resources allocated by the Executor have been released.
+    done = 3,
+};
+
 // JobInfo is a sumary of all the Job information
 pub const JobInfo = struct {
     task: Task,
     op_name: [128]u8,
     op_name_len: u8,
-    /// state is the job's lifecycle: queued while it waits for a worker,
-    /// running once a worker has picked it up, done once it has an outcome.
-    state: union(enum) {
+    /// state is the job's lifecycle: spawned until the job is admitted,
+    /// queued while it waits for a worker, running once a worker has picked it
+    /// up, done once it has an outcome.
+    state: union(JobState) {
+        spawned,
         queued,
         running,
         done: Done,
@@ -318,17 +337,17 @@ pub const Job = struct {
         @memcpy(op_name[0..op_name_len], op_name_storage[0..op_name_len]);
 
         // runAsync records completion as soon as the body finishes, so a job
-        // is only "running" while it is admitted but has no recorded outcome.
-        // Checking done first lets yield_jobs/awaitAny observe completion
-        // without an explicit await(). A job that is admitted but still
-        // waiting in the queue reports "queued" instead.
+        // has no recorded outcome only while it is still in flight: spawned
+        // before admission, queued while it waits for a worker, and running
+        // while a worker runs it. Checking done first lets yield_jobs/awaitAny
+        // observe completion without an explicit await().
         const state = self.system.jobs.state(self);
-        if (state.done == null and (state.queued or state.running)) {
+        if (state.done) |done| {
             return .{
                 .task = self.task,
                 .op_name = op_name,
                 .op_name_len = @intCast(op_name_len),
-                .state = if (state.running) .running else .queued,
+                .state = .{ .done = done },
                 .created_at = created_at,
             };
         }
@@ -337,10 +356,12 @@ pub const Job = struct {
             .task = self.task,
             .op_name = op_name,
             .op_name_len = @intCast(op_name_len),
-            .state = .{ .done = state.done orelse .{
-                .result = error.NotStarted,
-                .done_at = created_at,
-            } },
+            .state = if (state.running)
+                .running
+            else if (state.queued)
+                .queued
+            else
+                .spawned,
             .created_at = created_at,
         };
     }
@@ -773,7 +794,7 @@ pub const JobCtx = struct {
                         changed[i] = 1;
                         any_changed = true;
                     },
-                    .queued, .running => {
+                    .spawned, .queued, .running => {
                         changed[i] = 0;
                     },
                 }

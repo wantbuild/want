@@ -163,8 +163,10 @@ pub const JobQueue = struct {
 
     /// State is a snapshot of a job's queue-guarded lifecycle: waiting in the
     /// ready list (queued), popped by a worker (running), or finished with an
-    /// outcome (done). queued and running are mutually exclusive; done may
-    /// briefly coexist with running after a cancel of a running body.
+    /// outcome (done). A job with none of the three is spawned: it exists but
+    /// has not been admitted to the queue. queued and running are mutually
+    /// exclusive; done may briefly coexist with running after a cancel of a
+    /// running body.
     pub const State = struct {
         queued: bool,
         running: bool,

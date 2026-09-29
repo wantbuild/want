@@ -333,7 +333,7 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                     // A queued child is not done yet, so VM programs see it as
                     // running: the wasm guest protocol has no queued state.
                     const state: JobState = switch (info.state) {
-                        .queued, .running => .running,
+                        .spawned, .queued, .running => .running,
                         .done => |d| done_blk: {
                             const res = d.result catch |e| return e;
                             const result: JobResult = switch (res) {

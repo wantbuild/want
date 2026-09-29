@@ -35,9 +35,9 @@ skipped.
 *Jobs* are used to track running computations in Want.
 
 *Jobs* are created to compute *Tasks*.  A Job carries active state, like whether
-it has completed and when it started and finished: it is queued when admitted,
-running once a worker picks it up, and done (with an ok value or an error) once
-it has an outcome.
+it has completed and when it started and finished: it is spawned when created,
+queued when admitted, running once a worker picks it up, and done (with an ok
+value or an error) once it has an outcome.
 
 Jobs are organized into a hierarchical tree.  All the major operations in Want
 create a new root Job; that Job may spawn additional child Jobs.

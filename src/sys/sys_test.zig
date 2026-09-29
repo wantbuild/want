@@ -105,6 +105,33 @@ test "a successful job with a running child fails ChildrenStillRunning" {
     try std.testing.expectError(error.Canceled, child.await());
 }
 
+test "an unstarted job reports spawned" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const started = try startParentJob(&system, "mvm.identity");
+    const job = started[0];
+    defer {
+        job.deinit();
+        system.alloc.destroy(job);
+    }
+    try system.intern_opname(system.fsstore.rw().ro(), started[1]);
+
+    // Never started: the job exists but has not been admitted to the queue.
+    try std.testing.expect(!job.started());
+    const info = try job.info();
+    switch (info.state) {
+        .spawned => {},
+        .queued, .running, .done => return error.JobNotSpawned,
+    }
+}
+
 test "a job reports queued until a worker pops it" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -134,7 +161,7 @@ test "a job reports queued until a worker pops it" {
     const info = try job.info();
     switch (info.state) {
         .queued => {},
-        .running, .done => return error.JobNotQueued,
+        .spawned, .running, .done => return error.JobNotQueued,
     }
 
     // Unlink before deinit: cancel must not walk a node that is not listed.

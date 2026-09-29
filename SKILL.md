@@ -56,11 +56,12 @@ in the left margin, then the rest. The root line reads
 `⠋[2.600s] want build · started <UTC> · OK: <n> · run: <n> · fail: <n>`, and
 each job spawned by this invocation (the `want.plan` root, one `mvm.run` root
 per target, and their descendants) follows with its op, planning file, job ID,
-and input/result refs. The glyph is an orange `Q` while the job waits in the
-job queue (`Q[0.041s]`), a spinner while it runs (`⠋[1.200s]`), and a check
-with the total duration once it finishes (`✔[30.001s]`; a red `x` for
-failures). The root line's `run:` counter counts jobs still in flight, both
-queued and running. The check is heavy (`✔`) when the job's op actually ran and
+and input/result refs. The glyph is a dim `○` while the job has not been
+admitted to the queue yet, an orange `Q` while it waits in the job queue
+(`Q[0.041s]`), a spinner while it runs (`⠋[1.200s]`), and a check with the
+total duration once it finishes (`✔[30.001s]`; a red `x` for failures). The
+root line's `run:` counter counts jobs still in flight: spawned, queued, and
+running. The check is heavy (`✔`) when the job's op actually ran and
 light (`✓`) when its result was served from the task cache. A job that
 finishes keeps its own line but collapses its descendants, so a completed
 subtree is one line with its check; a branch containing a failure stays
