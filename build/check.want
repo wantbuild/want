@@ -41,7 +41,7 @@ pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d0038
     // -j1 so compile parallelism cannot exhaust the container's memory budget
     // while nested containers run.
     pkgfs = (zig.pkg jc input pkgHash)
-    res = (zig.buildArgs jc input pkgfs ((#List String) ["check", "-Draylib_display=headless", "-j1"]))
+    res = (zig.buildArgs jc input pkgfs ((#List String) ["check", "-Draylib_display=headless"]))
 
     _ = (zig.checkExit (res 0))
 
