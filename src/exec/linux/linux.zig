@@ -854,7 +854,13 @@ fn snapshotCacheDir(io: std.Io, alloc: std.mem.Allocator, state_dir: std.Io.Dir,
     var key_buf: [64]u8 = undefined;
     const key = try std.fmt.bufPrint(&key_buf, "{x:0>64}", .{av.ref.cid});
 
-    const cache_path = "snapshots/v1";
+    // The generation suffix is part of the on-disk materialization format: a
+    // directory written by an older materializer can be wrong even though it
+    // is keyed by the right cid, and a published entry is never
+    // re-materialized. Bumping the generation makes every caller ignore the
+    // old entries; v2 retires the v1 snapshots written before the current
+    // entry/symlink handling.
+    const cache_path = "snapshots/v2";
     try state_dir.createDirPath(io, cache_path);
     var snaps = try state_dir.openDir(io, cache_path, .{});
     defer snaps.close(io);

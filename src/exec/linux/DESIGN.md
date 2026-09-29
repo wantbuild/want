@@ -8,26 +8,47 @@ security implications — particularly around user namespaces and `/dev`.
 
 ## Namespaces and credentials
 
-The shim, in order:
+The shim creates a user namespace first and maps as many ids as the caller is
+allowed to map:
 
-1. `unshare(CLONE_NEWUSER)`, then writes `uid_map`/`gid_map` mapping a **single**
-   id: `0 -> <outer uid>` / `0 -> <outer gid>`, with `setgroups` set to
-   `deny` (required for an unprivileged `gid_map` write). See
-   `writeUserMappings` and `setupNamespaces` in `shim.zig`.
-2. `unshare(CLONE_NEWNS | NEWPID | NEWUTS | NEWIPC | NEWNET | NEWCGROUP)`.
-3. Mounts a fresh tmpfs as the root, chroots, and applies the mount config.
+1. **Root** (`euid == 0`): the shim reads its own `uid_map`/`gid_map` before
+   unsharing and mirrors those ranges into the new namespace (each parent range
+   `<inside> <outside> <count>` becomes `<inside> <inside> <count>`). A nested
+   runtime can then use every id the caller's namespace maps, and `setgroups`
+   stays allowed.
+2. **Unprivileged with subordinate ids**: when `/etc/subuid` and `/etc/subgid`
+   have ranges for the caller and the setuid `newuidmap`/`newgidmap` helpers
+   are installed, the shim maps `0 -> <euid>` and `1.. -> <subid range>`. The
+   helpers are forked *before* `unshare(CLONE_NEWUSER)` and exec'd from outside
+   the new namespace — a setuid binary run inside it would not gain privilege,
+   because the file's owner is not mapped there — and write the maps through
+   the kernel's pidfd interface. `newgidmap` writes the gid map with privilege,
+   so `setgroups` is *not* denied on this path. Tools such as `gosu` (used by
+   the postgres image) therefore work.
+3. **Unprivileged without subordinate ids**: only the caller's own id is
+   mapped: `0 -> <euid>` / `0 -> <egid>`, with `setgroups` set to `deny`
+   (required for an unprivileged `gid_map` write). See `writeUserMappings` and
+   `setupNamespaces` in `shim.zig`.
 
-Consequences of the single-id mapping:
+Then the shim `unshare`s the remaining namespaces
+(`CLONE_NEWNS | NEWPID | NEWUTS | NEWIPC | NEWNET | NEWCGROUP`), mounts a fresh
+tmpfs as the root, pivots into it, and applies the mount config.
 
-- The payload sees itself as uid/gid 0; every other id in the container is
-  unmapped (they surface as the overflow id, 65534) and cannot be used.
-- `setgroups(2)` is permanently denied in the shim's namespace and all
-  descendants. Runtimes that set supplementary groups must tolerate this
-  (crun does under OCI isolation; some tools do not).
+Consequences of the mapping:
+
+- The payload sees itself as uid/gid 0; any id outside the mapped ranges is
+  unmapped (it surfaces as the overflow id, 65534) and cannot be used. Images
+  whose USER is not root need case 1 or 2; on the single-id fallback they fail
+  at `setresuid`, and `vfs.ignore_chown_errors` only lets podman *load* them.
+- `setgroups(2)` is denied on the single-id fallback (case 3) for the shim's
+  namespace and all descendants. Runtimes that set supplementary groups must
+  tolerate this (crun does under OCI isolation; some tools do not). On the
+  subordinate-id path (case 2) `setgroups` stays allowed, but a process can
+  only name gids mapped in the namespace.
 - A nested user namespace (e.g. a container runtime running *inside* the shim)
-  cannot map more ids than the shim has: with one mapped id, it can map at most
-  one. Mapping ranges would require subuid/subgid or an outer namespace that
-  already has a range.
+  cannot map more ids than the shim has. With a subordinate-id range mapped,
+  podman's rootful path needs no further mapping at all: image uids map
+  directly onto the subuid range.
 
 ## Mounts
 
@@ -57,6 +78,15 @@ for `/`), named through a pinned fd so it never resolves through another
 overlay's superblock; see `applyOverlayMounts`. The executor translates a
 `drive` into an ordinary `host_rw` bind before the shim runs, so the shim has no
 drive-specific code.
+
+Snapshot materializations are cached under
+`{WANT_STATE_DIR}/exec/linux/snapshots/v2/<content-hash>`. The generation suffix
+is part of the on-disk format: an entry materialized by an older
+`wantfs.materialize` can be wrong even when keyed by the right hash (for
+example, missing symlinks or whole subtrees), and a published entry is never
+re-materialized. A materialization semantics change therefore bumps the
+generation, which makes every caller ignore the old directory. Old generations
+are left in place; delete them by hand to reclaim the space.
 
 Mount destinations are created before their mount is placed, so a destination
 that does not already exist must be creatable. A read-only `snapshot` therefore
@@ -156,8 +186,11 @@ cgroup namespaces. The trust boundary is the host user that runs `want`:
 - **No network by default.** A container gets only the interfaces its spec
   names. `internet` requires an internet capability port and is proxied through
   a userspace TUN stack (`net.zig`); `private`/`loopback` need no capability.
-- **Supplementary groups are denied** (`setgroups deny`), which prevents the
-  userns trick of dropping groups to gain file access.
+- **Supplementary groups are denied on the single-id fallback** (`setgroups
+  deny`), which prevents the userns trick of dropping groups to gain file
+  access. On the subordinate-id path `setgroups` stays allowed (the helpers
+  write the gid map with privilege), so `gosu` and similar tools work; a
+  process can then only set groups from the mapped subgid range.
 
 ## Future work
 

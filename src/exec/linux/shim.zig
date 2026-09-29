@@ -331,10 +331,277 @@ fn sendFd(sock_fd: i32, fd: i32) !void {
 pub fn setupNamespaces(io: std.Io) !void {
     const outer_uid = linux.getuid();
     const outer_gid = linux.getgid();
+
+    // Root in this namespace can write arbitrary mappings over the ids the
+    // namespace already maps, so mirror the parent's ranges: a nested runtime
+    // (podman/crun) can then use every id the container has, not just 0.
+    if (outer_uid == 0) {
+        var uid_buf: [16384]u8 = undefined;
+        var gid_buf: [16384]u8 = undefined;
+        const uid_map = try std.Io.Dir.cwd().readFile(io, "/proc/self/uid_map", &uid_buf);
+        const gid_map = try std.Io.Dir.cwd().readFile(io, "/proc/self/gid_map", &gid_buf);
+        try unshareUserNamespace();
+        try writeMirroredMappings(io, uid_map, gid_map);
+        try switchToMappedRoot();
+        try unshareRemainingNamespaces();
+        return;
+    }
+
+    // Unprivileged: a subordinate-id range plus the setuid newuidmap/newgidmap
+    // helpers map more than uid 0, which images whose USER is not root (e.g.
+    // postgres) need. Without /etc/subuid, /etc/subgid, or the helpers, fall
+    // back to mapping only the caller's own id.
+    if (try unshareWithSubids(io, outer_uid, outer_gid)) {
+        try unshareRemainingNamespaces();
+        return;
+    }
+
     try unshareUserNamespace();
     try writeUserMappings(io, outer_uid, outer_gid);
     try switchToMappedRoot();
     try unshareRemainingNamespaces();
+}
+
+/// SubidRange is one subordinate-id allocation: `count` ids starting at
+/// `start`, reserved for the calling user in /etc/subuid or /etc/subgid.
+const SubidRange = struct { start: u32, count: u32 };
+
+/// MapHelper is a forked setuid helper child waiting to write one id map for
+/// this process. `go_fd` is the write end of the pipe that releases it.
+const MapHelper = struct {
+    pid: linux.pid_t,
+    go_fd: i32,
+};
+
+/// unshareWithSubids creates the user namespace with the caller's own id at 0
+/// and the subordinate-id range above it, using newuidmap/newgidmap. It
+/// returns false (having done nothing) when the host has no subordinate-id
+/// configuration or lacks the setuid helpers; the caller then falls back to
+/// the single-id mapping. When it returns true the user namespace has been
+/// created; a helper failure degrades to the single-id mapping for whichever
+/// map is still empty.
+///
+/// The helpers are forked *before* the namespace is created: executing a
+/// setuid binary after unshare(CLONE_NEWUSER) would not grant it any
+/// privilege, because its owner is not mapped in the new namespace. The
+/// children block until the namespace exists, then exec the helper, which
+/// writes our map from outside as the setuid owner.
+fn unshareWithSubids(io: std.Io, uid: linux.uid_t, gid: linux.gid_t) !bool {
+    var uid_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var gid_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const uid_range = subidRangeForUser(io, "/etc/subuid", uid) orelse return false;
+    const gid_range = subidRangeForUser(io, "/etc/subgid", gid) orelse return false;
+    const uid_helper = findExecutable("newuidmap", &uid_path_buf) orelse return false;
+    const gid_helper = findExecutable("newgidmap", &gid_path_buf) orelse return false;
+
+    const uid_child = try forkMapHelper(uid_helper, uid, uid_range);
+    const gid_child = forkMapHelper(gid_helper, gid, gid_range) catch |err| {
+        std.posix.kill(uid_child.pid, std.posix.SIG.KILL) catch {};
+        _ = waitMapHelper(uid_child.pid);
+        closeFd(uid_child.go_fd);
+        return err;
+    };
+
+    try unshareUserNamespace();
+
+    signalMapHelper(uid_child) catch {};
+    const uid_ok = waitMapHelper(uid_child.pid);
+    if (!uid_ok) {
+        std.posix.kill(gid_child.pid, std.posix.SIG.KILL) catch {};
+    } else {
+        signalMapHelper(gid_child) catch {};
+        _ = waitMapHelper(gid_child.pid);
+    }
+
+    // Fill in a single-id mapping for any map a helper failed to write, so a
+    // helper failure degrades to the old behavior instead of leaving the
+    // namespace unconfigured. Both maps are populated when the helpers
+    // succeeded, so this is a no-op.
+    try writeUserMappings(io, uid, gid);
+    try switchToMappedRoot();
+    return true;
+}
+
+/// forkMapHelper forks a child that waits for the parent to create its user
+/// namespace, then execs `helper` (newuidmap or newgidmap) with the mapping
+/// `0 <own_id> 1` and `1 <range.start> <range.count>`. The child uses only
+/// async-signal-safe operations after fork.
+fn forkMapHelper(helper: [:0]const u8, own_id: linux.uid_t, range: SubidRange) !MapHelper {
+    var go: [2]i32 = undefined;
+    try checkSyscall(linux.pipe2(&go, .{ .CLOEXEC = true }));
+
+    const pid = linux.fork();
+    switch (std.posix.errno(pid)) {
+        .SUCCESS => {},
+        else => |e| {
+            closeFd(go[0]);
+            closeFd(go[1]);
+            return errnoToError(e);
+        },
+    }
+    if (pid == 0) {
+        closeFd(go[1]);
+        var b: [1]u8 = undefined;
+        while (true) {
+            const n = linux.read(go[0], &b, 1);
+            switch (std.posix.errno(n)) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => linux.exit_group(127),
+            }
+            if (n == 0) linux.exit_group(127);
+        }
+        closeFd(go[0]);
+
+        var pid_buf: [16]u8 = undefined;
+        var own_buf: [16]u8 = undefined;
+        var start_buf: [16]u8 = undefined;
+        var count_buf: [16]u8 = undefined;
+        const pid_s = std.fmt.bufPrintSentinel(&pid_buf, "{d}", .{linux.getppid()}, 0) catch linux.exit_group(127);
+        const own_s = std.fmt.bufPrintSentinel(&own_buf, "{d}", .{own_id}, 0) catch linux.exit_group(127);
+        const start_s = std.fmt.bufPrintSentinel(&start_buf, "{d}", .{range.start}, 0) catch linux.exit_group(127);
+        const count_s = std.fmt.bufPrintSentinel(&count_buf, "{d}", .{range.count}, 0) catch linux.exit_group(127);
+
+        const argv = [_:null]?[*:0]const u8{
+            helper.ptr,
+            pid_s.ptr,
+            "0",
+            own_s.ptr,
+            "1",
+            "1",
+            start_s.ptr,
+            count_s.ptr,
+        };
+        const envp = [_:null]?[*:0]const u8{};
+        _ = linux.execve(helper.ptr, @ptrCast(&argv), @ptrCast(&envp));
+        linux.exit_group(127);
+    }
+
+    closeFd(go[0]);
+    return .{ .pid = @intCast(pid), .go_fd = go[1] };
+}
+
+/// signalMapHelper releases a forked helper (and closes the pipe).
+fn signalMapHelper(h: MapHelper) !void {
+    defer closeFd(h.go_fd);
+    var one = [1]u8{1};
+    while (true) {
+        const rc = linux.write(h.go_fd, &one, 1);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR, .AGAIN => continue,
+            else => |e| return errnoToError(e),
+        }
+    }
+}
+
+/// waitMapHelper waits for a forked helper and reports whether it exited 0.
+fn waitMapHelper(pid: linux.pid_t) bool {
+    var status: i32 = 0;
+    while (true) {
+        const rc = linux.waitpid(pid, &status, 0);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return false,
+        }
+    }
+    const status_u32: u32 = @bitCast(status);
+    return std.posix.W.IFEXITED(status_u32) and std.posix.W.EXITSTATUS(status_u32) == 0;
+}
+
+/// subidRangeForUser returns the first subordinate-id range allocated to the
+/// user `uid` in the `name:start:count` database at `path`. The entry name may
+/// be the user's login name (resolved through /etc/passwd) or the decimal uid.
+fn subidRangeForUser(io: std.Io, path: []const u8, uid: linux.uid_t) ?SubidRange {
+    var passwd_buf: [64 * 1024]u8 = undefined;
+    var name_buf: [256]u8 = undefined;
+    const name = userNameForUid(io, uid, &passwd_buf, &name_buf) orelse return null;
+
+    var data_buf: [64 * 1024]u8 = undefined;
+    const data = std.Io.Dir.cwd().readFile(io, path, &data_buf) catch return null;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        const entry_name = fields.next() orelse continue;
+        const start_s = fields.next() orelse continue;
+        const count_s = fields.next() orelse continue;
+        const name_matches = std.mem.eql(u8, std.mem.trim(u8, entry_name, " \t"), name);
+        const uid_matches = std.fmt.parseInt(linux.uid_t, std.mem.trim(u8, entry_name, " \t"), 10) catch null;
+        if (!name_matches and (uid_matches == null or uid_matches.? != uid)) continue;
+        const start = std.fmt.parseInt(u32, std.mem.trim(u8, start_s, " \t"), 10) catch continue;
+        const count = std.fmt.parseInt(u32, std.mem.trim(u8, count_s, " \t"), 10) catch continue;
+        if (count == 0) continue;
+        return .{ .start = start, .count = count };
+    }
+    return null;
+}
+
+/// userNameForUid resolves `uid` to its login name through /etc/passwd. The
+/// name is copied into `name_buf`, which the caller must keep alive.
+fn userNameForUid(io: std.Io, uid: linux.uid_t, passwd_buf: []u8, name_buf: []u8) ?[]const u8 {
+    const data = std.Io.Dir.cwd().readFile(io, "/etc/passwd", passwd_buf) catch return null;
+    var lines = std.mem.splitScalar(u8, data, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.splitScalar(u8, line, ':');
+        const name = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const uid_s = fields.next() orelse continue;
+        const got = std.fmt.parseInt(linux.uid_t, uid_s, 10) catch continue;
+        if (got != uid) continue;
+        if (name.len > name_buf.len) return null;
+        @memcpy(name_buf[0..name.len], name);
+        return name_buf[0..name.len];
+    }
+    return null;
+}
+
+/// findExecutable returns the absolute path of `name` in the standard binary
+/// directories, or null. The path is written into `buf` with a terminating
+/// NUL; the returned slice borrows `buf`.
+fn findExecutable(name: []const u8, buf: *[std.fs.max_path_bytes]u8) ?[:0]const u8 {
+    const dirs = [_][]const u8{ "/usr/bin/", "/bin/", "/usr/sbin/", "/sbin/", "/usr/local/bin/", "/run/wrappers/bin/" };
+    for (dirs) |dir| {
+        const len = dir.len + name.len;
+        if (len >= buf.len) continue;
+        @memcpy(buf[0..dir.len], dir);
+        @memcpy(buf[dir.len..][0..name.len], name);
+        buf[len] = 0;
+        const z: [*:0]const u8 = @ptrCast(buf);
+        if (std.posix.errno(linux.access(z, std.posix.X_OK)) == .SUCCESS) {
+            return buf[0..len :0];
+        }
+    }
+    return null;
+}
+
+/// writeMirroredMappings writes uid_map/gid_map for a process whose parent
+/// namespace maps `uid_map`/`gid_map`: each parent range is mirrored as an
+/// identity range over the parent's own (mapped) ids, so the child maps every
+/// id the parent has rather than gaining new ones.
+fn writeMirroredMappings(io: std.Io, uid_map: []const u8, gid_map: []const u8) !void {
+    var uid_buf: [16384]u8 = undefined;
+    var gid_buf: [16384]u8 = undefined;
+    const uid = try mirrorMap(uid_map, &uid_buf);
+    const gid = try mirrorMap(gid_map, &gid_buf);
+    if (uid.len > 0) try writeAbsoluteFile(io, "/proc/self/uid_map", uid);
+    if (gid.len > 0) try writeAbsoluteFile(io, "/proc/self/gid_map", gid);
+}
+
+/// mirrorMap rewrites `<inside> <outside> <count>` lines as
+/// `<inside> <inside> <count>`.
+fn mirrorMap(src: []const u8, out: []u8) ![]const u8 {
+    var w: usize = 0;
+    var lines = std.mem.splitScalar(u8, src, '\n');
+    while (lines.next()) |line| {
+        var fields = std.mem.tokenizeAny(u8, line, " \t");
+        const inside = fields.next() orelse continue;
+        _ = fields.next() orelse continue;
+        const count = fields.next() orelse continue;
+        const written = try std.fmt.bufPrint(out[w..], "{s} {s} {s}\n", .{ inside, inside, count });
+        w += written.len;
+    }
+    return out[0..w];
 }
 
 pub fn mountRootfsForConfig(io: std.Io, alloc: std.mem.Allocator, root: []const u8, abs_root: []const u8, mounts: []const MountConfig) !void {
@@ -473,15 +740,27 @@ fn unshareRemainingNamespaces() !void {
 }
 
 fn writeUserMappings(io: std.Io, uid: linux.uid_t, gid: linux.gid_t) !void {
-    var uid_map_buf: [64]u8 = undefined;
-    const uid_map = try std.fmt.bufPrint(&uid_map_buf, "0 {d} 1\n", .{uid});
+    // Only the caller's own id is mapped, so setgroups is denied (required by
+    // the kernel for an unprivileged gid_map write).
+    if (mappingIsEmpty(io, "/proc/self/uid_map")) {
+        var uid_map_buf: [64]u8 = undefined;
+        const uid_map = try std.fmt.bufPrint(&uid_map_buf, "0 {d} 1\n", .{uid});
+        try writeAbsoluteFile(io, "/proc/self/uid_map", uid_map);
+    }
+    if (mappingIsEmpty(io, "/proc/self/gid_map")) {
+        writeAbsoluteFile(io, "/proc/self/setgroups", "deny\n") catch {};
+        var gid_map_buf: [64]u8 = undefined;
+        const gid_map = try std.fmt.bufPrint(&gid_map_buf, "0 {d} 1\n", .{gid});
+        try writeAbsoluteFile(io, "/proc/self/gid_map", gid_map);
+    }
+}
 
-    var gid_map_buf: [64]u8 = undefined;
-    const gid_map = try std.fmt.bufPrint(&gid_map_buf, "0 {d} 1\n", .{gid});
-
-    try writeAbsoluteFile(io, "/proc/self/setgroups", "deny\n");
-    try writeAbsoluteFile(io, "/proc/self/uid_map", uid_map);
-    try writeAbsoluteFile(io, "/proc/self/gid_map", gid_map);
+/// mappingIsEmpty reports whether the id-map file at `path` still has no
+/// mapping lines (a previous helper may have written some already).
+fn mappingIsEmpty(io: std.Io, path: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    const data = std.Io.Dir.cwd().readFile(io, path, &buf) catch return true;
+    return std.mem.trim(u8, data, " \t\n\r").len == 0;
 }
 
 fn switchToMappedRoot() !void {

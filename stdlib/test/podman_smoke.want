@@ -20,7 +20,7 @@ debianDigest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba1
 script = \() String {
     "P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      echo MARK-version; $P --version; \
-     echo MARK-load; tar -C /images/debian -cf /tmp/debian-oci.tar . && $P load -i /tmp/debian-oci.tar 2>&1; \
+     echo MARK-load; tar -C /images/debian -cf - . | $P load 2>&1; \
      IMG=$($P images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | head -1); echo IMG=$IMG; \
      echo MARK-run; $P run --rm --network=none --cgroups=disabled --tmpfs /dev/pts $IMG /bin/echo hello-from-podman 2>&1; \
      echo MARK-build; mkdir -p /ctx; printf 'FROM %s\nRUN echo build-ok > /marker\n' $IMG > /ctx/Dockerfile; $P build --isolation=oci --network=host -t localhost/built:latest /ctx 2>&1 | tail -10; \
@@ -52,7 +52,7 @@ script = \() String {
         .wd      = "/"
         .network = []
         .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot proot) (linux.tmpfs 10000000))),
+            (linux.mount "/" (linux.overlay (linux.snapshot proot) (linux.drive 2147483648))),
             (linux.mount "/images/debian" (linux.snapshot dimg)),
             (linux.mount "/out" (linux.output)),
             (linux.mount "/proc" (linux.procfs)),
@@ -62,8 +62,9 @@ script = \() String {
             (linux.mount "/dev/pts" (linux.devpts)),
             (linux.mount "/dev/shm" (linux.tmpfs 268435456)),
             (linux.mount "/run" (linux.emptyDir)),
-            (linux.mount "/tmp" (linux.emptyDir)),
-            (linux.mount "/var/lib/containers" (linux.tmpfs 3221225472)),
+            (linux.mount "/tmp" (linux.drive 2147483648)),
+            (linux.mount "/var/tmp" (linux.drive 2147483648)),
+            (linux.mount "/var/lib/containers" (linux.drive 8589934592)),
         ]
         .stdin   = (linux.stdinNull)
         .stderr  = (linux.outputLog)

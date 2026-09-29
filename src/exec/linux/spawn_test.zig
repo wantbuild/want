@@ -771,7 +771,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     // The snapshot is materialized once into a content-hash-keyed directory
     // under the executor's state dir, so later cspawns reuse it as an overlay
     // lower layer instead of re-materializing.
-    var cache_dir = try tmp.dir.openDir(io, "exec/linux/snapshots/v1", .{ .iterate = true });
+    var cache_dir = try tmp.dir.openDir(io, "exec/linux/snapshots/v2", .{ .iterate = true });
     defer cache_dir.close(io);
     var cache_it = cache_dir.iterate();
     var cache_entries: usize = 0;
@@ -838,6 +838,60 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     var out_buf: [64]u8 = undefined;
     const written = try out_tmp.dir.readFile(std.testing.io, "foo.txt", &out_buf);
     try std.testing.expectEqualStrings("spawn-ok\n", written);
+}
+
+test "linux.cspawn maps subordinate ids when the host has them" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "payload", .data = payload_binary });
+
+    const init_seg = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
+
+    // The payload switches to container id 1/1: mapped only when the executor
+    // installed the caller's subordinate-id range. This is the id an image
+    // with a non-root USER (e.g. postgres uid 999) needs.
+    var mounts = [_]linux.CSpawnTask.Mount{};
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = init_seg },
+        .args = &.{ "payload", "become", "1", "1" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
+
+    const task = Task{
+        .op_name = op_list,
+        .input = input,
+    };
+
+    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const job = result[1];
+    const res = try job.await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+
+    const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
+    // Exit 2 means id 1 is unmapped: the host has no /etc/subuid range or no
+    // newuidmap/newgidmap, so the executor fell back to the single-id mapping.
+    if (cspawn_result.exit_code == 2) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 }
 
 test "linux.cspawn binds port-backed stdin/stdout" {

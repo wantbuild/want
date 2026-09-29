@@ -198,6 +198,30 @@ test "symlinks roundtrip through importPath and materialize" {
     try std.testing.expect(extent_seen);
 }
 
+test "materialize creates parent directories for symlinks" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    // A segment may record a symlink without a directory entry for its parent
+    // (an archive can omit directory headers); materialize must create the
+    // parent on demand, as it already does for regular files.
+    var w = wantfs.Writer.init(alloc, mem.wo());
+    defer w.deinit();
+    try w.putFile(io, "sub/link", 0o120000, "target");
+    const seg = try w.flush(io);
+
+    var dst = std.testing.tmpDir(.{ .iterate = true });
+    defer dst.cleanup();
+    try wantfs.materialize(io, alloc, mem.ro(), seg, dst.dir);
+
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try dst.dir.readLink(io, "sub/link", &buf);
+    try std.testing.expectEqualStrings("target", buf[0..n]);
+}
+
 fn skipPrefixFilter(_: ?*anyopaque, path: []const u8, is_dir: bool) bool {
     _ = is_dir;
     return std.mem.startsWith(u8, path, "skip");

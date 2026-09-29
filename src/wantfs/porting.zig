@@ -130,6 +130,10 @@ pub fn materialize(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, seg: Seg
                     continue;
                 }
                 if (type_bits == 0o120000) {
+                    // An archive (or any writer) may omit directory entries, so
+                    // create the link's parent on demand, as the regular-file
+                    // branch does.
+                    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
                     cur_link_path = try alloc.dupe(u8, path);
                     cur_end_at = 0;
                     continue;

@@ -30,6 +30,21 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, args[1], "become")) {
+        // become <uid> <gid>: setgid, setgroups, then setuid to the given ids.
+        // Exits 2 when the gid is unmapped (the single-id fallback), 3 when
+        // setgroups is denied, and 4 when the uid is unmapped. Used to assert
+        // that the executor's subordinate-id mapping reaches non-root ids.
+        if (args.len < 4) return error.InvalidArguments;
+        const uid = try std.fmt.parseInt(std.os.linux.uid_t, args[2], 10);
+        const gid = try std.fmt.parseInt(std.os.linux.gid_t, args[3], 10);
+        if (std.posix.errno(std.os.linux.setgid(gid)) != .SUCCESS) std.process.exit(2);
+        var gids = [1]std.os.linux.gid_t{gid};
+        if (std.posix.errno(std.os.linux.setgroups(1, &gids)) != .SUCCESS) std.process.exit(3);
+        if (std.posix.errno(std.os.linux.setuid(uid)) != .SUCCESS) std.process.exit(4);
+        return;
+    }
+
     if (std.mem.eql(u8, args[1], "sleep")) {
         // sleep <path> <seconds>: touch <path> (so the spawner knows the
         // container is up), then loop until killed. Used by cancellation and

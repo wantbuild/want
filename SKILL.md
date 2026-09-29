@@ -326,6 +326,8 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `go` | `go.build`, `go.test`, `go.testBinaries`, `go.GOOS_*`, `go.GOARCH_*`; the toolchain is pinned in `go/go-version.sp`. |
 | `linux` | Container spawning plus mounts, stdio, and network helpers (see the `linux` table below). |
 | `docker` | `docker.pull`, `docker.rootfs`, `docker.fileAt` (OCI image → rootfs, via umoci). |
+| `podman` | `podman.buildImage`, `podman.run` — build/run images inside a `linux.cspawn` container (images come from `docker.pull` or a pinned package like `postgres.image`). |
+| `postgres` | `postgres.image` — the pinned `library/postgres:16` OCI image; `postgres.rootfs`, `postgres.fileAt`. |
 | `linux/dist/debian` | `debian.rootfs` — the pinned Debian base image. |
 | `sys` | System context for `want run`: `sys.Ctx`, `sys.ctxPort`, `sys.net`, `sys.NetBackend`. |
 
