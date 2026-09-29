@@ -23,8 +23,17 @@ pub const Task = packed struct {
 // methods are system errors (cancelled, timeout, I/O, async, &c), distinct from
 // application errors which are carried in Result.err.
 pub const Result = union(enum) {
-    ok: myc.AnyValue,
+    ok: Ok,
     err: myc.AnyValue,
+
+    // Ok is a successful Result: the value the op produced, plus where the
+    // value came from. computed_by is the FQJobID of the job that computed
+    // `value`, set when the value was retrieved from the task cache; it is null
+    // when this job's op actually produced the value.
+    pub const Ok = struct {
+        value: myc.AnyValue,
+        computed_by: ?FQJobID = null,
+    };
 };
 
 // JobInfo is a sumary of all the Job information
@@ -134,7 +143,6 @@ pub const Job = struct {
 
     pub fn initDone(system: *System, dir: std.Io.Dir, fqid: FQJobID, limit: Resources) !Job {
         const stat = try dir.stat(system.io);
-        const created_at: u64 = @intCast(stat.ctime.toMilliseconds());
 
         var task_buf: [@sizeOf(Task)]u8 = undefined;
         const task_data = try dir.readFile(system.io, "task", &task_buf);
@@ -179,7 +187,6 @@ pub const Job = struct {
 
         return .{
             .fqid = fqid,
-            .created_at = created_at,
             .dir = dir,
             .input_store = undefined,
             .parent = null,

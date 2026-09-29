@@ -9,7 +9,8 @@ zig   = (#import "want:zig")
 // pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
 // package tree `zig build --fetch` downloads from the dependencies in
 // build.zig.zon, audited by download.checked. It is the same pin as
-// build/execs.want; moving it is an edit in both files.
+// build/execs.want and build/check.want; moving it is an edit in every file
+// that pins it.
 pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
 
 .input = [

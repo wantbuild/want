@@ -439,16 +439,18 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
 
     const res = job.await() catch |err| {
         finishReporter(rep, .failed);
+        printFailedLogs(system, job);
         if (isBuildFailure(err)) std.process.exit(1);
         return err;
     };
     switch (res) {
-        .ok => |val| {
+        .ok => |ok| {
             finishReporter(rep, .ok);
-            return try sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), val);
+            return try sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), ok.value);
         },
         .err => |val| {
             finishReporter(rep, .failed);
+            printFailedLogs(system, job);
             logJobFailure(system, val);
             std.process.exit(1);
         },
@@ -466,6 +468,130 @@ fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
         std.log.err("build failed: {s}: {s}", .{ fail.code, fail.message });
     } else |_| {
         std.log.err("build failed", .{});
+    }
+}
+
+/// printFailedLogs prints the logs of every failing branch of the build tree
+/// rooted at `root`, below the frozen tree. A branch is dumped from its
+/// deepest failed job down: the job whose error surfaced (a target's mvm.run
+/// job) usually holds no logs, while the child that ran the failing container
+/// does -- and a non-zero container exit is an ok Result, so the logs belong to
+/// a job that did not fail itself. Successful branches are not printed, and a
+/// job with no logs prints nothing. Best-effort: a log that cannot be read is
+/// skipped.
+fn printFailedLogs(system: *sys.System, root: *sys.Job) void {
+    var stdout_buffer: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.Writer.init(.stdout(), system.io, &stdout_buffer);
+    dumpFailedLogs(system.io, system.alloc, root, &stdout_writer.interface) catch {};
+    stdout_writer.interface.flush() catch {};
+}
+
+/// dumpFailedLogs is printFailedLogs against an explicit writer: it collects
+/// each failing branch's deepest failed job and prints that job's subtree logs.
+fn dumpFailedLogs(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, w: *std.Io.Writer) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var origins: std.ArrayListUnmanaged(*sys.Job) = .empty;
+    _ = try collectFailureOrigins(io, a, root, &origins);
+
+    for (origins.items) |job| try printSubtreeLogs(io, a, job, w);
+}
+
+/// collectFailureOrigins appends every failed job with no failed descendant
+/// (the deepest failed job of each failing branch) to `out`, in DFS order, and
+/// reports whether `job`'s subtree contains a failure.
+fn collectFailureOrigins(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, out: *std.ArrayListUnmanaged(*sys.Job)) !bool {
+    const self_failed = jobFailed(job);
+
+    // Snapshot the children under the lock; the list grows while descendants
+    // run, but a failed build is quiescent by the time this walks it.
+    job.children_lock.lockUncancelable(io);
+    const n = job.children.items.len;
+    const kids = try alloc.alloc(*sys.Job, n);
+    @memcpy(kids, job.children.items);
+    job.children_lock.unlock(io);
+
+    var child_failed = false;
+    for (kids) |kid| {
+        if (try collectFailureOrigins(io, alloc, kid, out)) child_failed = true;
+    }
+    if (self_failed and !child_failed) try out.append(alloc, job);
+    return self_failed or child_failed;
+}
+
+/// printSubtreeLogs prints the log streams of `job` and every descendant that
+/// has any; one header per job, one name line per non-empty stream.
+fn printSubtreeLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std.Io.Writer) !void {
+    try printJobLogs(io, alloc, job, w);
+
+    job.children_lock.lockUncancelable(io);
+    const n = job.children.items.len;
+    const kids = try alloc.alloc(*sys.Job, n);
+    @memcpy(kids, job.children.items);
+    job.children_lock.unlock(io);
+
+    for (kids) |kid| try printSubtreeLogs(io, alloc, kid, w);
+}
+
+/// jobFailed reports whether a job's outcome is a failure: an err Result (a
+/// marshalled application error) or a system error that faulted the job.
+fn jobFailed(job: *sys.Job) bool {
+    const info = job.info() catch return false;
+    return switch (info.state) {
+        .running => false,
+        .done => |d| {
+            const res = d.result catch return true;
+            return switch (res) {
+                .ok => false,
+                .err => true,
+            };
+        },
+    };
+}
+
+/// printJobLogs prints a job's non-empty log streams under a header naming the
+/// job. The header waits until a stream turns out to have bytes, so a failed
+/// job with only empty logs prints nothing. Streams are read positionally in
+/// chunks, so an arbitrarily large log costs no memory beyond the chunk.
+fn printJobLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std.Io.Writer) !void {
+    const names = job.logNames(alloc) catch return;
+    defer {
+        for (names) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    if (names.len == 0) return;
+
+    const info = job.info() catch return;
+    const short_id: u32 = @truncate(job.fqid.random);
+    var header_written = false;
+
+    for (names) |name| {
+        // Flush the in-memory writer so the job's last lines are on disk.
+        _ = job.flushLog(name);
+        const reader = job.openLogReader(name) orelse continue;
+
+        var chunk: [4096]u8 = undefined;
+        var offset: u64 = 0;
+        var wrote = false;
+        var last: u8 = '\n';
+        while (true) {
+            const got = reader.readPositional(io, &chunk, offset) catch break;
+            if (got == 0) break;
+            if (!wrote) {
+                wrote = true;
+                if (!header_written) {
+                    header_written = true;
+                    try w.print("--- logs for {s} (job {x:0>8}) ---\n", .{ info.opName(), short_id });
+                }
+                try w.print("{s}:\n", .{name});
+            }
+            try w.writeAll(chunk[0..got]);
+            last = chunk[got - 1];
+            offset += got;
+        }
+        if (wrote and last != '\n') try w.writeByte('\n');
     }
 }
 
@@ -724,7 +850,7 @@ test "build-git imports a revision's tree and builds it" {
     const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), .{ .srcfs = source.segment });
     const res = try spawned[1].await();
     const val = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.BuildFailed,
     };
     const out = try sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), val);
@@ -860,4 +986,103 @@ test "assembleCtx interns the well-known run-context ports" {
             try std.testing.expect(std.fs.path.isAbsolute(got.host_rw));
         }
     }
+}
+
+test "dumpFailedLogs prints a failed job's log streams" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    // An unknown op finishes the job as a system-error failure; no executor
+    // runs, so the test stays hermetic.
+    const rw = system.fsstore.rw();
+    const op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "no.such.op");
+    const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());
+    const job = spawned[1];
+    _ = job.await() catch {};
+
+    // Write a log stream, as a failing op (a container's stderr) would.
+    const lw = job.openLog("stderr");
+    try lw.file_writer.interface.writeAll("boom\n");
+
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    try dumpFailedLogs(io, alloc, job, &out.writer);
+
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "--- logs for no.such.op (job ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "stderr:\nboom\n") != null);
+}
+
+test "dumpFailedLogs prints a failed job's successful child's logs" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    // The parent fails while its child succeeds -- the shape of a failed
+    // target whose container exited non-zero: the compiler output is in the
+    // child's logs, not the failed job's.
+    const rw = system.fsstore.rw();
+    const bad_op = try zigcelium.marshal([]const u8, io, rw.wo(), "no.such.op");
+    const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = bad_op, .input = input }, try sys.systemLimit());
+    const parent = spawned[1];
+    _ = parent.await() catch {};
+
+    const ok_op = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity");
+    const child_id = try parent.spawn(.{ .op_name = ok_op, .input = input }, try sys.systemLimit());
+    const child = try parent.getChild(child_id);
+    try child.start();
+    _ = try child.await();
+
+    const lw = child.openLog("stderr");
+    try lw.file_writer.interface.writeAll("compiler error\n");
+
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    try dumpFailedLogs(io, alloc, parent, &out.writer);
+
+    const text = out.written();
+    try std.testing.expect(std.mem.indexOf(u8, text, "mvm.identity") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "compiler error\n") != null);
+    // The failed parent holds no logs of its own, so its name is not a header.
+    try std.testing.expect(std.mem.indexOf(u8, text, "logs for no.such.op") == null);
+}
+
+test "dumpFailedLogs skips successful jobs and empty streams" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity");
+    const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());
+    const job = spawned[1];
+    _ = try job.await();
+
+    // A successful job's logs are not failure output.
+    const lw = job.openLog("stderr");
+    try lw.file_writer.interface.writeAll("not a failure\n");
+
+    var out = std.Io.Writer.Allocating.init(alloc);
+    defer out.deinit();
+    try dumpFailedLogs(io, alloc, job, &out.writer);
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
 }

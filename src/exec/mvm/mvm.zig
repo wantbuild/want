@@ -116,7 +116,7 @@ pub const Executor = struct {
     pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
         _ = self;
         if (task.op_name.ref.cid == identity_cid) {
-            return .{ .ok = task.input };
+            return .{ .ok = .{ .value = task.input } };
         }
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -263,7 +263,7 @@ fn runProc(jc: *sys.JobCtx, alloc: std.mem.Allocator, proc: myc.AnyValue, input:
         try inner.sync(io, alloc, vm_state.reader(), wo);
         result = inner;
     }
-    return .{ .ok = result };
+    return .{ .ok = .{ .value = result } };
 }
 
 /// sameType reports whether two AnyType descriptors name the same type, by
@@ -333,13 +333,13 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                         .done => |d| done_blk: {
                             const res = d.result catch |e| return e;
                             const result: JobResult = switch (res) {
-                                .ok => |v| ok_blk: {
+                                .ok => |ok| ok_blk: {
                                     // Make the result readable to the VM.
                                     // `store` is the VM's read-through writable
                                     // view, so this copies only blobs the VM
                                     // reader cannot already see.
-                                    try v.sync(io, alloc, jc.store.ro(), store.wo());
-                                    break :ok_blk .{ .ok = v };
+                                    try ok.value.sync(io, alloc, jc.store.ro(), store.wo());
+                                    break :ok_blk .{ .ok = ok.value };
                                 },
                                 .err => |v| err_blk: {
                                     try v.sync(io, alloc, jc.store.ro(), store.wo());
@@ -608,7 +608,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const value = try zigcelium.unwrapAnyValue([]const u8, io, alloc, rw.ro(), got);

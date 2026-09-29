@@ -1,0 +1,49 @@
+// Runs the project's compile check (`zig build check`) as a build target, so
+// the same hermetic container that builds the release binary gates on every
+// first-party module, test, and executable compiling. `zig build check`
+// type-checks artifacts the test suite never runs (the UI, the CLI, the test
+// roots), so breakage like a stale reference in an unrun executable fails
+// `want build` here instead of only on a developer's machine. The check output
+// streams to the build log, and the target faults if any artifact fails to
+// compile; its output tree is the (empty) install prefix captured from the
+// container.
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+zig   = (#import "want:zig")
+
+// pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
+// package tree `zig build --fetch` downloads from the dependencies in
+// build.zig.zon, audited by download.checked. It is the same pin as
+// build/test.want and build/execs.want; moving it is an edit in every file
+// that pins it.
+pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
+
+// The source `zig build check` reads: the build files, the first-party
+// modules under src/ (which embed the stdlib trees), and the vendored path
+// dependencies. `tool/` and `build/` are omitted: check type-checks the test
+// suite but never runs it, so it does not read the scripts or planning files
+// the test target needs.
+.input = [
+    (paths.unit "build.zig")
+    (paths.unit "build.zig.zon")
+    (paths.prefix "src/")
+    (paths.prefix "stdlib/")
+    (paths.prefix "vendor/")
+]
+.do = \(ctx: build.Ctx) build.FS {
+    input = ctx.input
+    jc = ctx.jobs
+
+    // Download the Zig dependencies declared by build.zig.zon into a package
+    // directory (audited against the pinned checksum), then run the `check`
+    // build step with it mounted at /src/zig-pkg (ZIG_LOCAL_PKG_DIR). Run
+    // headless so the UI target does not need a Wayland/X11 dev stack, and with
+    // -j1 so compile parallelism cannot exhaust the container's memory budget
+    // while nested containers run.
+    pkgfs = (zig.pkg jc input pkgHash)
+    res = (zig.buildArgs jc input pkgfs ((#List String) ["check", "-Draylib_display=headless", "-j1"]))
+
+    _ = (zig.checkExit (res 0))
+
+    ((res 1) 1)
+}

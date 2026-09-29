@@ -177,7 +177,7 @@ pub const Executor = struct {
         const out = try b.run();
         const av = try exec_root.task_marshaller.makeAnyValue(want.Output, jc.io, jc.store.wo(), out);
         if (!out.all_ok) return .{ .err = av };
-        return .{ .ok = av };
+        return .{ .ok = .{ .value = av } };
     }
 
     /// execPick shifts the selected path to the root of a new filesystem. It
@@ -188,7 +188,7 @@ pub const Executor = struct {
     /// re-posted); only the entry paths are re-encoded.
     pub fn execPick(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
         const seg = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) } };
     }
 
     /// execPlace mounts each entry's single-file Segment at its name.
@@ -196,7 +196,7 @@ pub const Executor = struct {
     /// work; the op just marshals the result.
     pub fn execPlace(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
         const seg = try wantfs.Segment.place(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.ents);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) } };
     }
 
     /// execPlan derives the build Plan from the module's planning tree through
@@ -223,7 +223,7 @@ pub const Executor = struct {
             if (planner.diagnostics.items.len == 0) return err;
             return .{ .err = try planFailure(jc, alloc, &planner, err) };
         };
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(want.Planner.Plan, jc.io, jc.store.wo(), plan) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(want.Planner.Plan, jc.io, jc.store.wo(), plan) } };
     }
 
     /// planFailure marshals a failed want.plan into the Failure carried by a
@@ -310,7 +310,7 @@ pub const Executor = struct {
         }
         names.shrinkRetainingCapacity(n);
 
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue([][]const u8, io, jc.store.wo(), names.items) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue([][]const u8, io, jc.store.wo(), names.items) } };
     }
 
     /// execEmptyDir takes a Unit-shaped task and returns a wantfs.Segment with no
@@ -321,7 +321,7 @@ pub const Executor = struct {
         var w = wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         const seg = try w.flush(io);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
     }
 
     /// execFilterPaths keeps only the entries of `task.root` whose path the
@@ -342,7 +342,7 @@ pub const Executor = struct {
         }
 
         const seg = try w.flush(io);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
     }
 };
 

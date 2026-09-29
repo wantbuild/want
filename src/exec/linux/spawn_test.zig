@@ -574,7 +574,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -627,7 +627,7 @@ test "linux.cspawn enforces the memory limit" {
     const result = try system.spawn(rw.ro(), task, .{ .memory = 64 * 1024 * 1024 });
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, std.testing.io, std.testing.allocator, rw.ro(), got);
@@ -693,7 +693,7 @@ test "linux.cspawn enforces the cpu limit" {
     const result = try system.spawn(rw.ro(), task, .{ .memory = 256 * 1024 * 1024, .cpu = 250_000 });
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
@@ -761,7 +761,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -822,7 +822,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -886,7 +886,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -1109,7 +1109,7 @@ fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.
     const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, std.testing.allocator, rw.ro(), got);
@@ -1235,7 +1235,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
@@ -1328,7 +1328,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     const res = try job.await();
 
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
@@ -1392,7 +1392,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
@@ -1449,7 +1449,7 @@ test "linux.cspawn wires no network unless --net is set" {
     const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
@@ -1503,7 +1503,7 @@ test "linux.cspawn names the tun interface from the task" {
     const result = try system.spawn(rw.ro(), task, try systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
@@ -1562,7 +1562,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
     // "lo" brings loopback up and the payload observes it.
     const ok_res = try runCase.go(&system, rw.ro(), wo, init_seg, "lo");
     const ok_val = switch (ok_res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const ok_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), ok_val);

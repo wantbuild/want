@@ -1062,7 +1062,7 @@ fn rootDoneValue(info: sys.JobInfo) ?myc.AnyValue {
     return switch (info.state) {
         .running => null,
         .done => |d| if (d.result) |res| switch (res) {
-            .ok => |v| v,
+            .ok => |v| v.value,
             .err => |v| v,
         } else |_| null,
     };

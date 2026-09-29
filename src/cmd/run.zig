@@ -131,7 +131,7 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;
     switch (result) {
-        .ok => |value| try myc.print.AnyValue(w, io, allocator, store, value),
+        .ok => |ok| try myc.print.AnyValue(w, io, allocator, store, ok.value),
         .err => |value| {
             try w.writeAll("error: ");
             try myc.print.AnyValue(w, io, allocator, store, value);

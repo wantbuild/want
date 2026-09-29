@@ -124,7 +124,7 @@ fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segmen
     const job = spawned[1];
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
@@ -208,7 +208,7 @@ fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []const wan
     const spawned = try system.spawn(ro, stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);
@@ -286,7 +286,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
     const job = spawned[1];
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     return try exec_root.task_marshaller.unwrapAnyValue(want.Planner.Plan, std.testing.io, alloc, ro, got);
@@ -715,7 +715,7 @@ fn runLs(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: store
     const spawned = try system.spawn(ro, stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     return try exec_root.task_marshaller.unwrapAnyValue([][]const u8, std.testing.io, alloc, ro, got);
@@ -811,7 +811,7 @@ test "want.emptyDir returns a root with no entries" {
     const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
@@ -833,7 +833,7 @@ fn runFilterPaths(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs
     const spawned = try system.spawn(ro, stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     return try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, ro, got);

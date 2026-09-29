@@ -158,7 +158,7 @@ fn testTask(tag: u256) sys.Task {
 }
 
 fn testOk() Outcome {
-    return .{ .result = .{ .ok = std.mem.zeroes(myc.AnyValue) } };
+    return .{ .result = .{ .ok = .{ .value = std.mem.zeroes(myc.AnyValue) } } };
 }
 
 test "leader publishes; follower receives the same outcome" {

@@ -143,7 +143,12 @@ pub const State = struct {
         errdefer pipelines.deinit(alloc);
 
         for (worktrees) |wt| {
-            const pl = try pipeline.Pipeline.init(system, wt, .{ .func = want.wasmTask });
+            const pl = try pipeline.Pipeline.init(system, wt, .{
+                // The builder is stateless; the system is passed as the
+                // borrowed, opaque context the pipeline holds.
+                .ctx = @ptrCast(system),
+                .func = want.buildTask,
+            });
             errdefer pl.deinit();
             try pipelines.put(alloc, wt, pl);
         }

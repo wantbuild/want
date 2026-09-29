@@ -30,6 +30,10 @@ pub const STDLIB = Planner.StdLib;
 pub const STDLIB_SOURCE = Planner.stdLibSource;
 pub const STDLIB_WANTFS = Planner.wantStdLibRoot;
 
+/// buildTask is the want.build task builder: it matches
+/// `pipeline.TaskBuilder` and runs a build for a worktree snapshot.
+pub const buildTask = @import("build_task.zig").task;
+
 /// Child is one immediate child of a listed directory: its name and whether it
 /// is a directory.
 const Child = struct { name: []const u8, is_dir: bool };
@@ -213,9 +217,9 @@ pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.
             continue;
         };
         switch (res) {
-            .ok => |val| {
+            .ok => |ok| {
                 const ro = jsys.fsstore.rw().ro();
-                const produced = sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, ro, val) catch |err| {
+                const produced = sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, ro, ok.value) catch |err| {
                     std.log.err("build: {s}: unreadable result: {s}", .{ r.t.defined_in, @errorName(err) });
                     failures += 1;
                     continue;

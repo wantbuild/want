@@ -451,7 +451,7 @@ pub const Executor = struct {
             .exit_code = exit_code,
             .output = output,
         };
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(CSpawnResult, io, wo, result) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(CSpawnResult, io, wo, result) } };
     }
 };
 

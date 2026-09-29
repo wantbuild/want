@@ -129,7 +129,7 @@ test "download.checked injects internet and verifies the callback FS" {
     const spawned = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -334,7 +334,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         return err;
     };
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -420,7 +420,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
             return err;
         };
         const got = switch (res) {
-            .ok => |v| v,
+            .ok => |v| v.value,
             .err => return error.Unexpected,
         };
 
@@ -471,7 +471,7 @@ test "download.oci_image pulls a container image from a mock registry" {
 
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);

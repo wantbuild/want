@@ -376,7 +376,7 @@ fn buildOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTask) !sys.Result 
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
-    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) } };
 }
 
 // buildTestOp compiles the package at `t.path` including its `_test.sp`
@@ -392,7 +392,7 @@ fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTestTask) !sys
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
-    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, b.mod) } };
 }
 
 // compileOp compiles one package's files against its already-compiled imports
@@ -419,7 +419,7 @@ fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileTask) !sys.Res
         return err;
     };
     if (diags.count() > 0) return .{ .err = try appFailure(jc, error.CompileFailed, &diags) };
-    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, mod) };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, mod) } };
 }
 
 // compileScriptOp compiles one script against a posted expected type,
@@ -442,7 +442,7 @@ fn compileScriptOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileScriptTa
         return err;
     };
     if (diags.count() > 0) return .{ .err = try appFailure(jc, error.CompileFailed, &diags) };
-    return .{ .ok = av };
+    return .{ .ok = .{ .value = av } };
 }
 
 /// TestSpawner is the per-test concurrency hook passed to
@@ -524,7 +524,7 @@ fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.R
     const compile_res = try compile_job.await();
 
     const mod = switch (compile_res) {
-        .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v),
+        .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v.value),
         .err => return compile_res,
     };
 
@@ -536,7 +536,7 @@ fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.R
         .wait = testWait,
     };
     const result = try spore.test_runner.runTests(alloc, io, ro, wo, mod, runner);
-    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.RunResult, io, wo, result) };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.RunResult, io, wo, result) } };
 }
 
 /// ModuleRun bundles a module's path (fully prefixed) with the id of its
@@ -596,7 +596,7 @@ fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunAllTestsTask) 
         groups[i] = switch (res) {
             .ok => |v| .{
                 .module = module,
-                .results = try exec_root.task_marshaller.unwrapAnyValue(spore.test_runner.RunResult, io, alloc, ro, v),
+                .results = try exec_root.task_marshaller.unwrapAnyValue(spore.test_runner.RunResult, io, alloc, ro, v.value),
             },
             .err => |e| .{
                 .module = module,
@@ -605,7 +605,7 @@ fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunAllTestsTask) 
         };
     }
     const all = try zigcelium.marshal([]spore.test_runner.ModuleResults, io, wo, groups);
-    return .{ .ok = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.AllResults, io, wo, all) };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.test_runner.AllResults, io, wo, all) } };
 }
 
 /// collectTestModulePaths walks each source root and returns the prefixed
@@ -683,7 +683,7 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
     const compile_res = try compile_job.await();
 
     const mod = switch (compile_res) {
-        .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v),
+        .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v.value),
         .err => return compile_res,
     };
     const init = try mod.main(io, alloc, ro);
@@ -815,7 +815,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -847,7 +847,7 @@ test "spore.run executes an entry point and returns a bit pattern" {
     const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -1029,7 +1029,7 @@ test "spore.run with multiple source files" {
     const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try result[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -1099,7 +1099,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     try std.testing.expectEqual(@as(usize, 2), root_job.children.items.len);
 
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const value = try zigcelium.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, rw.ro(), got);
@@ -1124,7 +1124,7 @@ test "spore.build returns a marshalled Module" {
     const spawned = try spawnBuild(std.testing.io, &system, rw.ro(), rw.wo(), task);
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -1175,7 +1175,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
     const spawned = try spawnBuild(io, &system, rw.ro(), rw.wo(), task);
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
     const mod = try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, rw.ro(), got);
@@ -1203,7 +1203,7 @@ const runSnippet = struct {
         const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
         const res = try spawned[1].await();
         const got = switch (res) {
-            .ok => |v| v,
+            .ok => |v| v.value,
             .err => return error.Unexpected,
         };
         // A snippet whose entry def declares AnyValue (or Unit) returns a real
@@ -1327,7 +1327,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
     const spawned = try system.spawn(src.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -1372,7 +1372,7 @@ test "spore.run_tests runs passing and failing tests" {
     const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -1427,7 +1427,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 
@@ -1486,7 +1486,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
     const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
     const res = try spawned[1].await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 

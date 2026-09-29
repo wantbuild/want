@@ -227,7 +227,8 @@ pub const Executor = struct {
     // cache is a handle to the persistent task cache opened by the System.
     // It is optional (null when no cache is configured). Ops matched by
     // shouldCache consult it before executing and store their successful
-    // results in it afterwards.
+    // results in it afterwards. A hit is returned as an ok Result whose
+    // computed_by names the job that produced the cached value.
     cache: Cache,
 
     // flight collapses concurrent computations of the same Task into one. The
@@ -275,7 +276,9 @@ pub const Executor = struct {
             // First cache probe, deliberately outside the single-flight: a hit
             // is the common case and takes no synchronization.
             if (cacheable) {
-                if (self.cacheLookup(op, jc.io, task)) |hit| return .{ .ok = hit.result };
+                if (self.cacheLookup(op, jc.io, task)) |hit| {
+                    return .{ .ok = .{ .value = hit.result, .computed_by = hit.fqid } };
+                }
             }
 
             // Collapse concurrent computations of this Task. Tasks under
@@ -297,8 +300,9 @@ pub const Executor = struct {
             // our first probe and begin, so we must not recompute it.
             if (cacheable) {
                 if (self.cacheLookup(op, jc.io, task)) |hit| {
-                    entry.publish(.{ .result = .{ .ok = hit.result } });
-                    return .{ .ok = hit.result };
+                    const cached: sys.Result = .{ .ok = .{ .value = hit.result, .computed_by = hit.fqid } };
+                    entry.publish(.{ .result = cached });
+                    return cached;
                 }
             }
 
@@ -317,7 +321,7 @@ pub const Executor = struct {
             // a failed write does not fail the job.
             if (handled) |h| {
                 if (h == .ok and cacheable) {
-                    self.cache.put(jc.io, task, jc.job.fqid, h.ok) catch |err| {
+                    self.cache.put(jc.io, task, jc.job.fqid, h.ok.value) catch |err| {
                         logCacheError("put", err);
                     };
                 }
@@ -420,12 +424,14 @@ test "executor returns a pre-seeded cached download result" {
     const job = spawned[1];
 
     const res = try job.await();
-    const got = switch (res) {
-        .ok => |v| v,
+    const ok = switch (res) {
+        .ok => |ok| ok,
         .err => return error.Unexpected,
     };
 
-    // The cached value (not a fresh download) must be returned.
-    try std.testing.expectEqual(cached.ref.cid, got.ref.cid);
-    try std.testing.expectEqual(cached._type.ref.cid, got._type.ref.cid);
+    // The cached value (not a fresh download) must be returned, and the
+    // result must name the job that originally produced it.
+    try std.testing.expectEqual(cached.ref.cid, ok.value.ref.cid);
+    try std.testing.expectEqual(cached._type.ref.cid, ok.value._type.ref.cid);
+    try std.testing.expectEqual(seeded_fqid, ok.computed_by.?);
 }

@@ -57,10 +57,17 @@ in the left margin, then the rest. The root line reads
 each job spawned by this invocation (the `want.plan` root, one `mvm.run` root
 per target, and their descendants) follows with its op, planning file, job ID,
 and input/result refs. The glyph is a spinner while the job runs (`⠋[1.200s]`)
-and a check with the total duration once it finishes (`✓[30.001s]`; a red `x`
-for failures). Failed jobs stay rendered even when the tree is cut to the
-terminal. std.log lines keep streaming on stderr, scrolling above the tree.
-Pass `--no-tty` to force plain log output.
+and a check with the total duration once it finishes (`✔[30.001s]`; a red `x`
+for failures). The check is heavy (`✔`) when the job's op actually ran and
+light (`✓`) when its result was served from the task cache. A job that
+finishes keeps its own line but collapses its descendants, so a completed
+subtree is one line with its check; a branch containing a failure stays
+rendered, and failed jobs are kept even when the tree is cut to the terminal.
+When a build fails, the log streams (`stdout`/`stderr`) of every failed job are
+printed below the frozen tree, so the failing op's output — compiler errors,
+container stderr — is visible without digging through the state directory.
+std.log lines keep streaming on stderr, scrolling above the tree. Pass
+`--no-tty` to force plain log output.
 
 **Outputs are not written to your working tree.** `want build` computes the
 output tree into the content store; `want ls`/`want cat` read it back. To put a

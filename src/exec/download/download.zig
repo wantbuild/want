@@ -166,7 +166,7 @@ pub const Executor = struct {
     /// returned.
     pub fn execFile(jc: *sys.JobCtx, task: FileTask) !sys.Result {
         const root = try downloadMatching(jc, task.urls, task.hash, task.algo);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
     }
 
     /// execTree downloads an archive matching task.hash and expands it into a
@@ -197,7 +197,7 @@ pub const Executor = struct {
                 .zip => try extractZip(jc, archive),
                 .deb => try extractDeb(jc, archive),
             };
-            return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
+            return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
         }
         return error.NoUrlMatchesHash;
     }
@@ -294,7 +294,7 @@ pub const Executor = struct {
         try w.putFile(jc.io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
 
         const root = try w.flush(jc.io);
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) };
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
     }
 
     /// execChecked applies the callback `task.fs` to
@@ -345,7 +345,7 @@ pub const Executor = struct {
         try child.start();
         const res = try child.await();
         const got = switch (res) {
-            .ok => |v| v,
+            .ok => |ok| ok.value,
             .err => return res,
         };
 
@@ -372,7 +372,7 @@ pub const Executor = struct {
             };
             return .{ .err = try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f) };
         }
-        return .{ .ok = got };
+        return .{ .ok = .{ .value = got } };
     }
 };
 

@@ -177,7 +177,7 @@ fn hostOutput(caller: *zwasm.Caller, tag: u32, any_value_ptr: u32) u32 {
     @memcpy(std.mem.asBytes(&av), any_value_bytes);
 
     const res: sys.Result = switch (tag) {
-        0 => .{ .ok = av },
+        0 => .{ .ok = .{ .value = av } },
         1 => .{ .err = av },
         else => return 1,
     };

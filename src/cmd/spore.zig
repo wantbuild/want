@@ -148,9 +148,9 @@ fn testCmd(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;
     switch (result) {
-        .ok => |value| switch (std.mem.eql(u8, path, "./...")) {
-            true => try printTestAll(w, io, bsys, store, value),
-            false => try printTestResults(w, io, bsys, store, value),
+        .ok => |ok| switch (std.mem.eql(u8, path, "./...")) {
+            true => try printTestAll(w, io, bsys, store, ok.value),
+            false => try printTestResults(w, io, bsys, store, ok.value),
         },
         .err => |value| {
             try w.writeAll("error: ");
@@ -239,7 +239,7 @@ fn run(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;
     switch (result) {
-        .ok => |value| try myc.print.AnyValue(w, io, bsys.alloc, store, value),
+        .ok => |ok| try myc.print.AnyValue(w, io, bsys.alloc, store, ok.value),
         .err => |value| {
             try w.writeAll("error: ");
             try myc.print.AnyValue(w, io, bsys.alloc, store, value);

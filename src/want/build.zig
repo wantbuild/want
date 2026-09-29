@@ -813,8 +813,8 @@ pub const Build = struct {
                 continue;
             };
             switch (res) {
-                .ok => |val| {
-                    const produced = sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), val) catch |err| {
+                .ok => |ok| {
+                    const produced = sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value) catch |err| {
                         logErr("build: target job {d}: unreadable result: {s}", .{ id, @errorName(err) });
                         all_ok = false;
                         continue;
@@ -994,10 +994,10 @@ pub const Build = struct {
             return error.PlanFailed;
         };
         switch (res) {
-            .ok => |val| {
+            .ok => |ok| {
                 // The plan op returns this module's Plan; keep its config and
                 // targets for run's target phase.
-                const pl = try sys.exec.task_marshaller.unwrapAnyValue(Plan, io, self.state, self.jc.store.ro(), val);
+                const pl = try sys.exec.task_marshaller.unwrapAnyValue(Plan, io, self.state, self.jc.store.ro(), ok.value);
                 self.modcfg = pl.modcfg;
                 self.targets = pl.targets;
                 // Validate before any target runs: a plan that writes into a
@@ -1079,8 +1079,8 @@ pub const Build = struct {
             break :blk null;
         };
         if (res) |r| switch (r) {
-            .ok => |val| {
-                if (sys.exec.task_marshaller.unwrapAnyValue(Output, io, self.state, self.jc.store.ro(), val)) |out_const| {
+            .ok => |ok| {
+                if (sys.exec.task_marshaller.unwrapAnyValue(Output, io, self.state, self.jc.store.ro(), ok.value)) |out_const| {
                     var out = out_const;
                     out.modcfg.deinit(self.state);
                     outfs = shiftTree(io, alloc, self.jc.store, out.outfs, root) catch |err| blk: {
@@ -1323,10 +1323,10 @@ pub const Build = struct {
         const res = job.await() catch null;
         var produced: ?wantfs.Segment = null;
         if (res) |r| switch (r) {
-            .ok => |val| {
+            .ok => |ok| {
                 // A successful target contributes its result, placed in
                 // module-frame paths, to the derived filesystem.
-                if (sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), val)) |raw| {
+                if (sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value)) |raw| {
                     produced = placeResult(io, alloc, self.jc.store, target, raw) catch |err| blk: {
                         logErr("build: target {s}: unplaceable result: {s}", .{ target.defined_at.path, @errorName(err) });
                         break :blk null;

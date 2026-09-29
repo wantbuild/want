@@ -47,7 +47,7 @@ test "system spawns mvm.identity task and awaits result" {
 
     const res = try job.await();
     const got = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => return error.Unexpected,
     };
 

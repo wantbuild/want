@@ -29,6 +29,10 @@ pub const Node = struct {
     /// result_cid is the result value's content ID when the job finished
     /// (present for both ok and failed results).
     result_cid: ?u256,
+    /// computed_by is the FQJobID of the job that produced the result when it
+    /// was served from the task cache; null when this job computed it. The
+    /// renderer uses it to tell a cache hit from real work.
+    computed_by: ?sys.FQJobID = null,
     /// label is the planning file a root job came from ("" for descendants and
     /// non-target roots); it is what makes a target's mvm.run job readable.
     label: []const u8 = "",
@@ -137,6 +141,7 @@ fn nodeFromJob(
         },
         .input_cid = info.task.input.ref.cid,
         .result_cid = resultCid(info),
+        .computed_by = computedBy(info.state),
         .label = if (label.len > 0) try alloc.dupe(u8, label) else "",
     };
     if (target) |t| {
@@ -203,7 +208,7 @@ fn resultCid(info: sys.JobInfo) ?u256 {
         .done => |d| {
             const res = d.result catch return null;
             return switch (res) {
-                .ok => |v| v.ref.cid,
+                .ok => |v| v.value.ref.cid,
                 .err => |v| v.ref.cid,
             };
         },
@@ -214,6 +219,22 @@ fn resultCid(info: sys.JobInfo) ?u256 {
 /// last slash), or "" when the path has none.
 fn fileDir(path: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
+}
+
+/// computedBy reports the job that computed a finished job's successful result
+/// when it came from the task cache; null while running, on failure, or when
+/// the job's own op produced the value.
+fn computedBy(state: JobState) ?sys.FQJobID {
+    switch (state) {
+        .running => return null,
+        .done => |d| {
+            const res = d.result catch return null;
+            return switch (res) {
+                .ok => |v| v.computed_by,
+                .err => null,
+            };
+        },
+    }
 }
 
 /// specsText renders a spec list the same way the build's plan logging does:
@@ -284,7 +305,7 @@ test "stateOf classifies running, ok, application errors, and faults" {
     try testing.expectEqual(State.running, stateOf(.running));
 
     try testing.expectEqual(State.ok, stateOf(.{ .done = .{
-        .result = .{ .ok = std.mem.zeroes(AnyValue) },
+        .result = .{ .ok = .{ .value = std.mem.zeroes(AnyValue) } },
         .done_at = done_at,
     } }));
     try testing.expectEqual(State.failed, stateOf(.{ .done = .{
@@ -293,6 +314,33 @@ test "stateOf classifies running, ok, application errors, and faults" {
     } }));
     try testing.expectEqual(State.failed, stateOf(.{ .done = .{
         .result = error.Canceled,
+        .done_at = done_at,
+    } }));
+}
+
+test "computedBy reports the cached producer and nothing otherwise" {
+    const AnyValue = @TypeOf(@as(sys.JobInfo, undefined).task.input);
+    const done_at = std.Io.Timestamp.fromNanoseconds(0);
+    const producer = sys.FQJobID{ .created_at = 3, .random = 4 };
+
+    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.running));
+
+    // A value served from the cache names the job that computed it.
+    try testing.expectEqual(producer, computedBy(.{ .done = .{
+        .result = .{ .ok = .{
+            .value = std.mem.zeroes(AnyValue),
+            .computed_by = producer,
+        } },
+        .done_at = done_at,
+    } }).?);
+
+    // A value this job computed, and any failure, name nobody.
+    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .done = .{
+        .result = .{ .ok = .{ .value = std.mem.zeroes(AnyValue) } },
+        .done_at = done_at,
+    } }));
+    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .done = .{
+        .result = .{ .err = std.mem.zeroes(AnyValue) },
         .done_at = done_at,
     } }));
 }

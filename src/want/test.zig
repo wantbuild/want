@@ -658,7 +658,7 @@ const PlanFixture = struct {
         const spawned = try self.system.spawn(rw.ro(), task, try sys.systemLimit());
         const res = try spawned[1].await();
         const got = switch (res) {
-            .ok => |v| v,
+            .ok => |v| v.value,
             .err => |v| {
                 const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
                 const fail = try sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), v);
@@ -1189,7 +1189,7 @@ fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment) anyerror!want.Outp
     const spawned = try sys.exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), .{ .srcfs = srcfs });
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
-        .ok => |v| v,
+        .ok => |v| v.value,
         .err => |v| return buildError(system, v),
     };
     return sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, system.alloc, rw.ro(), val);

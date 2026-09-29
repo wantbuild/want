@@ -1,12 +1,17 @@
 //! Pure rendering of a job-tree snapshot into the terminal frame: a fixed top
 //! bar (build start time, OK/running/failed counters, elapsed) followed by one
-//! indented line per job. No I/O, so the whole thing is unit-testable.
+//! indented line per job. A completed job's children are collapsed to the job's
+//! own line unless a failure keeps them visible. No I/O, so the whole thing is
+//! unit-testable.
 
 const std = @import("std");
 const model = @import("model.zig");
 
-/// Glyphs for the left margin state column.
-const glyph_ok = "✓";
+/// Glyphs for the left margin state column. A successful job shows a heavy
+/// check when it did the work and a light check when the value came from the
+/// task cache.
+const glyph_ok = "✔";
+const glyph_cached = "✓";
 const glyph_failed = "✗";
 const glyph_unavailable = "?";
 const spinners = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
@@ -29,8 +34,9 @@ pub const Options = struct {
 
 /// render formats one frame: the top bar plus the tree, newline-separated with
 /// no trailing newline. Every line fits `opts.width` display columns, and at
-/// most `opts.max_lines` lines are produced. Failed jobs are kept even when
-/// the tree must be cut to fit.
+/// most `opts.max_lines` lines are produced. A job that has finished collapses
+/// its descendants to its own line (with its state glyph); failed jobs are kept
+/// even when the tree must be cut to fit.
 pub fn render(alloc: std.mem.Allocator, snap: *const model.Snapshot, opts: Options) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
 
@@ -116,12 +122,16 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
 }
 
 /// Entry is one flattened tree node with the bookkeeping the render needs:
-/// where it sits in the tree and whether a failure lies at or below it.
+/// where it sits in the tree, whether a completed job above it collapsed it,
+/// and whether a failure lies at or below it.
 const Entry = struct {
     node: *const model.Node,
     depth: usize,
     parent: ?usize,
     sibling: usize,
+    /// collapsed is set when a completed job sits above this entry. Collapsed
+    /// entries are not rendered unless on_failure_path keeps them visible.
+    collapsed: bool = false,
     on_failure_path: bool = false,
 };
 
@@ -129,7 +139,7 @@ fn renderTree(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: 
     var entries = std.ArrayListUnmanaged(Entry).empty;
     defer entries.deinit(alloc);
     for (snap.roots, 0..) |*root, i| {
-        try flatten(&entries, alloc, root, 0, null, i);
+        try flatten(&entries, alloc, root, 0, null, i, false);
     }
     if (entries.items.len == 0) return;
 
@@ -146,17 +156,30 @@ fn renderTree(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: 
         }
     }
 
+    // A completed job collapses its descendants: they are rendered only when
+    // they are on a failure path, so a collapsed subtree can never hide a
+    // failure.
+    const visible = try alloc.alloc(bool, entries.items.len);
+    defer alloc.free(visible);
+    var visible_count: usize = 0;
+    for (entries.items, 0..) |entry, i| {
+        visible[i] = entry.on_failure_path or !entry.collapsed;
+        if (visible[i]) visible_count += 1;
+    }
+
     const rendered = try alloc.alloc(bool, entries.items.len);
     defer alloc.free(rendered);
     @memset(rendered, false);
     var selected: usize = 0;
 
-    // Reserve a line for the "… +N more" summary when the tree must be cut.
-    const complete = entries.items.len <= budget;
-    const cap = if (complete) budget else if (budget >= 2) budget - 1 else budget;
+    // Reserve a line for the "… +N more" summary when the visible tree must
+    // be cut. Collapsed entries do not count towards the budget: they are
+    // hidden, not cut.
+    const fits = visible_count <= budget;
+    const cap = if (fits) budget else if (budget >= 2) budget - 1 else budget;
 
     // Failures win the first slots (their ancestors follow as context), then
-    // the rest of the tree fills the remaining slots in DFS order.
+    // the rest of the visible tree fills the remaining slots in DFS order.
     for (entries.items, 0..) |entry, i| {
         if (selected >= cap) break;
         if (entry.node.state != .failed) continue;
@@ -171,7 +194,7 @@ fn renderTree(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: 
     }
     for (entries.items, 0..) |_, i| {
         if (selected >= cap) break;
-        if (rendered[i]) continue;
+        if (!visible[i] or rendered[i]) continue;
         rendered[i] = true;
         selected += 1;
     }
@@ -215,10 +238,10 @@ fn renderTree(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: 
         try appendNodeLine(out, alloc, entry.node, prefix.items, snap.now_ms, dur_width, opts);
     }
 
-    if (entries.items.len > selected and selected < budget) {
+    if (visible_count > selected and selected < budget) {
         var summary: [64]u8 = undefined;
         const text = std.fmt.bufPrint(&summary, "… +{d} more job(s), {d} failed", .{
-            entries.items.len - selected,
+            visible_count - selected,
             countHiddenFailures(entries.items, rendered),
         }) catch "…";
         try appendLine(out, alloc, truncateWidth(text, opts.width));
@@ -246,16 +269,22 @@ fn flatten(
     depth: usize,
     parent: ?usize,
     sibling: usize,
+    under_complete: bool,
 ) !void {
     try entries.append(alloc, .{
         .node = node,
         .depth = depth,
         .parent = parent,
         .sibling = sibling,
+        .collapsed = under_complete,
     });
     const self_idx = entries.items.len - 1;
+    // A finished job keeps its own line but collapses its descendants: they
+    // stay in the entry list (for failure-path marking and hidden-job
+    // accounting) but are not rendered.
+    const children_under_complete = under_complete or node.state != .running;
     for (node.children, 0..) |*child, i| {
-        try flatten(entries, alloc, child, depth + 1, self_idx, i);
+        try flatten(entries, alloc, child, depth + 1, self_idx, i, children_under_complete);
     }
 }
 
@@ -294,7 +323,7 @@ fn appendNodeLine(
     }
 
     const glyph = switch (node.state) {
-        .ok => glyph_ok,
+        .ok => if (node.computed_by != null) glyph_cached else glyph_ok,
         .failed => glyph_failed,
         .running => spinners[opts.spinner % spinners.len],
     };
@@ -527,15 +556,15 @@ test "render draws the build root with a spinner while it runs" {
 
 test "render puts each job's elapsed time in the left margin behind its state" {
     var running = [_]model.Node{testLeaf(.running, "want.pick")};
-    var roots = [_]model.Node{testLeaf(.ok, "want.plan")};
-    roots[0].children = &running;
+    var roots = [_]model.Node{ testLeaf(.ok, "want.plan"), testLeaf(.running, "mvm.run") };
+    roots[1].children = &running;
     const snap = model.Snapshot{ .started_ms = 0, .now_ms = 1400, .roots = &roots };
 
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
     // A finished job keeps its total duration next to the check.
-    try testing.expect(std.mem.indexOf(u8, text, "✓[0.200s] want.plan") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "✔[0.200s] want.plan") != null);
     // A running job shows a spinner frame and the time so far.
     try testing.expect(std.mem.indexOf(u8, text, "[0.400s] want.pick") != null);
     // The duration is not repeated in the body.
@@ -553,8 +582,8 @@ test "render aligns durations to the widest in the frame" {
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
-    try testing.expect(std.mem.indexOf(u8, text, "✓[ 1.200s] fast") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "✓[30.001s] slow") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "✔[ 1.200s] fast") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "✔[30.001s] slow") != null);
 }
 
 test "render keeps failures visible when the tree is capped" {
@@ -563,7 +592,7 @@ test "render keeps failures visible when the tree is capped" {
         testLeaf(.ok, "child-b"),
         testLeaf(.failed, "child-c"),
     };
-    var roots = [_]model.Node{testLeaf(.ok, "root")};
+    var roots = [_]model.Node{testLeaf(.running, "root")};
     roots[0].children = &kids;
     const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
 
@@ -573,7 +602,78 @@ test "render keeps failures visible when the tree is capped" {
     defer testing.allocator.free(text);
 
     try testing.expect(std.mem.indexOf(u8, text, "child-c") != null);
+    // The failure wins the only tree slot, ahead of the earlier siblings.
+    try testing.expect(std.mem.indexOf(u8, text, "child-a") == null);
     try testing.expect(std.mem.indexOf(u8, text, "more job(s)") != null);
+}
+
+test "render collapses the children of a completed job" {
+    var kids = [_]model.Node{ testLeaf(.ok, "child-a"), testLeaf(.ok, "child-b") };
+    var roots = [_]model.Node{testLeaf(.ok, "root")};
+    roots[0].children = &kids;
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // The finished job keeps its line and check; its children are collapsed.
+    try testing.expect(std.mem.indexOf(u8, text, "✔[0.200s] root") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "child-a") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "child-b") == null);
+    // Collapsed children are hidden, not cut, so there is no summary line.
+    try testing.expect(std.mem.indexOf(u8, text, "more job(s)") == null);
+}
+
+test "render collapses a finished subtree while the build still runs" {
+    var grandkids = [_]model.Node{testLeaf(.ok, "grand-a")};
+    var kids = [_]model.Node{ testLeaf(.ok, "child-a"), testLeaf(.running, "child-b") };
+    kids[0].children = &grandkids;
+    var roots = [_]model.Node{testLeaf(.running, "root")};
+    roots[0].children = &kids;
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // The running job and its children show; the finished child keeps its
+    // line but its own finished child is collapsed.
+    try testing.expect(std.mem.indexOf(u8, text, "root") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "child-a") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "child-b") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "grand-a") == null);
+}
+
+test "render keeps a failure visible under a completed ancestor" {
+    var grandkids = [_]model.Node{testLeaf(.ok, "grand-a")};
+    var kids = [_]model.Node{ testLeaf(.ok, "child-a"), testLeaf(.failed, "child-b") };
+    kids[1].children = &grandkids;
+    var roots = [_]model.Node{testLeaf(.ok, "root")};
+    roots[0].children = &kids;
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // The failed chain stays rendered (root → child-b); child-b's own
+    // finished child collapses, and the finished sibling stays hidden.
+    try testing.expect(std.mem.indexOf(u8, text, "root") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "child-b") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "child-a") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "grand-a") == null);
+}
+
+test "render marks a cached result with a light check" {
+    var nodes = [_]model.Node{ testLeaf(.ok, "cached-op"), testLeaf(.ok, "ran-op") };
+    nodes[0].computed_by = .{ .created_at = 7, .random = 9 };
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &nodes };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // Light check: the value was served from the task cache.
+    try testing.expect(std.mem.indexOf(u8, text, "✓[0.200s] cached-op") != null);
+    // Heavy check: the op actually ran.
+    try testing.expect(std.mem.indexOf(u8, text, "✔[0.200s] ran-op") != null);
 }
 
 test "render truncates lines to the requested width" {

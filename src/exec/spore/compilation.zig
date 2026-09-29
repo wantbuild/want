@@ -144,7 +144,7 @@ pub const JobCompilation = struct {
         try child.start();
         const res = try child.await();
         return switch (res) {
-            .ok => |v| v,
+            .ok => |v| v.value,
             .err => |e| {
                 try decodeFailure(jc, io, alloc, e, diags);
                 return error.CompileFailed;
