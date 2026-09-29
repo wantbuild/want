@@ -74,10 +74,17 @@ pub const Importer = struct {
         /// environment so later transactions can reuse it directly.
         pub fn init(env: lmdb.Environment) !Cache {
             const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
-            errdefer txn.abort();
-            const db = try txn.database(database, .{ .create = true });
+            var dbi: lmdb.Database.DBI = undefined;
+            {
+                errdefer txn.abort();
+                const db = try txn.database(database, .{ .create = true });
+                dbi = db.dbi;
+            }
+            // A failed commit already aborted the txn; aborting again would
+            // end the shared write txn twice, freeing it while the
+            // environment still points at it.
             try txn.commit();
-            return .{ .env = env, .dbi = db.dbi };
+            return .{ .env = env, .dbi = dbi };
         }
 
         /// deinit releases the cache. The LMDB environment is caller-owned and
@@ -113,9 +120,14 @@ pub const Importer = struct {
             const value = encode(buf, extents);
 
             const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
-            errdefer txn.abort();
-            const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
-            try db.set(key, value);
+            {
+                errdefer txn.abort();
+                const db = lmdb.Database{ .txn = txn, .dbi = self.dbi };
+                try db.set(key, value);
+            }
+            // A failed commit already aborted the txn; aborting again would
+            // end the shared write txn twice, freeing it while the
+            // environment still points at it.
             try txn.commit();
         }
 

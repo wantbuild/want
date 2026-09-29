@@ -20,10 +20,6 @@ pub const Cache = struct {
         result: myc.AnyValue,
     };
 
-    // map_size is the LMDB map size (1 GiB). LMDB requires a fixed map size;
-    // it can be grown later via Environment.resize.
-    const map_size = 1 << 30;
-
     pub fn init(env: lmdb.Environment) !Cache {
         return .{ .env = env };
     }
@@ -54,8 +50,13 @@ pub const Cache = struct {
         const value = try serialize(io, .{ .fqid = fqid, .result = result }, &value_buf);
 
         const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
-        errdefer txn.abort();
-        try txn.set(key, value);
+        {
+            errdefer txn.abort();
+            try txn.set(key, value);
+        }
+        // A failed commit already aborted the txn; aborting again would end
+        // the shared write txn twice, freeing it while the environment still
+        // points at it.
         try txn.commit();
     }
 

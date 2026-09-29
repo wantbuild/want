@@ -45,6 +45,9 @@ pub fn abort(self: Transaction) void {
     c.mdb_txn_abort(self.ptr);
 }
 
+/// commit ends the transaction. On failure the transaction has already been
+/// aborted by LMDB, so the handle is invalid: do not call `abort` after a
+/// failed commit, or the transaction is ended twice.
 pub fn commit(self: Transaction) !void {
     try throw(c.mdb_txn_commit(self.ptr));
 }

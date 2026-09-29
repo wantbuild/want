@@ -81,7 +81,10 @@ pub const System = struct {
         try state_dir.createDirPath(io, "exec");
         const exec_dir = try state_dir.openDir(io, "exec", .{});
 
-        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 3 });
+        // The map must fit the task cache, filesystem importer cache, and git
+        // importer cache together. LMDB cannot grow it on its own, and a full
+        // map makes a write transaction's commit fail with MDB_MAP_FULL.
+        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 3, .map_size = 1 << 30 });
         const executor = try exec.Executor.init(io, allocator, lmdb_env, exec_dir);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
