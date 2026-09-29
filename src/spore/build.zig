@@ -423,27 +423,37 @@ pub const Builder = struct {
     // a private in-memory store, while the mycelium result (and its referenced
     // blobs) are copied into `dst` before returning.
     pub fn evalScript(self: *Self, comptime T: type, io: std.Io, alloc: std.mem.Allocator, dst: stores.WO, script: []const u8) !T {
-        return self.evalScriptD(T, null, io, alloc, dst, script);
+        // One-shot: a throwaway session for callers that eval a single script.
+        // One allocator serves both scratch and result here, as before.
+        var session = EvalSession.init(self.allocator);
+        defer session.deinit();
+        return self.evalScriptD(&session, T, null, io, alloc, alloc, dst, script);
     }
 
-    // evalScriptD is evalScript with an optional diagnostics out-param: when
-    // `out` is set, compile diagnostics are recorded into it (the caller owns
-    // and deinits it) so a failed script can be reported with the reason.
-    pub fn evalScriptD(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, alloc: std.mem.Allocator, dst: stores.WO, script: []const u8) !T {
-        var store = stores.Mem.init(alloc);
-        defer store.deinit();
-        const ro = store.ro();
-        const wo = store.wo();
+    // evalScriptD is evalScript with an optional diagnostics out-param and a
+    // caller-owned EvalSession: when `out` is set, compile diagnostics are
+    // recorded into it (the caller owns and deinits it) so a failed script can
+    // be reported with the reason. Evals that pass the same session share its
+    // store and module cache, so their common imports compile once.
+    //
+    // `scratch` backs everything the eval frees before returning: the VM's
+    // state, unwrap copies, marshalling buffers, and the diagnostics arena. It
+    // should be an allocator that really frees (the job allocator), not a
+    // scope arena: with a plan-lifetime arena every eval's VM would accumulate
+    // there. `result_alloc` owns the unmarshalled result, which the caller
+    // keeps (the plan arena).
+    pub fn evalScriptD(self: *Self, session: *EvalSession, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, dst: stores.WO, script: []const u8) !T {
+        const ro = session.ro();
+        const wo = session.wo();
 
-        var internal = Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+        var internal = Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
         defer internal.deinit();
         const diags: *Diagnostics = out orelse &internal;
 
-        // A fresh build context (with fresh caches) over the private store: a
-        // module cached on `self` could reference blobs that exist only in
-        // another store.
+        // The session owns the caches and the store they reference; this
+        // context only borrows them for the call.
         var ctx = BuildCtx.init(self, io, ro, wo, diags);
-        ctx.setFresh(alloc);
+        ctx.setSession(session);
         defer ctx.deinit();
         try ctx.setup();
 
@@ -472,11 +482,12 @@ pub const Builder = struct {
 
         // Unwrap the Lazy[MT], run it on the mvm, sync the mycelium result into
         // `dst` (so its referenced blobs outlive this call), then unmarshal it
-        // back into a Zig T.
-        const lazy = try m.unwrapAnyValue(myc.Lazy(MT), io, alloc, ro, av);
-        const result = try mvm.doEval(MT, io, alloc, ro, wo, lazy);
-        try m.sync(MT, io, alloc, ro, dst, result);
-        return try m.unmarshal(T, alloc, io, ro, result);
+        // back into a Zig T. The VM and the copies are scratch; only the
+        // unmarshalled result is allocated from `result_alloc`.
+        const lazy = try m.unwrapAnyValue(myc.Lazy(MT), io, scratch, ro, av);
+        const value = try mvm.doEval(MT, io, scratch, ro, wo, lazy);
+        try m.sync(MT, io, scratch, ro, dst, value);
+        return try m.unmarshal(T, result_alloc, io, ro, value);
     }
 
     // sourceFor returns the source that owns `path`: a "name:path" import
@@ -593,8 +604,14 @@ pub const Builder = struct {
         slot.result = res;
         slot.done = true;
         if (res) |mod| {
-            const owned = ctx.galloc.dupe(u8, path) catch null;
-            if (owned) |k| cache.put(k, mod) catch ctx.galloc.free(k);
+            // Under self.lock, so the check and the insert are atomic. A
+            // concurrent eval sharing this cache may have cached `path`
+            // first; inserting again would leave our duplicated key
+            // unreferenced (StringHashMap.put keeps the existing key).
+            if (!cache.contains(path)) {
+                const owned = ctx.galloc.dupe(u8, path) catch null;
+                if (owned) |k| cache.put(k, mod) catch ctx.galloc.free(k);
+            }
         } else |_| {}
         _ = ctx.inflight.remove(path);
         ctx.cond.broadcast(ctx.io);
@@ -765,6 +782,44 @@ pub const Builder = struct {
     }
 };
 
+/// EvalSession is the shared state behind a run of script evals: one store and
+/// one module cache. Planning files that share imports therefore compile and
+/// marshal the import graph once, not once per file. Modules compiled in a
+/// session reference blobs in the session store, so the store and the caches
+/// must outlive every eval that used them. A session is safe to use from
+/// concurrent evals (the store and the caches are lock-protected by the
+/// Builder), and its allocator must be the Builder's allocator, which owns the
+/// cache keys.
+pub const EvalSession = struct {
+    allocator: std.mem.Allocator,
+    store: stores.Mem,
+    modules: std.StringHashMap(Module),
+    test_modules: std.StringHashMap(Module),
+
+    pub fn init(allocator: std.mem.Allocator) EvalSession {
+        return .{
+            .allocator = allocator,
+            .store = stores.Mem.init(allocator),
+            .modules = std.StringHashMap(Module).init(allocator),
+            .test_modules = std.StringHashMap(Module).init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *EvalSession) void {
+        freeModuleMap(self.allocator, &self.modules);
+        freeModuleMap(self.allocator, &self.test_modules);
+        self.store.deinit();
+    }
+
+    pub fn ro(self: *EvalSession) stores.RO {
+        return self.store.ro();
+    }
+
+    pub fn wo(self: *EvalSession) stores.WO {
+        return self.store.wo();
+    }
+};
+
 // BuildCtx is the per-build-call context shared by a build's concurrent tasks.
 // It holds the caller's store handles, a locked allocator (`galloc`) over the
 // Builder's allocator for thread-safe general allocation, an arena (`alloc`)
@@ -792,13 +847,6 @@ const BuildCtx = struct {
     inflight: std.StringHashMap(*Slot) = undefined,
     cond: std.Io.Condition = .init,
     _setup: bool = false,
-
-    /// When setFresh was called, the context owns private module caches (used
-    /// by evalScript, whose modules reference a private store); deinit frees
-    /// their keys.
-    owns_caches: bool = false,
-    local_modules: std.StringHashMap(Module) = undefined,
-    local_test_modules: std.StringHashMap(Module) = undefined,
 
     fn init(builder: *Builder, io: std.Io, ro: stores.RO, wo: stores.WO, diags: *Diagnostics) BuildCtx {
         return .{
@@ -828,23 +876,17 @@ const BuildCtx = struct {
         self._setup = true;
     }
 
-    /// setFresh gives the context its own module caches instead of the
-    /// Builder's persistent ones. It must be called at the context's final
-    /// address (the cache pointers reference `self`), and before setup.
-    fn setFresh(self: *BuildCtx, allocator: std.mem.Allocator) void {
-        self.local_modules = std.StringHashMap(Module).init(allocator);
-        self.local_test_modules = std.StringHashMap(Module).init(allocator);
-        self.modules = &self.local_modules;
-        self.test_modules = &self.local_test_modules;
-        self.owns_caches = true;
+    /// setSession points the context's module caches at a shared EvalSession
+    /// instead of the Builder's persistent ones. The session owns and frees
+    /// them (and the store they were compiled into); deinit must not. It must
+    /// be called at the context's final address (the cache pointers reference
+    /// `self`), and before setup.
+    fn setSession(self: *BuildCtx, session: *EvalSession) void {
+        self.modules = &session.modules;
+        self.test_modules = &session.test_modules;
     }
 
     fn deinit(self: *BuildCtx) void {
-        if (self.owns_caches) {
-            freeModuleMap(self.base_allocator, &self.local_modules);
-            freeModuleMap(self.base_allocator, &self.local_test_modules);
-            self.owns_caches = false;
-        }
         if (self._setup) {
             self.inflight.deinit();
             self.arena.deinit();

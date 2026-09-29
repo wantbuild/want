@@ -32,25 +32,42 @@ pub fn deinit(self: *This) void {
 }
 
 /// push buffers an entry. Extent data must already be posted to the store, and
-/// keys must be unique.
+/// keys must be unique (put replaces instead).
 ///
 /// The entry's path is **borrowed**: unlike `wantfs.Writer`, which only needs a
 /// path for the duration of the call, `UnorderedWriter` stores it in the btree
 /// and reads it again in `flush`. The caller must keep every pushed path valid
 /// until `flush` returns.
 pub fn push(self: *This, io: std.Io, ent: Entry) !void {
-    switch (ent.value) {
+    try self.checkExtent(io, ent.value);
+    self.lock.lockUncancelable(io);
+    defer self.lock.unlock(io);
+    if (self.map.contains(ent.key)) return error.DuplicateKey;
+    try self.map.put(ent.key, ent.value);
+}
+
+/// put buffers an entry like push, but replaces any entry already buffered
+/// under the same key instead of failing: the last put wins. Extent data must
+/// already be posted to the store.
+///
+/// The entry's path is **borrowed**; see `push`.
+pub fn put(self: *This, io: std.Io, ent: Entry) !void {
+    try self.checkExtent(io, ent.value);
+    self.lock.lockUncancelable(io);
+    defer self.lock.unlock(io);
+    try self.map.put(ent.key, ent.value);
+}
+
+/// checkExtent verifies that an extent entry's blob is already posted to the
+/// store, so flush can reference it.
+fn checkExtent(self: *This, io: std.Io, value: wantfs.Value) !void {
+    switch (value) {
         .extent => |ext| {
             const exists = try self.dst.existsUnit(io, ext.ref.cid);
             if (!exists) return error.ExtentRefIntegrity;
         },
         else => {},
     }
-
-    self.lock.lockUncancelable(io);
-    defer self.lock.unlock(io);
-    if (self.map.contains(ent.key)) return error.DuplicateKey;
-    try self.map.put(ent.key, ent.value);
 }
 
 /// putFile appends a regular file at `path`, posting `data` as extents. Posting

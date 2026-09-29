@@ -1,5 +1,5 @@
 const std = @import("std");
-const sys = @import("../sys/root.zig");
+const sys = @import("sys");
 const myc = @import("mycelium");
 
 /// Outcome is the shared, race-free result of computing one Task: either the

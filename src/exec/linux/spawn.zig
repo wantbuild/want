@@ -4,7 +4,7 @@ const config = @import("config.zig");
 
 const ContainerConfig = config.ContainerConfig;
 
-const shim_binary = @embedFile("../../embedded/want-shim");
+const shim_binary = @import("embedded").want_shim;
 
 pub const FDConfig = union(enum) {
     /// host is a host file descriptor number to place at this container slot.

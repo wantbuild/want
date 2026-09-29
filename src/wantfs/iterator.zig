@@ -34,6 +34,11 @@ cur_buf: PathBuf = undefined,
 cur_len: usize = 0,
 append_buf: PathBuf = undefined,
 prev_end_at: u64 = 0,
+// pending_value holds an entry decoded past the end of a skipPrefix but not
+// yet emitted: its path is cur_buf[0..cur_len] and its end_at is prev_end_at,
+// so next can return it without decoding it again (a decoded entry cannot be
+// un-decoded: its delta is relative to the entry before it, not to itself).
+pending_value: ?Value = null,
 
 /// cmp orders paths by ascending byte order, matching the wire format's
 /// strictly increasing path requirement.
@@ -91,6 +96,16 @@ pub fn deinit(self: *@This()) void {
 /// The returned Entry's path is decoded into the iterator's fixed buffer and
 /// remains valid only until the next call to `next` or `deinit`.
 pub fn next(self: *@This(), io: std.Io) !?Entry {
+    // An entry skipPrefix stopped on comes first, out of the buffer it was
+    // decoded into.
+    if (self.pending_value) |value| {
+        self.pending_value = null;
+        return Entry{
+            .key = .{ .path = self.cur_buf[0..self.cur_len], .end_at = self.prev_end_at },
+            .value = value,
+        };
+    }
+
     while (self.index < self.entries.len) {
         const m = self.entries[self.index];
         self.index += 1;
@@ -135,4 +150,19 @@ pub fn next(self: *@This(), io: std.Io) !?Entry {
     }
 
     return null;
+}
+
+/// skipPrefix advances the iterator past every entry whose path starts with
+/// `prefix`: the next entry `next` returns has a path without that prefix (or
+/// the iteration is complete). Matching is by bytes, not path components —
+/// pass "a/b/" to skip a directory's subtree — and an empty prefix skips
+/// everything. Entries are delta-encoded, so each skipped path is decoded on
+/// the way past; the first entry that does not match is kept for the next
+/// call to `next`.
+pub fn skipPrefix(self: *@This(), io: std.Io, prefix: []const u8) !void {
+    while (try self.next(io)) |ent| {
+        if (std.mem.startsWith(u8, ent.key.path, prefix)) continue;
+        self.pending_value = ent.value;
+        return;
+    }
 }

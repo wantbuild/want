@@ -25,6 +25,7 @@ pub const Source = build.Source;
 pub const WantFSSource = build.WantFSSource;
 pub const JSONSource = build.JSONSource;
 pub const Builder = build.Builder;
+pub const EvalSession = build.EvalSession;
 pub const Compilation = build.Builder.Compilation;
 pub const LocalCompilation = @import("compilation.zig").LocalCompilation;
 

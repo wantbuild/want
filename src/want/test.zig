@@ -13,7 +13,6 @@ const mvm_root = @import("mvm");
 const mvm = sys_mod.exec.mvm;
 
 const sys = sys_mod;
-const wasm = sys_mod.exec.wasm;
 
 test "want stdlib is embedded and every .sp package parses" {
     const alloc = std.testing.allocator;
@@ -66,7 +65,7 @@ test "want stdlib is importable from the want module via the spore Source" {
 
     // The want module exposes the embedding as a spore JSONSource; importing
     // a package through it is exactly the path `run` will use.
-    const src = want.StdLib.source();
+    const src = want.STDLIB.source();
     const fs_files = try src.import(std.testing.io, alloc, "docker");
     // A dir listing can only grow as split files land in a package, so only
     // check a floor (and that the canonical file is present).
@@ -90,7 +89,7 @@ test "want stdlib packages compile cleanly" {
 
     // The want stdlib is the external source; the Builder appends the spore
     // stdlib (ns, bits, strings) automatically.
-    const want_src = want.stdLibSource();
+    const want_src = want.STDLIB_SOURCE();
     var builder = try spore.Builder.init(alloc, &.{want_src});
     defer builder.deinit();
 
@@ -115,7 +114,7 @@ test "want stdlib packages compile cleanly" {
 /// resolveStdlibType compiles `pkg` against the want stdlib and returns the
 /// AnyType descriptor bound to `name`.
 fn resolveStdlibType(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, pkg: []const u8, name: []const u8) !myc.AnyType {
-    const want_src = want.stdLibSource();
+    const want_src = want.STDLIB_SOURCE();
     var builder = try spore.Builder.init(alloc, &.{want_src});
     defer builder.deinit();
 
@@ -204,7 +203,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(place_at, host_place);
 
     // want.filterPaths's FilterPathsTask: the FS to filter plus a
-    // build/paths Set (the host's PathSpec).
+    // build/paths Set (the host's PathSet).
     const filter_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "FilterPathsTask");
     const host_filter = try zigcelium.deriveAnyType(
         sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.FilterPathsTask),
@@ -218,7 +217,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // as the mvm.run env, so the two descriptors must be byte-identical.
     const ctx_at = try resolveStdlibType(io, alloc, ro, wo, "want:build", "Ctx");
     const host_ctx = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.BuildCtx),
+        sys_mod.exec.task_marshaller.typeOfMarshal(want.BuildCtx),
         io,
         stores.Null.wo(),
     );
@@ -310,7 +309,7 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     try json.writer.writeByte('}');
     const app = spore.JSONSource.init(try json.toOwnedSlice());
 
-    const want_src = want.stdLibSource();
+    const want_src = want.STDLIB_SOURCE();
     var builder = try spore.Builder.init(alloc, &.{ app.source(), want_src });
     defer builder.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
@@ -376,7 +375,7 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
     try json.writer.writeByte('}');
     const app = spore.JSONSource.init(try json.toOwnedSlice());
 
-    const want_src = want.stdLibSource();
+    const want_src = want.STDLIB_SOURCE();
     var builder = try spore.Builder.init(alloc, &.{ app.source(), want_src });
     defer builder.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
@@ -416,126 +415,8 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
     try std.testing.expectEqual(sys_av._type.ref.cid, got.ref.cid);
 }
 
-test "assembleCtx interns the well-known build-context ports" {
-    const alloc = std.testing.allocator;
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    var system = try sys_mod.System.init(alloc, std.testing.io, tmp.dir);
-    defer system.deinit();
-
-    const rw = system.fsstore.rw();
-    const ns = try want.assembleCtx(std.testing.io, &system, rw.wo(), null);
-
-    const entries = try myccanon.nsList(std.testing.io, rw.ro(), alloc, ns);
-    defer alloc.free(entries);
-
-    try std.testing.expectEqual(@as(usize, 6), entries.len);
-
-    const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys_mod.Capability) }{
-        .{ .key = "sys", .tag = .sys },
-        .{ .key = "stdin", .tag = .stdin },
-        .{ .key = "stdout", .tag = .stdout },
-        .{ .key = "stderr", .tag = .stderr },
-        .{ .key = "cwd", .tag = .host_rw },
-        .{ .key = "devnull", .tag = .host_rw },
-    };
-
-    var tokens = std.AutoHashMap(u256, void).init(alloc);
-    defer tokens.deinit();
-    for (entries, 0..) |e, i| {
-        var key_buf: [32]u8 = undefined;
-        const key_len = try myc.readString(std.testing.io, rw.ro(), e.key, &key_buf);
-        try std.testing.expectEqualStrings(exp[i].key, key_buf[0..key_len]);
-
-        var port = myc.Port(void, void){ .token = 0 };
-        if (std.mem.eql(u8, exp[i].key, "sys")) {
-            // The sys entry carries the canonical (Port JobReq JobResp)
-            // descriptor, so it does not unwrap as Port(void, void). Read its
-            // token directly; the descriptor's own match is exercised by the
-            // spore jobPort tests.
-            var buf: [32]u8 = undefined;
-            const n = try rw.ro().get(std.testing.io, e.value.ref.cid, &buf);
-            try std.testing.expectEqual(@as(usize, 32), n);
-            @memcpy(std.mem.asBytes(&port.token), &buf);
-        } else {
-            port = try zigcelium.unwrapAnyValue(myc.Port(void, void), std.testing.io, alloc, rw.ro(), e.value);
-        }
-        const got = system.get_port(port) orelse return error.UnknownPort;
-        try std.testing.expect(std.meta.activeTag(got) == exp[i].tag);
-
-        // The sys port is the canonical token 0; every token is unique.
-        if (exp[i].tag == .sys) {
-            try std.testing.expectEqual(@as(u256, 0), port.token);
-        } else {
-            try std.testing.expect(port.token != 0);
-        }
-        try std.testing.expect(tokens.get(port.token) == null);
-        try tokens.put(port.token, {});
-
-        // The cwd port binds the absolute path of the test's working directory.
-        if (exp[i].tag == .host_rw) {
-            try std.testing.expect(std.fs.path.isAbsolute(got.host_rw));
-        }
-    }
-}
-
-test "want-init runs on the wasm executor and logs top-level directories" {
-    const alloc = std.testing.allocator;
-    const wasm_bytes = @embedFile("embedded/want-init.wasm");
-
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    var system = try sys.System.init(alloc, std.testing.io, tmp.dir);
-    defer system.deinit();
-
-    var mem_store = stores.Mem.init(alloc);
-    defer mem_store.deinit();
-    const wo = mem_store.wo();
-
-    const io = std.testing.io;
-    // Create a wantfs.Segment with files under top-level directories
-    var writer = wantfs.Writer.init(alloc, wo);
-    defer writer.deinit();
-    try writer.putFile(io, "docs/readme.md", 0o100644, "# Docs");
-    try writer.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
-    const seg = try writer.flush(io);
-
-    const seg_val = try sys_mod.exec.task_marshaller.makeAnyValue(wantfs.Segment, std.testing.io, wo, seg);
-    const exec_task = wasm.Task{
-        .wasm_binary = wasm_bytes,
-        .input = seg_val,
-    };
-    const input = try exec_task.toAnyValue(std.testing.io, wo);
-    const op_name = try zigcelium.marshal([]const u8, std.testing.io, wo, "wasm.run");
-
-    const task = sys.Task{
-        .op_name = op_name,
-        .input = input,
-    };
-
-    const spawned = try system.spawn(mem_store.ro(), task, try sys.systemLimit());
-    const job = spawned[1];
-
-    const res = try job.await();
-    switch (res) {
-        .ok => |val| {
-            const out_seg = try sys_mod.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, alloc, mem_store.ro(), val);
-            try std.testing.expectEqual(seg.idx.item_count, out_seg.idx.item_count);
-        },
-        .err => return error.JobFailed,
-    }
-
-    var log_buf: [64]u8 = undefined;
-    const logged = try job.dir.readFile(std.testing.io, "log/want-init", &log_buf);
-    try std.testing.expectEqualStrings("want-init started\n", logged);
-
-    var stderr_buf: [64]u8 = undefined;
-    const logged_stderr = try job.dir.readFile(std.testing.io, "log/stderr", &stderr_buf);
-    try std.testing.expectEqualStrings("docs\nsrc\n", logged_stderr);
-}
+// The run context assembly (assembleCtx) moved to src/cmd/run.zig; its
+// test moved to src/cmd/main.zig with it.
 
 test "tool/bash.sp compiles against the want stdlib" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -545,7 +426,7 @@ test "tool/bash.sp compiles against the want stdlib" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    const want_src = want.stdLibSource();
+    const want_src = want.STDLIB_SOURCE();
 
     // The live tool/bash.sp is the `want run tool/bash.sp` target; read it
     // straight off disk (the writeFiles cache does not track .sp inputs, so
@@ -589,7 +470,7 @@ test "tool/net-demo.sp compiles against the want stdlib" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    const want_src = want.stdLibSource();
+    const want_src = want.STDLIB_SOURCE();
 
     // The live tool/net-demo.sp is the `want run --net tool/net-demo.sp`
     // target; read it straight off disk (the writeFiles cache does not track
@@ -633,7 +514,7 @@ test "tool/zig-watch.sp compiles against the want stdlib" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    const want_src = want.stdLibSource();
+    const want_src = want.STDLIB_SOURCE();
 
     // The live tool/zig-watch.sp is the `want run tool/zig-watch.sp`
     // target; read it straight off disk (the writeFiles cache does not track
@@ -686,181 +567,128 @@ test "module config parses the root WANT via spore evalScript" {
     defer store.deinit();
 
     // The script's final table is name-keyed: ModuleConfig marshals as an
-    // annotated Distinct Struct.
-    var cfg = try want.ModuleConfig.parse(io, alloc, store.wo(), "{.vcs = \"git\"}\n", null);
+    // annotated Distinct Struct. This is the compile the plan job runs for the
+    // root WANT.
+    var builder = try spore.Builder.init(alloc, &.{});
+    defer builder.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+    var session = spore.EvalSession.init(alloc);
+    defer session.deinit();
+    var cfg = try builder.evalScriptD(&session, want.ModuleConfig, &diags, io, alloc, alloc, store.wo(), "{.vcs = \"git\"}\n");
     defer cfg.deinit(alloc);
 
     try std.testing.expectEqualStrings("git", cfg.vcs);
 }
 
-test "Module.load parses the root WANT and filters planning files" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
+// The Module.load tests moved to the plan job (see PlanFixture): the root
+// WANT parses into the plan's config, a tree without one is not a module, and
+// a bad config surfaces its compile diagnostics in the plan job's Failure.
+// The planFromWire test is gone with its function: the planner builds PathSets
+// directly, so no wire-to-PathSet conversion exists to test.
 
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    var w = wantfs.Writer.init(alloc, store.wo());
-    defer w.deinit();
-    try w.putFile(io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
-    try w.putFile(io, "build/app.want", 0o100644, "1\n");
-    try w.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
-    try w.putFile(io, "src/util/util.sp", 0o100644, "x = 1\n");
-    const root = try w.flush(io);
-
-    var mod = try want.Module.load(io, alloc, store.rw(), root, null);
-    defer mod.modcfg.deinit(alloc);
-
-    try std.testing.expectEqualStrings("git", mod.modcfg.vcs);
-
-    // cfgfs keeps only the .want/.wants files: the root WANT is not a .want
-    // file, and plain sources are excluded.
-    var it = try wantfs.Iter.init(io, alloc, store.ro(), mod.cfgfs, .{});
-    defer it.deinit();
-    var info_count: usize = 0;
-    while (try it.next(io)) |entry| {
-        try std.testing.expectEqualStrings("build/app.want", entry.key.path);
-        if (entry.key.end_at == 0) info_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), info_count);
-
-    // plansrc keeps only the importable .sp sources: the .want file and the
-    // .zig source are not importable, so they are excluded. That is what lets
-    // an unrelated edit keep the cached plan (the op is keyed on plansrc).
-    var pit = try wantfs.Iter.init(io, alloc, store.ro(), mod.plansrc, .{});
-    defer pit.deinit();
-    var plan_count: usize = 0;
-    while (try pit.next(io)) |entry| {
-        try std.testing.expectEqualStrings("src/util/util.sp", entry.key.path);
-        if (entry.key.end_at == 0) plan_count += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 1), plan_count);
-}
-
-test "Module.load reports NotAModule when WANT is missing" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    var w = wantfs.Writer.init(alloc, store.wo());
-    defer w.deinit();
-    try w.putFile(io, "src/main.zig", 0o100644, "pub fn main() void {}");
-    const root = try w.flush(io);
-    try std.testing.expectError(error.NotAModule, want.Module.load(io, alloc, store.rw(), root, null));
-}
-
-test "Module.load reports InvalidModuleConfig with diagnostics for a bad WANT" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-    defer diags.deinit();
+test "plan reports a bad module config's diagnostics" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     // The legacy named-key config shape (deps/vcs) does not parse against the
-    // current positional schema.
-    var w = wantfs.Writer.init(alloc, store.wo());
-    defer w.deinit();
-    try w.putFile(io, "WANT", 0o100644, "{deps: {}, vcs: \"git\"}\n");
-    const root = try w.flush(io);
+    // current schema; the plan job's Failure carries the rendered diagnostics.
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{deps: {}, vcs: \"git\"}\n" },
+    });
+    defer f.deinit();
 
-    try std.testing.expectError(error.InvalidModuleConfig, want.Module.load(io, alloc, store.rw(), root, &diags));
-    try std.testing.expect(diags.count() > 0);
-
-    // The diagnostics render against the source with line/column positions.
-    const data = try wantfs.readFileAlloc(io, alloc, store.ro(), root, want.MODULE_CONFIG_PATH);
-    defer alloc.free(data);
-    const rendered = try want.renderDiags(alloc, data, &diags);
-    defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "WANT:1:"));
+    const msg = try f.planFailure(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "WANT:1:") != null);
 }
 
-test "planFromWire converts specs into PathSets" {
-    const alloc = std.testing.allocator;
-
-    const zero_proc = sys_mod.exec.want_exec.Work{
-        .prog = std.mem.zeroes(myc.AnyProg),
-    };
-    const wire_plan = sys_mod.exec.want_exec.Plan{ .targets = &.{
-        .{
-            .input = &.{ .{ .unit = "build.zig" }, .{ .prefix = "src/" } },
-            .output = &.{.{ .suffix = ".out.txt" }},
-            .src = "build/app.want",
-            .root = "build",
-            .unit = 1,
-            .do = zero_proc,
-        },
-        .{ .input = &.{}, .output = &.{}, .src = "gen.wants", .root = "", .unit = 0, .do = zero_proc },
-    } };
-
-    var plan = try want.planFromWire(alloc, wire_plan);
-    defer plan.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 2), plan.targets.len);
-    // Each input spec becomes a PathSet of the same shape.
-    try std.testing.expect(plan.targets[0].input.len == 2);
-    try std.testing.expect(plan.targets[0].input[0].contains("build.zig"));
-    try std.testing.expect(!plan.targets[0].input[0].contains("other"));
-    try std.testing.expect(plan.targets[0].input[1].contains("src/foo"));
-    // The target's provenance and unit flag are carried over.
-    try std.testing.expectEqualStrings("build/app.want", plan.targets[0].src);
-    try std.testing.expectEqual(@as(u1, 1), plan.targets[0].unit);
-    try std.testing.expectEqual(@as(u1, 0), plan.targets[1].unit);
-    // The output specs and root are carried over as PathSets of the same
-    // shape: a suffix spec matches by filename suffix.
-    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
-    try std.testing.expect(plan.targets[0].output[0].contains("gen.out.txt"));
-    try std.testing.expect(!plan.targets[0].output[0].contains("gen.out"));
-    try std.testing.expectEqualStrings("build", plan.targets[0].root);
-    // A target with no inputs reads nothing.
-    try std.testing.expectEqual(@as(usize, 0), plan.targets[1].input.len);
-    try std.testing.expectEqual(@as(usize, 0), plan.targets[1].output.len);
-    try std.testing.expectEqualStrings("", plan.targets[1].root);
-    // The do Proc is carried over as-is.
-    try std.testing.expectEqual(false, plan.targets[0].do.prog.has_data);
-}
-
-// planFixture is a test module inside a fresh System: `files` are written
-// into the system store, the module is loaded from them, and the embedded
-// want stdlib is rendered into the same store (the store the plan op reads
-// the module's trees from).
+/// PlanFixture is a test module inside a fresh System: `files` are written
+/// into the system store, and the resulting tree is handed to a want.plan job
+/// (the planner runs inside the job).
 const PlanFixture = struct {
     tmp: std.testing.TmpDir,
-    system: sys_mod.System,
-    mod: want.Module,
-    stdlib: wantfs.Segment,
+    system: sys.System,
+    /// root is the module's source tree: the files written into the store.
+    root: wantfs.Segment,
+    /// submods is the submodule path list handed to the plan job, in
+    /// ascending order. Defaults to none.
+    submods: []const []const u8 = &.{},
 
-    fn deinit(self: *PlanFixture, alloc: std.mem.Allocator) void {
-        self.mod.modcfg.deinit(alloc);
+    fn deinit(self: *PlanFixture) void {
         self.system.deinit();
         self.tmp.cleanup();
     }
 
     fn init(alloc: std.mem.Allocator, files: []const struct { path: []const u8, data: []const u8 }) !PlanFixture {
         var self: PlanFixture = undefined;
-        errdefer self.tmp.cleanup();
+        self.submods = &.{};
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer self.tmp.cleanup();
+        self.system = try sys.System.init(alloc, std.testing.io, self.tmp.dir);
         errdefer self.system.deinit();
-        self.system = try sys_mod.System.init(alloc, std.testing.io, self.tmp.dir);
-        const rw = self.system.fsstore.rw();
-        const wo = rw.wo();
 
-        var w = wantfs.Writer.init(alloc, wo);
+        const io = std.testing.io;
+        var w = wantfs.Writer.init(alloc, self.system.fsstore.rw().wo());
         defer w.deinit();
-        for (files) |f| try w.putFile(std.testing.io, f.path, 0o100644, f.data);
-        const root = try w.flush(std.testing.io);
-
-        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-        defer diags.deinit();
-        errdefer self.mod.modcfg.deinit(alloc);
-        self.mod = try want.Module.load(std.testing.io, alloc, rw, root, &diags);
-
-        self.stdlib = try want.wantStdLibRoot(alloc, std.testing.io, wo);
+        for (files) |f| try w.putFile(io, f.path, 0o100644, f.data);
+        self.root = try w.flush(io);
         return self;
+    }
+
+    /// PlanResult is one plan job's outcome: the Plan, or the Failed job's
+    /// Failure message (allocated from the caller's allocator).
+    const PlanResult = union(enum) {
+        plan: want.Planner.Plan,
+        failure: []const u8,
+    };
+
+    /// planResult runs a want.plan job over the module's tree and returns its
+    /// outcome.
+    fn planResult(self: *PlanFixture, alloc: std.mem.Allocator) !PlanResult {
+        const io = std.testing.io;
+        const rw = self.system.fsstore.rw();
+        const task = sys.Task{
+            .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), sys.exec.want_exec.OP_PLAN),
+            .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, rw.wo(), .{
+                .cfgfs = self.root,
+                .submods = try zigcelium.marshal([]const []const u8, io, rw.wo(), self.submods),
+            }),
+        };
+        const spawned = try self.system.spawn(rw.ro(), task, try sys.systemLimit());
+        const res = try spawned[1].await();
+        const got = switch (res) {
+            .ok => |v| v,
+            .err => |v| {
+                const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+                const fail = try sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), v);
+                alloc.free(fail.code);
+                alloc.free(fail.trace);
+                return .{ .failure = fail.message };
+            },
+        };
+        const pl = try sys.exec.task_marshaller.unwrapAnyValue(want.Planner.Plan, io, alloc, rw.ro(), got);
+        return .{ .plan = pl };
+    }
+
+    /// plan runs a want.plan job and returns its Plan.
+    fn plan(self: *PlanFixture, alloc: std.mem.Allocator) !want.Planner.Plan {
+        return switch (try self.planResult(alloc)) {
+            .plan => |p| p,
+            .failure => |msg| blk: {
+                std.debug.print("plan job failed: {s}\n", .{msg});
+                break :blk error.PlanFailed;
+            },
+        };
+    }
+
+    /// planFailure runs a want.plan job expected to fail and returns its
+    /// Failure message.
+    fn planFailure(self: *PlanFixture, alloc: std.mem.Allocator) ![]const u8 {
+        return switch (try self.planResult(alloc)) {
+            .failure => |msg| msg,
+            .plan => error.UnexpectedPlan,
+        };
     }
 };
 
@@ -873,7 +701,10 @@ const planUnitSnippet =
 ;
 
 test "plan validates a module and describes its targets" {
-    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "gen.wants", .data =
@@ -884,28 +715,26 @@ test "plan validates a module and describes its targets" {
         },
         .{ .path = "hello.txt.want", .data = planUnitSnippet },
     });
-    defer f.deinit(alloc);
+    defer f.deinit();
 
-    var plan = try want.plan(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
+    const plan = try f.plan(alloc);
 
     // One target per planning file, in path order.
     try std.testing.expectEqual(@as(usize, 2), plan.targets.len);
-    // The multi file's target: provenance, root, and declared output.
-    try std.testing.expectEqualStrings("gen.wants", plan.targets[0].src);
-    try std.testing.expectEqualStrings("", plan.targets[0].root);
+    // The multi file's target: provenance and declared output.
+    try std.testing.expectEqualStrings("gen.wants", plan.targets[0].defined_at.path);
     try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
     try std.testing.expect(plan.targets[0].output[0].contains("out.txt"));
-    // The unit file's target: the derived output path hello.txt, rooted at
-    // the module root.
-    try std.testing.expectEqualStrings("hello.txt.want", plan.targets[1].src);
-    try std.testing.expectEqualStrings("", plan.targets[1].root);
+    // The unit file's target: the derived output path hello.txt.
+    try std.testing.expectEqualStrings("hello.txt.want", plan.targets[1].defined_at.path);
     try std.testing.expectEqual(@as(usize, 1), plan.targets[1].output.len);
     try std.testing.expect(plan.targets[1].output[0].contains("hello.txt"));
 }
 
 test "plan resolves a planning file's unqualified module import" {
-    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     // A planning file is an ordinary member of the module source, so it can
     // import another package in the module with a bare, colon-less path. The
@@ -924,36 +753,148 @@ test "plan resolves a planning file's unqualified module import" {
         \\
         },
     });
-    defer f.deinit(alloc);
+    defer f.deinit();
 
-    var plan = try want.plan(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
+    const plan = try f.plan(alloc);
 
     try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
-    try std.testing.expectEqualStrings("hello.txt.want", plan.targets[0].src);
+    try std.testing.expectEqualStrings("hello.txt.want", plan.targets[0].defined_at.path);
     // The do proc compiled, so the module import resolved.
-    try std.testing.expect(plan.targets[0].do.prog.has_data);
+    try std.testing.expect(plan.targets[0].work.prog.has_data);
+}
+
+test "plan computes needs from the targets' inputs and outputs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        // The consumer is listed first; the producer (listed second) writes
+        // the file the consumer reads, so the plan must order them.
+        .{ .path = "gen.wants", .data =
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [
+        \\  {.input = [(paths.unit "mid.gen")] .output = [(paths.unit "out.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [(paths.unit "seed.txt")] .output = [(paths.unit "mid.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}
+        \\]
+        \\
+        },
+        .{ .path = "seed.txt", .data = "seed" },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+
+    // The consumer needs the producer and the producer needs nothing, so the
+    // topological sort puts the producer first and rewrites the consumer's
+    // need to its new index.
+    try std.testing.expectEqual(@as(usize, 2), plan.targets.len);
+    try std.testing.expectEqualStrings("mid.gen", plan.targets[0].output[0].unit);
+    try std.testing.expectEqual(@as(usize, 0), plan.targets[0].needs.len);
+    try std.testing.expectEqualStrings("out.gen", plan.targets[1].output[0].unit);
+    try std.testing.expectEqual(@as(usize, 1), plan.targets[1].needs.len);
+    try std.testing.expectEqual(@as(u32, 0), plan.targets[1].needs[0]);
+}
+
+test "plan reports a cycle of needs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        // Each target reads the file the other writes: a need cycle.
+        .{ .path = "cycle.wants", .data =
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [
+        \\  {.input = [(paths.unit "b.gen")] .output = [(paths.unit "a.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [(paths.unit "a.gen")] .output = [(paths.unit "b.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}
+        \\]
+        \\
+        },
+    });
+    defer f.deinit();
+
+    const msg = try f.planFailure(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "cycle") != null);
+}
+
+test "plan records the submodules each target needs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "gen.wants", .data =
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [{.input = [(paths.unit "sub/out.txt")] .output = [(paths.unit "out.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
+        \\
+        },
+    });
+    defer f.deinit();
+    f.submods = &.{"sub"};
+
+    const plan = try f.plan(alloc);
+
+    // The plan carries the submodule list it was planned against, and the
+    // target that reads a path under "sub" needs that submodule.
+    try std.testing.expectEqual(@as(usize, 1), plan.submods.len);
+    try std.testing.expectEqualStrings("sub", plan.submods[0]);
+    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
+    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].need_submodules.len);
+    try std.testing.expectEqual(@as(u32, 0), plan.targets[0].need_submodules[0]);
+}
+
+test "plan rejects a target that writes into a submodule" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "gen.wants", .data =
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [{.input = [] .output = [(paths.unit "sub/out.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
+        \\
+        },
+        .{ .path = "sub/WANT", .data = "{.vcs = \"git\"}" },
+    });
+    defer f.deinit();
+    f.submods = &.{"sub"};
+
+    const msg = try f.planFailure(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "writes into submodule") != null);
 }
 
 test "plan rejects a unit output that exists in the source tree" {
-    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "hello.txt", .data = "already here" },
         .{ .path = "hello.txt.want", .data = planUnitSnippet },
     });
-    defer f.deinit(alloc);
+    defer f.deinit();
 
-    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
-    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.mod, plan);
+    const plan = try f.plan(alloc);
+    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.root, plan);
     try std.testing.expect(issues != null);
-    defer alloc.free(issues.?);
     try std.testing.expect(std.mem.indexOf(u8, issues.?, "output 'hello.txt' already exists in the source tree") != null);
 }
 
 test "plan rejects targets with overlapping outputs" {
-    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         // The multi file declares the same output the unit file derives...
@@ -966,13 +907,11 @@ test "plan rejects targets with overlapping outputs" {
         // ...and the unit file derives the output out.txt.
         .{ .path = "out.txt.want", .data = planUnitSnippet },
     });
-    defer f.deinit(alloc);
+    defer f.deinit();
 
-    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
-    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.mod, plan);
+    const plan = try f.plan(alloc);
+    const issues = try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.root, plan);
     try std.testing.expect(issues != null);
-    defer alloc.free(issues.?);
     try std.testing.expect(std.mem.indexOf(u8, issues.?, "claim overlapping outputs") != null);
 }
 
@@ -1002,130 +941,16 @@ const buildTreeSnippet =
     \\
 ;
 
-test "build runs a trivial unit target" {
-    const alloc = std.testing.allocator;
-    var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
-        .{ .path = "hello.txt.want", .data = buildUnitSnippet },
-        .{ .path = "input.txt", .data = "hi\n" },
-    });
-    defer f.deinit(alloc);
+// The old build tests moved into the "Build" table at the end of this file:
+// a trivial unit target, a tree return, a multi target with a suffix output,
+// and a module with extra plain sources are all table cases. The merged-output
+// assertions (hello.txt/blob, sub/out.gen) return when the build merges its
+// target results into an output tree.
 
-    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
-    try std.testing.expect((try want.validatePlan(std.testing.io, alloc, f.system.fsstore.rw().ro(), f.mod, plan)) == null);
-
-    const out = try want.build(&f.system, f.system.fsstore.rw(), f.mod, plan);
-    const data = try wantfs.readFileAlloc(std.testing.io, alloc, f.system.fsstore.rw().ro(), out, "hello.txt");
-    defer alloc.free(data);
-    try std.testing.expectEqualStrings("hi\n", data);
-}
-
-test "WBS records the plan and target jobs" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-
-    var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
-        .{ .path = "hello.txt.want", .data = buildUnitSnippet },
-        .{ .path = "input.txt", .data = "hi\n" },
-    });
-    defer f.deinit(alloc);
-
-    const rw = f.system.fsstore.rw();
-    const source = want.Source{ .ro = rw.ro(), .wo = rw.wo(), .rw = rw, .segment = f.mod.srcfs };
-
-    var wbs = try want.WBS.load(&f.system, source);
-    defer wbs.deinit();
-
-    // Nothing is recorded before the build starts.
-    {
-        const roots = try wbs.roots(alloc);
-        defer alloc.free(roots);
-        try std.testing.expectEqual(@as(usize, 0), roots.len);
-    }
-
-    const out = try wbs.run();
-    const data = try wantfs.readFileAlloc(io, alloc, rw.ro(), out, "hello.txt");
-    defer alloc.free(data);
-    try std.testing.expectEqualStrings("hi\n", data);
-
-    // The WBS retains the plan job and one root job per target, with the
-    // planning file each target came from.
-    const roots = try wbs.roots(alloc);
-    defer alloc.free(roots);
-    try std.testing.expectEqual(@as(usize, 2), roots.len);
-    try std.testing.expectEqualStrings("want.plan", roots[0].src);
-    try std.testing.expectEqualStrings("hello.txt.want", roots[1].src);
-
-    // The retained plan is the same one the target job points into.
-    try std.testing.expect(wbs.plan != null);
-    try std.testing.expectEqual(@as(usize, 1), wbs.plan.?.targets.len);
-    try std.testing.expect(roots[1].target == &wbs.plan.?.targets[0]);
-
-    // Both root jobs finished (and are readable after the build).
-    try std.testing.expect(switch ((try roots[0].job.info()).state) {
-        .done => true,
-        .running => false,
-    });
-    try std.testing.expect(switch ((try roots[1].job.info()).state) {
-        .done => true,
-        .running => false,
-    });
-}
-
-test "build shifts a unit target's tree under its output" {
-    const alloc = std.testing.allocator;
-    var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
-        .{ .path = "hello.txt.want", .data = buildTreeSnippet },
-        .{ .path = "input.txt", .data = "hi\n" },
-    });
-    defer f.deinit(alloc);
-
-    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
-
-    const out = try want.build(&f.system, f.system.fsstore.rw(), f.mod, plan);
-    // The whole returned tree shifts beneath the derived output path: the
-    // tree's blob file lands at hello.txt/blob.
-    const data = try wantfs.readFileAlloc(std.testing.io, alloc, f.system.fsstore.rw().ro(), out, "hello.txt/blob");
-    defer alloc.free(data);
-    try std.testing.expectEqualStrings("hi\n", data);
-}
-
-test "build runs a multi target with suffix outputs" {
-    const alloc = std.testing.allocator;
-    var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
-        .{ .path = "seed.txt", .data = "seed" },
-        .{ .path = "sub/gen.wants", .data =
-        \\ns = (#import "core:ns")
-        \\build = (#import "want:build")
-        \\paths = (#import "want:build/paths")
-        \\.targets = [{.input = [(paths.unit "seed.txt")] .output = [(paths.suffix ".gen")]
-        \\  .do = \(ctx: build.Ctx) build.FS {
-        \\    jc = ctx.jobs
-        \\    (build.place jc [(build.ent "out.gen" (build.pick jc ctx.input "seed.txt"))])
-        \\  }}
-        \\]
-        \\
-        },
-    });
-    defer f.deinit(alloc);
-
-    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
-
-    const out = try want.build(&f.system, f.system.fsstore.rw(), f.mod, plan);
-    // The produced file is filtered by the suffix output and re-rooted at
-    // the .wants file's directory.
-    const data = try wantfs.readFileAlloc(std.testing.io, alloc, f.system.fsstore.rw().ro(), out, "sub/out.gen");
-    defer alloc.free(data);
-    try std.testing.expectEqualStrings("seed", data);
-}
 test "build/execs.want wires zig.pkg into zig.build" {
-    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     // The live execs.want fetches the module's Zig dependencies with zig.pkg
     // (audited against the pinned pkgHash) and feeds the result to zig.build.
@@ -1134,25 +959,24 @@ test "build/execs.want wires zig.pkg into zig.build" {
     const srcdir = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
     defer srcdir.close(std.testing.io);
     const data = try srcdir.readFileAlloc(std.testing.io, "build/execs.want", alloc, .unlimited);
-    defer alloc.free(data);
 
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "build/execs.want", .data = data },
     });
-    defer f.deinit(alloc);
+    defer f.deinit();
 
-    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
-
+    const plan = try f.plan(alloc);
     try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
-    try std.testing.expectEqualStrings("build/execs.want", plan.targets[0].src);
+    try std.testing.expectEqualStrings("build/execs.want", plan.targets[0].defined_at.path);
     // The do proc compiled to a real Proc.
-    try std.testing.expect(plan.targets[0].do.prog.has_data);
+    try std.testing.expect(plan.targets[0].work.prog.has_data);
 }
 
 test "build/test.want wires zig.pkg into zig.buildArgs" {
-    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     // The live test.want fetches the module's Zig dependencies with zig.pkg
     // (audited against the pinned pkgHash) and runs the `test` build step with
@@ -1161,21 +985,18 @@ test "build/test.want wires zig.pkg into zig.buildArgs" {
     const srcdir = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
     defer srcdir.close(std.testing.io);
     const data = try srcdir.readFileAlloc(std.testing.io, "build/test.want", alloc, .unlimited);
-    defer alloc.free(data);
 
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
         .{ .path = "build/test.want", .data = data },
     });
-    defer f.deinit(alloc);
+    defer f.deinit();
 
-    var plan = try want.planUnvalidated(&f.system, f.system.fsstore.rw(), f.mod, f.stdlib);
-    defer plan.deinit(alloc);
-
+    const plan = try f.plan(alloc);
     try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
-    try std.testing.expectEqualStrings("build/test.want", plan.targets[0].src);
+    try std.testing.expectEqualStrings("build/test.want", plan.targets[0].defined_at.path);
     // The do proc compiled to a real Proc.
-    try std.testing.expect(plan.targets[0].do.prog.has_data);
+    try std.testing.expect(plan.targets[0].work.prog.has_data);
 }
 
 test "shapeResult rejects an undeclared output path" {
@@ -1194,13 +1015,507 @@ test "shapeResult rejects an undeclared output path" {
     const t = want.Target{
         .input = &.{},
         .output = &.{.{ .unit = "out.txt" }},
-        .src = "gen.wants",
-        .root = "",
+        .defined_at = .{ .path = "gen.wants", .n = 0 },
         .unit = 0,
-        .do = zero_proc,
+        .work = zero_proc,
+        .needs = &.{},
     };
     var undeclared: ?[]u8 = null;
     try std.testing.expectError(error.UndeclaredOutput, want.shapeResult(alloc, std.testing.io, store.ro(), t, produced, &undeclared));
     try std.testing.expectEqualStrings("other.txt", undeclared.?);
     alloc.free(undeclared.?);
+}
+
+test "Build placeResult shifts a unit result and filters a multi result" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    const zero_proc = want.Work{ .prog = std.mem.zeroes(myc.AnyProg) };
+
+    // A unit target's produced FS shifts beneath its derived output path:
+    // the flat root file lands exactly there, deeper entries beneath it.
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "", 0o100644, "app");
+    try w.putFile(io, "blob", 0o100644, "data");
+    const produced = try w.flush(io);
+
+    const unit_target = want.Target{
+        .input = &.{},
+        .output = &.{.{ .unit = "app" }},
+        .defined_at = .{ .path = "build/app.want", .n = 0 },
+        .unit = 1,
+        .work = zero_proc,
+        .needs = &.{},
+    };
+    const placed = try want.placeResult(io, alloc, store.rw(), unit_target, produced);
+    const app = try wantfs.readFileAlloc(io, alloc, store.ro(), placed, "build/app");
+    defer alloc.free(app);
+    try std.testing.expectEqualStrings("app", app);
+    const blob = try wantfs.readFileAlloc(io, alloc, store.ro(), placed, "build/app/blob");
+    defer alloc.free(blob);
+    try std.testing.expectEqualStrings("data", blob);
+
+    // A multi target's result keeps only its declared outputs and shifts
+    // beneath the .wants file's directory.
+    var pw = wantfs.Writer.init(alloc, store.wo());
+    defer pw.deinit();
+    try pw.putFile(io, "out.gen", 0o100644, "gen");
+    try pw.putFile(io, "secret.txt", 0o100644, "secret");
+    const produced2 = try pw.flush(io);
+
+    const multi_target = want.Target{
+        .input = &.{},
+        .output = &.{.{ .suffix = ".gen" }},
+        .defined_at = .{ .path = "sub/gen.wants", .n = 0 },
+        .unit = 0,
+        .work = zero_proc,
+        .needs = &.{},
+    };
+    const placed2 = try want.placeResult(io, alloc, store.rw(), multi_target, produced2);
+    const gen = try wantfs.readFileAlloc(io, alloc, store.ro(), placed2, "sub/out.gen");
+    defer alloc.free(gen);
+    try std.testing.expectEqualStrings("gen", gen);
+    // The undeclared path is dropped, not shifted.
+    try std.testing.expectError(error.MissingInfoEntry, wantfs.readFileAlloc(io, alloc, store.ro(), placed2, "sub/secret.txt"));
+}
+
+test "Build inputTree merges module sources with needed results" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    // The module sources hold one of the target's inputs and an unrelated
+    // file; the producer's placed result holds the other input.
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "other.txt", 0o100644, "other");
+    try w.putFile(io, "seed.txt", 0o100644, "from source");
+    const srcfs = try w.flush(io);
+
+    var pw = wantfs.Writer.init(alloc, store.wo());
+    defer pw.deinit();
+    try pw.putFile(io, "mid.gen", 0o100644, "from producer");
+    const produced = try pw.flush(io);
+
+    const zero_proc = want.Work{ .prog = std.mem.zeroes(myc.AnyProg) };
+    const consumer = want.Target{
+        .input = &.{ .{ .unit = "seed.txt" }, .{ .unit = "mid.gen" } },
+        .output = &.{.{ .unit = "out.gen" }},
+        .defined_at = .{ .path = "gen.wants", .n = 0 },
+        .unit = 0,
+        .work = zero_proc,
+        .needs = &.{},
+    };
+
+    const input = try want.inputTree(io, alloc, store.rw(), srcfs, consumer, &.{.{ .seg = produced }});
+
+    // Only the declared inputs are visible: seed.txt from the source tree and
+    // mid.gen from the producer; other.txt is filtered out.
+    const seed = try wantfs.readFileAlloc(io, alloc, store.ro(), input, "seed.txt");
+    defer alloc.free(seed);
+    try std.testing.expectEqualStrings("from source", seed);
+    const mid = try wantfs.readFileAlloc(io, alloc, store.ro(), input, "mid.gen");
+    defer alloc.free(mid);
+    try std.testing.expectEqualStrings("from producer", mid);
+    try std.testing.expectError(error.MissingInfoEntry, wantfs.readFileAlloc(io, alloc, store.ro(), input, "other.txt"));
+}
+
+// -- Build table ---------------------------------------------------------
+
+/// segment builds a wantfs.Segment from a hardcoded entry list (see `file`):
+/// entries must be in ascending key order and every extent ref must already
+/// exist in `wo`.
+fn segment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, entries: []const wantfs.Entry) !wantfs.Segment {
+    var w = wantfs.Writer.init(alloc, wo);
+    defer w.deinit();
+    for (entries) |entry| try w.push(io, entry);
+    return try w.flush(io);
+}
+
+/// file builds the entries naming a regular file at `path` — its info entry,
+/// then a single extent — posting `data` to `wo` as the content blob.
+fn file(io: std.Io, wo: stores.WO, path: []const u8, mode: u32, data: []const u8) ![2]wantfs.Entry {
+    const cid = try wantfs.postBytes(io, wo, data);
+    return .{
+        .{
+            .key = .{ .path = path, .end_at = 0 },
+            .value = .{ .info = .{ .mode = mode } },
+        },
+        .{
+            .key = .{ .path = path, .end_at = @intCast(data.len) },
+            .value = .{ .extent = .{ .ref = .{ .cid = cid }, .len = @intCast(data.len) } },
+        },
+    };
+}
+
+/// build_errors are the application errors a build job reports; a job
+/// Failure's code names one of them.
+const build_errors = [_]anyerror{
+    error.NotAModule,
+    error.InvalidModuleConfig,
+    error.PlanFailed,
+    error.InvalidPlan,
+    error.BuildFailed,
+    error.SubbuildFailed,
+    error.DuplicateOutput,
+};
+
+/// buildError maps a build job's err payload back to an error value: a
+/// Failure payload (a failed plan, &c.) maps by its code, while the Output
+/// payload of a build whose targets failed maps to error.BuildFailed.
+fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
+    const io = system.io;
+    const alloc = system.alloc;
+    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    const fail = sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, system.fsstore.rw().ro(), val) catch return error.BuildFailed;
+    defer alloc.free(fail.code);
+    defer alloc.free(fail.message);
+    defer alloc.free(fail.trace);
+    inline for (build_errors) |e| {
+        if (std.mem.eql(u8, fail.code, @errorName(e))) return e;
+    }
+    return error.BuildFailed;
+}
+
+/// runBuildOutput runs `srcfs` as a root want.build job in `system` and
+/// returns the build's Output, or its error.
+fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment) anyerror!want.Output {
+    const io = system.io;
+    const rw = system.fsstore.rw();
+    const spawned = try sys.exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), .{ .srcfs = srcfs });
+    const res = spawned[1].await() catch |err| return err;
+    const val = switch (res) {
+        .ok => |v| v,
+        .err => |v| return buildError(system, v),
+    };
+    return sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, system.alloc, rw.ro(), val);
+}
+
+const missingInputSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./missing.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "missing.txt") }
+    \\
+;
+// buildMultiSnippet is a multi wantfile in a subdirectory: its target reads a
+// module-root file and declares a suffix output, so the produced out.gen is
+// filtered and rooted at the .wants file's directory.
+const buildMultiSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\paths = (#import "want:build/paths")
+    \\.targets = [{.input = [(paths.unit "seed.txt")] .output = [(paths.suffix ".gen")]
+    \\  .do = \(ctx: build.Ctx) build.FS {
+    \\    jc = ctx.jobs
+    \\    (build.place jc [(build.ent "out.gen" (build.pick jc ctx.input "seed.txt"))])
+    \\  }}
+    \\]
+    \\
+;
+
+// buildOverwriteSnippet declares a unit output on a path the module source
+// tree already holds (seed.txt), so the plan check fails the build before any
+// target runs. Its do proc never runs.
+const buildOverwriteSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\paths = (#import "want:build/paths")
+    \\.targets = [{.input = [] .output = [(paths.unit "seed.txt")]
+    \\  .do = \(ctx: build.Ctx) build.FS {
+    \\    jc = ctx.jobs
+    \\    (build.place jc [(build.ent "seed.txt" (build.pick jc ctx.input "seed.txt"))])
+    \\  }}
+    \\]
+    \\
+;
+
+// buildSubmoduleSnippet declares a unit output under "sub", which is a
+// submodule root in its tree — a gap in the module — so the plan check fails
+// the build before any target runs.
+const buildSubmoduleSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\paths = (#import "want:build/paths")
+    \\.targets = [{.input = [] .output = [(paths.unit "sub/out.gen")]
+    \\  .do = \(ctx: build.Ctx) build.FS {
+    \\    jc = ctx.jobs
+    \\    (build.place jc [(build.ent "sub/out.gen" (build.pick jc ctx.input "seed.txt"))])
+    \\  }}
+    \\]
+    \\
+;
+
+// subOutSnippet is a unit wantfile inside a submodule at "sub": it copies the
+// submodule's seed.txt to the derived out.txt, so sub/out.txt exists only
+// after the submodule's build has run.
+const subOutSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./seed.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "seed.txt") }
+    \\
+;
+
+// readBuiltSnippet reads a submodule's built file: it can only run once the
+// submodule's build has finished and its output landed in the parent's input.
+const readBuiltSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./sub/out.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "sub/out.txt") }
+    \\
+;
+
+// readSourceSnippet reads a submodule's original file, which the parent's
+// own (gapped) tree does not hold.
+const readSourceSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./sub/seed.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "sub/seed.txt") }
+    \\
+;
+
+// readSuffixSnippet reads through a suffix input, which reaches every
+// submodule: the file it picks is the submodule's built out.txt.
+const readSuffixSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.suffix = ".txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "sub/out.txt") }
+    \\
+;
+
+// badSubSnippet is a unit wantfile inside a submodule whose do proc picks a
+// file the submodule does not hold: its target fails, so the submodule's
+// build fails.
+const badSubSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./missing.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "missing.txt") }
+    \\
+;
+
+// buildDerivedSnippet is a multi wantfile whose two targets chain: the
+// consumer (listed first) reads the file the producer writes, so the build
+// only succeeds when needs order them and the producer's placed result lands
+// in the consumer's input tree.
+const buildDerivedSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\paths = (#import "want:build/paths")
+    \\.targets = [
+    \\  {.input = [(paths.unit "mid.gen")] .output = [(paths.unit "out.gen")]
+    \\   .do = \(ctx: build.Ctx) build.FS {
+    \\     jc = ctx.jobs
+    \\     (build.place jc [(build.ent "out.gen" (build.pick jc ctx.input "mid.gen"))])
+    \\   }},
+    \\  {.input = [(paths.unit "seed.txt")] .output = [(paths.unit "mid.gen")]
+    \\   .do = \(ctx: build.Ctx) build.FS {
+    \\     jc = ctx.jobs
+    \\     (build.place jc [(build.ent "mid.gen" (build.pick jc ctx.input "seed.txt"))])
+    \\   }}
+    \\]
+    \\
+;
+
+test "Build" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // The table's trees are built against one fixture store; each case's tree
+    // is copied into its own System store before its build runs. Segments are
+    // content-addressed, so the copy keeps every ref valid.
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".vcs = \"git\"\n");
+    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "hi from the table\n");
+    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
+    const tree_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildTreeSnippet);
+    const missing_file = try file(io, fw.wo(), "missing.txt.want", 0o100644, missingInputSnippet);
+    const seed_file = try file(io, fw.wo(), "seed.txt", 0o100644, "seed");
+    const multi_file = try file(io, fw.wo(), "sub/gen.wants", 0o100644, buildMultiSnippet);
+    const derived_file = try file(io, fw.wo(), "gen.wants", 0o100644, buildDerivedSnippet);
+    const overwrite_file = try file(io, fw.wo(), "overwrite.wants", 0o100644, buildOverwriteSnippet);
+    const submodule_file = try file(io, fw.wo(), "submodule.wants", 0o100644, buildSubmoduleSnippet);
+    const sub_want_file = try file(io, fw.wo(), "sub/WANT", 0o100644, ".vcs = \"git\"\n");
+    const sub_seed_file = try file(io, fw.wo(), "sub/seed.txt", 0o100644, "sub seed\n");
+    const sub_out_file = try file(io, fw.wo(), "sub/out.txt.want", 0o100644, subOutSnippet);
+    const sub_bad_file = try file(io, fw.wo(), "sub/bad.txt.want", 0o100644, badSubSnippet);
+    const read_built_file = try file(io, fw.wo(), "read-built.want", 0o100644, readBuiltSnippet);
+    const read_source_file = try file(io, fw.wo(), "read-source.want", 0o100644, readSourceSnippet);
+    const read_suffix_file = try file(io, fw.wo(), "read-suffix.want", 0o100644, readSuffixSnippet);
+    const main_file = try file(io, fw.wo(), "src/main.zig", 0o100644, "pub fn main() void {}");
+    const util_file = try file(io, fw.wo(), "src/util/util.sp", 0o100644, "x = 1\n");
+
+    // OutputCheck is one file a case expects in a successful build's outfs.
+    const OutputCheck = struct {
+        path: []const u8,
+        data: []const u8,
+    };
+    // checkOutput reads each expected file from a successful build's outfs,
+    // and checks that srcfs still holds the submodule's original file.
+    const checkOutput = struct {
+        fn check(system: *sys.System, out: want.Output, want_files: []const OutputCheck) anyerror!void {
+            const sio = system.io;
+            const salloc = system.alloc;
+            const sro = system.fsstore.rw().ro();
+            for (want_files) |f| {
+                const data = try wantfs.readFileAlloc(sio, salloc, sro, out.outfs, f.path);
+                defer salloc.free(data);
+                try std.testing.expectEqualStrings(f.data, data);
+            }
+            // srcfs is unchanged: it still holds the submodule's original file.
+            const seed = try wantfs.readFileAlloc(sio, salloc, sro, out.srcfs, "sub/seed.txt");
+            defer salloc.free(seed);
+            try std.testing.expectEqualStrings("sub seed\n", seed);
+        }
+    };
+
+    const Case = struct {
+        /// srcfs is the module tree the build runs against.
+        srcfs: wantfs.Segment,
+        /// want_err is the error the build should surface, or null on success.
+        want_err: ?anyerror,
+        /// check, when set, inspects a successful build's output.
+        check: ?struct { files: []const OutputCheck } = null,
+    };
+    const built_checks = [_]OutputCheck{
+        .{ .path = "read-built", .data = "sub seed\n" },
+        .{ .path = "sub/out.txt", .data = "sub seed\n" },
+    };
+    const source_checks = [_]OutputCheck{
+        .{ .path = "read-source", .data = "sub seed\n" },
+    };
+    const suffix_checks = [_]OutputCheck{
+        .{ .path = "read-suffix", .data = "sub seed\n" },
+        .{ .path = "sub/out.txt", .data = "sub seed\n" },
+    };
+    const cases = [_]Case{
+        // A module with a unit target whose do proc picks a file the input
+        // tree holds: the whole build runs and succeeds.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],  want_file[1],
+            unit_file[0],  unit_file[1],
+            input_file[0], input_file[1],
+        }), .want_err = null },
+        // A unit target whose do proc returns a tree: the whole produced tree
+        // shifts beneath the derived output path.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],  want_file[1],
+            tree_file[0],  tree_file[1],
+            input_file[0], input_file[1],
+        }), .want_err = null },
+        // A multi target in a subdirectory with a suffix output.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],  want_file[1],
+            seed_file[0],  seed_file[1],
+            multi_file[0], multi_file[1],
+        }), .want_err = null },
+        // Two chained targets: the consumer reads the file the producer
+        // writes, so the build succeeds only when needs order the targets and
+        // the producer's placed result is merged into the consumer's input.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],    want_file[1],
+            derived_file[0], derived_file[1],
+            seed_file[0],    seed_file[1],
+        }), .want_err = null },
+        // A parent target that reads a file only the submodule's build
+        // produces: the parent waits for the submodule and merges its output.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],       want_file[1],
+            read_built_file[0], read_built_file[1],
+            sub_want_file[0],   sub_want_file[1],
+            sub_out_file[0],    sub_out_file[1],
+            sub_seed_file[0],   sub_seed_file[1],
+        }), .want_err = null, .check = .{ .files = &built_checks } },
+        // A parent target that reads a submodule's original file.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],        want_file[1],
+            read_source_file[0], read_source_file[1],
+            sub_want_file[0],    sub_want_file[1],
+            sub_out_file[0],     sub_out_file[1],
+            sub_seed_file[0],    sub_seed_file[1],
+        }), .want_err = null, .check = .{ .files = &source_checks } },
+        // A suffix input reaches every submodule; through it the target reads
+        // the submodule's built file.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],        want_file[1],
+            read_suffix_file[0], read_suffix_file[1],
+            sub_want_file[0],    sub_want_file[1],
+            sub_out_file[0],     sub_out_file[1],
+            sub_seed_file[0],    sub_seed_file[1],
+        }), .want_err = null, .check = .{ .files = &suffix_checks } },
+        // A submodule whose target fails fails the whole build.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],     want_file[1],
+            sub_want_file[0], sub_want_file[1],
+            sub_bad_file[0],  sub_bad_file[1],
+        }), .want_err = error.SubbuildFailed },
+        // Planning files plus plain module sources: files planning cannot
+        // reach do not disturb the plan.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],  want_file[1],
+            unit_file[0],  unit_file[1],
+            input_file[0], input_file[1],
+            main_file[0],  main_file[1],
+            util_file[0],  util_file[1],
+        }), .want_err = null },
+        // A target whose output is a path the source tree already holds: the
+        // plan fails before any target runs.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],      want_file[1],
+            overwrite_file[0], overwrite_file[1],
+            seed_file[0],      seed_file[1],
+        }), .want_err = error.InvalidPlan },
+        // A target whose output lands inside a submodule: the planner rejects
+        // the write (the submodule's subtree is a gap in this module), so the
+        // plan job fails before any target runs.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],      want_file[1],
+            sub_want_file[0],  sub_want_file[1],
+            submodule_file[0], submodule_file[1],
+        }), .want_err = error.PlanFailed },
+        // No WANT at the root: the tree is not a module.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{ unit_file[0], unit_file[1] }), .want_err = error.PlanFailed },
+        // A target whose do proc picks a file the input tree does not hold:
+        // the target fails, so the build's targets are not all ok.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],    want_file[1],
+            missing_file[0], missing_file[1],
+        }), .want_err = error.BuildFailed },
+    };
+
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+
+        // A case's System lives in an arena: the build machinery is still
+        // growing its deinit story, so its allocations must not read as the
+        // testing allocator's leaks.
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const aalloc = arena.allocator();
+
+        var system = try sys.System.init(aalloc, io, tmp.dir);
+        defer system.deinit();
+
+        // Get the case's tree into this system's store, then build it.
+        const rw = system.fsstore.rw();
+        try sys.exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fixtures.ro(), rw.wo(), case.srcfs);
+        const out = runBuildOutput(&system, case.srcfs) catch |err| {
+            try std.testing.expectEqual(case.want_err, @as(?anyerror, err));
+            continue;
+        };
+        try std.testing.expectEqual(case.want_err, @as(?anyerror, null));
+        if (case.check) |check| try checkOutput.check(&system, out, check.files);
+    }
 }

@@ -83,7 +83,15 @@ pub const Mem = struct {
         defer self.lock.unlock(io);
         const gop = try self.blobs.getOrPut(cid);
         if (!gop.found_existing) {
-            gop.value_ptr.* = try self.allocator.dupe(u8, data);
+            // dupe is the only fallible step once the entry exists. On failure
+            // the entry must be rolled back: its value would otherwise stay
+            // undefined, and every later get/deinit walks it (a segfault when
+            // the allocator is out of memory).
+            const copy = self.allocator.dupe(u8, data) catch |err| {
+                _ = self.blobs.remove(cid);
+                return err;
+            };
+            gop.value_ptr.* = copy;
         }
     }
 

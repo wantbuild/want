@@ -578,7 +578,7 @@ pub const ManValue = struct {
                 .bit => blk: {
                     var b: [1]u8 = .{0};
                     _ = try s.get(io, cid, &b);
-                    break :blk .{ .bit = @as(u1, @truncate(b[0])) };
+                    break :blk .{ .bit = (b[0] & 1) != 0 };
                 },
                 .array => .{ .array = try loadAlloc(io, s, alloc, cid) },
                 // A Run has no stored length, so a standalone Run value cannot

@@ -1,5 +1,5 @@
 const std = @import("std");
-const sys = @import("../../sys/root.zig");
+const sys = @import("sys");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const zwasm = @import("zwasm");
@@ -181,6 +181,6 @@ fn hostOutput(caller: *zwasm.Caller, tag: u32, any_value_ptr: u32) u32 {
         1 => .{ .err = av },
         else => return 1,
     };
-    jc.output = res;
+    jc.output().* = res;
     return 0;
 }

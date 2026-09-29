@@ -131,6 +131,7 @@ fn writeIndent(writer: *std.Io.Writer, n: usize) !void {
 fn writePathSetPretty(writer: *std.Io.Writer, set: want.PathSet) anyerror!void {
     switch (set) {
         .empty => try writer.writeAll("(empty)"),
+        .all => try writer.writeAll("(all)"),
         .unit => |p| try writer.print("(unit \"{s}\")", .{p}),
         .prefix => |p| try writer.print("(prefix \"{s}\")", .{p}),
         .suffix => |p| try writer.print("(suffix \"{s}\")", .{p}),

@@ -66,16 +66,22 @@ Downloads additional data from external sources.
 The Task format is carefully designed to be reproducible; a download may fail, but all successful downloads for the same Task are guaranteed to produce the same output.
 This is the only executor which has access to the network.
 
+## Modules
+A Want Module is a tree of files with a file named `WANT` as a child in the root.
+Not all trees containing `WANT` files are valid Want modules, but they are considered Want modules nontheless.
+Want will refuse to build a tree that is not a module.
+
 ## Build
 Everything up until now is just to setup deterministic computation, structured concurrency, and caching.
 
 WBS defines a build as a transformation from one filesystem tree containing a `WANT` file to another filesystem tree containing a superset of the files.
 
 When `want build` is run:
-1. Checks if the current working directory has a `WANT` file which is a valid module config, if not exit with "not a module error".
-2. Find all files ending in `.want` and `.wants`.  Evaluate each to produce a build.Target or a (List build.Target).
-3. Validate that the targets together are a valid build Plan.
-4. Run the build according to the Plan.
+1. Checks if the current working directory has a `WANT` file, if not exit with "not a module" error.
+2. Scan recursively through all the files in the Module looking for more `WANT` files.  Submodules are removed from the current module, and built recursively.  i.e. submodules go back to step 1.
+3. Now we know that we have a Module, and what files are in it and not in it, plan the module build.  Find all files ending in `.want` and `.wants`. Evaluate each to produce a Target or a list of Targets.
+4. Validate that the targets together are a valid build Plan.  Targets are not allowed to write to submodules, collide with other targets or existing source files, or import relative paths above the Module root.
+5. Run the build according to the Plan.
 
 Both `.want` and `.wants` files are evaluated independently, as single file Spore modules.
 The files are evaluated as spore bodies and must produce the required fields as described below.

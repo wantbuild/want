@@ -1,5 +1,5 @@
 const std = @import("std");
-const sys = @import("../../sys/root.zig");
+const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
@@ -63,7 +63,7 @@ pub const Executor = struct {
         const start = inst.typedFunc(fn () void, "_start");
         try start.call(.{});
 
-        if (jc.output) |out| {
+        if (jc.output().*) |out| {
             return out;
         }
         return error.NotImplemented;
@@ -72,7 +72,7 @@ pub const Executor = struct {
 
 test "basic wasm execution" {
     const alloc = std.testing.allocator;
-    const wasm_bytes = @embedFile("../../embedded/want-wasm-payload-test.wasm");
+    const wasm_bytes = @import("embedded").want_wasm_payload_test;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -113,5 +113,5 @@ test "basic wasm execution" {
     // For WASI, there's usually a start function like _start
     const start = inst.typedFunc(fn () void, "_start");
     try start.call(.{});
-    try std.testing.expect(jc.output != null);
+    try std.testing.expect(jc.output().* != null);
 }

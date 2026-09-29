@@ -59,6 +59,10 @@ pub const CompileError = ParseError || error{
     /// arguments are not a supported width. Only Array[Bit, 32] is supported
     /// for now.
     AddWidthUnsupported,
+    /// XorTypeMismatch is raised by `#xor` when its arguments do not match:
+    /// it requires two leaf Bits, or two Array[Bit, n] values of the same
+    /// width. The operation broadcasts over the elements of a bit string.
+    XorTypeMismatch,
     /// CannotInfer is raised by compileAST when an expected mycelium type is
     /// supplied but the compiler cannot figure out how to compile an AST node
     /// into that type.
@@ -261,6 +265,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.EmptyMatch => "match requires at least one arm",
         error.AddTypeMismatch => "add requires two equally-sized #Array[#Bit, n] arguments",
         error.AddWidthUnsupported => "add currently supports only #Array[#Bit, 32]",
+        error.XorTypeMismatch => "xor requires two matching operands: two Bits, or two #Array[#Bit, n] values of the same width",
         error.MacroArity => "macro called with the wrong number of arguments",
         error.ExpectedMacroParams => "macro parameters must be a list of symbols",
         error.CannotCloseOver => "variable cannot be closed over at compile time",

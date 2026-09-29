@@ -1,275 +1,30 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const wantfs = @import("wantfs");
-const myc = @import("mycelium");
-const myccanon = @import("myccanon");
 const spore = @import("spore");
 const stores = @import("stores");
+const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const pathset = @import("pathset.zig");
+const models = @import("models.zig");
 
-pub const MODULE_CONFIG_PATH = "WANT";
-pub const WANT_EXT = ".want";
-pub const WANTS_EXT = ".wants";
-
-/// ModuleConfig is the parsed form of a module's root WANT file.
-pub const ModuleConfig = struct {
-    /// vcs is the version-control system the module is tracked with. It is
-    /// currently informational; path filtering is configured separately by the
-    /// root `.wantignore` file.
-    vcs: []const u8,
-
-    /// parse compiles `data` as a single-file spore script and evaluates its
-    /// last expression into a ModuleConfig. The script's final table is
-    /// name-keyed — e.g. `{.vcs = "git"}` — because ModuleConfig marshals as
-    /// an annotated Distinct Struct. The result's blobs are synced into `dst`,
-    /// so they outlive the private evaluation store. When `diags` is set,
-    /// compile diagnostics are recorded into it (caller-owned) so an invalid
-    /// config can be reported with the reason; parse returns
-    /// error.CompileFailed in that case.
-    pub fn parse(io: std.Io, alloc: std.mem.Allocator, dst: stores.WO, data: []const u8, diags: ?*spore.Diagnostics) !ModuleConfig {
-        var builder = try spore.Builder.init(alloc, &.{});
-        defer builder.deinit();
-        return builder.evalScriptD(ModuleConfig, diags, io, alloc, dst, data);
-    }
-
-    /// deinit frees memory allocated during parse.
-    pub fn deinit(self: *ModuleConfig, alloc: std.mem.Allocator) void {
-        alloc.free(self.vcs);
-    }
-};
-
-/// Module is a thing to build all at once.
-pub const Module = struct {
-    /// srcfs is the raw build input.
-    srcfs: wantfs.Segment,
-    /// cfgfs is a filtered version of the filesystem, which only contains the
-    /// .want/.wants files relevant for planning.
-    cfgfs: wantfs.Segment,
-    /// plansrc is the subset of srcfs that the plan can actually reach: the
-    /// module's spore package sources (`.sp` files). It is the source the
-    /// want.plan op reads for a planning file's unqualified imports, and it
-    /// keys that op's cache. Only `.sp` paths are importable (WantFSSource
-    /// rejects everything else), so excluding the rest cannot change a plan —
-    /// but it does stop an unrelated edit (a .zig source, a doc, a build
-    /// script) from invalidating a cached plan.
-    plansrc: wantfs.Segment,
-    /// modcfg is the ModuleConfig, parsed from the src.
-    modcfg: ModuleConfig,
-
-    /// load parses the module config (MODULE_CONFIG_PATH at the root of
-    /// `seg`) and filters the tree down to the planning files. A missing WANT
-    /// file is error.NotAModule; a WANT file which does not parse as a
-    /// ModuleConfig is error.InvalidModuleConfig (with the compile
-    /// diagnostics recorded into `diags` when it is set).
-    pub fn load(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment, diags: ?*spore.Diagnostics) !Module {
-        const file_data = wantfs.readFileAlloc(io, alloc, s.ro(), seg, MODULE_CONFIG_PATH) catch |err| switch (err) {
-            error.FileNotFound, error.MissingInfoEntry => return error.NotAModule,
-            else => return err,
-        };
-        defer alloc.free(file_data);
-
-        var modcfg = ModuleConfig.parse(io, alloc, s.wo(), file_data, diags) catch |err| switch (err) {
-            error.CompileFailed => return error.InvalidModuleConfig,
-            else => return err,
-        };
-        errdefer modcfg.deinit(alloc);
-
-        const cfgfs = try filterCfgFS(io, alloc, s, seg);
-        const plansrc = try filterPlanFS(io, alloc, s, seg);
-        return .{ .modcfg = modcfg, .srcfs = seg, .cfgfs = cfgfs, .plansrc = plansrc };
-    }
-
-    /// cfgFSPred selects the entries which participate in planning: every
-    /// .want/.wants file, including its extents (which share the file's path).
-    fn cfgFSPred(ent: wantfs.Entry) bool {
-        const path = ent.key.path;
-        return std.mem.endsWith(u8, path, WANT_EXT) or std.mem.endsWith(u8, path, WANTS_EXT);
-    }
-
-    /// filterCfgFS builds a fresh wantfs tree in `s` containing only the
-    /// .want/.wants planning files. Each selected entry is pushed into a
-    /// Writer in iteration (key) order; the file itself (its info entry) is
-    /// logged as it is found, and the finished Segment is summarized. Extent
-    /// blobs are content-addressed and shared by reference, so nothing is
-    /// re-read or re-posted.
-    fn filterCfgFS(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment) !wantfs.Segment {
-        var it = try wantfs.Iter.init(io, alloc, s.ro(), seg, .{});
-        defer it.deinit();
-        var w = wantfs.Writer.init(alloc, s.wo());
-        defer w.deinit();
-
-        var file_count: u32 = 0;
-        while (try it.next(io)) |entry| {
-            if (!cfgFSPred(entry)) continue;
-            // The info entry is the file itself; extents share its path.
-            if (entry.key.end_at == 0) {
-                std.log.info("planning file: {s}", .{entry.key.path});
-                file_count += 1;
-            }
-            try w.push(io, entry);
-        }
-
-        const cfgfs = try w.flush(io);
-        std.log.info("planning tree: {d} file(s), {d} entries", .{ file_count, cfgfs.idx.item_count });
-        return cfgfs;
-    }
-
-    /// planSrcPred selects the entries the plan can import: spore package
-    /// sources, the only paths a planning file's imports resolve to
-    /// (WantFSSource.load/isFile reject anything not ending in .sp). Extents
-    /// share their file's path, so the suffix test covers them too.
-    fn planSrcPred(ent: wantfs.Entry) bool {
-        return std.mem.endsWith(u8, ent.key.path, ".sp");
-    }
-
-    /// filterPlanFS builds a fresh wantfs tree in `s` containing only the
-    /// module's .sp sources (see plansrc). Extent blobs are content-addressed
-    /// and shared by reference, so nothing is re-read or re-posted.
-    fn filterPlanFS(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment) !wantfs.Segment {
-        const plansrc = try wantfs.filter(io, alloc, s, seg, &planSrcPred);
-        std.log.info("plan source: {d} entries", .{plansrc.idx.item_count});
-        return plansrc;
-    }
-};
-
-/// Target is something we are trying to build.
-pub const Target = struct {
-    /// input is the set of module-root-relative paths the target's do proc
-    /// depends on, implicitly excluding the current file's output paths
-    /// (DESIGN). The list as a whole is implicitly OR'd: the target reads
-    /// any path one of its specs contains.
-    input: []const pathset.PathSet,
-    /// output is the set of paths the build may write to, interpreted in
-    /// the frame of `root` — the planning file's directory, which is also
-    /// where the do proc's returned FS is re-rooted. For a unit file this
-    /// is the single derived path (the filename minus .want); for a .wants
-    /// file it is the declared `.output` list.
-    output: []const pathset.PathSet,
-    /// src is the planning file the target came from (its provenance).
-    src: []const u8,
-    /// root is the planning file's directory ("" at the module root).
-    root: []const u8,
-    /// unit marks a target from a unit-wantfile (`.want`): its output is
-    /// the single derived path and its entire result FS shifts into place
-    /// beneath it — no output filtering. A multi target (from `.targets`)
-    /// filters its result through its declared outputs instead.
-    unit: u1,
-    /// do is the proc called to produce the build (DESIGN Target.do:
-    /// `(#Proc build.Ctx build.FS)`): it produces a layer rooted at `root`,
-    /// containing only paths in the target's outputs.
-    do: sys.exec.want_exec.Work,
-};
-
-/// RootJob describes a root job spawned by a build: its identity, the job
-/// itself, the planning file it came from (a literal for the plan op), and the
-/// plan target it computes (null for the plan job). `src` and `target` are
-/// borrowed from the plan, which must outlive any use of them.
-pub const RootJob = struct {
-    id: sys.FQJobID,
-    job: *sys.Job,
-    src: []const u8,
-    target: ?*const Target = null,
-};
-
-/// JobSink observes root jobs as they are spawned, before they are awaited, so
-/// a caller (the CLI's tty renderer) can watch a build live. `add` runs on the
-/// spawning thread and must not block for long; it is called once per root
-/// job, in spawn order.
-pub const JobSink = struct {
-    ctx: ?*anyopaque = null,
-    add: *const fn (ctx: ?*anyopaque, job: RootJob) void = noop,
-
-    fn noop(ctx: ?*anyopaque, job: RootJob) void {
-        _ = ctx;
-        _ = job;
-    }
-};
-
-/// Plan is the set of targets that need to be built
-pub const Plan = struct {
-    targets: []const Target,
-
-    /// query finds the first index of a Target that intersects with q.
-    /// query can be called repeatedly, incrementing start_at = idx + 1
-    /// start_at should be 0 initially to scan the whole list.
-    pub fn query(p: Plan, q: pathset.PathSet, start_at: u32) ?u32 {
-        if (start_at >= p.targets.len) return null;
-        for (p.targets, 0..) |target, idx| {
-            for (target.input) |n| {
-                if (n.intersects(q)) return idx;
-            }
-        }
-        return null;
-    }
-
-    /// deinit frees the Plan's memory: every target's input and output
-    /// PathSets, their slices, the src/root strings, and the targets slice
-    /// itself. (Targets' do Proc values own no allocations.)
-    pub fn deinit(self: *Plan, alloc: std.mem.Allocator) void {
-        for (self.targets) |*t| {
-            for (t.input) |*n| @constCast(n).destroy(alloc);
-            alloc.free(t.input);
-            for (t.output) |*n| @constCast(n).destroy(alloc);
-            alloc.free(t.output);
-            alloc.free(t.src);
-            alloc.free(t.root);
-        }
-        alloc.free(self.targets);
-    }
-};
-
-/// dupSpecs converts a wire PathSpec list into PathSets (a unit/prefix/
-/// suffix spec each). The result is owned by `alloc`.
-fn dupSpecs(alloc: std.mem.Allocator, specs: []const sys.exec.want_exec.PathSpec) ![]pathset.PathSet {
-    const sets = try alloc.alloc(pathset.PathSet, specs.len);
-    var done: usize = 0;
-    errdefer {
-        for (sets[0..done]) |*n| n.destroy(alloc);
-        alloc.free(sets);
-    }
-    for (specs, 0..) |spec, j| {
-        sets[j] = switch (spec) {
-            .unit => |p| .{ .unit = try alloc.dupe(u8, p) },
-            .prefix => |p| .{ .prefix = try alloc.dupe(u8, p) },
-            .suffix => |p| .{ .suffix = try alloc.dupe(u8, p) },
-        };
-        done = j + 1;
-    }
-    return sets;
+/// logErr logs a build failure unless this is a test build: tests exercise
+/// failure cases on purpose, and the test runner fails a run that logs any
+/// error. Routine job logs are test-silent for the same reason (see
+/// sys/job.zig's logStart/logEnd).
+fn logErr(comptime fmt: []const u8, args: anytype) void {
+    if (comptime builtin.is_test) return;
+    std.log.err(fmt, args);
 }
 
-/// planFromWire converts the wire Plan returned by the want.plan op
-/// (sys.exec.want_exec.Plan) into a Plan: each target's input and output
-/// specs become PathSets and its src, root, and do Proc are carried over
-/// as-is. The result is owned by `alloc`; free it with Plan.deinit.
-pub fn planFromWire(alloc: std.mem.Allocator, wire: sys.exec.want_exec.Plan) !Plan {
-    const targets = try alloc.alloc(Target, wire.targets.len);
-    var done: usize = 0;
-    errdefer {
-        for (targets[0..done]) |*t| {
-            for (t.input) |*n| @constCast(n).destroy(alloc);
-            alloc.free(t.input);
-            for (t.output) |*n| @constCast(n).destroy(alloc);
-            alloc.free(t.output);
-            alloc.free(t.src);
-            alloc.free(t.root);
-        }
-        alloc.free(targets);
-    }
-    for (wire.targets, 0..) |wt, i| {
-        targets[i] = .{
-            .input = try dupSpecs(alloc, wt.input),
-            .output = try dupSpecs(alloc, wt.output),
-            .src = try alloc.dupe(u8, wt.src),
-            .root = try alloc.dupe(u8, wt.root),
-            .unit = wt.unit,
-            .do = wt.do,
-        };
-        done = i + 1;
-    }
-    return .{ .targets = targets };
-}
+const MODULE_CONFIG_PATH = models.MODULE_CONFIG_PATH;
+const WANT_EXT = models.WANT_EXT;
+const WANTS_EXT = models.WANTS_EXT;
+const SPORE_EXT = models.SPORE_EXT;
+const ModuleConfig = models.ModuleConfig;
+const Target = models.Target;
+const Plan = models.Plan;
 
 /// renderDiags renders compile diagnostics against the config source they
 /// refer to, as `WANT:<line>:<col>: <msg>` lines. The result is owned by
@@ -303,135 +58,56 @@ fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
     return .{ .line = line, .col = col };
 }
 
-/// plan derives and validates the build Plan for `mod` (DESIGN steps 2-3):
-/// planUnvalidated runs the want.plan op over the module's planning files,
-/// then validatePlan checks the result against the source tree and across
-/// targets. Violations are logged and fail the build with error.InvalidPlan;
-/// a failed plan op fails with error.PlanFailed (its Failure value is logged
-/// first). `s` is the store the module's cfgfs/srcfs blobs live in (the
-/// snapshot store); `stdlib` is the embedded want stdlib tree, which the
-/// planning files import from.
-pub fn plan(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment) !Plan {
-    const alloc = jsys.alloc;
-    var planned = try planUnvalidated(jsys, s, mod, stdlib);
-    errdefer planned.deinit(alloc);
-    if (try validatePlan(jsys.io, alloc, s.ro(), mod, planned)) |issues| {
-        defer alloc.free(issues);
-        std.log.err("{s}", .{issues});
-        return error.InvalidPlan;
-    }
-    return planned;
-}
-
-/// planUnvalidated derives the build Plan for `mod` (DESIGN step 2): the
-/// want.plan op evaluates the module's planning files (`mod.cfgfs`) into a
-/// wire Plan, each target carrying its provenance (the planning file), its
-/// module-root-relative inputs, and its outputs in the frame of the
-/// planning file's directory. The op reads a planning file's unqualified
-/// imports from `mod.plansrc` (the importable `.sp` subset), so its task
-/// cache — and therefore the plan — survives edits to files the plan cannot
-/// reach. The wire Plan is converted with planFromWire and returned
-/// unvalidated; `plan` wraps this with validation (DESIGN step 3).
-pub fn planUnvalidated(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment) !Plan {
-    return planUnvalidatedSink(jsys, s, mod, stdlib, .{});
-}
-
-/// planUnvalidatedSink is planUnvalidated, additionally reporting the spawned
-/// plan root job to `sink` before awaiting it, so callers tracking a build's
-/// jobs can observe the plan phase as it runs. Without the sink it is exactly
-/// planUnvalidated.
-pub fn planUnvalidatedSink(jsys: *sys.System, s: stores.RW, mod: Module, stdlib: wantfs.Segment, sink: JobSink) !Plan {
-    const io = jsys.io;
-    const alloc = jsys.alloc;
-
-    // The plan is keyed on the planning files and only the importable module
-    // sources (plansrc), not the whole tree, so edits a planning file cannot
-    // reach leave the cached plan (and its target list and do Procs) intact.
-    const task = sys.exec.want_exec.PlanTask{ .cfgfs = mod.cfgfs, .srcfs = mod.plansrc, .stdlib = stdlib };
-    const op_name = try zigcelium.marshal([]const u8, io, s.wo(), sys.exec.want_exec.OP_PLAN);
-    const input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, s.wo(), task);
-    const spawned = try jsys.spawn(s.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());
-    std.log.info("spawned want.plan job {s}", .{spawned[0].toString()});
-    sink.add(sink.ctx, .{ .id = spawned[0], .job = spawned[1], .src = "want.plan" });
-
-    const res = try spawned[1].await();
-    const got = switch (res) {
-        .ok => |val| val,
-        .err => |val| {
-            // Surface the op's Failure (a compile error, a rejected spec,
-            // ...) before failing the build.
-            const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-            if (sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, jsys.fsstore.rw().ro(), val)) |f| {
-                defer alloc.free(f.code);
-                defer alloc.free(f.message);
-                defer alloc.free(f.trace);
-                std.log.err("want.plan failed: {s}: {s}", .{ f.code, f.message });
-            } else |_| {}
-            return error.PlanFailed;
-        },
-    };
-
-    // The wire Plan's blobs live in the job's (system) store; its spec
-    // strings are then converted into the rich PathSet form.
-    var wire = try sys.exec.task_marshaller.unwrapAnyValue(
-        sys.exec.want_exec.Plan,
-        io,
-        alloc,
-        jsys.fsstore.rw().ro(),
-        got,
-    );
-    defer wire.deinit(alloc);
-
-    return planFromWire(alloc, wire);
-}
-
 /// validatePlan checks the planned targets against each other and the
 /// module's source tree (DESIGN step 3): every unit output path must not
 /// already exist in the source tree, and no two targets may claim
 /// overlapping outputs. Returns null when the plan is valid; otherwise a
 /// newline-separated list of the violations (owned by `alloc`). No logging
-/// happens here; `plan` logs the violations and fails the build.
-pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, mod: Module, p: Plan) !?[]u8 {
+/// happens here; the caller logs the violations and fails the build.
+pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: wantfs.Segment, p: Plan) !?[]u8 {
     var buf: std.Io.Writer.Allocating = .init(alloc);
     defer buf.deinit();
     var wrote = false;
 
     // A unit output must not already exist in the source tree (DESIGN).
     // Source paths are collected once and membership-checked per output.
-    var src_paths = try collectPaths(io, alloc, ro, mod.srcfs);
+    var src_paths = try collectPaths(io, alloc, ro, srcfs);
     defer {
         var kit = src_paths.keyIterator();
         while (kit.next()) |k| alloc.free(k.*);
         src_paths.deinit();
     }
     for (p.targets) |t| {
+        const frame = fileDir(t.defined_at.path);
         for (t.output) |o| switch (o) {
             .unit => |out| {
-                const full = try joinPath(alloc, t.root, out);
+                const full = try joinPath(alloc, frame, out);
                 defer alloc.free(full);
                 if (src_paths.contains(full)) {
                     if (wrote) try buf.writer.writeByte('\n');
-                    try buf.writer.print("plan: {s}: output '{s}' already exists in the source tree", .{ t.src, full });
+                    try buf.writer.print("plan: {s}: output '{s}' already exists in the source tree", .{ t.defined_at.path, full });
                     wrote = true;
                 }
             },
-            .prefix, .suffix, .empty => {},
+            .prefix, .suffix, .empty, .all => {},
         };
     }
 
     // No two targets may claim overlapping outputs: the build's results
     // would otherwise depend on the order they are merged in.
     for (p.targets, 0..) |ta, i| {
+        const frame_a = fileDir(ta.defined_at.path);
         for (p.targets[i + 1 ..]) |tb| {
+            const frame_b = fileDir(tb.defined_at.path);
             for (ta.output) |oa| {
                 for (tb.output) |ob| {
-                    if (try outputsCollide(alloc, ta.root, oa, tb.root, ob)) {
-                        const da = try describeSpec(alloc, ta.root, oa);
+                    if (try outputsCollide(alloc, frame_a, oa, frame_b, ob)) {
+                        const da = try describeSpec(alloc, frame_a, oa);
                         defer alloc.free(da);
-                        const db = try describeSpec(alloc, tb.root, ob);
+                        const db = try describeSpec(alloc, frame_b, ob);
                         defer alloc.free(db);
                         if (wrote) try buf.writer.writeByte('\n');
-                        try buf.writer.print("plan: {s} ({s}) and {s} ({s}) claim overlapping outputs", .{ ta.src, da, tb.src, db });
+                        try buf.writer.print("plan: {s} ({s}) and {s} ({s}) claim overlapping outputs", .{ ta.defined_at.path, da, tb.defined_at.path, db });
                         wrote = true;
                     }
                 }
@@ -480,15 +156,34 @@ fn specKind(spec: pathset.PathSet) SpecKind {
         .unit => .unit,
         .prefix => .prefix,
         .suffix => .suffix,
-        .empty => .suffix,
+        // `empty` matches nothing and `all` matches everything; neither
+        // resolves to a single path, so both read as the path-agnostic suffix
+        // kind here. `all` is short-circuited in outputsCollide.
+        .empty, .all => .suffix,
     };
 }
 
-/// specStr returns the string a spec carries (an empty spec reads as "").
+/// specStr returns the string a spec carries (an empty or all spec reads as "").
 fn specStr(spec: pathset.PathSet) []const u8 {
     return switch (spec) {
         .unit, .prefix, .suffix => |p| p,
-        .empty => "",
+        .empty, .all => "",
+    };
+}
+
+/// specIsAll reports whether `spec` claims every path.
+fn specIsAll(spec: pathset.PathSet) bool {
+    return switch (spec) {
+        .all => true,
+        else => false,
+    };
+}
+
+/// specIsEmpty reports whether `spec` claims no paths.
+fn specIsEmpty(spec: pathset.PathSet) bool {
+    return switch (spec) {
+        .empty => true,
+        else => false,
     };
 }
 
@@ -505,6 +200,41 @@ fn joinPath(alloc: std.mem.Allocator, root: []const u8, p: []const u8) ![]u8 {
 fn related(path: []const u8, dir: []const u8) bool {
     if (std.mem.eql(u8, path, dir)) return true;
     return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+/// fileDir returns the directory component of `path` (everything up to the
+/// last slash), or "" when the path has none. A target's frame — the
+/// directory its output specs live in — is the fileDir of its planning file
+/// (defined_at.path).
+fn fileDir(path: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
+}
+
+/// specCovers reports whether one of a target's output specs (in the target's
+/// frame) could write the module-frame path `path`. A unit target's whole
+/// produced FS shifts beneath its single output path, so its unit spec covers
+/// the subtree at that path; every other spec covers exactly the paths it
+/// names (a prefix covers a subtree, a suffix any depth under the frame).
+fn specCovers(alloc: std.mem.Allocator, t: Target, frame: []const u8, spec: pathset.PathSet, path: []const u8) !bool {
+    return switch (spec) {
+        .empty => false,
+        .all => within(frame, path),
+        .unit => |p| blk: {
+            const full = try joinPath(alloc, frame, p);
+            defer alloc.free(full);
+            break :blk std.mem.eql(u8, full, path) or (t.unit == 1 and within(full, path));
+        },
+        .prefix => |p| blk: {
+            const full = try joinPath(alloc, frame, p);
+            defer alloc.free(full);
+            break :blk within(full, path);
+        },
+        .suffix => |suf| blk: {
+            if (!within(frame, path)) break :blk false;
+            const rel = if (path.len > frame.len) path[frame.len + 1 ..] else "";
+            break :blk std.mem.endsWith(u8, rel, suf);
+        },
+    };
 }
 
 /// resolveSpec resolves a unit/prefix output spec to its module-frame path
@@ -535,6 +265,11 @@ fn unitUnderSuffix(root: []const u8, suffix: []const u8, full: []const u8) bool 
 /// under its root, so related roots with compatible suffixes overlap).
 /// A conservative yes may over-approximate a disjoint pair; a no is exact.
 fn outputsCollide(alloc: std.mem.Allocator, root_a: []const u8, oa: pathset.PathSet, root_b: []const u8, ob: pathset.PathSet) !bool {
+    // `all` claims every path, so it collides with any non-empty spec; `empty`
+    // claims nothing and collides with nothing.
+    if (specIsAll(oa)) return !specIsEmpty(ob);
+    if (specIsAll(ob)) return !specIsEmpty(oa);
+
     const ra = try resolveSpec(alloc, root_a, oa);
     defer if (ra) |r| alloc.free(r);
     const rb = try resolveSpec(alloc, root_b, ob);
@@ -573,6 +308,7 @@ fn describeSpec(alloc: std.mem.Allocator, root: []const u8, spec: pathset.PathSe
         .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
         .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),
         .empty => try buf.writer.writeAll("empty"),
+        .all => try buf.writer.writeAll("all"),
     }
     return buf.toOwnedSlice();
 }
@@ -591,6 +327,7 @@ fn describeSpecs(alloc: std.mem.Allocator, specs: []const pathset.PathSet) ![]u8
             .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
             .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),
             .empty => try buf.writer.writeAll("empty"),
+            .all => try buf.writer.writeAll("all"),
         }
     }
     return buf.toOwnedSlice();
@@ -602,14 +339,32 @@ fn describeSpecs(alloc: std.mem.Allocator, specs: []const pathset.PathSet) ![]u8
 /// exclude its output paths). Extent entries follow their file's info entry.
 /// The result is built in `s` (the store srcfs lives in).
 pub fn filterInputTree(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, srcfs: wantfs.Segment, t: Target) !wantfs.Segment {
+    return filterInputTreeAt(io, alloc, s, srcfs, t, "");
+}
+
+/// filterInputTreeAt is filterInputTree for a tree rooted at `prefix` in the
+/// module frame: an entry at `rel` is matched as `prefix` + "/" + `rel` (the
+/// prefix itself for a root entry), so a submodule's tree can be read through
+/// its parent's input specs. An empty prefix is the module itself.
+pub fn filterInputTreeAt(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, srcfs: wantfs.Segment, t: Target, prefix: []const u8) !wantfs.Segment {
     var it = try wantfs.Iter.init(io, alloc, s.ro(), srcfs, .{});
     defer it.deinit();
     var w = wantfs.Writer.init(alloc, s.wo());
     defer w.deinit();
     while (try it.next(io)) |entry| {
-        if (!inputContains(t, entry.key.path)) continue;
-        if (try outputContains(alloc, t, entry.key.path)) continue;
-        try w.push(io, entry);
+        var owned: ?[]u8 = null;
+        defer if (owned) |p| alloc.free(p);
+        const full = if (prefix.len == 0)
+            entry.key.path
+        else if (entry.key.path.len == 0)
+            prefix
+        else blk: {
+            owned = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, entry.key.path });
+            break :blk owned.?;
+        };
+        if (!inputContains(t, full)) continue;
+        if (try outputContains(alloc, t, full)) continue;
+        try w.push(io, .{ .key = .{ .path = full, .end_at = entry.key.end_at }, .value = entry.value });
     }
     return w.flush(io);
 }
@@ -624,24 +379,26 @@ fn inputContains(t: Target, path: []const u8) bool {
 }
 
 /// outputContains reports whether `path` lies in the target's output extent
-/// (module frame): unit and prefix specs match from the target's root; a
-/// suffix spec matches any depth under its root ending in the suffix.
+/// (module frame): unit and prefix specs match from the target's frame; a
+/// suffix spec matches any depth under the frame ending in the suffix.
 fn outputContains(alloc: std.mem.Allocator, t: Target, path: []const u8) !bool {
+    const frame = fileDir(t.defined_at.path);
     for (t.output) |o| switch (o) {
         .empty => {},
+        .all => return true,
         .unit => |p| {
-            const full = try joinPath(alloc, t.root, p);
+            const full = try joinPath(alloc, frame, p);
             defer alloc.free(full);
             if (std.mem.eql(u8, path, full)) return true;
         },
         .prefix => |p| {
-            const full = try joinPath(alloc, t.root, p);
+            const full = try joinPath(alloc, frame, p);
             defer alloc.free(full);
             if (std.mem.startsWith(u8, path, full)) return true;
         },
         .suffix => |suf| {
-            if (!related(path, t.root)) continue;
-            const rel = if (path.len > t.root.len) path[t.root.len + 1 ..] else "";
+            if (!related(path, frame)) continue;
+            const rel = if (path.len > frame.len) path[frame.len + 1 ..] else "";
             if (std.mem.endsWith(u8, rel, suf)) return true;
         },
     };
@@ -672,10 +429,92 @@ pub fn freeBuiltFiles(alloc: std.mem.Allocator, files: []BuiltFile) void {
 fn frameContains(spec: pathset.PathSet, rel: []const u8) bool {
     return switch (spec) {
         .empty => false,
+        .all => true,
         .unit => |p| std.mem.eql(u8, p, rel),
         .prefix => |p| std.mem.startsWith(u8, rel, p),
         .suffix => |p| std.mem.endsWith(u8, rel, p),
     };
+}
+
+/// InputPart is one derived tree a target's input is drawn from: the
+/// finished result of a target it needs, or a submodule's sources or built
+/// files. `prefix` is where the part's root sits in the module frame (""
+/// for a tree already in module-frame paths, a submodule's root for its
+/// sources).
+pub const InputPart = struct {
+    seg: wantfs.Segment,
+    prefix: []const u8 = "",
+};
+
+/// inputTree builds the tree a target reads: the derived filesystem's state
+/// for it. It is this module's sources that the target's input specs name
+/// (its own outputs implicitly excluded, see filterInputTree), overlaid with
+/// each derived part, filtered the same way. Later parts replace earlier
+/// entries under the same key. The caller must have waited for every derived
+/// part's producer first.
+pub fn inputTree(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, srcfs: wantfs.Segment, t: Target, derived: []const InputPart) !wantfs.Segment {
+    var parts = std.array_list.Managed(wantfs.Segment).init(alloc);
+    defer parts.deinit();
+    try parts.append(try filterInputTree(io, alloc, s, srcfs, t));
+    for (derived) |part| {
+        try parts.append(try filterInputTreeAt(io, alloc, s, part.seg, t, part.prefix));
+    }
+    return wantfs.merge(io, alloc, s, parts.items);
+}
+
+/// placeResult converts a finished target's produced FS into the derived
+/// filesystem: the produced paths positioned in module-frame. A unit target's
+/// whole FS shifts beneath its single derived output path (entry "" lands
+/// exactly there, a tree becomes the subtree beneath it); a multi target's
+/// files are filtered to its declared outputs (a path it did not declare is
+/// dropped) and shifted beneath the target's frame.
+pub fn placeResult(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, t: Target, produced: wantfs.Segment) !wantfs.Segment {
+    const frame = fileDir(t.defined_at.path);
+    if (t.unit == 1 and t.output.len == 1) {
+        const loc = try joinPath(alloc, frame, specStr(t.output[0]));
+        defer alloc.free(loc);
+        return shiftTree(io, alloc, s, produced, loc);
+    }
+
+    var it = try wantfs.Iter.init(io, alloc, s.ro(), produced, .{});
+    defer it.deinit();
+    var w = wantfs.Writer.init(alloc, s.wo());
+    defer w.deinit();
+    while (try it.next(io)) |entry| {
+        var declared = false;
+        for (t.output) |o| {
+            if (frameContains(o, entry.key.path)) {
+                declared = true;
+                break;
+            }
+        }
+        if (!declared) continue;
+        try w.push(io, entry);
+    }
+    const filtered = try w.flush(io);
+    if (frame.len == 0) return filtered;
+    return shiftTree(io, alloc, s, filtered, frame);
+}
+
+/// shiftTree re-roots `seg` beneath the directory `prefix`: the entry at ""
+/// lands at `prefix` itself, every other entry beneath it. (addPrefix
+/// concatenates bytes, so it cannot insert the separator a tree shift needs;
+/// this is the segment-level form of shapeUnit's path rewrite.)
+fn shiftTree(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Segment, prefix: []const u8) !wantfs.Segment {
+    var it = try wantfs.Iter.init(io, alloc, s.ro(), seg, .{});
+    defer it.deinit();
+    var w = wantfs.Writer.init(alloc, s.wo());
+    defer w.deinit();
+    while (try it.next(io)) |entry| {
+        const rel = entry.key.path;
+        const full = if (rel.len == 0)
+            try alloc.dupe(u8, prefix)
+        else
+            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, rel });
+        defer alloc.free(full);
+        try w.push(io, .{ .key = .{ .path = full, .end_at = entry.key.end_at }, .value = entry.value });
+    }
+    return w.flush(io);
 }
 
 /// shapeResult folds one finished target's produced FS into module-frame
@@ -722,7 +561,7 @@ pub fn shapeResult(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, t: Targe
         const data = try wantfs.readFileAlloc(io, alloc, ro, produced, rel);
         errdefer alloc.free(data);
         try files.append(.{
-            .path = try joinPath(alloc, t.root, rel),
+            .path = try joinPath(alloc, fileDir(t.defined_at.path), rel),
             .mode = switch (entry.value) {
                 .info => |i| i.mode,
                 else => 0o100644,
@@ -739,7 +578,7 @@ pub fn shapeResult(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, t: Targe
 /// accumulated from the same iteration pass (info entry, then its
 /// extents).
 fn shapeUnit(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, t: Target, produced: wantfs.Segment) ![]BuiltFile {
-    const loc = try joinPath(alloc, t.root, specStr(t.output[0]));
+    const loc = try joinPath(alloc, fileDir(t.defined_at.path), specStr(t.output[0]));
     defer alloc.free(loc);
 
     var files = std.array_list.Managed(BuiltFile).init(alloc);
@@ -793,7 +632,7 @@ fn shapeUnit(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, t: Target, pro
 }
 
 /// logPlan writes one line per target: where the target came from (its
-/// planning file), where its build lands (its root and outputs), and what
+/// planning file), where its build lands (its frame and outputs), and what
 /// it reads (its input specs) — the full picture of what the build will do
 /// before anything runs.
 pub fn logPlan(alloc: std.mem.Allocator, p: Plan) !void {
@@ -802,6 +641,735 @@ pub fn logPlan(alloc: std.mem.Allocator, p: Plan) !void {
         defer alloc.free(inputs);
         const outputs = try describeSpecs(alloc, t.output);
         defer alloc.free(outputs);
-        std.log.info("target[{d}] from {s}: root \"{s}\" writes {s} reads {s}", .{ i, t.src, t.root, outputs, inputs });
+        std.log.info("target[{d}] from {s}: frame \"{s}\" writes {s} reads {s}", .{ i, t.defined_at.path, fileDir(t.defined_at.path), outputs, inputs });
     }
 }
+
+/// planningPred selects the entries planning can reach: the .want/.wants
+/// planning files themselves, the module config at the root, and the .sp
+/// spore package sources their unqualified imports resolve against
+/// (WantFSSource only imports .sp paths). Extents share their file's path, so
+/// the suffix test covers them too.
+fn planningPred(ent: wantfs.Entry) bool {
+    const path = ent.key.path;
+    return std.mem.eql(u8, path, MODULE_CONFIG_PATH) or
+        std.mem.endsWith(u8, path, WANT_EXT) or
+        std.mem.endsWith(u8, path, WANTS_EXT) or
+        std.mem.endsWith(u8, path, SPORE_EXT);
+}
+
+/// isModuleConfig reports whether `path` names a module's root config: a WANT
+/// file at any depth. Modules can be nested, so a WANT within a module roots
+/// another module.
+fn isModuleConfig(path: []const u8) bool {
+    if (std.mem.eql(u8, path, MODULE_CONFIG_PATH)) return true;
+    return path.len > MODULE_CONFIG_PATH.len and
+        path[path.len - MODULE_CONFIG_PATH.len - 1] == '/' and
+        std.mem.eql(u8, path[path.len - MODULE_CONFIG_PATH.len ..], MODULE_CONFIG_PATH);
+}
+
+/// within reports whether `path` is `dir` itself or lies beneath it,
+/// respecting path boundaries ("a/bc" is not within "a/b"). An empty `dir` is
+/// the root, so every path is within it.
+fn within(dir: []const u8, path: []const u8) bool {
+    if (dir.len == 0) return true;
+    if (std.mem.eql(u8, path, dir)) return true;
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+/// nestedRoot returns the root among `nested` that `path` lies at or under,
+/// or null when the path is outside every one. The roots are relative to the
+/// same frame as `path`.
+fn nestedRoot(nested: []const []const u8, path: []const u8) ?[]const u8 {
+    for (nested) |r| {
+        if (within(r, path)) return r;
+    }
+    return null;
+}
+
+/// Build is state of a running Build: one module and its submodules. The
+/// spore compilation service and Builder live in the Planner
+/// (src/want/planner.zig), which runs the planning pass inside the module's
+/// want.plan job; each submodule is built by its own want.build job.
+///
+/// The JobCtx (and the store it wraps) is caller-owned and must outlive the
+/// Build.
+pub const Build = struct {
+    // Begin parameters
+    jc: sys.JobCtx,
+    /// state is where the Build's own long-lived host data comes from: the
+    /// module map and its keys, the submodule list and its roots, the target
+    /// states, the Output's result list, and the values it unwraps from job
+    /// results. The caller owns it and is expected to release it once the
+    /// Output has been marshalled. Per-target working data uses jc.allocator
+    /// instead, so it is freed as it is produced.
+    state: std.mem.Allocator,
+    /// srcfs is the srcfs passed to init.
+    /// It is NOT necessarily the srcfs for the root module.
+    /// e.g. if the root module contains submodules, then srcfs will need to have segments
+    /// removed first.
+    srcfs: wantfs.Segment,
+    query: pathset.PathSet,
+    // End parameters
+
+    // Begin Build state
+    /// cfgfs is this module's planning tree: the module config, the .want/.wants
+    /// files to evaluate, and the .sp sources their imports resolve against,
+    /// filtered from the module's source tree (see planningPred). Set by
+    /// scanModules.
+    cfgfs: wantfs.Segment = undefined,
+    /// modules holds every module of the build, keyed by module root relative
+    /// to the build's srcfs ("" is this module). Each value is the module's
+    /// source tree: this module's is srcfs with a gap at each submodule root
+    /// (see gapTree), a submodule's is its subtree picked out of srcfs. Set by
+    /// scanModules.
+    modules: std.StringHashMap(wantfs.Segment),
+    /// submodules holds this module's direct submodules, in scan order: each
+    /// one's root (relative to this module), its want.build child job, and the
+    /// loaded result its dependents read. Set by scanModules.
+    submodules: std.array_list.Managed(Submodule),
+    /// modcfg is this module's parsed config, from the plan job's result. Set
+    /// by plan.
+    modcfg: ?ModuleConfig = null,
+    /// targets is this module's planned targets, from the plan job's result,
+    /// in path order. Set by plan.
+    targets: ?[]const Target = null,
+    /// target_states holds one entry per planned target, in plan order: a
+    /// target's progress during run's target phase. makeTarget waits on the
+    /// entries of the targets it needs before it starts. Set by run.
+    target_states: []TargetState = &.{},
+    /// target_lock guards target_states; target_cond wakes a target waiting
+    /// on its needs when one of them finishes.
+    target_lock: std.Io.Mutex = .init,
+    target_cond: std.Io.Condition = .init,
+    // End Build state
+
+    pub fn init(jc: sys.JobCtx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: pathset.PathSet) Build {
+        const modules = std.StringHashMap(wantfs.Segment).init(state);
+        return .{
+            .jc = jc,
+            .state = state,
+            .srcfs = srcfs,
+            .query = query,
+            .modules = modules,
+            .submodules = std.array_list.Managed(Submodule).init(state),
+        };
+    }
+
+    /// run is the entrypoint for running the build.
+    pub fn run(self: *Build) !Output {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+
+        try self.scanModules();
+        try self.plan();
+
+        // Run every target concurrently: each makeTarget call blocks until
+        // the targets it needs have finished, then assembles its input tree
+        // from the derived filesystem (sources overlaid with those results)
+        // and runs its mvm.run child job to completion. The futures are all
+        // started before the first is awaited, so a target only ever waits on
+        // its needs, not on unrelated targets.
+        var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.JobID)).init(alloc);
+        defer spawning.deinit();
+        if (self.targets) |targets| {
+            self.target_states = try self.state.alloc(TargetState, targets.len);
+            for (self.target_states) |*state| state.* = .{};
+            for (targets, 0..) |t, i| {
+                try spawning.append(io.async(makeTarget, .{ self, @intCast(i), t }));
+            }
+        }
+        // Every makeTarget future is awaited even when one fails: each task
+        // owns a child job and borrows this Build, so none may outlive run.
+        // The first error is remembered and returned once the target phase has
+        // wound down.
+        var target_jobs = std.array_list.Managed(sys.JobID).init(alloc);
+        defer target_jobs.deinit();
+        var phase_err: ?anyerror = null;
+        for (spawning.items) |*fut| {
+            const id = fut.await(io) catch |err| {
+                if (phase_err == null) phase_err = err;
+                continue;
+            };
+            target_jobs.append(id) catch |err| {
+                if (phase_err == null) phase_err = err;
+            };
+        }
+        if (phase_err) |err| return err;
+
+        // Collect every target's finished result, in plan order. Each job is
+        // already done (makeTarget waited for it), so this reads its recorded
+        // result. A failed target is an err result; a job-level fault (or an
+        // unreadable result) is logged and leaves no entry. Either way the
+        // build reports it in all_ok instead of failing.
+        var results = std.array_list.Managed(Result).init(self.state);
+        defer results.deinit();
+        var all_ok: bool = true;
+        for (target_jobs.items) |id| {
+            const job = try self.jc.job.getChild(id);
+            const res = job.await() catch |err| {
+                logErr("build: target job {d} failed: {s}", .{ id, @errorName(err) });
+                all_ok = false;
+                continue;
+            };
+            switch (res) {
+                .ok => |val| {
+                    const produced = sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), val) catch |err| {
+                        logErr("build: target job {d}: unreadable result: {s}", .{ id, @errorName(err) });
+                        all_ok = false;
+                        continue;
+                    };
+                    try results.append(.{ .ok = produced });
+                },
+                .err => |val| {
+                    all_ok = false;
+                    self.logFailure("target", id, val);
+                    try results.append(.{ .err = val });
+                },
+            }
+        }
+
+        // The sub-builds have been running since scanModules, concurrently
+        // with this module's plan and targets; loading their results is the
+        // build's last step.
+        try self.awaitSubbuilds();
+
+        // Compose this module's output: every successful target's placed
+        // result, plus every submodule's output placed at its root (a
+        // submodule's output already contains its own submodules'). Sources
+        // are not copied in; srcfs stays the original files.
+        var out_parts = std.array_list.Managed(wantfs.Segment).init(alloc);
+        defer out_parts.deinit();
+        if (self.targets) |targets| {
+            for (self.target_states[0..targets.len]) |state| {
+                if (state.produced) |produced| try out_parts.append(produced);
+            }
+        }
+        for (self.submodules.items) |sm| {
+            if (sm.outfs) |outfs| try out_parts.append(outfs);
+        }
+        const outfs = try wantfs.merge(io, alloc, self.jc.store, out_parts.items);
+
+        const modcfg = self.modcfg orelse return error.NotAModule;
+        return .{
+            .srcfs = self.srcfs,
+            .outfs = outfs,
+            .modcfg = modcfg,
+            .targets = self.targets orelse &.{},
+            .results = try results.toOwnedSlice(),
+            .all_ok = all_ok,
+        };
+    }
+
+    /// scanModules prepares this module and delegates its submodules. The WANT
+    /// at the root of srcfs is this module's config; every other WANT found
+    /// roots a submodule: its subtree is picked into its own srcfs and a
+    /// want.build child job is started for it. The scan skips a submodule's
+    /// subtree, so WANTs nested deeper belong to that submodule's own build
+    /// (submodules are not traversed here beyond a single level).
+    ///
+    /// This module's srcfs is left with a gap at each submodule root (see
+    /// gapTree), and its planning-relevant part becomes cfgfs. Every module is
+    /// recorded in `modules`, so the plan checks know where the gaps are.
+    fn scanModules(self: *Build) !void {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+
+        // Pass 1: find the direct submodules (the WANT at the root is this
+        // module's config, so it is not one of them).
+        var roots = std.array_list.Managed([]const u8).init(alloc);
+        defer {
+            for (roots.items) |root| alloc.free(root);
+            roots.deinit();
+        }
+        var it = try wantfs.Iter.init(io, alloc, self.jc.store.ro(), self.srcfs, .{});
+        defer it.deinit();
+        while (try it.next(io)) |entry| {
+            // The info entry is the file itself; extents share its path.
+            if (entry.key.end_at != 0) continue;
+            if (!isModuleConfig(entry.key.path)) continue;
+            const dir = std.fs.path.dirname(entry.key.path) orelse "";
+            if (dir.len == 0) continue;
+            // The iterator reuses its path buffer across entries, so the root
+            // is duped out.
+            const root = try alloc.dupe(u8, dir);
+            errdefer alloc.free(root);
+            try roots.append(root);
+            // The rest of the subtree belongs to the submodule: its own build
+            // finds any WANTs below this one.
+            const prefix = try std.fmt.allocPrint(alloc, "{s}/", .{dir});
+            defer alloc.free(prefix);
+            try it.skipPrefix(io, prefix);
+        }
+
+        // Pass 2: pick each submodule's srcfs and start its build. The whole
+        // subtree is picked; its own submodules are that build's business.
+        for (roots.items) |root| {
+            const sub_srcfs = try self.srcfs.pick(io, alloc, self.jc.store.ro(), self.jc.store.wo(), root);
+            // The map owns the key.
+            const key = try self.state.dupe(u8, root);
+            errdefer self.state.free(key);
+            try self.modules.put(key, sub_srcfs);
+            const task = sys.Task{
+                .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), sys.exec.want_exec.OP_BUILD),
+                .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.BuildTask, io, self.jc.store.wo(), .{
+                    .srcfs = sub_srcfs,
+                }),
+            };
+            const child = try self.jc.spawn(task, self.jc.limit());
+            try self.jc.start(child);
+            // The submodule list owns its root; the map owns the key.
+            try self.submodules.append(.{ .root = try self.state.dupe(u8, root), .job = child });
+            std.log.info("build: module \"{s}\": spawned sub-build job {d}", .{ root, child });
+        }
+
+        // This module's tree leaves a gap at each submodule root, and its
+        // cfgfs is the planning-relevant part of it.
+        const gapped = try self.gapTree(roots.items);
+        self.cfgfs = try wantfs.filter(io, alloc, self.jc.store, gapped, &planningPred);
+        // "" names this module, in the module-frame paths used by checkPlan.
+        try self.modules.put("", gapped);
+        std.log.info("build: module: {d} entries, {d} planning entries", .{ gapped.idx.item_count, self.cfgfs.idx.item_count });
+    }
+
+    /// gapTree returns this module's tree: srcfs with each submodule's
+    /// subtree cut out, so a submodule reads as a gap — exactly as if its
+    /// root directory had been removed. A submodule's entries — its root and
+    /// everything beneath it — are a contiguous run in path order, so
+    /// skipPrefix walks past the whole run at once. Extent blobs are
+    /// content-addressed and shared by reference, so nothing is re-read or
+    /// re-posted.
+    fn gapTree(self: *Build, subroots: []const []const u8) !wantfs.Segment {
+        if (subroots.len == 0) return self.srcfs;
+
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+        var w = wantfs.Writer.init(alloc, self.jc.store.wo());
+        defer w.deinit();
+        var it = try wantfs.Iter.init(io, alloc, self.jc.store.ro(), self.srcfs, .{});
+        defer it.deinit();
+        while (try it.next(io)) |entry| {
+            const r = nestedRoot(subroots, entry.key.path) orelse {
+                try w.push(io, entry);
+                continue;
+            };
+            // The entry is the submodule's root or lies under it: drop it and
+            // skip the rest of that subtree.
+            const prefix = try std.fmt.allocPrint(alloc, "{s}/", .{r});
+            defer alloc.free(prefix);
+            try it.skipPrefix(io, prefix);
+        }
+        return w.flush(io);
+    }
+
+    /// plan spawns this module's planning phase: one want.plan job over its
+    /// cfgfs. The Planner inside the job evaluates every planning file
+    /// (resolving "want:" imports from its own embedded stdlib sources) and
+    /// returns the module's Plan, whose targets are stored in `targets` for
+    /// run's target phase. The plan is then validated by checkPlan, before any
+    /// target runs. The task carries only the filtered tree, which keys the
+    /// plan job's cache. Submodules are not planned here: each one's own
+    /// want.build job plans it (see scanModules).
+    fn plan(self: *Build) !void {
+        const io = self.jc.io;
+
+        // The submodule roots travel with the plan task: the Planner rejects
+        // targets that write into one, and they key the plan job's cache.
+        const submods = try self.jc.allocator.alloc([]const u8, self.submodules.items.len);
+        defer self.jc.allocator.free(submods);
+        for (self.submodules.items, 0..) |sm, i| submods[i] = sm.root;
+
+        const task = sys.Task{
+            .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), sys.exec.want_exec.OP_PLAN),
+            .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, self.jc.store.wo(), .{
+                .cfgfs = self.cfgfs,
+                .submods = try zigcelium.marshal([]const []const u8, io, self.jc.store.wo(), submods),
+            }),
+        };
+        const planJob = try self.jc.spawn(task, self.jc.limit());
+        try self.jc.start(planJob);
+        var fut = try self.jc.future(planJob);
+        const res = fut.await(io) catch |err| {
+            logErr("build: module: plan job {d} failed: {s}", .{ planJob, @errorName(err) });
+            return error.PlanFailed;
+        };
+        switch (res) {
+            .ok => |val| {
+                // The plan op returns this module's Plan; keep its config and
+                // targets for run's target phase.
+                const pl = try sys.exec.task_marshaller.unwrapAnyValue(Plan, io, self.state, self.jc.store.ro(), val);
+                self.modcfg = pl.modcfg;
+                self.targets = pl.targets;
+                // Validate before any target runs: a plan that writes into a
+                // submodule's gap or over a source file fails here, with
+                // checkPlan logging each violation.
+                try self.checkPlan("", pl);
+            },
+            .err => |val| {
+                self.logFailure("plan", planJob, val);
+                return error.PlanFailed;
+            },
+        }
+        std.log.info("build: module: plan job {d} done: {d} target(s)", .{ planJob, if (self.targets) |ts| ts.len else 0 });
+    }
+
+    /// awaitSubbuilds loads every submodule's want.build job (spawned by
+    /// scanModules) and fails this build if any of them failed. Loading also
+    /// records each submodule's output tree for the parent's targets and for
+    /// this build's own outfs. It is run's last step.
+    fn awaitSubbuilds(self: *Build) !void {
+        var failed = false;
+        for (self.submodules.items, 0..) |_, i| {
+            try self.ensureSubmodule(@intCast(i));
+            const sm = self.submodules.items[i];
+            if (!sm.failed) continue;
+            failed = true;
+            if (sm.err) |val| {
+                self.logFailure("sub-build", sm.job, val);
+            } else {
+                logErr("build: sub-build job {d} failed", .{sm.job});
+            }
+        }
+        if (failed) return error.SubbuildFailed;
+    }
+
+    /// ensureSubmodule loads the submodule at `index` if it is not loaded yet
+    /// and blocks until it is. Loading awaits the submodule's want.build job,
+    /// takes its output tree, and shifts it to this module's frame so
+    /// dependents can read it. Only one waiter loads; the rest wait on the
+    /// target condition. A failed build records `failed` (dependents get no
+    /// files from it).
+    fn ensureSubmodule(self: *Build, index: u32) !void {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+
+        if (index >= self.submodules.items.len) return error.UnknownSubmodule;
+
+        self.target_lock.lockUncancelable(io);
+        while (true) {
+            const sm = &self.submodules.items[index];
+            if (sm.done) {
+                self.target_lock.unlock(io);
+                return;
+            }
+            if (!sm.loading) {
+                sm.loading = true;
+                break;
+            }
+            self.target_cond.wait(io, &self.target_lock) catch |err| {
+                self.target_lock.unlock(io);
+                return err;
+            };
+        }
+        self.target_lock.unlock(io);
+
+        // A cancelled load must not strand waiters: record a failed result on
+        // every path out.
+        errdefer self.finishSubmodule(index, null, true, null);
+
+        const root = self.submodules.items[index].root;
+        var outfs: ?wantfs.Segment = null;
+        var failed = false;
+        var err_val: ?myc.AnyValue = null;
+        const res: ?sys.Result = if (self.jc.job.getChild(self.submodules.items[index].job)) |child| child.await() catch |err| blk: {
+            logErr("build: submodule \"{s}\": job failed: {s}", .{ root, @errorName(err) });
+            break :blk null;
+        } else |err| blk: {
+            logErr("build: submodule \"{s}\": no such job: {s}", .{ root, @errorName(err) });
+            break :blk null;
+        };
+        if (res) |r| switch (r) {
+            .ok => |val| {
+                if (sys.exec.task_marshaller.unwrapAnyValue(Output, io, self.state, self.jc.store.ro(), val)) |out_const| {
+                    var out = out_const;
+                    out.modcfg.deinit(self.state);
+                    outfs = shiftTree(io, alloc, self.jc.store, out.outfs, root) catch |err| blk: {
+                        logErr("build: submodule \"{s}\": unloadable output: {s}", .{ root, @errorName(err) });
+                        break :blk null;
+                    };
+                    failed = outfs == null;
+                } else |err| {
+                    logErr("build: submodule \"{s}\": unreadable output: {s}", .{ root, @errorName(err) });
+                    failed = true;
+                }
+            },
+            .err => |val| {
+                failed = true;
+                err_val = val;
+            },
+        } else failed = true;
+        self.finishSubmodule(index, outfs, failed, err_val);
+    }
+
+    /// finishSubmodule records a loaded submodule's result and wakes its
+    /// waiters.
+    fn finishSubmodule(self: *Build, index: u32, outfs: ?wantfs.Segment, failed: bool, err_val: ?myc.AnyValue) void {
+        const io = self.jc.io;
+        self.target_lock.lockUncancelable(io);
+        defer self.target_lock.unlock(io);
+        const sm = &self.submodules.items[index];
+        sm.loading = false;
+        sm.done = true;
+        sm.outfs = outfs;
+        sm.failed = failed;
+        sm.err = err_val;
+        self.target_cond.broadcast(io);
+    }
+
+    /// logFailure logs a failed job's err payload: its marshalled Failure (a
+    /// plain struct of three strings) when it unwraps.
+    fn logFailure(self: *Build, comptime what: []const u8, id: sys.JobID, val: myc.AnyValue) void {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+        const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+        if (sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, self.jc.store.ro(), val)) |fail| {
+            defer alloc.free(fail.code);
+            defer alloc.free(fail.message);
+            defer alloc.free(fail.trace);
+            logErr(what ++ " job {d} failed: {s}: {s}", .{ id, fail.code, fail.message });
+        } else |_| {
+            logErr(what ++ " job {d} failed", .{id});
+        }
+    }
+
+    /// checkPlan checks that the plan is valid for the module at `modpath` (a
+    /// key of Build.modules): no target writes over a file the module's source
+    /// tree already holds. (Writes into submodules are rejected by the Planner
+    /// itself, which has the submodule roots on its task and reports them as
+    /// plan diagnostics.)
+    ///
+    /// Violations are logged and fail the build with error.InvalidPlan. The
+    /// check is conservative — an output spec that *could* reach an existing
+    /// file counts — so an output that claims a broad extent (a suffix, or
+    /// all) can fail the plan even though the finished build might not have
+    /// written the path.
+    fn checkPlan(self: Build, modpath: []const u8, pl: Plan) !void {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+
+        // Every path the module's source tree already holds (module-frame).
+        const srcfs = self.modules.get(modpath) orelse return error.UnknownModule;
+        var src_paths = try collectPaths(io, alloc, self.jc.store.ro(), srcfs);
+        defer {
+            var kit = src_paths.keyIterator();
+            while (kit.next()) |k| alloc.free(k.*);
+            src_paths.deinit();
+        }
+
+        var invalid = false;
+        for (pl.targets) |t| {
+            const frame = fileDir(t.defined_at.path);
+            for (t.output) |spec| {
+                // Report the first existing file this spec would write over;
+                // the rest would repeat the same violation.
+                var kit = src_paths.keyIterator();
+                while (kit.next()) |path| {
+                    if (!try specCovers(alloc, t, frame, spec, path.*)) continue;
+                    const desc = try describeSpec(alloc, frame, spec);
+                    logErr("plan: {s}: output {s} writes over existing file \"{s}\"", .{ t.defined_at.path, desc, path.* });
+                    alloc.free(desc);
+                    invalid = true;
+                    break;
+                }
+            }
+        }
+        if (invalid) return error.InvalidPlan;
+    }
+
+    /// Submodule is one direct submodule's build: its root relative to this
+    /// module, its want.build child job, and the derived state its dependents
+    /// read. `loading`/`done` are guarded by target_lock and make loading lazy
+    /// and single-flight: the first waiter at a submodule's result awaits the
+    /// job and records `outfs`; the rest wait on target_cond.
+    const Submodule = struct {
+        /// root is the submodule's root, relative to this module's root.
+        root: []const u8,
+        /// job is the want.build child job spawned for it.
+        job: sys.JobID,
+        /// loading is set while a waiter loads the job's result.
+        loading: bool = false,
+        /// done is set once the load has recorded its outcome.
+        done: bool = false,
+        /// outfs is the submodule's output tree, positioned at `root` in this
+        /// module's frame. Null when its build failed.
+        outfs: ?wantfs.Segment = null,
+        /// failed is true when the submodule's build failed; its dependents
+        /// read no derived files from it.
+        failed: bool = false,
+        /// err is the raw failure payload, for logging.
+        err: ?myc.AnyValue = null,
+    };
+
+    /// TargetState is one target's progress in run's target phase: `done` is
+    /// set once the target's mvm.run job has finished (or its spawn failed),
+    /// so the targets that need it can start; `produced` is the finished
+    /// result placed in module-frame paths (see placeResult) — this target's
+    /// contribution to the derived filesystem its dependents read. It is null
+    /// until the target finishes and when it produced nothing readable.
+    const TargetState = struct {
+        done: bool = false,
+        produced: ?wantfs.Segment = null,
+    };
+
+    /// awaitTargetDone blocks until the target at `index` (a plan index) has
+    /// finished. It returns error.UnknownTarget when the index is not a
+    /// planned target.
+    fn awaitTargetDone(self: *Build, index: u32) !void {
+        const io = self.jc.io;
+        if (index >= self.target_states.len) return error.UnknownTarget;
+        self.target_lock.lockUncancelable(io);
+        defer self.target_lock.unlock(io);
+        while (!self.target_states[index].done) {
+            self.target_cond.wait(io, &self.target_lock) catch |err| return err;
+        }
+    }
+
+    /// finishTarget marks the target at `index` done, records the placed
+    /// result it contributes to the derived filesystem (null when it failed
+    /// or produced nothing), and wakes the targets waiting on it.
+    fn finishTarget(self: *Build, index: u32, produced: ?wantfs.Segment) void {
+        const io = self.jc.io;
+        self.target_lock.lockUncancelable(io);
+        defer self.target_lock.unlock(io);
+        self.target_states[index].produced = produced;
+        self.target_states[index].done = true;
+        self.target_cond.broadcast(io);
+    }
+
+    /// makeTarget is the per-target build step run calls once the plan is
+    /// validated: it blocks until every target this one needs (`target.needs`,
+    /// indexes into the plan) has finished — the inputs it reads may be those
+    /// targets' outputs, so they must be in the derived filesystem — then
+    /// spawns the target's do proc as an mvm.run child job of this build,
+    /// waits for that job to finish, and returns the job's id.
+    ///
+    /// The target runs against a build context assembled here: its input tree
+    /// — this module's sources it reads, overlaid with the placed results of
+    /// the targets it needs and with the sources and built files of every
+    /// submodule its inputs reach (waiting for those submodules first, see
+    /// inputTree) — and this build's jobs port, so the proc's build ops spawn
+    /// as children of the target's own run job.
+    /// The job's ok value is the FS the do proc produced; the target's placed
+    /// result is also recorded in its TargetState for its dependents, and the
+    /// caller can read the raw result from the returned id (see shapeResult).
+    fn makeTarget(self: *Build, index: u32, target: Target) anyerror!sys.JobID {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+        const wo = self.jc.store.wo();
+
+        // A failure anywhere below (a bad need, a failed spawn) marks this
+        // target finished too, so the targets that need it never wait on a
+        // target that will not run.
+        errdefer self.finishTarget(index, null);
+
+        // Block until every target this one needs has finished.
+        for (target.needs) |need| try self.awaitTargetDone(need);
+
+        // This module's tree is the one with a gap at each submodule root.
+        const srcfs = self.modules.get("") orelse return error.UnknownModule;
+
+        // The derived filesystem's state for this target: the finished
+        // results of the targets it needs, in needs order ("", module-frame),
+        // and the sources and built files of every submodule it reads
+        // (need_submodules, derived by the planner; each is loaded by waiting
+        // on its build). A failed target or submodule contributes nothing.
+        var derived = std.array_list.Managed(InputPart).init(alloc);
+        defer derived.deinit();
+        for (target.needs) |need| {
+            if (self.target_states[need].produced) |produced| {
+                try derived.append(.{ .seg = produced });
+            }
+        }
+        for (target.need_submodules) |i| {
+            try self.ensureSubmodule(i);
+            const sm = self.submodules.items[i];
+            // The submodule's original files are the tree picked at scan
+            // time; its built files are the loaded output, already in this
+            // module's frame.
+            if (self.modules.get(sm.root)) |subsrcfs| {
+                try derived.append(.{ .seg = subsrcfs, .prefix = sm.root });
+            }
+            if (sm.outfs) |outfs| try derived.append(.{ .seg = outfs });
+        }
+        const input = try inputTree(io, alloc, self.jc.store, srcfs, target, derived.items);
+
+        // The jobs port is the sys port (token 0): the VM resolves it to the
+        // running job's JobCtx, so the do proc's build ops become children of
+        // the target's own mvm.run job.
+        const sys_port = try self.jc.job.system.add_port(.sys);
+        const ctx = models.BuildCtx{
+            .jobs = .{ .token = sys_port.token },
+            .input = input,
+        };
+
+        const task = sys.Task{
+            .op_name = try zigcelium.marshal([]const u8, io, wo, sys.exec.mvm.OP_RUN),
+            .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.mvm.RunTask, io, wo, .{
+                // The do proc compiles against the permissive Work shape
+                // (Proc build.Ctx AnyValue), so mvm.run flattens the result:
+                // the ok value is the produced FS itself.
+                .main = try sys.exec.task_marshaller.makeAnyValue(models.Work, io, wo, target.work),
+                .env = try sys.exec.task_marshaller.makeAnyValue(models.BuildCtx, io, wo, ctx),
+            }),
+        };
+        const child = try self.jc.spawn(task, self.jc.limit());
+        try self.jc.start(child);
+        std.log.info("build: target {s}: spawned mvm.run job {d}", .{ target.defined_at.path, child });
+
+        // Wait for the target itself: its dependents start only once it has
+        // finished. A job fault stays recorded in the job for run's target
+        // phase to report.
+        const job = try self.jc.job.getChild(child);
+        const res = job.await() catch null;
+        var produced: ?wantfs.Segment = null;
+        if (res) |r| switch (r) {
+            .ok => |val| {
+                // A successful target contributes its result, placed in
+                // module-frame paths, to the derived filesystem.
+                if (sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), val)) |raw| {
+                    produced = placeResult(io, alloc, self.jc.store, target, raw) catch |err| blk: {
+                        logErr("build: target {s}: unplaceable result: {s}", .{ target.defined_at.path, @errorName(err) });
+                        break :blk null;
+                    };
+                } else |err| {
+                    logErr("build: target {s}: unreadable result: {s}", .{ target.defined_at.path, @errorName(err) });
+                }
+            },
+            .err => {},
+        };
+        self.finishTarget(index, produced);
+        return child;
+    }
+};
+
+/// Result is one finished target's outcome: the FS its do proc produced (ok),
+/// or the Failure value from its mvm.run job (err).
+pub const Result = union(enum) {
+    ok: wantfs.Segment,
+    err: myc.AnyValue, // can change this to whatever comes back from a failed Job.
+};
+
+/// Output is the build output.
+/// It does not necessarily mean the build was successful.
+pub const Output = struct {
+    /// srcfs is the module's original files: the source tree the build was
+    /// started with, including the submodules' subtrees.
+    srcfs: wantfs.Segment,
+    /// outfs holds the files the build produced, in module-frame paths: every
+    /// successful target's result placed at its outputs, plus every
+    /// submodule's outfs placed at its root (each submodule's output already
+    /// contains its own submodules'). It does not repeat the sources; srcfs
+    /// and outfs are disjoint, so their merge is the full built module.
+    outfs: wantfs.Segment,
+    /// modcfg is the parsed module config.
+    modcfg: ModuleConfig,
+    /// targets is the module's planned targets, in path order.
+    targets: []const Target,
+    /// results holds one finished result per target, in plan order. A target
+    /// whose job faulted (rather than returning an err result) leaves no
+    /// entry.
+    results: []Result,
+    /// all_ok is true when every target succeeded; want_exec passes the
+    /// Output as the job's err when it is false.
+    all_ok: bool,
+};

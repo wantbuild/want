@@ -215,6 +215,19 @@ pub const FilterFn = fn (ent: Entry) bool;
 /// KeySpan is the key range that an index covers, ordered by Key.compare.
 pub const KeySpan = Span(Key, Key.compare);
 
+/// freeSpan releases the path buffers that `Segment.spanAlloc` allocated for
+/// `span`'s `.include` bounds. Passing any other span is a no-op.
+pub fn freeSpan(a: std.mem.Allocator, span: KeySpan) void {
+    switch (span.beg) {
+        .include => |key| a.free(key.path),
+        .exclude, .none => {},
+    }
+    switch (span.end) {
+        .include => |key| a.free(key.path),
+        .exclude, .none => {},
+    }
+}
+
 /// Placement is one mount for `Segment.place`: a name and the single-file
 /// Segment placed at it.
 pub const Placement = struct {
@@ -268,12 +281,12 @@ pub const Segment = packed struct {
         return seg.idx.first;
     }
 
-    /// span returns the key range this segment covers, from its first key
+    /// spanAlloc returns the key range this segment covers, from its first key
     /// (`idx.first`, a full key) through the last key (`idx.first` with
-    /// `idx.last` applied as a delta). The two decoded paths are written into
-    /// `first_buf` and `last_buf`, which the caller owns; the returned span
-    /// borrows them.
-    pub fn span(seg: Segment, io: std.Io, ro: stores.RO, first_buf: []u8, last_buf: []u8) !KeySpan {
+    /// `idx.last` applied as a delta). The two decoded paths are allocated
+    /// with `a` and borrowed by the returned span; the caller owns them and
+    /// must release them with `freeSpan`.
+    pub fn spanAlloc(seg: Segment, io: std.Io, a: std.mem.Allocator, ro: stores.RO) !KeySpan {
         const first_mkey = seg.idx.first;
         const last_mkey = seg.idx.last;
 
@@ -281,8 +294,9 @@ pub const Segment = packed struct {
         // end_at_delta is the absolute end_at.
         if (first_mkey.backup != 0) return error.InvalidWireBackup;
         const first_len: usize = first_mkey.append.len;
-        if (first_len > first_buf.len) return error.PathTooLong;
-        const first_path = first_buf[0..first_len];
+        if (first_len > MAX_PATH_LEN) return error.PathTooLong;
+        const first_path = try a.alloc(u8, first_len);
+        errdefer a.free(first_path);
         if (first_len > 0) {
             const n: usize = try ro.get(io, first_mkey.append.ref.cid, first_path);
             if (n != first_len) return error.InvalidLoadSize;
@@ -296,8 +310,9 @@ pub const Segment = packed struct {
         const keep = first_len - backup;
         const append_len: usize = last_mkey.append.len;
         const last_len = keep + append_len;
-        if (last_len > last_buf.len) return error.PathTooLong;
-        const last_path = last_buf[0..last_len];
+        if (last_len > MAX_PATH_LEN) return error.PathTooLong;
+        const last_path = try a.alloc(u8, last_len);
+        errdefer a.free(last_path);
         @memcpy(last_path[0..keep], first_path[0..keep]);
         if (append_len > 0) {
             const n: usize = try ro.get(io, last_mkey.append.ref.cid, last_path[keep..last_len]);
@@ -854,6 +869,70 @@ pub fn filter(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: Segment, 
         try w.push(io, entry);
     }
     return w.flush(io);
+}
+
+/// merge merges a stack of segments, with later segments taking precedence:
+/// an entry from a later segment replaces an earlier entry under the same
+/// key.
+pub fn merge(io: std.Io, a: std.mem.Allocator, s: stores.RW, segs: []const Segment) !Segment {
+    // TODO: try to use mergeOD, detect NotOrdered, NotDisjoint, and fallback.
+    var w = UnorderedWriter.init(a, s.wo());
+    defer w.deinit();
+    // UnorderedWriter borrows each put path until flush, but an iterator's
+    // path buffer is reused across entries (and freed with the iterator), so
+    // every put path is copied out first.
+    var paths = std.array_list.Managed([]u8).init(a);
+    defer {
+        for (paths.items) |p| a.free(p);
+        paths.deinit();
+    }
+    for (segs) |seg| {
+        var it = try Iter.init(io, a, s.ro(), seg, .{});
+        defer it.deinit();
+        while (try it.next(io)) |ent| {
+            const path: []u8 = try a.dupe(u8, ent.key.path);
+            errdefer a.free(path);
+            try paths.append(path);
+            try w.put(io, .{ .key = .{ .path = path, .end_at = ent.key.end_at }, .value = ent.value });
+        }
+    }
+    return w.flush(io);
+}
+
+/// mergeOD merges ordered, disjoint segments
+pub fn mergeOD(io: std.Io, a: std.mem.Allocator, s: stores.RW, segs: []const Segment) !Segment {
+    var spans = try a.alloc(KeySpan, segs.len);
+    defer a.free(spans);
+    var span_count: usize = 0;
+    defer for (spans[0..span_count]) |span| freeSpan(a, span);
+    for (segs, 0..) |seg, i| {
+        spans[i] = try seg.spanAlloc(io, a, s.ro());
+        span_count = i + 1;
+    }
+    // isSorted fails only when a span is before its predecessor; overlapping
+    // spans pass here and are reported as NotDisjoint by the loop below.
+    if (!std.sort.isSorted(KeySpan, spans, {}, spanLessThan)) return error.NotOrdered;
+    if (spans.len > 1) {
+        for (0..spans.len - 1) |i| {
+            if (KeySpan.compare(spans[i], spans[i + 1]) == .eq) return error.NotDisjoint;
+        }
+    }
+
+    var w = Writer.init(a, s.wo());
+    defer w.deinit();
+    for (segs) |seg| {
+        var it = try Iter.init(io, a, s.ro(), seg, .{});
+        defer it.deinit();
+        try w.copyAll(io, &it);
+    }
+    return w.flush(io);
+}
+
+/// spanLessThan orders spans by KeySpan.compare for std.sort: `x` strictly
+/// before `y`. Overlaps compare equal, so mergeOD's ordering check lets them
+/// through and reports them as NotDisjoint instead.
+fn spanLessThan(_: void, x: KeySpan, y: KeySpan) bool {
+    return KeySpan.compare(x, y) == .lt;
 }
 
 test {

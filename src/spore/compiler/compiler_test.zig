@@ -1807,7 +1807,7 @@ test "a value is crafted into a unit array" {
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 7));
     const result = try r.runProcSync(proc_value, args);
 
-    const A = myc.Array(myc.Array(u1, 8), 1);
+    const A = myc.Array(myc.Array(myc.Bit, 8), 1);
     const want_val: A = .{ .slots = 0b00000111 };
     try expectValue(&r, result, A, want_val);
 }
@@ -1877,7 +1877,8 @@ test "call syntax accesses an array slot" {
     const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
     const result = try r.runProcSync(proc_value, args);
 
-    try expectValue(&r, result, u1, 1);
+    // The slot holds a Bit: a lone bit, which is a bool on the Zig side.
+    try expectValue(&r, result, bool, true);
 }
 
 test "call syntax assigns an array slot" {
@@ -2974,6 +2975,37 @@ test "#loop accepts runtime proc values whose types are known" {
     try expectValue(&r, result, u8, @as(u8, 5));
 }
 
+test "#xor broadcasts over bit strings" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // 12 xor 5 = 9, element-wise over the 8 bits of the operands.
+    const proc_value = try r.compileSymbol(
+        \\.f = \(x: B8) B8 { (#xor x 5) }
+        \\
+    , "f");
+
+    const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 12));
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, @as(u8, 9));
+}
+
+test "#xor rejects operands that do not match" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    // A B8 and a B16 cannot be xored element-wise.
+    _ = r.compileModule(".f = \\(x: B8, y: B16) B16 { (#xor x y) }\n", &diags) catch {};
+    var found = false;
+    for (diags.items.items) |d| {
+        if (std.mem.indexOf(u8, d.msg, "xor requires two matching operands") != null) found = true;
+    }
+    try std.testing.expect(found);
+}
+
 test "#map over an Array builds a concat tree" {
     var r = Runner.init();
     defer r.deinit();
@@ -3222,7 +3254,9 @@ test "#anyType and #unwrapAnyType assemble and recover the same descriptor Ref" 
     const U = myc.Product(&.{});
     const args = try myc.AnyValue.init(U, r.io(), r.wo(), U{ .data = .{} });
     const result = try r.runProcSync(proc_value, args);
-    try expectValue(&r, result, u1, 1);
+
+    // Bit is the proc's declared out type: a lone bit (bool on the Zig side).
+    try expectValue(&r, result, bool, true);
 }
 
 test "#unwrapAnyType produces the descriptor of the named type" {

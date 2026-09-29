@@ -89,21 +89,23 @@ fn countNode(node: *const Node, c: *Snapshot.Counts) void {
     for (node.children) |*child| countNode(child, c);
 }
 
-/// buildSnapshot captures `wbs`'s root jobs and their descendants as plain
-/// data. Wall-clock times come from the system clock; `started_ms` is the
-/// build's start time, captured by the caller.
+/// buildSnapshot captures the build's root jobs and their descendants as plain
+/// data. A build now runs as one root `want.build` job whose tree holds the
+/// plan, sub-build, and target jobs, so `roots` is that job (root jobs without
+/// a plan label render by operation name). Wall-clock times come from the
+/// system clock; `started_ms` is the build's start time, captured by the
+/// caller.
 pub fn buildSnapshot(
     alloc: std.mem.Allocator,
     system: *sys.System,
-    wbs: *want.WBS,
+    roots: []const *sys.Job,
     started_ms: i128,
 ) !Snapshot {
     const now_ms: i128 = std.Io.Timestamp.now(system.io, .real).toMilliseconds();
 
-    const roots = try wbs.roots(alloc);
     const nodes = try alloc.alloc(Node, roots.len);
-    for (roots, 0..) |root, i| {
-        nodes[i] = try nodeFromJob(alloc, system, root.job, root.id, root.src, root.target, 0);
+    for (roots, 0..) |job, i| {
+        nodes[i] = try nodeFromJob(alloc, system, job, job.fqid, "", null, 0);
     }
     return .{ .started_ms = started_ms, .now_ms = now_ms, .roots = nodes };
 }
@@ -138,7 +140,10 @@ fn nodeFromJob(
         .label = if (label.len > 0) try alloc.dupe(u8, label) else "",
     };
     if (target) |t| {
-        node.target_root = if (t.root.len > 0) try alloc.dupe(u8, t.root) else "";
+        // A target's frame — the directory its output specs live in — is the
+        // directory of its planning file.
+        const frame = fileDir(t.defined_at.path);
+        node.target_root = if (frame.len > 0) try alloc.dupe(u8, frame) else "";
         node.target_unit = t.unit == 1;
         node.target_in = try specsText(alloc, t.input);
         node.target_out = try specsText(alloc, t.output);
@@ -205,6 +210,12 @@ fn resultCid(info: sys.JobInfo) ?u256 {
     }
 }
 
+/// fileDir returns the directory component of `path` (everything up to the
+/// last slash), or "" when the path has none.
+fn fileDir(path: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
+}
+
 /// specsText renders a spec list the same way the build's plan logging does:
 /// `unit "x"`, `prefix "x"`, `suffix "x"`, joined by commas.
 fn specsText(alloc: std.mem.Allocator, specs: []const want.PathSet) ![]const u8 {
@@ -214,6 +225,7 @@ fn specsText(alloc: std.mem.Allocator, specs: []const want.PathSet) ![]const u8 
         if (i > 0) try buf.writer.writeAll(", ");
         switch (spec) {
             .empty => try buf.writer.writeAll("empty"),
+            .all => try buf.writer.writeAll("all"),
             .unit => |p| try buf.writer.print("unit \"{s}\"", .{p}),
             .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
             .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),

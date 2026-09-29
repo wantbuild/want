@@ -32,6 +32,7 @@ const values = myc;
 /// `marshal`.
 pub fn can_marshal(x: type) bool {
     return switch (@typeInfo(x)) {
+        .bool => true,
         .void => true,
         .int => |int_info| int_info.signedness == .unsigned,
         .array => |arr_info| can_marshal(arr_info.child),
@@ -187,8 +188,8 @@ fn typeOfMarshalCtx(comptime self: Marshaller, comptime T: type) type {
     if (comptime self.annotates(T)) {
         return values.Distinct(annotatedBase(self, T), Mark(T));
     }
-    // Mycelium value types (unsigned ints, void, arrays of values, Ref,
-    // List, Sum, Product, ...) are stationary. Signed integers are not
+    // Mycelium value types (bool, unsigned ints, void, arrays of values,
+    // Ref, List, Sum, Product, ...) are stationary. Signed integers are not
     // supported even though `isValue` accepts them.
     if (comptime myc.isValue(T)) {
         if (comptime isSignedInt(T)) {
@@ -533,27 +534,20 @@ fn marshalListCtx(comptime self: Marshaller, comptime T: type, io: std.Io, wo: s
 pub fn deriveAnyType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.AnyType {
     // An annotated struct/union/enum is a values.Distinct: derive its
     // descriptor structurally (base type + TypeInfo/EnumInfo mark) so nested
-    // annotations — notably an Enum's Array[Bit, n] base — are honored.
+    // annotations are honored. An Enum's base is an N-bit integer, which
+    // derives to Array[Bit, n] including n == 1.
     if (comptime isDistinct(T)) {
         const base = @field(T, "base_elem");
-        const base_at = if (comptime @typeInfo(base) == .int)
-            // Enum base: force Array[Bit, n], including the 1-bit case that
-            // mycelium would canonicalize to the leaf Bit.
-            try myc.AnyType.init(myc.ArrayType, io, wo, .{
-                .elem = try myc.AnyType.init(myc.BitType, io, wo, myc.BitType{}),
-                .len = @intCast(@bitSizeOf(base)),
-            })
-        else
-            try deriveAnyType(base, io, wo);
+        const base_at = try deriveAnyType(base, io, wo);
         const mark = try T.mark(io, wo);
         return myc.AnyType.initDyn(io, wo, .{ .distinct = .{ .base = base_at, .mark = mark } });
     }
     switch (@typeInfo(T)) {
+        .bool => return myc.AnyType.init(myc.BitType, io, wo, myc.BitType{}),
         .int => |i| {
-            if (i.bits == 1) {
-                return myc.AnyType.init(myc.BitType, io, wo, .{});
-            }
-            const bit_at = try deriveAnyType(u1, io, wo);
+            // Every unsigned integer (including u1) is Array[Bit, n]: a
+            // width-n bit string. The leaf Bit is a lone bit (bool).
+            const bit_at = try myc.AnyType.init(myc.BitType, io, wo, myc.BitType{});
             return myc.AnyType.init(myc.ArrayType, io, wo, .{
                 .elem = bit_at,
                 .len = @intCast(i.bits),

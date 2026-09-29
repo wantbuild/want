@@ -25,24 +25,24 @@ fn applyAccel(comptime T: type, acc: accels.Accel, a: T, b: T, expected: T) !voi
 }
 
 test "xor accelerator" {
-    try applyAccel(myc.Bit, try accels.Accels.xor(), 0, 0, 0);
-    try applyAccel(myc.Bit, try accels.Accels.xor(), 1, 0, 1);
-    try applyAccel(myc.Bit, try accels.Accels.xor(), 0, 1, 1);
-    try applyAccel(myc.Bit, try accels.Accels.xor(), 1, 1, 0);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), false, false, false);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), true, false, true);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), false, true, true);
+    try applyAccel(myc.Bit, try accels.Accels.xor(), true, true, false);
 }
 
 test "or accelerator" {
-    try applyAccel(myc.Bit, try accels.Accels.orr(), 0, 0, 0);
-    try applyAccel(myc.Bit, try accels.Accels.orr(), 1, 0, 1);
-    try applyAccel(myc.Bit, try accels.Accels.orr(), 0, 1, 1);
-    try applyAccel(myc.Bit, try accels.Accels.orr(), 1, 1, 1);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), false, false, false);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), true, false, true);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), false, true, true);
+    try applyAccel(myc.Bit, try accels.Accels.orr(), true, true, true);
 }
 
 test "and accelerator" {
-    try applyAccel(myc.Bit, try accels.Accels.aand(), 0, 0, 0);
-    try applyAccel(myc.Bit, try accels.Accels.aand(), 1, 0, 0);
-    try applyAccel(myc.Bit, try accels.Accels.aand(), 0, 1, 0);
-    try applyAccel(myc.Bit, try accels.Accels.aand(), 1, 1, 1);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), false, false, false);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), true, false, false);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), false, true, false);
+    try applyAccel(myc.Bit, try accels.Accels.aand(), true, true, true);
 }
 
 test "add32 accelerator" {
@@ -71,7 +71,7 @@ test "zero and one ops" {
         const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
         const args = try emptyAv(mem.wo());
         const res = try v.apply(ro, proc, args);
-        const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, 0));
+        const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, false));
         try std.testing.expectEqual(want.ref.cid, res.ref.cid);
     }
     {
@@ -83,7 +83,7 @@ test "zero and one ops" {
         const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
         const args = try emptyAv(mem.wo());
         const res = try v.apply(ro, proc, args);
-        const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, 1));
+        const want = try myc.AnyValue.init(myc.Bit, std.testing.io, mem.wo(), @as(myc.Bit, true));
         try std.testing.expectEqual(want.ref.cid, res.ref.cid);
     }
 }
@@ -113,7 +113,7 @@ test "bit-op mux logic interprets correctly" {
     const proc: myc.Proc(anyopaque, anyopaque) = .{ .prog = prog };
     const P = myc.Product(&.{ myc.Bit, myc.Bit });
 
-    const cases = [_][3]u1{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 1, 1, 1 } };
+    const cases = [_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ true, true, true } };
     for (cases) |c| {
         const p: P = .{ .data = .{ .@"0" = c[0], .@"1" = c[1] } };
         const args = try myc.AnyValue.init(P, std.testing.io, mem.wo(), p);

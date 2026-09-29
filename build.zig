@@ -214,10 +214,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    // `embedded` exposes the generated payload binaries (src/embedded/, written
+    // by the `embedded_bins` step) as module constants. It is rooted at
+    // src/embedded.zig so modules rooted in subdirectories (`sys`, `exec`) can
+    // embed the binaries without importing outside their module paths.
+    const embedded_mod = b.addModule("embedded", .{
+        .root_source_file = b.path("src/embedded.zig"),
+        .target = target,
+    });
+
     // `sys` is the core system module. It must NOT depend on the UI (raylib);
     // only the `want_ui` entry point pulls in the UI.
     const sys_mod = b.addModule("sys", .{
-        .root_source_file = b.path("src/root.zig"),
+        .root_source_file = b.path("src/sys/root.zig"),
         .target = target,
         .link_libc = true,
         .link_libcpp = false,
@@ -233,14 +242,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "zwasm", .module = zwasm_module },
             .{ .name = "lmdb", .module = lmdb_module },
+            .{ .name = "embedded", .module = embedded_mod },
         },
         .error_tracing = is_native,
     });
 
     // `want` is the build-system module: it plans and runs builds from a source
-    // snapshot, owns PathSet, and provides the want-init task builder. It depends
-    // on `sys` (for the System and wasm executor) but not on `pipeline`: the
-    // dependency runs the other way, so `pipeline` can build on `want`.
+    // snapshot and owns PathSet. It depends on `sys` (for the System and wasm
+    // executor) but not on `pipeline`: the dependency runs the other way, so
+    // `pipeline` can build on `want`.
     const want_mod = b.addModule("want", .{
         .root_source_file = b.path("src/want/root.zig"),
         .target = target,
@@ -255,6 +265,37 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stdlib", .module = want_stdlib_mod },
         },
     });
+
+    // `exec` is the executor module (src/exec/root.zig): the job executors
+    // System drives (linux, wasm, mvm, download, spore, want) plus the shared
+    // task marshaller and single-flight/cache helpers. It imports `sys` for
+    // System/JobCtx and `want` for the want executor's Build state; `sys`
+    // imports it back for the System's `execs` field, so the two modules form a
+    // cycle, which Zig's lazy analysis handles.
+    const exec_mod = b.addModule("exec", .{
+        .root_source_file = b.path("src/exec/root.zig"),
+        .target = target,
+        .link_libc = true,
+        .link_libcpp = false,
+        .imports = &.{
+            .{ .name = "sys", .module = sys_mod },
+            .{ .name = "stores", .module = stores_mod },
+            .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
+            .{ .name = "zigcelium", .module = zigcelium_mod },
+            .{ .name = "mvm", .module = mvm_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
+            .{ .name = "spore", .module = spore_mod },
+            .{ .name = "zwasm", .module = zwasm_module },
+            .{ .name = "lmdb", .module = lmdb_module },
+            .{ .name = "want", .module = want_mod },
+            .{ .name = "embedded", .module = embedded_mod },
+        },
+        .error_tracing = is_native,
+    });
+    // `sys` uses the executor module for System.execs; wire the import after
+    // the fact since exec needs sys first (a module cycle).
+    sys_mod.addImport("exec", exec_mod);
 
     // `pipeline` is the continuous-build module. A WorkTree watches a directory
     // and publishes snapshots of its contents; a Pipeline turns snapshot
@@ -332,6 +373,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "zigcelium", .module = zigcelium_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "mycelium", .module = mycelium_mod },
+            .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "spore", .module = spore_mod },
             .{ .name = "want", .module = want_mod },
             .{ .name = "pipeline", .module = pipeline_mod },
@@ -419,33 +461,12 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    // `want-init` is the WASI entrypoint for the `want` build system, rooted
-    // at src/want/init.zig. It imports only `harness`, keeping the dep graph
-    // free of `sys`/`zwasm`/libc so the wasi-libc crt1 is not linked and the
-    // module's own `export fn _start` is the WASI entry symbol (matching the
-    // payload_test_main.zig pattern). `link_libc = false` guards against
-    // regressions: adding a libc-dependent import will fail the build.
-    const want_init_exe = b.addExecutable(.{
-        .name = "want-init",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/want/init.zig"),
-            .target = b.resolveTargetQuery(.{
-                .cpu_arch = .wasm32,
-                .os_tag = .wasi,
-            }),
-            .optimize = optimize,
-            .link_libc = false,
-            .imports = &.{
-                .{ .name = "harness", .module = harness_mod },
-            },
-        }),
-    });
-
+    // The remaining wasm build is `want-wasm-payload-test`, the payload the
+    // host wasm executor runs in its tests.
     const embedded_bins = b.addUpdateSourceFiles();
     embedded_bins.addCopyFileToSource(shim_exe.getEmittedBin(), "src/embedded/want-shim");
     embedded_bins.addCopyFileToSource(payload_test_exe.getEmittedBin(), "src/embedded/want-payload-test");
     embedded_bins.addCopyFileToSource(wasm_payload_test_exe.getEmittedBin(), "src/embedded/want-wasm-payload-test.wasm");
-    embedded_bins.addCopyFileToSource(want_init_exe.getEmittedBin(), "src/want/embedded/want-init.wasm");
 
     const exe = b.addExecutable(.{
         .name = "want",
@@ -479,9 +500,8 @@ pub fn build(b: *std.Build) void {
     //               build modules, but never `ui`, so it does not link raylib.
     //   - `want-ui` the interactive UI (src/ui/main.zig). It links raylib and
     //               launches the UI immediately; it has no CLI dispatch.
-    // The WASI `want-init.wasm` and the shim/payload test binaries are inputs to
-    // `embedded_bins` (they are @embedFile'd into host modules), not installed
-    // artifacts.
+    // The shim/payload test binaries are inputs to `embedded_bins` (they are
+    // @embedFile'd into host modules), not installed artifacts.
     b.installArtifact(exe);
     b.installArtifact(ui_exe);
 
@@ -569,16 +589,26 @@ pub fn build(b: *std.Build) void {
         .root_module = tui_mod,
     });
     tui_tests.step.dependOn(&embedded_bins.step);
-    const mod_tests = b.addTest(.{
+    // `sys` tests run the tests declared inside the sys library module itself
+    // (src/sys/root.zig pulls in src/sys/test.zig -> sys_test.zig and
+    // resource.zig). It embeds the shim/payload binaries, so it depends on
+    // `embedded_bins` first.
+    const sys_tests = b.addTest(.{
         .root_module = sys_mod,
     });
-    mod_tests.step.dependOn(&embedded_bins.step);
+    sys_tests.step.dependOn(&embedded_bins.step);
 
-    // `want` tests cover src/want/test.zig, which runs the embedded
-    // `want-init.wasm` through the host wasm executor. The test's
-    // `@embedFile("embedded/want-init.wasm")` resolves to
-    // `src/want/embedded/want-init.wasm`, so every artifact depends on
-    // `embedded_bins`.
+    // `exec` tests run the tests declared inside the exec module itself
+    // (src/exec/root.zig pulls in every executor's test file, e.g.
+    // linux/spawn_test.zig and want/want_test.zig). It embeds the
+    // shim/payload binaries, so it depends on `embedded_bins` first.
+    const exec_tests = b.addTest(.{
+        .root_module = exec_mod,
+    });
+    exec_tests.step.dependOn(&embedded_bins.step);
+
+    // `want` tests cover src/want/test.zig. The test artifacts depend on
+    // `embedded_bins` for the shim/payload binaries the host modules embed.
     //
     // The file's tests are split across several filtered artifacts because a
     // single test artifact runs its tests serially, and this file was the long
@@ -609,14 +639,13 @@ pub fn build(b: *std.Build) void {
         &.{"Struct/TaggedUnion"},
         // Stdlib parse/compile/tool tests plus the planning tests.
         &.{
-            "embedded",      "importable",  "packages compile",
-            "ctxPort",       "assembleCtx", "want-init",
-            "tool/",         "plan",        "Module.load",
-            "module config", "shapeResult",
+            "embedded", "importable",    "packages compile",
+            "ctxPort",  "assembleCtx",   "tool/",
+            "plan",     "module config", "shapeResult",
         },
         // The build-integration tests. Naming these precisely keeps them
         // disjoint from group 2 (e.g. the "build-context" test above).
-        &.{ "build runs", "build shifts", "build/execs", "build/test.want" },
+        &.{ "Build", "build/execs", "build/test.want" },
     };
     wantTestFilterGuard(b, "src/want/test.zig", &want_test_filters);
     const want_test_runs = blk: {
@@ -673,16 +702,20 @@ pub fn build(b: *std.Build) void {
     const tui_step = b.step("tui", "Build and test the terminal renderer module");
     tui_step.dependOn(&b.addRunArtifact(tui_tests).step);
 
+    const sys_step = b.step("sys", "Build and test the sys module");
+    sys_step.dependOn(&b.addRunArtifact(sys_tests).step);
+
+    const exec_step = b.step("exec", "Build and test the exec module");
+    exec_step.dependOn(&b.addRunArtifact(exec_tests).step);
+
     const pipeline_step = b.step("pipeline", "Build and test the pipeline module");
     pipeline_step.dependOn(&b.addRunArtifact(pipeline_tests).step);
 
-    // `want` covers both the `sys` library module (src/root.zig), the `want`
-    // module test (src/want/test.zig runs want-init.wasm on the wasm executor),
-    // and the application's `cmd` root module (src/cmd/main.zig), since a test
-    // executable only covers one module at a time. The pipeline module has its
-    // own `pipeline` step.
-    const want_step = b.step("want", "Build and test the sys, want, and cmd modules");
-    want_step.dependOn(&b.addRunArtifact(mod_tests).step);
+    // `want` covers the `want` module test (src/want/test.zig) and the
+    // application's `cmd` root module (src/cmd/main.zig), since a test
+    // executable only covers one module at a time. The `sys`, `exec`, and
+    // `pipeline` modules have their own steps.
+    const want_step = b.step("want", "Build and test the want and cmd modules");
     for (&want_test_runs) |run| want_step.dependOn(&run.step);
     want_step.dependOn(&b.addRunArtifact(exe_tests).step);
 
@@ -703,6 +736,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(wantfs_step);
     test_step.dependOn(wantignore_step);
     test_step.dependOn(tui_step);
+    test_step.dependOn(sys_step);
+    test_step.dependOn(exec_step);
     test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
 
@@ -755,8 +790,7 @@ pub fn build(b: *std.Build) void {
     // Every test root. Executables do not compile `test` blocks, so each root
     // is duplicated as a check-only `addTest` (no matching `addRunArtifact`, so
     // the tests are type-checked but never run). Several @embedFile the
-    // generated shim/payload/want-init binaries, hence the `embedded_bins`
-    // dependency.
+    // generated shim/payload binaries, hence the `embedded_bins` dependency.
     const check_test_modules = [_]*std.Build.Module{
         stores_tests.root_module,
         mycelium_tests.root_module,
@@ -767,7 +801,8 @@ pub fn build(b: *std.Build) void {
         wantignore_tests.root_module,
         tui_tests.root_module,
         pipeline_tests.root_module,
-        mod_tests.root_module,
+        sys_tests.root_module,
+        exec_tests.root_module,
         want_test_mod,
         exe_tests.root_module,
     };

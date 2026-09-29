@@ -211,3 +211,10 @@ pub fn flush(self: *This, io: std.Io) !Segment {
         },
     };
 }
+
+/// copyAll copies all entries from an iterator
+pub fn copyAll(w: *@This(), io: std.Io, it: *wantfs.Iter) !void {
+    while (try it.next(io)) |ent| {
+        try w.push(io, ent);
+    }
+}

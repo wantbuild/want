@@ -10,7 +10,6 @@
 
 const std = @import("std");
 const sys = @import("sys");
-const want = @import("want");
 const model = @import("model.zig");
 const render = @import("render.zig");
 
@@ -28,7 +27,10 @@ pub const Reporter = struct {
     io: std.Io,
     alloc: std.mem.Allocator,
     system: *sys.System,
-    wbs: *want.WBS,
+    /// root is the build's root job (a want.build job): the whole build tree
+    /// the reporter paints. The job is owned by the system's root-job cache
+    /// and must outlive the reporter.
+    root: *sys.Job,
     started_ms: i128,
     color: bool,
     /// lock serializes every write to the shared terminal: frames from the
@@ -48,7 +50,7 @@ pub const Reporter = struct {
         alloc: std.mem.Allocator,
         io: std.Io,
         system: *sys.System,
-        wbs: *want.WBS,
+        root: *sys.Job,
         started_ms: i128,
         color: bool,
     ) !*Reporter {
@@ -58,7 +60,7 @@ pub const Reporter = struct {
             .io = io,
             .alloc = alloc,
             .system = system,
-            .wbs = wbs,
+            .root = root,
             .started_ms = started_ms,
             .color = color,
         };
@@ -85,7 +87,8 @@ pub const Reporter = struct {
     }
 
     /// deinit finishes (freezing if the caller never finished) and frees the
-    /// reporter. Must run while the WBS it was started with is still alive.
+    /// reporter. The root job it borrows is owned by the system's root-job
+    /// cache.
     pub fn deinit(self: *Reporter) void {
         if (!self.finished.load(.acquire)) self.finish(.failed);
         self.alloc.destroy(self);
@@ -156,7 +159,7 @@ pub const Reporter = struct {
         defer arena.deinit();
         const a = arena.allocator();
 
-        const snap = try model.buildSnapshot(a, self.system, self.wbs, self.started_ms);
+        const snap = try model.buildSnapshot(a, self.system, &.{self.root}, self.started_ms);
         const size = terminalSize(self.io) catch TerminalSize{ .rows = 24, .cols = 80 };
         const width: usize = if (size.cols > 0) size.cols else 80;
         const rows: usize = if (size.rows > 0) size.rows else 24;

@@ -45,7 +45,14 @@ pub fn Cached(comptime Slow: type, comptime Fast: type) type {
             const n = try self.slow.get(io, cid, buf);
             self.lock.lockUncancelable(io);
             defer self.lock.unlock(io);
-            if (n > 0) {
+            // Warm the fast layer only when the read was complete. A get whose
+            // buffer filled up may have read just a prefix of the blob: caching
+            // that prefix under the blob's CID would then serve short reads to
+            // every later caller (a full-buffer read silently truncated). The
+            // one caller that reads prefixes is the compiler loading a prog's
+            // data prefix (mycelium AnyProg.sync), and a truncated warm turned
+            // its subsequent full read into a bogus CID (error.CIDChanged).
+            if (n > 0 and n < buf.len) {
                 try self.fast.put(io, cid, buf[0..@intCast(n)]);
             }
             return n;
@@ -210,4 +217,33 @@ test "fast put stores a blob at an arbitrary CID without hash validation" {
     const n = try fast.get(std.testing.io, 0xDEAD, &buf);
     try std.testing.expectEqual(@as(u32, 5), n);
     try std.testing.expectEqualStrings("hello", buf[0..n]);
+}
+
+test "a partial read does not warm the fast layer with a truncated blob" {
+    const alloc = std.testing.allocator;
+    var slow = stores.Mem.init(alloc);
+    defer slow.deinit();
+    var fast = stores.Mem.init(alloc);
+    defer fast.deinit();
+
+    var cached = stores.Cached(stores.RW, *stores.Mem).init(slow.rw(), &fast);
+    const cid = try cached.post(std.testing.io, 0, "0123456789");
+
+    // A read whose buffer fills up may have seen only the blob's prefix; the
+    // fast layer must not cache that prefix under the full CID, or every later
+    // full-buffer read of the blob would be silently truncated.
+    var small: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(u32, 4), try cached.get(std.testing.io, cid, &small));
+    try std.testing.expectEqualStrings("0123", small[0..]);
+    var cids = [_]stores.CID{cid};
+    try std.testing.expect(!try fast.exists(std.testing.io, &cids));
+
+    var full: [16]u8 = undefined;
+    const n = try cached.get(std.testing.io, cid, &full);
+    try std.testing.expectEqual(@as(u32, 10), n);
+    try std.testing.expectEqualStrings("0123456789", full[0..n]);
+    // The complete read warms it, so a later partial read is served the same
+    // prefix (this time a true prefix of the cached blob).
+    try std.testing.expect(try fast.exists(std.testing.io, &cids));
+    try std.testing.expectEqual(@as(u32, 4), try cached.get(std.testing.io, cid, &small));
 }

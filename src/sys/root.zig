@@ -1,4 +1,5 @@
 pub const System = @import("sys.zig").System;
+pub const JobQueue = @import("jobqueue.zig").JobQueue;
 pub const Job = @import("job.zig").Job;
 pub const Task = @import("job.zig").Task;
 pub const JobInfo = @import("job.zig").JobInfo;
@@ -14,6 +15,11 @@ pub const ResourceSet = @import("resource.zig").ResourceSet;
 pub const systemLimit = @import("resource.zig").systemLimit;
 pub const cpu_per_core = @import("resource.zig").cpu_per_core;
 pub const roundCpuQuota = @import("resource.zig").roundCpuQuota;
+
+/// exec is the executor module (src/exec/root.zig): the job executors System
+/// drives and the shared task marshaller. It is re-exported here so callers
+/// reach it as `sys.exec`, as before the module split.
+pub const exec = @import("exec");
 
 const std = @import("std");
 const myc = @import("mycelium");
@@ -70,4 +76,5 @@ test {
     std.testing.refAllDecls(@This());
     _ = @import("test.zig");
     _ = @import("resource.zig");
+    _ = @import("jobqueue.zig");
 }

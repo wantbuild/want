@@ -1,0 +1,137 @@
+const std = @import("std");
+const pathset = @import("pathset.zig");
+const myc = @import("mycelium");
+const sys = @import("sys");
+const wantfs = @import("wantfs");
+const zigcelium = @import("zigcelium");
+
+pub const MODULE_CONFIG_PATH = "WANT";
+pub const WANT_EXT = ".want";
+pub const WANTS_EXT = ".wants";
+pub const SPORE_EXT = ".sp";
+
+/// ModuleConfig is the parsed form of a module's root WANT file.
+pub const ModuleConfig = struct {
+    /// vcs is the version-control system the module is tracked with. It is
+    /// currently informational; path filtering is configured separately by the
+    /// root `.wantignore` file.
+    vcs: []const u8,
+
+    /// deinit frees memory allocated while parsing the config.
+    pub fn deinit(self: *ModuleConfig, alloc: std.mem.Allocator) void {
+        alloc.free(self.vcs);
+    }
+};
+
+/// BuildCtx is the build context handed to a target's do proc: the build's
+/// job port and the target's filtered input tree. It mirrors the spore
+/// stdlib's build.Ctx (`(#Struct {.jobs = JobCtx .input = FS})`). By
+/// convention the jobs port comes first, matching download.DownloadCtx.
+pub const BuildCtx = struct {
+    jobs: sys.exec.JobPort,
+    input: wantfs.Segment,
+};
+
+/// MycBuildCtx is BuildCtx mapped into its marshaled (mycelium) form: the
+/// annotated Distinct the Proc type system and descriptors address. The Proc
+/// in/out types must be mycelium value types, so Work uses this mapping even
+/// though callers construct and consume the plain BuildCtx struct.
+pub const MycBuildCtx = zigcelium.typeOfMarshal(BuildCtx);
+
+/// Work is something to compute: the proc called to produce a target's
+/// build (DESIGN Target.do: `Proc build.Ctx build.FS`). Its declared output
+/// type is permissive (AnyValue), so a planning file's `\(ctx: build.Ctx)
+/// build.FS` proc conforms; the real output descriptor rides in the value.
+pub const Work = myc.Proc(MycBuildCtx, myc.AnyValue);
+
+/// UnitFile is the shape a unit-wantfile (`.want`) compiles against: its
+/// `.input`/`.do` exports name the fields (DESIGN unit-wantfile). The file's
+/// output path is derived from its name (hello.txt.want produces hello.txt),
+/// so no output is declared. Its input lists are pathset.PathSet wire values,
+/// whose spore definition (stdlib/build/paths) is kept in case-order sync.
+pub const UnitFile = struct {
+    input: []const pathset.PathSet,
+    do: Work,
+};
+
+/// MultiFile is the shape a multi-wantfile (`.wants`) compiles against: its
+/// `.targets` export is the list of targets to build.
+pub const MultiFile = struct {
+    /// Item is the structure that users use to specify a Target in a MultiFile
+    pub const Item = struct {
+        /// input is relative to the Module root.
+        input: []const pathset.PathSet,
+        /// output is relative to directory containing the MultiFile.
+        output: []const pathset.PathSet,
+        /// do must return a wantfs.FS, which only has paths contained in output.
+        /// if this returns an FS with a path not in output, it will fail the build.
+        do: Work,
+    };
+    targets: []const Item,
+};
+
+/// Loc describes where a Target was defined.
+pub const Loc = struct {
+    /// path is the path within the module.
+    path: []const u8,
+    /// n is always 0 for unit files.
+    n: u32,
+};
+
+/// Target is one parsed build target. unit marks a target from a unit-wantfile
+/// (`.want`): its output is the single derived path (the filename minus .want)
+/// and its entire result FS shifts into place beneath it — no output
+/// filtering. A multi target (from `.targets`) filters its result through its
+/// declared outputs instead. src is the planning file the target came from
+/// (its provenance). input is the set of module-root-relative paths the
+/// target's do proc depends on (after ./ normalization). output is the set of
+/// PathSets the build may write to, interpreted in the frame of `root` — the
+/// planning file's directory, which is also where the do proc's returned FS is
+/// re-rooted.
+pub const Target = struct {
+    /// input is a list of paths this target reads from (relative to Module root)
+    input: []const pathset.PathSet,
+    /// output is a list of paths this target writes to (relative to Module root).
+    /// These will be different than the outputs specified in the MultiFile, which
+    /// will not yet have been prefixed with the module-relative path of the directory containing the MultiFile
+    output: []const pathset.PathSet,
+    defined_at: Loc,
+    /// unit is 1 for a target from a unit-wantfile and 0 for a multi target.
+    /// It is u1 (a 1-bit unsigned integer, Array[Bit, 1]) rather than bool:
+    /// the flag is a bit string, not a lone Bit.
+    unit: u1,
+    work: Work,
+    /// needs is the targets that this target depends on.
+    needs: []u32,
+    /// need_submodules is the submodules whose files this target reads: indexes
+    /// into the plan's `submods`. The build waits for each of them before it
+    /// assembles the target's input tree.
+    need_submodules: []const u32 = &.{},
+};
+
+pub const MycTarget = zigcelium.typeOfMarshal(Target);
+
+/// Plan is the parsed set of targets to build.
+pub const Plan = struct {
+    /// modcfg is the module config the plan was derived from: the parsed root
+    /// WANT file.
+    modcfg: ModuleConfig,
+    targets: []const Target,
+    /// submods names the module's direct submodules, relative to its root, in
+    /// ascending path order (the order the module scan finds them in). A
+    /// Target's need_submodules indexes this list.
+    submods: []const []const u8,
+
+    /// query finds the first index of a Target that intersects with q.
+    /// query can be called repeatedly, incrementing start_at = idx + 1
+    /// start_at should be 0 initially to scan the whole list.
+    pub fn query(p: Plan, q: pathset.PathSet, start_at: u32) ?u32 {
+        if (start_at >= p.targets.len) return null;
+        for (p.targets, 0..) |target, idx| {
+            for (target.input) |n| {
+                if (n.intersects(q)) return idx;
+            }
+        }
+        return null;
+    }
+};

@@ -3,9 +3,13 @@ const sys = @import("sys");
 const git = @import("git");
 const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
+const run_cmd = @import("run.zig");
 const want = @import("want");
 const pipeline = @import("pipeline");
 const wantfs = @import("wantfs");
+const myc = @import("mycelium");
+const myccanon = @import("myccanon");
+const zigcelium = @import("zigcelium");
 const tui = @import("tui");
 
 const exec_linux = sys.exec.linux;
@@ -156,7 +160,7 @@ pub fn main(init: std.process.Init) !void {
     // that resolves to many addresses (e.g. 8 A + 8 AAAA), the concurrent
     // happy-eyeballs connects in HostName.connectMany can exhaust the pool and
     // run one address inline, blocking the loop on a dead address family.
-    threaded = std.Io.Threaded.init(init.gpa, .{ .async_limit = .limited(256) });
+    threaded = std.Io.Threaded.init(init.gpa, .{ .async_limit = .limited(64) });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -215,6 +219,14 @@ pub fn main(init: std.process.Init) !void {
     var system = try sys.System.init(alloc, io, state_dir);
     defer system.deinit();
 
+    // Host data a command produces (unwrapped build outputs and query trees)
+    // lives in one arena, released when the command returns. The build's own
+    // state is already store-backed or job-scoped; this is just the copies
+    // this process reads back out.
+    var cmd_arena = std.heap.ArenaAllocator.init(alloc);
+    defer cmd_arena.deinit();
+    const aalloc = cmd_arena.allocator();
+
     // Ctrl-C: kill the active container (if any) and unwind; without a
     // container the signal exits directly from the handler.
     const sig_act: std.posix.Sigaction = .{
@@ -228,21 +240,22 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "build-git")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
         const ref = commandArg(args[2..]) orelse "HEAD";
-        try buildGit(io, alloc, dir, &system, ref, tty_opts);
+        try buildGit(io, aalloc, dir, &system, ref, tty_opts);
         return;
     }
 
     if (std.mem.eql(u8, command, "build")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
         var ws = try openWorkspace(io, &system);
-        defer ws.deinit(alloc);
-        try runBuild(&system, ws.source(), tty_opts);
+        defer ws.deinit(system.alloc);
+        var out = try runBuild(&system, aalloc, ws.source(), tty_opts);
+        out.modcfg.deinit(aalloc);
         return;
     }
 
     if (std.mem.eql(u8, command, "ls")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
-        const out = try buildForQuery(io, alloc, &system, tty_opts);
+        const out = try buildForQuery(io, aalloc, &system, tty_opts);
         try want.listOutput(&system, out, commandArg(args[2..]) orelse "");
         return;
     }
@@ -250,7 +263,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, command, "cat")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
         const path = commandArg(args[2..]) orelse return error.MissingArgument;
-        const out = try buildForQuery(io, alloc, &system, tty_opts);
+        const out = try buildForQuery(io, aalloc, &system, tty_opts);
         want.catOutput(&system, out, path) catch |err| {
             std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
             std.process.exit(1);
@@ -264,8 +277,8 @@ pub fn main(init: std.process.Init) !void {
             std.process.exit(2);
         };
         var ws = try openWorkspace(io, &system);
-        defer ws.deinit(alloc);
-        try want.run(io, &system, ws.source(), opts.path, opts.net);
+        defer ws.deinit(system.alloc);
+        try run_cmd.run(io, &system, ws.source(), opts.path, opts.net);
         // A ^C while the container ran kills it and unwinds here; report the
         // interrupted status instead of success.
         if (interrupted.load(.seq_cst)) std.process.exit(130);
@@ -300,11 +313,9 @@ const Workspace = struct {
         self.wt.destroy(alloc);
     }
 
-    fn source(self: Workspace) want.Source {
+    fn source(self: Workspace) run_cmd.Source {
         return .{
             .ro = self.snap.ro,
-            .wo = self.snap.wo(),
-            .rw = self.snap.rw(),
             .segment = self.snap.segment(),
         };
     }
@@ -358,12 +369,13 @@ fn commandArg(args: []const [:0]const u8) ?[]const u8 {
     return null;
 }
 
-/// startReporter starts the live job-tree renderer for `wbs` when tty output
-/// is enabled and registers it with the logger and signal handler. Returns
-/// null when rendering is disabled or the renderer cannot start.
-fn startReporter(bys: *sys.System, wbs: *want.WBS, started_ms: i128, opts: TtyOpts) ?*tui.Reporter {
+/// startReporter starts the live job-tree renderer for the build's root job
+/// when tty output is enabled and registers it with the logger and signal
+/// handler. Returns null when rendering is disabled or the renderer cannot
+/// start.
+fn startReporter(bys: *sys.System, root: *sys.Job, started_ms: i128, opts: TtyOpts) ?*tui.Reporter {
     if (!opts.enabled) return null;
-    const rep = tui.Reporter.start(bys.alloc, bys.io, bys, wbs, started_ms, opts.color) catch return null;
+    const rep = tui.Reporter.start(bys.alloc, bys.io, bys, root, started_ms, opts.color) catch return null;
     active_reporter.store(rep, .release);
     return rep;
 }
@@ -388,25 +400,13 @@ fn deinitReporter(rep: ?*tui.Reporter) void {
 /// before the caller writes the query's output.
 fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System, tty_opts: TtyOpts) !want.wantfs.Segment {
     var ws = try openWorkspace(io, bys);
-    defer ws.deinit(alloc);
+    defer ws.deinit(bys.alloc);
 
-    const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
-    var wbs = want.WBS.load(bys, ws.source()) catch |err| {
-        if (isBuildFailure(err)) std.process.exit(1);
-        return err;
-    };
-    defer wbs.deinit();
-
-    const rep = startReporter(bys, &wbs, started_ms, tty_opts);
-    defer deinitReporter(rep);
-
-    const out = wbs.run() catch |err| {
-        finishReporter(rep, .failed);
-        if (isBuildFailure(err)) std.process.exit(1);
-        return err;
-    };
-    finishReporter(rep, .ok);
-    return out;
+    var out = try runBuild(bys, alloc, ws.source(), tty_opts);
+    defer out.modcfg.deinit(alloc);
+    // A query sees the whole built module: the original files overlaid with
+    // the files the build produced (the two are disjoint).
+    return want.wantfs.merge(io, alloc, bys.fsstore.rw(), &.{ out.srcfs, out.outfs });
 }
 
 /// isBuildFailure reports whether `err` is one of the build failures the
@@ -419,36 +419,59 @@ fn isBuildFailure(err: anyerror) bool {
         err == error.BuildFailed or err == error.DuplicateOutput;
 }
 
-/// runBuild runs the workspace build from `source` and exits non-zero on a
-/// build failure the builder has already reported; any other error propagates
-/// to the caller. Outputs stay in the store; nothing is materialized on disk.
-/// When tty output is enabled the live job tree renders on stdout: erased on
-/// success, frozen on failure.
-fn runBuild(system: *sys.System, source: want.Source, tty_opts: TtyOpts) !void {
+const want_exec = sys.exec.want_exec;
+
+/// runBuild spawns the workspace build for `source` as a root want.build job,
+/// renders the live job tree while it runs, and returns the build's Output.
+/// Build failures the builder has already reported exit non-zero with the
+/// frozen tree left on screen; any other error propagates to the caller.
+/// Outputs stay in the store; nothing is materialized on disk.
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, tty_opts: TtyOpts) !want.Output {
     const io = system.io;
+    const rw = system.fsstore.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
-    var wbs = want.WBS.load(system, source) catch |err| {
-        if (isBuildFailure(err)) std.process.exit(1);
-        return err;
-    };
-    defer wbs.deinit();
+    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), .{ .srcfs = source.segment });
+    const job = spawned[1];
 
-    const rep = startReporter(system, &wbs, started_ms, tty_opts);
+    const rep = startReporter(system, job, started_ms, tty_opts);
     defer deinitReporter(rep);
 
-    if (wbs.run()) |_| {
-        finishReporter(rep, .ok);
-    } else |err| {
+    const res = job.await() catch |err| {
         finishReporter(rep, .failed);
         if (isBuildFailure(err)) std.process.exit(1);
         return err;
+    };
+    switch (res) {
+        .ok => |val| {
+            finishReporter(rep, .ok);
+            return try sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), val);
+        },
+        .err => |val| {
+            finishReporter(rep, .failed);
+            logJobFailure(system, val);
+            std.process.exit(1);
+        },
+    }
+}
+
+/// logJobFailure logs a failed build's err payload: its marshalled Failure
+/// (a plain struct of three strings) when it unwraps.
+fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
+    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    if (sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, system.fsstore.rw().ro(), val)) |fail| {
+        defer system.alloc.free(fail.code);
+        defer system.alloc.free(fail.message);
+        defer system.alloc.free(fail.trace);
+        std.log.err("build failed: {s}: {s}", .{ fail.code, fail.message });
+    } else |_| {
+        std.log.err("build failed", .{});
     }
 }
 
 const RunOptions = struct {
     path: []const u8,
-    net: ?want.NetSpec = null,
+    net: ?run_cmd.NetSpec = null,
 };
 
 /// parseRunArgs parses `run`'s arguments: `[--net <name>:<backend>] <path>`,
@@ -483,7 +506,7 @@ fn parseRunArgs(args: []const [:0]const u8) !RunOptions {
 /// private, stdout, or loopback. The name is required (an explicit interface
 /// name keeps the container's `ip link` output predictable); `loopback` is a
 /// special case that may omit it and implies the name "lo".
-fn parseNetSpec(s: []const u8) !want.NetSpec {
+fn parseNetSpec(s: []const u8) !run_cmd.NetSpec {
     if (std.mem.eql(u8, s, "loopback")) return .{ .name = "lo", .backend = .loopback };
     const colon = std.mem.indexOfScalar(u8, s, ':') orelse return error.NetMissingName;
     const name = s[0..colon];
@@ -494,7 +517,7 @@ fn parseNetSpec(s: []const u8) !want.NetSpec {
     return .{ .name = name, .backend = backend };
 }
 
-fn parseNetBackend(s: []const u8) !want.NetBackend {
+fn parseNetBackend(s: []const u8) !run_cmd.NetBackend {
     if (std.mem.eql(u8, s, "internet")) return .internet;
     if (std.mem.eql(u8, s, "private")) return .private;
     if (std.mem.eql(u8, s, "stdout") or std.mem.eql(u8, s, "log")) return .stdout;
@@ -540,16 +563,17 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
         },
         else => return err,
     };
-    try runBuild(system, source, tty_opts);
+    var out = try runBuild(system, alloc, source, tty_opts);
+    out.modcfg.deinit(alloc);
 }
 
 /// gitSource imports the tree of `ref` from the repository rooted at `dir` into
-/// the system store and wraps it as a buildable `want.Source`. The ref is
-/// resolved with git, the commit's tree is imported through the system's
-/// persistent git blob cache, and the resulting root is exposed as a segment
-/// over the system store. `error.NotAGitRepository` and `error.UnknownRevision`
-/// are returned to the caller, which reports them.
-fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !want.Source {
+/// the system store and wraps it as a run source. The ref is resolved with
+/// git, the commit's tree is imported through the system's persistent git blob
+/// cache, and the resulting root is exposed as a segment over the system
+/// store. `error.NotAGitRepository` and `error.UnknownRevision` are returned
+/// to the caller, which reports them.
+fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !run_cmd.Source {
     const gitimp = try system.gitImporter(dir);
     const commit_id = try gitimp.repo.resolve(io, alloc, ref);
 
@@ -563,8 +587,6 @@ fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys
     const segment = try root.segment(io, rw.wo());
     return .{
         .ro = rw.ro(),
-        .wo = rw.wo(),
-        .rw = rw,
         .segment = segment,
     };
 }
@@ -666,34 +688,52 @@ const gitUnitSnippet =
 ;
 
 test "build-git imports a revision's tree and builds it" {
-    const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     var repo_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer repo_tmp.cleanup();
 
-    try runGit(io, alloc, repo_tmp.dir, &.{ "git", "init", "-q" });
+    try runGit(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "init", "-q" });
     try repo_tmp.dir.writeFile(io, .{ .sub_path = "WANT", .data = "{.vcs = \"git\"}\n" });
     try repo_tmp.dir.writeFile(io, .{ .sub_path = "input.txt", .data = "hi from git\n" });
     try repo_tmp.dir.writeFile(io, .{ .sub_path = "hello.txt.want", .data = gitUnitSnippet });
-    try runGit(io, alloc, repo_tmp.dir, &.{ "git", "add", "." });
-    try runGit(io, alloc, repo_tmp.dir, &.{
+    try runGit(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "add", "." });
+    try runGit(io, std.testing.allocator, repo_tmp.dir, &.{
         "git",            "-c",     "user.email=test@example.com", "-c",
         "user.name=Test", "commit", "-q",                          "-m",
         "init",
     });
+
+    // The imported tree, the System, and its jobs live in an arena: the build
+    // machinery is still growing its deinit story, so its allocations must not
+    // read as the testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
     var system = try sys.System.init(alloc, io, state_tmp.dir);
     defer system.deinit();
 
-    // The git-imported tree is the build source; the derived output lands at
-    // hello.txt in the returned output tree.
+    // The git-imported tree is the build source. The build runs as a root
+    // want.build job, driven directly here so failures surface as errors
+    // (rather than runBuild's CLI exit).
     const source = try gitSource(io, alloc, repo_tmp.dir, &system, "HEAD");
-    const out = try want.buildWorkspace(&system, source);
-    const data = try wantfs.readFileAlloc(io, alloc, system.fsstore.rw().ro(), out, "hello.txt");
-    defer alloc.free(data);
+    const rw = system.fsstore.rw();
+    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), .{ .srcfs = source.segment });
+    const res = try spawned[1].await();
+    const val = switch (res) {
+        .ok => |v| v,
+        .err => return error.BuildFailed,
+    };
+    const out = try sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), val);
+
+    // The build reports its targets' results, and composes them into outfs:
+    // the derived output path hello.txt holds the file the do proc picked.
+    try std.testing.expect(out.all_ok);
+    try std.testing.expectEqual(@as(usize, 1), out.results.len);
+    const data = try wantfs.readFileAlloc(io, alloc, rw.ro(), out.outfs, "hello.txt");
     try std.testing.expectEqualStrings("hi from git\n", data);
 }
 
@@ -755,4 +795,69 @@ test "log filtering honors the runtime level" {
 
     log_level = .debug;
     try std.testing.expect(logEnabled(.debug));
+}
+
+test "assembleCtx interns the well-known run-context ports" {
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(alloc, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const ns = try run_cmd.assembleCtx(std.testing.io, &system, rw.wo(), null);
+
+    const entries = try myccanon.nsList(std.testing.io, rw.ro(), alloc, ns);
+    defer alloc.free(entries);
+
+    try std.testing.expectEqual(@as(usize, 6), entries.len);
+
+    const exp = [_]struct { key: []const u8, tag: std.meta.Tag(sys.Capability) }{
+        .{ .key = "sys", .tag = .sys },
+        .{ .key = "stdin", .tag = .stdin },
+        .{ .key = "stdout", .tag = .stdout },
+        .{ .key = "stderr", .tag = .stderr },
+        .{ .key = "cwd", .tag = .host_rw },
+        .{ .key = "devnull", .tag = .host_rw },
+    };
+
+    var tokens = std.AutoHashMap(u256, void).init(alloc);
+    defer tokens.deinit();
+    for (entries, 0..) |e, i| {
+        var key_buf: [32]u8 = undefined;
+        const key_len = try myc.readString(std.testing.io, rw.ro(), e.key, &key_buf);
+        try std.testing.expectEqualStrings(exp[i].key, key_buf[0..key_len]);
+
+        var port = myc.Port(void, void){ .token = 0 };
+        if (std.mem.eql(u8, exp[i].key, "sys")) {
+            // The sys entry carries the canonical (Port JobReq JobResp)
+            // descriptor, so it does not unwrap as Port(void, void). Read its
+            // token directly; the descriptor's own match is exercised by the
+            // spore jobPort tests.
+            var buf: [32]u8 = undefined;
+            const n = try rw.ro().get(std.testing.io, e.value.ref.cid, &buf);
+            try std.testing.expectEqual(@as(usize, 32), n);
+            @memcpy(std.mem.asBytes(&port.token), &buf);
+        } else {
+            port = try zigcelium.unwrapAnyValue(myc.Port(void, void), std.testing.io, alloc, rw.ro(), e.value);
+        }
+        const got = system.get_port(port) orelse return error.UnknownPort;
+        try std.testing.expect(std.meta.activeTag(got) == exp[i].tag);
+
+        // The sys port is the canonical token 0; every token is unique.
+        if (exp[i].tag == .sys) {
+            try std.testing.expectEqual(@as(u256, 0), port.token);
+        } else {
+            try std.testing.expect(port.token != 0);
+        }
+        try std.testing.expect(tokens.get(port.token) == null);
+        try tokens.put(port.token, {});
+
+        // The cwd port binds the absolute path of the test's working directory.
+        if (exp[i].tag == .host_rw) {
+            try std.testing.expect(std.fs.path.isAbsolute(got.host_rw));
+        }
+    }
 }

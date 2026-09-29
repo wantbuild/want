@@ -1,8 +1,9 @@
 //! tui is the CLI's terminal renderer: while a build runs on stdout is a tty,
-//! it paints a live tree of the jobs this invocation spawned (the plan job,
-//! one root job per target, and every descendant), with a fixed top bar
-//! showing the build's start time, an OK counter, running/failed counts, and
-//! elapsed time. Failed jobs stay rendered with a red x in the left margin.
+//! it paints a live tree of the jobs this invocation spawned (the build's
+//! root want.build job, the plan/sub-build/target jobs beneath it, and every
+//! descendant), with a fixed top bar showing the build's start time, an OK
+//! counter, running/failed counts, and elapsed time. Failed jobs stay
+//! rendered with a red x in the left margin.
 //!
 //! The module is deliberately free of raylib (and of the `ui` module) so the
 //! static CLI can link it; it depends only on `sys` and `want`.

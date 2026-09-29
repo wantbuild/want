@@ -52,7 +52,20 @@ pub const JobInfo = struct {
 
 pub const JobID = u32;
 
-const Future = std.Io.Future(anyerror!Result);
+/// JobDone is the recorded outcome of a finished job.
+pub const JobDone = JobInfo.Done;
+
+/// JobFuture is a handle to a started child job's result, awaited through the
+/// system's JobQueue. Unlike the runtime future it replaces, it may be awaited
+/// more than once: every await returns the recorded result.
+pub const JobFuture = struct {
+    job: *Job,
+
+    pub fn await(self: JobFuture, io: std.Io) anyerror!Result {
+        _ = io;
+        return self.job.await();
+    }
+};
 
 pub const Job = struct {
     system: *System,
@@ -60,7 +73,6 @@ pub const Job = struct {
     input_store: stores.RO,
     dir: std.Io.Dir,
     fqid: FQJobID,
-    created_at: u64,
 
     /// parent is the job that spawned this one (null for a root job). Claims
     /// walk it up to the root.
@@ -79,8 +91,20 @@ pub const Job = struct {
     /// the ArrayList's reallocation. The on-disk children record is written
     /// under the System lock by `_spawn`.
     children_lock: std.Io.Mutex = .init,
-    future: ?Future = null,
+    /// queue_node links this job in the JobQueue's ready list while it waits
+    /// for a worker (intrusive; see jobqueue.zig).
+    queue_node: std.DoublyLinkedList.Node = .{},
+    /// queued is true while the job waits in the JobQueue. Guarded by
+    /// System.jobs.mutex.
+    queued: bool = false,
+    /// running is true while a worker or a helping thread runs runAsync.
+    /// Guarded by System.jobs.mutex.
+    running: bool = false,
     done: ?JobInfo.Done = null,
+    /// output is the out-of-band result slot (see JobCtx.output): an executor
+    /// whose program hands its result back through a syscall deposits it here,
+    /// and the executor returns it once the program finishes.
+    output: ?Result = null,
 
     log_writers: ?std.StringHashMapUnmanaged(*LogWriter) = null,
     log_readers: ?std.StringHashMapUnmanaged(*LogReader) = null,
@@ -96,7 +120,6 @@ pub const Job = struct {
         try dir.writeFile(system.io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) });
         return .{
             .fqid = fqid,
-            .created_at = fqid.created_at,
             .dir = dir,
             .input_store = ro,
             .parent = parent,
@@ -105,7 +128,6 @@ pub const Job = struct {
             .system = system,
             .task = task,
             .children = .empty,
-            .future = null,
             .done = null,
         };
     }
@@ -166,7 +188,6 @@ pub const Job = struct {
             .system = system,
             .task = task,
             .children = children,
-            .future = null,
             .done = .{ .result = error.AlreadyDone, .done_at = stat.mtime },
         };
     }
@@ -204,40 +225,62 @@ pub const Job = struct {
         self.dir.close(self.system.io);
     }
 
+    /// start admits the job to the system's JobQueue: it runs as soon as a
+    /// worker picks it up, and the queue's pool bounds how many jobs run at
+    /// once. A second start of a queued or running job is rejected.
     pub fn start(self: *Job) !void {
-        if (self.future != null) return error.AlreadyStarted;
-        self.done = null;
-        self.future = std.Io.async(self.system.io, runAsync, .{self});
+        return self.system.jobs.start(self);
     }
 
+    /// await waits for the job's result. While it waits, the queue runs other
+    /// admitted jobs on this thread, so waiting on a queued child makes
+    /// progress instead of deadlocking the pool.
     pub fn await(self: *Job) !Result {
-        if (self.future) |*future| {
-            const result = future.await(self.system.io);
-            self.future = null;
-            // runAsync records completion as soon as the task finishes; keep
-            // that record (only fill it in for callers that raced ahead of it,
-            // e.g. a synchronous async backend).
-            if (self.done == null) {
-                self.done = .{ .result = result, .done_at = std.Io.Timestamp.now(self.system.io, .real) };
-            }
-            return try result;
-        }
-        if (self.done) |d| return try d.result;
-        return error.NotStarted;
+        return self.system.jobs.await(self);
     }
 
-    // cancel cancels the running Job
+    /// started reports whether the job was admitted: it is queued, running, or
+    /// already has a recorded outcome.
+    pub fn started(self: *Job) bool {
+        const state = self.system.jobs.state(self);
+        return state.queued or state.running or state.done != null;
+    }
+
+    /// finished reports whether the job has a recorded outcome.
+    pub fn finished(self: *Job) bool {
+        return self.system.jobs.state(self).done != null;
+    }
+
+    // cancel cancels the running Job and its whole subtree
     pub fn cancel(self: *Job) void {
-        // A blocked container wait cannot be interrupted by the future's
-        // cancellation; kill the container so the wait returns.
+        // A job's children cannot outlive it: take them down first.
+        self.cancelChildren();
+        // A blocked container wait cannot be interrupted by cancellation;
+        // kill the container so the wait returns.
         self.killContainer();
-        if (self.future) |*future| {
-            _ = future.cancel(self.system.io) catch {};
-            self.future = null;
-            self.done = .{
-                .result = error.Canceled,
-                .done_at = std.Io.Timestamp.now(self.system.io, .real),
-            };
+        // Record the outcome and unlink the job from the queue. A running
+        // body keeps running, but its result is discarded by finish.
+        self.system.jobs.cancel(self);
+    }
+
+    /// cancelChildren cancels every child, recursively. The children list may
+    /// grow while this runs (a child's task can spawn), so it walks by index
+    /// and re-reads the length each round.
+    fn cancelChildren(self: *Job) void {
+        const io = self.system.io;
+        var i: usize = 0;
+        while (true) {
+            var child: ?*Job = null;
+            {
+                self.children_lock.lockUncancelable(io);
+                defer self.children_lock.unlock(io);
+                if (i < self.children.items.len) {
+                    child = self.children.items[i];
+                    i += 1;
+                }
+            }
+            const c = child orelse return;
+            c.cancel();
         }
     }
 
@@ -257,18 +300,19 @@ pub const Job = struct {
         self.system.lock.lockSharedUncancelable(self.system.io);
         defer self.system.lock.unlockShared(self.system.io);
 
-        const created_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(self.created_at)) * std.time.ns_per_ms);
+        const created_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(self.fqid.created_at)) * std.time.ns_per_ms);
         const op_name_storage = self.system.op_names.get(self.task.op_name) orelse return error.OpNameNotInterned;
         if (op_name_storage.len > 128) return error.OpNameTooLong;
         const op_name_len = op_name_storage.len;
         var op_name: [128]u8 = @splat(0);
         @memcpy(op_name[0..op_name_len], op_name_storage[0..op_name_len]);
 
-        // runAsync records completion as soon as the task finishes, so a job
-        // is only "running" while neither the future nor the done record has
-        // produced a result yet. Checking done first lets yield_jobs/awaitAny
-        // observe completion without an explicit await().
-        if (self.future != null and self.done == null) {
+        // runAsync records completion as soon as the body finishes, so a job
+        // is only "running" while it is admitted but has no recorded outcome.
+        // Checking done first lets yield_jobs/awaitAny observe completion
+        // without an explicit await().
+        const state = self.system.jobs.state(self);
+        if (state.done == null and (state.queued or state.running)) {
             return .{
                 .task = self.task,
                 .op_name = op_name,
@@ -282,7 +326,7 @@ pub const Job = struct {
             .task = self.task,
             .op_name = op_name,
             .op_name_len = @intCast(op_name_len),
-            .state = .{ .done = self.done orelse .{
+            .state = .{ .done = state.done orelse .{
                 .result = error.NotStarted,
                 .done_at = created_at,
             } },
@@ -310,7 +354,7 @@ pub const Job = struct {
         if (comptime builtin.is_test) return;
         var aw = std.Io.Writer.Allocating.init(self.system.alloc);
         const w = &aw.writer;
-        w.print("job run: created_at={d} op=", .{self.created_at}) catch return;
+        w.print("job run: created_at={d} op=", .{self.fqid.created_at}) catch return;
 
         var op_buf: [128]u8 = undefined;
         const op_len = myc.readString(self.system.io, self.input_store, self.task.op_name, &op_buf) catch 0;
@@ -328,11 +372,11 @@ pub const Job = struct {
         if (comptime builtin.is_test) return;
         if (result) |r| {
             switch (r) {
-                .ok => std.log.info("job done: created_at={d} ok", .{self.created_at}),
-                .err => self.logErr(self.created_at, r.err),
+                .ok => std.log.info("job done: created_at={d} ok", .{self.fqid.created_at}),
+                .err => self.logErr(self.fqid.created_at, r.err),
             }
         } else |err| {
-            std.log.warn("job done: created_at={d} error: {s}", .{ self.created_at, @errorName(err) });
+            std.log.warn("job done: created_at={d} error: {s}", .{ self.fqid.created_at, @errorName(err) });
         }
     }
 
@@ -357,15 +401,56 @@ pub const Job = struct {
         std.log.warn("{s}", .{msg});
     }
 
-    fn runAsync(self: *Job) anyerror!Result {
-        const result = self.runWithTimeout();
-        self.system.lock.lockUncancelable(self.system.io);
-        self.done = .{
-            .result = result,
-            .done_at = std.Io.Timestamp.now(self.system.io, .real),
-        };
-        self.system.lock.unlock(self.system.io);
-        return result;
+    /// runAsync runs the job body and records its outcome through the queue.
+    /// Callers are the queue's workers and helping threads only.
+    pub fn runAsync(self: *Job) anyerror!Result {
+        // finish records the outcome and wakes waiters; a cancellation that
+        // arrived while the body ran keeps its error.Canceled.
+        return self.system.jobs.finish(self, self.finishSubtree(self.runWithTimeout()));
+    }
+
+    /// finishSubtree enforces the job subtree rule once the task has exited:
+    /// a job may only succeed while every child is done. Children still
+    /// running are cancelled either way. A task that produced an ok result
+    /// with live children fails with error.ChildrenStillRunning instead; a
+    /// task that failed (a system error or an err result) keeps its own
+    /// outcome, which takes precedence.
+    fn finishSubtree(self: *Job, result: anyerror!Result) anyerror!Result {
+        const running = self.cancelRunningChildren();
+        if (result) |r| {
+            switch (r) {
+                .ok => if (running) return error.ChildrenStillRunning,
+                .err => {},
+            }
+            return r;
+        } else |err| return err;
+    }
+
+    /// cancelRunningChildren cancels every child that has not recorded a
+    /// result and reports whether any were running. It loops so children
+    /// appended while it runs are covered too; `cancel` records a result for
+    /// even a never-started child, so each pass makes progress.
+    fn cancelRunningChildren(self: *Job) bool {
+        const io = self.system.io;
+        var any = false;
+        while (true) {
+            var victim: ?*Job = null;
+            {
+                self.system.lock.lockSharedUncancelable(io);
+                defer self.system.lock.unlockShared(io);
+                self.children_lock.lockUncancelable(io);
+                defer self.children_lock.unlock(io);
+                for (self.children.items) |child| {
+                    if (!child.finished()) {
+                        victim = child;
+                        break;
+                    }
+                }
+            }
+            const child = victim orelse return any;
+            any = true;
+            child.cancel();
+        }
     }
 
     /// runWork is the Select task that runs the job body.
@@ -411,7 +496,7 @@ pub const Job = struct {
             .timeout => true,
         };
         if (timed_out) {
-            std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.max_duration, self.created_at });
+            std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.max_duration, self.fqid.created_at });
             self.killContainer();
         }
         select.cancelDiscard();
@@ -604,39 +689,67 @@ pub const Reservation = struct {
     }
 };
 
+/// JobCtx is the API exposed to programs running inside a Job.
+/// Eventually this will be a VTable.  It is advised to pass around JobCtx by value.
 pub const JobCtx = struct {
     job: *Job,
     io: std.Io,
     allocator: std.mem.Allocator,
     store: stores.RW,
-    output: ?Result = null,
 
-    pub fn spawn(self: *JobCtx, task: Task, child_limit: Resources) !JobID {
+    /// spawn creates a child job but does not start it yet.
+    pub fn spawn(self: JobCtx, task: Task, child_limit: Resources) !JobID {
         return try self.job.spawn(task, child_limit);
     }
 
+    /// start starts a child job.
+    pub fn start(self: JobCtx, child: JobID) !void {
+        const cj = try self.job.getChild(child);
+        return cj.start();
+    }
+
+    /// future returns a handle to a started child job, so the parent can await
+    /// the child's Result without a Job handle. getChild reports an unknown id
+    /// as error.InvalidJobID; a child that was never started reports
+    /// error.JobNotStarted. The handle may be awaited more than once:
+    /// awaiting returns the recorded result.
+    pub fn future(self: JobCtx, child_id: JobID) !JobFuture {
+        const child = try self.job.getChild(child_id);
+        if (!child.started()) return error.JobNotStarted;
+        return .{ .job = child };
+    }
+
+    /// output returns the job's out-of-band result slot. An executor whose
+    /// program hands its result back through a syscall (the wasm executor's
+    /// `output`) writes the Result here; the executor returns it once the
+    /// program finishes. The Job owns the slot, so a JobCtx stays a plain
+    /// by-value handle.
+    pub fn output(self: JobCtx) *?Result {
+        return &self.job.output;
+    }
+
     /// limit returns this job's spawn-time resource ceiling.
-    pub fn limit(self: *JobCtx) Resources {
+    pub fn limit(self: JobCtx) Resources {
         return self.job.limit;
     }
 
     /// claim reserves resources on this job, pulling from the root down. The
     /// executor calls this around the work that needs the resources.
-    pub fn claim(self: *JobCtx, resources: Resources) ClaimError!Reservation {
+    pub fn claim(self: JobCtx, resources: Resources) ClaimError!Reservation {
         return try self.job.acquire(resources);
     }
 
-    pub fn inspect(self: *JobCtx, id: JobID) !JobInfo {
+    pub fn inspect(self: JobCtx, id: JobID) !JobInfo {
         const child = try self.job.getChild(id);
         return try child.info();
     }
 
-    pub fn cancel(self: *JobCtx, id: JobID) !void {
+    pub fn cancel(self: JobCtx, id: JobID) !void {
         const child = try self.job.getChild(id);
         child.cancel();
     }
 
-    pub fn yield_jobs(self: *JobCtx, watching: []const JobID, changed: []u1) !void {
+    pub fn yield_jobs(self: JobCtx, watching: []const JobID, changed: []u1) !void {
         if (watching.len != changed.len) return error.InvalidArgs;
 
         while (true) {
@@ -664,7 +777,7 @@ pub const JobCtx = struct {
 
     /// awaitAny blocks until at least one of the watched child jobs is done,
     /// then returns the id of the first watched job that has completed.
-    pub fn awaitAny(self: *JobCtx, watching: []const JobID) !JobID {
+    pub fn awaitAny(self: JobCtx, watching: []const JobID) !JobID {
         if (watching.len == 0) return error.InvalidArgs;
         const changed = try self.allocator.alloc(u1, watching.len);
         defer self.allocator.free(changed);
@@ -676,7 +789,7 @@ pub const JobCtx = struct {
         return watching[0];
     }
 
-    pub fn post(self: *JobCtx, data: []const u8) !stores.CID {
+    pub fn post(self: JobCtx, data: []const u8) !stores.CID {
         // REFS-POSSIBLE: callers post guest-controlled raw bytes
         // (exec/wasm/syscall.zig hostPost) that can contain Refs; only the
         // op_name caller provably posts ref-less String data, so the 0 salt
@@ -684,7 +797,7 @@ pub const JobCtx = struct {
         return try self.store.post(self.io, 0, data);
     }
 
-    pub fn get(self: *JobCtx, cid: stores.CID, buf: []u8) !u32 {
+    pub fn get(self: JobCtx, cid: stores.CID, buf: []u8) !u32 {
         if (self.store.get(self.io, cid, buf)) |len| {
             return len;
         } else |_| {

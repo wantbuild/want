@@ -111,6 +111,7 @@ fn roundtrip(comptime T: type, value: T) !void {
 
 test "can_marshal accepts supported types" {
     try std.testing.expect(zigcelium.can_marshal(void));
+    try std.testing.expect(zigcelium.can_marshal(bool));
     try std.testing.expect(zigcelium.can_marshal(u1));
     try std.testing.expect(zigcelium.can_marshal(u13));
     try std.testing.expect(zigcelium.can_marshal(u64));
@@ -129,7 +130,6 @@ test "can_marshal accepts supported types" {
 test "can_marshal rejects unsupported types" {
     try std.testing.expect(!zigcelium.can_marshal(i32));
     try std.testing.expect(!zigcelium.can_marshal(f32));
-    try std.testing.expect(!zigcelium.can_marshal(bool));
     try std.testing.expect(!zigcelium.can_marshal(*u8));
     try std.testing.expect(!zigcelium.can_marshal(?*u8));
     try std.testing.expect(!zigcelium.can_marshal([*]u8));

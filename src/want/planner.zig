@@ -1,0 +1,928 @@
+//! Planner is state of one planning pass. Its spore Builder (spb) compiles
+//! spore sources through `jc`: every package compile is a cached
+//! spore.compile child job (the JobCompilation that exec/spore drives), so
+//! planning compiles cache and render like any other job. spb resolves
+//! module-relative (unqualified) imports against an unnamed source over
+//! `cfgfs`, and the embedded want stdlib under "want:"; the spore stdlib is
+//! appended automatically under "core:".
+//!
+//! run walks `cfgfs` for the module config at the root and the .want/.wants
+//! planning files, and compiles each one asynchronously against its shape
+//! (ModuleConfig, UnitFile, or MultiFile).
+//!
+//! The Job it wraps must outlive the Planner; deinit releases the Builder
+//! and everything it borrows.
+
+const std = @import("std");
+const sys = @import("sys");
+const stores = @import("stores");
+const wantfs = @import("wantfs");
+const spore = @import("spore");
+const pathset = @import("pathset.zig");
+const models = @import("models.zig");
+
+const want_exec = sys.exec.want_exec;
+
+/// Plan is what run derives: the module's targets. It is re-exported from
+/// models.zig so callers can name it as Planner.Plan.
+pub const Plan = models.Plan;
+
+const Self = @This();
+
+jc: sys.JobCtx,
+/// cfgfs is a filtered version of the filesystem containing only what is
+/// relevant for the Plan.
+cfgfs: wantfs.Segment,
+/// submods names the roots of this module's submodules, relative to its root
+/// (e.g. "stdlib"). Their subtrees are gaps here, owned by their own builds,
+/// so a target of this module may read from them but never write into them;
+/// run reports each target output that could. Borrowed for the Planner's
+/// lifetime.
+submods: []const []const u8,
+/// alloc is where the Planner's host data comes from: the parsed planning
+/// files, the derived targets, the Builder, and the diagnostics. It is
+/// expected to be an arena the caller releases once the Plan has been
+/// marshalled (the Plan's only durable form is its marshalled value). It must
+/// be safe to use from the concurrent parse tasks (a thread-safe arena).
+alloc: std.mem.Allocator,
+
+// Begin Derived Setup
+/// compilation is the compiler service behind spb: a JobCompilation over
+/// jc. Heap-allocated, like the Builder's own LocalCompilation, so the
+/// pointer spb holds into it stays valid if the Planner is moved.
+compilation: *sys.exec.SporeCompilation,
+/// wf backs spb's unnamed worktree source; heap-allocated for the same
+/// reason as compilation.
+wf: *spore.WantFSSource,
+/// srcs is the source list spb borrows for its lifetime.
+srcs: []spore.Source,
+spb: spore.Builder,
+/// session is the shared store and module cache behind every planning file's
+/// script eval, so their common imports compile once for the whole pass (see
+/// spore.EvalSession). Heap-allocated like compilation and wf, so the pointer
+/// the eval contexts take stays valid if the Planner is moved.
+session: *spore.EvalSession,
+
+// Begin Planning state
+/// modcfg is the module config parsed from the root WANT file; null until
+/// run parses it.
+modcfg: ?models.ModuleConfig = null,
+/// diagnostics is the pass's diagnostics: one rendered line per compile
+/// error and per rejected path spec, in the order they were found. run
+/// collects them and fails once the sweep is done; callers read them when it
+/// fails (deinit frees them).
+diagnostics: std.array_list.Managed([]u8),
+// End Planning state
+
+/// init builds a Planner over `cfgfs` using `alloc` for its host data.
+/// `submods` names the module's direct submodules, relative to its root: the
+/// Planner reports targets that write into one and derives each target's
+/// need_submodules against it. The list must be in strictly ascending path
+/// order (the order the build's module scan finds the roots in), since
+/// targets index it; error.SubmodsNotSorted is returned otherwise. The caller
+/// owns `submods`: the Planner and the Plan it returns borrow it, and must
+/// not outlive it.
+pub fn init(jc: sys.JobCtx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8) !Self {
+    var i: usize = 1;
+    while (i < submods.len) : (i += 1) {
+        if (std.mem.order(u8, submods[i - 1], submods[i]) != .lt) return error.SubmodsNotSorted;
+    }
+
+    // The Builder retains pointers into its compilation service and its
+    // source list, so both live on the heap rather than inline: a Planner
+    // may be moved (returned by value, copied) without dangling them.
+    const jobcomp = try alloc.create(sys.exec.SporeCompilation);
+    errdefer alloc.destroy(jobcomp);
+    jobcomp.* = sys.exec.SporeCompilation.init(jc);
+
+    const wf = try alloc.create(spore.WantFSSource);
+    errdefer alloc.destroy(wf);
+    wf.* = spore.WantFSSource.init(jc.store.ro(), cfgfs);
+
+    // The unnamed source owns the module's cfgfs; the embedded want stdlib is
+    // registered under "want:" so planning files import its packages as
+    // "want:build", "want:build/paths", and so on.
+    const srcs = try alloc.alloc(spore.Source, 2);
+    errdefer alloc.free(srcs);
+    srcs[0] = wf.source();
+    srcs[1] = stdLibSource();
+
+    // The Builder and the eval session allocate churn (source slices, compiler
+    // and VM scratch, module caches) that they free themselves. That churn
+    // must not go through the caller's plan arena: an arena only reclaims at
+    // reset, so every eval's scratch would accumulate until the plan job ends.
+    // The job allocator really frees.
+    const work = jc.allocator;
+    const spb = try spore.Builder.initWithCompilation(work, srcs, jobcomp.compilation());
+
+    // One session for the whole pass: every planning file's eval shares its
+    // store and module cache, so the import graph they have in common is
+    // compiled and marshalled once instead of once per file. The session's
+    // allocator is the Builder's allocator, which owns the cache keys.
+    const session = try work.create(spore.EvalSession);
+    errdefer work.destroy(session);
+    session.* = spore.EvalSession.init(work);
+
+    return .{
+        .jc = jc,
+        .cfgfs = cfgfs,
+        .submods = submods,
+        .alloc = alloc,
+        .compilation = jobcomp,
+        .wf = wf,
+        .srcs = srcs,
+        .spb = spb,
+        .session = session,
+        .diagnostics = std.array_list.Managed([]u8).init(alloc),
+    };
+}
+
+/// deinit releases the Builder, its compiler service, its source list, and
+/// the collected diagnostics. The JobCtx is copied into the Planner and is
+/// left untouched.
+pub fn deinit(self: *Self) void {
+    const alloc = self.alloc;
+    self.session.deinit();
+    self.jc.allocator.destroy(self.session);
+    self.spb.deinit();
+    alloc.free(self.srcs);
+    alloc.destroy(self.wf);
+    alloc.destroy(self.compilation);
+    if (self.modcfg) |*cfg| cfg.deinit(alloc);
+    for (self.diagnostics.items) |diag| alloc.free(diag);
+    self.diagnostics.deinit();
+}
+
+/// report appends one rendered diagnostic to the pass's diagnostics. The
+/// message is owned by the pass; deinit frees it.
+fn report(self: *Self, comptime fmt: []const u8, args: anytype) !void {
+    const alloc = self.alloc;
+    const msg = try std.fmt.allocPrint(alloc, fmt, args);
+    errdefer alloc.free(msg);
+    try self.diagnostics.append(msg);
+}
+
+/// reportSpec renders a rejected path spec into the pass's diagnostics: the
+/// planning file, whether the spec was read as an input or an output, the
+/// spec itself, and why it was rejected.
+fn reportSpec(self: *Self, path: []const u8, spec: pathset.PathSet, err: anyerror, input_frame: bool) !void {
+    const reason: []const u8 = switch (err) {
+        error.AbsolutePath => "may not start with '/' (paths are module-root relative, or ./-relative to the planning file)",
+        error.EmptyPath => "must not be empty",
+        error.DotDotPath => "may not contain '..'",
+        else => @errorName(err),
+    };
+    try self.report("{s}: {s} path \"{s}\" {s}", .{
+        path,
+        if (input_frame) "input" else "output",
+        specPath(spec) orelse "",
+        reason,
+    });
+}
+
+/// Parsed is one planning input's shape once compiled: the root WANT file
+/// parses into a ModuleConfig, a .want file into a UnitFile, and a .wants file
+/// into a MultiFile. A file that does not compile parses into a `fail`
+/// carrying its rendered compile diagnostics; run takes ownership of that
+/// string.
+const Parsed = union(enum) {
+    config: models.ModuleConfig,
+    unit: models.UnitFile,
+    multi: models.MultiFile,
+    fail: []u8,
+};
+
+/// Future is the in-flight compile of one planning file.
+const Future = std.Io.Future(anyerror!Parsed);
+
+/// isPlanningFile reports whether `path` names a planning input: the module
+/// config at the root, or a .want/.wants file.
+fn isPlanningFile(path: []const u8) bool {
+    return std.mem.eql(u8, path, models.MODULE_CONFIG_PATH) or
+        std.mem.endsWith(u8, path, models.WANT_EXT) or
+        std.mem.endsWith(u8, path, models.WANTS_EXT);
+}
+
+/// parseFile compiles the planning input at `path` as a script through the
+/// Planner's spore Builder: the root WANT file against ModuleConfig, a .wants
+/// file against MultiFile, and a .want file against UnitFile. The file's
+/// source is read from cfgfs. `path` is borrowed from run, which owns the
+/// copy and keeps it alive until the parse is awaited. The result's blobs are
+/// synced into the job store, so the parsed Procs outlive the compile. A file
+/// that does not compile yields a `fail` with its rendered diagnostics:
+/// compile failures are collected by run, not raised here.
+fn parseFile(self: *Self, path: []const u8) anyerror!Parsed {
+    const io = self.jc.io;
+    const alloc = self.alloc;
+    // Per-eval scratch: freed for real as the eval unwinds (see evalScriptD).
+    const scratch = self.jc.allocator;
+
+    const src = try wantfs.readFileAlloc(io, scratch, self.jc.store.ro(), self.cfgfs, path);
+    defer scratch.free(src);
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
+    defer diags.deinit();
+    if (std.mem.eql(u8, path, models.MODULE_CONFIG_PATH)) {
+        const cfg = self.spb.evalScriptD(self.session, models.ModuleConfig, &diags, io, scratch, alloc, self.jc.store.wo(), src) catch |err| switch (err) {
+            error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
+            else => return err,
+        };
+        return .{ .config = cfg };
+    }
+    if (std.mem.endsWith(u8, path, models.WANTS_EXT)) {
+        const file = self.spb.evalScriptD(self.session, models.MultiFile, &diags, io, scratch, alloc, self.jc.store.wo(), src) catch |err| switch (err) {
+            error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
+            else => return err,
+        };
+        return .{ .multi = file };
+    }
+    const file = self.spb.evalScriptD(self.session, models.UnitFile, &diags, io, scratch, alloc, self.jc.store.wo(), src) catch |err| switch (err) {
+        error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
+        else => return err,
+    };
+    return .{ .unit = file };
+}
+
+/// renderDiags renders a planning file's compile diagnostics: one line per
+/// diagnostic, prefixed with the file's path. The result is owned by `alloc`.
+fn renderDiags(alloc: std.mem.Allocator, path: []const u8, src: []const u8, diags: *const spore.Diagnostics) ![]u8 {
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    var wrote = false;
+    for (diags.items.items) |d| {
+        if (wrote) try buf.writer.writeByte('\n');
+        wrote = true;
+        const pos = lineCol(src, d.beg);
+        try buf.writer.print("{s}:{d}:{d}: {s}", .{ path, pos.line, pos.col, d.msg });
+    }
+    if (!wrote) try buf.writer.print("{s}: {s}", .{ path, @errorName(error.CompileFailed) });
+    return buf.toOwnedSlice();
+}
+
+/// lineCol converts a byte offset into a 1-based line/column pair.
+fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
+    var line: usize = 1;
+    var col: usize = 1;
+    for (src, 0..) |c, i| {
+        if (i >= offset) break;
+        if (c == '\n') {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    return .{ .line = line, .col = col };
+}
+
+/// run derives the build Plan from the module's planning tree. The wantfs.Iter
+/// walk is serial: each planning input it encounters (the module config at the
+/// root and every .want/.wants file) is started with io.async through the
+/// spore Builder, and the futures are then awaited together. Merging happens
+/// in file order — the order the files were started — so the Plan's targets
+/// are deterministic: one target per unit file, one per entry of a multi
+/// file's .targets list. Each target carries its provenance (defined_at), its
+/// inputs normalized to module-root-relative paths, and its outputs in the
+/// frame of its planning file's directory.
+///
+/// A file whose compile or target conversion fails is reported into
+/// `diagnostics` and skipped; the sweep continues, so one run surfaces every
+/// planning problem it can. If any diagnostics were collected, run fails with
+/// the first error it saw and leaves the diagnostics for the caller to read.
+pub fn run(self: *Self) !models.Plan {
+    const io = self.jc.io;
+    const alloc = self.alloc;
+
+    // The iterator reuses its path buffer across entries and the async tasks
+    // outlive the loop, so each file's path is copied out. run owns the
+    // copies (parseFile borrows its path) until the merge below is done.
+    var paths = std.array_list.Managed([]const u8).init(alloc);
+    defer {
+        for (paths.items) |path| alloc.free(path);
+        paths.deinit();
+    }
+
+    var futures = std.array_list.Managed(Future).init(alloc);
+    defer futures.deinit();
+
+    var it = try wantfs.Iter.init(io, alloc, self.jc.store.ro(), self.cfgfs, .{});
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
+        // The info entry is the file itself; extents share its path.
+        if (entry.key.end_at != 0) continue;
+        const path = try alloc.dupe(u8, entry.key.path);
+        if (!isPlanningFile(path)) {
+            alloc.free(path);
+            continue;
+        }
+        try paths.append(path);
+        try futures.append(io.async(parseFile, .{ self, path }));
+    }
+
+    // Every planning input has been started; wait for them all to finish and
+    // merge their targets in the same order, so the Plan mirrors the path
+    // order of the planning tree. Failures are collected rather than raised:
+    // the sweep continues, and run fails at the end with the first error seen.
+    var first_err: ?anyerror = null;
+    var targets = std.array_list.Managed(models.Target).init(alloc);
+    errdefer {
+        for (targets.items) |t| freeTarget(alloc, t);
+        targets.deinit();
+    }
+    for (futures.items, 0..) |*future, i| {
+        const path = paths.items[i];
+        // Every parse task is awaited even after an earlier failure: a task
+        // still running when run returns would touch the Planner (its Builder,
+        // its store, its allocator) after the caller released it. The first
+        // error is kept and fails the plan below.
+        const parsed = future.await(io) catch |err| {
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        switch (parsed) {
+            .config => |cfg| self.modcfg = cfg,
+            .fail => |diags| {
+                // A file that did not compile: keep its rendered diagnostics
+                // (run owns the string once appended).
+                errdefer alloc.free(diags);
+                try self.diagnostics.append(diags);
+                if (first_err == null) first_err = error.CompileFailed;
+            },
+            .unit => |file| {
+                if (unitTarget(self, path, file)) |t| {
+                    try targets.append(t);
+                } else |err| {
+                    if (first_err == null) first_err = err;
+                }
+            },
+            .multi => |file| for (file.targets, 0..) |item, n| {
+                if (multiTarget(self, path, @intCast(n), item)) |t| {
+                    try targets.append(t);
+                } else |err| {
+                    if (first_err == null) first_err = err;
+                }
+            },
+        }
+    }
+
+    // Any error seen fails the plan: a spec error with diagnostics is
+    // reported by the caller (which reads them); a system error keeps
+    // propagating as itself.
+    if (first_err) |err| return err;
+    if (self.diagnostics.items.len > 0) return error.InvalidPlan;
+
+    const owned = try targets.toOwnedSlice();
+    errdefer {
+        for (owned) |t| freeTarget(alloc, t);
+        alloc.free(owned);
+    }
+    // A target may not write into a submodule: a submodule's subtree is a gap
+    // in this module, built by its own build, which the parent may only read.
+    // Violations are reported like any other plan problem.
+    var writes_submodule = false;
+    for (owned) |t| {
+        if (try self.checkSubmoduleWrites(alloc, t)) writes_submodule = true;
+    }
+    if (writes_submodule) return error.InvalidPlan;
+    // needs is derived from the targets themselves: a target needs every
+    // other target whose outputs could produce a path it reads. Computed
+    // before sorting so the order below satisfies them (and cycles surface
+    // as diagnostics).
+    try computeNeeds(alloc, owned);
+    // need_submodules is derived the same way against the module's
+    // submodules: the ones whose files a target reads, by index into
+    // `submods`.
+    try computeNeedSubmodules(alloc, owned, self.submods);
+    // The plan is always topologically sorted: every target lands after the
+    // targets it needs, and its needs indexes are rewritten to the new order.
+    try self.topologize(alloc, owned);
+
+    // A module without a parsed root WANT is not a module (DESIGN): the plan
+    // has no config to carry.
+    const modcfg = self.modcfg orelse return error.NotAModule;
+    const plan = models.Plan{
+        .modcfg = modcfg,
+        .targets = owned,
+        .submods = self.submods,
+    };
+    std.log.info("plan: {d} target(s) from {d} planning file(s)", .{ plan.targets.len, futures.items.len });
+    return plan;
+}
+
+/// topologize reorders `targets` so every target follows the targets it needs
+/// (`needs`, indexes into `targets`), rewriting each needs list to the new
+/// indexes. Ties keep path order: among the targets whose needs are all
+/// placed, the earliest stays earliest. A need that names no planned target
+/// and a cycle of needs are reported as diagnostics and fail the plan.
+fn topologize(self: *Self, alloc: std.mem.Allocator, targets: []models.Target) !void {
+    const n = targets.len;
+    if (n == 0) return;
+
+    const placed = try alloc.alloc(bool, n);
+    defer alloc.free(placed);
+    @memset(placed, false);
+    const order = try alloc.alloc(u32, n);
+    defer alloc.free(order);
+    const new_index = try alloc.alloc(u32, n);
+    defer alloc.free(new_index);
+
+    var count: usize = 0;
+    while (count < n) {
+        // Pick the first target whose needs are all placed, keeping the
+        // planning tree's path order among the ready targets.
+        var picked: ?usize = null;
+        scan: for (targets, 0..) |t, i| {
+            if (placed[i]) continue;
+            for (t.needs) |need| {
+                if (need == i) {
+                    try self.report("plan: {s}: target needs itself", .{t.defined_at.path});
+                    return error.NeedCycle;
+                }
+                if (need >= n) {
+                    try self.report("plan: {s}: need {d} is not a planned target", .{ t.defined_at.path, need });
+                    return error.InvalidNeed;
+                }
+                if (!placed[need]) continue :scan;
+            }
+            picked = i;
+            break;
+        }
+        const i = picked orelse {
+            var listed = std.array_list.Managed(u8).init(alloc);
+            defer listed.deinit();
+            for (targets, 0..) |t, k| {
+                if (placed[k]) continue;
+                if (listed.items.len > 0) try listed.appendSlice(", ");
+                try listed.appendSlice(t.defined_at.path);
+            }
+            try self.report("plan: needs form a cycle among {s}", .{listed.items});
+            return error.NeedCycle;
+        };
+        new_index[i] = @intCast(count);
+        order[count] = @intCast(i);
+        placed[i] = true;
+        count += 1;
+    }
+
+    // Reorder the targets and rewrite every needs index into the new order.
+    const sorted = try alloc.alloc(models.Target, n);
+    defer alloc.free(sorted);
+    for (order, 0..) |old, k| sorted[k] = targets[old];
+    for (sorted) |*t| {
+        for (t.needs) |*need| need.* = new_index[need.*];
+    }
+    @memcpy(targets, sorted);
+}
+
+/// Region is the set of module-frame paths one path spec covers once resolved
+/// against the frame it was written in: a single file, a directory subtree,
+/// or the paths under a root that end in a suffix. Needs are computed by
+/// intersecting one target's input regions with another's output regions.
+const Region = union(enum) {
+    none,
+    file: []const u8,
+    subtree: []const u8,
+    suffix: Suffix,
+
+    const Suffix = struct {
+        root: []const u8,
+        suf: []const u8,
+    };
+
+    fn deinit(self: Region, alloc: std.mem.Allocator) void {
+        switch (self) {
+            .none => {},
+            .file, .subtree => |p| alloc.free(p),
+            .suffix => |s| {
+                alloc.free(s.root);
+                alloc.free(s.suf);
+            },
+        }
+    }
+};
+
+/// specRegion resolves one spec into the module-frame paths it covers:
+/// `frame` is the directory the spec was written in (empty for a spec that
+/// already is module-frame), and `unit_target` marks a unit target, whose
+/// produced FS shifts beneath its single output path, so its output covers
+/// that whole subtree rather than one file.
+fn specRegion(alloc: std.mem.Allocator, frame: []const u8, unit_target: bool, spec: pathset.PathSet) !Region {
+    return switch (spec) {
+        .empty => .none,
+        .all => .{ .subtree = try alloc.dupe(u8, frame) },
+        .unit => |p| blk: {
+            const full = try joinedPath(alloc, frame, p);
+            break :blk if (unit_target) Region{ .subtree = full } else Region{ .file = full };
+        },
+        .prefix => |p| .{ .subtree = try joinedPath(alloc, frame, p) },
+        .suffix => |s| blk: {
+            const root = try alloc.dupe(u8, frame);
+            errdefer alloc.free(root);
+            break :blk .{ .suffix = .{ .root = root, .suf = try alloc.dupe(u8, s) } };
+        },
+    };
+}
+
+/// joinedPath joins a frame with a spec's path: "a/b" ++ "c.txt" is
+/// "a/b/c.txt"; an empty frame leaves the path unchanged. The result is owned
+/// by `alloc`.
+fn joinedPath(alloc: std.mem.Allocator, frame: []const u8, p: []const u8) ![]u8 {
+    if (frame.len == 0) return alloc.dupe(u8, p);
+    return std.fmt.allocPrint(alloc, "{s}/{s}", .{ frame, p });
+}
+
+/// regionsMeet reports whether two regions can name a common path. It is
+/// conservative in the same way as the plan's other spec checks: a true may
+/// over-approximate, a false is exact.
+fn regionsMeet(a: Region, b: Region) bool {
+    return switch (a) {
+        .none => false,
+        .file => |q| switch (b) {
+            .none => false,
+            .file => |p| std.mem.eql(u8, q, p),
+            .subtree => |r| within(r, q),
+            .suffix => |s| unitUnderSuffix(s.root, s.suf, q),
+        },
+        .subtree => |q| switch (b) {
+            .none => false,
+            .file => |p| within(q, p),
+            .subtree => |r| prefixRelated(q, r),
+            .suffix => |s| subtreeMeetsSuffix(q, s.root),
+        },
+        .suffix => |s| switch (b) {
+            .none => false,
+            .file => |p| unitUnderSuffix(s.root, s.suf, p),
+            .subtree => |r| subtreeMeetsSuffix(r, s.root),
+            // Two suffix regions share a path only when their roots can name
+            // the same directory and one suffix ends in the other.
+            .suffix => |t| prefixRelated(s.root, t.root) and
+                (std.mem.endsWith(u8, s.suf, t.suf) or std.mem.endsWith(u8, t.suf, s.suf)),
+        },
+    };
+}
+
+/// within reports whether `path` is `dir` itself or lies beneath it,
+/// respecting path boundaries ("a/bc" is not within "a/b"). An empty dir is
+/// the module root, so every path is within it.
+fn within(dir: []const u8, path: []const u8) bool {
+    if (dir.len == 0) return true;
+    if (std.mem.eql(u8, path, dir)) return true;
+    return path.len > dir.len and std.mem.startsWith(u8, path, dir) and path[dir.len] == '/';
+}
+
+/// prefixRelated reports whether two subtree roots can share a path: one is a
+/// byte prefix of the other (PathSet.prefix's semantics).
+fn prefixRelated(a: []const u8, b: []const u8) bool {
+    return std.mem.startsWith(u8, a, b) or std.mem.startsWith(u8, b, a);
+}
+
+/// unitUnderSuffix reports whether the file `path` lies under `root` with a
+/// root-relative part ending in `suf` — membership in a suffix region.
+fn unitUnderSuffix(root: []const u8, suf: []const u8, path: []const u8) bool {
+    if (!within(root, path)) return false;
+    const rel = if (root.len == 0) path else if (path.len > root.len) path[root.len + 1 ..] else "";
+    return std.mem.endsWith(u8, rel, suf);
+}
+
+/// subtreeMeetsSuffix reports whether a subtree and a suffix region can share
+/// a path: any suffix can be written under the deeper of two related roots.
+fn subtreeMeetsSuffix(subtree: []const u8, root: []const u8) bool {
+    return prefixRelated(subtree, root);
+}
+
+/// outputsReachInput reports whether `producer` could write a path that
+/// `consumer` reads: the check behind a target's needs.
+fn outputsReachInput(alloc: std.mem.Allocator, consumer: models.Target, producer: models.Target) !bool {
+    const frame = fileDir(producer.defined_at.path);
+    for (consumer.input) |i| {
+        const ir = try specRegion(alloc, "", false, i);
+        defer ir.deinit(alloc);
+        for (producer.output) |o| {
+            const oreg = try specRegion(alloc, frame, producer.unit == 1, o);
+            defer oreg.deinit(alloc);
+            if (regionsMeet(ir, oreg)) return true;
+        }
+    }
+    return false;
+}
+
+/// computeNeeds fills every target's `needs` with the indexes (in `targets`)
+/// of the other targets whose outputs could produce a path it reads. A target
+/// never needs itself: its inputs implicitly exclude its own outputs, and its
+/// own index is skipped. The topological sort that follows orders the targets
+/// and rejects cycles; freeTarget frees each needs list.
+fn computeNeeds(alloc: std.mem.Allocator, targets: []models.Target) !void {
+    for (targets, 0..) |*t, i| {
+        var needs = std.array_list.Managed(u32).init(alloc);
+        errdefer needs.deinit();
+        for (targets, 0..) |other, j| {
+            if (i == j) continue;
+            if (try outputsReachInput(alloc, t.*, other)) try needs.append(@intCast(j));
+        }
+        t.needs = try needs.toOwnedSlice();
+    }
+}
+
+/// computeNeedSubmodules fills every target's `need_submodules` with the
+/// indexes (in `submods`) of the submodules whose files it reads. A submodule
+/// supplies both its original files and its built files, so either matches.
+/// The build waits for each named submodule before assembling the target's
+/// input tree; freeTarget frees the list.
+fn computeNeedSubmodules(alloc: std.mem.Allocator, targets: []models.Target, submods: []const []const u8) !void {
+    if (submods.len == 0) return;
+    for (targets) |*t| {
+        var list = std.array_list.Managed(u32).init(alloc);
+        errdefer list.deinit();
+        for (submods, 0..) |submod, i| {
+            if (try inputsReachSubmodule(alloc, t.*, submod)) try list.append(@intCast(i));
+        }
+        t.need_submodules = try list.toOwnedSlice();
+    }
+}
+
+/// inputsReachSubmodule reports whether any of `t`'s input specs could name a
+/// path at or under the submodule root `submod`.
+fn inputsReachSubmodule(alloc: std.mem.Allocator, t: models.Target, submod: []const u8) !bool {
+    const subreg = Region{ .subtree = submod };
+    for (t.input) |i| {
+        const ireg = try specRegion(alloc, "", false, i);
+        defer ireg.deinit(alloc);
+        if (regionsMeet(subreg, ireg)) return true;
+    }
+    return false;
+}
+
+/// checkSubmoduleWrites reports every one of `t`'s output specs that could
+/// write a path at or under one of the module's submodules, and returns true
+/// when anything was reported. A submodule's subtree is a gap in this module:
+/// its own build produces it, and this module's targets may only read it.
+fn checkSubmoduleWrites(self: *Self, alloc: std.mem.Allocator, t: models.Target) !bool {
+    if (self.submods.len == 0) return false;
+    const frame = fileDir(t.defined_at.path);
+    var invalid = false;
+    for (t.output) |spec| {
+        const oreg = try specRegion(alloc, frame, t.unit == 1, spec);
+        defer oreg.deinit(alloc);
+        for (self.submods) |submod| {
+            if (!regionsMeet(.{ .subtree = submod }, oreg)) continue;
+            const desc = try describeSpec(alloc, frame, spec);
+            defer alloc.free(desc);
+            try self.report("plan: {s}: output {s} writes into submodule \"{s}\"", .{ t.defined_at.path, desc, submod });
+            invalid = true;
+        }
+    }
+    return invalid;
+}
+
+/// describeSpec renders one output spec for diagnostics, framed by its
+/// target's root: e.g. `build/unit "app"`. The result is owned by `alloc`.
+fn describeSpec(alloc: std.mem.Allocator, frame: []const u8, spec: pathset.PathSet) ![]u8 {
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    if (frame.len > 0) try buf.writer.print("{s}/", .{frame});
+    switch (spec) {
+        .unit => |p| try buf.writer.print("unit \"{s}\"", .{p}),
+        .prefix => |p| try buf.writer.print("prefix \"{s}\"", .{p}),
+        .suffix => |p| try buf.writer.print("suffix \"{s}\"", .{p}),
+        .empty => try buf.writer.writeAll("empty"),
+        .all => try buf.writer.writeAll("all"),
+    }
+    return buf.toOwnedSlice();
+}
+
+/// unitTarget derives the target for the unit file at `path`: its .input
+/// specs are normalized to module-root-relative paths, and its single output
+/// is the path derived from the file's name (DESIGN: hello.txt.want produces
+/// hello.txt), interpreted in the target's frame — the planning file's
+/// directory.
+fn unitTarget(self: *Self, path: []const u8, file: models.UnitFile) !models.Target {
+    const alloc = self.alloc;
+    const name = unitOutputName(path) orelse {
+        // Nothing can be derived for this file name: report it like any other
+        // rejected output path.
+        try self.reportSpec(path, .{ .unit = "" }, error.EmptyPath, false);
+        return error.EmptyPath;
+    };
+    const output = try alloc.alloc(pathset.PathSet, 1);
+    errdefer alloc.free(output);
+    output[0] = .{ .unit = try alloc.dupe(u8, name) };
+    errdefer alloc.free(output[0].unit);
+
+    const input = try self.normalizedSpecs(path, file.input, true);
+    errdefer freeSpecs(alloc, input);
+
+    const defined = try alloc.dupe(u8, path);
+    errdefer alloc.free(defined);
+
+    return .{
+        .input = input,
+        .output = output,
+        .defined_at = .{ .path = defined, .n = 0 },
+        .unit = 1,
+        .work = file.do,
+        // computeNeeds fills this in once every target is planned.
+        .needs = &.{},
+    };
+}
+
+/// multiTarget derives one target of the multi file at `path`: the `n`-th
+/// entry of its .targets list. Its declared inputs are normalized to
+/// module-root-relative paths and its declared outputs stay in the target's
+/// frame — the planning file's directory.
+fn multiTarget(self: *Self, path: []const u8, n: u32, item: models.MultiFile.Item) !models.Target {
+    const alloc = self.alloc;
+    const input = try self.normalizedSpecs(path, item.input, true);
+    errdefer freeSpecs(alloc, input);
+    const output = try self.normalizedSpecs(path, item.output, false);
+    errdefer freeSpecs(alloc, output);
+
+    const defined = try alloc.dupe(u8, path);
+    errdefer alloc.free(defined);
+
+    return .{
+        .input = input,
+        .output = output,
+        .defined_at = .{ .path = defined, .n = n },
+        .unit = 0,
+        .work = item.do,
+        // computeNeeds fills this in once every target is planned.
+        .needs = &.{},
+    };
+}
+
+/// normalizedSpecs normalizes one target's spec list against its planning
+/// file at `path` (see normalizeSpec). A rejected spec is reported into the
+/// pass's diagnostics before its error is returned. The result and its
+/// strings are owned by the allocator; free it with freeSpecs.
+fn normalizedSpecs(self: *Self, path: []const u8, specs: []const pathset.PathSet, input_frame: bool) ![]pathset.PathSet {
+    const alloc = self.alloc;
+    const dir = fileDir(path);
+    const out = try alloc.alloc(pathset.PathSet, specs.len);
+    var done: usize = 0;
+    errdefer {
+        for (out[0..done]) |spec| freeSpec(alloc, spec);
+        alloc.free(out);
+    }
+    for (specs, 0..) |spec, i| {
+        if (normalizeSpec(alloc, dir, spec, input_frame)) |ok| {
+            out[i] = ok;
+        } else |err| {
+            try self.reportSpec(path, spec, err, input_frame);
+            return err;
+        }
+        done = i + 1;
+    }
+    return out;
+}
+
+/// normalizeSpec resolves one spec against its frame. Inputs are
+/// module-root-relative: a leading ./ makes the path relative to the
+/// planning file, so it joins the file's directory (DESIGN). Outputs live in
+/// the target's result frame (the planning file's directory), so a leading
+/// ./ is redundant and simply stripped. Absolute paths are rejected in both
+/// frames (DESIGN: paths may not start with a /), as are empty paths, bare
+/// ".", and any path containing a ".." segment (a ".." input could escape
+/// the module root; a ".." output would write outside the planning file's
+/// directory, which DESIGN forbids).
+fn normalizeSpec(alloc: std.mem.Allocator, dir: []const u8, spec: pathset.PathSet, input_frame: bool) !pathset.PathSet {
+    const p = specPath(spec) orelse return spec;
+    if (p.len == 0 or (p.len == 1 and p[0] == '.')) return error.EmptyPath;
+    if (p[0] == '/') return error.AbsolutePath;
+    if (hasDotDotSegment(p)) return error.DotDotPath;
+    var rest: []const u8 = p;
+    var rel = false;
+    if (std.mem.startsWith(u8, p, "./")) {
+        rel = true;
+        rest = p[2..];
+        if (rest.len == 0 or rest[0] == '/') return error.EmptyPath;
+    }
+    if (rel and input_frame) {
+        const joined = if (dir.len == 0)
+            try alloc.dupe(u8, rest)
+        else
+            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, rest });
+        return taggedSpec(spec, joined);
+    }
+    return taggedSpec(spec, try alloc.dupe(u8, rest));
+}
+
+/// hasDotDotSegment reports whether any '/'-separated segment of `p` is
+/// exactly "..".
+fn hasDotDotSegment(p: []const u8) bool {
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+
+/// specPath returns the string a spec carries, or null for the pathless
+/// empty and all cases.
+fn specPath(spec: pathset.PathSet) ?[]const u8 {
+    return switch (spec) {
+        .unit, .prefix, .suffix => |p| p,
+        .empty, .all => null,
+    };
+}
+
+/// taggedSpec rebuilds spec with the same case around the string `p`.
+fn taggedSpec(spec: pathset.PathSet, p: []const u8) pathset.PathSet {
+    return switch (spec) {
+        .unit => .{ .unit = p },
+        .prefix => .{ .prefix = p },
+        .suffix => .{ .suffix = p },
+        .empty => .empty,
+        .all => .all,
+    };
+}
+
+/// unitOutputName derives a unit file's output name from its path: the
+/// filename minus the .want extension (DESIGN: hello.txt.want produces
+/// hello.txt). Null when the derived name would be empty.
+fn unitOutputName(path: []const u8) ?[]const u8 {
+    const name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
+    if (!std.mem.endsWith(u8, name, models.WANT_EXT)) return null;
+    const out = name[0 .. name.len - models.WANT_EXT.len];
+    if (out.len == 0) return null;
+    return out;
+}
+
+/// fileDir returns the directory component of `path` (everything up to the
+/// last slash), or "" when the path has none.
+fn fileDir(path: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
+}
+
+/// freeTarget frees a merged target's spec lists and its provenance path.
+/// The do Proc is a parsed value and is not freed here.
+fn freeTarget(alloc: std.mem.Allocator, t: models.Target) void {
+    freeSpecs(alloc, t.input);
+    freeSpecs(alloc, t.output);
+    alloc.free(t.defined_at.path);
+    alloc.free(t.needs);
+    alloc.free(t.need_submodules);
+}
+
+/// freeSpec frees one PathSet's string, if it carries one.
+fn freeSpec(alloc: std.mem.Allocator, spec: pathset.PathSet) void {
+    switch (spec) {
+        .empty, .all => {},
+        .unit, .prefix, .suffix => |p| alloc.free(p),
+    }
+}
+
+/// freeSpecs frees a PathSet slice's strings and the slice itself.
+fn freeSpecs(alloc: std.mem.Allocator, specs: []const pathset.PathSet) void {
+    for (specs) |spec| freeSpec(alloc, spec);
+    alloc.free(specs);
+}
+
+/// StdLib is the want standard library: a JSONSource whose keys are package
+/// paths relative to the top-level stdlib/ (e.g. "build/build.sp") and whose
+/// values are the package sources. It is embedded in the want module so a
+/// Planner can hand it to its spore Builder (and render it into a store).
+pub const StdLib = spore.JSONSource.init(@import("stdlib").json);
+
+/// stdLibSource returns the embedded want standard library as a spore Source
+/// namespaced under "want:", so callers import its packages as "want:build",
+/// "want:linux", and so on.
+pub fn stdLibSource() spore.Source {
+    var s = StdLib.source();
+    s.prefix = "want:";
+    return s;
+}
+
+/// wantStdLibRoot renders the embedded want stdlib (StdLib) into a
+/// wantfs.Segment in `wo`, so callers can hand it to a want.plan job as a
+/// wantfs tree. The spore stdlib is appended automatically by the spore
+/// Builder.
+pub fn wantStdLibRoot(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO) !wantfs.Segment {
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, StdLib.data, .{});
+    defer parsed.deinit();
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.NotJSONObject,
+    };
+
+    var keys = std.ArrayList([]const u8).empty;
+    defer keys.deinit(allocator);
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        if (!std.mem.endsWith(u8, kv.key_ptr.*, models.SPORE_EXT)) continue;
+        try keys.append(allocator, kv.key_ptr.*);
+    }
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    // The Writer requires paths in strictly increasing byte order, so the
+    // sorted key list is written in order.
+    var writer = wantfs.Writer.init(allocator, wo);
+    defer writer.deinit();
+    for (keys.items) |path| {
+        try writer.putFile(io, path, 0o100644, obj.get(path).?.string);
+    }
+    return try writer.flush(io);
+}

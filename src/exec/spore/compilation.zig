@@ -8,7 +8,7 @@
 //! The Builder owns the build graph and passes each package's already-loaded
 //! files and already-compiled imports in the task. The job does not recurse.
 const std = @import("std");
-const sys = @import("../../sys/root.zig");
+const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
@@ -17,14 +17,15 @@ const wantfs = @import("wantfs");
 const spore = @import("spore");
 const exec_spore = @import("spore.zig");
 
-/// JobCompilation wraps a JobCtx as a spore Compilation service. The JobCtx
-/// must outlive the handle. The Builder's store must be the job's store (the
-/// job reads the task's files/imports from its input store and posts its
-/// result into the job store).
+/// JobCompilation wraps a JobCtx as a spore Compilation service. The handle
+/// owns a copy of the JobCtx (a JobCtx is a plain handle around its Job); the
+/// Job it wraps must outlive the handle. The Builder's store must be the
+/// job's store (the job reads the task's files/imports from its input store
+/// and posts its result into the job store).
 pub const JobCompilation = struct {
-    jc: *sys.JobCtx,
+    jc: sys.JobCtx,
 
-    pub fn init(jc: *sys.JobCtx) JobCompilation {
+    pub fn init(jc: sys.JobCtx) JobCompilation {
         return .{ .jc = jc };
     }
 
@@ -43,8 +44,8 @@ pub const JobCompilation = struct {
     fn deinitImpl(data: *anyopaque, allocator: std.mem.Allocator) void {
         _ = data;
         _ = allocator;
-        // The JobCompilation is owned by its caller (typically stack-allocated
-        // next to the JobCtx); nothing to free.
+        // The JobCompilation is owned by its caller (a local, or a field of
+        // the Build that heap-allocated it); nothing to free.
     }
 
     // scanImports parses the files in-process. Finding imports is pure parsing
@@ -68,7 +69,7 @@ pub const JobCompilation = struct {
         diags: *spore.Diagnostics,
     ) anyerror!spore.Module {
         const self: *JobCompilation = @ptrCast(@alignCast(data));
-        const jc = self.jc;
+        const jc = &self.jc;
 
         const task_files = try alloc.alloc(exec_spore.CompileFile, files.len);
         defer alloc.free(task_files);
@@ -98,7 +99,7 @@ pub const JobCompilation = struct {
         diags: *spore.Diagnostics,
     ) anyerror!myc.AnyValue {
         const self: *JobCompilation = @ptrCast(@alignCast(data));
-        const jc = self.jc;
+        const jc = &self.jc;
 
         // The expected descriptor is read by the job from its input store.
         try expected.sync(io, alloc, ro, jc.store.wo());
@@ -220,8 +221,8 @@ test "JobCompilation compiles a module and a script through jobs" {
     };
     const parent = (try system.spawn(rw.ro(), parent_task, try sys.systemLimit()))[1];
 
-    var jc = sys.JobCtx{ .job = parent, .io = io, .allocator = alloc, .store = rw };
-    var jobc = JobCompilation.init(&jc);
+    const jc = sys.JobCtx{ .job = parent, .io = io, .allocator = alloc, .store = rw };
+    var jobc = JobCompilation.init(jc);
 
     var wf = spore.WantFSSource.init(rw.ro(), root);
     var builder = try spore.Builder.initWithCompilation(alloc, &.{wf.source()}, jobc.compilation());

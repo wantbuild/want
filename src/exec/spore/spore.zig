@@ -1,5 +1,5 @@
 const std = @import("std");
-const sys = @import("../../sys/root.zig");
+const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
@@ -307,7 +307,7 @@ fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Sour
     // by a `spore.compile` child job, so it is cached (task-keyed) and shared
     // across every build in the System. A module is recompiled only when its
     // own files or one of its dependencies' compiled modules change.
-    var jobc = job_compilation.JobCompilation.init(jc);
+    var jobc = job_compilation.JobCompilation.init(jc.*);
     var builder = try spore.Builder.initWithCompilation(alloc, srcs, jobc.compilation());
     defer builder.deinit();
     const mod = if (include_tests)

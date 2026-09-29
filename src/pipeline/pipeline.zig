@@ -13,8 +13,8 @@ const WorkTree = @import("worktree.zig").WorkTree;
 /// never has to know which program runs (or embed it). `ctx` is borrowed and
 /// opaque to the pipeline.
 pub const TaskBuilder = struct {
-    ctx: ?*anyopaque = null,
-    func: *const fn (ctx: ?*anyopaque, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, seg: wantfs.Segment) anyerror!sys.Task,
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, seg: wantfs.Segment) anyerror!sys.Task,
 };
 
 // Pipeline continuously builds a worktree, by spawning new jobs on System.
@@ -184,8 +184,21 @@ test "pipeline init/deinit workflow" {
     const wt = try WorkTree.createOn(&system, tmp.dir);
     defer wt.destroy(std.testing.allocator);
 
-    const pl = try Pipeline.init(&system, wt, .{ .func = want.wasmTask });
+    const tb = testTB{};
+    const pl = try Pipeline.init(&system, wt, .{ .ctx = @ptrCast(@constCast(&tb)), .func = testTB.callback });
     defer pl.deinit();
 
     try pl.setQuery(&.{});
 }
+
+const testTB = struct {
+    pub fn callback(userdata: *anyopaque, io: std.Io, a: std.mem.Allocator, s: stores.WO, fs: wantfs.Segment) anyerror!sys.Task {
+        const self: *testTB = @ptrCast(userdata);
+        _ = self;
+        _ = io;
+        _ = a;
+        _ = s;
+        _ = fs;
+        return error.NotImplemented;
+    }
+};

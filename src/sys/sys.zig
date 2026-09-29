@@ -1,6 +1,6 @@
 const std = @import("std");
 const ordered = @import("ordered");
-const exec = @import("../exec/root.zig");
+const exec = @import("exec");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const myc = @import("mycelium");
@@ -8,11 +8,25 @@ const zigcelium = @import("zigcelium");
 const lmdb = @import("lmdb");
 const git = @import("git");
 
-const Job = @import("job.zig").Job;
-const Task = @import("job.zig").Task;
+const jobm = @import("job.zig");
+const Job = jobm.Job;
+const Task = jobm.Task;
+const Result = jobm.Result;
+const JobCtx = jobm.JobCtx;
+
+const JobQueue = @import("jobqueue.zig").JobQueue;
+
 const Resources = @import("resource.zig").Resources;
 const systemLimit = @import("resource.zig").systemLimit;
 const CachedFS = @import("cachedfs.zig").CachedFS;
+
+/// workerCount is the job pool's ceiling: one worker per CPU, clamped so a
+/// small machine still makes progress and a large one does not reserve a
+/// stack per core for idle workers.
+fn workerCount() usize {
+    const cpus: usize = @intCast(std.Thread.getCpuCount() catch 4);
+    return std.math.clamp(cpus, 2, 32);
+}
 
 const btree_branching_factor = 8;
 
@@ -22,6 +36,9 @@ pub const System = struct {
     io: std.Io = undefined,
     state_dir: std.Io.Dir,
     execs: exec.Executor,
+    /// jobs is the admission queue every started job runs through: the pool is
+    /// bounded, jobs queue behind it, and waits run queued work (jobqueue.zig).
+    jobs: JobQueue,
     lock: std.Io.RwLock = .init,
     fsstore: *CachedFS,
     lmdb_env: lmdb.Environment,
@@ -68,8 +85,11 @@ pub const System = struct {
         const executor = try exec.Executor.init(io, allocator, lmdb_env, exec_dir);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
+        var jobs = try JobQueue.init(io, allocator, workerCount());
+        errdefer jobs.deinit();
         var self = System{
             .execs = executor,
+            .jobs = jobs,
             .alloc = allocator,
             .io = io,
             .state_dir = state_dir,
@@ -86,9 +106,34 @@ pub const System = struct {
     }
 
     pub fn deinit(self: *System) void {
+        // Cancel every root job's subtree, then stop the pool: a worker must
+        // not pop, run, or finish a job after the job is destroyed.
         self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        self.cancelRootJobsLocked();
+        self.lock.unlock(self.io);
 
+        self.jobs.deinit();
+
+        self.lock.lockUncancelable(self.io);
+        self.deinitLocked();
+        self.lock.unlock(self.io);
+
+        self.execs.deinit(self.io);
+        self.fsstore.deinit(self.io);
+        self.alloc.destroy(self.fsstore);
+    }
+
+    /// cancelRootJobsLocked cancels every root job (and so its subtree).
+    /// Called with `lock` held.
+    fn cancelRootJobsLocked(self: *System) void {
+        var jit = self.root_job_cache.iterator() catch return;
+        defer jit.deinit();
+        while (jit.next() catch null) |entry| entry.value.cancel();
+    }
+
+    /// deinitLocked destroys the root jobs and frees the system's maps and
+    /// caches. Called with `lock` held.
+    fn deinitLocked(self: *System) void {
         var jit = self.root_job_cache.iterator() catch return;
         defer jit.deinit();
         while (jit.next() catch null) |entry| {
@@ -116,9 +161,6 @@ pub const System = struct {
         self.ports.deinit();
         self.import_cache.deinit();
         self.git_import_cache.deinit();
-        self.execs.deinit(self.io);
-        self.fsstore.deinit(self.io);
-        self.alloc.destroy(self.fsstore);
     }
 
     pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {

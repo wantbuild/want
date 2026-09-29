@@ -1,1 +1,3 @@
-{}
+// Module config: `vcs` names the version-control system the module uses.
+
+.vcs = "git"

@@ -1,10 +1,11 @@
 const std = @import("std");
-const sys = @import("../../sys/root.zig");
+const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
+const want = @import("want");
 const want_exec = @import("want.zig");
 
 test "want executor advertises its ops" {
@@ -14,6 +15,7 @@ test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[3]);
     try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[4]);
     try std.testing.expectEqualStrings(want_exec.OP_FILTER_PATHS, want_exec.Executor.op_names[5]);
+    try std.testing.expectEqualStrings(want_exec.OP_BUILD, want_exec.Executor.op_names[6]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -23,7 +25,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myc.String).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 6), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 7), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -251,9 +253,8 @@ test "want.place mounts files at names, in name order" {
 
     // The merged index's first/last keys span the placed files: "alpha.txt"
     // (end_at 0) through "bin/beta" (end_at 4 = len "beta").
-    var fbuf: wantfs.PathBuf = undefined;
-    var lbuf: wantfs.PathBuf = undefined;
-    const span = try placed.span(io, rw.ro(), &fbuf, &lbuf);
+    const span = try placed.spanAlloc(io, std.testing.allocator, rw.ro());
+    defer wantfs.freeSpan(std.testing.allocator, span);
     try std.testing.expectEqualStrings("alpha.txt", span.beg.include.path);
     try std.testing.expectEqual(@as(u64, 0), span.beg.include.end_at);
     try std.testing.expectEqualStrings("bin/beta", span.end.include.path);
@@ -268,8 +269,11 @@ test "want.place mounts files at names, in name order" {
 
 // runPlan spawns a want.plan job through the System's combined executor and
 // returns the resulting wire Plan, allocated from `alloc`.
-fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Segment, stdlib: wantfs.Segment) !want_exec.Plan {
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
+fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, cfgfs: wantfs.Segment) !want.Planner.Plan {
+    const task = want_exec.PlanTask{
+        .cfgfs = cfgfs,
+        .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+    };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
 
@@ -285,7 +289,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    return try exec_root.task_marshaller.unwrapAnyValue(want_exec.Plan, std.testing.io, alloc, ro, got);
+    return try exec_root.task_marshaller.unwrapAnyValue(want.Planner.Plan, std.testing.io, alloc, ro, got);
 }
 
 // planningSnippet is a .want file body that compiles against the UnitFile
@@ -315,7 +319,12 @@ test "want.plan parses a target per planning file" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    // The System and its plan jobs live in an arena: the plan's allocations
+    // are not released by the machinery yet, so they must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -325,16 +334,15 @@ test "want.plan parses a target per planning file" {
     // stdlib tree is empty: the snippets only import the spore stdlib (ns).
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644, planningSnippet);
     try w.putFile(std.testing.io, "lib/gen.wants", 0o100644, multiSnippet);
     const cfgfs = try w.flush(std.testing.io);
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
-    const stdlib = try sw.flush(std.testing.io);
+    _ = try sw.flush(std.testing.io);
 
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs, stdlib);
+    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs);
 
     // One target per planning file, in path order; each parses the body's
     // exports into the UnitFile/MultiFile shapes.
@@ -344,21 +352,26 @@ test "want.plan parses a target per planning file" {
     try std.testing.expectEqual(@as(usize, 0), planned.targets[0].input.len);
     try std.testing.expectEqual(@as(usize, 1), planned.targets[0].output.len);
     try std.testing.expectEqualStrings("app", planned.targets[0].output[0].unit);
-    try std.testing.expectEqualStrings("build", planned.targets[0].root);
+    try std.testing.expectEqualStrings("build", std.fs.path.dirname(planned.targets[0].defined_at.path).?);
     // The do export compiles to a real Proc.
-    try std.testing.expectEqual(true, planned.targets[0].do.prog.has_data);
+    try std.testing.expectEqual(true, planned.targets[0].work.prog.has_data);
     // The multi file's single target is rooted at the .wants file's
     // directory, with its (empty) declared output list.
     try std.testing.expectEqual(@as(usize, 0), planned.targets[1].input.len);
     try std.testing.expectEqual(@as(usize, 0), planned.targets[1].output.len);
-    try std.testing.expectEqualStrings("lib", planned.targets[1].root);
+    try std.testing.expectEqualStrings("lib", std.fs.path.dirname(planned.targets[1].defined_at.path).?);
 }
 
 test "want.plan parses a target's needs specs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    // The System and its plan jobs live in an arena: the plan's allocations
+    // are not released by the machinery yet, so they must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -366,12 +379,12 @@ test "want.plan parses a target's needs specs" {
 
     // The stdlib tree holds a paths package under build/. The planning file
     // (also in build/) imports it explicitly as "want:build/paths". The
-    // package's Set cases mirror the wire PathSpec's (unit/prefix/suffix, in
+    // package's Set cases mirror PathSet's (empty/unit/prefix/suffix, in
     // order).
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
     try sw.putFile(std.testing.io, "build/paths/paths.sp", 0o100644,
-        \\.Set = (#TaggedUnion {.unit = String .prefix = String .suffix = String})
+        \\.Set = (#TaggedUnion {.empty = Unit .all = Unit .unit = String .prefix = String .suffix = String})
         \\.unit = \(x: String) Set {
         \\.unit = x
         \\}
@@ -383,10 +396,11 @@ test "want.plan parses a target's needs specs" {
         \\}
         \\
     );
-    const stdlib = try sw.flush(std.testing.io);
+    _ = try sw.flush(std.testing.io);
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\paths = (#import "want:build/paths")
         \\ns = (#import "core:ns")
@@ -396,9 +410,7 @@ test "want.plan parses a target's needs specs" {
     );
     const cfgfs = try w.flush(std.testing.io);
 
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs, stdlib);
+    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs);
 
     // A plain string in the input list is a unit spec.
     try std.testing.expectEqual(@as(usize, 2), planned.targets[0].input.len);
@@ -406,7 +418,7 @@ test "want.plan parses a target's needs specs" {
     try std.testing.expectEqualStrings("stdlib/", planned.targets[0].input[1].prefix);
     // The target is rooted at the planning file's directory, with the
     // derived single-path output.
-    try std.testing.expectEqualStrings("build", planned.targets[0].root);
+    try std.testing.expectEqualStrings("build", std.fs.path.dirname(planned.targets[0].defined_at.path).?);
     try std.testing.expectEqual(@as(usize, 1), planned.targets[0].output.len);
     try std.testing.expectEqualStrings("app", planned.targets[0].output[0].unit);
 }
@@ -415,18 +427,36 @@ test "want.plan derives a .wants file's targets" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    // The System and its plan jobs live in an arena: the plan's allocations
+    // are not released by the machinery yet, so they must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
     const wo = rw.wo();
 
-    // The stdlib tree holds a paths package under proto/, imported explicitly
-    // as "want:proto/paths", declaring the unit/prefix/suffix spec cases.
-    var sw = wantfs.Writer.init(std.testing.allocator, wo);
-    defer sw.deinit();
-    try sw.putFile(std.testing.io, "proto/paths/paths.sp", 0o100644,
-        \\.Set = (#TaggedUnion {.unit = String .prefix = String .suffix = String})
+    // The module tree holds a paths package under proto/, imported with the
+    // module-relative path "proto/paths", declaring the empty/unit/prefix/
+    // suffix spec cases.
+    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
+    try w.putFile(std.testing.io, "proto/api.wants", 0o100644,
+        \\paths = (#import "proto/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [
+        \\  {.input = [(paths.unit "src/api.proto")] .output = [(paths.suffix ".pb.go")]
+        \\   .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [] .output = [(paths.unit "./gen.txt")]
+        \\   .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}
+        \\]
+        \\
+    );
+    try w.putFile(std.testing.io, "proto/paths/paths.sp", 0o100644,
+        \\.Set = (#TaggedUnion {.empty = Unit .all = Unit .unit = String .prefix = String .suffix = String})
         \\.unit = \(x: String) Set {
         \\.unit = x
         \\}
@@ -438,32 +468,16 @@ test "want.plan derives a .wants file's targets" {
         \\}
         \\
     );
-    const stdlib = try sw.flush(std.testing.io);
 
-    var w = wantfs.Writer.init(std.testing.allocator, wo);
-    defer w.deinit();
-    try w.putFile(std.testing.io, "proto/api.wants", 0o100644,
-        \\paths = (#import "want:proto/paths")
-        \\ns = (#import "core:ns")
-        \\.targets = [
-        \\  {.input = [(paths.unit "src/api.proto")] .output = [(paths.suffix ".pb.go")]
-        \\   .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
-        \\  {.input = [] .output = [(paths.unit "./gen.txt")]
-        \\   .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}
-        \\]
-        \\
-    );
     const cfgfs = try w.flush(std.testing.io);
 
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs, stdlib);
+    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs);
 
     // One target per .targets entry, all rooted at the .wants file's
     // directory.
     try std.testing.expectEqual(@as(usize, 2), planned.targets.len);
-    try std.testing.expectEqualStrings("proto", planned.targets[0].root);
-    try std.testing.expectEqualStrings("proto", planned.targets[1].root);
+    try std.testing.expectEqualStrings("proto", std.fs.path.dirname(planned.targets[0].defined_at.path).?);
+    try std.testing.expectEqualStrings("proto", std.fs.path.dirname(planned.targets[1].defined_at.path).?);
     // The first target's input and suffix output specs.
     try std.testing.expectEqual(@as(usize, 1), planned.targets[0].input.len);
     try std.testing.expectEqualStrings("src/api.proto", planned.targets[0].input[0].unit);
@@ -479,7 +493,12 @@ test "want.plan makes ./ inputs relative to the planning file" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    // The System and its plan jobs live in an arena: the plan's allocations
+    // are not released by the machinery yet, so they must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -487,6 +506,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\ns = (#import "core:ns")
         \\.input = [{.unit = "./input.txt"} {.prefix = "src/"}]
@@ -496,11 +516,9 @@ test "want.plan makes ./ inputs relative to the planning file" {
     const cfgfs = try w.flush(std.testing.io);
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
-    const stdlib = try sw.flush(std.testing.io);
+    _ = try sw.flush(std.testing.io);
 
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs, stdlib);
+    const planned = try runPlan(arena.allocator(), &system, rw.ro(), wo, cfgfs);
 
     // The ./ spec joins the planning file's directory; the other spec stays
     // module-root relative.
@@ -513,7 +531,12 @@ test "want.plan rejects an absolute input path" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    // The System and its plan jobs live in an arena: the plan's allocations
+    // are not released by the machinery yet, so they must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -530,9 +553,12 @@ test "want.plan rejects an absolute input path" {
     const cfgfs = try w.flush(std.testing.io);
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
-    const stdlib = try sw.flush(std.testing.io);
+    _ = try sw.flush(std.testing.io);
 
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
+    const task = want_exec.PlanTask{
+        .cfgfs = cfgfs,
+        .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+    };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
@@ -561,7 +587,12 @@ test "want.plan rejects a .. input path" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    // The System and its plan jobs live in an arena: the plan's allocations
+    // are not released by the machinery yet, so they must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -578,9 +609,12 @@ test "want.plan rejects a .. input path" {
     const cfgfs = try w.flush(std.testing.io);
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
-    const stdlib = try sw.flush(std.testing.io);
+    _ = try sw.flush(std.testing.io);
 
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
+    const task = want_exec.PlanTask{
+        .cfgfs = cfgfs,
+        .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+    };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
@@ -606,7 +640,12 @@ test "want.plan reports a planning file's compile diagnostics" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    // The System and its plan jobs live in an arena: the plan's allocations
+    // are not released by the machinery yet, so they must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -623,9 +662,12 @@ test "want.plan reports a planning file's compile diagnostics" {
     const cfgfs = try w.flush(std.testing.io);
     var sw = wantfs.Writer.init(std.testing.allocator, wo);
     defer sw.deinit();
-    const stdlib = try sw.flush(std.testing.io);
+    _ = try sw.flush(std.testing.io);
 
-    const task = want_exec.PlanTask{ .cfgfs = cfgfs, .srcfs = cfgfs, .stdlib = stdlib };
+    const task = want_exec.PlanTask{
+        .cfgfs = cfgfs,
+        .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+    };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
@@ -778,7 +820,7 @@ test "want.emptyDir returns a root with no entries" {
 
 // runFilterPaths spawns a want.filterPaths job through the System's combined
 // executor and returns the resulting Segment.
-fn runFilterPaths(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, paths: want_exec.PathSpec) !wantfs.Segment {
+fn runFilterPaths(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, paths: want.PathSet) !wantfs.Segment {
     const task = want_exec.FilterPathsTask{ .root = seg, .paths = paths };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_FILTER_PATHS);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.FilterPathsTask, std.testing.io, wo, task);
@@ -894,4 +936,44 @@ test "want.filterPaths yields an empty tree when nothing matches" {
     const root = try buildTree(wo);
     const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .suffix = ".nope" });
     try std.testing.expectEqual(@as(u64, 0), filtered.idx.item_count);
+}
+
+test "want.plan rejects unsorted submodule paths" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // The System and its plan jobs live in an arena: the planner's
+    // allocations are not released by the machinery yet.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var system = try sys.System.init(arena.allocator(), std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    var w = wantfs.Writer.init(std.testing.allocator, wo);
+    defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
+    const cfgfs = try w.flush(std.testing.io);
+
+    // Targets index the submodule list, so the Planner refuses to plan
+    // against an out-of-order one.
+    const task = want_exec.PlanTask{
+        .cfgfs = cfgfs,
+        .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{ "b", "a" }),
+    };
+    const stask = sys.Task{
+        .op_name = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN),
+        .input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task),
+    };
+    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const res = try spawned[1].await();
+    const val = switch (res) {
+        .ok => return error.Unexpected,
+        .err => |v| v,
+    };
+    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, std.testing.io, arena.allocator(), rw.ro(), val);
+    try std.testing.expectEqualStrings("SubmodsNotSorted", fail.code);
 }

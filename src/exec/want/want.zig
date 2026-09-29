@@ -1,23 +1,56 @@
 const std = @import("std");
-const sys = @import("../../sys/root.zig");
+const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
-const spore = @import("spore");
+const want = @import("want");
+const Arena = @import("arena.zig").Arena;
+
+pub const OP_BUILD = "want.build";
+pub const OP_PLAN = "want.plan";
 
 pub const OP_PICK = "want.pick";
 pub const OP_PLACE = "want.place";
-pub const OP_PLAN = "want.plan";
 pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
 pub const OP_FILTER_PATHS = "want.filterPaths";
 
-/// Planning file extensions (DESIGN): a unit-wantfile declares one implicit
-/// target; a multi-wantfile declares a list of targets.
-pub const WANT_EXT = ".want";
-pub const WANTS_EXT = ".wants";
+/// BuildTask builds the module rooted at `srcfs`: the whole tree is the build
+/// input (planning files, module sources, and everything the plan reaches).
+/// `srcfs` is a Segment, not a Root: a submodule's srcfs is picked out of its
+/// parent's tree, so its first key need not be the empty path.
+pub const BuildTask = struct {
+    srcfs: wantfs.Segment,
+};
+
+/// spawnBuild marshals a want.build task into `wo` and schedules it as a root
+/// job, returning its id and handle. The entire build (module load, plan, and
+/// every target) runs inside the job through want.Build, so callers watch it
+/// like any other root job.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, x: BuildTask) !struct { sys.FQJobID, *sys.Job } {
+    const task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
+        .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, x),
+    };
+    return try bsys.spawn(ro, task, try sys.systemLimit());
+}
+
+/// PlanTask plans a build from a module's planning tree. `cfgfs` is the
+/// module's filtered filesystem: the module config at the root, the
+/// .want/.wants files relevant for planning, plus the .sp package sources
+/// their imports resolve against. `submods` names the roots of this module's
+/// submodules, relative to its root: the Planner rejects targets that write
+/// into one, since a submodule's subtree belongs to its own build. Both key
+/// this op's task cache, so an edit to a file the plan cannot reach leaves a
+/// cached plan intact. The Planner supplies its own stdlib sources (the
+/// embedded want stdlib under "want:", and the spore stdlib appended under
+/// "core:"), so nothing else is carried on the wire.
+pub const PlanTask = struct {
+    cfgfs: wantfs.Segment,
+    submods: myc.List(myc.String),
+};
 
 /// PickTask selects a path within a wantfs filesystem and re-roots it: the
 /// entries at or below `path` are shifted to the root of a new filesystem.
@@ -40,44 +73,6 @@ pub const PlaceTask = struct {
     ents: []const PlaceEnt,
 };
 
-/// PlanTask plans a build from a module's planning tree. `cfgfs` is the
-/// module's filtered filesystem, which only contains the .want/.wants files
-/// relevant for planning (Module.cfgfs). `srcfs` is the module's importable
-/// source tree (Module.plansrc): a planning file's unqualified imports
-/// resolve against it. It carries only the module's `.sp` package sources —
-/// the only paths such an import can name — which also keys this op's task
-/// cache, so an edit to a file the plan cannot reach leaves a cached plan
-/// intact. `stdlib` is the embedded want standard library (stdlib/) rendered
-/// as a wantfs tree: planning files import its packages as `want:build`,
-/// `want:build/paths`, `want:zig`, and so on. The spore standard library is
-/// appended by the Builder under `core:`.
-pub const PlanTask = struct {
-    cfgfs: wantfs.Segment,
-    srcfs: wantfs.Segment,
-    stdlib: wantfs.Segment,
-};
-
-/// PathSpec is one spec in a target's input or output list: the wire form of
-/// the want stdlib's paths.Set value (`(#TaggedUnion {.unit = String
-/// .prefix = String .suffix = String})`). The case order must mirror the
-/// spore TaggedUnion's.
-pub const PathSpec = union(enum) {
-    unit: []const u8,
-    prefix: []const u8,
-    suffix: []const u8,
-
-    /// contains reports whether `path` lies in the set this spec names, with
-    /// the same unit/prefix/suffix semantics as the want module's
-    /// pathset.PathSet and the spore stdlib's build/paths Set.
-    pub fn contains(self: PathSpec, path: []const u8) bool {
-        return switch (self) {
-            .unit => |p| std.mem.eql(u8, p, path),
-            .prefix => |p| std.mem.startsWith(u8, path, p),
-            .suffix => |p| std.mem.endsWith(u8, path, p),
-        };
-    }
-};
-
 /// LsTask lists the immediate children of `path` within `root`. An empty path
 /// names the root of the tree.
 pub const LsTask = struct {
@@ -95,7 +90,7 @@ pub const EmptyDirTask = struct {};
 /// `(#Struct {.root = FS .paths = Set})`.
 pub const FilterPathsTask = struct {
     root: wantfs.Segment,
-    paths: PathSpec,
+    paths: want.PathSet,
 };
 
 /// JobPort is the typed jobs-system port a build context carries: the
@@ -103,97 +98,7 @@ pub const FilterPathsTask = struct {
 /// `(#Port JobReq JobResp)`, matching the spore stdlib's build.JobCtx.
 pub const JobPort = exec_root.JobPort;
 
-/// BuildCtx is the build context handed to a target's do proc: the build's
-/// job port and the target's filtered input tree. It mirrors the spore
-/// stdlib's build.Ctx (`(#Struct {.jobs = JobCtx .input = FS})`). By
-/// convention the jobs port comes first, matching download.DownloadCtx.
-pub const BuildCtx = struct {
-    jobs: JobPort,
-    input: wantfs.Segment,
-};
-
-/// BuildCtxM is BuildCtx mapped into its marshaled (mycelium) form: the
-/// annotated Distinct the Proc type system and descriptors address. The Proc
-/// in/out types must be mycelium value types, so Work uses this mapping even
-/// though callers construct and consume the plain BuildCtx struct.
-pub const BuildCtxM = exec_root.task_marshaller.typeOfMarshal(BuildCtx);
-
-/// Work is something to compute: the proc called to produce a target's
-/// build (DESIGN Target.do: `Proc build.Ctx build.FS`). Its declared output
-/// type is permissive (AnyValue), so a planning file's `\(ctx: build.Ctx)
-/// build.FS` proc conforms; the real output descriptor rides in the value.
-pub const Work = myc.Proc(BuildCtxM, myc.AnyValue);
-
-/// UnitFile is the shape a unit-wantfile (`.want`) compiles against: its
-/// `.input`/`.do` exports name the fields (DESIGN unit-wantfile). The file's
-/// output path is derived from its name (hello.txt.want produces hello.txt),
-/// so no output is declared.
-pub const UnitFile = struct {
-    input: []const PathSpec,
-    do: Work,
-};
-
-/// MultiTarget is one entry of a `.wants` file's `.targets` list: its
-/// `.input`/`.output`/`.do` exports name the fields (DESIGN multi-wantfile).
-/// output is the set of PathSets the target's build may write to, in the
-/// frame of the .wants file's parent directory.
-pub const MultiTarget = struct {
-    input: []const PathSpec,
-    output: []const PathSpec,
-    do: Work,
-};
-
-/// MultiFile is the shape a multi-wantfile (`.wants`) compiles against: its
-/// `.targets` export is the list of targets to build.
-pub const MultiFile = struct {
-    targets: []const MultiTarget,
-};
-
-/// Target is one build target in a Plan: the wire form of want.Target
-/// (DESIGN). unit marks a target from a unit-wantfile (`.want`): its
-/// output is the single derived path (the filename minus .want) and its
-/// entire result FS shifts into place beneath it — no output filtering.
-/// A multi target (from `.targets`) filters its result through its
-/// declared outputs instead. src is the planning file the target came
-/// from (its provenance). input is the set of module-root-relative paths
-/// the target's do proc depends on (after ./ normalization). output is
-/// the set of PathSets the build may write to, interpreted in the frame
-/// of `root` — the planning file's directory, which is also where the do
-/// proc's returned FS is re-rooted.
-pub const Target = struct {
-    input: []const PathSpec,
-    output: []const PathSpec,
-    src: []const u8,
-    root: []const u8,
-    unit: u1,
-    do: Work,
-};
-
-/// Plan is the set of targets to build: the wire form of want.Plan, returned
-/// by the want.plan op.
-pub const Plan = struct {
-    targets: []const Target,
-
-    /// deinit frees memory allocated during unmarshal: every target's spec
-    /// strings, src/root strings, and the targets slice itself.
-    pub fn deinit(self: *Plan, alloc: std.mem.Allocator) void {
-        for (self.targets) |*t| {
-            freeSpecs(alloc, t.input);
-            freeSpecs(alloc, t.output);
-            alloc.free(t.src);
-            alloc.free(t.root);
-        }
-        alloc.free(self.targets);
-    }
-};
-
-/// freeSpecs frees a PathSpec slice's strings and the slice itself.
-fn freeSpecs(alloc: std.mem.Allocator, specs: []const PathSpec) void {
-    for (specs) |n| switch (n) {
-        .unit, .prefix, .suffix => |p| alloc.free(p),
-    };
-    alloc.free(specs);
-}
+pub const Work = want.Work;
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
@@ -209,6 +114,7 @@ pub const Executor = struct {
         OP_LS,
         OP_EMPTY_DIR,
         OP_FILTER_PATHS,
+        OP_BUILD,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
@@ -231,6 +137,7 @@ pub const Executor = struct {
                 .{ "ls", OP_LS, LsTask },
                 .{ "empty_dir", OP_EMPTY_DIR, EmptyDirTask },
                 .{ "filter_paths", OP_FILTER_PATHS, FilterPathsTask },
+                .{ "build", OP_BUILD, BuildTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -245,7 +152,32 @@ pub const Executor = struct {
             .ls => |t| try execLs(jc, alloc, t),
             .empty_dir => |t| try execEmptyDir(jc, alloc, t),
             .filter_paths => |t| try execFilterPaths(jc, alloc, t),
+            .build => |t| try execBuild(jc, alloc, t),
         };
+    }
+
+    /// execBuild runs the whole build of the module rooted at `task.srcfs`
+    /// inside the job: want.Build owns the build state (module config, plan,
+    /// and the spore Builder) and its run returns the build output. A build
+    /// whose targets failed (all_ok false) passes the Output as the job's err
+    /// value, so the failure propagates while the per-target results stay
+    /// readable from the payload. The build's compiles go through the
+    /// Builder's JobCompilation, so they are cached spore.compile child jobs
+    /// of `jc`.
+    pub fn execBuild(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: BuildTask) !sys.Result {
+        _ = alloc;
+        // The Build's state (module trees, target states, results, unwrapped
+        // plans and outputs) lives in one arena, released when the job
+        // finishes: the Output is marshalled into the store before then.
+        // Per-target working data stays on the job allocator and is freed as
+        // it is produced.
+        var state = Arena.init(jc.io, jc.allocator);
+        defer state.deinit();
+        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, .empty);
+        const out = try b.run();
+        const av = try exec_root.task_marshaller.makeAnyValue(want.Output, jc.io, jc.store.wo(), out);
+        if (!out.all_ok) return .{ .err = av };
+        return .{ .ok = av };
     }
 
     /// execPick shifts the selected path to the root of a new filesystem. It
@@ -267,87 +199,53 @@ pub const Executor = struct {
         return .{ .ok = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) };
     }
 
-    /// execPlan derives the build Plan from the planning tree: every .want
-    /// file evaluates as a spore Body against the UnitFile shape and every
-    /// .wants file against the MultiFile shape (DESIGN step 2), and the
-    /// results become the Plan's targets. A unit file's output is derived
-    /// from its name (hello.txt.want produces hello.txt, in the file's
-    /// directory); a multi file's targets carry their declared .output
-    /// lists. Input paths are resolved against the module root, with a
-    /// leading ./ making them relative to the planning file; absolute paths
-    /// are rejected. A file whose compile fails produces a Failure result
-    /// carrying the rendered diagnostics. (DESIGN step 3's cross-target plan
-    /// validation is not here yet.)
+    /// execPlan derives the build Plan from the module's planning tree through
+    /// the want module's Planner: the Planner is bound to this job's JobCtx
+    /// (so its compiles can spawn as child jobs) and to the filtered cfgfs,
+    /// and its run evaluates every planning file into the Plan returned here.
+    /// A failed run carries its diagnostics (compile errors and rejected path
+    /// specs) in the Planner, which become the Failure's message here.
     pub fn execPlan(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlanTask) !sys.Result {
+        // The Planner's host data (decoded submodule roots, parsed planning
+        // files, the derived targets, the Builder) lives in one arena,
+        // released when the job finishes: the Plan is marshalled into the
+        // store before then. The parse tasks run concurrently, so the arena
+        // must be thread-safe.
+        var state = Arena.init(jc.io, jc.allocator);
+        defer state.deinit();
+        const salloc = state.allocator();
+        const submods = try zigcelium.unmarshal([]const []const u8, salloc, jc.io, jc.store.ro(), task.submods);
+        var planner = try want.Planner.init(jc.*, salloc, task.cfgfs, submods);
+        defer planner.deinit();
+        const plan = planner.run() catch |err| {
+            // A failure that reported diagnostics is surfaced as the job's
+            // Failure; one without is a system error, which keeps propagating.
+            if (planner.diagnostics.items.len == 0) return err;
+            return .{ .err = try planFailure(jc, alloc, &planner, err) };
+        };
+        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(want.Planner.Plan, jc.io, jc.store.wo(), plan) };
+    }
+
+    /// planFailure marshals a failed want.plan into the Failure carried by a
+    /// job's err result: the code is `err` and the message is the Planner's
+    /// collected diagnostics, one per line. The trace is empty.
+    fn planFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, planner: *const want.Planner, err: anyerror) !myc.AnyValue {
         const io = jc.io;
-
-        var targets = std.array_list.Managed(Target).init(alloc);
-        defer targets.deinit();
-
-        var it = try wantfs.Iter.init(io, alloc, jc.store.ro(), task.cfgfs, .{});
-        defer it.deinit();
-        while (try it.next(io)) |entry| {
-            // The info entry is the file itself; extents share its path. The
-            // planning tree is pre-filtered to .want/.wants files, so every
-            // info entry is a planning file.
-            if (entry.key.end_at != 0) continue;
-            const path = try alloc.dupe(u8, entry.key.path);
-            defer alloc.free(path);
-            const dir = fileDir(path);
-
-            var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-            defer diags.deinit();
-            const src = try wantfs.readFileAlloc(io, alloc, jc.store.ro(), task.cfgfs, path);
-            defer alloc.free(src);
-
-            if (std.mem.endsWith(u8, path, WANTS_EXT)) {
-                const file = evalPlanningFile(MultiFile, jc, alloc, task, path, src, &diags) catch |err| {
-                    if (err != error.CompileFailed) return err;
-                    return .{ .err = try planningFailure(jc, alloc, err, path, src, &diags) };
-                };
-                std.log.info("want.plan: {s}: {d} target(s)", .{ path, file.targets.len });
-                for (file.targets) |mt| {
-                    const pin = try plannedSpecs(jc, alloc, path, mt.input, dir, true);
-                    if (pin == .fail) return .{ .err = pin.fail };
-                    const pout = try plannedSpecs(jc, alloc, path, mt.output, dir, false);
-                    if (pout == .fail) return .{ .err = pout.fail };
-                    try targets.append(.{
-                        .input = pin.specs,
-                        .output = pout.specs,
-                        .src = try alloc.dupe(u8, path),
-                        .root = try alloc.dupe(u8, dir),
-                        .unit = 0,
-                        .do = mt.do,
-                    });
-                }
-            } else {
-                const file = evalPlanningFile(UnitFile, jc, alloc, task, path, src, &diags) catch |err| {
-                    if (err != error.CompileFailed) return err;
-                    return .{ .err = try planningFailure(jc, alloc, err, path, src, &diags) };
-                };
-                const pin = try plannedSpecs(jc, alloc, path, file.input, dir, true);
-                if (pin == .fail) return .{ .err = pin.fail };
-                // The unit file's output is its name minus the .want
-                // extension, in the file's directory (DESIGN).
-                const name = unitOutputName(path) orelse
-                    return .{ .err = try specFailure(jc, alloc, path, .{ .unit = "" }, error.EmptyPath, false) };
-                const output = try alloc.alloc(PathSpec, 1);
-                output[0] = .{ .unit = try alloc.dupe(u8, name) };
-                std.log.info("want.plan: {s}: 1 target", .{path});
-                try targets.append(.{
-                    .input = pin.specs,
-                    .output = output,
-                    .src = try alloc.dupe(u8, path),
-                    .root = try alloc.dupe(u8, dir),
-                    .unit = 1,
-                    .do = file.do,
-                });
-            }
+        const wo = jc.store.wo();
+        var msg: std.Io.Writer.Allocating = .init(alloc);
+        defer msg.deinit();
+        for (planner.diagnostics.items, 0..) |diag, i| {
+            if (i > 0) try msg.writer.writeByte('\n');
+            try msg.writer.writeAll(diag);
         }
-
-        const plan = Plan{ .targets = try targets.toOwnedSlice() };
-        std.log.info("want.plan ok: {d} target(s) for {d} planning entries", .{ plan.targets.len, task.cfgfs.idx.item_count });
-        return .{ .ok = try exec_root.task_marshaller.makeAnyValue(Plan, io, jc.store.wo(), plan) };
+        const text = try msg.toOwnedSlice();
+        defer alloc.free(text);
+        const f = exec_root.Failure{
+            .code = try zigcelium.marshal([]const u8, io, wo, @errorName(err)),
+            .message = try zigcelium.marshal([]const u8, io, wo, text),
+            .trace = try zigcelium.marshal([]const u8, io, wo, ""),
+        };
+        return try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f);
     }
 
     /// execLs returns the immediate children of `task.path` within
@@ -448,195 +346,6 @@ pub const Executor = struct {
     }
 };
 
-/// fileDir returns the directory component of `path` (everything up to the
-/// last slash), or "" when the path has none.
-fn fileDir(path: []const u8) []const u8 {
-    return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
-}
-
-/// planningFailure marshals a planning compile failure into a Failure
-/// AnyValue whose message carries the diagnostics rendered against the
-/// file's source, as `<path>:<line>:<col>: <msg>` lines.
-fn planningFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, err: anyerror, path: []const u8, src: []const u8, diags: *spore.Diagnostics) !myc.AnyValue {
-    const io = jc.io;
-    const wo = jc.store.wo();
-    var msg: std.Io.Writer.Allocating = .init(alloc);
-    defer msg.deinit();
-    var wrote = false;
-    for (diags.items.items) |d| {
-        if (wrote) try msg.writer.writeByte('\n');
-        wrote = true;
-        const pos = lineCol(src, d.beg);
-        try msg.writer.print("{s}:{d}:{d}: {s}", .{ path, pos.line, pos.col, d.msg });
-    }
-    if (!wrote) {
-        try msg.writer.print("{s}: {s}", .{ path, @errorName(err) });
-    }
-    const message = try msg.toOwnedSlice();
-    defer alloc.free(message);
-    const f = exec_root.Failure{
-        .code = try zigcelium.marshal([]const u8, io, wo, @errorName(err)),
-        .message = try zigcelium.marshal([]const u8, io, wo, message),
-        .trace = try zigcelium.marshal([]const u8, io, wo, ""),
-    };
-    return try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f);
-}
-
-/// lineCol converts a byte offset into a 1-based line/column pair.
-fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
-    var line: usize = 1;
-    var col: usize = 1;
-    for (src, 0..) |c, i| {
-        if (i >= offset) break;
-        if (c == '\n') {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    return .{ .line = line, .col = col };
-}
-
-/// evalPlanningFile evaluates one .want/.wants file against the shape `T`
-/// (UnitFile or MultiFile). The file compiles as a spore Body: import
-/// bindings and type defs lower compile-time, and its exports name T's
-/// fields. A planning file is an ordinary member of the module source, so its
-/// unqualified imports resolve against `task.srcfs`; stdlib packages are named
-/// explicitly (`want:build`, `core:ns`). The result's blobs are synced into the
-/// job store (evalScriptD's dst), so the do Procs outlive the evaluation.
-fn evalPlanningFile(comptime T: type, jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlanTask, path: []const u8, src: []const u8, diags: *spore.Diagnostics) !T {
-    _ = path;
-    const io = jc.io;
-
-    // The module source is unnamed, so module-relative imports work. The want
-    // stdlib is namespaced under "want:"; the spore stdlib is appended under
-    // "core:" by the Builder.
-    var mod_wf = spore.WantFSSource.init(jc.store.ro(), task.srcfs);
-    var want_wf = spore.WantFSSource.init(jc.store.ro(), task.stdlib);
-    var want_src = want_wf.source();
-    want_src.prefix = "want:";
-    const srcs = [_]spore.Source{ mod_wf.source(), want_src };
-
-    var builder = try spore.Builder.init(alloc, srcs[0..]);
-    defer builder.deinit();
-    return try builder.evalScriptD(T, diags, io, alloc, jc.store.wo(), src);
-}
-
-/// PlannedSpecs is the result of normalizing one spec list: either the
-/// normalized specs, or a Failure AnyValue describing the rejected spec.
-const PlannedSpecs = union(enum) {
-    specs: []PathSpec,
-    fail: myc.AnyValue,
-};
-
-/// plannedSpecs normalizes one target's wire spec list (see normalizeSpec),
-/// reporting a rejected spec as a Failure value.
-fn plannedSpecs(jc: *sys.JobCtx, alloc: std.mem.Allocator, path: []const u8, specs: []const PathSpec, dir: []const u8, input_frame: bool) !PlannedSpecs {
-    const out = try alloc.alloc(PathSpec, specs.len);
-    for (specs, 0..) |spec, i| {
-        out[i] = normalizeSpec(alloc, spec, dir, input_frame) catch |err| switch (err) {
-            error.AbsolutePath, error.EmptyPath, error.DotDotPath => {
-                return .{ .fail = try specFailure(jc, alloc, path, spec, err, input_frame) };
-            },
-            else => return err,
-        };
-    }
-    return .{ .specs = out };
-}
-
-/// normalizeSpec resolves one spec against its frame. Inputs are
-/// module-root-relative: a leading ./ makes the path relative to the
-/// planning file, so it joins the file's directory (DESIGN). Outputs live
-/// in the target's result frame (the planning file's directory), so a
-/// leading ./ is redundant and simply stripped. Absolute paths are rejected
-/// in both frames (DESIGN: paths may not start with a /), as are empty
-/// paths, bare ".", and any path containing a ".." segment (a ".." input
-/// could escape the module root; a ".." output would write outside the
-/// planning file's directory, which DESIGN forbids).
-fn normalizeSpec(alloc: std.mem.Allocator, spec: PathSpec, dir: []const u8, input_frame: bool) !PathSpec {
-    const p = specPath(spec);
-    if (p.len == 0 or (p.len == 1 and p[0] == '.')) return error.EmptyPath;
-    if (p[0] == '/') return error.AbsolutePath;
-    if (hasDotDotSegment(p)) return error.DotDotPath;
-    var rest: []const u8 = p;
-    var rel = false;
-    if (std.mem.startsWith(u8, p, "./")) {
-        rel = true;
-        rest = p[2..];
-        if (rest.len == 0 or rest[0] == '/') return error.EmptyPath;
-    }
-    if (rel and input_frame) {
-        const joined = if (dir.len == 0)
-            try alloc.dupe(u8, rest)
-        else
-            try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dir, rest });
-        return taggedSpec(spec, joined);
-    }
-    return taggedSpec(spec, try alloc.dupe(u8, rest));
-}
-
-/// hasDotDotSegment reports whether any '/'-separated segment of `p` is
-/// exactly "..".
-fn hasDotDotSegment(p: []const u8) bool {
-    var it = std.mem.splitScalar(u8, p, '/');
-    while (it.next()) |seg| {
-        if (std.mem.eql(u8, seg, "..")) return true;
-    }
-    return false;
-}
-
-/// specPath returns the string a spec carries.
-fn specPath(spec: PathSpec) []const u8 {
-    return switch (spec) {
-        .unit => |p| p,
-        .prefix => |p| p,
-        .suffix => |p| p,
-    };
-}
-
-/// taggedSpec rebuilds spec with the same case around the string `p`.
-fn taggedSpec(spec: PathSpec, p: []const u8) PathSpec {
-    return switch (spec) {
-        .unit => .{ .unit = p },
-        .prefix => .{ .prefix = p },
-        .suffix => .{ .suffix = p },
-    };
-}
-
-/// unitOutputName derives a unit-wantfile's output name from the file path:
-/// the filename minus the .want extension (DESIGN: hello.txt.want produces
-/// hello.txt), relative to the file's directory. Null when the derived name
-/// would be empty.
-fn unitOutputName(path: []const u8) ?[]const u8 {
-    const name = if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[i + 1 ..] else path;
-    if (!std.mem.endsWith(u8, name, WANT_EXT)) return null;
-    const out = name[0 .. name.len - WANT_EXT.len];
-    if (out.len == 0) return null;
-    return out;
-}
-
-/// specFailure marshals a plan-stage spec rejection into a Failure AnyValue
-/// whose message names the planning file and the offending spec.
-fn specFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, path: []const u8, spec: PathSpec, err: anyerror, input_frame: bool) !myc.AnyValue {
-    const io = jc.io;
-    const wo = jc.store.wo();
-    const reason: []const u8 = switch (err) {
-        error.AbsolutePath => "may not start with '/' (paths are module-root relative, or ./-relative to the planning file)",
-        error.EmptyPath => "must not be empty",
-        error.DotDotPath => "may not contain '..'",
-        else => @errorName(err),
-    };
-    const message = try std.fmt.allocPrint(alloc, "{s}: {s} \"{s}\" {s}", .{ path, if (input_frame) "input path" else "output path", specPath(spec), reason });
-    defer alloc.free(message);
-    const f = exec_root.Failure{
-        .code = try zigcelium.marshal([]const u8, io, wo, @errorName(err)),
-        .message = try zigcelium.marshal([]const u8, io, wo, message),
-        .trace = try zigcelium.marshal([]const u8, io, wo, ""),
-    };
-    return try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f);
-}
-
 /// entryIsFile reports whether an entry at a queried path is a non-directory.
 /// A regular file is recorded as an info entry with file type bits (or none,
 /// tar-style) followed by extents; a directory is an info entry with
@@ -672,5 +381,6 @@ fn lessString(_: void, a: []const u8, b: []const u8) bool {
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("arena.zig");
     _ = @import("want_test.zig");
 }

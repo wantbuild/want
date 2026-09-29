@@ -178,7 +178,8 @@ pub fn isClosure(x: myc.DistinctType) !bool {
 pub const enum_max_width = 32;
 
 /// EnumBase is the base value type of an n-bit enum: mycelium's
-/// `Array[Bit, n]` (an n-bit unsigned integer, `Bit` when n == 1).
+/// `Array[Bit, n]`, an n-bit unsigned integer — including n == 1, which is a
+/// one-entry bit string (Zig u1), not the leaf Bit.
 pub fn EnumBase(comptime n: comptime_int) type {
     return myc.Array(myc.Bit, n);
 }

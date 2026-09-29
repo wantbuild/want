@@ -1,6 +1,11 @@
 const std = @import("std");
 
-pub fn Span(comptime T: type, comptime cmp: *const fn (a: T, b: T) std.math.Order) type {
+/// CompareFunc returns the type of a function that compares 2 Ts
+pub fn CompareFunc(T: type) type {
+    return fn (a: T, b: T) std.math.Order;
+}
+
+pub fn Span(comptime T: type, comptime cmp: *const CompareFunc(T)) type {
     return struct {
         pub const Bound = union(enum) {
             none,
@@ -45,6 +50,33 @@ pub fn Span(comptime T: type, comptime cmp: *const fn (a: T, b: T) std.math.Orde
             return .{
                 .beg = .{ .include = x },
                 .end = .{ .include = x },
+            };
+        }
+
+        /// compare orders spans by the ranges they cover: `.lt` when every
+        /// point of `a` comes before every point of `b`, `.gt` when every
+        /// point of `b` comes before every point of `a`, and `.eq` when the
+        /// two ranges overlap or touch.
+        pub fn compare(a: @This(), b: @This()) std.math.Order {
+            if (a.isBeforeBound(b.beg)) return .lt;
+            if (b.isBeforeBound(a.beg)) return .gt;
+            return .eq;
+        }
+
+        /// isBeforeBound reports whether every point of `self` comes before
+        /// every point allowed by `bound`, another span's start.
+        fn isBeforeBound(self: @This(), bound: Bound) bool {
+            return switch (self.end) {
+                .none => false, // unbounded above
+                .include => |v| switch (bound) {
+                    .none => false, // unbounded below
+                    .include => |w| cmp(v, w) == .lt,
+                    .exclude => |w| cmp(v, w) != .gt,
+                },
+                .exclude => |v| switch (bound) {
+                    .none => false, // unbounded below
+                    .include, .exclude => |w| cmp(v, w) != .gt,
+                },
             };
         }
     };

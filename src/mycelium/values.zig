@@ -14,13 +14,14 @@ pub const Opaque = packed struct {
     }
 };
 
-// Bit is the atomic mycelium Value.
-pub const Bit = u1;
+// Bit is the atomic mycelium Value: one bit, represented as a Zig bool.
+pub const Bit = bool;
 
 // Array produces a type capable of holding a mycelium Array.
 pub fn Array(comptime T: type, n: comptime_int) type {
     checkIsValue(T);
-    if (T == u1) {
+    if (T == Bit) {
+        // An Array of Bits is an n-bit unsigned integer.
         return @Int(.unsigned, n);
     }
     return packed struct(@Int(.unsigned, n * @bitSizeOf(T))) {
@@ -47,7 +48,7 @@ pub fn Array(comptime T: type, n: comptime_int) type {
         }
 
         pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
-            if (T == u1) return;
+            if (T == Bit) return;
             const bs = comptime @bitSizeOf(T);
             inline for (0..n) |i| {
                 const Raw = @Int(.unsigned, bs);
@@ -715,11 +716,13 @@ pub const isValuePrivate = struct {};
 
 const Type2 = @import("type2.zig").Type2;
 /// isValue returns true if this zig type was created by
-/// one of the functions in this file.
+/// one of the functions in this file, or is a builtin value kind (bool, an
+/// unsigned integer, void, or an array of values).
 pub inline fn isValue(T: type) bool {
     if (T == Type2) return true;
     if (T == Opaque) return true;
     return switch (@typeInfo(T)) {
+        .bool => true,
         .int => true,
         .array => |arr| isValue(arr.child),
         .void => true,
@@ -888,6 +891,7 @@ fn type2Of(comptime T: type) types.Type2 {
         }
     }
     return switch (@typeInfo(T)) {
+        .bool => types.Type2.Bit,
         .int => types.Type2.Bit,
         .void => types.Type2.Product(0),
         .array => |a| types.Type2.Product(@intCast(a.len)),
@@ -952,8 +956,10 @@ fn dynTypeOf(comptime T: type, io: std.Io, s: stores.WO) !dyn.Type {
         }
     }
     return switch (@typeInfo(T)) {
+        .bool => .{ .bit = types.Bit{} },
         .int => |i| blk: {
-            if (i.bits == 1) break :blk .{ .bit = types.Bit{} };
+            // Every unsigned integer — including u1 — is an Array[Bit, n]: a
+            // width-n bit string. The leaf Bit is a lone bit (bool).
             const elem = try AnyType.init(types.Bit, io, s, .{});
             break :blk .{ .array = .{ .elem = elem, .len = @intCast(i.bits) } };
         },
@@ -969,8 +975,8 @@ fn dynTypeOf(comptime T: type, io: std.Io, s: stores.WO) !dyn.Type {
 
 // childTypesOf returns the comptime types that make up the semantic structure
 // of T, mirroring typeOf: the children whose own descriptors must be posted
-// alongside T's descriptor. Leaf kinds (u1, void, opaque, any_*, prog, etc.)
-// have no children.
+// alongside T's descriptor. Leaf kinds (the Bit/bool, void, opaque, any_*,
+// prog, etc.) have no children.
 fn childTypesOf(comptime T: type) []const type {
     @setEvalBranchQuota(1_000_000);
     if (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") {
@@ -985,7 +991,8 @@ fn childTypesOf(comptime T: type) []const type {
         }
     }
     return switch (@typeInfo(T)) {
-        .int => |i| if (i.bits == 1) &.{} else &.{u1},
+        .bool => &.{},
+        .int => &.{Bit},
         .array => |a| &.{a.child},
         .pointer => |p| &.{p.child},
         .void => &.{},

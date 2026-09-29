@@ -4,6 +4,7 @@ const Path = @import("wantfs").Path;
 
 pub const PathSet = union(enum) {
     empty,
+    all,
     unit: Path,
     prefix: Path,
     suffix: Path,
@@ -15,6 +16,7 @@ pub const PathSet = union(enum) {
     pub fn contains(self: PathSet, x: Path) bool {
         return switch (self) {
             .empty => false,
+            .all => true,
             .unit => |p| std.mem.eql(u8, p, x),
             .prefix => |p| x.len >= p.len and std.mem.startsWith(u8, x, p),
             .suffix => |p| x.len >= p.len and std.mem.endsWith(u8, x, p),
@@ -38,12 +40,18 @@ pub const PathSet = union(enum) {
     /// in both sets. Two unit/prefix/suffix specs intersect when they could
     /// share a path: two prefixes when one is a prefix of the other, two
     /// suffixes when one is a suffix of the other, and a unit intersects a
-    /// prefix/suffix it matches.
+    /// prefix/suffix it matches. `empty` intersects nothing; `all` intersects
+    /// every set except `empty`.
     pub fn intersects(self: PathSet, other: PathSet) bool {
         return switch (self) {
             .empty => false,
+            .all => switch (other) {
+                .empty => false,
+                else => true,
+            },
             else => switch (other) {
                 .empty => false,
+                .all => true,
                 else => specIntersects(self, other),
             },
         };
@@ -78,7 +86,7 @@ pub const PathSet = union(enum) {
     // Depending on how the PathSet was allocated, you may never need to call this.
     pub fn destroy(self: *PathSet, alloc: std.mem.Allocator) void {
         switch (self.*) {
-            .empty => {},
+            .empty, .all => {},
             .unit => |p| alloc.free(p),
             .prefix => |p| alloc.free(p),
             .suffix => |p| alloc.free(p),
@@ -108,6 +116,7 @@ pub const PathSet = union(enum) {
     pub fn clone(self: PathSet, alloc: std.mem.Allocator) !PathSet {
         return switch (self) {
             .empty => .empty,
+            .all => .all,
             .unit => |p| .{ .unit = try alloc.dupe(u8, p) },
             .prefix => |p| .{ .prefix = try alloc.dupe(u8, p) },
             .suffix => |p| .{ .suffix = try alloc.dupe(u8, p) },

@@ -662,10 +662,16 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                     if (table.array.len != want) return error.MuxTableShape;
                 }
             },
-            // COND/COND_NOT's gate must be a Bit.
+            // COND/COND_NOT's gate is a single bit: the leaf Bit, or an
+            // Array[Bit, 1] (a width-1 bit string, e.g. a B1 unsigned
+            // integer), which holds the same bit.
             .COND, .COND_NOT => {
                 const gate = try argType(infos, i, inst.arg0);
-                if (gate != .bit) return error.CondGateNonBit;
+                if (gate != .bit) {
+                    if (gate != .array or gate.array.len != 1) return error.CondGateNonBit;
+                    const elem = loadType(io, a, rw, gate.array.elem) catch return;
+                    if (elem != .bit) return error.CondGateNonBit;
+                }
             },
             // SLOT: a constant index must be within the array.
             .SLOT => {

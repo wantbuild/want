@@ -9,7 +9,7 @@ pub fn main(init: std.process.Init) !void {
     // Io.Evented (io_uring) has no networking yet, so run on Io.Threaded; see
     // src/cmd/main.zig for the full rationale.
     var threaded: std.Io.Threaded = undefined;
-    threaded = std.Io.Threaded.init(init.gpa, .{ .async_limit = .limited(256) });
+    threaded = std.Io.Threaded.init(init.gpa, .{ .async_limit = .limited(64) });
     defer threaded.deinit();
     const io = threaded.io();
 

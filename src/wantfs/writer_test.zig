@@ -74,6 +74,35 @@ test "unordered writer rejects duplicate keys" {
     try std.testing.expectError(error.DuplicateKey, w.startFile(io, "a", 0o100644));
 }
 
+test "unordered writer put replaces duplicate keys" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var w = wantfs.UnorderedWriter.init(alloc, store.wo());
+    defer w.deinit();
+
+    const first = try wantfs.postBytes(io, store.wo(), "first");
+    const second = try wantfs.postBytes(io, store.wo(), "second");
+
+    // The same keys are put twice: the later value replaces the earlier, for
+    // both an info entry and an extent.
+    try w.put(io, .{ .key = .{ .path = "file.txt", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o100644 } } });
+    try w.put(io, .{ .key = .{ .path = "file.txt", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o100755 } } });
+    try w.put(io, .{ .key = .{ .path = "file.txt", .end_at = 5 }, .value = .{ .extent = .{ .ref = .{ .cid = first }, .len = 5 } } });
+    try w.put(io, .{ .key = .{ .path = "file.txt", .end_at = 5 }, .value = .{ .extent = .{ .ref = .{ .cid = second }, .len = 6 } } });
+    const seg = try w.flush(io);
+
+    var it = try wantfs.Iter.init(io, alloc, store.ro(), seg, .{});
+    defer it.deinit();
+    const info = (try it.next(io)).?;
+    try std.testing.expectEqual(@as(u32, 0o100755), info.value.info.mode);
+    const data = try wantfs.readFileAlloc(io, alloc, store.ro(), seg, "file.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("second", data);
+}
+
 test "writer rejects out-of-order paths" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -130,9 +159,8 @@ test "pickSegment shifts a file and a subtree (direct)" {
 
     // The picked segment's index covers the re-rooted run: from "bash" to the
     // last entry "foo" (an extent of the 11-byte file).
-    var fbuf: wantfs.PathBuf = undefined;
-    var lbuf: wantfs.PathBuf = undefined;
-    const pick_span = try dir_seg.span(io, store.ro(), &fbuf, &lbuf);
+    const pick_span = try dir_seg.spanAlloc(io, alloc, store.ro());
+    defer wantfs.freeSpan(alloc, pick_span);
     try std.testing.expectEqualStrings("bash", pick_span.beg.include.path);
     try std.testing.expectEqualStrings("foo", pick_span.end.include.path);
     try std.testing.expectEqual(@as(u64, 11), pick_span.end.include.end_at);
@@ -183,9 +211,8 @@ test "segment span covers the first through last key" {
     try w.putFile(io, "c", 0o100644, "x");
     const seg = try w.flush(io);
 
-    var first_buf: wantfs.PathBuf = undefined;
-    var last_buf: wantfs.PathBuf = undefined;
-    const span = try seg.span(io, store.ro(), &first_buf, &last_buf);
+    const span = try seg.spanAlloc(io, alloc, store.ro());
+    defer wantfs.freeSpan(alloc, span);
 
     // The first key is the first entry ("a/b.txt" info, end_at 0); the last
     // key is the last entry ("c" extent, end_at 1).
@@ -233,4 +260,139 @@ test "segment addPrefix and removePrefix only touch the first key" {
     try std.testing.expectEqual(seg.idx.last.append.ref.cid, removed.idx.last.append.ref.cid);
 
     try std.testing.expectError(error.PrefixNotFound, added.removePrefix(io, store.ro(), store.wo(), "nope/"));
+}
+
+test "skipPrefix skips the entries under a prefix" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var w = wantfs.Writer.init(alloc, store.wo());
+    defer w.deinit();
+    try w.putFile(io, "a.txt", 0o100644, "a");
+    try w.putFile(io, "sub/b.txt", 0o100644, "b");
+    try w.putFile(io, "sub/deep/c.txt", 0o100644, "c");
+    try w.putFile(io, "submarine.txt", 0o100755, "s");
+    try w.putFile(io, "zz.txt", 0o100644, "z");
+    const seg = try w.flush(io);
+
+    // Skipping while the iterator is before the prefix consumes nothing: the
+    // first entry comes back out of next untouched.
+    var it = try wantfs.Iter.init(io, alloc, store.ro(), seg, .{});
+    defer it.deinit();
+    try it.skipPrefix(io, "sub/");
+    const a = (try it.next(io)).?;
+    try std.testing.expectEqualStrings("a.txt", a.key.path);
+    try std.testing.expect(a.value == .info);
+    try std.testing.expectEqual(@as(u32, 0o100644), a.value.info.mode);
+    const a_ext = (try it.next(io)).?;
+    try std.testing.expectEqualStrings("a.txt", a_ext.key.path);
+
+    // At the start of the subtree, skipPrefix walks past every entry under
+    // "sub/"; the first entry without the prefix is kept for next.
+    try it.skipPrefix(io, "sub/");
+    const sub = (try it.next(io)).?;
+    try std.testing.expectEqualStrings("submarine.txt", sub.key.path);
+    try std.testing.expect(sub.value == .info);
+    try std.testing.expectEqual(@as(u32, 0o100755), sub.value.info.mode);
+    // The end_at chain continues unbroken: submarine.txt's extent follows.
+    const sub_ext = (try it.next(io)).?;
+    try std.testing.expectEqualStrings("submarine.txt", sub_ext.key.path);
+    try std.testing.expectEqual(@as(u64, 1), sub_ext.key.end_at);
+    const z = (try it.next(io)).?;
+    try std.testing.expectEqualStrings("zz.txt", z.key.path);
+    _ = (try it.next(io)).?; // zz.txt extent
+    try std.testing.expect((try it.next(io)) == null);
+
+    // A byte prefix without a separator also covers "submarine.txt".
+    var it2 = try wantfs.Iter.init(io, alloc, store.ro(), seg, .{});
+    defer it2.deinit();
+    _ = (try it2.next(io)).?; // a.txt info
+    _ = (try it2.next(io)).?; // a.txt extent
+    try it2.skipPrefix(io, "sub");
+    try std.testing.expectEqualStrings("zz.txt", (try it2.next(io)).?.key.path);
+    _ = (try it2.next(io)).?; // zz.txt extent
+    try std.testing.expect((try it2.next(io)) == null);
+}
+
+test "merge interleaves segments and lets later keys replace earlier ones" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var w1 = wantfs.Writer.init(alloc, store.wo());
+    defer w1.deinit();
+    try w1.putFile(io, "a.txt", 0o100644, "aa");
+    try w1.putFile(io, "b.txt", 0o100644, "old");
+    try w1.putFile(io, "c.txt", 0o100644, "ccc");
+    const seg1 = try w1.flush(io);
+
+    var w2 = wantfs.Writer.init(alloc, store.wo());
+    defer w2.deinit();
+    try w2.putFile(io, "b.txt", 0o100755, "new");
+    const seg2 = try w2.flush(io);
+
+    // The segments interleave by path; merge accepts any order, and the later
+    // segment's entry replaces the earlier one under the same key.
+    const merged = try wantfs.merge(io, alloc, store.rw(), &.{ seg1, seg2 });
+    const a = try wantfs.readFileAlloc(io, alloc, store.ro(), merged, "a.txt");
+    defer alloc.free(a);
+    try std.testing.expectEqualStrings("aa", a);
+    const b = try wantfs.readFileAlloc(io, alloc, store.ro(), merged, "b.txt");
+    defer alloc.free(b);
+    try std.testing.expectEqualStrings("new", b);
+    const c = try wantfs.readFileAlloc(io, alloc, store.ro(), merged, "c.txt");
+    defer alloc.free(c);
+    try std.testing.expectEqualStrings("ccc", c);
+
+    // The replaced entry's info is the later one's too.
+    var it = try wantfs.Iter.init(io, alloc, store.ro(), merged, .{});
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
+        if (entry.value != .info) continue;
+        if (!std.mem.eql(u8, entry.key.path, "b.txt")) continue;
+        try std.testing.expectEqual(@as(u32, 0o100755), entry.value.info.mode);
+        break;
+    } else return error.TestExpectedEqual;
+}
+
+test "mergeOD merges ordered disjoint segments and rejects overlaps and disorder" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var w1 = wantfs.Writer.init(alloc, store.wo());
+    defer w1.deinit();
+    try w1.putFile(io, "a.txt", 0o100644, "aa");
+    const seg1 = try w1.flush(io);
+
+    var w2 = wantfs.Writer.init(alloc, store.wo());
+    defer w2.deinit();
+    try w2.putFile(io, "b.txt", 0o100644, "bbb");
+    const seg2 = try w2.flush(io);
+
+    var w3 = wantfs.Writer.init(alloc, store.wo());
+    defer w3.deinit();
+    try w3.putFile(io, "c", 0o100644, "x");
+    const seg3 = try w3.flush(io);
+
+    const merged = try wantfs.mergeOD(io, alloc, store.rw(), &.{ seg1, seg2, seg3 });
+
+    // Every file survives the merge, readable by path.
+    const a = try wantfs.readFileAlloc(io, alloc, store.ro(), merged, "a.txt");
+    defer alloc.free(a);
+    try std.testing.expectEqualStrings("aa", a);
+    const b = try wantfs.readFileAlloc(io, alloc, store.ro(), merged, "b.txt");
+    defer alloc.free(b);
+    try std.testing.expectEqualStrings("bbb", b);
+    const c = try wantfs.readFileAlloc(io, alloc, store.ro(), merged, "c");
+    defer alloc.free(c);
+    try std.testing.expectEqualStrings("x", c);
+
+    // Overlapping segments are not disjoint; reversed order is not ordered.
+    try std.testing.expectError(error.NotDisjoint, wantfs.mergeOD(io, alloc, store.rw(), &.{ seg1, seg1 }));
+    try std.testing.expectError(error.NotOrdered, wantfs.mergeOD(io, alloc, store.rw(), &.{ seg3, seg1 }));
 }

@@ -638,13 +638,10 @@ pub const BuiltEnum = struct {
 };
 
 /// enumBaseType returns the mycelium type of an n-bit enum base: `Array[Bit,
-/// n]`. zigcelium special-cases the annotated side so a 1-bit base stays an
-/// Array rather than collapsing to the leaf Bit.
+/// n]`, matching myccanon.EnumBase. A one-bit enum is an Array too, distinct
+/// from the leaf Bit (a lone bit, e.g. bool).
 pub fn enumBaseType(io: std.Io, wo: stores.WO, n: u32) !myc.DynType {
-    // An enum's base is always `Array[Bit, n]` (matching myccanon.EnumBase),
-    // even for n == 1: a one-bit enum is distinct from the scalar Bit that a
-    // `B1` annotation names.
-    return .{ .array = .{ .elem = try anyTypeFor(io, wo, .{ .bit = .{} }), .len = n } };
+    return cg.bitWidthTy(io, wo, n);
 }
 
 /// buildEnumType resolves an Enum layout into its Distinct value: base is
@@ -1091,8 +1088,12 @@ pub const Scope = struct {
             gop.value_ptr.* = .{ .code = c, .checked = checked, .beg = beg, .end = end };
             return;
         }
-        const owned = try self.allocator.dupe(u8, key);
-        errdefer self.allocator.free(owned);
+        // The entry now exists with an undefined value: roll it back if owning
+        // the key fails, so no later lookup or walk reads undefined.
+        const owned = self.allocator.dupe(u8, key) catch |err| {
+            _ = self.map.remove(key);
+            return err;
+        };
         gop.key_ptr.* = owned;
         gop.value_ptr.* = .{ .code = c, .checked = checked, .beg = beg, .end = end };
     }

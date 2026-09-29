@@ -191,12 +191,11 @@ pub fn listCatType(a: ?myc.DynType, b: ?myc.DynType) ?myc.DynType {
     return at;
 }
 
-/// bitWidthTy returns the mycelium type of a width-n bit string: a width-1
-/// string is the canonical Bit, otherwise Array[Bit, n]. The Bit element
-/// descriptor is posted (rather than a zero-ref placeholder), since the
-/// runtime type model loads descriptors out of the store.
+/// bitWidthTy returns the mycelium type of a width-n bit string: Array[Bit,
+/// n] for every width, including 1 (a bit string is never the leaf Bit). The
+/// Bit element descriptor is posted (rather than a zero-ref placeholder),
+/// since the runtime type model loads descriptors out of the store.
 pub fn bitWidthTy(io: std.Io, wo: stores.WO, width: u32) !myc.DynType {
-    if (width == 1) return .{ .bit = .{} };
     return .{ .array = .{ .elem = try anyTypeFor(io, wo, .{ .bit = .{} }), .len = width } };
 }
 
@@ -2360,25 +2359,13 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const result: Code = .{ .node = try gen.pb.unite(a.node, b.node), .bits = bits, .ty = ty };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
+            // xor(a, b): bitwise exclusive-or. The two operands must be bit
+            // values of the same shape: two leaf Bits, or two bit strings of
+            // equal width. A bit-string result broadcasts the xor over the
+            // elements; a leaf result is the single-bit xor.
             .xor => {
                 if (children.len != 3) return error.UnsupportedBody;
-                // xor compiles inline (no secondary Proc), so it never needs a
-                // second Builder. a and b are 1-bit; concat to a 2-bit select
-                // and MUX over the [0,1,1,0] truth table.
-                const a = try compileArgSoft(io, wo, gen, scope, diags, children[1], try bitWidthTy(io, wo, 1));
-                const b = try compileArgSoft(io, wo, gen, scope, diags, children[2], try bitWidthTy(io, wo, 1));
-                const a_unit = try wrapCellAsUnit(io, wo, gen, a.node, try bitWidthTy(io, wo, 1));
-                const b_unit = try wrapCellAsUnit(io, wo, gen, b.node, try bitWidthTy(io, wo, 1));
-                // The two unit products concatenate to Product[Bit, Bit]; MUX
-                // requires its selector to be an Array[Bit, n], so reinterpret
-                // the equal-width bit string as Array[Bit, 2].
-                const sel_bits = try gen.pb.concat(a_unit, b_unit);
-                const sel_ex = try gen.craftExemplar(io, wo, try anyTypeFor(io, wo, try bitWidthTy(io, wo, 2)));
-                const sel = try gen.pb.craft(sel_ex, sel_bits);
-                const table = try gen.imm(io, wo, 4, 0b0110);
-                const result = try gen.pb.mux(table, sel);
-                const code = Code{ .node = result, .bits = @as(?u16, 1), .ty = try bitWidthTy(io, wo, 1) };
-                return conform(io, wo, gen, scope, diags, code, expected, node);
+                return compileXor(io, wo, gen, scope, diags, node, children, expected);
             },
             // eq(a, b) => Bit: content equality of two runtime values.
             .eq => {
@@ -2793,6 +2780,134 @@ pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .ty = try bitWidthTy(io, wo, 32),
     };
     return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+/// BitShape is the static shape of a bit-valued expression: the leaf Bit, or
+/// a bit string of `bits` bits (an Array[Bit, n]).
+const BitShape = union(enum) {
+    bit,
+    bits: u32,
+};
+
+/// bitShape classifies a static type as a bit value: the leaf Bit or an
+/// Array[Bit, n]. Null for anything else (unknown or non-bit types).
+fn bitShape(ty: ?myc.DynType) ?BitShape {
+    const t = ty orelse return null;
+    return switch (t) {
+        .bit => .bit,
+        .array => |a| if (a.elem.type2.code == .BIT) .{ .bits = a.len } else null,
+        else => null,
+    };
+}
+
+/// xorShapesAgree reports whether two operand shapes can be xored: both leaf
+/// Bits, or bit strings of equal width. A leaf Bit and a width-1 bit string
+/// hold the same bit, so they agree.
+fn xorShapesAgree(a: BitShape, b: BitShape) bool {
+    return switch (a) {
+        .bit => switch (b) {
+            .bit => true,
+            .bits => |n| n == 1,
+        },
+        .bits => |n| switch (b) {
+            .bit => n == 1,
+            .bits => |m| n == m,
+        },
+    };
+}
+
+/// compileXor lowers `(xor a b)`. The operands must match: two leaf Bits, or
+/// two bit strings of the same width (error.XorTypeMismatch otherwise). An
+/// expected bit type (Bit or Array[Bit, n]) types literal operands and picks
+/// the result shape, so a width-1 result is a Bit or a B1 according to its
+/// context; without one, a leaf operand makes the result a Bit and two bit
+/// strings broadcast to their width.
+pub fn compileXor(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.AST, children: []const ast_mod.AST, expected: ?myc.DynType) anyerror!Code {
+    const bit_ty: myc.DynType = .{ .bit = .{} };
+    const exp_bit: ?myc.DynType = if (expected) |e| switch (classifyExpected(e)) {
+        .bitwidth => e,
+        else => null,
+    } else null;
+
+    // Literal operands follow the expected bit type when there is one, then
+    // the first operand's type; non-literals keep their own types.
+    const a = try compileArgSoft(io, wo, gen, scope, diags, children[1], exp_bit orelse try bitWidthTy(io, wo, 1));
+    const b = try compileArgSoft(io, wo, gen, scope, diags, children[2], a.ty orelse exp_bit);
+
+    const a_shape = bitShape(a.ty) orelse return error.XorTypeMismatch;
+    const b_shape = bitShape(b.ty) orelse return error.XorTypeMismatch;
+    if (!xorShapesAgree(a_shape, b_shape)) return error.XorTypeMismatch;
+
+    // The result is as wide as the operands; it is a leaf Bit when the
+    // expected type is Bit or a leaf operand is involved, and a bit string
+    // otherwise.
+    const width: u32 = switch (a_shape) {
+        .bit => 1,
+        .bits => |n| n,
+    };
+    const result_shape: BitShape = if (exp_bit) |e| (bitShape(e) orelse return error.XorTypeMismatch) else switch (a_shape) {
+        .bit => .bit,
+        .bits => |n| switch (b_shape) {
+            .bit => .bit,
+            .bits => .{ .bits = n },
+        },
+    };
+    const result_width: u32 = switch (result_shape) {
+        .bit => 1,
+        .bits => |n| n,
+    };
+    if (result_width != width) return error.XorTypeMismatch;
+
+    switch (result_shape) {
+        .bit => {
+            const code = Code{ .node = try bitXorNode(io, wo, gen, a.node, b.node), .bits = @as(?u16, 1), .ty = bit_ty };
+            return conform(io, wo, gen, scope, diags, code, expected, node);
+        },
+        .bits => |n| {
+            const out_ty = try bitWidthTy(io, wo, n);
+            const out_at = try anyTypeFor(io, wo, out_ty);
+            const out_ex = try gen.craftExemplar(io, wo, out_at);
+            var bits: myc.Builder.Node = undefined;
+            if (n == 0) {
+                bits = try gen.imm(io, wo, 0, 0);
+            } else {
+                // Reinterpret each operand as the result array so SLOT can
+                // index it: an operand's node may be a bit string whose static
+                // type is an array but whose shape is a product.
+                const in_ex = try gen.craftExemplar(io, wo, out_at);
+                const a_arr = try gen.pb.craft(in_ex, a.node);
+                const b_arr = try gen.pb.craft(in_ex, b.node);
+                const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
+                defer std.heap.page_allocator.free(nodes);
+                var k: u32 = 0;
+                while (k < n) : (k += 1) {
+                    const ai = try gen.pb.slot(a_arr, try gen.pb.indexConst(k));
+                    const bi = try gen.pb.slot(b_arr, try gen.pb.indexConst(k));
+                    // Wrap each element's xor in a unit Product so CONCAT
+                    // joins Products, and the final CRAFT flattens the tree
+                    // back into Array[Bit, n].
+                    nodes[k] = try wrapCellAsUnit(io, wo, gen, try bitXorNode(io, wo, gen, ai, bi), bit_ty);
+                }
+                bits = try concatTree(gen, nodes);
+            }
+            const code = Code{ .node = try gen.pb.craft(out_ex, bits), .bits = @intCast(n), .ty = out_ty };
+            return conform(io, wo, gen, scope, diags, code, expected, node);
+        },
+    }
+}
+
+/// bitXorNode lowers the xor of two 1-bit values to a MUX over the xor truth
+/// table: the two units concatenate into a 2-bit Array[Bit, 2] selector whose
+/// MUX table 0b0110 maps (a, b) to a xor b.
+fn bitXorNode(io: std.Io, wo: stores.WO, gen: *Gen, a: myc.Builder.Node, b: myc.Builder.Node) anyerror!myc.Builder.Node {
+    const bit_ty: myc.DynType = .{ .bit = .{} };
+    const a_unit = try wrapCellAsUnit(io, wo, gen, a, bit_ty);
+    const b_unit = try wrapCellAsUnit(io, wo, gen, b, bit_ty);
+    const sel_bits = try gen.pb.concat(a_unit, b_unit);
+    const sel_ex = try gen.craftExemplar(io, wo, try anyTypeFor(io, wo, try bitWidthTy(io, wo, 2)));
+    const sel = try gen.pb.craft(sel_ex, sel_bits);
+    const table = try gen.imm(io, wo, 4, 0b0110);
+    return gen.pb.mux(table, sel);
 }
 
 // ----------------------------------------------------------------------

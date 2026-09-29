@@ -395,8 +395,9 @@ fn testEq() !void {
     const data = try myc.AnyValue.init(u8, std.testing.io, r.mem.wo(), @as(u8, 42));
     const prog = try b.flush(std.testing.io, r.mem.wo(), data);
 
-    const result = try r.apply(u8, u1, prog, @as(u8, 42));
-    try expectValue(&r, result, u1, @as(u1, 1));
+    // eq yields a Bit: a lone bit, which is a bool on the Zig side.
+    const result = try r.apply(u8, bool, prog, @as(u8, 42));
+    try expectValue(&r, result, bool, true);
 }
 
 fn testEqNot() !void {
