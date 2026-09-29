@@ -105,6 +105,46 @@ test "a successful job with a running child fails ChildrenStillRunning" {
     try std.testing.expectError(error.Canceled, child.await());
 }
 
+test "a job reports queued until a worker pops it" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const started = try startParentJob(&system, "mvm.identity");
+    const job = started[0];
+    defer {
+        job.deinit();
+        system.alloc.destroy(job);
+    }
+    try system.intern_opname(system.fsstore.rw().ro(), started[1]);
+
+    // Enqueue the job without waking the pool: linking the node by hand leaves
+    // it queued, because no worker thread exists to pop it.
+    system.jobs.mutex.lockUncancelable(io);
+    system.jobs.ready.append(&job.queue_node);
+    job.queued = true;
+    system.jobs.waiting += 1;
+    system.jobs.mutex.unlock(io);
+
+    const info = try job.info();
+    switch (info.state) {
+        .queued => {},
+        .running, .done => return error.JobNotQueued,
+    }
+
+    // Unlink before deinit: cancel must not walk a node that is not listed.
+    system.jobs.mutex.lockUncancelable(io);
+    system.jobs.ready.remove(&job.queue_node);
+    job.queued = false;
+    system.jobs.waiting -= 1;
+    system.jobs.mutex.unlock(io);
+}
+
 test "a failed job keeps its error and cancels its children" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

@@ -41,7 +41,10 @@ pub const JobInfo = struct {
     task: Task,
     op_name: [128]u8,
     op_name_len: u8,
+    /// state is the job's lifecycle: queued while it waits for a worker,
+    /// running once a worker has picked it up, done once it has an outcome.
     state: union(enum) {
+        queued,
         running,
         done: Done,
     },
@@ -317,14 +320,15 @@ pub const Job = struct {
         // runAsync records completion as soon as the body finishes, so a job
         // is only "running" while it is admitted but has no recorded outcome.
         // Checking done first lets yield_jobs/awaitAny observe completion
-        // without an explicit await().
+        // without an explicit await(). A job that is admitted but still
+        // waiting in the queue reports "queued" instead.
         const state = self.system.jobs.state(self);
         if (state.done == null and (state.queued or state.running)) {
             return .{
                 .task = self.task,
                 .op_name = op_name,
                 .op_name_len = @intCast(op_name_len),
-                .state = .running,
+                .state = if (state.running) .running else .queued,
                 .created_at = created_at,
             };
         }
@@ -769,7 +773,7 @@ pub const JobCtx = struct {
                         changed[i] = 1;
                         any_changed = true;
                     },
-                    .running => {
+                    .queued, .running => {
                         changed[i] = 0;
                     },
                 }

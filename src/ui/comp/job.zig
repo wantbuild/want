@@ -772,7 +772,7 @@ fn telemReadLoop(ctx: *TelemReadCtx) void {
 fn telemJobDone(job: *sys.Job) bool {
     const info = job.info() catch return false;
     return switch (info.state) {
-        .running => false,
+        .queued, .running => false,
         .done => true,
     };
 }
@@ -1053,6 +1053,7 @@ fn formatTimeAgo(buf: []u8, ago_seconds: u64) []const u8 {
 
 fn stateLabel(state: JobState) []const u8 {
     return switch (state) {
+        .queued => "queued",
         .running => "running",
         .done => "done",
     };
@@ -1060,7 +1061,7 @@ fn stateLabel(state: JobState) []const u8 {
 
 fn rootDoneValue(info: sys.JobInfo) ?myc.AnyValue {
     return switch (info.state) {
-        .running => null,
+        .queued, .running => null,
         .done => |d| if (d.result) |res| switch (res) {
             .ok => |v| v.value,
             .err => |v| v,
@@ -1097,9 +1098,11 @@ fn nodeLayout(ctx: framectx.FrameCtx) NodeLayout {
     };
 }
 
+/// isRunning reports whether the job is still in flight (queued or running),
+/// so its card keeps animating until it has an outcome.
 fn isRunning(state: JobState) bool {
     return switch (state) {
-        .running => true,
+        .queued, .running => true,
         .done => false,
     };
 }

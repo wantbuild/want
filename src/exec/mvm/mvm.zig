@@ -58,7 +58,9 @@ pub const JobResult = union(enum) {
     err: myc.AnyValue,
 };
 
-/// JobState describes a child job: still running, or finished with a result.
+/// JobState describes a child job as seen by a VM program: still running, or
+/// finished with a result. A job waiting in the queue is reported as running,
+/// because it is admitted and not done yet.
 pub const JobState = union(enum) {
     running: void,
     done: JobResult,
@@ -328,8 +330,10 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                 },
                 .inspect => |id| inspect_blk: {
                     const info = try jc.inspect(id);
+                    // A queued child is not done yet, so VM programs see it as
+                    // running: the wasm guest protocol has no queued state.
                     const state: JobState = switch (info.state) {
-                        .running => .running,
+                        .queued, .running => .running,
                         .done => |d| done_blk: {
                             const res = d.result catch |e| return e;
                             const result: JobResult = switch (res) {

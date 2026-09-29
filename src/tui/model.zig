@@ -8,7 +8,7 @@ const sys = @import("sys");
 const want = @import("want");
 
 /// State is a job's outcome, reduced to what the tree displays.
-pub const State = enum { running, ok, failed };
+pub const State = enum { queued, running, ok, failed };
 
 /// Node is one job, flattened to plain data so rendering is independent of the
 /// job system. All slices are owned by the allocator `buildSnapshot` was given
@@ -54,6 +54,11 @@ pub const Node = struct {
         return @intCast(end - self.created_ms);
     }
 
+    /// isActive reports whether the job is still in flight: queued or running.
+    pub fn isActive(self: Node) bool {
+        return self.state == .queued or self.state == .running;
+    }
+
     fn isFailure(self: Node) bool {
         return self.state == .failed;
     }
@@ -70,6 +75,7 @@ pub const Snapshot = struct {
 
     pub const Counts = struct {
         ok: usize = 0,
+        queued: usize = 0,
         running: usize = 0,
         failed: usize = 0,
         total: usize = 0,
@@ -86,6 +92,7 @@ pub const Snapshot = struct {
 fn countNode(node: *const Node, c: *Snapshot.Counts) void {
     c.total += 1;
     switch (node.state) {
+        .queued => c.queued += 1,
         .running => c.running += 1,
         .ok => c.ok += 1,
         .failed => c.failed += 1,
@@ -136,7 +143,7 @@ fn nodeFromJob(
         .state = stateOf(info.state),
         .created_ms = info.created_at.toMilliseconds(),
         .done_ms = switch (info.state) {
-            .running => null,
+            .queued, .running => null,
             .done => |d| d.done_at.toMilliseconds(),
         },
         .input_cid = info.task.input.ref.cid,
@@ -182,8 +189,8 @@ fn childrenOf(alloc: std.mem.Allocator, system: *sys.System, job: *sys.Job) ![]*
     return kids;
 }
 
-/// JobState is the state union of a sys.JobInfo (running, or done with a
-/// result). Naming it lets the state classifier and its tests avoid
+/// JobState is the state union of a sys.JobInfo (queued, running, or done with
+/// a result). Naming it lets the state classifier and its tests avoid
 /// constructing a whole JobInfo.
 const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 
@@ -191,6 +198,7 @@ const JobState = @TypeOf(@as(sys.JobInfo, undefined).state);
 /// when its future errored or its Result is an application error.
 fn stateOf(job_state: JobState) State {
     switch (job_state) {
+        .queued => return .queued,
         .running => return .running,
         .done => |d| {
             const res = d.result catch return .failed;
@@ -204,7 +212,7 @@ fn stateOf(job_state: JobState) State {
 
 fn resultCid(info: sys.JobInfo) ?u256 {
     switch (info.state) {
-        .running => return null,
+        .queued, .running => return null,
         .done => |d| {
             const res = d.result catch return null;
             return switch (res) {
@@ -222,11 +230,11 @@ fn fileDir(path: []const u8) []const u8 {
 }
 
 /// computedBy reports the job that computed a finished job's successful result
-/// when it came from the task cache; null while running, on failure, or when
-/// the job's own op produced the value.
+/// when it came from the task cache; null while queued or running, on failure,
+/// or when the job's own op produced the value.
 fn computedBy(state: JobState) ?sys.FQJobID {
     switch (state) {
-        .running => return null,
+        .queued, .running => return null,
         .done => |d| {
             const res = d.result catch return null;
             return switch (res) {
@@ -266,7 +274,7 @@ fn testNode(state: State, op: []const u8, children: []const Node) Node {
         .op = op,
         .state = state,
         .created_ms = 1000,
-        .done_ms = if (state == .running) null else 1500,
+        .done_ms = if (state == .running or state == .queued) null else 1500,
         .input_cid = 0,
         .result_cid = null,
         .children = children,
@@ -279,13 +287,14 @@ test "snapshot counts every node at every depth" {
         testNode(.failed, "linux.cspawn", &.{}),
     };
     var roots = [_]Node{
-        testNode(.ok, "want.plan", &.{}),
+        testNode(.queued, "want.plan", &.{}),
         testNode(.running, "mvm.run", &kids),
     };
     const snap = Snapshot{ .started_ms = 0, .now_ms = 5000, .roots = &roots };
     const c = snap.counts();
     try testing.expectEqual(@as(usize, 4), c.total);
-    try testing.expectEqual(@as(usize, 2), c.ok);
+    try testing.expectEqual(@as(usize, 1), c.queued);
+    try testing.expectEqual(@as(usize, 1), c.ok);
     try testing.expectEqual(@as(usize, 1), c.running);
     try testing.expectEqual(@as(usize, 1), c.failed);
 }
@@ -298,10 +307,11 @@ test "elapsedMs stops at done_ms and tracks now while running" {
     try testing.expectEqual(@as(u64, 4000), running.elapsedMs(5000));
 }
 
-test "stateOf classifies running, ok, application errors, and faults" {
+test "stateOf classifies queued, running, ok, application errors, and faults" {
     const AnyValue = @TypeOf(@as(sys.JobInfo, undefined).task.input);
     const done_at = std.Io.Timestamp.fromNanoseconds(0);
 
+    try testing.expectEqual(State.queued, stateOf(.queued));
     try testing.expectEqual(State.running, stateOf(.running));
 
     try testing.expectEqual(State.ok, stateOf(.{ .done = .{

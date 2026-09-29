@@ -9,19 +9,22 @@ const model = @import("model.zig");
 
 /// Glyphs for the left margin state column. A successful job shows a heavy
 /// check when it did the work and a light check when the value came from the
-/// task cache.
+/// task cache; a queued job shows a Q until a worker starts it.
 const glyph_ok = "✔";
 const glyph_cached = "✓";
 const glyph_failed = "✗";
+const glyph_queued = "Q";
 const glyph_unavailable = "?";
 const spinners = [_][]const u8{ "⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏" };
 
 /// ANSI colors. Only emitted when Options.color is set; NO_COLOR handling is
-/// the caller's job (the CLI).
+/// the caller's job (the CLI). Orange is the xterm 256-color entry, since the
+/// basic palette has no orange.
 const col_dim = "\x1b[2m";
 const col_reset = "\x1b[0m";
 const col_green = "\x1b[32m";
 const col_yellow = "\x1b[33m";
+const col_orange = "\x1b[38;5;208m";
 const col_bold_red = "\x1b[1;31m";
 
 pub const Options = struct {
@@ -71,27 +74,17 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
     const dur = formatDurationMs(&dur_buf, buildElapsedMs(snap));
 
     // The build is running until every job has finished; a failure freezes
-    // the frame with the root marked failed.
+    // the frame with the root marked failed. Queued jobs count as in flight,
+    // like running ones.
     const root_state: model.State = if (counts.failed > 0)
         .failed
-    else if (counts.running > 0 or counts.total == 0)
+    else if (counts.running > 0 or counts.queued > 0 or counts.total == 0)
         .running
     else
         .ok;
-    const glyph = switch (root_state) {
-        .ok => glyph_ok,
-        .failed => glyph_failed,
-        .running => spinners[opts.spinner % spinners.len],
-    };
 
-    if (opts.color) {
-        switch (root_state) {
-            .failed => try bar.writer.writeAll(col_bold_red),
-            .ok => try bar.writer.writeAll(col_green),
-            .running => try bar.writer.writeAll(col_yellow),
-        }
-    }
-    try bar.writer.writeAll(glyph);
+    if (opts.color) try bar.writer.writeAll(stateColor(root_state));
+    try bar.writer.writeAll(stateGlyph(root_state, opts.spinner));
     if (opts.color) try bar.writer.writeAll(col_reset);
 
     try bar.writer.writeByte('[');
@@ -108,8 +101,10 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
     try bar.writer.print("OK: {d}", .{counts.ok});
     if (opts.color) try bar.writer.writeAll(col_reset);
     try bar.writer.writeAll(" · ");
-    if (opts.color and counts.running > 0) try bar.writer.writeAll(col_yellow);
-    try bar.writer.print("run: {d}", .{counts.running});
+    // run counts jobs still in flight: running and queued (they are
+    // distinguished per line by the spinner and the Q).
+    if (opts.color and counts.running + counts.queued > 0) try bar.writer.writeAll(col_yellow);
+    try bar.writer.print("run: {d}", .{counts.running + counts.queued});
     if (opts.color) try bar.writer.writeAll(col_reset);
     try bar.writer.writeAll(" · ");
     if (opts.color and counts.failed > 0) try bar.writer.writeAll(col_bold_red);
@@ -119,6 +114,28 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
     const bar_line = try truncateAnsi(alloc, bar.written(), opts.width);
     defer alloc.free(bar_line);
     try appendLine(out, alloc, bar_line);
+}
+
+/// stateGlyph returns the left-margin glyph for a job state: a Q while the job
+/// waits in the queue, a spinner frame while it runs, a check or x once done.
+fn stateGlyph(state: model.State, spinner: usize) []const u8 {
+    return switch (state) {
+        .queued => glyph_queued,
+        .running => spinners[spinner % spinners.len],
+        .ok => glyph_ok,
+        .failed => glyph_failed,
+    };
+}
+
+/// stateColor returns the SGR sequence for a job state: orange while queued,
+/// yellow while running, green once ok, bold red once failed.
+fn stateColor(state: model.State) []const u8 {
+    return switch (state) {
+        .queued => col_orange,
+        .running => col_yellow,
+        .ok => col_green,
+        .failed => col_bold_red,
+    };
 }
 
 /// Entry is one flattened tree node with the bookkeeping the render needs:
@@ -281,8 +298,8 @@ fn flatten(
     const self_idx = entries.items.len - 1;
     // A finished job keeps its own line but collapses its descendants: they
     // stay in the entry list (for failure-path marking and hidden-job
-    // accounting) but are not rendered.
-    const children_under_complete = under_complete or node.state != .running;
+    // accounting) but are not rendered. Queued and running jobs stay open.
+    const children_under_complete = under_complete or !node.isActive();
     for (node.children, 0..) |*child, i| {
         try flatten(entries, alloc, child, depth + 1, self_idx, i, children_under_complete);
     }
@@ -324,14 +341,13 @@ fn appendNodeLine(
 
     const glyph = switch (node.state) {
         .ok => if (node.computed_by != null) glyph_cached else glyph_ok,
-        .failed => glyph_failed,
-        .running => spinners[opts.spinner % spinners.len],
+        else => stateGlyph(node.state, opts.spinner),
     };
 
     // The left margin is the state glyph followed by the job's elapsed time in
-    // brackets: a spinner while it runs, a check (or x) once it finishes, and
-    // the duration either way. The number is right-aligned to the widest
-    // duration in the frame so the bodies line up.
+    // brackets: a spinner while it runs, a Q while it waits in the queue, a
+    // check (or x) once it finishes, and the duration either way. The number is
+    // right-aligned to the widest duration in the frame so the bodies line up.
     var dur_buf: [24]u8 = undefined;
     const dur = formatDurationMs(&dur_buf, node.elapsedMs(now_ms));
     var margin_buf: [64]u8 = undefined;
@@ -363,13 +379,7 @@ fn appendNodeLine(
     var line = std.ArrayListUnmanaged(u8).empty;
     defer line.deinit(alloc);
     try line.appendSlice(alloc, prefix_trunc);
-    if (opts.color) {
-        switch (node.state) {
-            .failed => try line.appendSlice(alloc, col_bold_red),
-            .ok => try line.appendSlice(alloc, col_green),
-            .running => try line.appendSlice(alloc, col_yellow),
-        }
-    }
+    if (opts.color) try line.appendSlice(alloc, stateColor(node.state));
     try line.appendSlice(alloc, glyph);
     if (opts.color) try line.appendSlice(alloc, col_reset);
     try line.appendSlice(alloc, margin);
@@ -520,9 +530,9 @@ fn testLeaf(state: model.State, op: []const u8) model.Node {
         .op = op,
         .state = state,
         .created_ms = 1000,
-        .done_ms = if (state == .running) null else 1200,
+        .done_ms = if (state == .running or state == .queued) null else 1200,
         .input_cid = 0x1234_5678_9abc_def0,
-        .result_cid = if (state == .running) null else 0xaaaa_bbbb_cccc_dddd,
+        .result_cid = if (state == .running or state == .queued) null else 0xaaaa_bbbb_cccc_dddd,
     };
 }
 
@@ -552,6 +562,24 @@ test "render draws the build root with a spinner while it runs" {
     defer testing.allocator.free(text);
 
     try testing.expect(std.mem.startsWith(u8, text, "⠋[1.000s] want build · started 1970-01-01 00:00:00Z"));
+}
+
+test "render draws a queued job with an orange Q and a running job with the spinner" {
+    var roots = [_]model.Node{ testLeaf(.queued, "want.plan"), testLeaf(.running, "mvm.run") };
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 1400, .roots = &roots };
+
+    // Queued and running jobs both count as in flight in the bar.
+    const plain = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "Q[0.400s] want.plan") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "⠋[0.400s] mvm.run") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "run: 2") != null);
+
+    // The Q is orange (xterm 256-color 208) and the spinner yellow.
+    const colored = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10, .color = true });
+    defer testing.allocator.free(colored);
+    try testing.expect(std.mem.indexOf(u8, colored, "\x1b[38;5;208mQ") != null);
+    try testing.expect(std.mem.indexOf(u8, colored, "\x1b[33m⠋") != null);
 }
 
 test "render puts each job's elapsed time in the left margin behind its state" {
