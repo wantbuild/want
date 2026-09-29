@@ -330,7 +330,7 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `linux` | Container spawning plus mounts, stdio, and network helpers (see the `linux` table below). |
 | `docker` | `docker.pull`, `docker.rootfs`, `docker.fileAt` (OCI image → rootfs, via umoci). |
 | `podman` | `podman.buildImage`, `podman.run` — build/run images inside a `linux.cspawn` container (images come from `docker.pull` or a pinned package like `postgres.image`). |
-| `postgres` | `postgres.image` — the pinned `library/postgres:16` OCI image; `postgres.rootfs`, `postgres.fileAt`. |
+| `postgres` | `postgres.image` — the pinned `rblaine95/postgres:16` OCI image (a GHCR mirror of Docker Hub's official image); `postgres.rootfs`, `postgres.fileAt`. |
 | `linux/dist/debian` | `debian.rootfs` — the pinned Debian base image. |
 | `sys` | System context for `want run`: `sys.Ctx`, `sys.ctxPort`, `sys.net`, `sys.NetBackend`. |
 

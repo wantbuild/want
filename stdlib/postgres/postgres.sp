@@ -15,17 +15,19 @@ docker = (#import "docker")
 /// registry/repo below.
 
 /// digest is the sha256 of the x86_64 image manifest (the image id) for
-/// library/postgres:16. docker.pull does not filter a multi-arch index by
-/// architecture, so pin the per-arch manifest digest rather than the `16`
-/// tag's index digest.
+/// rblaine95/postgres:16, the byte-identical GHCR mirror
+/// (ghcr.io/rblaine95/postgres) of Docker Hub's library/postgres:16: the
+/// digest is upstream's amd64 manifest digest, unchanged by the mirror.
+/// docker.pull does not filter a multi-arch index by architecture, so pin the
+/// per-arch manifest digest rather than the `16` tag's index digest.
 digest = \() B256 {@a85daf0dbd5e79586e850e3fe4b21b796799828ad015ce2166aeb98cc24da61c}
 
 /// image pulls the pinned PostgreSQL image through the download executor,
 /// returning it as a read-only OCI layout FS.
 .image = \(jc: build.JobCtx) build.FS {
     (docker.pull jc {
-        .url  = "https://registry-1.docker.io/v2/"
-        .repo = "library/postgres"
+        .url  = "https://ghcr.io/v2/"
+        .repo = "rblaine95/postgres"
         .algo = "sha256"
         .hash = (digest)
     })

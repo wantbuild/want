@@ -13,15 +13,17 @@ docker = (#import "docker")
 /// registry/repo below.
 
 /// digest is the sha256 of the image manifest (the image id) for
-/// library/debian (bookworm).
+/// rblaine95/debian (bookworm), the byte-identical GHCR mirror
+/// (ghcr.io/rblaine95/debian) of Docker Hub's library/debian:bookworm: the
+/// digest is upstream's amd64 manifest digest, unchanged by the mirror.
 digest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867}
 
 /// image pulls the pinned Debian image through the download executor,
 /// returning it as a read-only OCI layout FS.
 image = \(jc: build.JobCtx) build.FS {
     (docker.pull jc {
-        .url  = "https://registry-1.docker.io/v2/"
-        .repo = "library/debian"
+        .url  = "https://ghcr.io/v2/"
+        .repo = "rblaine95/debian"
         .algo = "sha256"
         .hash = (digest)
     })

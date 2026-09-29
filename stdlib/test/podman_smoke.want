@@ -40,8 +40,8 @@ script = \() String {
     })
     proot = (docker.rootfs jc pimg)
     dimg  = (docker.pull jc {
-        .url  = "https://registry-1.docker.io/v2/"
-        .repo = "library/debian"
+        .url  = "https://ghcr.io/v2/"
+        .repo = "rblaine95/debian"
         .algo = "sha256"
         .hash = (debianDigest)
     })

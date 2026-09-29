@@ -69,8 +69,8 @@ pub const TreeTask = struct {
 /// writes it into a wantfs filesystem, returning the resulting root tree.
 ///
 /// `url` is the registry base URL including the /v2/ API path component, e.g.
-/// "https://registry-1.docker.io/v2/". `repo` is the repository path, e.g.
-/// "library/debian". The fetch URLs are formed as "{url}{repo}" plus the
+/// "https://ghcr.io/v2/". `repo` is the repository path, e.g.
+/// "rblaine95/debian". The fetch URLs are formed as "{url}{repo}" plus the
 /// manifests/blobs subpaths. `hash` is the digest of the image manifest (the
 /// image id) and `algo` is the hash algorithm used to verify the manifest and
 /// every blob against its content-address digest.
@@ -78,7 +78,7 @@ pub const OCIImageTask = struct {
     /// url is the registry base URL including the /v2/ API path component.
     /// schema must be http or https.
     url: []const u8,
-    /// repo is the repository path component of the image, e.g. "library/debian".
+    /// repo is the repository path component of the image, e.g. "rblaine95/debian".
     repo: []const u8,
     /// algo is the hash algorithm, sha256 and blake3 are supported.
     algo: []const u8,

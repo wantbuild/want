@@ -110,7 +110,8 @@ A pinned Alpine minirootfs: a small musl userland with the busybox shell.
 - `version`, `arch`: the pinned release.
 
 ## `linux/dist/debian`
-A pinned `library/debian` base image.  Like Alpine, but a full glibc userland.
+A pinned `rblaine95/debian` base image (a GHCR mirror of Docker Hub's
+official image).  Like Alpine, but a full glibc userland.
 
 - `image jc -> FS`: pull the pinned image as an OCI layout.
 - `rootfs jc -> FS`: unpack the image's root filesystem.

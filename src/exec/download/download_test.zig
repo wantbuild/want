@@ -42,8 +42,8 @@ test "oci image task round-trips" {
     const aalloc = arena.allocator();
 
     const image_task = download.OCIImageTask{
-        .url = "https://registry-1.docker.io/v2/",
-        .repo = "library/alpine",
+        .url = "https://ghcr.io/v2/",
+        .repo = "rblaine95/debian",
         .hash = @as(stores.CID, 42),
         .algo = "sha256",
     };
