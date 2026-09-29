@@ -83,13 +83,13 @@ pub fn run(io: std.Io, alloc: std.mem.Allocator, args: []const [:0]const u8, sco
         };
         defer alloc.free(source);
 
-        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-        defer diags.deinit();
+        var diags: std.ArrayList(spore.Diagnostic) = .empty;
+        defer diags.deinit(alloc);
 
         const canonical = spore.format.formatSource(alloc, source, &diags) catch |err| switch (err) {
             error.ParseFailed => {
                 outcome.parse_errors = true;
-                for (diags.items.items) |d| {
+                for (diags.items) |d| {
                     try ew.print("{s}: [{d}..{d}] {s}\n", .{ path, d.beg, d.end, d.msg });
                 }
                 continue;

@@ -2,35 +2,36 @@
 //! so the `want sp fmt` and `want fmt` commands can share it and tests can
 //! exercise it without a filesystem.
 const std = @import("std");
-const Parser = @import("parser.zig").Parser;
-const Diagnostics = @import("compiler/compiler.zig").Diagnostics;
+const ast = @import("ast.zig");
+const parser = @import("parser.zig");
+const Diagnostic = @import("diag.zig").Diagnostic;
 const print = @import("print.zig");
 
 pub const Error = error{ ParseFailed, OutOfMemory };
 
 /// formatSource parses `source` and returns its canonical rendering, owned by
-/// `alloc`. When the source has parse errors they are left in `diags` (owned by
-/// the caller) and error.ParseFailed is returned.
-pub fn formatSource(alloc: std.mem.Allocator, source: []const u8, diags: *Diagnostics) ![]u8 {
-    var parser = Parser.init(std.heap.ArenaAllocator.init(alloc));
-    defer parser.deinit();
+/// `alloc`. Parse diagnostics are appended to `diags` (owned by the caller);
+/// when there are any, error.ParseFailed is returned.
+pub fn formatSource(alloc: std.mem.Allocator, source: []const u8, diags: *std.ArrayList(Diagnostic)) ![]u8 {
+    var nodes: std.ArrayList(ast.Node) = .empty;
+    defer nodes.deinit(alloc);
 
-    const ast = parser.parseStr(source, diags) catch |err| switch (err) {
+    parser.parse(alloc, source, &nodes, diags) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.ParseFailed,
     };
-    if (diags.count() > 0) return error.ParseFailed;
+    if (diags.items.len > 0) return error.ParseFailed;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try print.printASTSrc(&out.writer, ast, source);
+    try print.printAST(&out.writer, source, nodes.items, nodes.items[nodes.items.len - 1]);
     return try alloc.dupe(u8, out.written());
 }
 
 test "formatSource renders canonical text" {
     const allocator = std.testing.allocator;
-    var diags = Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
+    var diags: std.ArrayList(Diagnostic) = .empty;
+    defer diags.deinit(allocator);
 
     const got = try formatSource(allocator, "x = 1\nyy = 2", &diags);
     defer allocator.free(got);
@@ -39,9 +40,9 @@ test "formatSource renders canonical text" {
 
 test "formatSource reports parse errors" {
     const allocator = std.testing.allocator;
-    var diags = Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
+    var diags: std.ArrayList(Diagnostic) = .empty;
+    defer diags.deinit(allocator);
 
     try std.testing.expectError(error.ParseFailed, formatSource(allocator, "(", &diags));
-    try std.testing.expect(diags.count() > 0);
+    try std.testing.expect(diags.items.len > 0);
 }

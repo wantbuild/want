@@ -1,9 +1,8 @@
-pub const AST = @import("ast.zig").AST;
-pub const Parser = @import("parser.zig").Parser;
+pub const ast = @import("ast.zig");
+pub const parse = @import("parser.zig").parse;
 pub const ParseError = @import("parser.zig").ParseError;
 
 pub const printAST = @import("print.zig").printAST;
-pub const printASTSrc = @import("print.zig").printASTSrc;
 pub const format = @import("format.zig");
 
 const compiler = @import("compiler/compiler.zig");

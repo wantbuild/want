@@ -1,186 +1,347 @@
 const std = @import("std");
 
-pub const AST = struct {
-    pub const Tag = enum {
-        SExpr,
-        Newline,
-        Comment,
-        Tuple,
-        Array,
-        Table,
-        Inputs,
-        CID,
-        Prim,
-        Symbol,
-        QSymbol,
-        String,
-        Number,
-        Lambda,
-        Lazy,
-        Body,
-    };
+/// Tag discriminates the various types of AST Nodes
+pub const Tag = enum(u5) {
+    Fail,
+    // buf based
+    Newline,
+    Comment,
+    Symbol,
+    Prim,
+    CID,
+    String,
+    Number,
 
-    beg: u32,
-    end: u32,
-    parsed: union(Tag) {
-        SExpr: SExpr,
-        Newline,
-        Comment: Comment,
-        Tuple: Tuple,
-        Array: Array,
-        Table: Table,
-        Inputs: Inputs,
-        CID: CID,
-        Prim: Prim,
-        Symbol: Symbol,
-        QSymbol: QSymbol,
-        String: String,
-        Number: Number,
-        Lambda: Lambda,
-        Lazy: Lazy,
-        Body: Body,
-    },
+    // node based,
+    SExpr,
+    Tuple,
+    Array,
 
-    pub const SExpr = []const AST;
-    pub const Comment = []const u8;
-    pub const Tuple = []const AST;
-    pub const Array = []const AST;
-    pub const Symbol = []const u8;
-    pub const String = []const u8;
-    pub const Number = []const u8;
+    Table,
+    Inputs,
+    DotPair,
+    Bind,
 
-    /// DotPair is a dotted name: one or more symbols separated by `.`, e.g.
-    /// `alpha.beta`. In expression position it names something exported by an
-    /// imported module (via its first segments) or follows a chain of
-    /// symbolically named field accesses on a value (e.g. `st.field`). An
-    /// assignment label with an empty first segment (`.sym`) writes to the
-    /// body's exported symbols; any other qualified label is a compile error.
-    pub const DotPair = []const Symbol;
-    pub const QSymbol = DotPair;
+    Lambda,
+    Lazy,
+    Spore,
 
-    /// The size of the buffer symbolName joins a DotPair into.
-    pub const symbol_name_buf_len = 1024;
-
-    /// joinDotPair writes `parts` joined with `.` into `buf`, returning the
-    /// slice of `buf` used, or null if it does not fit. `buf` must outlive
-    /// the returned slice.
-    pub fn joinDotPair(parts: []const Symbol, buf: []u8) ?[]const u8 {
-        var len: usize = 0;
-        for (parts, 0..) |p, i| {
-            if (i != 0) {
-                if (len >= buf.len) return null;
-                buf[len] = '.';
-                len += 1;
-            }
-            if (len + p.len > buf.len) return null;
-            @memcpy(buf[len .. len + p.len], p);
-            len += p.len;
-        }
-        return buf[0..len];
-    }
-
-    /// isExportDotPair reports whether a DotPair is the export form `.sym`:
-    /// exactly two segments with an empty first segment.
-    pub fn isExportDotPair(parts: DotPair) bool {
-        return parts.len == 2 and parts[0].len == 0;
-    }
-
-    /// symbolName returns the name a Symbol or QSymbol node denotes. A
-    /// QSymbol's joined dotted form is written into `buf`, which must outlive
-    /// the returned slice. Returns null for any other node.
-    pub fn symbolName(self: AST, buf: []u8) ?[]const u8 {
-        return switch (self.parsed) {
-            .Symbol => |s| s,
-            .QSymbol => |parts| joinDotPair(parts, buf),
-            else => null,
-        };
-    }
-
-    /// CID is a content address literal `@<64 hex digits>`: a raw 256-bit
-    /// hash. It is not itself a reference; in a `(Ref T)` position it coerces
-    /// to the typed reference (same 256 bits, tagged with T).
-    pub const CID = struct {
-        cid: [32]u8,
-    };
-
-    pub const Pair = struct {
-        left: AST,
-        right: AST,
-    };
-
-    pub const Table = struct {
-        rows: []const Pair,
-        trailing_comma: bool,
-    };
-
-    /// Inputs is a Lambda's parameter list: `(name: Type, ...)`, like a
-    /// Table but paren-delimited with commas between inputs. An empty input
-    /// list is `()`.
-    pub const Inputs = []const Pair;
-
-    /// Body is a sequence of statements: `{stmt...}` inside braces, or a
-    /// whole file when parsed as a Body. Statements are evaluated in order.
-    /// A statement is either a binding (`label = expr`) or a single
-    /// expression. The body's value is its last single expression.
-    pub const Body = []const BodyElem;
-
-    /// BodyElem is one statement of a Body: an assignment binding or a
-    /// single expression.
-    pub const BodyElem = union(enum(u2)) {
-        assign: Assign,
-        single: *AST,
-    };
-
-    /// AssignLabel is the left side of a `label = expr` binding: a plain
-    /// Symbol (a local, or `_` to discard the value) or a QSymbol (an
-    /// export when its qualifier is empty, an error otherwise).
-    pub const AssignLabel = union(enum) {
-        sym: Symbol,
-        qsym: QSymbol,
-    };
-
-    /// Assign is a `label = expr` binding statement. Its value sees the
-    /// bindings earlier in the same Body. `beg`/`end` cover the whole
-    /// statement (label through value), so diagnostics can point at it.
-    pub const Assign = struct {
-        beg: u32,
-        end: u32,
-        label: AssignLabel,
-        value: AST,
-    };
-
-    /// labelName returns the name the label's symbol part denotes: the bare
-    /// symbol itself, or a DotPair's last segment (a `.sym` export binds the
-    /// local name `sym` too).
-    pub fn labelName(label: AssignLabel) []const u8 {
-        return switch (label) {
-            .sym => |s| s,
-            .qsym => |parts| parts[parts.len - 1],
-        };
-    }
-
-    /// isExportLabel reports whether the label writes to the body's exports:
-    /// the export DotPair `.sym`.
-    pub fn isExportLabel(label: AssignLabel) bool {
-        return switch (label) {
-            .sym => false,
-            .qsym => |parts| isExportDotPair(parts),
-        };
-    }
-
-    /// Lambda is a `\inputs ret body` node holding exactly three child
-    /// nodes: the inputs list, the return type expression, and the body
-    /// Body. It compiles to a spore Proc and does not need to be wrapped in
-    /// an SExpr.
-    pub const Lambda = *[3]AST;
-
-    /// e.g. \Array[Bit, 32] { 123 }
-    pub const Lazy = *[2]AST;
-
-    /// Prim is a `#name` primitive token: a slice into source carrying the
-    /// primitive's name. The AST makes no judgement about whether the name
-    /// denotes a real primitive; that is a semantic concern (the compiler
-    /// resolves names to its own Prim enum), so an unknown `#name` parses
-    /// fine and fails only when it is compiled.
-    pub const Prim = []const u8;
+    _,
 };
+
+/// Node is the most compact/efficient form of an AST.
+/// Also see Union for the more ergonomic form.
+/// beg and end will either be indexes into the slice of nodes, or into the buffer.
+/// Node does not own any memory
+pub const Node = packed struct(u72) {
+    /// beg is the first byte offset in the buffer for buf based tags, or the
+    /// index of the first child Node for node based tags.
+    beg: u32,
+    /// end is one past the last byte offset in the buffer for buf based
+    /// tags, or one past the last child Node for node based tags.
+    end: u32,
+    tag: Tag,
+    /// trailing_comma records whether a comma separated literal (Table,
+    /// Tuple, Array, Inputs) had a comma after its last element.
+    trailing_comma: bool,
+    _: u2 = 0, // padding
+
+    /// InitError is returned by init when a Union cannot be turned into a
+    /// Node over the given buffer and node array.
+    pub const InitError = error{
+        /// A slice in the Union does not point into the buffer or the node
+        /// array, or the offsets do not fit in u32.
+        OutOfBounds,
+        /// A Comment, String, or Prim is missing the decoration ("//",
+        /// quotes, "#") its tag implies.
+        MissingDecoration,
+        /// The Union cannot be represented as a Node: CIDs hold raw bytes,
+        /// and Bind, DotPair, Lambda, and Lazy hold their child Nodes by
+        /// value, so no offset can be derived for them.
+        Unrepresentable,
+    };
+
+    /// init builds a Node from a Union. Slices in `x` must already point
+    /// into `buf` (buf based tags) or into `nodes` (node based tags): init
+    /// records their relative position, it does not copy.
+    pub fn init(buf: []const u8, nodes: []const Node, x: Union) InitError!Node {
+        return switch (x) {
+            // buf based
+            .Fail => |s| fromBuf(.Fail, buf, s, "", ""),
+            .Symbol => |s| fromBuf(.Symbol, buf, s, "", ""),
+            .Number => |s| fromBuf(.Number, buf, s, "", ""),
+            .Comment => |s| fromBuf(.Comment, buf, s, "//", "\n"),
+            .String => |s| fromBuf(.String, buf, s, "\"", "\""),
+            .Prim => |s| fromBuf(.Prim, buf, s, "#", ""),
+            .Newline => |n| make(.Newline, 0, n),
+
+            // node based
+            .SExpr => |s| fromNodes(.SExpr, nodes, s),
+            .Tuple => |s| fromNodes(.Tuple, nodes, s),
+            .Array => |s| fromNodes(.Array, nodes, s),
+            .Spore => |s| fromNodes(.Spore, nodes, s.nodes),
+            .Table => |pairs| fromPairNodes(.Table, nodes, pairs),
+            .Inputs => |pairs| fromPairNodes(.Inputs, nodes, pairs),
+
+            else => error.Unrepresentable,
+        };
+    }
+
+    /// asUnion returns a Union from this Node.
+    /// buf must be the buffer passed to the Parser.
+    /// nodes is the additional memory allocated by the parser.
+    pub fn asUnion(self: Node, buf: []const u8, nodes: []const Node) Union {
+        return switch (self.tag) {
+            // An unknown tag has no payload; surface the raw span as Fail.
+            _ => .{ .Fail = buf[self.beg..self.end] },
+            .Fail => .{ .Fail = buf[self.beg..self.end] },
+
+            // buf based
+            .Newline => .{ .Newline = self.end - self.beg },
+            // need to remove the proceeding // and, when present, the
+            // trailing newline.
+            .Comment => blk: {
+                const end = if (self.end > self.beg + 2 and buf[self.end - 1] == '\n')
+                    self.end - 1
+                else
+                    self.end;
+                break :blk .{ .Comment = buf[self.beg + 2 .. end] };
+            },
+            .Number => .{ .Number = buf[self.beg..self.end] },
+            // need to remove leading/trailing "
+            .String => .{ .String = buf[self.beg + 1 .. self.end - 1] },
+            // need to remove leading #
+            .Prim => .{ .Prim = buf[self.beg + 1 .. self.end] },
+            .Symbol => .{ .Symbol = buf[self.beg..self.end] },
+            // need to remove leading @ and decode the hex digits
+            .CID => .{ .CID = cidFromHex(buf[self.beg + 1 .. self.end]) },
+
+            // node based
+            .SExpr => .{ .SExpr = nodes[self.beg..self.end] },
+            .Tuple => .{ .Tuple = nodes[self.beg..self.end] },
+            .Array => .{ .Array = nodes[self.beg..self.end] },
+            .Spore => .{ .Spore = .{ .nodes = nodes[self.beg..self.end] } },
+
+            // node pair based
+            .DotPair => .{ .DotPair = .{ nodes[self.beg], nodes[self.beg + 1] } },
+            // since Row is just a pair, reinterpret nodes from beg..end as []const Row
+            .Table => .{ .Table = pairSlice(Row, nodes[self.beg..self.end]) },
+            // since Input is just a pair, reinterpret nodes from beg..end as []const Input
+            .Inputs => .{ .Inputs = pairSlice(Input, nodes[self.beg..self.end]) },
+            // Bind children are relative to the containing Spore's child
+            // range; prefer Spore.get to decode them.
+            .Bind => .{ .Bind = .{
+                .label = nodes[self.beg],
+                .value = nodes[self.beg + 1],
+            } },
+            .Lambda => .{ .Lambda = .{
+                .input = nodes[self.beg],
+                .out_type = nodes[self.beg + 1],
+                .body = nodes[self.beg + 2],
+            } },
+            .Lazy => .{ .Lazy = .{
+                .out_type = nodes[self.beg],
+                .body = nodes[self.beg + 1],
+            } },
+        };
+    }
+
+    fn make(tag: Tag, beg: u32, end: u32) Node {
+        return .{ .beg = beg, .end = end, .tag = tag, .trailing_comma = false };
+    }
+
+    /// fromBuf locates `before ++ s ++ after` in `buf` at the position of
+    /// `s`, validating that the decoration is really there.
+    fn fromBuf(
+        tag: Tag,
+        buf: []const u8,
+        s: []const u8,
+        comptime before: []const u8,
+        comptime after: []const u8,
+    ) InitError!Node {
+        if (s.len == 0 and before.len == 0 and after.len == 0) {
+            return make(tag, 0, 0);
+        }
+        const base = @intFromPtr(buf.ptr);
+        const addr = @intFromPtr(s.ptr);
+        if (addr < base + before.len) return error.OutOfBounds;
+        const off = addr - base;
+        if (off > buf.len or s.len > buf.len - off) return error.OutOfBounds;
+        const end = off + s.len + after.len;
+        if (end > buf.len) return error.OutOfBounds;
+        const beg = off - before.len;
+        if (!std.mem.eql(u8, buf[beg..off], before)) return error.MissingDecoration;
+        if (!std.mem.eql(u8, buf[off + s.len .. end], after)) return error.MissingDecoration;
+        return make(tag, try castU32(beg), try castU32(end));
+    }
+
+    fn fromNodes(tag: Tag, nodes: []const Node, s: []const Node) InitError!Node {
+        if (s.len == 0) return make(tag, 0, 0);
+        const base = @intFromPtr(nodes.ptr);
+        const addr = @intFromPtr(s.ptr);
+        if (addr < base) return error.OutOfBounds;
+        const offset = addr - base;
+        if (offset % @sizeOf(Node) != 0) return error.OutOfBounds;
+        const beg = offset / @sizeOf(Node);
+        if (beg > nodes.len or s.len > nodes.len - beg) return error.OutOfBounds;
+        return make(tag, try castU32(beg), try castU32(beg + s.len));
+    }
+
+    /// fromPairNodes handles the pair valued composites (Table and Inputs),
+    /// whose elements are [2]Node pairs rather than single Nodes.
+    fn fromPairNodes(tag: Tag, nodes: []const Node, pairs: []const [2]Node) InitError!Node {
+        if (pairs.len == 0) return make(tag, 0, 0);
+        const ptr: [*]const Node = @ptrCast(pairs.ptr);
+        return fromNodes(tag, nodes, ptr[0 .. pairs.len * 2]);
+    }
+
+    fn castU32(x: usize) InitError!u32 {
+        return std.math.cast(u32, x) orelse error.OutOfBounds;
+    }
+
+    fn pairSlice(comptime T: type, child_nodes: []const Node) []const T {
+        const ptr: [*]const T = @ptrCast(child_nodes.ptr);
+        return ptr[0 .. child_nodes.len / 2];
+    }
+};
+
+// Fail is a failure to parse
+pub const Fail = []const u8;
+
+pub const Symbol = []const u8;
+/// String is just the contents of the string excluding ""
+/// "abc"
+pub const String = []const u8;
+/// Number is a run of numerals, including hex characters, . and _.
+pub const Number = []const u8;
+/// Prim points to the name of the primitive, not including the proceeding #
+pub const Prim = []const u8;
+/// Newline is a consequtive run of newlines.
+/// 0 is invalid, and never emitted.
+pub const Newline = u32;
+/// Comment is the text of a comment excluding the proceeding // and trailing newline.
+pub const Comment = []const u8;
+/// CID is a content address literal `@<64 hex digits>`: a raw 256-bit
+/// hash. It is not itself a reference; in a `(Ref T)` position it coerces
+/// to the typed reference (same 256 bits, tagged with T).
+pub const CID = struct {
+    cid: [32]u8,
+};
+
+pub const SExpr = []const Node;
+/// {a, b, c, ... , x, y, z}
+pub const Tuple = []const Node;
+/// [a, b, c, ..., x, y, z]
+pub const Array = []const Node;
+/// Row is two nodes separated by a : contiained in a Table
+/// It is not an proper Node
+pub const Row = [2]Node;
+/// { ak: av, bk : bv, ... yk: yv, zk: zv}
+pub const Table = []const Row;
+
+// Input is two nodes separated by a : contained in an Inputs
+// It is not a proper Node
+pub const Input = [2]Node;
+/// Inputs is the Input block for a Lambda
+/// (a: A, b: B, ... y: Y, z: Z)
+pub const Inputs = []const Input;
+
+/// Lambda is a `\inputs ret body` node holding exactly three child
+/// nodes: the inputs list (an Inputs node), the return type expression,
+/// and the body. It compiles to a spore Proc and does not need to be
+/// wrapped in an SExpr.
+pub const Lambda = struct {
+    /// input is the Inputs node with the lambda's parameters.
+    input: Node,
+    out_type: Node,
+    body: Node,
+};
+
+/// e.g. \Array[Bit, 32] { 123 }
+pub const Lazy = struct {
+    out_type: Node,
+    body: Node,
+};
+
+/// DotPair is two Nodes separated by a `.`: the first is nodes[beg] and the
+/// second is nodes[beg + 1]. Each of the two Nodes is a Symbol, or another
+/// DotPair when the name has more than two segments. In expression position
+/// it names something exported by an imported module (via its first
+/// segments) or follows a chain of symbolically named field accesses on a
+/// value (e.g. `st.field`). An assignment label with an empty first segment
+/// (`.sym`) writes to the body's exported symbols; any other qualified
+/// label is a compile error.
+pub const DotPair = [2]Node;
+
+/// Bind is a pair of Nodes separated by an `=` sign: a Node for the label
+/// and a Node for the value. A Bind is only found inside a Spore, tagged
+/// .Bind; its children are at beg and beg + 1 in the Spore's child range.
+pub const Bind = struct {
+    /// label is a Symbol node for a local, or a DotPair node for a `.sym`
+    /// export.
+    label: Node,
+    value: Node,
+};
+
+/// Spore is a {} delimited section of statements. nodes is the Spore's
+/// child range; get decodes the statements from it.
+pub const Spore = struct {
+    /// nodes is the range of the Spore's child Nodes.
+    nodes: []const Node,
+
+    /// Element is a decoded statement of a Spore: a Bind or a loose
+    /// expression.
+    pub const Element = union(enum) {
+        bind: Bind,
+        loose: Node,
+    };
+
+    /// get returns the element at index i of the Spore's child range. A
+    /// .Bind node's label and value are at beg and beg + 1 in the same
+    /// range; any other Node is a loose expression.
+    pub fn get(self: Spore, i: u32) Element {
+        const node = self.nodes[i];
+        if (node.tag == .Bind) {
+            return .{ .bind = .{
+                .label = self.nodes[node.beg],
+                .value = self.nodes[node.beg + 1],
+            } };
+        }
+        return .{ .loose = node };
+    }
+};
+
+/// Union is an ergonomic view of a syntax tree.
+/// It is created by the Node.asUnion method.
+pub const Union = union(Tag) {
+    // Fields must stay in the same order as Tag.
+    Fail: Fail,
+    Newline: Newline,
+    Comment: Comment,
+    Symbol: Symbol,
+    Prim: Prim,
+    CID: CID,
+    String: String,
+    Number: Number,
+
+    SExpr: SExpr,
+    Tuple: Tuple,
+    Array: Array,
+
+    Table: Table,
+    Inputs: Inputs,
+    DotPair: DotPair,
+    Bind: Bind,
+
+    Lambda: Lambda,
+    Lazy: Lazy,
+    Spore: Spore,
+};
+
+/// cidFromHex decodes the 64 hex digits of a CID literal. The parser has
+/// already validated the digits, so invalid input is unreachable.
+fn cidFromHex(hex: []const u8) CID {
+    var cid: CID = undefined;
+    _ = std.fmt.hexToBytes(&cid.cid, hex) catch unreachable;
+    return cid;
+}

@@ -1,6 +1,6 @@
 const std = @import("std");
 const ast_mod = @import("../ast.zig");
-const Parser = @import("../parser.zig").Parser;
+const astx = @import("astx.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zmyc = @import("zigcelium");
@@ -28,12 +28,9 @@ const isImport = sc.isImport;
 const importPath = sc.importPath;
 const macroDefn = sc.macroDefn;
 const expandMacro = sc.expandMacro;
-const freeAST = sc.freeAST;
 const resolveType = sc.resolveType;
-const classifyLabel = sc.classifyLabel;
 
 const anyTypeFor = codegen.anyTypeFor;
-const compileLambda = codegen.compileLambda;
 
 const spore = @import("../root.zig");
 const Module = spore.Module;
@@ -65,17 +62,12 @@ pub const ImportMap = std.StringHashMap(Module);
 const Phase = enum { collect, compile };
 
 const CompileCtx = struct {
-    _asts: std.ArrayListUnmanaged(ast_mod.AST) = .empty,
-    _slices: std.ArrayListUnmanaged([]ast_mod.AST) = .empty,
+    _asts: std.ArrayListUnmanaged(ast_mod.Node) = .empty,
 
     fn deinit(self: *CompileCtx, allocator: std.mem.Allocator) void {
-        // The ASTs are owned by the parser's arena and are freed by
-        // Parser.deinit; only the compiler-allocated slices are freed here.
+        // The nodes are owned by the Compiler's Builder; only the root list
+        // is freed here.
         self._asts.deinit(allocator);
-        for (self._slices.items) |slice| {
-            allocator.free(slice);
-        }
-        self._slices.deinit(allocator);
     }
 };
 
@@ -86,12 +78,12 @@ const CompileCtx = struct {
 /// directive instead of being silently compiled as a data value or main.
 /// Non-directive expressions are candidates for a script's result or a
 /// module's main.
-fn isDirective(node: ast_mod.AST) bool {
-    const children = switch (node.parsed) {
+fn isDirective(tree: astx.Tree, node: ast_mod.Node) bool {
+    const children = switch (tree.asUnion(node)) {
         .SExpr => |c| c,
         else => return false,
     };
-    const p = resolveHeadPrim(children) orelse return false;
+    const p = resolveHeadPrim(tree, children) orelse return false;
     return switch (p) {
         .import, .main, ._test => true,
         else => false,
@@ -101,50 +93,61 @@ fn isDirective(node: ast_mod.AST) bool {
 /// importChildren returns the child nodes of `value` when it is an import
 /// expression `(#import ...)`, or null otherwise. An import is now the value
 /// of a file-scope assignment (`sym = (#import "path")`).
-fn importChildren(value: ast_mod.AST) ?[]const ast_mod.AST {
-    const children = switch (value.parsed) {
+fn importChildren(tree: astx.Tree, value: ast_mod.Node) ?[]const ast_mod.Node {
+    const children = switch (tree.asUnion(value)) {
         .SExpr => |c| c,
         else => return null,
     };
-    if (!isImport(children)) return null;
+    if (!isImport(tree, children)) return null;
     return children;
 }
 
-/// scriptResultNode returns the AST of a script's result: the last top-level
+/// scriptResultNode returns the Node of a script's result: the last top-level
 /// single expression. Scanning from the end, assignments and directives are
 /// skipped, but trailing comments and whitespace are disallowed. A script with
 /// no result records a diagnostic and returns error.CompileFailed.
-fn scriptResultNode(ast: ast_mod.AST, diags: *Diagnostics) !ast_mod.AST {
-    var last_expr: ?ast_mod.AST = null;
-    var i: usize = ast.parsed.Body.len;
+fn scriptResultNode(tree: astx.Tree, root: ast_mod.Node, diags: *Diagnostics) !ast_mod.Node {
+    const elems = try collectElements(std.heap.page_allocator, tree, root);
+    defer std.heap.page_allocator.free(elems);
+    var i: usize = elems.len;
     while (i > 0) {
         i -= 1;
-        switch (ast.parsed.Body[i]) {
-            .assign => continue,
-            .single => |node| {
-                switch (node.parsed) {
+        switch (elems[i]) {
+            .bind => continue,
+            .loose => |node| {
+                switch (tree.asUnion(node)) {
                     .Newline, .Comment => {
-                        try diags.append("script must end with an expression", node.beg, node.end);
+                        const s = tree.diagSpan(node);
+                        try diags.append("script must end with an expression", s[0], s[1]);
                         return error.CompileFailed;
                     },
                     else => {},
                 }
-                if (isDirective(node.*)) continue;
-                last_expr = node.*;
-                break;
+                if (isDirective(tree, node)) continue;
+                return node;
             },
         }
     }
-    return last_expr orelse {
-        try diags.append("script must end with an expression", 0, 0);
-        return error.CompileFailed;
-    };
+    try diags.append("script must end with an expression", 0, 0);
+    return error.CompileFailed;
+}
+
+/// collectElements copies a Spore's decoded elements into an owned slice, so
+/// callers can index them freely while macro expansion appends to the
+/// Builder (which may reallocate the node array).
+fn collectElements(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.Node) ![]ast_mod.Spore.Element {
+    const body = tree.spore(root);
+    var out: std.ArrayList(ast_mod.Spore.Element) = .empty;
+    errdefer out.deinit(alloc);
+    var it = astx.ElementIterator{ .tree = tree, .spore = body };
+    while (it.next()) |elem| try out.append(alloc, elem);
+    return out.toOwnedSlice(alloc);
 }
 
 pub const Compiler = struct {
     const Self = @This();
     allocator: std.mem.Allocator,
-    parser: Parser,
+    builder: astx.Builder,
     preamble: []const u8,
     /// imports maps raw import paths to the modules already compiled for them.
     /// The map (and its backing storage) is owned by the caller and must
@@ -161,7 +164,7 @@ pub const Compiler = struct {
     pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, imports: ImportMap) Self {
         return .{
             .allocator = allocator,
-            .parser = Parser.init(std.heap.ArenaAllocator.init(allocator)),
+            .builder = astx.Builder.init(allocator),
             .preamble = preamble_text,
             .imports = imports,
             .analyzer = myc.Analyzer.init(allocator),
@@ -169,8 +172,22 @@ pub const Compiler = struct {
     }
 
     pub fn deinit(self: *Self) void {
-        self.parser.deinit();
+        self.builder.deinit();
         self.analyzer.deinit();
+    }
+
+    fn treeView(self: *const Self) astx.Tree {
+        return self.builder.tree();
+    }
+
+    /// parseInto parses `source` into the Builder's unified tree and moves the
+    /// parser's diagnostics into the caller's Diagnostics.
+    fn parseInto(self: *Self, source: []const u8, diags: *Diagnostics) !ast_mod.Node {
+        var list: std.ArrayList(Diagnostic) = .empty;
+        defer list.deinit(self.allocator);
+        const root = try self.builder.addSource(source, &list);
+        for (list.items) |d| try diags.append(d.msg, d.beg, d.end);
+        return root;
     }
 
     // Compile parses the package files and produces a marshallable Module
@@ -246,21 +263,20 @@ pub const Compiler = struct {
         var def_order: std.ArrayList(DefName) = .empty;
         defer def_order.deinit(self.allocator);
 
-        // Parse the preamble once and keep its AST alive in `ctx` for the
-        // whole compile, so preamble macros (whose definitions reference the
-        // preamble's AST nodes directly) stay valid.
+        // Parse the preamble once; its nodes stay in the Builder for the whole
+        // compile, so preamble macros (whose definitions reference the
+        // preamble's nodes directly) stay valid.
         var preamble_diags = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
         defer preamble_diags.deinit();
-        const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
-        try ctx._asts.append(self.allocator, preamble_ast);
-        const preamble_nodes = preamble_ast.parsed.Body;
+        const preamble_root = try self.parseInto(self.preamble, &preamble_diags);
+        try ctx._asts.append(self.allocator, preamble_root);
 
         // macro_index resolves Symbols to compile-time macros. It is seeded
         // from the preamble's `(def X (#macro ...))` declarations, so preamble
         // macros are available globally, then extended by package files. Keys
         // are slices into the embedded preamble or package source, so they are
         // not owned.
-        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_nodes);
+        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_root);
         defer macro_index.deinit();
 
         // zctx caches runtime-derived mycelium type descriptors for this
@@ -269,7 +285,7 @@ pub const Compiler = struct {
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
 
-        // Parse every file first, keeping each file's AST and scope alive
+        // Parse every file first, keeping each file's root and scope alive
         // across both passes. The collect pass gathers def names and resolves
         // import bindings; the compile pass lowers def values. Splitting the
         // passes lets a file reference a type or macro defined in a later file
@@ -282,9 +298,9 @@ pub const Compiler = struct {
 
         for (package) |file| {
             // Parse errors are recovered and collected into `diags`; the
-            // (partial) AST is still compiled so later definitions survive.
-            const ast = try self.parser.parseStr(file.contents, diags);
-            try ctx._asts.append(self.allocator, ast);
+            // (partial) tree is still compiled so later definitions survive.
+            const root = try self.parseInto(file.contents, diags);
+            try ctx._asts.append(self.allocator, root);
 
             // Each file has its own scope holding the aliases dumped into it
             // by its import bindings (e.g. `bits.B8` -> bits module's B8).
@@ -294,11 +310,8 @@ pub const Compiler = struct {
 
         // Pass 1 (collect): gather every def's name/AST and resolve import
         // bindings, so cross-file references resolve regardless of file order.
-        for (ctx._asts.items[1..], 0..) |ast, i| {
-            for (ast.parsed.Body) |elem| switch (elem) {
-                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
-                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
-            };
+        for (ctx._asts.items[1..], 0..) |root, i| {
+            try self.applyPass(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .collect, root);
         }
 
         // Pass 2 (compile): lower each def's value into the module namespace.
@@ -311,11 +324,7 @@ pub const Compiler = struct {
         const order = try self.fileLoweringOrder(ctx._asts.items[1..]);
         defer self.allocator.free(order);
         for (order) |i| {
-            const ast = ctx._asts.items[i + 1];
-            for (ast.parsed.Body) |elem| switch (elem) {
-                .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
-                .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
-            };
+            try self.applyPass(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .compile, ctx._asts.items[i + 1]);
         }
 
         // A top-level local must be read at least once. Uses are collected
@@ -352,6 +361,24 @@ pub const Compiler = struct {
         return module;
     }
 
+    /// applyPass runs the collect or compile half over one file's top-level
+    /// elements.
+    fn applyPass(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, exported: *std.StringHashMapUnmanaged(void), def_order: *std.ArrayList(DefName), test_names: *std.ArrayList([]const u8), phase: Phase, root: ast_mod.Node) !void {
+        const elems = try collectElements(self.allocator, self.treeView(), root);
+        defer self.allocator.free(elems);
+        for (elems) |elem| switch (elem) {
+            .loose => |node| {
+                if (isDirective(self.treeView(), node)) {
+                    try self.applyDirective(io, wo, zctx, diags, scope, ast_index, values_index, builtins, macro_index, test_names, phase, node);
+                }
+            },
+            .bind => |b| {
+                const spans = self.treeView().diagBindSpan(b.label, b.value);
+                self.applyAssign(io, wo, ro, zctx, diags, scope, ast_index, values_index, builtins, macro_index, exported, def_order, phase, b) catch |e| try errors.recordErr(diags, e, spans[0], spans[1]);
+            },
+        };
+    }
+
     /// fileLoweringOrder returns the order package files must have their defs
     /// lowered in: a stable topological order over cross-file calls to lambda
     /// (function) definitions. A call in file i to a lambda defined in file j
@@ -362,20 +389,23 @@ pub const Compiler = struct {
     /// ascending file index, so a package with no cross-file calls keeps its
     /// file order. On a call cycle the remaining files are emitted in
     /// ascending order (their references then fail as undefined, as before).
-    fn fileLoweringOrder(self: *Self, asts: []const ast_mod.AST) ![]usize {
+    fn fileLoweringOrder(self: *Self, roots: []const ast_mod.Node) ![]usize {
         const alloc = self.allocator;
-        const n = asts.len;
+        const n = roots.len;
 
         // owners maps each top-level lambda def to the file that defines it.
         var owners: std.StringHashMapUnmanaged(usize) = .empty;
         defer owners.deinit(alloc);
-        for (asts, 0..) |ast, fi| {
-            for (ast.parsed.Body) |elem| switch (elem) {
-                .assign => |a| {
-                    if (a.value.parsed != .Lambda) continue;
-                    try owners.put(alloc, ast_mod.AST.labelName(a.label), fi);
+        for (roots, 0..) |root, fi| {
+            const tree = self.treeView();
+            const elems = try collectElements(alloc, tree, root);
+            defer alloc.free(elems);
+            for (elems) |elem| switch (elem) {
+                .bind => |b| {
+                    if (b.value.tag != .Lambda) continue;
+                    try owners.put(alloc, tree.labelName(b.label), fi);
                 },
-                .single => {},
+                .loose => {},
             };
         }
 
@@ -388,7 +418,7 @@ pub const Compiler = struct {
         @memset(indeg, 0);
 
         for (0..n) |i| {
-            var heads = try collectHeadCallNames(alloc, asts[i .. i + 1]);
+            var heads = try collectHeadCallNames(alloc, self.treeView(), roots[i .. i + 1]);
             defer heads.deinit(alloc);
             var it = heads.keyIterator();
             while (it.next()) |name| {
@@ -436,9 +466,10 @@ pub const Compiler = struct {
     /// applyDirective runs a single top-level directive. A failed directive is
     /// recorded in `diags` and does not abort the compile, so the rest of the
     /// file still compiles; only fatal errors (OOM) propagate.
-    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) !void {
+    fn applyDirective(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.Node) !void {
+        const spans = self.treeView().diagSpan(node);
         self.runDirective(io, wo, zctx, diags, scope, ast_index, values_index, builtins, macro_index, test_names, phase, node) catch |e| {
-            try errors.recordErr(diags, e, node.beg, node.end);
+            try errors.recordErr(diags, e, spans[0], spans[1]);
         };
     }
 
@@ -448,31 +479,32 @@ pub const Compiler = struct {
     /// and discards it; `.sym` defines an exported symbol; a plain symbol
     /// defines a local (resolvable module-wide, but filtered from the
     /// final namespace). Any other qualified label is an error. A failure
-    /// is recorded in `diags` at the value's range (an Assign carries no
-    /// source range of its own).
-    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, exported: ?*std.StringHashMapUnmanaged(void), def_order: ?*std.ArrayList(DefName), phase: Phase, assign: ast_mod.AST.Assign) !void {
-        if (importChildren(assign.value)) |children| {
+    /// is recorded in `diags` at the value's range.
+    fn applyAssign(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, exported: ?*std.StringHashMapUnmanaged(void), def_order: ?*std.ArrayList(DefName), phase: Phase, b: ast_mod.Bind) !void {
+        const tree = self.treeView();
+        if (importChildren(tree, b.value)) |children| {
             if (phase != .collect) return;
             // Only a plain local symbol can name an import binding.
-            switch (assign.label) {
-                .sym => |sym| try self.applyImport(io, wo, ro, scope, ast_index, sym, children),
+            switch (tree.asUnion(b.label)) {
+                .Symbol => |sym| try self.applyImport(io, wo, ro, scope, ast_index, sym, children),
                 else => return error.ImportNotExportable,
             }
             return;
         }
-        switch (classifyLabel(assign.label)) {
+        switch (tree.labelKind(b.label)) {
             .qualifier_error => return error.ExportQualifier,
             .discard => {
                 // `_` compiles the value for its effects and binds nothing:
                 // it names no module symbol.
                 if (phase != .compile) return;
-                _ = self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, assign.value, ast_index) catch |e| {
-                    try errors.recordErr(diags, e, assign.value.beg, assign.value.end);
+                const spans = tree.diagSpan(b.value);
+                _ = self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, b.value, ast_index) catch |e| {
+                    try errors.recordErr(diags, e, spans[0], spans[1]);
                 };
             },
             .local, .@"export" => {
-                const name = ast_mod.AST.labelName(assign.label);
-                if (classifyLabel(assign.label) == .@"export" and phase == .collect) {
+                const name = tree.labelName(b.label);
+                if (tree.labelKind(b.label) == .@"export" and phase == .collect) {
                     if (exported) |ex| try ex.put(self.allocator, name, {});
                 }
                 switch (phase) {
@@ -481,9 +513,10 @@ pub const Compiler = struct {
                         // this file; the import was collected earlier in
                         // source order.
                         if (scope.hasModule(name)) return error.DuplicateSymbol;
-                        try self.collectDefName(self.allocator, ast_index, macro_index, def_order.?, name, assign.value, assign.beg, assign.end);
+                        const spans = tree.diagBindSpan(b.label, b.value);
+                        try self.collectDefName(self.allocator, ast_index, macro_index, def_order.?, name, b.value, spans[0], spans[1]);
                     },
-                    .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, name, assign.value),
+                    .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, name, b.value),
                 }
             },
         }
@@ -493,31 +526,31 @@ pub const Compiler = struct {
     /// not already name a module in this file or a def in the package, then
     /// the module is fetched and its exported symbols are dumped into the file
     /// scope as `{sym}.{symbol}`.
-    fn applyImport(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, scope: *FileScope, ast_index: *AstIndex, sym: []const u8, children: []const ast_mod.AST) !void {
+    fn applyImport(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, scope: *FileScope, ast_index: *AstIndex, sym: []const u8, children: []const ast_mod.Node) !void {
         // The label is always a regular Symbol by grammar: assignments are
         // only formed when a Symbol is followed by `=`.
         if (scope.hasModule(sym) or ast_index.contains(sym)) return error.DuplicateSymbol;
         _ = wo;
-        const pkgpath = try importPath(children);
+        const pkgpath = try importPath(self.treeView(), children);
         const mod = self.imports.get(pkgpath) orelse return error.ImportNotFound;
         try scope.addModule(sym);
         try self.dumpModule(io, ro, scope, sym, mod);
     }
 
-    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.AST) anyerror!void {
-        switch (node.parsed) {
+    fn runDirective(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), phase: Phase, node: ast_mod.Node) anyerror!void {
+        switch (self.treeView().asUnion(node)) {
             .Newline, .Comment => return,
             .SExpr => |children| {
                 // A directive is a primitive at the head of an SExpr; any
                 // other head is not a directive.
-                const prim = resolveHeadPrim(children) orelse {
+                const prim = resolveHeadPrim(self.treeView(), children) orelse {
                     // A `#name` head that resolves to no primitive names an
                     // unknown primitive: a semantic error, not a directive
                     // error. Any other unrecognized head is not a directive.
                     // The compile pass only lowers defs; these errors were
                     // already reported in the collect pass.
                     if (phase == .compile) return;
-                    if (children.len > 0 and children[0].parsed == .Prim) return error.UnknownPrim;
+                    if (children.len > 0 and children[0].tag == .Prim) return error.UnknownPrim;
                     return error.UnknownDirective;
                 };
                 switch (prim) {
@@ -549,25 +582,31 @@ pub const Compiler = struct {
     // no particular order. Imports are file-scope assignments whose value is
     // `(#import "path")`. The returned strings and slice are owned by `alloc`.
     pub fn scanImports(self: *Self, alloc: std.mem.Allocator, package: FileSlice) ![][]const u8 {
+        _ = self;
         var seen = std.StringHashMap(void).init(alloc);
         defer seen.deinit();
         var out: std.ArrayList([]const u8) = .empty;
         defer out.deinit(alloc);
 
-        for (package) |file| {
-            var diags = Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-            defer diags.deinit();
-            const ast = try self.parser.parseStr(file.contents, &diags);
+        var builder = astx.Builder.init(alloc);
+        defer builder.deinit();
+        var parse_diags: std.ArrayList(Diagnostic) = .empty;
+        defer parse_diags.deinit(alloc);
 
-            for (ast.parsed.Body) |elem| {
+        for (package) |file| {
+            const root = try builder.addSource(file.contents, &parse_diags);
+            const tree = builder.tree();
+            const elems = try collectElements(alloc, tree, root);
+            defer alloc.free(elems);
+            for (elems) |elem| {
                 const value = switch (elem) {
-                    .single => continue,
-                    .assign => |a| a.value,
+                    .loose => continue,
+                    .bind => |b| b.value,
                 };
-                const children = importChildren(value) orelse continue;
+                const children = importChildren(tree, value) orelse continue;
                 // A malformed import is reported by the compile pass; skip it
                 // here so the dependency scan does not fail spuriously.
-                const pkgpath = importPath(children) catch continue;
+                const pkgpath = importPath(tree, children) catch continue;
                 if (seen.contains(pkgpath)) continue;
                 const dup = try alloc.dupe(u8, pkgpath);
                 errdefer alloc.free(dup);
@@ -584,7 +623,7 @@ pub const Compiler = struct {
     }
 
     /// compileScript compiles a single file as a script. Unlike compile, it
-    /// does not build a Module: the file's whole Body compiles into a
+    /// does not build a Module: the file's whole Spore compiles into a
     /// zero-input program and is returned as a `myc.Lazy(MT)` value, where
     /// `MT` is the mycelium (marshaled) type of `T`. `MT` is also the
     /// expected type the body is compiled against, so context-typed literals
@@ -632,18 +671,17 @@ pub const Compiler = struct {
 
         var preamble_diags = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
         defer preamble_diags.deinit();
-        const preamble_ast = try self.parser.parseStr(self.preamble, &preamble_diags);
-        try ctx._asts.append(self.allocator, preamble_ast);
-        const preamble_nodes = preamble_ast.parsed.Body;
+        const preamble_root = try self.parseInto(self.preamble, &preamble_diags);
+        try ctx._asts.append(self.allocator, preamble_root);
 
-        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_nodes);
+        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_root);
         defer macro_index.deinit();
 
         var zctx = zmyc.Ctx.init(self.allocator, wo);
         defer zctx.deinit();
 
-        const ast = try self.parser.parseStr(file.contents, diags);
-        try ctx._asts.append(self.allocator, ast);
+        const root = try self.parseInto(file.contents, diags);
+        try ctx._asts.append(self.allocator, root);
 
         var scope = FileScope.init(self.allocator);
         defer scope.deinit();
@@ -652,38 +690,14 @@ pub const Compiler = struct {
         // are lowered into the values index and file scope, exactly like a
         // module, but ordinary expressions are skipped. A top-level assignment
         // is a def.
-        // Directive-only collect and compile passes: defs and import bindings
-        // are lowered into the values index and file scope, exactly like a
-        // module, but ordinary expressions are skipped. A top-level assignment
-        // is a def.
-        for (ast.parsed.Body) |elem| switch (elem) {
-            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .collect, node.*),
-            .assign => |a| self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .collect, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end),
-        };
-        for (ast.parsed.Body) |elem| switch (elem) {
-            .single => |node| if (isDirective(node.*)) try self.applyDirective(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, .compile, node.*),
-            .assign => |a| {
-                if (ast_mod.AST.isExportLabel(a.label)) {
-                    // An export's value also compiles at runtime as a body
-                    // statement (the script's Body is the program below),
-                    // so its compile-time lowering — kept so other defs'
-                    // values can reference it — reports into a scratch
-                    // sink: a real failure surfaces once, from the runtime
-                    // statement's compile.
-                    var scratch = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
-                    defer scratch.deinit();
-                    self.applyAssign(io, wo, ro, &zctx, &scratch, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch {};
-                } else {
-                    self.applyAssign(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, .compile, a) catch |e| try errors.recordErr(diags, e, a.value.beg, a.value.end);
-                }
-            },
-        };
+        try self.applyPass(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .collect, root);
+        try self.applyScriptCompilePass(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, root);
 
         // A script's locals must each be read at least once; its final
         // expression is the result and counts as their use.
         try self.checkTopLevelLocals(diags, &ast_index, &exported, &def_order, ctx._asts.items[1..]);
 
-        // The script compiles as a Body: its statements evaluate in order and
+        // The script compiles as a Spore: its statements evaluate in order and
         // its value is the last single expression. The passes above lowered
         // the compile-time statements into the scope and indexes, so the
         // runtime program carries the remaining statements: value assignments
@@ -693,26 +707,30 @@ pub const Compiler = struct {
         // type defs are compile-time only (an import is a scope dump; a type
         // constructor expression has no runtime lowering), and Newline/Comment
         // nodes are layout.
-        var prog_body: std.ArrayList(ast_mod.AST.BodyElem) = .empty;
-        defer prog_body.deinit(self.allocator);
-        for (ast.parsed.Body) |elem| switch (elem) {
-            .assign => |a| {
-                if (importChildren(a.value) != null) continue;
-                if (isTypeDef(io, wo, ro, &scope, &ast_index, a.value)) continue;
-                try prog_body.append(self.allocator, elem);
+        const elems = try collectElements(self.allocator, self.treeView(), root);
+        defer self.allocator.free(elems);
+        var prog: std.ArrayList(ast_mod.Node) = .empty;
+        defer prog.deinit(self.allocator);
+        for (elems) |elem| switch (elem) {
+            .bind => |b| {
+                if (importChildren(self.treeView(), b.value) != null) continue;
+                if (isTypeDef(io, wo, ro, &scope, &ast_index, self.treeView(), b.value)) continue;
+                try astx.appendBind(&prog, self.allocator, b.label, b.value);
             },
-            .single => |node| switch (node.parsed) {
+            .loose => |node| switch (self.treeView().asUnion(node)) {
                 .Newline, .Comment => continue,
-                else => try prog_body.append(self.allocator, elem),
+                else => try prog.append(self.allocator, node),
             },
         };
+        const prog_root = try astx.finishList(&self.builder, .Spore, prog.items);
+        const root_spans = self.treeView().diagSpan(root);
 
-        const lazy_av = codegen.compileScriptProgramAt(ro, &zctx, io, wo, self.allocator, diags, prog_body.items, ast.beg, ast.end, &values_index, &builtins, &scope, &macro_index, &ast_index, expected_at, &self.analyzer) catch |e| {
+        const lazy_av = codegen.compileScriptProgramAt(ro, &zctx, io, wo, self.allocator, diags, &self.builder, prog_root, root_spans[0], root_spans[1], &values_index, &builtins, &scope, &macro_index, &ast_index, expected_at, &self.analyzer) catch |e| {
             // A body whose statements all failed to compile (or which holds
             // neither exports usable as a struct value nor a final
             // expression) is the old "no trailing expression" failure.
             if (e == error.EmptyBody and diags.count() == 0) {
-                try diags.append("script must end with an expression", ast.beg, ast.end);
+                try diags.append("script must end with an expression", root_spans[0], root_spans[1]);
                 return error.CompileFailed;
             }
             if (diags.count() > 0) return error.CompileFailed;
@@ -722,180 +740,103 @@ pub const Compiler = struct {
         return lazy_av;
     }
 
+    /// applyScriptCompilePass is applyPass's compile half for scripts: an
+    /// export's value also compiles at runtime as a body statement (the
+    /// script's Spore is the program below), so its compile-time lowering —
+    /// kept so other defs' values can reference it — reports into a scratch
+    /// sink: a real failure surfaces once, from the runtime statement's
+    /// compile.
+    fn applyScriptCompilePass(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, exported: *std.StringHashMapUnmanaged(void), def_order: *std.ArrayList(DefName), test_names: *std.ArrayList([]const u8), root: ast_mod.Node) !void {
+        const elems = try collectElements(self.allocator, self.treeView(), root);
+        defer self.allocator.free(elems);
+        for (elems) |elem| switch (elem) {
+            .loose => |node| {
+                if (isDirective(self.treeView(), node)) {
+                    try self.applyDirective(io, wo, zctx, diags, scope, ast_index, values_index, builtins, macro_index, test_names, .compile, node);
+                }
+            },
+            .bind => |b| {
+                const spans = self.treeView().diagBindSpan(b.label, b.value);
+                if (self.treeView().labelKind(b.label) == .@"export") {
+                    var scratch = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
+                    defer scratch.deinit();
+                    self.applyAssign(io, wo, ro, zctx, &scratch, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch {};
+                } else {
+                    self.applyAssign(io, wo, ro, zctx, diags, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch |e| try errors.recordErr(diags, e, spans[0], spans[1]);
+                }
+            },
+        };
+    }
+
     /// isTypeDef reports whether `value` is a type expression: a def whose
     /// value resolves as a mycelium type is compile-time only. Its AnyType
     /// value was lowered into the values index by the compile pass, and a
     /// type constructor has no runtime lowering, so the runtime program must
     /// not carry the statement.
-    fn isTypeDef(io: std.Io, wo: stores.WO, ro: stores.RO, scope: *const FileScope, ast_index: *const AstIndex, value: ast_mod.AST) bool {
-        return if (resolveType(std.heap.page_allocator, io, wo, ro, scope, ast_index, value)) |_| true else |_| false;
+    fn isTypeDef(io: std.Io, wo: stores.WO, ro: stores.RO, scope: *const FileScope, ast_index: *const AstIndex, tree: astx.Tree, value: ast_mod.Node) bool {
+        return if (resolveType(std.heap.page_allocator, io, wo, ro, scope, ast_index, tree, value)) |_| true else |_| false;
     }
 
-/// DefName is one top-level definition's name and source range, recorded in
-/// the collect pass for the unused-local check.
-const DefName = struct {
-    name: []const u8,
-    beg: u32,
-    end: u32,
-};
-
-/// collectUsedNames returns every name referenced anywhere in the package's
-/// ASTs: each bare Symbol and each QSymbol's qualifier (a qualified symbol
-/// names an import binding through its qualifier; the qualifier's own name
-/// is the reference). Assignment labels are binder positions, not uses, and
-/// are skipped. The map is owned by `alloc`.
-fn collectUsedNames(alloc: std.mem.Allocator, asts: []const ast_mod.AST) !std.StringHashMapUnmanaged(void) {
-    var used: std.StringHashMapUnmanaged(void) = .empty;
-    errdefer used.deinit(alloc);
-
-    const Ctx = struct {
-        used: *std.StringHashMapUnmanaged(void),
-        alloc: std.mem.Allocator,
-
-        fn mark(c: *const @This(), name: []const u8) !void {
-            if (name.len == 0) return;
-            if (std.mem.eql(u8, name, "_")) return;
-            try c.used.put(c.alloc, name, {});
-        }
-
-        fn walk(c: *@This(), node: ast_mod.AST) anyerror!void {
-            switch (node.parsed) {
-                .Symbol => |s| try c.mark(s),
-                .QSymbol => |parts| try c.mark(parts[0]),
-                .SExpr => |children| for (children) |ch| try c.walk(ch),
-                .Tuple => |children| for (children) |ch| try c.walk(ch),
-                .Array => |children| for (children) |ch| try c.walk(ch),
-                .Table => |table| for (table.rows) |pair| {
-                    try c.walk(pair.left);
-                    try c.walk(pair.right);
-                },
-                .Inputs => |rows| for (rows) |pair| {
-                    try c.walk(pair.left);
-                    try c.walk(pair.right);
-                },
-                .Lambda => |children| for (children) |ch| try c.walk(ch),
-                .Lazy => |children| for (children) |ch| try c.walk(ch),
-                .Body => |elems| for (elems) |elem| switch (elem) {
-                    // Assignment labels are definitions, not uses; the
-                    // label's value and later statements are walked.
-                    .assign => |a| try c.walk(a.value),
-                    .single => |expr| try c.walk(expr.*),
-                },
-                else => {},
-            }
-        }
+    /// DefName is one top-level definition's name and source range, recorded in
+    /// the collect pass for the unused-local check.
+    const DefName = struct {
+        name: []const u8,
+        beg: u32,
+        end: u32,
     };
-    var ctx = Ctx{ .used = &used, .alloc = alloc };
-    for (asts) |ast| try ctx.walk(ast);
-    return used;
-}
 
-/// collectHeadCallNames returns the bare symbol names appearing as the head
-/// (callee) of an application anywhere in `asts`. Unlike collectUsedNames it
-/// ignores argument and parameter symbols, so a local binding that shares a
-/// name with a top-level function is not mistaken for a call to it. This is
-/// what fileLoweringOrder uses to order files that call a function defined in
-/// a later file of the same package.
-fn collectHeadCallNames(alloc: std.mem.Allocator, asts: []const ast_mod.AST) !std.StringHashMapUnmanaged(void) {
-    var heads: std.StringHashMapUnmanaged(void) = .empty;
-    errdefer heads.deinit(alloc);
-
-    const Ctx = struct {
-        heads: *std.StringHashMapUnmanaged(void),
-        alloc: std.mem.Allocator,
-
-        fn mark(c: *const @This(), name: []const u8) !void {
-            if (name.len == 0) return;
-            if (std.mem.eql(u8, name, "_")) return;
-            try c.heads.put(c.alloc, name, {});
+    /// checkTopLevelLocals diagnoses every non-exported top-level definition
+    /// that no reference names: a module body's locals must each be used at
+    /// least once (exports are exempt). `def_order` carries each definition's
+    /// name and range from the collect pass; `roots` are the package's files.
+    fn checkTopLevelLocals(self: *Self, diags: *Diagnostics, ast_index: *const AstIndex, exported: *const std.StringHashMapUnmanaged(void), def_order: *const std.ArrayList(DefName), roots: []const ast_mod.Node) !void {
+        _ = ast_index;
+        var used = try collectUsedNames(self.allocator, self.treeView(), roots);
+        defer used.deinit(self.allocator);
+        for (def_order.items) |d| {
+            if (exported.contains(d.name)) continue;
+            if (std.mem.startsWith(u8, d.name, "test/")) continue;
+            if (used.contains(d.name)) continue;
+            const msg = try std.fmt.allocPrint(self.allocator, "local variable '{s}' is never used", .{d.name});
+            defer self.allocator.free(msg);
+            try diags.append(msg, d.beg, d.end);
         }
-
-        fn walk(c: *@This(), node: ast_mod.AST) anyerror!void {
-            switch (node.parsed) {
-                .SExpr => |children| {
-                    if (children.len > 0 and children[0].parsed == .Symbol) {
-                        try c.mark(children[0].parsed.Symbol);
-                    }
-                    for (children) |ch| try c.walk(ch);
-                },
-                .Tuple => |children| for (children) |ch| try c.walk(ch),
-                .Array => |children| for (children) |ch| try c.walk(ch),
-                .Table => |table| for (table.rows) |pair| {
-                    try c.walk(pair.left);
-                    try c.walk(pair.right);
-                },
-                .Inputs => |rows| for (rows) |pair| {
-                    try c.walk(pair.left);
-                    try c.walk(pair.right);
-                },
-                .Lambda => |children| for (children) |ch| try c.walk(ch),
-                .Lazy => |children| for (children) |ch| try c.walk(ch),
-                .Body => |elems| for (elems) |elem| switch (elem) {
-                    .assign => |a| try c.walk(a.value),
-                    .single => |expr| try c.walk(expr.*),
-                },
-                else => {},
-            }
-        }
-    };
-    var ctx = Ctx{ .heads = &heads, .alloc = alloc };
-    for (asts) |ast| try ctx.walk(ast);
-    return heads;
-}
-
-/// checkTopLevelLocals diagnoses every non-exported top-level definition
-/// that no reference names: a module body's locals must each be used at
-/// least once (exports are exempt). `def_order` carries each definition's
-/// name and range from the collect pass; `asts` are the package's files.
-fn checkTopLevelLocals(self: *Self, diags: *Diagnostics, ast_index: *const AstIndex, exported: *const std.StringHashMapUnmanaged(void), def_order: *const std.ArrayList(DefName), asts: []const ast_mod.AST) !void {
-    _ = ast_index;
-    var used = try collectUsedNames(self.allocator, asts);
-    defer used.deinit(self.allocator);
-    for (def_order.items) |d| {
-        if (exported.contains(d.name)) continue;
-        if (std.mem.startsWith(u8, d.name, "test/")) continue;
-        if (used.contains(d.name)) continue;
-        const msg = try std.fmt.allocPrint(self.allocator, "local variable '{s}' is never used", .{d.name});
-        defer self.allocator.free(msg);
-        try diags.append(msg, d.beg, d.end);
     }
-}
 
-/// collectPreambleMacros records every `X = (#macro ...)` assignment of
-/// the preamble as X -> define, so preamble macros (e.g. the `Maybe` type
-/// constructor) are available globally before any package file is
-/// compiled. `body` is the preamble's top-level Body. The returned
-/// definitions reference the preamble AST directly, so the preamble AST
-/// must outlive the returned table. The map's keys are slices into the
-/// embedded preamble and are not owned.
-fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AST.Body) !MacroIndex {
-    _ = self;
-    var table: MacroIndex = .init(alloc);
+    /// collectPreambleMacros records every `X = (#macro ...)` assignment of
+    /// the preamble as X -> define, so preamble macros (e.g. the `Maybe` type
+    /// constructor) are available globally before any package file is
+    /// compiled. The returned definitions reference the preamble's nodes
+    /// directly, and the Builder keeps them alive.
+    fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, root: ast_mod.Node) !MacroIndex {
+        var table: MacroIndex = .init(alloc);
 
-    for (body) |elem| {
-        const assign = switch (elem) {
-            .assign => |a| a,
-            .single => continue,
-        };
-        // Only `(#macro ...)` values are macro definitions.
-        const is_macro = switch (assign.value.parsed) {
-            .SExpr => |c| c.len > 0 and switch (c[0].parsed) {
-                .Prim => |p| primFromName(p) == .macro,
+        const tree = self.treeView();
+        const elems = try collectElements(alloc, tree, root);
+        defer alloc.free(elems);
+        for (elems) |elem| {
+            const b = switch (elem) {
+                .bind => |b| b,
+                .loose => continue,
+            };
+            // Only `(#macro ...)` values are macro definitions.
+            const is_macro = switch (tree.asUnion(b.value)) {
+                .SExpr => |c| c.len > 0 and switch (c[0].asUnion(tree.buf, tree.nodes)) {
+                    .Prim => |p| primFromName(p) == .macro,
+                    else => false,
+                },
                 else => false,
-            },
-            else => false,
-        };
-        if (!is_macro) continue;
-        try table.put(ast_mod.AST.labelName(assign.label), try macroDefn(assign.value));
+            };
+            if (!is_macro) continue;
+            try table.put(tree.labelName(b.label), try macroDefn(tree, b.value));
+        }
+        return table;
     }
-    return table;
-}
 
     /// collectDefName gathers one definition (from a top-level assignment)
     /// in the collect pass. The definition's name and range are recorded in
     /// `def_order` for the unused-local check.
-    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, def_order: *std.ArrayList(DefName), name: []const u8, value: ast_mod.AST, beg: u32, end: u32) anyerror!void {
-        _ = self;
+    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, def_order: *std.ArrayList(DefName), name: []const u8, value: ast_mod.Node, beg: u32, end: u32) anyerror!void {
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
@@ -905,15 +846,16 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
         // A value whose SExpr head resolves to `#macro` defines a compile-time
         // macro: it is validated, stored in the macro table, and dropped from
         // the runtime namespace (a macro has no runtime representation).
-        const is_macro = switch (value.parsed) {
+        const tree = self.treeView();
+        const is_macro = switch (tree.asUnion(value)) {
             .SExpr => |c| blk: {
-                const p = resolveHeadPrim(c) orelse break :blk false;
+                const p = resolveHeadPrim(tree, c) orelse break :blk false;
                 break :blk p == .macro;
             },
             else => false,
         };
         if (is_macro) {
-            const md = try macroDefn(value);
+            const md = try macroDefn(tree, value);
             try macro_index.put(name, md);
             return;
         }
@@ -921,19 +863,20 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
 
     /// compileDefName lowers one definition (from a top-level assignment) into
     /// the module namespace.
-    fn compileDefName(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, scope: *const FileScope, name: []const u8, value: ast_mod.AST) anyerror!void {
+    fn compileDefName(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *const ValueIndex, macro_index: *MacroIndex, scope: *const FileScope, name: []const u8, value: ast_mod.Node) anyerror!void {
         // A macro has no runtime representation; it was collected in the
         // first pass and is skipped here.
-        const is_macro = switch (value.parsed) {
+        const tree = self.treeView();
+        const is_macro = switch (tree.asUnion(value)) {
             .SExpr => |c| blk: {
-                const p = resolveHeadPrim(c) orelse break :blk false;
+                const p = resolveHeadPrim(tree, c) orelse break :blk false;
                 break :blk p == .macro;
             },
             else => false,
         };
         if (is_macro) return;
 
-        const any_val = if (resolveType(std.heap.page_allocator, io, wo, self.ro, scope, ast_index, value)) |ty| blk: {
+        const any_val = if (resolveType(std.heap.page_allocator, io, wo, self.ro, scope, ast_index, tree, value)) |ty| blk: {
             // A type alias: export the symbol as a value whose dynamic type is an
             // AnyType wrapping the resolved descriptor, so a package that imports
             // this one can reference `{pkg}.{name}` in a type position (see
@@ -944,6 +887,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
         } else |_| try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, value, ast_index);
         try values_index.put(alloc, name, any_val);
     }
+
     /// addTest registers a `(test ...)` directive. The directive takes exactly
     /// two arguments: a compile-time String description and a test body that
     /// evaluates to a Proc (its precise Proc[testing.T, Unit] shape is
@@ -951,7 +895,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     /// into the module namespace under the prefixed name `test/<description>`.
     /// The name is tracked in `test_names` so the (owned) key can be freed once
     /// the namespace is marshalled.
-    fn addTest(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, test_names: *std.ArrayList([]const u8), nodes: []const ast_mod.AST) anyerror!void {
+    fn addTest(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, test_names: *std.ArrayList([]const u8), nodes: []const ast_mod.Node) anyerror!void {
         if (nodes.len != 3) return error.TestArity;
 
         // The description must resolve to a compile-time String.
@@ -978,7 +922,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     /// resolveConstString evaluates an expression node to a compile-time String,
     /// returning its (owned) bytes, or null when the expression is not resolvable
     /// to a String at compile time.
-    fn resolveConstString(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, node: ast_mod.AST) anyerror!?[]const u8 {
+    fn resolveConstString(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, asts: *const AstIndex, node: ast_mod.Node) anyerror!?[]const u8 {
         const value = self.toAnyValue(zctx, io, wo, diags, values, builtins, macro_index, scope, node, asts) catch return null;
         return zmyc.unwrapAnyValue([]const u8, io, self.allocator, self.ro, value) catch null;
     }
@@ -987,18 +931,19 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     /// value and returns it. A lambda becomes a Proc; any other value is stored
     /// as-is (spore.run rejects a non-Proc entrypoint at run time). A malformed
     /// expression is recorded in `diags` and reported as error.CompileFailed.
-    fn compileEntryExpr(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, expr: ast_mod.AST, ast_index: *const AstIndex) anyerror!myc.AnyValue {
+    fn compileEntryExpr(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, expr: ast_mod.Node, ast_index: *const AstIndex) anyerror!myc.AnyValue {
+        const spans = self.treeView().diagSpan(expr);
         return self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index) catch |e| {
             if (diags.count() > 0) return error.CompileFailed;
-            try errors.recordErr(diags, e, expr.beg, expr.end);
+            try errors.recordErr(diags, e, spans[0], spans[1]);
             return error.CompileFailed;
         };
     }
 
     /// resolveScriptMain compiles a script's last top-level expression as its
     /// entry value.
-    fn resolveScriptMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, ast_index: *const AstIndex, ast: ast_mod.AST) anyerror!?myc.AnyValue {
-        const expr = try scriptResultNode(ast, diags);
+    fn resolveScriptMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, ast_index: *const AstIndex, root: ast_mod.Node) anyerror!?myc.AnyValue {
+        const expr = try scriptResultNode(self.treeView(), root, diags);
         return try self.compileEntryExpr(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index);
     }
 
@@ -1006,24 +951,28 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     /// and compiles it as the module's entry value. An unassigned expression is
     /// a top-level single expression that is not a directive. A module with more
     /// than one records error.AmbiguousMain, since the compiler cannot tell
-    /// which one is main. `asts` and `scopes` are the package files (parallel
+    /// which one is main. `roots` and `scopes` are the package files (parallel
     /// arrays); the expression is compiled against its own file's scope.
-    fn resolveModuleMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, asts: []const ast_mod.AST, scopes: []const FileScope, ast_index: *const AstIndex) anyerror!?myc.AnyValue {
-        var found: ?ast_mod.AST = null;
+    fn resolveModuleMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, roots: []const ast_mod.Node, scopes: []const FileScope, ast_index: *const AstIndex) anyerror!?myc.AnyValue {
+        var found: ?ast_mod.Node = null;
         var found_file: usize = 0;
-        for (asts, 0..) |ast, i| {
-            for (ast.parsed.Body) |elem| {
+        for (roots, 0..) |root, i| {
+            const tree = self.treeView();
+            const elems = try collectElements(self.allocator, tree, root);
+            defer self.allocator.free(elems);
+            for (elems) |elem| {
                 const node = switch (elem) {
-                    .assign => continue,
-                    .single => |n| n.*,
+                    .bind => continue,
+                    .loose => |n| n,
                 };
-                switch (node.parsed) {
+                switch (tree.asUnion(node)) {
                     .Newline, .Comment => continue,
                     else => {},
                 }
-                if (isDirective(node)) continue;
+                if (isDirective(tree, node)) continue;
                 if (found != null) {
-                    try errors.recordErr(diags, error.AmbiguousMain, node.beg, node.end);
+                    const spans = tree.diagSpan(node);
+                    try errors.recordErr(diags, error.AmbiguousMain, spans[0], spans[1]);
                     return error.CompileFailed;
                 }
                 found = node;
@@ -1060,27 +1009,28 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     // defined value, or a builtin); a Lambda compiles to a Proc (a top-level
     // lambda has no enclosing scope, so it never captures); any other node is
     // treated as a structural literal.
-    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.AST, asts: *const AstIndex) anyerror!myc.AnyValue {
+    fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex) anyerror!myc.AnyValue {
+        const tree = self.treeView();
         // A bare or qualified symbol is a reference: an imported alias, a
         // locally defined value, or a builtin. `_` is never readable, and a
         // `.sym` read (an export-namespace read) has no valid form: exports
         // are reachable as plain names.
-        if (node.parsed == .Symbol or node.parsed == .QSymbol) {
-            if (node.parsed == .Symbol and std.mem.eql(u8, node.parsed.Symbol, "_")) {
+        if (node.tag == .Symbol or node.tag == .DotPair) {
+            if (node.tag == .Symbol and std.mem.eql(u8, tree.asUnion(node).Symbol, "_")) {
                 return error.ReadUnderscore;
             }
-            if (node.parsed == .QSymbol and ast_mod.AST.isExportDotPair(node.parsed.QSymbol)) {
+            if (node.tag == .DotPair and tree.isExportDotPair(tree.asUnion(node).DotPair)) {
                 return error.ReadExport;
             }
-            var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
-            const s = node.symbolName(&buf) orelse return error.UndefinedSymbol;
+            var buf: [astx.symbol_name_buf_len]u8 = undefined;
+            const s = tree.symbolName(node, &buf) orelse return error.UndefinedSymbol;
             if (scope.get(s)) |v| return v;
             if (values_index.get(s)) |v| return v;
             if (builtins.get(s)) |v| return v;
             diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
             return error.UndefinedSymbol;
         }
-        return switch (node.parsed) {
+        return switch (tree.asUnion(node)) {
             .Symbol => |s| blk: {
                 if (scope.get(s)) |v| break :blk v;
                 if (values_index.get(s)) |v| break :blk v;
@@ -1088,29 +1038,28 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                 diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
                 return error.UndefinedSymbol;
             },
-            .Lambda => |lambda| try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, lambda, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer),
+            .Lambda => try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`
                 // resolves the macro at compile time and drops it from output.
-                if (node.parsed == .SExpr) {
-                    if (try expandMacro(self.allocator, macro_index, node)) |expanded| {
-                        defer freeAST(self.allocator, expanded);
+                if (node.tag == .SExpr) {
+                    if (try expandMacro(&self.builder, macro_index, node)) |expanded| {
                         break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expanded, asts);
                     }
                     // A `(T v)` value materializes the constant `v` carrying T's
                     // descriptor, so an assignment like `(B256 @...)` exports a
                     // properly typed constant (usable in task tables).
-                    const c = node.parsed.SExpr;
+                    const c = tree.asUnion(node).SExpr;
                     if (c.len == 2) {
                         // A bare `#Product`/`#Sum` head is a zero-argument
                         // type constructor, not a type application.
-                        const bare_ctor = c[0].parsed == .Prim and switch (primFromName(c[0].parsed.Prim) orelse .apply) {
+                        const bare_ctor = c[0].tag == .Prim and switch (primFromName(tree.asUnion(c[0]).Prim) orelse .apply) {
                             .Product, .Sum => true,
                             else => false,
                         };
                         if (!bare_ctor) {
-                            const ty = resolveType(std.heap.page_allocator, io, wo, self.ro, scope, asts, c[0]) catch |e| switch (e) {
+                            const ty = resolveType(std.heap.page_allocator, io, wo, self.ro, scope, asts, tree, c[0]) catch |e| switch (e) {
                                 error.InvalidTypeExpr => null,
                                 else => return e,
                             };
@@ -1129,8 +1078,8 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     // (a B256 hash: the 256 bits are the cid's bytes), an Array of Strings (a
     // List[String]), and a Number (packed into a bit-string type at its
     // width).
-    fn typedConst(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ty: myc.DynType, v_node: ast_mod.AST) anyerror!myc.AnyValue {
-        switch (v_node.parsed) {
+    fn typedConst(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ty: myc.DynType, v_node: ast_mod.Node) anyerror!myc.AnyValue {
+        switch (self.treeView().asUnion(v_node)) {
             .String => {
                 // The natural String value's descriptor is the string type;
                 // the annotation is already carried by the value itself.
@@ -1187,7 +1136,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     /// {ref, len} over the packed blob, tagged with the list's descriptor.
     /// `stride` and the field offsets are in BITS; the encoded buffers are
     /// byte-sized allocations holding the value's low bits.
-    fn typedConstList(self: *Self, io: std.Io, wo: stores.WO, elem_at: myc.AnyType, items: []const ast_mod.AST) anyerror!myc.AnyValue {
+    fn typedConstList(self: *Self, io: std.Io, wo: stores.WO, elem_at: myc.AnyType, items: []const ast_mod.Node) anyerror!myc.AnyValue {
         if (items.len == 0 or items.len > std.math.maxInt(u32)) return error.UnsupportedConst;
         var elem_ty = myc.ManagedType.init(io, self.allocator, self.ro, elem_at) catch return error.UnsupportedConst;
         defer elem_ty.deinit();
@@ -1228,7 +1177,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     /// buffer holds exactly the value's bit count, rounded up to bytes). A
     /// string literal encodes a string-typed element (a list of bytes); a
     /// tuple encodes a product element field-by-field.
-    fn constElemBits(self: *Self, io: std.Io, wo: stores.WO, elem_ty: myc.DynType, item: ast_mod.AST) anyerror![]u8 {
+    fn constElemBits(self: *Self, io: std.Io, wo: stores.WO, elem_ty: myc.DynType, item: ast_mod.Node) anyerror![]u8 {
         const page = std.heap.page_allocator;
         switch (elem_ty) {
             .list => |l| {
@@ -1243,8 +1192,8 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                     else => false,
                 };
                 if (!is_bytes) return error.UnsupportedConst;
-                if (item.parsed != .String) return error.UnsupportedConst;
-                const s = try myc.String.init(io, wo, item.parsed.String);
+                if (item.tag != .String) return error.UnsupportedConst;
+                const s = try myc.String.init(io, wo, self.treeView().asUnion(item).String);
                 const out = try page.alloc(u8, (myc.LIST_BITS + 7) / 8);
                 errdefer page.free(out);
                 @memcpy(out, std.mem.asBytes(&s)[0..out.len]);
@@ -1254,7 +1203,7 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
                 // A product element: the item must be a tuple with one
                 // literal per field; the fields concatenate in declaration
                 // order at their declared bit widths.
-                const kids = switch (item.parsed) {
+                const kids = switch (self.treeView().asUnion(item)) {
                     .Tuple => |k| k,
                     else => return error.UnsupportedConst,
                 };
@@ -1292,61 +1241,197 @@ fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, body: ast_mod.AS
     // encodeLiteral structurally encodes an expression node as a mycelium
     // value: atoms become strings, and SExpr/Array.Tuple become lists. An
     // explicit error set is needed because encodeList is mutually recursive.
-    fn encodeLiteral(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, node: ast_mod.AST) anyerror!myc.AnyValue {
-        return switch (node.parsed) {
-            .String => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
-            .Number => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
-            .Symbol => |s| zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+    fn encodeLiteral(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, node: ast_mod.Node) anyerror!myc.AnyValue {
+        switch (self.treeView().asUnion(node)) {
+            .String => |s| return zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .Number => |s| return zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .Symbol => |s| return zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             // A qualified symbol encodes as its joined `qual.sym` name.
-            .QSymbol => blk: {
-                var buf: [ast_mod.AST.symbol_name_buf_len]u8 = undefined;
-                const s = node.symbolName(&buf) orelse return error.UnsupportedExpr;
-                break :blk zmyc.makeAnyValueCtx(zctx, []const u8, io, s);
+            .DotPair => {
+                var buf: [astx.symbol_name_buf_len]u8 = undefined;
+                const s = self.treeView().symbolName(node, &buf) orelse return error.UnsupportedExpr;
+                return zmyc.makeAnyValueCtx(zctx, []const u8, io, s);
             },
             // A `#prim` token encodes as its name, like a symbol atom.
-            .Prim => |p| zmyc.makeAnyValueCtx(zctx, []const u8, io, p),
-            .SExpr => |children| try self.encodeList(zctx, io, wo, children),
-            .Array => |children| try self.encodeList(zctx, io, wo, children),
-            .Tuple => |children| try self.encodeList(zctx, io, wo, children),
+            .Prim => |p| return zmyc.makeAnyValueCtx(zctx, []const u8, io, p),
+            .SExpr => |children| return self.encodeList(zctx, io, wo, children),
+            .Array => |children| return self.encodeList(zctx, io, wo, children),
+            .Tuple => |children| return self.encodeList(zctx, io, wo, children),
             // A Table appears inside type expressions (e.g. `(Struct {x: B8})`);
             // as a value it has no runtime meaning, so it is encoded flat: the
             // pairs' keys and values as one list.
-            .Table => |table| blk: {
+            .Table => |table| {
                 var items: std.ArrayList(myc.AnyValue) = .empty;
                 defer items.deinit(self.allocator);
-                for (table.rows) |pair| {
-                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.left));
-                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair.right));
+                for (table) |pair| {
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair[0]));
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair[1]));
                 }
-                break :blk zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
+                return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
             },
-            // A Body encodes flat like a Table: each statement's value in
+            // A Spore encodes flat like a Table: each statement's value in
             // order (macro templates arrive here as bodies).
-            .Body => |elems| blk: {
+            .Spore => |body| {
                 var items: std.ArrayList(myc.AnyValue) = .empty;
                 defer items.deinit(self.allocator);
-                for (elems) |elem| switch (elem) {
-                    .assign => |a| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, a.value)),
-                    .single => |expr| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, expr.*)),
+                var it = astx.ElementIterator{ .tree = self.treeView(), .spore = body };
+                while (it.next()) |elem| switch (elem) {
+                    .bind => |b| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, b.value)),
+                    .loose => |expr| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, expr)),
                 };
-                break :blk zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
+                return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
             },
-            .Comment, .Newline => zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
-            .CID => |cid| blk: {
+            .Comment, .Newline => return zmyc.makeAnyValueCtx(zctx, []const u8, io, ""),
+            .CID => |cid| {
                 const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
-                break :blk zmyc.makeAnyValueCtx(zctx, myc.Ref(myc.Opaque), io, myc.Ref(myc.Opaque){ .cid = c });
+                return zmyc.makeAnyValueCtx(zctx, myc.Ref(myc.Opaque), io, myc.Ref(myc.Opaque){ .cid = c });
             },
-            else => error.UnsupportedExpr,
-        };
+            else => return error.UnsupportedExpr,
+        }
     }
 
-    fn encodeList(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, nodes: []const ast_mod.AST) anyerror!myc.AnyValue {
+    fn encodeList(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, nodes: []const ast_mod.Node) anyerror!myc.AnyValue {
         var items: std.ArrayList(myc.AnyValue) = .empty;
         defer items.deinit(self.allocator);
         for (nodes) |n| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, n));
         return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
     }
 };
+
+/// collectUsedNames returns every name referenced anywhere in the package's
+/// trees: each bare Symbol and each DotPair's qualifier (a qualified symbol
+/// names an import binding through its qualifier; the qualifier's own name
+/// is the reference). Assignment labels are binder positions, not uses, and
+/// are skipped. The map is owned by `alloc`.
+fn collectUsedNames(alloc: std.mem.Allocator, tree: astx.Tree, roots: []const ast_mod.Node) !std.StringHashMapUnmanaged(void) {
+    var used: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer used.deinit(alloc);
+
+    const Ctx = struct {
+        tree: astx.Tree,
+        used: *std.StringHashMapUnmanaged(void),
+        alloc: std.mem.Allocator,
+
+        fn mark(c: *const @This(), name: []const u8) !void {
+            if (name.len == 0) return;
+            if (std.mem.eql(u8, name, "_")) return;
+            try c.used.put(c.alloc, name, {});
+        }
+
+        fn walk(c: *@This(), node: ast_mod.Node) anyerror!void {
+            switch (c.tree.asUnion(node)) {
+                .Symbol => |s| try c.mark(s),
+                .DotPair => |pair| try c.mark(firstSegment(c.tree, pair)),
+                .SExpr => |children| for (children) |ch| try c.walk(ch),
+                .Tuple => |children| for (children) |ch| try c.walk(ch),
+                .Array => |children| for (children) |ch| try c.walk(ch),
+                .Table => |rows| for (rows) |pair| {
+                    try c.walk(pair[0]);
+                    try c.walk(pair[1]);
+                },
+                .Inputs => |rows| for (rows) |pair| {
+                    try c.walk(pair[0]);
+                    try c.walk(pair[1]);
+                },
+                .Lambda => |lambda| {
+                    try c.walk(lambda.input);
+                    try c.walk(lambda.out_type);
+                    try c.walk(lambda.body);
+                },
+                .Lazy => |lazy| {
+                    try c.walk(lazy.out_type);
+                    try c.walk(lazy.body);
+                },
+                .Spore => |body| {
+                    var it = astx.ElementIterator{ .tree = c.tree, .spore = body };
+                    while (it.next()) |elem| switch (elem) {
+                        // Assignment labels are definitions, not uses; the
+                        // label's value and later statements are walked.
+                        .bind => |b| try c.walk(b.value),
+                        .loose => |expr| try c.walk(expr),
+                    };
+                },
+                else => {},
+            }
+        }
+    };
+    var ctx = Ctx{ .tree = tree, .used = &used, .alloc = alloc };
+    for (roots) |root| try ctx.walk(root);
+    return used;
+}
+
+/// firstSegment returns the leftmost Symbol of a DotPair.
+fn firstSegment(tree: astx.Tree, pair: ast_mod.DotPair) []const u8 {
+    return switch (pair[0].asUnion(tree.buf, tree.nodes)) {
+        .Symbol => |s| s,
+        .DotPair => |inner| firstSegment(tree, inner),
+        else => "",
+    };
+}
+
+/// collectHeadCallNames returns the bare symbol names appearing as the head
+/// (callee) of an application anywhere in `roots`. Unlike collectUsedNames it
+/// ignores argument and parameter symbols, so a local binding that shares a
+/// name with a top-level function is not mistaken for a call to it. This is
+/// what fileLoweringOrder uses to order files that call a function defined in
+/// a later file of the same package.
+fn collectHeadCallNames(alloc: std.mem.Allocator, tree: astx.Tree, roots: []const ast_mod.Node) !std.StringHashMapUnmanaged(void) {
+    var heads: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer heads.deinit(alloc);
+
+    const Ctx = struct {
+        tree: astx.Tree,
+        heads: *std.StringHashMapUnmanaged(void),
+        alloc: std.mem.Allocator,
+
+        fn mark(c: *const @This(), name: []const u8) !void {
+            if (name.len == 0) return;
+            if (std.mem.eql(u8, name, "_")) return;
+            try c.heads.put(c.alloc, name, {});
+        }
+
+        fn walk(c: *@This(), node: ast_mod.Node) anyerror!void {
+            switch (c.tree.asUnion(node)) {
+                .SExpr => |children| {
+                    if (children.len > 0 and children[0].tag == .Symbol) {
+                        try c.mark(c.tree.asUnion(children[0]).Symbol);
+                    }
+                    for (children) |ch| try c.walk(ch);
+                },
+                .Tuple => |children| for (children) |ch| try c.walk(ch),
+                .Array => |children| for (children) |ch| try c.walk(ch),
+                .Table => |rows| for (rows) |pair| {
+                    try c.walk(pair[0]);
+                    try c.walk(pair[1]);
+                },
+                .Inputs => |rows| for (rows) |pair| {
+                    try c.walk(pair[0]);
+                    try c.walk(pair[1]);
+                },
+                .Lambda => |lambda| {
+                    try c.walk(lambda.input);
+                    try c.walk(lambda.out_type);
+                    try c.walk(lambda.body);
+                },
+                .Lazy => |lazy| {
+                    try c.walk(lazy.out_type);
+                    try c.walk(lazy.body);
+                },
+                .Spore => |body| {
+                    var it = astx.ElementIterator{ .tree = c.tree, .spore = body };
+                    while (it.next()) |elem| switch (elem) {
+                        .bind => |b| try c.walk(b.value),
+                        .loose => |expr| try c.walk(expr),
+                    };
+                },
+                else => {},
+            }
+        }
+    };
+    var ctx = Ctx{ .tree = tree, .heads = &heads, .alloc = alloc };
+    for (roots) |root| try ctx.walk(root);
+    return heads;
+}
 
 const Pair = struct {
     name: []const u8,
@@ -1357,10 +1442,6 @@ fn lessThanPair(_: void, a: Pair, b: Pair) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
 
-// buildNS marshals the compiled symbols into a marshallable NS, sorted by
-// key. Each symbol key is posted to `wo`; values are already mycelium values.
-// The resolved main, if any, is stored under the empty key "" so Module.main
-// can load the entrypoint from the namespace.
 // buildNS marshals the compiled symbols into a marshallable NS, sorted by
 // key. Only a body's exports (`.name = value` labels, plus every `test/`
 // entry and the resolved main under the empty key "") are namespace

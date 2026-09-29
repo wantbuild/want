@@ -1,31 +1,31 @@
 const std = @import("std");
-const ast_mod = @import("ast.zig");
+const ast = @import("ast.zig");
+const parser = @import("parser.zig");
+const Diagnostic = @import("diag.zig").Diagnostic;
 
-/// printAST renders `ast` into its canonical Spore text. The result ends with
-/// exactly one trailing newline (an empty file stays empty).
-pub fn printAST(writer: *std.Io.Writer, ast: ast_mod.AST) anyerror!void {
-    return printASTSrc(writer, ast, null);
-}
-
-/// printASTSrc is printAST with the original source available. The source lets
-/// the printer tell an end-of-line comment from one on its own line, so
-/// trailing comments stay attached to the element they follow.
-pub fn printASTSrc(writer: *std.Io.Writer, ast: ast_mod.AST, src: ?[]const u8) anyerror!void {
-    var p = Printer{ .w = writer, .src = src };
-    switch (ast.parsed) {
-        .Body => |body| {
-            if (body.len == 0) return;
-            try p.writeBodyStatements(body);
-            try writer.writeByte('\n');
-        },
-        else => {
-            try p.writeNode(ast);
-            try writer.writeByte('\n');
-        },
+/// printAST renders the tree rooted at `root` into its canonical Spore text.
+/// buf and nodes are the source buffer and node array the tree was parsed
+/// into. The result ends with exactly one trailing newline (an empty file
+/// stays empty).
+pub fn printAST(
+    writer: *std.Io.Writer,
+    buf: []const u8,
+    nodes: []const ast.Node,
+    root: ast.Node,
+) anyerror!void {
+    var p = Printer{ .w = writer, .buf = buf, .nodes = nodes };
+    if (root.tag == .Spore) {
+        const spore = root.asUnion(buf, nodes).Spore;
+        if (spore.nodes.len == 0) return;
+        try p.writeBodyStatements(spore);
+        try writer.writeByte('\n');
+        return;
     }
+    try p.writeNode(root);
+    try writer.writeByte('\n');
 }
 
-/// BodyKind selects how a Body is laid out. The same brace syntax means
+/// BodyKind selects how a Spore is laid out. The same brace syntax means
 /// different things in different positions (a module, a lambda body, a struct
 /// literal, ...), and that changes when it stays on one line.
 const BodyKind = enum {
@@ -44,7 +44,8 @@ const BodyKind = enum {
 
 const Printer = struct {
     w: *std.Io.Writer,
-    src: ?[]const u8,
+    buf: []const u8,
+    nodes: []const ast.Node,
     indent: usize = 0,
     /// measuring is set while rendering a candidate one-line list: nested
     /// lists must not re-measure (or they would recurse), so they inline.
@@ -76,84 +77,86 @@ const Printer = struct {
         try self.writeContinuationIndent();
     }
 
-    fn writeBodyNode(self: *Printer, node: ast_mod.AST, kind: BodyKind) anyerror!void {
-        switch (node.parsed) {
-            .Body => |body| {
-                if (kind == .lambda) {
-                    try self.writeBodyLayout(body, self.lambdaBodyVertical(node, body));
-                } else {
-                    try self.writeBody(body, kind);
-                }
-            },
-            else => try self.writeNode(node),
+    fn writeBodyNode(self: *Printer, node: ast.Node, kind: BodyKind) anyerror!void {
+        if (node.tag == .Spore) {
+            const spore = node.asUnion(self.buf, self.nodes).Spore;
+            if (kind == .lambda) {
+                try self.writeBodyLayout(spore, self.lambdaBodyVertical(node, spore));
+            } else {
+                try self.writeBody(spore, kind);
+            }
+            return;
         }
+        try self.writeNode(node);
     }
 
     /// lambdaBodyVertical reports whether a lambda/lazy body is laid out as a
     /// block. A multi-statement body always is; a single-statement body keeps
-    /// the author's choice: it stays inline only when the source braces were on
-    /// one line.
-    fn lambdaBodyVertical(self: *Printer, node: ast_mod.AST, body: ast_mod.AST.Body) bool {
-        if (countStatements(body) > 1) return true;
-        if (statementsForce(body)) return true;
-        if (self.src) |src| {
-            if (node.beg <= node.end and node.end <= src.len) {
-                for (src[node.beg..node.end]) |ch| {
+    /// the author's choice: it stays inline only when the source braces were
+    /// on one line.
+    fn lambdaBodyVertical(self: *Printer, node: ast.Node, spore: ast.Spore) bool {
+        if (countStatements(spore) > 1) return true;
+        if (self.statementsForce(spore)) return true;
+        if (self.nodeSpan(node)) |span| {
+            if (span.beg <= span.end and span.end <= self.buf.len) {
+                for (self.buf[span.beg..span.end]) |ch| {
                     if (ch == '\n') return true;
                 }
                 return false;
             }
         }
-        // No source available: fall back to a single atom being the only
-        // inline form.
-        if (body.len != 1) return true;
-        return switch (body[0]) {
-            .single => |n| !isAtom(n.*),
-            .assign => true,
+        // No usable span: fall back to a single atom being the only inline
+        // form.
+        if (sporeElementCount(spore) != 1) return true;
+        var it = SporeIterator{ .spore = spore };
+        return switch (it.next().?) {
+            .loose => |n| !isAtom(n),
+            .bind => true,
         };
     }
 
-    fn writeBody(self: *Printer, body: ast_mod.AST.Body, kind: BodyKind) anyerror!void {
-        try self.writeBodyLayout(body, bodyIsVertical(body, kind));
+    fn writeBody(self: *Printer, spore: ast.Spore, kind: BodyKind) anyerror!void {
+        try self.writeBodyLayout(spore, self.bodyIsVertical(spore, kind));
     }
 
-    fn writeBodyLayout(self: *Printer, body: ast_mod.AST.Body, vertical: bool) anyerror!void {
+    fn writeBodyLayout(self: *Printer, spore: ast.Spore, vertical: bool) anyerror!void {
         if (!vertical) {
-            try self.writeInlineBody(body);
+            try self.writeInlineBody(spore);
             return;
         }
         try self.w.writeByte('{');
-        if (body.len == 0) {
+        if (spore.nodes.len == 0) {
             try self.w.writeByte('}');
             return;
         }
         try self.w.writeByte('\n');
         self.indent += 1;
-        try self.writeBodyStatements(body);
+        try self.writeBodyStatements(spore);
         self.indent -= 1;
         try self.w.writeByte('\n');
         try self.writeIndent();
         try self.w.writeByte('}');
     }
 
-    fn writeInlineBody(self: *Printer, body: ast_mod.AST.Body) anyerror!void {
+    fn writeInlineBody(self: *Printer, spore: ast.Spore) anyerror!void {
         try self.w.writeByte('{');
         var first = true;
-        for (body) |elem| {
+        var it = SporeIterator{ .spore = spore };
+        while (it.next()) |elem| {
             switch (elem) {
-                .single => |n| switch (n.parsed) {
+                .loose => |n| switch (n.tag) {
                     .Newline, .Comment => continue,
                     else => {
                         if (!first) try self.w.writeByte(' ');
-                        try self.writeNode(n.*);
+                        try self.writeNode(n);
                         first = false;
                     },
                 },
-                .assign => |a| {
+                .bind => |b| {
                     if (!first) try self.w.writeByte(' ');
-                    try writeLabel(self.w, a.label);
+                    try self.writeLabel(b.label);
                     try self.w.writeAll(" = ");
-                    try self.writeNode(a.value);
+                    try self.writeNode(b.value);
                     first = false;
                 },
             }
@@ -161,37 +164,39 @@ const Printer = struct {
         try self.w.writeByte('}');
     }
 
-    fn writeBodyStatements(self: *Printer, body: ast_mod.AST.Body) anyerror!void {
-        const pads = try std.heap.page_allocator.alloc(usize, body.len);
-        defer std.heap.page_allocator.free(pads);
+    fn writeBodyStatements(self: *Printer, spore: ast.Spore) anyerror!void {
+        const pa = std.heap.page_allocator;
+        const elems = try pa.alloc(ast.Spore.Element, sporeElementCount(spore));
+        defer pa.free(elems);
+        collectElements(spore, elems);
+
+        const pads = try pa.alloc(usize, elems.len);
+        defer pa.free(pads);
         @memset(pads, 0);
-        self.computePads(body, pads);
+        self.computePads(elems, pads);
 
         var first = true;
         var blank = false;
-        var i: usize = 0;
-        while (i < body.len) {
-            const elem = body[i];
+        for (elems, 0..) |elem, i| {
             switch (elem) {
-                .single => |n| switch (n.parsed) {
+                .loose => |n| switch (n.tag) {
                     .Newline => {
                         blank = true;
-                        i += 1;
                         continue;
                     },
                     .Comment => {
-                        if (self.isTrailingComment(body, i) and !first) {
+                        if (self.isTrailingComment(elems, i) and !first) {
                             try self.w.writeByte(' ');
-                            try self.w.writeAll(trimComment(n.parsed.Comment));
-                            i += 1;
+                            try self.w.writeAll("//");
+                            try self.w.writeAll(trimComment(n.asUnion(self.buf, self.nodes).Comment));
                             continue;
                         }
                         if (!first) try self.w.writeAll(if (blank) "\n\n" else "\n");
                         blank = false;
                         try self.writeIndent();
-                        try self.w.writeAll(trimComment(n.parsed.Comment));
+                        try self.w.writeAll("//");
+                        try self.w.writeAll(trimComment(n.asUnion(self.buf, self.nodes).Comment));
                         first = false;
-                        i += 1;
                         continue;
                     },
                     else => {
@@ -200,28 +205,26 @@ const Printer = struct {
                         if (!first) try self.w.writeAll("\n\n");
                         blank = false;
                         try self.writeIndent();
-                        try self.writeNode(n.*);
+                        try self.writeNode(n);
                         first = false;
-                        i += 1;
                         continue;
                     },
                 },
-                .assign => |a| {
+                .bind => |b| {
                     if (!first) try self.w.writeAll(if (blank) "\n\n" else "\n");
                     blank = false;
                     try self.writeIndent();
-                    try writeLabel(self.w, a.label);
-                    if (isUnderscore(a.label)) {
+                    try self.writeLabel(b.label);
+                    if (self.isUnderscore(b.label)) {
                         try self.w.writeAll(" = ");
                     } else {
-                        const llen = labelLen(a.label);
+                        const llen = self.labelLen(b.label);
                         var pad = pads[i] - llen;
                         while (pad > 0) : (pad -= 1) try self.w.writeByte(' ');
                         try self.w.writeAll(" = ");
                     }
-                    try self.writeNode(a.value);
+                    try self.writeNode(b.value);
                     first = false;
-                    i += 1;
                     continue;
                 },
             }
@@ -232,85 +235,92 @@ const Printer = struct {
     /// run of assignments element `i` belongs to. `_ = expr` is exempt (width
     /// 0) but does not split a run; end-of-line comments do not split a run
     /// either. Any other element ends the run.
-    fn computePads(self: *Printer, body: ast_mod.AST.Body, pads: []usize) void {
+    fn computePads(self: *Printer, elems: []const ast.Spore.Element, pads: []usize) void {
         var i: usize = 0;
-        while (i < body.len) {
-            if (!isAssign(body[i])) {
+        while (i < elems.len) {
+            if (!isBindElem(elems[i])) {
                 i += 1;
                 continue;
             }
             var j = i;
             var maxw: usize = 0;
-            while (j < body.len) {
-                if (isAssign(body[j])) {
-                    const a = body[j].assign;
-                    if (!isUnderscore(a.label)) maxw = @max(maxw, labelLen(a.label));
-                    j += 1;
-                    continue;
+            while (j < elems.len) {
+                switch (elems[j]) {
+                    .bind => |b| {
+                        if (!self.isUnderscore(b.label)) maxw = @max(maxw, self.labelLen(b.label));
+                        j += 1;
+                        continue;
+                    },
+                    .loose => {
+                        if (self.isTrailingComment(elems, j)) {
+                            j += 1;
+                            continue;
+                        }
+                        break;
+                    },
                 }
-                if (self.isTrailingComment(body, j)) {
-                    j += 1;
-                    continue;
-                }
-                break;
             }
             var k = i;
             while (k < j) : (k += 1) {
-                if (isAssign(body[k]) and !isUnderscore(body[k].assign.label)) pads[k] = maxw;
+                switch (elems[k]) {
+                    .bind => |b| {
+                        if (!self.isUnderscore(b.label)) pads[k] = maxw;
+                    },
+                    .loose => {},
+                }
             }
             i = j;
         }
     }
 
-    fn isTrailingComment(self: *Printer, body: ast_mod.AST.Body, i: usize) bool {
+    fn isTrailingComment(self: *Printer, elems: []const ast.Spore.Element, i: usize) bool {
         if (i == 0) return false;
-        const src = self.src orelse return false;
-        const text = switch (body[i]) {
-            .single => |n| switch (n.parsed) {
-                .Comment => |c| c,
-                else => return false,
-            },
-            .assign => return false,
+        const node = switch (elems[i]) {
+            .loose => |n| n,
+            .bind => return false,
         };
-        const prev = body[i - 1];
-        const prev_end: usize = switch (prev) {
-            .assign => |a| a.end,
-            .single => |n| switch (n.parsed) {
+        if (node.tag != .Comment) return false;
+        const prev_end: usize = switch (elems[i - 1]) {
+            .bind => |b| (self.nodeSpan(b.value) orelse return false).end,
+            .loose => |n| switch (n.tag) {
                 .Newline, .Comment => return false,
-                else => n.end,
+                else => (self.nodeSpan(n) orelse return false).end,
             },
         };
-        const node_end: usize = body[i].single.end;
-        if (node_end < text.len) return false;
-        const comment_start = node_end - text.len;
-        if (comment_start < prev_end or comment_start > src.len) return false;
-        for (src[prev_end..comment_start]) |ch| {
+        const comment_start = @as(usize, node.beg) + 2;
+        if (comment_start < prev_end or comment_start > self.buf.len) return false;
+        for (self.buf[prev_end..comment_start]) |ch| {
             if (ch == '\n') return false;
         }
         return true;
     }
 
-    fn writeNode(self: *Printer, node: ast_mod.AST) anyerror!void {
-        switch (node.parsed) {
+    fn writeNode(self: *Printer, node: ast.Node) anyerror!void {
+        switch (node.asUnion(self.buf, self.nodes)) {
             .SExpr => |children| try self.writeSExpr(node, children),
-            .Tuple => |nodes| try self.writeCommaList(node, '{', '}', nodes),
-            .Array => |nodes| try self.writeCommaList(node, '[', ']', nodes),
-            .Table => |table| try self.writeTable(table, '{', '}'),
+            .Tuple => |children| try self.writeCommaList(node, '{', '}', children),
+            .Array => |children| try self.writeCommaList(node, '[', ']', children),
+            .Table => |rows| try self.writeTable(node, rows, '{', '}'),
             .Inputs => |rows| try self.writeInputs(rows),
-            .Body => |body| try self.writeBody(body, .value),
-            .Lambda => |children| {
+            .Spore => |spore| try self.writeBody(spore, .value),
+            .Lambda => |lambda| {
                 try self.w.writeByte('\\');
-                try self.writeNode(children[0]);
+                try self.writeNode(lambda.input);
                 try self.w.writeByte(' ');
-                try self.writeNode(children[1]);
+                try self.writeNode(lambda.out_type);
                 try self.w.writeByte(' ');
-                try self.writeBodyNode(children[2], .lambda);
+                try self.writeBodyNode(lambda.body, .lambda);
             },
-            .Lazy => |children| {
+            .Lazy => |lazy| {
                 try self.w.writeByte('~');
-                try self.writeNode(children[0]);
+                try self.writeNode(lazy.out_type);
                 try self.w.writeByte(' ');
-                try self.writeBodyNode(children[1], .lambda);
+                try self.writeBodyNode(lazy.body, .lambda);
+            },
+            .DotPair => |pair| {
+                try self.writeNode(pair[0]);
+                try self.w.writeByte('.');
+                try self.writeNode(pair[1]);
             },
             .CID => |cid| {
                 try self.w.writeByte('@');
@@ -321,96 +331,99 @@ const Printer = struct {
                 try self.w.writeAll(prim);
             },
             .Symbol => |symbol| try self.w.writeAll(symbol),
-            .QSymbol => |parts| try self.writeSymbolJoin(parts),
             .String => |string| {
                 try self.w.writeByte('"');
                 try self.w.writeAll(string);
                 try self.w.writeByte('"');
             },
             .Number => |number| try self.w.writeAll(number),
-            .Comment => |comment| try self.w.writeAll(trimComment(comment)),
+            .Comment => |comment| {
+                try self.w.writeAll("//");
+                try self.w.writeAll(trimComment(comment));
+            },
             .Newline => try self.w.writeByte('\n'),
+            .Fail => |text| try self.w.writeAll(text),
+            else => {},
         }
     }
 
     /// writeSExpr reproduces the author's line breaks inside an S-expr: the
     /// number of newlines in the source between consecutive arguments becomes
     /// the number of emitted breaks, so the formatter never decides where to
-    /// split (or join) a call. Without the source it falls back to one line.
-    fn writeSExpr(self: *Printer, node: ast_mod.AST, children: ast_mod.AST.SExpr) anyerror!void {
+    /// split (or join) a call. Without source spans it falls back to one line.
+    fn writeSExpr(self: *Printer, node: ast.Node, children: ast.SExpr) anyerror!void {
+        const span = self.nodeSpan(node);
         try self.w.writeByte('(');
-        var prev_end: usize = node.beg + 1;
+        var prev_end: usize = if (span) |s| s.beg + 1 else 0;
         var first = true;
         var after_comment = false;
         for (children, 0..) |child, i| {
             // Blank-line break nodes are not arguments; their newlines are
             // included in the source gap counted below.
-            if (child.parsed == .Newline) continue;
+            if (child.tag == .Newline) continue;
 
-            const src_breaks = self.countNewlines(prev_end, child.beg);
-            const breaks = @max(src_breaks, @as(usize, if (after_comment) 1 else 0));
+            const cspan = if (span != null) self.nodeSpanAt(child, prev_end) else null;
+            var breaks: usize = if (after_comment) 1 else 0;
+            if (cspan) |cs| breaks = @max(breaks, self.countNewlines(prev_end, cs.beg));
             if (breaks > 0) {
                 try self.writeBreaks(breaks);
             } else if (!first) {
                 try self.w.writeByte(' ');
             }
 
-            if (child.parsed == .Comment) {
-                try self.w.writeAll(trimComment(child.parsed.Comment));
-                after_comment = true;
-            } else {
-                try self.writeSExprChild(i, child);
-                after_comment = false;
+            switch (child.asUnion(self.buf, self.nodes)) {
+                .Comment => |comment| {
+                    try self.w.writeAll("//");
+                    try self.w.writeAll(trimComment(comment));
+                    after_comment = true;
+                },
+                else => {
+                    try self.writeSExprChild(i, child);
+                    after_comment = false;
+                },
             }
-            prev_end = child.end;
+            if (cspan) |cs| prev_end = cs.end;
             first = false;
         }
 
-        const trailing = @max(self.countNewlines(prev_end, node.end - 1), @as(usize, if (after_comment) 1 else 0));
+        var trailing: usize = if (after_comment) 1 else 0;
+        if (span) |s| trailing = @max(trailing, self.countNewlines(prev_end, s.end - 1));
         if (trailing > 0) try self.writeBreaks(trailing);
         try self.w.writeByte(')');
     }
 
     /// countNewlines returns the number of newlines in the source between two
-    /// byte offsets. It is 0 when the source is unavailable.
+    /// byte offsets.
     fn countNewlines(self: *Printer, beg: usize, end: usize) usize {
-        const src = self.src orelse return 0;
-        if (beg >= end or end > src.len) return 0;
+        if (beg >= end or end > self.buf.len) return 0;
         var n: usize = 0;
-        for (src[beg..end]) |ch| {
+        for (self.buf[beg..end]) |ch| {
             if (ch == '\n') n += 1;
         }
         return n;
     }
 
-    fn writeSExprChild(self: *Printer, i: usize, child: ast_mod.AST) anyerror!void {
+    fn writeSExprChild(self: *Printer, i: usize, child: ast.Node) anyerror!void {
         // A brace literal in argument position is a block: vertical once it
         // has more than one statement.
-        if (i >= 1 and child.parsed == .Body) {
-            try self.writeBody(child.parsed.Body, .block);
+        if (i >= 1 and child.tag == .Spore) {
+            try self.writeBody(child.asUnion(self.buf, self.nodes).Spore, .block);
             return;
         }
         try self.writeNode(child);
-    }
-
-    fn writeSymbolJoin(self: *Printer, parts: []const []const u8) anyerror!void {
-        for (parts, 0..) |part, i| {
-            if (i != 0) try self.w.writeByte('.');
-            try self.w.writeAll(part);
-        }
     }
 
     /// writeCommaList writes a `[...]`/`{...}`-style comma-separated list. A
     /// trailing comma in the source keeps the list vertical (one element per
     /// line, with a trailing comma). Without one it is rendered on a single
     /// line when that fits in max_inline; otherwise it breaks vertically too.
-    fn writeCommaList(self: *Printer, node: ast_mod.AST, open: u8, close: u8, nodes: []const ast_mod.AST) anyerror!void {
-        if (!self.measuring and self.hasTrailingComma(node)) {
-            return self.writeVerticalList(open, close, nodes);
+    fn writeCommaList(self: *Printer, node: ast.Node, open: u8, close: u8, children: []const ast.Node) anyerror!void {
+        if (!self.measuring and node.trailing_comma) {
+            return self.writeVerticalList(open, close, children);
         }
 
         if (self.measuring) {
-            return self.writeInlineList(open, close, nodes);
+            return self.writeInlineList(open, close, children);
         }
 
         // Try the one-line form and keep it only if it fits.
@@ -418,11 +431,12 @@ const Printer = struct {
         defer measure_buf.deinit();
         var mp = Printer{
             .w = &measure_buf.writer,
-            .src = self.src,
+            .buf = self.buf,
+            .nodes = self.nodes,
             .indent = self.indent,
             .measuring = true,
         };
-        try mp.writeInlineList(open, close, nodes);
+        try mp.writeInlineList(open, close, children);
         const one_line = measure_buf.written();
         const fits = std.mem.indexOfScalar(u8, one_line, '\n') == null and
             self.indent * indent_width + one_line.len <= max_inline;
@@ -430,30 +444,32 @@ const Printer = struct {
             try self.w.writeAll(one_line);
             return;
         }
-        return self.writeVerticalList(open, close, nodes);
+        return self.writeVerticalList(open, close, children);
     }
 
-    fn writeInlineList(self: *Printer, open: u8, close: u8, nodes: []const ast_mod.AST) anyerror!void {
+    fn writeInlineList(self: *Printer, open: u8, close: u8, children: []const ast.Node) anyerror!void {
         try self.w.writeByte(open);
-        for (nodes, 0..) |n, i| {
+        for (children, 0..) |n, i| {
             if (i != 0) try self.w.writeAll(", ");
             try self.writeNode(n);
         }
         try self.w.writeByte(close);
     }
 
-    fn writeVerticalList(self: *Printer, open: u8, close: u8, nodes: []const ast_mod.AST) anyerror!void {
+    fn writeVerticalList(self: *Printer, open: u8, close: u8, children: []const ast.Node) anyerror!void {
         try self.w.writeByte(open);
-        if (nodes.len == 0) {
+        if (children.len == 0) {
             try self.w.writeByte(close);
             return;
         }
         self.indent += 1;
-        for (nodes) |n| {
+        for (children) |n| {
             try self.w.writeByte('\n');
             try self.writeIndent();
             try self.writeNode(n);
-            try self.w.writeByte(',');
+            // Commas are not written after layout nodes: a comma on a
+            // comment's line would be absorbed into the comment on re-parse.
+            if (n.tag != .Comment and n.tag != .Newline) try self.w.writeByte(',');
         }
         self.indent -= 1;
         try self.w.writeByte('\n');
@@ -461,44 +477,29 @@ const Printer = struct {
         try self.w.writeByte(close);
     }
 
-    /// hasTrailingComma reports whether the source has a comma immediately
-    /// before the list's closing delimiter (ignoring whitespace/newlines).
-    fn hasTrailingComma(self: *Printer, node: ast_mod.AST) bool {
-        const src = self.src orelse return false;
-        if (node.end == 0 or node.end > src.len) return false;
-        var i = node.end - 1; // the closing delimiter
-        while (i > node.beg) : (i -= 1) {
-            switch (src[i - 1]) {
-                ' ', '\t', '\r', '\n' => continue,
-                ',' => return true,
-                else => return false,
-            }
-        }
-        return false;
-    }
-
     /// writeTable writes a `{key: value, ...}` table. Like arrays and tuples,
     /// a trailing comma keeps it vertical (one row per line, with a trailing
     /// comma); without one it stays on a single line when it fits in
     /// max_inline, and otherwise breaks vertically.
-    fn writeTable(self: *Printer, table: ast_mod.AST.Table, open: u8, close: u8) anyerror!void {
-        if (!self.measuring and table.trailing_comma) {
-            return self.writeVerticalTable(table, open, close);
+    fn writeTable(self: *Printer, node: ast.Node, rows: []const ast.Row, open: u8, close: u8) anyerror!void {
+        if (!self.measuring and node.trailing_comma) {
+            return self.writeVerticalTable(rows, open, close);
         }
 
         if (self.measuring) {
-            return self.writeInlineTable(table, open, close);
+            return self.writeInlineTable(rows, open, close);
         }
 
         var measure_buf: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
         defer measure_buf.deinit();
         var mp = Printer{
             .w = &measure_buf.writer,
-            .src = self.src,
+            .buf = self.buf,
+            .nodes = self.nodes,
             .indent = self.indent,
             .measuring = true,
         };
-        try mp.writeInlineTable(table, open, close);
+        try mp.writeInlineTable(rows, open, close);
         const one_line = measure_buf.written();
         const fits = std.mem.indexOfScalar(u8, one_line, '\n') == null and
             self.indent * indent_width + one_line.len <= max_inline;
@@ -506,22 +507,22 @@ const Printer = struct {
             try self.w.writeAll(one_line);
             return;
         }
-        return self.writeVerticalTable(table, open, close);
+        return self.writeVerticalTable(rows, open, close);
     }
 
-    fn writeInlineTable(self: *Printer, table: ast_mod.AST.Table, open: u8, close: u8) anyerror!void {
+    fn writeInlineTable(self: *Printer, rows: []const ast.Row, open: u8, close: u8) anyerror!void {
         try self.w.writeByte(open);
-        for (table.rows, 0..) |row, i| {
+        for (rows, 0..) |row, i| {
             if (i != 0) try self.w.writeAll(", ");
-            try self.writeNode(row.left);
+            try self.writeNode(row[0]);
             try self.w.writeAll(": ");
-            try self.writeNode(row.right);
+            try self.writeNode(row[1]);
         }
         try self.w.writeByte(close);
     }
 
-    fn writeVerticalTable(self: *Printer, table: ast_mod.AST.Table, open: u8, close: u8) anyerror!void {
-        if (table.rows.len == 0) {
+    fn writeVerticalTable(self: *Printer, rows: []const ast.Row, open: u8, close: u8) anyerror!void {
+        if (rows.len == 0) {
             try self.w.writeByte(open);
             try self.w.writeByte(close);
             return;
@@ -529,8 +530,8 @@ const Printer = struct {
 
         // Vertical form aligns the `:` across rows when every key is simple.
         var key_width: ?usize = 0;
-        for (table.rows) |row| {
-            if (key_len(row.left)) |len| {
+        for (rows) |row| {
+            if (self.keyLen(row[0])) |len| {
                 key_width = @max(key_width.?, len);
             } else {
                 key_width = null;
@@ -540,18 +541,18 @@ const Printer = struct {
 
         try self.w.writeByte(open);
         self.indent += 1;
-        for (table.rows) |row| {
+        for (rows) |row| {
             try self.w.writeByte('\n');
             try self.writeIndent();
-            try self.writeNode(row.left);
+            try self.writeNode(row[0]);
             if (key_width) |kw| {
-                if (key_len(row.left)) |len| {
+                if (self.keyLen(row[0])) |len| {
                     var pad = kw - len;
                     while (pad > 0) : (pad -= 1) try self.w.writeByte(' ');
                 }
             }
             try self.w.writeAll(": ");
-            try self.writeNode(row.right);
+            try self.writeNode(row[1]);
             try self.w.writeByte(',');
         }
         self.indent -= 1;
@@ -560,10 +561,10 @@ const Printer = struct {
         try self.w.writeByte(close);
     }
 
-    fn writeInputs(self: *Printer, rows: ast_mod.AST.Inputs) anyerror!void {
+    fn writeInputs(self: *Printer, rows: []const ast.Input) anyerror!void {
         var forced = false;
         for (rows) |row| {
-            if (nodeForces(row.left) or nodeForces(row.right)) {
+            if (self.nodeForces(row[0]) or self.nodeForces(row[1])) {
                 forced = true;
                 break;
             }
@@ -572,9 +573,9 @@ const Printer = struct {
             try self.w.writeByte('(');
             for (rows, 0..) |row, i| {
                 if (i != 0) try self.w.writeAll(", ");
-                try self.writeNode(row.left);
+                try self.writeNode(row[0]);
                 try self.w.writeAll(": ");
-                try self.writeNode(row.right);
+                try self.writeNode(row[1]);
             }
             try self.w.writeByte(')');
             return;
@@ -584,9 +585,9 @@ const Printer = struct {
         for (rows) |row| {
             try self.w.writeByte('\n');
             try self.writeIndent();
-            try self.writeNode(row.left);
+            try self.writeNode(row[0]);
             try self.w.writeAll(": ");
-            try self.writeNode(row.right);
+            try self.writeNode(row[1]);
             try self.w.writeByte(',');
         }
         self.indent -= 1;
@@ -594,185 +595,392 @@ const Printer = struct {
         try self.writeIndent();
         try self.w.writeByte(')');
     }
-};
 
-fn isAssign(elem: ast_mod.AST.BodyElem) bool {
-    return switch (elem) {
-        .assign => true,
-        .single => false,
-    };
-}
-
-fn isUnderscore(label: ast_mod.AST.AssignLabel) bool {
-    return switch (label) {
-        .sym => |s| std.mem.eql(u8, s, "_"),
-        .qsym => false,
-    };
-}
-
-fn labelLen(label: ast_mod.AST.AssignLabel) usize {
-    return switch (label) {
-        .sym => |s| s.len,
-        .qsym => |parts| blk: {
-            var len: usize = 0;
-            for (parts, 0..) |p, i| {
-                if (i != 0) len += 1;
-                len += p.len;
-            }
-            break :blk len;
-        },
-    };
-}
-
-fn writeLabel(writer: *std.Io.Writer, label: ast_mod.AST.AssignLabel) anyerror!void {
-    switch (label) {
-        .sym => |s| try writer.writeAll(s),
-        .qsym => |parts| {
-            for (parts, 0..) |p, i| {
-                if (i != 0) try writer.writeByte('.');
-                try writer.writeAll(p);
-            }
-        },
+    /// nodeSpan returns the span of `node`'s source text, or null when it cannot
+    /// be located (a Bind's children are relative to its containing Spore).
+    /// Composites whose children were lost (an empty literal) are located by
+    /// their delimiters.
+    fn nodeSpan(self: *Printer, node: ast.Node) ?Span {
+        return self.nodeSpanAt(node, 0);
     }
-}
 
-fn trimComment(comment: []const u8) []const u8 {
-    return std.mem.trimEnd(u8, comment, "\n\r");
-}
-
-fn isAtom(node: ast_mod.AST) bool {
-    return switch (node.parsed) {
-        .Symbol, .QSymbol, .CID, .Prim, .String, .Number => true,
-        else => false,
-    };
-}
-
-fn anyNodeForces(nodes: []const ast_mod.AST) bool {
-    for (nodes) |n| {
-        if (nodeForces(n)) return true;
-    }
-    return false;
-}
-
-/// nodeForces reports whether rendering `node` requires a line break. A value
-/// Body uses the value rule here, because writeNode lays a Body out that way in
-/// value position (S-expr arguments override to the block rule separately).
-fn nodeForces(node: ast_mod.AST) bool {
-    return switch (node.parsed) {
-        .Newline, .Comment => true,
-        .SExpr => |children| blk: {
-            for (children, 0..) |child, i| {
-                // A body argument renders with the block rule (see
-                // writeSExprChild), so a parent collection must see the same.
-                if (i >= 1 and child.parsed == .Body) {
-                    if (bodyIsVertical(child.parsed.Body, .block)) break :blk true;
-                    continue;
-                }
-                if (nodeForces(child)) break :blk true;
-            }
-            break :blk false;
-        },
-        .Tuple => |nodes| anyNodeForces(nodes),
-        .Array => |nodes| anyNodeForces(nodes),
-        .Table => |table| blk: {
-            for (table.rows) |row| {
-                if (nodeForces(row.left) or nodeForces(row.right)) break :blk true;
-            }
-            break :blk false;
-        },
-        .Inputs => |rows| blk: {
-            for (rows) |row| {
-                if (nodeForces(row.left) or nodeForces(row.right)) break :blk true;
-            }
-            break :blk false;
-        },
-        .Body => |body| bodyIsVertical(body, .value),
-        .Lambda => |children| bodyIsVertical(children[2].parsed.Body, .lambda),
-        .Lazy => |children| bodyIsVertical(children[1].parsed.Body, .lambda),
-        else => false,
-    };
-}
-
-fn countStatements(body: ast_mod.AST.Body) usize {
-    var n: usize = 0;
-    for (body) |elem| {
-        switch (elem) {
-            .assign => n += 1,
-            .single => |node| switch (node.parsed) {
-                .Newline, .Comment => {},
-                else => n += 1,
+    /// nodeSpanAt locates a node's source text. `hint` is a byte offset at or
+    /// before the node's first byte; it is what lets an empty literal be
+    /// found when there is no child to anchor to.
+    fn nodeSpanAt(self: *Printer, node: ast.Node, hint: usize) ?Span {
+        switch (node.tag) {
+            .Fail, .Newline, .Comment, .Symbol, .Prim, .CID, .String, .Number => {
+                return .{ .beg = node.beg, .end = node.end };
             },
+            .DotPair => {
+                const pair = node.asUnion(self.buf, self.nodes).DotPair;
+                var span = self.childSpan(pair[0], hint);
+                if (self.childSpan(pair[1], if (span) |s| s.end else hint)) |s| {
+                    span = unionSpan(span, s);
+                }
+                return span;
+            },
+            .SExpr => {
+                return self.delimitedSpan(self.listSpan(node.asUnion(self.buf, self.nodes).SExpr, hint), '(', ')');
+            },
+            .Tuple => {
+                return self.delimitedSpan(self.listSpan(node.asUnion(self.buf, self.nodes).Tuple, hint), '{', '}');
+            },
+            .Array => {
+                return self.delimitedSpan(self.listSpan(node.asUnion(self.buf, self.nodes).Array, hint), '[', ']');
+            },
+            .Table => {
+                return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).Table, hint), '{', '}');
+            },
+            .Inputs => {
+                return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).Inputs, hint), '(', ')');
+            },
+            .Spore => {
+                return self.delimitedSpan(self.sporeSpan(node.asUnion(self.buf, self.nodes).Spore, hint), '{', '}');
+            },
+            .Lambda => {
+                const lambda = node.asUnion(self.buf, self.nodes).Lambda;
+                var cursor = hint;
+                var span: ?Span = null;
+                for ([3]ast.Node{ lambda.input, lambda.out_type, lambda.body }) |child| {
+                    if (self.childSpan(child, cursor)) |s| {
+                        span = unionSpan(span, s);
+                        cursor = s.end;
+                    }
+                }
+                return span;
+            },
+            .Lazy => {
+                const lazy = node.asUnion(self.buf, self.nodes).Lazy;
+                var cursor = hint;
+                var span: ?Span = null;
+                for ([2]ast.Node{ lazy.out_type, lazy.body }) |child| {
+                    if (self.childSpan(child, cursor)) |s| {
+                        span = unionSpan(span, s);
+                        cursor = s.end;
+                    }
+                }
+                return span;
+            },
+            else => return null,
         }
     }
+
+    /// childSpan is nodeSpanAt with the empty-literal fallback.
+    fn childSpan(self: *Printer, node: ast.Node, hint: usize) ?Span {
+        return self.nodeSpanAt(node, hint) orelse self.locateEmpty(node, hint);
+    }
+
+    /// locateEmpty finds an empty literal `{}`/`()`, `[]` by its delimiters,
+    /// starting at `hint`. It returns null when a literal does not start there.
+    fn locateEmpty(self: *Printer, node: ast.Node, hint: usize) ?Span {
+        const open: u8 = switch (node.tag) {
+            .SExpr, .Inputs => '(',
+            .Tuple, .Table, .Spore => '{',
+            .Array => '[',
+            else => return null,
+        };
+        const close: u8 = switch (open) {
+            '(' => ')',
+            '{' => '}',
+            '[' => ']',
+            else => unreachable,
+        };
+        var i = hint;
+        while (i < self.buf.len and (isSpace(self.buf[i]) or self.buf[i] == ',' or self.buf[i] == '=' or self.buf[i] == ':')) i += 1;
+        if (i >= self.buf.len or self.buf[i] != open) return null;
+        var j = i + 1;
+        while (j < self.buf.len and isSpace(self.buf[j])) j += 1;
+        if (j >= self.buf.len or self.buf[j] != close) return null;
+        return .{ .beg = i, .end = j + 1 };
+    }
+
+    fn listSpan(self: *Printer, children: []const ast.Node, hint: usize) ?Span {
+        var cursor = hint;
+        var span: ?Span = null;
+        for (children) |child| {
+            if (self.childSpan(child, cursor)) |s| {
+                span = unionSpan(span, s);
+                cursor = s.end;
+            }
+        }
+        return span;
+    }
+
+    fn rowsSpan(self: *Printer, rows: []const ast.Row, hint: usize) ?Span {
+        var cursor = hint;
+        var span: ?Span = null;
+        for (rows) |row| {
+            for (row) |member| {
+                if (self.childSpan(member, cursor)) |s| {
+                    span = unionSpan(span, s);
+                    cursor = s.end;
+                }
+            }
+        }
+        return span;
+    }
+
+    fn sporeSpan(self: *Printer, spore: ast.Spore, hint: usize) ?Span {
+        var cursor = hint;
+        var span: ?Span = null;
+        var it = SporeIterator{ .spore = spore };
+        while (it.next()) |elem| {
+            switch (elem) {
+                .loose => |n| {
+                    if (self.childSpan(n, cursor)) |s| {
+                        span = unionSpan(span, s);
+                        cursor = s.end;
+                    }
+                },
+                .bind => |b| {
+                    for ([2]ast.Node{ b.label, b.value }) |member| {
+                        if (self.childSpan(member, cursor)) |s| {
+                            span = unionSpan(span, s);
+                            cursor = s.end;
+                        }
+                    }
+                },
+            }
+        }
+        return span;
+    }
+
+    /// delimitedSpan extends a content span outward to the delimiters that
+    /// enclose it (skipping whitespace, and commas where the grammar allows a
+    /// trailing one). It returns the content span unchanged when a delimiter
+    /// cannot be found.
+    fn delimitedSpan(self: *Printer, content: ?Span, open: u8, close: u8) ?Span {
+        const c = content orelse return null;
+        var beg = c.beg;
+        while (beg > 0 and isSpace(self.buf[beg - 1])) beg -= 1;
+        if (beg == 0 or self.buf[beg - 1] != open) return c;
+        var end = c.end;
+        while (end < self.buf.len and (isSpace(self.buf[end]) or self.buf[end] == ',')) end += 1;
+        if (end >= self.buf.len or self.buf[end] != close) return c;
+        return .{ .beg = beg - 1, .end = end + 1 };
+    }
+
+    fn isUnderscore(self: *Printer, label: ast.Node) bool {
+        if (label.tag != .Symbol) return false;
+        return std.mem.eql(u8, label.asUnion(self.buf, self.nodes).Symbol, "_");
+    }
+
+    fn labelLen(self: *Printer, label: ast.Node) usize {
+        return switch (label.asUnion(self.buf, self.nodes)) {
+            .Symbol => |symbol| symbol.len,
+            .DotPair => |pair| self.labelLen(pair[0]) + 1 + self.labelLen(pair[1]),
+            else => 0,
+        };
+    }
+
+    fn writeLabel(self: *Printer, label: ast.Node) anyerror!void {
+        switch (label.asUnion(self.buf, self.nodes)) {
+            .Symbol => |symbol| try self.w.writeAll(symbol),
+            .DotPair => |pair| {
+                try self.writeLabel(pair[0]);
+                try self.w.writeByte('.');
+                try self.writeLabel(pair[1]);
+            },
+            else => try self.writeNode(label),
+        }
+    }
+
+    /// keyLen returns the rendered width of a table key when it is a simple
+    /// atom, or null when it is compound (in which case alignment is skipped).
+    fn keyLen(self: *Printer, node: ast.Node) ?usize {
+        return switch (node.asUnion(self.buf, self.nodes)) {
+            .Symbol => |symbol| symbol.len,
+            .DotPair => self.labelLen(node),
+            .Number => |number| number.len,
+            .Prim => |prim| prim.len + 1,
+            .CID => 65,
+            .String => |string| string.len + 2,
+            else => null,
+        };
+    }
+
+    fn anyNodeForces(self: *Printer, children: []const ast.Node) bool {
+        for (children) |child| {
+            if (self.nodeForces(child)) return true;
+        }
+        return false;
+    }
+
+    /// nodeForces reports whether rendering `node` requires a line break. A
+    /// Spore uses the value rule here, because writeNode lays a Spore out that
+    /// way in value position (S-expr arguments override to the block rule
+    /// separately).
+    fn nodeForces(self: *Printer, node: ast.Node) bool {
+        switch (node.asUnion(self.buf, self.nodes)) {
+            .Newline, .Comment => return true,
+            .SExpr => |children| {
+                for (children, 0..) |child, i| {
+                    // A Spore argument renders with the block rule (see
+                    // writeSExprChild), so a parent collection must see the
+                    // same.
+                    if (i >= 1 and child.tag == .Spore) {
+                        if (self.bodyIsVertical(child.asUnion(self.buf, self.nodes).Spore, .block)) return true;
+                        continue;
+                    }
+                    if (self.nodeForces(child)) return true;
+                }
+                return false;
+            },
+            .Tuple => |children| return self.anyNodeForces(children),
+            .Array => |children| return self.anyNodeForces(children),
+            .Table => |rows| {
+                for (rows) |row| {
+                    if (self.nodeForces(row[0]) or self.nodeForces(row[1])) return true;
+                }
+                return false;
+            },
+            .Inputs => |rows| {
+                for (rows) |row| {
+                    if (self.nodeForces(row[0]) or self.nodeForces(row[1])) return true;
+                }
+                return false;
+            },
+            .Spore => |spore| return self.bodyIsVertical(spore, .value),
+            .Lambda => |lambda| {
+                if (lambda.body.tag == .Spore) return self.bodyIsVertical(lambda.body.asUnion(self.buf, self.nodes).Spore, .lambda);
+                return self.nodeForces(lambda.body);
+            },
+            .Lazy => |lazy| {
+                if (lazy.body.tag == .Spore) return self.bodyIsVertical(lazy.body.asUnion(self.buf, self.nodes).Spore, .lambda);
+                return self.nodeForces(lazy.body);
+            },
+            else => return false,
+        }
+    }
+
+    fn statementsForce(self: *Printer, spore: ast.Spore) bool {
+        var it = SporeIterator{ .spore = spore };
+        while (it.next()) |elem| switch (elem) {
+            .loose => |node| switch (node.tag) {
+                .Newline, .Comment => return true,
+                else => {
+                    if (self.nodeForces(node)) return true;
+                },
+            },
+            .bind => |b| {
+                if (self.nodeForces(b.value)) return true;
+            },
+        };
+        return false;
+    }
+
+    fn bodyHasBareExprOrComment(self: *Printer, spore: ast.Spore) bool {
+        var it = SporeIterator{ .spore = spore };
+        while (it.next()) |elem| switch (elem) {
+            .loose => return true,
+            .bind => |b| {
+                if (self.nodeForces(b.value)) return true;
+            },
+        };
+        return false;
+    }
+
+    fn bodyIsVertical(self: *Printer, spore: ast.Spore, kind: BodyKind) bool {
+        switch (kind) {
+            .module => return true,
+            .lambda => {
+                if (sporeElementCount(spore) != 1) return true;
+                var it = SporeIterator{ .spore = spore };
+                return switch (it.next().?) {
+                    .loose => |node| !isAtom(node),
+                    .bind => true,
+                };
+            },
+            .block => {
+                if (countStatements(spore) > 1) return true;
+                return self.statementsForce(spore);
+            },
+            .value => return self.bodyHasBareExprOrComment(spore),
+        }
+    }
+};
+
+const Span = struct {
+    beg: usize,
+    end: usize,
+};
+
+fn unionSpan(a: ?Span, b: ?Span) ?Span {
+    if (a) |x| {
+        if (b) |y| {
+            return .{ .beg = @min(x.beg, y.beg), .end = @max(x.end, y.end) };
+        }
+        return x;
+    }
+    return b;
+}
+
+/// SporeIterator walks a Spore's elements. A bind occupies three child Nodes
+/// (the .Bind node, its label, and its value); a loose statement is one Node.
+const SporeIterator = struct {
+    spore: ast.Spore,
+    i: u32 = 0,
+
+    fn next(self: *SporeIterator) ?ast.Spore.Element {
+        if (self.i >= self.spore.nodes.len) return null;
+        const elem = self.spore.get(self.i);
+        switch (elem) {
+            .bind => self.i += 3,
+            .loose => self.i += 1,
+        }
+        return elem;
+    }
+};
+
+fn sporeElementCount(spore: ast.Spore) usize {
+    var n: usize = 0;
+    var it = SporeIterator{ .spore = spore };
+    while (it.next() != null) n += 1;
     return n;
 }
 
-fn statementsForce(body: ast_mod.AST.Body) bool {
-    for (body) |elem| {
-        switch (elem) {
-            .single => |node| switch (node.parsed) {
-                .Newline, .Comment => return true,
-                else => {
-                    if (nodeForces(node.*)) return true;
-                },
-            },
-            .assign => |a| {
-                if (nodeForces(a.value)) return true;
-            },
-        }
-    }
-    return false;
-}
-
-fn bodyHasBareExprOrComment(body: ast_mod.AST.Body) bool {
-    for (body) |elem| {
-        switch (elem) {
-            .single => return true,
-            .assign => |a| {
-                if (nodeForces(a.value)) return true;
-            },
-        }
-    }
-    return false;
-}
-
-fn bodyIsVertical(body: ast_mod.AST.Body, kind: BodyKind) bool {
-    switch (kind) {
-        .module => return true,
-        .lambda => {
-            if (body.len != 1) return true;
-            return switch (body[0]) {
-                .single => |node| !isAtom(node.*),
-                .assign => true,
-            };
-        },
-        .block => {
-            if (countStatements(body) > 1) return true;
-            return statementsForce(body);
-        },
-        .value => return bodyHasBareExprOrComment(body),
+fn collectElements(spore: ast.Spore, out: []ast.Spore.Element) void {
+    var it = SporeIterator{ .spore = spore };
+    var n: usize = 0;
+    while (it.next()) |elem| : (n += 1) {
+        out[n] = elem;
     }
 }
 
-/// key_len returns the rendered width of a table key when it is a simple atom,
-/// or null when it is compound (in which case alignment is skipped).
-fn key_len(node: ast_mod.AST) ?usize {
-    return switch (node.parsed) {
-        .Symbol => |s| s.len,
-        .QSymbol => |parts| blk: {
-            var len: usize = 0;
-            for (parts, 0..) |p, i| {
-                if (i != 0) len += 1;
-                len += p.len;
-            }
-            break :blk len;
-        },
-        .Number => |s| s.len,
-        .Prim => |s| s.len + 1,
-        .CID => 65,
-        .String => |s| s.len + 2,
-        else => null,
+fn isBindElem(elem: ast.Spore.Element) bool {
+    return switch (elem) {
+        .bind => true,
+        .loose => false,
     };
+}
+
+fn countStatements(spore: ast.Spore) usize {
+    var n: usize = 0;
+    var it = SporeIterator{ .spore = spore };
+    while (it.next()) |elem| switch (elem) {
+        .bind => n += 1,
+        .loose => |node| switch (node.tag) {
+            .Newline, .Comment => {},
+            else => n += 1,
+        },
+    };
+    return n;
+}
+
+fn trimComment(comment: []const u8) []const u8 {
+    return std.mem.trimEnd(u8, comment, "\r");
+}
+
+fn isAtom(node: ast.Node) bool {
+    return switch (node.tag) {
+        .Symbol, .DotPair, .CID, .Prim, .String, .Number => true,
+        else => false,
+    };
+}
+
+fn isSpace(ch: u8) bool {
+    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
 }
 
 test "module body: alignment, underscore, and return separation" {
@@ -846,47 +1054,48 @@ test "strings are emitted verbatim" {
 
 test "formatting is idempotent" {
     const allocator = std.testing.allocator;
-    var parser = @import("parser.zig").Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
-
     const source = "a = 1\nbb = 2\n_ = (f 3)\nccc = 4\n\n(result)\n";
-    var diags = @import("compiler/compiler.zig").Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
-    const ast = try parser.parseStr(source, &diags);
+
+    var nodes: std.ArrayList(ast.Node) = .empty;
+    defer nodes.deinit(allocator);
+    var diags: std.ArrayList(Diagnostic) = .empty;
+    defer diags.deinit(allocator);
+    try parser.parse(allocator, source, &nodes, &diags);
 
     var out1: std.Io.Writer.Allocating = .init(allocator);
     defer out1.deinit();
-    try printAST(&out1.writer, ast);
+    try printAST(&out1.writer, source, nodes.items, nodes.items[nodes.items.len - 1]);
 
-    const ast2 = try parser.parseStr(out1.written(), &diags);
+    var nodes2: std.ArrayList(ast.Node) = .empty;
+    defer nodes2.deinit(allocator);
+    try parser.parse(allocator, out1.written(), &nodes2, &diags);
     var out2: std.Io.Writer.Allocating = .init(allocator);
     defer out2.deinit();
-    try printAST(&out2.writer, ast2);
+    try printAST(&out2.writer, out1.written(), nodes2.items, nodes2.items[nodes2.items.len - 1]);
 
     try std.testing.expectEqualStrings(out1.written(), out2.written());
 }
 
 fn expectFormat(allocator: std.mem.Allocator, source: []const u8, expected: []const u8) anyerror!void {
-    var parser = @import("parser.zig").Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
-    var diags = @import("compiler/compiler.zig").Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
-    const ast = try parser.parseStr(source, &diags);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    var nodes: std.ArrayList(ast.Node) = .empty;
+    defer nodes.deinit(allocator);
+    var diags: std.ArrayList(Diagnostic) = .empty;
+    defer diags.deinit(allocator);
+    try parser.parse(allocator, source, &nodes, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.items.len);
 
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    printASTSrc(&out.writer, ast, source) catch |err| {
-        std.debug.print("format error: {s}\n", .{@errorName(err)});
-        return err;
-    };
+    try printAST(&out.writer, source, nodes.items, nodes.items[nodes.items.len - 1]);
     try std.testing.expectEqualStrings(expected, out.written());
 
     // Formatting the output again must be a no-op.
-    const ast2 = try parser.parseStr(out.written(), &diags);
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    var nodes2: std.ArrayList(ast.Node) = .empty;
+    defer nodes2.deinit(allocator);
+    try parser.parse(allocator, out.written(), &nodes2, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.items.len);
     var out2: std.Io.Writer.Allocating = .init(allocator);
     defer out2.deinit();
-    try printASTSrc(&out2.writer, ast2, out.written());
+    try printAST(&out2.writer, out.written(), nodes2.items, nodes2.items[nodes2.items.len - 1]);
     try std.testing.expectEqualStrings(out.written(), out2.written());
 }

@@ -1,12 +1,54 @@
 const std = @import("std");
-const spore = @import("root.zig");
+const ast = @import("ast.zig");
+const astx = @import("compiler/astx.zig");
+const parser = @import("parser.zig");
+const Diagnostic = @import("diag.zig").Diagnostic;
+
+const Allocator = std.mem.Allocator;
+
+const Parsed = struct {
+    buf: []const u8,
+    nodes: std.ArrayList(ast.Node),
+    diags: std.ArrayList(Diagnostic),
+
+    fn deinit(self: *Parsed, gpa: Allocator) void {
+        self.nodes.deinit(gpa);
+        self.diags.deinit(gpa);
+    }
+
+    fn root(self: *const Parsed) ast.Node {
+        return self.nodes.items[self.nodes.items.len - 1];
+    }
+
+    fn tree(self: *const Parsed) astx.Tree {
+        return .{ .buf = self.buf, .nodes = self.nodes.items };
+    }
+
+    fn elements(self: *const Parsed, alloc: Allocator) ![]ast.Spore.Element {
+        const t = self.tree();
+        const body = t.spore(self.root());
+        var out: std.ArrayList(ast.Spore.Element) = .empty;
+        errdefer out.deinit(alloc);
+        var it = astx.ElementIterator{ .tree = t, .spore = body };
+        while (it.next()) |elem| try out.append(alloc, elem);
+        return out.toOwnedSlice(alloc);
+    }
+};
+
+fn parse(gpa: Allocator, source: []const u8) !Parsed {
+    var parsed = Parsed{
+        .buf = source,
+        .nodes = .empty,
+        .diags = .empty,
+    };
+    try parser.parse(gpa, source, &parsed.nodes, &parsed.diags);
+    return parsed;
+}
 
 test "parser table" {
     const allocator = std.testing.allocator;
-    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
 
-    const ASTTag = spore.AST.Tag;
+    const ASTTag = ast.Tag;
     const Case = struct {
         source: []const u8,
         expected: union(enum) {
@@ -40,68 +82,50 @@ test "parser table" {
         .{ .source = "// note\n", .expected = .{ .tag = .Comment } },
         .{ .source = "{}", .expected = .{ .tag = .Tuple } },
         .{ .source = "{a, b}", .expected = .{ .tag = .Tuple } },
-        .{ .source = "{a b}", .expected = .{ .tag = .Body } },
-        .{ .source = "{x = 1 x}", .expected = .{ .tag = .Body } },
+        .{ .source = "{a b}", .expected = .{ .tag = .Spore } },
+        .{ .source = "{x = 1 x}", .expected = .{ .tag = .Spore } },
         .{ .source = "{key: value}", .expected = .{ .tag = .Table } },
         .{ .source = "[]", .expected = .{ .tag = .Array } },
         .{ .source = "\\(a: B32, b: B32) B32 {(bits.addB32 a b)}", .expected = .{ .tag = .Lambda } },
         .{ .source = "\\() Unit {}", .expected = .{ .tag = .Lambda } },
         .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .CID } },
         .{ .source = "42", .expected = .{ .tag = .Number } },
-        .{ .source = "alpha.beta", .expected = .{ .tag = .QSymbol } },
-        .{ .source = "alpha.beta.gamma", .expected = .{ .tag = .QSymbol } },
+        .{ .source = "alpha.beta", .expected = .{ .tag = .DotPair } },
+        .{ .source = "alpha.beta.gamma", .expected = .{ .tag = .DotPair } },
         .{ .source = "alpha..beta", .expected = .{ .err = error.InvalidQSymbol } },
         .{ .source = "alpha_1", .expected = .{ .tag = .Symbol } },
     };
 
     for (cases) |case| {
-        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-        defer diags.deinit();
-        const parsed = parser.parseStr(case.source, &diags);
+        var parsed = try parse(allocator, case.source);
+        defer parsed.deinit(allocator);
+        const elems = try parsed.elements(allocator);
+        defer allocator.free(elems);
+
         switch (case.expected) {
             .err => {
                 // Recovery records the failure as a diagnostic rather than
-                // aborting the whole parse, so parseStr still returns an AST.
-                _ = try parsed;
-                try std.testing.expect(diags.count() >= 1);
+                // aborting the whole parse; the root is still produced.
+                try std.testing.expect(parsed.diags.items.len >= 1);
             },
             .root_count => |expected_count| {
-                const ast = try parsed;
-
-                const elems = switch (ast.parsed) {
-                    .Body => |b| b,
-                    else => return error.ExpectedBody,
-                };
                 try std.testing.expectEqual(expected_count, elems.len);
             },
             .tag => |expected_tag| {
-                const ast = try parsed;
-
-                const elems = switch (ast.parsed) {
-                    .Body => |b| b,
-                    else => return error.ExpectedBody,
-                };
                 try std.testing.expectEqual(@as(usize, 1), elems.len);
                 const node = switch (elems[0]) {
-                    .single => |n| n.*,
-                    .assign => return error.ExpectedSingle,
+                    .loose => |n| n,
+                    .bind => return error.ExpectedSingle,
                 };
-                try std.testing.expectEqual(expected_tag, std.meta.activeTag(node.parsed));
+                try std.testing.expectEqual(expected_tag, node.tag);
             },
             .string => |expected_string| {
-                const ast = try parsed;
-
-                const elems = switch (ast.parsed) {
-                    .Body => |b| b,
-                    else => return error.ExpectedBody,
-                };
-
                 try std.testing.expectEqual(@as(usize, 1), elems.len);
                 const node = switch (elems[0]) {
-                    .single => |n| n.*,
-                    .assign => return error.ExpectedSingle,
+                    .loose => |n| n,
+                    .bind => return error.ExpectedSingle,
                 };
-                switch (node.parsed) {
+                switch (node.asUnion(parsed.buf, parsed.nodes.items)) {
                     .String => |actual_string| try std.testing.expectEqualStrings(expected_string, actual_string),
                     else => return error.ExpectedString,
                 }
@@ -110,16 +134,10 @@ test "parser table" {
     }
 }
 
-const Allocator = std.mem.Allocator;
-
 fn parseCheckingErrors(allocator: Allocator, source: []const u8, want_errors: usize) !void {
-    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
-    const parsed = parser.parseStr(source, &diags);
-    _ = try parsed;
-    try std.testing.expectEqual(want_errors, diags.count());
+    var parsed = try parse(allocator, source);
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(want_errors, parsed.diags.items.len);
 }
 
 test "parser recovers multiple independent errors in one file" {
@@ -130,59 +148,45 @@ test "parser recovers multiple independent errors in one file" {
 test "parser recovers a bad value between two valid ones" {
     const allocator = std.testing.allocator;
     const source = "a @00 b";
-    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
-    const ast = try parser.parseStr(source, &diags);
+    var parsed = try parse(allocator, source);
+    defer parsed.deinit(allocator);
 
-    try std.testing.expectEqual(@as(usize, 1), diags.count());
-    try std.testing.expectEqualStrings("invalid cid: expected 64 hex digits", diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), parsed.diags.items.len);
+    try std.testing.expectEqualStrings("invalid cid: expected 64 hex digits", parsed.diags.items[0].msg);
 
     // Both valid siblings must still have been parsed.
-    switch (ast.parsed) {
-        .Body => |elems| {
-            try std.testing.expectEqual(@as(usize, 2), elems.len);
-            try std.testing.expectEqual(.Symbol, std.meta.activeTag(elems[0].single.parsed));
-            try std.testing.expectEqual(.Symbol, std.meta.activeTag(elems[1].single.parsed));
-        },
-        else => return error.ExpectedBody,
-    }
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+    try std.testing.expectEqual(@as(usize, 2), elems.len);
+    try std.testing.expectEqual(ast.Tag.Symbol, elems[0].loose.tag);
+    try std.testing.expectEqual(ast.Tag.Symbol, elems[1].loose.tag);
 }
 
 test "parser recovers inside a product" {
     const allocator = std.testing.allocator;
     const source = "{a, @0, b}";
-    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
-    const ast = try parser.parseStr(source, &diags);
+    var parsed = try parse(allocator, source);
+    defer parsed.deinit(allocator);
 
-    try std.testing.expectEqual(@as(usize, 1), diags.count());
-    switch (ast.parsed) {
-        .Body => |elems| {
-            // The bad `@0` is dropped, but `a` and `b` survive.
-            try std.testing.expectEqual(@as(usize, 1), elems.len);
-            const prod = elems[0].single;
-            try std.testing.expectEqual(.Tuple, std.meta.activeTag(prod.parsed));
-            try std.testing.expectEqual(@as(usize, 2), prod.parsed.Tuple.len);
-        },
-        else => return error.ExpectedBody,
-    }
+    try std.testing.expectEqual(@as(usize, 1), parsed.diags.items.len);
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+    // The bad `@0` is dropped, but `a` and `b` survive.
+    try std.testing.expectEqual(@as(usize, 1), elems.len);
+    const prod_node = elems[0].loose;
+    try std.testing.expectEqual(ast.Tag.Tuple, prod_node.tag);
+    const prod = prod_node.asUnion(parsed.buf, parsed.nodes.items).Tuple;
+    try std.testing.expectEqual(@as(usize, 2), prod.len);
 }
 
 test "parser records a diagnostic for an unterminated string" {
     const allocator = std.testing.allocator;
     const source = "\"oops";
-    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-    defer diags.deinit();
-    _ = try parser.parseStr(source, &diags);
+    var parsed = try parse(allocator, source);
+    defer parsed.deinit(allocator);
 
-    try std.testing.expectEqual(@as(usize, 1), diags.count());
-    try std.testing.expectEqualStrings("unterminated string", diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 1), parsed.diags.items.len);
+    try std.testing.expectEqualStrings("unterminated string", parsed.diags.items[0].msg);
     // The diagnostic's range covers the offending string.
-    try std.testing.expect(diags.items.items[0].beg < diags.items.items[0].end);
+    try std.testing.expect(parsed.diags.items[0].beg < parsed.diags.items[0].end);
 }

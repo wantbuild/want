@@ -38,8 +38,6 @@ test "want stdlib is embedded and every .sp package parses" {
 
     // Every embedded .sp package must parse cleanly. Non-.sp files (future
     // Go/helper sources) are allowed in the embedded object.
-    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(alloc));
-    defer parser.deinit();
     var it = obj.iterator();
     while (it.next()) |kv| {
         const path = kv.key_ptr.*;
@@ -48,13 +46,15 @@ test "want stdlib is embedded and every .sp package parses" {
             .string => |s| s,
             else => continue,
         };
-        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-        defer diags.deinit();
-        _ = try parser.parseStr(source, &diags);
-        if (diags.count() > 0) {
+        var nodes: std.ArrayList(spore.ast.Node) = .empty;
+        defer nodes.deinit(alloc);
+        var diags: std.ArrayList(spore.Diagnostic) = .empty;
+        defer diags.deinit(alloc);
+        try spore.parse(alloc, source, &nodes, &diags);
+        if (diags.items.len > 0) {
             std.debug.print("errors: {s}\n", .{path});
         }
-        try std.testing.expectEqual(@as(usize, 0), diags.count());
+        try std.testing.expectEqual(@as(usize, 0), diags.items.len);
     }
 }
 

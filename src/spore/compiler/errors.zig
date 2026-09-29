@@ -1,6 +1,7 @@
 const std = @import("std");
 const ParseError = @import("../parser.zig").ParseError;
 pub const Diagnostics = @import("../diag.zig").Diagnostics;
+pub const Diagnostic = @import("../diag.zig").Diagnostic;
 
 /// CompileError is the error set returned by Compiler.compile. It extends the
 /// parser's error set (compilation parses the package files) and the

@@ -104,17 +104,18 @@ fn build(io: std.Io, bsys: *sys.System, args: []const [:0]const u8) !void {
         allocator.free(files);
     }
 
-    var parser = spore.Parser.init(std.heap.ArenaAllocator.init(allocator));
-    defer parser.deinit();
+    var nodes: std.ArrayList(spore.ast.Node) = .empty;
+    defer nodes.deinit(allocator);
 
     var stdout_buffer: [4096]u8 = undefined;
     var stdout_writer = std.Io.File.Writer.init(.stdout(), io, &stdout_buffer);
     const w = &stdout_writer.interface;
     for (files) |file| {
-        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
-        defer diags.deinit();
-        const ast = try parser.parseStr(file.contents, &diags);
-        try spore.printASTSrc(w, ast, file.contents);
+        nodes.clearRetainingCapacity();
+        var diags: std.ArrayList(spore.Diagnostic) = .empty;
+        defer diags.deinit(allocator);
+        try spore.parse(allocator, file.contents, &nodes, &diags);
+        try spore.printAST(w, file.contents, nodes.items, nodes.items[nodes.items.len - 1]);
     }
     try stdout_writer.flush();
 }
