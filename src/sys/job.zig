@@ -721,6 +721,21 @@ pub const Reservation = struct {
     }
 };
 
+/// watch_scratch_len is how many watched jobs yield_jobs/awaitAny resolve on
+/// the stack before falling back to the system allocator.
+const watch_scratch_len = 16;
+
+/// Watched is the result of resolving child ids to jobs: the jobs found, and
+/// the heap slice to free when the list did not fit in the caller's scratch.
+const Watched = struct {
+    jobs: []*Job,
+    heap: ?[]*Job = null,
+
+    fn deinit(self: Watched, alloc: std.mem.Allocator) void {
+        if (self.heap) |h| alloc.free(h);
+    }
+};
+
 /// JobCtx is the API exposed to programs running inside a Job.
 /// Eventually this will be a VTable.  It is advised to pass around JobCtx by value.
 pub const JobCtx = struct {
@@ -781,44 +796,76 @@ pub const JobCtx = struct {
         child.cancel();
     }
 
+    /// yield_jobs waits until at least one watched child job is done and fills
+    /// `changed` with 1 for every watched job that is done, 0 otherwise. While
+    /// it waits it runs queued jobs on this thread (see JobQueue.awaitAny), so
+    /// a waiter never starves the pool its own children need.
     pub fn yield_jobs(self: JobCtx, watching: []const JobID, changed: []u1) !void {
         if (watching.len != changed.len) return error.InvalidArgs;
+        if (watching.len == 0) return error.InvalidArgs;
+
+        var scratch: [watch_scratch_len]*Job = undefined;
+        const watched = try self.watchedJobs(watching, &scratch);
+        defer watched.deinit(self.allocator);
+        if (watched.jobs.len == 0) return error.InvalidJobID;
 
         while (true) {
             var any_changed = false;
             for (watching, 0..) |id, i| {
-                const child = self.job.getChild(id) catch continue;
-                const info_state = try child.info();
-                switch (info_state.state) {
-                    .done => {
-                        changed[i] = 1;
-                        any_changed = true;
-                    },
-                    .spawned, .queued, .running => {
-                        changed[i] = 0;
-                    },
+                const child = self.job.getChild(id) catch {
+                    changed[i] = 0;
+                    continue;
+                };
+                if (child.finished()) {
+                    changed[i] = 1;
+                    any_changed = true;
+                } else {
+                    changed[i] = 0;
                 }
             }
-            if (any_changed) break;
+            if (any_changed) return;
 
-            // Wait for a short while before polling again if nothing has changed.
-            // An async Io sleep yields the fiber instead of blocking the thread.
-            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            _ = try self.job.system.jobs.awaitAny(watched.jobs);
         }
     }
 
     /// awaitAny blocks until at least one of the watched child jobs is done,
-    /// then returns the id of the first watched job that has completed.
+    /// then returns the id of the first watched job that has completed. While
+    /// it waits it runs queued jobs on this thread (see JobQueue.awaitAny), so
+    /// a waiter never starves the pool its own children need.
     pub fn awaitAny(self: JobCtx, watching: []const JobID) !JobID {
         if (watching.len == 0) return error.InvalidArgs;
-        const changed = try self.allocator.alloc(u1, watching.len);
-        defer self.allocator.free(changed);
-        // yield_jobs returns only when at least one watched job is done.
-        try self.yield_jobs(watching, changed);
-        for (changed, 0..) |c, i| {
-            if (c == 1) return watching[i];
+
+        var scratch: [watch_scratch_len]*Job = undefined;
+        const watched = try self.watchedJobs(watching, &scratch);
+        defer watched.deinit(self.allocator);
+        if (watched.jobs.len == 0) return error.InvalidJobID;
+
+        const done = try self.job.system.jobs.awaitAny(watched.jobs);
+        for (watching) |id| {
+            const child = self.job.getChild(id) catch continue;
+            if (child == done) return id;
         }
-        return watching[0];
+        return error.InvalidJobID;
+    }
+
+    /// watchedJobs resolves `watching` child ids to jobs, skipping ids that
+    /// name no child. Short lists use `scratch`; a longer list is allocated
+    /// from the system allocator, so the caller must release it with
+    /// Watched.deinit.
+    fn watchedJobs(self: JobCtx, watching: []const JobID, scratch: []*Job) !Watched {
+        const heap: ?[]*Job = if (watching.len > scratch.len)
+            try self.allocator.alloc(*Job, watching.len)
+        else
+            null;
+        var jobs: []*Job = heap orelse scratch[0..watching.len];
+        var n: usize = 0;
+        for (watching) |id| {
+            const child = self.job.getChild(id) catch continue;
+            jobs[n] = child;
+            n += 1;
+        }
+        return .{ .jobs = jobs[0..n], .heap = heap };
     }
 
     pub fn post(self: JobCtx, data: []const u8) !stores.CID {

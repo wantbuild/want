@@ -172,6 +172,94 @@ test "a job reports queued until a worker pops it" {
     system.jobs.mutex.unlock(io);
 }
 
+/// enqueueWithoutWaking links `job` into the ready list by hand, without
+/// waking the pool: no worker thread exists to pop it, so only a helping wait
+/// can run it. Mirrors the setup in "a job reports queued until a worker pops
+/// it" for tests that need a queued job they can deterministically run
+/// themselves.
+fn enqueueWithoutWaking(system: *System, job: *job_mod.Job) void {
+    const io = system.io;
+    system.jobs.mutex.lockUncancelable(io);
+    system.jobs.ready.append(&job.queue_node);
+    job.queued = true;
+    system.jobs.waiting += 1;
+    system.jobs.mutex.unlock(io);
+}
+
+test "awaitAny runs queued work on the waiting thread" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const started = try startParentJob(&system, "mvm.identity");
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+
+    const child_id = try parent.spawn(started[1], try systemLimit());
+    const child = try parent.getChild(child_id);
+    enqueueWithoutWaking(&system, child);
+
+    const jc = job_mod.JobCtx{
+        .job = parent,
+        .io = io,
+        .allocator = alloc,
+        .store = system.fsstore.rw(),
+    };
+
+    // Nothing but this thread can run the child, so awaitAny must drain the
+    // ready list itself before it can observe the child's outcome.
+    const got = try jc.awaitAny(&.{child_id});
+    try std.testing.expectEqual(child_id, got);
+
+    // The wait ran the child on this thread, so its result is recorded.
+    const res = try child.await();
+    switch (res) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+}
+
+test "yield_jobs reports done watched jobs while it runs them" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.init(alloc, io, tmp.dir);
+    defer system.deinit();
+
+    const started = try startParentJob(&system, "mvm.identity");
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+
+    const child_id = try parent.spawn(started[1], try systemLimit());
+    const child = try parent.getChild(child_id);
+    enqueueWithoutWaking(&system, child);
+
+    const jc = job_mod.JobCtx{
+        .job = parent,
+        .io = io,
+        .allocator = alloc,
+        .store = system.fsstore.rw(),
+    };
+
+    var changed = [_]u1{0};
+    try jc.yield_jobs(&.{child_id}, &changed);
+    try std.testing.expectEqual(@as(u1, 1), changed[0]);
+}
+
 test "a failed job keeps its error and cancels its children" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;

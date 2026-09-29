@@ -12,10 +12,10 @@
 //! unsuited to this: it spawns threads up to the limit and then runs further
 //! tasks eagerly inline in whoever tried to start them.
 //!
-//! Waiting helps. `await` pops and runs queued jobs on the waiting thread while
-//! it waits. Without that, a pool whose workers were all waiting on queued
-//! children would deadlock; with it, every wait makes progress, so the
-//! dependency graph always drains.
+//! Waiting helps. `await` and `awaitAny` pop and run queued jobs on the
+//! waiting thread while they wait. Without that, a pool whose workers were all
+//! waiting on queued children would deadlock; with it, every wait makes
+//! progress, so the dependency graph always drains.
 //!
 //! Cancellation is queue-level: cancel records error.Canceled as the job's
 //! result, unlinks a queued job, cancels the subtree, kills the container, and
@@ -148,8 +148,41 @@ pub const JobQueue = struct {
         }
     }
 
+    /// awaitAny waits until one of `watched` has a recorded outcome and
+    /// returns it, running queued jobs on this thread while it waits (see the
+    /// file comment: helping is what keeps waits from deadlocking the pool).
+    /// At least one watched job must be admitted; if none was started, it
+    /// returns error.NotStarted like await.
+    pub fn awaitAny(self: *JobQueue, watched: []const *Job) anyerror!*Job {
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            var started = false;
+            for (watched) |j| {
+                if (j.done != null) {
+                    self.mutex.unlock(self.io);
+                    return j;
+                }
+                if (j.queued or j.running) started = true;
+            }
+            if (!started) {
+                // Never started.
+                self.mutex.unlock(self.io);
+                return error.NotStarted;
+            }
+            if (self.ready.first == null) {
+                // Every watched job runs elsewhere and nothing is queued:
+                // sleep until a completion (or an enqueue or cancel) wakes us.
+                self.progress.wait(self.io, &self.mutex) catch {};
+                self.mutex.unlock(self.io);
+                continue;
+            }
+            self.mutex.unlock(self.io);
+            _ = self.tryRunOne();
+        }
+    }
+
     /// tryRunOne runs one queued job on the calling thread, reporting whether
-    /// it found any work. It is the helping primitive behind await.
+    /// it found any work. It is the helping primitive behind await/awaitAny.
     pub fn tryRunOne(self: *JobQueue) bool {
         self.mutex.lockUncancelable(self.io);
         const j = self.popLocked() orelse {
