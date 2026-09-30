@@ -314,17 +314,16 @@ pub const Compiler = struct {
             try self.applyPass(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .collect, root);
         }
 
-        // Pass 2 (compile): lower each def's value into the module namespace.
-        // Definitions are lowered in dependency order, not file order: a file
-        // may call a function defined in a later file of the same package
-        // (e.g. build.sp calling job.sp's spawn/await). Types and macros are
-        // already order-independent (pass 1), so only lambda definitions
-        // constrain the order; files with no such references keep their
-        // ascending file order.
-        const order = try self.fileLoweringOrder(ctx._asts.items[1..]);
-        defer self.allocator.free(order);
-        for (order) |i| {
-            try self.applyPass(io, wo, ro, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .compile, ctx._asts.items[i + 1]);
+        // Pass 2 (compile): lower each def's value into the module namespace
+        // in dependency order, so a def may read another def defined later in
+        // the same file or in a later file (e.g. build.sp calling job.sp's
+        // spawn/await, or a constant aliasing one declared below it). Types
+        // and macros are already order-independent from pass 1. Then the
+        // non-def statements — test directives and discarded expressions —
+        // run against the fully lowered values.
+        try self.lowerDefs(io, wo, ro, &zctx, diags, file_scopes.items, ctx._asts.items[1..], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, false);
+        for (ctx._asts.items[1..], 0..) |root, i| {
+            try self.applyNonDefPass(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, root);
         }
 
         // A top-level local must be read at least once. Uses are collected
@@ -379,88 +378,174 @@ pub const Compiler = struct {
         };
     }
 
-    /// fileLoweringOrder returns the order package files must have their defs
-    /// lowered in: a stable topological order over cross-file calls to lambda
-    /// (function) definitions. A call in file i to a lambda defined in file j
-    /// yields the edge i -> j, so j is emitted first. Types and macros are
-    /// order-independent (resolved in the collect pass), and only call-head
-    /// symbols count (a lambda parameter sharing a name with a top-level def
-    /// is not mistaken for a call), so they add no edges. Ties break by
-    /// ascending file index, so a package with no cross-file calls keeps its
-    /// file order. On a call cycle the remaining files are emitted in
-    /// ascending order (their references then fail as undefined, as before).
-    fn fileLoweringOrder(self: *Self, roots: []const ast_mod.Node) ![]usize {
+    /// lowerDefs lowers every top-level definition of the package in
+    /// dependency order: a def whose value reads another def is lowered after
+    /// it, regardless of source or file order. Types and macros are already
+    /// order-independent from the collect pass, but a def's *value* — a
+    /// constant, a Proc, a type-alias descriptor — must exist in the values
+    /// index before another def's value can read it. Declaration order breaks
+    /// ties, so a package with no value dependencies keeps its order. On a
+    /// dependency cycle the remaining defs are lowered in declaration order
+    /// (their forward references then fail as undefined, as before).
+    ///
+    /// `scratch_exports` routes a script export's diagnostics to a scratch
+    /// sink: the export's value also compiles as a runtime statement, which
+    /// reports any real failure once (see compileScriptAt).
+    fn lowerDefs(
+        self: *Self,
+        io: std.Io,
+        wo: stores.WO,
+        ro: stores.RO,
+        zctx: *zmyc.Ctx,
+        diags: *Diagnostics,
+        file_scopes: []FileScope,
+        roots: []const ast_mod.Node,
+        ast_index: *AstIndex,
+        values_index: *ValueIndex,
+        builtins: *ValueIndex,
+        macro_index: *MacroIndex,
+        exported: *std.StringHashMapUnmanaged(void),
+        def_order: *std.ArrayList(DefName),
+        scratch_exports: bool,
+    ) !void {
         const alloc = self.allocator;
-        const n = roots.len;
+        const tree = self.treeView();
 
-        // owners maps each top-level lambda def to the file that defines it.
-        var owners: std.StringHashMapUnmanaged(usize) = .empty;
-        defer owners.deinit(alloc);
+        // Gather the package's defs in declaration order: file order, then
+        // source order within each file. Imports and discards are not defs.
+        const DefEntry = struct { file: usize, bind: ast_mod.Bind };
+        var entries: std.ArrayListUnmanaged(DefEntry) = .empty;
+        defer entries.deinit(alloc);
         for (roots, 0..) |root, fi| {
-            const tree = self.treeView();
             const elems = try collectElements(alloc, tree, root);
             defer alloc.free(elems);
             for (elems) |elem| switch (elem) {
                 .bind => |b| {
-                    if (b.value.tag != .Lambda) continue;
-                    try owners.put(alloc, tree.labelName(b.label), fi);
+                    if (importChildren(tree, b.value) != null) continue;
+                    switch (tree.labelKind(b.label)) {
+                        .local, .@"export" => try entries.append(alloc, .{ .file = fi, .bind = b }),
+                        else => {},
+                    }
                 },
                 .loose => {},
             };
         }
 
-        // deps[i * n + j] is true when file i calls a lambda in file j.
-        const deps = try alloc.alloc(bool, n * n);
-        defer alloc.free(deps);
-        @memset(deps, false);
-        const indeg = try alloc.alloc(usize, n);
+        // name -> entry, for the dependency edges below.
+        var index: std.StringHashMapUnmanaged(usize) = .empty;
+        defer index.deinit(alloc);
+        for (entries.items, 0..) |e, i| try index.put(alloc, tree.labelName(e.bind.label), i);
+
+        // rev[j] lists the entries whose value reads def j: the in-degrees to
+        // decrement when j is lowered. indeg[i] is how many defs entry i must
+        // follow.
+        var rev: std.ArrayListUnmanaged(std.ArrayListUnmanaged(usize)) = .empty;
+        defer {
+            for (rev.items) |*r| r.deinit(alloc);
+            rev.deinit(alloc);
+        }
+        for (0..entries.items.len) |_| try rev.append(alloc, .empty);
+        const indeg = try alloc.alloc(usize, entries.items.len);
         defer alloc.free(indeg);
         @memset(indeg, 0);
-
-        for (0..n) |i| {
-            var heads = try collectHeadCallNames(alloc, self.treeView(), roots[i .. i + 1]);
-            defer heads.deinit(alloc);
-            var it = heads.keyIterator();
+        for (entries.items, 0..) |e, i| {
+            var refs = try collectDefRefNames(alloc, tree, e.bind.value);
+            defer refs.deinit(alloc);
+            var it = refs.keyIterator();
             while (it.next()) |name| {
-                const owner = owners.get(name.*) orelse continue;
-                if (owner == i or deps[i * n + owner]) continue;
-                deps[i * n + owner] = true;
+                const j = index.get(name.*) orelse continue;
+                if (j == i) continue;
+                try rev.items[j].append(alloc, i);
                 indeg[i] += 1;
             }
         }
 
-        const order = try alloc.alloc(usize, n);
-        const emitted = try alloc.alloc(bool, n);
+        // Stable topological order: repeatedly lower the lowest-numbered
+        // entry whose dependencies are all lowered.
+        const emitted = try alloc.alloc(bool, entries.items.len);
         defer alloc.free(emitted);
         @memset(emitted, false);
-        var count: usize = 0;
-        while (count < n) {
-            // Emit the lowest-indexed file whose dependencies are all emitted.
-            var k: ?usize = null;
-            for (0..n) |i| {
+        var remaining: usize = entries.items.len;
+        while (remaining > 0) {
+            var pick: ?usize = null;
+            for (0..entries.items.len) |i| {
                 if (!emitted[i] and indeg[i] == 0) {
-                    k = i;
+                    pick = i;
                     break;
                 }
             }
-            if (k == null) {
-                // A cycle: emit the rest in ascending order.
-                for (0..n) |i| {
+            if (pick == null) {
+                // A cycle: lower the rest in declaration order.
+                for (0..entries.items.len) |i| {
                     if (emitted[i]) continue;
                     emitted[i] = true;
-                    order[count] = i;
-                    count += 1;
+                    remaining -= 1;
+                    try self.lowerOneDef(io, wo, ro, zctx, diags, &file_scopes[entries.items[i].file], ast_index, values_index, builtins, macro_index, exported, def_order, entries.items[i].bind, scratch_exports);
                 }
                 break;
             }
-            emitted[k.?] = true;
-            order[count] = k.?;
-            count += 1;
-            for (0..n) |i| {
-                if (!emitted[i] and deps[i * n + k.?]) indeg[i] -= 1;
-            }
+            const k = pick.?;
+            emitted[k] = true;
+            remaining -= 1;
+            try self.lowerOneDef(io, wo, ro, zctx, diags, &file_scopes[entries.items[k].file], ast_index, values_index, builtins, macro_index, exported, def_order, entries.items[k].bind, scratch_exports);
+            for (rev.items[k].items) |dependent| indeg[dependent] -= 1;
         }
-        return order;
+    }
+
+    /// lowerOneDef lowers one top-level definition with its own file's scope,
+    /// recording a failure at the bind's source range. A script export reports
+    /// into a scratch sink (see lowerDefs).
+    fn lowerOneDef(
+        self: *Self,
+        io: std.Io,
+        wo: stores.WO,
+        ro: stores.RO,
+        zctx: *zmyc.Ctx,
+        diags: *Diagnostics,
+        scope: *FileScope,
+        ast_index: *AstIndex,
+        values_index: *ValueIndex,
+        builtins: *ValueIndex,
+        macro_index: *MacroIndex,
+        exported: *std.StringHashMapUnmanaged(void),
+        def_order: *std.ArrayList(DefName),
+        b: ast_mod.Bind,
+        scratch_exports: bool,
+    ) !void {
+        if (scratch_exports and self.treeView().labelKind(b.label) == .@"export") {
+            var scratch = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
+            defer scratch.deinit();
+            self.applyAssign(io, wo, ro, zctx, &scratch, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch {};
+            return;
+        }
+        const spans = self.treeView().diagBindSpan(b.label, b.value);
+        self.applyAssign(io, wo, ro, zctx, diags, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch |e| {
+            try errors.recordErr(diags, e, spans[0], spans[1]);
+        };
+    }
+
+    /// applyNonDefPass runs the compile-phase statements that are not defs:
+    /// directives (tests) and discarded expressions. Definitions were lowered
+    /// separately in dependency order (see lowerDefs); import bindings and type
+    /// defs have no runtime statement, and a file's unassigned expression is
+    /// the entrypoint, resolved after this pass.
+    fn applyNonDefPass(self: *Self, io: std.Io, wo: stores.WO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, test_names: *std.ArrayList([]const u8), root: ast_mod.Node) !void {
+        const elems = try collectElements(self.allocator, self.treeView(), root);
+        defer self.allocator.free(elems);
+        for (elems) |elem| switch (elem) {
+            .loose => |node| {
+                if (isDirective(self.treeView(), node)) {
+                    try self.applyDirective(io, wo, zctx, diags, scope, ast_index, values_index, builtins, macro_index, test_names, .compile, node);
+                }
+            },
+            .bind => |b| {
+                if (self.treeView().labelKind(b.label) != .discard) continue;
+                const spans = self.treeView().diagSpan(b.value);
+                _ = self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, b.value, ast_index) catch |e| {
+                    try errors.recordErr(diags, e, spans[0], spans[1]);
+                };
+            },
+        };
     }
 
     /// applyDirective runs a single top-level directive. A failed directive is
@@ -691,7 +776,13 @@ pub const Compiler = struct {
         // module, but ordinary expressions are skipped. A top-level assignment
         // is a def.
         try self.applyPass(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .collect, root);
-        try self.applyScriptCompilePass(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, root);
+        // Lower defs in dependency order, then the remaining statements. A
+        // script export's compile-time lowering reports into a scratch sink:
+        // its value also compiles below as a runtime statement, which reports
+        // the real failure once.
+        const roots = [_]ast_mod.Node{root};
+        try self.lowerDefs(io, wo, ro, &zctx, diags, (&scope)[0..1], &roots, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, true);
+        try self.applyNonDefPass(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, root);
 
         // A script's locals must each be read at least once; its final
         // expression is the result and counts as their use.
@@ -738,34 +829,6 @@ pub const Compiler = struct {
         };
         if (diags.count() > 0) return error.CompileFailed;
         return lazy_av;
-    }
-
-    /// applyScriptCompilePass is applyPass's compile half for scripts: an
-    /// export's value also compiles at runtime as a body statement (the
-    /// script's Spore is the program below), so its compile-time lowering —
-    /// kept so other defs' values can reference it — reports into a scratch
-    /// sink: a real failure surfaces once, from the runtime statement's
-    /// compile.
-    fn applyScriptCompilePass(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, zctx: *zmyc.Ctx, diags: *Diagnostics, scope: *FileScope, ast_index: *AstIndex, values_index: *ValueIndex, builtins: *ValueIndex, macro_index: *MacroIndex, exported: *std.StringHashMapUnmanaged(void), def_order: *std.ArrayList(DefName), test_names: *std.ArrayList([]const u8), root: ast_mod.Node) !void {
-        const elems = try collectElements(self.allocator, self.treeView(), root);
-        defer self.allocator.free(elems);
-        for (elems) |elem| switch (elem) {
-            .loose => |node| {
-                if (isDirective(self.treeView(), node)) {
-                    try self.applyDirective(io, wo, zctx, diags, scope, ast_index, values_index, builtins, macro_index, test_names, .compile, node);
-                }
-            },
-            .bind => |b| {
-                const spans = self.treeView().diagBindSpan(b.label, b.value);
-                if (self.treeView().labelKind(b.label) == .@"export") {
-                    var scratch = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
-                    defer scratch.deinit();
-                    self.applyAssign(io, wo, ro, zctx, &scratch, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch {};
-                } else {
-                    self.applyAssign(io, wo, ro, zctx, diags, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch |e| try errors.recordErr(diags, e, spans[0], spans[1]);
-                }
-            },
-        };
     }
 
     /// isTypeDef reports whether `value` is a type expression: a def whose
@@ -1063,7 +1126,7 @@ pub const Compiler = struct {
                                 error.InvalidTypeExpr => null,
                                 else => return e,
                             };
-                            if (ty) |t| break :blk try self.typedConst(zctx, io, wo, t, c[1]);
+                            if (ty) |t| break :blk try self.typedConst(zctx, io, wo, diags, values_index, builtins, macro_index, scope, asts, t, c[1]);
                         }
                     }
                 }
@@ -1072,13 +1135,28 @@ pub const Compiler = struct {
         };
     }
 
-    // typedConst materializes a `(T v)` constant: T is a static type and v is a
-    // literal whose natural encoding is re-tagged (or rebuilt) with T's
+    // typedConst materializes a `(T v)` constant: T is a static type and v is
+    // a literal whose natural encoding is re-tagged (or rebuilt) with T's
     // descriptor. Supported literal forms: a String (any string type), a CID
     // (a B256 hash: the 256 bits are the cid's bytes), an Array of Strings (a
-    // List[String]), and a Number (packed into a bit-string type at its
-    // width).
-    fn typedConst(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, ty: myc.DynType, v_node: ast_mod.Node) anyerror!myc.AnyValue {
+    // List[String]), a Number (packed into a bit-string type at its width),
+    // and a body (a Struct/TaggedUnion value, or a body ending in an
+    // expression), which is compiled as a zero-input program and evaluated
+    // now.
+    fn typedConst(
+        self: *Self,
+        zctx: *zmyc.Ctx,
+        io: std.Io,
+        wo: stores.WO,
+        diags: *Diagnostics,
+        values_index: *const ValueIndex,
+        builtins: *const ValueIndex,
+        macro_index: *const MacroIndex,
+        scope: *const FileScope,
+        asts: *const AstIndex,
+        ty: myc.DynType,
+        v_node: ast_mod.Node,
+    ) anyerror!myc.AnyValue {
         switch (self.treeView().asUnion(v_node)) {
             .String => {
                 // The natural String value's descriptor is the string type;
@@ -1125,6 +1203,35 @@ pub const Compiler = struct {
                     else => return error.UnsupportedConst,
                 };
                 return try self.typedConstList(io, wo, lt.elem, items);
+            },
+            .Spore => {
+                // A body literal is a constant when it can be evaluated at
+                // compile time: compile it as a zero-input program against the
+                // resolved type (a Struct/TaggedUnion value's exports name its
+                // fields/cases) and run it now. This is what makes a top-level
+                // `(Version {.tag = ... .hash = ...})` a valid constant.
+                const expected_at = try anyTypeFor(io, wo, ty);
+                const span = self.treeView().diagSpan(v_node);
+                const lazy_av = try codegen.compileScriptProgramAt(
+                    self.ro,
+                    zctx,
+                    io,
+                    wo,
+                    self.allocator,
+                    diags,
+                    &self.builder,
+                    v_node,
+                    span[0],
+                    span[1],
+                    values_index,
+                    builtins,
+                    scope,
+                    macro_index,
+                    asts,
+                    expected_at,
+                    &self.analyzer,
+                );
+                return codegen.vm.doEvalAny(io, self.allocator, self.ro, wo, lazy_av);
             },
             else => return error.UnsupportedConst,
         }
@@ -1369,45 +1476,39 @@ fn firstSegment(tree: astx.Tree, pair: ast_mod.DotPair) []const u8 {
     };
 }
 
-/// collectHeadCallNames returns the bare symbol names appearing as the head
-/// (callee) of an application anywhere in `roots`. Unlike collectUsedNames it
-/// ignores argument and parameter symbols, so a local binding that shares a
-/// name with a top-level function is not mistaken for a call to it. This is
-/// what fileLoweringOrder uses to order files that call a function defined in
-/// a later file of the same package.
-fn collectHeadCallNames(alloc: std.mem.Allocator, tree: astx.Tree, roots: []const ast_mod.Node) !std.StringHashMapUnmanaged(void) {
-    var heads: std.StringHashMapUnmanaged(void) = .empty;
-    errdefer heads.deinit(alloc);
+/// collectDefRefNames returns every name a def's value reads: bare Symbols and
+/// the leftmost segment of DotPairs. Unlike collectUsedNames it does not count
+/// lambda parameter names (a parameter sharing a name with a def is not a read
+/// of it), so the result is safe to use as dependency edges between defs (see
+/// lowerDefs). Assignment labels are skipped; a bind's value is walked.
+fn collectDefRefNames(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.Node) !std.StringHashMapUnmanaged(void) {
+    var refs: std.StringHashMapUnmanaged(void) = .empty;
+    errdefer refs.deinit(alloc);
 
     const Ctx = struct {
         tree: astx.Tree,
-        heads: *std.StringHashMapUnmanaged(void),
+        refs: *std.StringHashMapUnmanaged(void),
         alloc: std.mem.Allocator,
 
         fn mark(c: *const @This(), name: []const u8) !void {
             if (name.len == 0) return;
             if (std.mem.eql(u8, name, "_")) return;
-            try c.heads.put(c.alloc, name, {});
+            try c.refs.put(c.alloc, name, {});
         }
 
         fn walk(c: *@This(), node: ast_mod.Node) anyerror!void {
             switch (c.tree.asUnion(node)) {
-                .SExpr => |children| {
-                    if (children.len > 0 and children[0].tag == .Symbol) {
-                        try c.mark(c.tree.asUnion(children[0]).Symbol);
-                    }
-                    for (children) |ch| try c.walk(ch);
-                },
+                .Symbol => |s| try c.mark(s),
+                .DotPair => |pair| try c.mark(firstSegment(c.tree, pair)),
+                .SExpr => |children| for (children) |ch| try c.walk(ch),
                 .Tuple => |children| for (children) |ch| try c.walk(ch),
                 .Array => |children| for (children) |ch| try c.walk(ch),
                 .Table => |rows| for (rows) |pair| {
                     try c.walk(pair[0]);
                     try c.walk(pair[1]);
                 },
-                .Inputs => |rows| for (rows) |pair| {
-                    try c.walk(pair[0]);
-                    try c.walk(pair[1]);
-                },
+                // Parameter names are binders, not reads; their types are.
+                .Inputs => |rows| for (rows) |pair| try c.walk(pair[1]),
                 .Lambda => |lambda| {
                     try c.walk(lambda.input);
                     try c.walk(lambda.out_type);
@@ -1428,9 +1529,9 @@ fn collectHeadCallNames(alloc: std.mem.Allocator, tree: astx.Tree, roots: []cons
             }
         }
     };
-    var ctx = Ctx{ .tree = tree, .heads = &heads, .alloc = alloc };
-    for (roots) |root| try ctx.walk(root);
-    return heads;
+    var ctx = Ctx{ .tree = tree, .refs = &refs, .alloc = alloc };
+    try ctx.walk(root);
+    return refs;
 }
 
 const Pair = struct {

@@ -821,6 +821,15 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
             continue;
         }
 
+        // A comment is layout: a `:` or `,` inside it says nothing about the
+        // brace's kind. Skip to the end of the line (the loop's own increment
+        // consumes the newline on the next iteration).
+        if (ch == '/' and i + 1 < source.len and source[i + 1] == '/') {
+            i += 2;
+            while (i < source.len and source[i] != '\n') : (i += 1) {}
+            continue;
+        }
+
         switch (ch) {
             '"' => {
                 in_string = true;

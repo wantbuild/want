@@ -62,6 +62,26 @@ pub fn doEval(
     return vm.getResult(Out, dst);
 }
 
+/// doEvalAny is doEval for a dynamically-typed Lazy AnyValue: the lazy's own
+/// descriptor supplies the output type, and the result is returned as an
+/// AnyValue of that type (synced into dst).
+pub fn doEvalAny(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    src: stores.RO,
+    dst: stores.WO,
+    lazy: myc.AnyValue,
+) anyerror!myc.AnyValue {
+    var vm = VM.init(alloc, io, src);
+    defer vm.deinit();
+    try vm.setEvalAny(lazy);
+    while (true) {
+        const step_res = try vm.step(1000);
+        if (step_res.is_halted) break;
+    }
+    return vm.getResult(myc.AnyValue, dst);
+}
+
 pub const do_apply = doApply;
 pub const do_eval = doEval;
 

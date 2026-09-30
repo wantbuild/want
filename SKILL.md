@@ -324,7 +324,7 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 
 | Package | What it provides |
 | --- | --- |
-| `zig` | `zig.rootfs`, `zig.buildArgs jc src pkgfs args` (runs arbitrary `zig build` steps; `zig.build jc src pkgfs` is the `binaries` shorthand), `zig.checkExit`, `zig.run ctx args`, `zig.watch ctx stdin stdout stderr`. |
+| `zig` | `zig.new jc limits platform version` → `zig.Ctx`, then `zig.dist ctx` (the pinned toolchain re-rooted for a container), `zig.pkg ctx src hash`, `zig.buildArgs ctx src pkgfs args` (runs arbitrary `zig build` steps; `zig.build ctx src pkgfs target` is the `binaries` shorthand), `zig.checkExit`, `zig.run ctx args`, `zig.watch ctx stdin stdout stderr`. |
 | `git` | `git.tool jc` — a pinned static git binary, mountable on `PATH` (set `GIT_TEMPLATE_DIR` to an existing dir). |
 | `go` | `go.build`, `go.test`, `go.testBinaries`, `go.GOOS_*`, `go.GOARCH_*`; the toolchain is pinned in `go/go-version.sp`. |
 | `linux` | Container spawning plus mounts, stdio, and network helpers (see the `linux` table below). |
@@ -398,6 +398,10 @@ shape.circle         // active case of a tagged union
 ### Declarations, exports, and scope
 
 - At module/body top level, `name = value` defines a **local** binding.
+- Defs lower in dependency order: a def may read another def declared later
+  in the same file or in another file of the package. Types and macros are
+  order-independent as well; a dependency cycle is diagnosed at the forward
+  reference instead of looping.
 - `.name = value` is an **export** (visible to importers as `pkg.name`).
 - `_ = expr` discards a value.
 - Every local must be read at least once; `_` and exports are exempt.
@@ -515,7 +519,7 @@ Run them with `want sp test <path>` or `want sp test ./...`.
   file". No absolute paths, no `..`.
 - **Determinism.** A task's output is content-addressed and cached; download
   tasks verify a pinned hash. Pin versions/hashes in files like
-  `stdlib/zig/mirrors.sp`, `stdlib/go/go-version.sp`, and
+  `stdlib/zig/dist.sp`, `stdlib/go/go-version.sp`, and
   `stdlib/linux/dist/debian/debian.sp` by editing `version`, `hash`, `topDir`,
   and the tarball/image names together.
 - **Struct values are bodies of exports**, not tables: `{.jobs = ... .input = ...}`.

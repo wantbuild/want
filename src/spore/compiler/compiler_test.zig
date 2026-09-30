@@ -2043,6 +2043,42 @@ test "a top-level numeric typed constant compiles" {
     try expectValue(&r, result, u8, 1);
 }
 
+test "a top-level struct typed constant compiles" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The constant's body is a Struct literal, so it evaluates at compile
+    // time: the fields are folded into a Struct value in the module namespace.
+    const src = ".Platform = (#Struct {.arch = String .n = B32})\n" ++
+        ".X86 = (Platform {.arch = \"x86_64\" .n = 7})\n" ++
+        ".f = \\() AnyValue { (#anyValue X86.n) }\n";
+    const proc_value = try r.compileSymbol(src, "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, 7);
+}
+
+test "a top-level tagged-union typed constant compiles" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The same compile-time evaluation lowers a TaggedUnion literal: the
+    // active case is selected by the body's export.
+    const src = ".Shape = (#TaggedUnion {.circle = B16 .square = B32})\n" ++
+        ".X = (Shape {.square = 9})\n" ++
+        ".f = \\() B32 { X.square }\n";
+    const proc_value = try r.compileSymbol(src, "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u32, 9);
+}
+
 const ns_source =
     \\.Entry = (#Product String AnyValue)
     \\.NS = (#List Entry)
@@ -2242,11 +2278,14 @@ test "cross-file references within a module resolve" {
     defer diags.deinit();
 
     // Each case is a two-file package where the second file references a
-    // symbol defined in the first (or, for the forward case, the first
-    // references a type defined in the second). All must compile cleanly.
+    // symbol defined in the first (or, for the forward cases, the first
+    // references a value or type defined in the second). All must compile
+    // cleanly.
     const cases = [_][2]spore.File{
         // A value reference across files.
         .{ .{ .name = "a.sp", .contents = ".x = 42\n" }, .{ .name = "b.sp", .contents = ".y = x\n" } },
+        // A forward value reference across files.
+        .{ .{ .name = "a.sp", .contents = ".y = x\n" }, .{ .name = "b.sp", .contents = ".x = 42\n" } },
         // A function call and a type reference across files.
         .{ .{ .name = "a.sp", .contents = ".T = (#Product B8 B8)\n.f = \\(x: B8) B8 {x}\n" }, .{ .name = "b.sp", .contents = ".g = \\(x: B8) B8 {(f x)}\n.u = T\n" } },
         // A forward type reference: the first file uses a type defined later.
@@ -2264,6 +2303,87 @@ test "cross-file references within a module resolve" {
         }
         try std.testing.expectEqual(@as(usize, 0), diags.count());
     }
+}
+
+test "a def may reference a def declared later" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
+    defer diags.deinit();
+
+    // The constant chain is declared in reverse dependency order: stable
+    // reads v, v reads the type V, and f reads stable.
+    const source =
+        \\.V = (#Struct {.n = B8})
+        \\.f = \() B8 { stable.n }
+        \\.stable = v
+        \\.v = (V {.n = 7})
+        \\
+    ;
+    const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
+    const output = try compileFiles(&store, &diags, files[0..]);
+    _ = output;
+    if (diags.count() > 0) {
+        const rendered = try diags.render(allocator);
+        defer allocator.free(rendered);
+        std.debug.print("DIAGS:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    // The lowered values are real: f returns v's field through the alias.
+    var r = Runner.init();
+    defer r.deinit();
+    const f = try r.compileSymbol(source, "f");
+    const InputT = myc.Product(&.{});
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{} });
+    const result = try r.runProcSync(f, args);
+    try expectValue(&r, result, u8, 7);
+}
+
+test "a def dependency cycle is diagnosed, not looped" {
+    const allocator = std.testing.allocator;
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
+    defer diags.deinit();
+
+    const files = [_]spore.File{.{ .name = "a.sp", .contents = ".a = b\n.b = a\n" }};
+    _ = try compileFiles(&store, &diags, files[0..]);
+
+    // A cycle falls back to declaration order, so the forward reference is
+    // reported as an undefined symbol (and compilation terminates instead of
+    // recursing forever).
+    try std.testing.expect(diags.count() > 0);
+
+    // A cyclic *type* alias is bounded the same way.
+    const alias_files = [_]spore.File{.{ .name = "t.sp", .contents = ".T = U\n.U = T\n.f = \\(x: T) Unit {}\n" }};
+    _ = try compileFiles(&store, &diags, alias_files[0..]);
+    try std.testing.expect(diags.count() > 0);
+}
+
+test "deeply nested structural types resolve" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The alias bound counts alias follows, not structural nesting: a Struct
+    // nested far deeper than max_type_alias_depth must still resolve. If it
+    // did not, T would fall back to a flat literal encoding instead of a
+    // type alias (an AnyType-carrying value).
+    var src: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer src.deinit();
+    try src.writer.writeAll(".T = ");
+    var i: usize = 0;
+    while (i < 64) : (i += 1) try src.writer.writeAll("(#Struct {.v = ");
+    try src.writer.writeAll("B8");
+    i = 0;
+    while (i < 64) : (i += 1) try src.writer.writeAll("})");
+    try src.writer.writeAll("\n");
+    const text = try src.toOwnedSlice();
+    defer std.testing.allocator.free(text);
+
+    const t = try r.compileSymbol(text, "T");
+    try std.testing.expectEqual(myc.TypeCode.ANY_TYPE, t._type.type2.code);
 }
 
 test "a function call with a B8 return type compiles" {
@@ -3182,7 +3302,7 @@ test "#map builds the zig mirror urls from a base list" {
     var r = Runner.init();
     defer r.deinit();
 
-    // The mirrors.sp shape: a base-URL list mapped through a non-capturing
+    // The dist.sp shape: a base-URL list mapped through a non-capturing
     // proc that appends "/" ++ tarballName (both defs, not captures).
     const proc_value = try r.compileSymbol(
         \\.tarballName = (String "zig-x86_64-linux-0.17.0-dev.2131+d08989840.tar.xz")

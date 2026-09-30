@@ -205,6 +205,44 @@ pub const VM = struct {
         self.state = .Ready;
     }
 
+    /// setEvalAny is setEval for a dynamically-typed Lazy AnyValue: the output
+    /// type is not named at comptime, so the lazy value's own descriptor
+    /// (`Lazy[T]`) supplies the context its program compiles (and is analyzed)
+    /// with, and the result is a value of exactly that type. This is what
+    /// lets a compile-time constant be evaluated without knowing T in Zig.
+    pub fn setEvalAny(self: *VM, lazy: myc.AnyValue) !void {
+        if (self.state != .Uninitialized and self.state != .Reset) {
+            return error.InvalidState;
+        }
+        self.checker.ro = self.reader();
+        self.checker.io_handler = self.io_handler;
+
+        // Every Lazy[T] has the same layout (a single AnyProg), so the value
+        // can be loaded as Lazy[Opaque] regardless of its real T.
+        const lz = try myc.load(
+            myc.Lazy(myc.Opaque),
+            self.io,
+            self.reader(),
+            myc.Ref(myc.Lazy(myc.Opaque)){ .cid = lazy.ref.cid },
+        );
+        const any_prog: myc.AnyProg = lz.prog;
+
+        const prog = try self.loadProg(any_prog);
+        if (prog.nodes.len == 0) {
+            self.result_value = prog.data;
+            self.state = .Halted;
+            return;
+        }
+
+        // The lazy's own `Lazy{out}` descriptor is the declared context.
+        const ctx: myc.ProgCtx = .{ .lazy = .{ .out = lazy._type } };
+        const bc = try self.getOrCompile(any_prog, prog, ctx);
+        const lazy_bytes = try self.arena.allocator().dupe(u8, std.mem.asBytes(&lz));
+
+        try self.pushFrame(prog, bc, 0, .inl, lazy_bytes, null);
+        self.state = .Ready;
+    }
+
     pub fn setApply(self: *VM, comptime In: type, comptime Out: type, proc: myc.Proc(In, Out), args: In) !void {
         if (self.state != .Uninitialized and self.state != .Reset) {
             return error.InvalidState;

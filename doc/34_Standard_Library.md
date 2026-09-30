@@ -16,7 +16,9 @@ ns    = (#import "core:ns")
 
 Callers are responsible for spawning and awaiting Jobs through their job port;
 the standard library functions take that port (`build.JobCtx`) as their first
-argument, by convention.
+argument, by convention.  A tool package may set up a package-specific context
+instead and take it first: the `zig` commands take a `zig.Ctx` (built with
+`zig.new` from the job port, limits, platform, and version).
 
 ## `build`
 The core of the build library (`stdlib/build`).
@@ -141,20 +143,32 @@ The pinned Go toolchain.
 ## `zig`
 The pinned Zig toolchain.
 
-- `latest jc -> FS`: the pinned distribution.
-- `rootfs jc dist -> FS`.
-- `buildArgs jc src pkgfs args -> CSpawnResult`: run `zig build` with arbitrary
+- `Ctx`: the zig environment (`(#Struct {.jc = JobCtx .limits = Limits
+  .platform = Platform .version = Version .env = (#List String)})`).  Commands
+  take it as their first argument.
+- `new jc limits platform version -> Ctx`: set up the environment once, then
+  hand it to every command.  `platform`/`version` select the toolchain; `jc`
+  and `limits` are the job resources commands run under.
+- `LATEST`, `STABLE`, `v0_16_0`: the pinned `Version` values; `x86_64_linux` is
+  the pinned `Platform`.
+- `dist ctx -> FS`: download the pinned distribution and re-root it as a
+  container root.
+- `pkg ctx src hash -> FS`: fetch the `build.zig.zon` dependencies of `src`
+  through `zig build --fetch`, audited against `hash` (the `zig-pkg`
+  fingerprint).
+- `buildArgs ctx src pkgfs args -> CSpawnResult`: run `zig build` with arbitrary
   `args` (e.g. `test`) over `src`, mounting `pkgfs` for dependencies; returns the
   exit code plus the captured output tree.
-- `build jc src pkgfs -> FS`: run the `binaries` step and return its output
-  tree.
+- `build ctx src pkgfs target -> FS`: run the `binaries` step for the Zig target
+  triple `target` and return its output tree.
 - `checkExit code -> Unit`: fault the build unless `code` is zero.
 - `run ctx args -> AnyValue`: run the compiler with stdio wired to the host.
 - `watch ctx stdin stdout stderr -> B8`.
 
-## `zig/mirrors`
-The Zig release pins and the mirror URLs used to fetch them: `version`, `hash`,
-`topDir`, `tarballName`, `urls`.
+## `zig/dist`
+The Zig release pins and the mirror URLs used to fetch them (`stdlib/zig/dist.sp`,
+part of the `zig` package): `Version`, `LATEST`, `STABLE`, `v0_16_0`, `Platform`,
+`x86_64_linux`, `tarballName`, `topDir`, `dist`, and `mkurls`.
 
 ## `mdbook`
 Renders a markdown book to static HTML, using the pinned static-musl mdbook

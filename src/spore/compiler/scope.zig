@@ -415,14 +415,21 @@ fn buildTypeInfo(fields: []const StructLayoutField) anyerror!myccanon.TypeInfo {
 /// bare or as `#name` intrinsics) and the prelude aliases; named types are
 /// resolved by re-evaluating their `def` AST from `ast_index`, or, for a
 /// compound `{pkg}.{symbol}` name, from the imported module's type alias
-/// dumped into `file_scope`.
+/// dumped into `file_scope`. Alias chains are bounded by
+/// `max_type_alias_depth`, so a cyclic alias resolves to InvalidTypeExpr
+/// instead of recursing forever.
 pub fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, node: ast_mod.Node) anyerror!myc.DynType {
+    return resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, node, 0);
+}
+
+fn resolveTypeDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, node: ast_mod.Node, depth: usize) anyerror!myc.DynType {
+    if (depth > max_type_alias_depth) return error.InvalidTypeExpr;
     return switch (tree.asUnion(node)) {
-        .Symbol => |s| try resolveTypeSym(allocator, io, wo, ro, file_scope, ast_index, tree, s),
+        .Symbol => |s| try resolveTypeSymDepth(allocator, io, wo, ro, file_scope, ast_index, tree, s, depth),
         .DotPair => blk: {
             var buf: [astx.symbol_name_buf_len]u8 = undefined;
             const name = tree.symbolName(node, &buf) orelse return error.InvalidTypeExpr;
-            break :blk try resolveTypeSym(allocator, io, wo, ro, file_scope, ast_index, tree, name);
+            break :blk try resolveTypeSymDepth(allocator, io, wo, ro, file_scope, ast_index, tree, name, depth);
         },
         // A bare `#Bit` (or the zero-argument `#Product`/`#Sum`) in a type
         // position.
@@ -432,12 +439,17 @@ pub fn resolveType(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: 
             .Sum => .{ .sum = &.{} },
             else => error.InvalidTypeExpr,
         },
-        .SExpr => |children| try resolveTypeSExpr(allocator, io, wo, ro, file_scope, ast_index, tree, children),
+        .SExpr => |children| try resolveTypeSExprDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children, depth),
         else => error.InvalidTypeExpr,
     };
 }
 
 pub fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, s: []const u8) anyerror!myc.DynType {
+    return resolveTypeSymDepth(allocator, io, wo, ro, file_scope, ast_index, tree, s, 0);
+}
+
+fn resolveTypeSymDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, s: []const u8, depth: usize) anyerror!myc.DynType {
+    if (depth > max_type_alias_depth) return error.InvalidTypeExpr;
     if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
     if (std.mem.eql(u8, s, "AnyType")) return .{ .any_type = .{} };
     if (std.mem.eql(u8, s, "Bit")) return .{ .bit = .{} };
@@ -452,7 +464,7 @@ pub fn resolveTypeSym(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, r
     }
     // A defined type alias: re-evaluate its `def` value as a type expression.
     if (ast_index.get(s)) |type_ast| {
-        return resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, type_ast);
+        return resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, type_ast, depth + 1);
     }
     // A cross-package type alias (`{pkg}.{symbol}`, dumped by dumpModule): the
     // imported module exports it as a value whose dynamic type is an AnyType,
@@ -499,7 +511,7 @@ pub fn resolveStructLayout(allocator: std.mem.Allocator, io: std.Io, wo: stores.
 /// (`(#Struct {.a = String .b = String})`). Locals and bare statements have
 /// no meaning in a type declaration, and the removed `{name: Type}` table
 /// form is rejected, both with InvalidTypeExpr.
-fn typeFieldsFromBody(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, body: ast_mod.Spore) anyerror![]StructLayoutField {
+fn typeFieldsFromBody(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, body: ast_mod.Spore, depth: usize) anyerror![]StructLayoutField {
     var fields: std.ArrayList(StructLayoutField) = .empty;
     errdefer fields.deinit(allocator);
     var it = ElementIterator{ .tree = tree, .spore = body };
@@ -508,7 +520,7 @@ fn typeFieldsFromBody(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, r
             if (tree.labelKind(b.label) != .@"export") return error.InvalidTypeExpr;
             try fields.append(allocator, .{
                 .name = tree.labelName(b.label),
-                .ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, b.value),
+                .ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, b.value, depth),
             });
         },
         .loose => return error.InvalidTypeExpr,
@@ -541,7 +553,7 @@ pub fn resolveStructLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: st
             };
             if (!head) return null;
             const fields = switch (children[1].asUnion(tree.buf, tree.nodes)) {
-                .Spore => |body| try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, tree, body),
+                .Spore => |body| try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, tree, body, depth),
                 else => return error.InvalidTypeExpr,
             };
             return .{ .fields = fields };
@@ -604,7 +616,7 @@ pub fn resolveUnionLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: sto
             };
             if (!head) return null;
             const fields = switch (children[1].asUnion(tree.buf, tree.nodes)) {
-                .Spore => |body| try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, tree, body),
+                .Spore => |body| try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, tree, body, depth),
                 else => return error.InvalidTypeExpr,
             };
             return .{ .fields = fields };
@@ -784,6 +796,11 @@ fn unionLayoutFromScope(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, fil
 }
 
 pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, children: []const ast_mod.Node) anyerror!myc.DynType {
+    return resolveTypeSExprDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children, 0);
+}
+
+fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, children: []const ast_mod.Node, depth: usize) anyerror!myc.DynType {
+    if (depth > max_type_alias_depth) return error.InvalidTypeExpr;
     if (children.len == 0) return error.InvalidTypeExpr;
     const tn: ?TypeName = switch (children[0].asUnion(tree.buf, tree.nodes)) {
         // The type constructor spelled as a `#name` intrinsic.
@@ -809,7 +826,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
         .product => {
             var fields: std.ArrayList(myc.AnyType) = .empty;
             defer fields.deinit(allocator);
-            try collectFields(allocator, io, wo, ro, file_scope, ast_index, tree, children, &fields);
+            try collectFieldsDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children, &fields, depth);
             const slice = try allocator.allocWithOptions(myc.AnyType, fields.items.len, std.mem.Alignment.@"1", null);
             @memcpy(slice, fields.items);
             return .{ .product = slice };
@@ -817,18 +834,18 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
         .sum => {
             var fields: std.ArrayList(myc.AnyType) = .empty;
             defer fields.deinit(allocator);
-            try collectFields(allocator, io, wo, ro, file_scope, ast_index, tree, children, &fields);
+            try collectFieldsDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children, &fields, depth);
             const slice = try allocator.allocWithOptions(myc.AnyType, fields.items.len, std.mem.Alignment.@"1", null);
             @memcpy(slice, fields.items);
             return .{ .sum = slice };
         },
         .list => {
             if (children.len != 2) return error.InvalidTypeExpr;
-            return .{ .list = .{ .elem = try anyTypeFor(io, wo, try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[1])) } };
+            return .{ .list = .{ .elem = try anyTypeFor(io, wo, try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth)) } };
         },
         .array => {
             if (children.len != 3) return error.InvalidTypeExpr;
-            const elem = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[1]);
+            const elem = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
             const len: u32 = switch (children[2].asUnion(tree.buf, tree.nodes)) {
                 .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
                 else => return error.InvalidTypeExpr,
@@ -841,8 +858,8 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             // port typed `(Port (Product String AnyValue) AnyValue)` checks its
             // `interact` argument against the real request shape.
             if (children.len != 3) return error.InvalidTypeExpr;
-            const motor = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[1]);
-            const sensor = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[2]);
+            const motor = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
+            const sensor = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[2], depth);
             return .{ .port = .{
                 .motor = try anyTypeFor(io, wo, motor),
                 .sensor = try anyTypeFor(io, wo, sensor),
@@ -850,7 +867,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
         },
         .ref => {
             if (children.len != 2) return error.InvalidTypeExpr;
-            const elem = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[1]);
+            const elem = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
             return .{ .ref = .{ .elem = try anyTypeFor(io, wo, elem) } };
         },
         .@"struct" => {
@@ -862,7 +879,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             const fields = try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, tree, switch (children[1].asUnion(tree.buf, tree.nodes)) {
                 .Spore => |body| body,
                 else => return error.InvalidTypeExpr,
-            });
+            }, depth);
             defer allocator.free(fields);
             const built = try buildStructType(io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
@@ -876,7 +893,7 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             const fields = try typeFieldsFromBody(allocator, io, wo, ro, file_scope, ast_index, tree, switch (children[1].asUnion(tree.buf, tree.nodes)) {
                 .Spore => |body| body,
                 else => return error.InvalidTypeExpr,
-            });
+            }, depth);
             defer allocator.free(fields);
             const built = try buildUnionType(io, wo, .{ .fields = fields });
             return .{ .distinct = built.d };
@@ -951,8 +968,8 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
         },
         .proc => {
             if (children.len != 3) return error.InvalidTypeExpr;
-            const in = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[1]);
-            const out = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[2]);
+            const in = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
+            const out = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[2], depth);
             return .{ .proc = .{ .in = try anyTypeFor(io, wo, in), .out = try anyTypeFor(io, wo, out) } };
         },
         .closure => {
@@ -960,9 +977,9 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
             // resolved type is a Distinct whose base is
             // `Product[Ctx, Proc[Product[Ctx, In], Out]]`.
             if (children.len != 4) return error.InvalidTypeExpr;
-            const in_ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[1]);
-            const out_ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[2]);
-            const ctx_ty = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, children[3]);
+            const in_ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
+            const out_ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[2], depth);
+            const ctx_ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[3], depth);
             const built = try buildClosureType(io, wo, try anyTypeFor(io, wo, in_ty), try anyTypeFor(io, wo, out_ty), try anyTypeFor(io, wo, ctx_ty));
             return .{ .distinct = built.d };
         },
@@ -974,9 +991,14 @@ pub fn resolveTypeSExpr(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO,
 /// structural: their type expressions are positional, never name-keyed tables
 /// (named fields belong to `#Struct`/`#TaggedUnion`).
 pub fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, children: []const ast_mod.Node, out: *std.ArrayList(myc.AnyType)) anyerror!void {
+    return collectFieldsDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children, out, 0);
+}
+
+fn collectFieldsDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, children: []const ast_mod.Node, out: *std.ArrayList(myc.AnyType), depth: usize) anyerror!void {
+    if (depth > max_type_alias_depth) return error.InvalidTypeExpr;
     if (children.len == 1) return; // empty (Product)/(Sum)
     for (children[1..]) |c| {
-        const ft = try resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, c);
+        const ft = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, c, depth);
         try out.append(allocator, try anyTypeFor(io, wo, ft));
     }
 }

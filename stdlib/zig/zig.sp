@@ -1,4 +1,4 @@
-std    = (#import "build")
+b      = (#import "build")
 git    = (#import "git")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
@@ -6,29 +6,30 @@ ns     = (#import "core:ns")
 paths  = (#import "build/paths")
 sys    = (#import "sys")
 
-/// latest fetches the pinned Zig distribution tracked by mirrors.sp through
-/// the download executor and expands it into a wantfs tree. The archive is
-/// xz-compressed, so `download.tree` detects the container by magic bytes and
-/// decompresses it before unpacking the tar. The mirror URLs are built by
-/// mirrors.sp's `urls` proc, which maps "/" ++ tarballName over the mirror
-/// bases; each mirror is tried in order until the tarball's sha256 matches the
-/// pinned hash.
-latest = \(jc: std.JobCtx) std.FS {
-    (std.downloadTree jc {
-        .urls   = (urls)
-        .hash   = hash
-        .algo   = "sha256"
-        .format = tar
-    })
-}
+/// Ctx defines a zig environment: the job port commands spawn through, the
+/// resource ceiling they run under, the platform and version of the toolchain
+/// to use, and an `env` slot reserved for a command-wide environment (empty
+/// and unused for now: each command carries the environment its container
+/// needs). Callers set it up once with new and hand it to every zig command.
+.Ctx = (#Struct {
+    .jc       = b.JobCtx
+    .limits   = b.Limits
+    .platform = Platform
+    .version  = Version
+    .env      = (#List String)
+})
 
-/// rootfs re-roots the downloaded distribution so its top-level directory
-/// (e.g. "zig-x86_64-linux-0.17.0-dev.2307+392b17125") becomes the container
-/// root. The zig toolchain is fully self-contained (a statically-linked `zig`
-/// binary plus its bundled lib/), so this re-rooted tree is all a container
-/// needs to run zig.
-.rootfs = \(jc: std.JobCtx, dist: std.FS) std.FS {
-    (std.pickRoot jc dist topDir)
+/// new creates a new Ctx. `platform` and `version` select the toolchain to
+/// fetch; `jc` and `limits` are the job resources commands run under. `env`
+/// is empty for now: each command carries the environment its container needs.
+.new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, version: Version) Ctx {
+    (Ctx {
+        .jc       = jc
+        .limits   = limits
+        .platform = platform
+        .version  = version
+        .env      = []
+    })
 }
 
 /// pkgFetchScript runs the dependency fetch. A Debian userland supplies `sh`
@@ -45,22 +46,34 @@ latest = \(jc: std.JobCtx) std.FS {
 /// spore string is delimited by double quotes).
 pkgFetchScript = (String "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; mkdir -p /out; exec /zig/zig build --fetch --build-file /src/build.zig.zon --pkg-dir /out")
 
+/// Pin is the download.checked input behind pkg: the module manifests (the
+/// root build.zig.zon and the build.zig.zon of every path dependency it names)
+/// plus the platform and version of the toolchain to fetch. The callback must
+/// be a plain Proc with no captures, so platform/version ride in the pin and
+/// fetchPkgs rebuilds its Ctx from the callback's job port.
+Pin = (#Struct {
+    .manifests = b.FS
+    .platform  = Platform
+    .version   = Version
+})
+
 /// fetchPkgs is the download.checked callback behind pkg: it takes the
-/// callback context (jobs + internet) and the opaque pin (the module's
-/// build.zig.zon, the only file the fetch reads), and runs `zig build --fetch`
-/// in a network-enabled Debian container with the pinned Zig distribution at
-/// /zig. The pinned ca-certificates roots are mounted at /etc/ssl/certs so the
-/// fetch can verify the git+https dependencies. The fetched package directory
-/// is captured from the /out mount and returned. It is a capture-free Proc so
-/// the download executor can apply it directly.
-fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
-    jc       = dc.jobs
-    manifest = (#unwrapAnyValue std.FS pin)
-    deb      = (debian.rootfs jc)
-    roots    = (debian.caRoots jc)
-    dist     = (latest jc)
-    tool     = (rootfs jc dist)
-    res      = (linux.run jc {
+/// callback context (jobs + internet) and the opaque pin (a Pin), rebuilds the
+/// zig Ctx from the callback's job port and the pin's platform/version, and
+/// runs `zig build --fetch` in a network-enabled Debian container with the
+/// pinned Zig distribution at /zig. The pinned ca-certificates roots are
+/// mounted at /etc/ssl/certs so the fetch can verify the git+https
+/// dependencies. The fetched package directory is captured from the /out mount
+/// and returned. It is a capture-free Proc so the download executor can apply
+/// it directly.
+fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
+    p     = (#unwrapAnyValue Pin pin)
+    jc    = dc.jobs
+    ctx   = (new jc (b.limits jc) p.platform p.version)
+    deb   = (debian.rootfs jc)
+    roots = (debian.caRoots jc)
+    tool  = (dist ctx)
+    res   = (linux.run jc {
         .init    = (linux.initPath "/bin/sh")
         .args    = ["/bin/sh", "-c", pkgFetchScript]
         .env     = [
@@ -77,14 +90,15 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
             (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
             (linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
             (linux.mount "/zig" (linux.snapshot tool)),
-            (linux.mount "/src" (linux.snapshot manifest)),
+            (linux.mount "/src" (linux.snapshot p.manifests)),
             (linux.mount "/out" (linux.output)),
             // The fetch caches stay per-run (a drive), unlike the build caches
             // in buildArgs: the returned package tree is content-pinned by
             // download.checked, and a warm Zig cache can produce a slightly
             // different tree, which the pin rejects as a checksum mismatch.
             (linux.mount "/state" (linux.drive 8589934592)),
-            (linux.mount "/tmp" (linux.tmpfs 10000000)), // 10 MB tmpfs
+            (linux.mount "/tmp" (linux.tmpfs 10000000)),
+            // 10 MB tmpfs
             (linux.mount "/proc" (linux.procfs)),
             (linux.mount "/dev" (linux.emptyDir)),
             (linux.mount "/dev/null" (linux.devNull)),
@@ -102,22 +116,28 @@ fetchPkgs = \(dc: std.DownloadCtx, pin: AnyValue) std.FS {
 
 /// pkg fetches the Zig dependencies declared by the build.zig.zon in the
 /// source tree `src` and returns the resulting zig-pkg directory as a
-/// build.FS. The fetch task carries the module's manifests — the root
+/// b.FS. The fetch task carries the module's manifests — the root
 /// build.zig.zon and the build.zig.zon of every path dependency it names
 /// (e.g. this module's `vendor/`) — because `zig build --fetch` resolves each
 /// path dependency's manifest to discover the remote dependencies it brings
-/// in. Editing any other file in `src` keeps the same task and its cached
+/// in, plus the toolchain platform/version the fetch should run with (see
+/// Pin). Editing any other file in `src` keeps the same task and its cached
 /// package directory instead of refetching. The fetch runs in a
 /// network-enabled container and its result is audited by download.checked
 /// against `hash`: on a checksum mismatch the build faults with a Failure
 /// naming the actual checksum, which should be pasted back into the caller's
 /// pin.
-.pkg = \(jc: std.JobCtx, src: std.FS, hash: B256) std.FS {
-    manifests = (std.filterPaths jc src (paths.suffix "build.zig.zon"))
+.pkg = \(ctx: Ctx, src: b.FS, hash: B256) b.FS {
+    manifests = (b.filterPaths ctx.jc src (paths.suffix "build.zig.zon"))
+    pin       = (Pin {
+        .manifests = manifests
+        .platform  = ctx.platform
+        .version   = ctx.version
+    })
 
-    (std.downloadChecked jc {
+    (b.downloadChecked ctx.jc {
         .fs    = fetchPkgs
-        .input = (#anyValue manifests)
+        .input = (#anyValue pin)
         .hash  = hash
     })
 }
@@ -154,13 +174,12 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// tmpfs is never involved. The container has no network, so build steps may
 /// only use dependencies already in `pkgfs` or the source tree. stdout/stderr
 /// stream to the job log.
-.buildArgs = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS, args: (#List String)) linux.CSpawnResult {
-    deb  = (debian.rootfs jc)
-    dist = (latest jc)
-    tool = (rootfs jc dist)
-    gitt = (git.tool jc)
+.buildArgs = \(ctx: Ctx, src: b.FS, pkgfs: b.FS, args: (#List String)) linux.CSpawnResult {
+    deb  = (debian.rootfs ctx.jc)
+    tool = (dist ctx)
+    gitt = (git.tool ctx.jc)
 
-    (linux.run jc {
+    (linux.run ctx.jc {
         .init    = (linux.initPath "/zig/zig")
         .args    = (#concat ((#List String) ["/zig/zig", "build"]) (#concat args buildFlags))
         .env     = [
@@ -224,8 +243,8 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// failed build yields whatever zig wrote before failing, which the caller
 /// observes as a missing or partial tree. Use checkExit when a failure must
 /// fault the build.
-.build = \(jc: std.JobCtx, src: std.FS, pkgfs: std.FS, target: String) std.FS {
-    res = (buildArgs jc src pkgfs ((#List String) [
+.build = \(ctx: Ctx, src: b.FS, pkgfs: b.FS, target: String) b.FS {
+    res = (buildArgs ctx src pkgfs ((#List String) [
         "binaries",
         "-Draylib_display=headless",
         (#concat "-Dtarget=" target),
@@ -255,9 +274,9 @@ zigFailed = \(av: AnyValue) Unit {
 /// unpacked distribution, wiring stdio to the host and forwarding `args` to
 /// the `zig` binary. The container's exit code is returned.
 .run = \(ctx: sys.Ctx, args: (#List String)) AnyValue {
-    jc   = (std.jobctx ctx)
-    dist = (latest jc)
-    tool = (rootfs jc dist)
+    jc   = (b.jobctx ctx)
+    zctx = (new jc (b.limits jc) x86_64_linux LATEST)
+    tool = (dist zctx)
     res  = (linux.run jc {
         .init    = (linux.initPath "/zig")
         .args    = (#concat ((#List String) ["/zig"]) args)
@@ -296,10 +315,10 @@ StdIO = (#Port Unit Unit)
 /// project's UI compile. Change that argument to build a displayable binary in
 /// a container that has the matching Wayland libraries installed.
 .watch = \(ctx: sys.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
-    jc   = (std.jobctx ctx)
+    jc   = (b.jobctx ctx)
+    zctx = (new jc (b.limits jc) x86_64_linux LATEST)
     deb  = (debian.rootfs jc)
-    dist = (latest jc)
-    tool = (rootfs jc dist)
+    tool = (dist zctx)
     res  = (linux.run jc {
         .init    = (linux.initPath "/zig/zig")
         .args    = ["/zig/zig", "build", "--watch", "-Draylib_display=headless"]

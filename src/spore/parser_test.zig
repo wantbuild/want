@@ -85,6 +85,11 @@ test "parser table" {
         .{ .source = "{a b}", .expected = .{ .tag = .Spore } },
         .{ .source = "{x = 1 x}", .expected = .{ .tag = .Spore } },
         .{ .source = "{key: value}", .expected = .{ .tag = .Table } },
+        // A `:` or `,` inside a comment is not table/tuple syntax, and a
+        // string's contents are opaque to the kind scan.
+        .{ .source = "{a // x: y\nb}", .expected = .{ .tag = .Spore } },
+        .{ .source = "{a // x, y\nb}", .expected = .{ .tag = .Spore } },
+        .{ .source = "{\"a:b\"}", .expected = .{ .tag = .Spore } },
         .{ .source = "[]", .expected = .{ .tag = .Array } },
         .{ .source = "\\(a: B32, b: B32) B32 {(bits.addB32 a b)}", .expected = .{ .tag = .Lambda } },
         .{ .source = "\\() Unit {}", .expected = .{ .tag = .Lambda } },
