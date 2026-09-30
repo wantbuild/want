@@ -2,10 +2,11 @@ build = (#import "want:build")
 paths = (#import "want:build/paths")
 
 .input = [
-    (paths.unit "./execs") // depend on the output build/execs.want
+    (paths.unit "./execs"), // depend on the output build/execs.want
 ]
-.do = \(ctx: build.Ctx) build.FS {
+.do    = \(ctx: build.Ctx) build.FS {
     jc = ctx.jobs
+
     (build.place jc [
         (build.ent "path1" ctx.input),
     ])

@@ -6,7 +6,7 @@ paths  = (#import "want:build/paths")
 // unit target's output lands at build/doc/ (index.html and friends), which is
 // what gets published to doc.wantbuild.io.
 .input = [
-    (paths.prefix "doc/")
+    (paths.prefix "doc/"),
 ]
 
 // book.toml is passed to mdbook.build as the book's configuration.
@@ -34,5 +34,6 @@ summary = (String "# Summary
 .do = \(ctx: build.Ctx) build.FS {
     jc  = ctx.jobs
     src = (build.pick jc ctx.input "doc")
+
     (mdbook.build jc src book_toml summary)
 }

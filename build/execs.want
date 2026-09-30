@@ -19,35 +19,26 @@ Target = (#Struct {
     .triple = String
 })
 
-.input = [
-    (paths.unit "build.zig")
-    (paths.unit "build.zig.zon")
-    (paths.prefix "src/")
-    (paths.prefix "stdlib/")
-    (paths.prefix "vendor/")
-    (paths.prefix "./zig-pkg/")
-]
-.do = \(ctx: build.Ctx) build.FS {
+.input = [(paths.unit "build.zig"), (paths.unit "build.zig.zon"), (paths.prefix "src/"), (paths.prefix "stdlib/"), (paths.prefix "vendor/"), (paths.prefix "./zig-pkg/")]
+.do    = \(ctx: build.Ctx) build.FS {
     // input is the filtered view of the filesystem based on needs, defined above
     input = ctx.input
-    jc = ctx.jobs
-
+    jc    = ctx.jobs
     // The Zig dependencies come from build/zig-pkg (fetched once, audited
     // against its pinned checksum); the same package directory is mounted at
     // /src/zig-pkg (ZIG_LOCAL_PKG_DIR) for every target's build.
     zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
-    pkgfs = (build.pickRoot jc input "build/zig-pkg")
-
+    pkgfs  = (build.pickRoot jc input "build/zig-pkg")
     // targets is the release matrix: every platform to build and publish.
     targets = ((#List Target) [
         {.os = "linux" .arch = "amd64" .triple = "x86_64-linux-musl"},
     ])
-
     // Build each target in its own container and mount its binary under
     // want_<os>_<arch>.
     ents = (#map targets \(t: Target) build.PlaceEnt {
-        out = (zig.build zigctx input pkgfs t.triple)
-        name = (#flatten (#list ["want_" t.os "_" t.arch]))
+        out  = (zig.build zigctx input pkgfs t.triple)
+        name = (#flatten (#list ["want_", t.os, "_", t.arch]))
+
         (build.ent name (build.fileAt jc out "want"))
     })
 
