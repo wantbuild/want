@@ -1,34 +1,34 @@
 /// GOOS constants name every operating system Go can target. Only linux is
 /// wired up by this module today; the rest are here so callers can spell the
 /// target explicitly and so the vocabulary can be completed later.
-.GOOS_Aix       = (String "aix")
-.GOOS_Android   = (String "android")
-.GOOS_Darwin    = (String "darwin")
-.GOOS_Dragonfly = (String "dragonfly")
-.GOOS_Freebsd   = (String "freebsd")
-.GOOS_Illumos   = (String "illumos")
-.GOOS_Ios       = (String "ios")
-.GOOS_Js        = (String "js")
-.GOOS_Linux     = (String "linux")
-.GOOS_Netbsd    = (String "netbsd")
-.GOOS_Openbsd   = (String "openbsd")
-.GOOS_Plan9     = (String "plan9")
-.GOOS_Solaris   = (String "solaris")
-.GOOS_Wasip1    = (String "wasip1")
-.GOOS_Windows   = (String "windows")
+.GOOS_Aix       = "aix"
+.GOOS_Android   = "android"
+.GOOS_Darwin    = "darwin"
+.GOOS_Dragonfly = "dragonfly"
+.GOOS_Freebsd   = "freebsd"
+.GOOS_Illumos   = "illumos"
+.GOOS_Ios       = "ios"
+.GOOS_Js        = "js"
+.GOOS_Linux     = "linux"
+.GOOS_Netbsd    = "netbsd"
+.GOOS_Openbsd   = "openbsd"
+.GOOS_Plan9     = "plan9"
+.GOOS_Solaris   = "solaris"
+.GOOS_Wasip1    = "wasip1"
+.GOOS_Windows   = "windows"
 
 /// GOARCH constants name every architecture Go can target.
-.GOARCH_386      = (String "386")
-.GOARCH_Amd64    = (String "amd64")
-.GOARCH_Arm      = (String "arm")
-.GOARCH_Arm64    = (String "arm64")
-.GOARCH_Loong64  = (String "loong64")
-.GOARCH_Mips     = (String "mips")
-.GOARCH_Mips64   = (String "mips64")
-.GOARCH_Mips64le = (String "mips64le")
-.GOARCH_Mipsle   = (String "mipsle")
-.GOARCH_Ppc64    = (String "ppc64")
-.GOARCH_Ppc64le  = (String "ppc64le")
-.GOARCH_Riscv64  = (String "riscv64")
-.GOARCH_S390x    = (String "s390x")
-.GOARCH_Wasm     = (String "wasm")
+.GOARCH_386      = "386"
+.GOARCH_Amd64    = "amd64"
+.GOARCH_Arm      = "arm"
+.GOARCH_Arm64    = "arm64"
+.GOARCH_Loong64  = "loong64"
+.GOARCH_Mips     = "mips"
+.GOARCH_Mips64   = "mips64"
+.GOARCH_Mips64le = "mips64le"
+.GOARCH_Mipsle   = "mipsle"
+.GOARCH_Ppc64    = "ppc64"
+.GOARCH_Ppc64le  = "ppc64le"
+.GOARCH_Riscv64  = "riscv64"
+.GOARCH_S390x    = "s390x"
+.GOARCH_Wasm     = "wasm"
