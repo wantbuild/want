@@ -13,9 +13,13 @@ allowed to map:
 
 1. **Root** (`euid == 0`): the shim reads its own `uid_map`/`gid_map` before
    unsharing and mirrors those ranges into the new namespace (each parent range
-   `<inside> <outside> <count>` becomes `<inside> <inside> <count>`). A nested
-   runtime can then use every id the caller's namespace maps, and `setgroups`
-   stays allowed.
+   `<inside> <outside> <count>` becomes `<inside> <inside> <count>`). The write
+   must come from a process still in the parent namespace: the kernel requires
+   `CAP_SETUID`/`CAP_SETGID` there for a multi-line map, and a process that has
+   entered the new namespace does not hold them. The shim therefore forks a
+   helper that stays outside and writes the maps once the namespace exists. A
+   nested runtime can then use every id the caller's namespace maps, and
+   `setgroups` stays allowed.
 2. **Unprivileged with subordinate ids**: when `/etc/subuid` and `/etc/subgid`
    have ranges for the caller and the setuid `newuidmap`/`newgidmap` helpers
    are installed, the shim maps `0 -> <euid>` and `1.. -> <subid range>`. The

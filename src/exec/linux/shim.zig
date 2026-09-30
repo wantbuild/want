@@ -353,16 +353,21 @@ fn setupUserNamespace(io: std.Io) !void {
     const outer_uid = linux.getuid();
     const outer_gid = linux.getgid();
 
-    // Root in this namespace can write arbitrary mappings over the ids the
-    // namespace already maps, so mirror the parent's ranges: a nested runtime
-    // (podman/crun) can then use every id the container has, not just 0.
+    // Root in this namespace can only write a single-line map (its own id) for
+    // itself: the kernel demands CAP_SETUID/CAP_SETGID in the parent namespace
+    // for anything more, and a process that has entered the new namespace does
+    // not hold them. Fork a helper that stays here and writes the mirrored
+    // ranges for us after the unshare, so a nested runtime (podman/crun) can
+    // use every id the container has, not just 0.
     if (outer_uid == 0) {
-        var uid_buf: [16384]u8 = undefined;
-        var gid_buf: [16384]u8 = undefined;
-        const uid_map = try std.Io.Dir.cwd().readFile(io, "/proc/self/uid_map", &uid_buf);
-        const gid_map = try std.Io.Dir.cwd().readFile(io, "/proc/self/gid_map", &gid_buf);
-        try unshareUserNamespace();
-        try writeMirroredMappings(io, uid_map, gid_map);
+        if (forkMirrorWriter(io)) |writer| {
+            try unshareUserNamespace();
+            signalMapHelper(writer) catch {};
+            if (!waitMapHelper(writer.pid)) try writeUserMappings(io, outer_uid, outer_gid);
+        } else |_| {
+            try unshareUserNamespace();
+            try writeUserMappings(io, outer_uid, outer_gid);
+        }
         try switchToMappedRoot();
         return;
     }
@@ -621,17 +626,80 @@ fn findExecutable(name: []const u8, buf: *[std.fs.max_path_bytes]u8) ?[:0]const 
     return null;
 }
 
-/// writeMirroredMappings writes uid_map/gid_map for a process whose parent
-/// namespace maps `uid_map`/`gid_map`: each parent range is mirrored as an
-/// identity range over the parent's own (mapped) ids, so the child maps every
-/// id the parent has rather than gaining new ones.
-fn writeMirroredMappings(io: std.Io, uid_map: []const u8, gid_map: []const u8) !void {
+/// forkMirrorWriter forks a child that waits for the caller to create its user
+/// namespace, then writes the caller's mirrored id maps into
+/// /proc/<caller>/{uid,gid}_map. The child stays in the caller's (parent) user
+/// namespace, where it holds the CAP_SETUID/CAP_SETGID the kernel requires for
+/// a multi-line map write; the caller forfeits those capabilities by entering
+/// the new namespace. The maps to mirror are read here, before the caller
+/// unshares, so they are the parent namespace's ranges.
+fn forkMirrorWriter(io: std.Io) !MapHelper {
     var uid_buf: [16384]u8 = undefined;
     var gid_buf: [16384]u8 = undefined;
-    const uid = try mirrorMap(uid_map, &uid_buf);
-    const gid = try mirrorMap(gid_map, &gid_buf);
-    if (uid.len > 0) try writeAbsoluteFile(io, "/proc/self/uid_map", uid);
-    if (gid.len > 0) try writeAbsoluteFile(io, "/proc/self/gid_map", gid);
+    const uid_map = try std.Io.Dir.cwd().readFile(io, "/proc/self/uid_map", &uid_buf);
+    const gid_map = try std.Io.Dir.cwd().readFile(io, "/proc/self/gid_map", &gid_buf);
+
+    var go: [2]i32 = undefined;
+    try checkSyscall(linux.pipe2(&go, .{ .CLOEXEC = true }));
+
+    const pid = linux.fork();
+    switch (std.posix.errno(pid)) {
+        .SUCCESS => {},
+        else => |e| {
+            closeFd(go[0]);
+            closeFd(go[1]);
+            return errnoToError(e);
+        },
+    }
+    if (pid == 0) {
+        closeFd(go[1]);
+        var b: [1]u8 = undefined;
+        while (true) {
+            const n = linux.read(go[0], &b, 1);
+            switch (std.posix.errno(n)) {
+                .SUCCESS => break,
+                .INTR => continue,
+                else => linux.exit_group(127),
+            }
+            if (n == 0) linux.exit_group(127);
+        }
+        closeFd(go[0]);
+
+        var pid_buf: [16]u8 = undefined;
+        const parent_pid = std.fmt.bufPrint(&pid_buf, "{d}", .{linux.getppid()}) catch linux.exit_group(127);
+        writeMirroredMapRaw(parent_pid, "uid_map", uid_map) catch linux.exit_group(127);
+        writeMirroredMapRaw(parent_pid, "gid_map", gid_map) catch linux.exit_group(127);
+        linux.exit_group(0);
+    }
+
+    closeFd(go[0]);
+    return .{ .pid = @intCast(pid), .go_fd = go[1] };
+}
+
+/// writeMirroredMapRaw writes the parent namespace's id map `src` to
+/// /proc/<pid>/<name> with each range mirrored (`<inside> <outside> <count>`
+/// becomes `<inside> <inside> <count>`), so the child namespace maps every id
+/// the parent namespace has. It runs in a forked child and uses only raw
+/// syscalls, never the parent's runtime state.
+fn writeMirroredMapRaw(pid: []const u8, name: []const u8, src: []const u8) !void {
+    var path_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/{s}/{s}", .{ pid, name }, 0);
+    const rc = linux.open(path.ptr, .{ .ACCMODE = .WRONLY }, 0);
+    try checkSyscall(rc);
+    const fd: i32 = @intCast(rc);
+    defer closeFd(fd);
+
+    var out_buf: [16384]u8 = undefined;
+    const mirrored = try mirrorMap(src, &out_buf);
+    var written: usize = 0;
+    while (written < mirrored.len) {
+        const n = linux.write(fd, mirrored.ptr + written, mirrored.len - written);
+        switch (std.posix.errno(n)) {
+            .SUCCESS => written += @intCast(n),
+            .INTR => continue,
+            else => |e| return errnoToError(e),
+        }
+    }
 }
 
 /// mirrorMap rewrites `<inside> <outside> <count>` lines as
