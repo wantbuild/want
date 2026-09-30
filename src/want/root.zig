@@ -101,7 +101,7 @@ pub fn listOutput(jsys: *sys.System, out: wantfs.Segment, path: []const u8) !voi
 
     std.mem.sort(Child, children.items, {}, struct {
         fn lt(_: void, a: Child, b: Child) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
+            return wantfs.comparePaths(a.name, b.name) == .lt;
         }
     }.lt);
 
@@ -267,7 +267,7 @@ pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.
     }
     std.mem.sort(buildm.BuiltFile, files, {}, struct {
         fn lt(_: void, a: buildm.BuiltFile, b: buildm.BuiltFile) bool {
-            return std.mem.order(u8, a.path, b.path) == .lt;
+            return wantfs.comparePaths(a.path, b.path) == .lt;
         }
     }.lt);
     var w = wantfs.Writer.init(alloc, s.wo());

@@ -304,9 +304,9 @@ pub const Executor = struct {
 
         // Emit the layout directory entries first so materialize creates the
         // parent directories before the blobs below (paths are in strictly
-        // increasing byte order: blobs < blobs/sha256 < blobs/sha256/<hex>).
-        try w.startFile(jc.io, "blobs", 0o040000 | 0o755);
-        try w.startFile(jc.io, "blobs/sha256", 0o040000 | 0o755);
+        // increasing byte order: blobs/ < blobs/sha256/ < blobs/sha256/<hex>).
+        try w.startFile(jc.io, "blobs/", 0o040000 | 0o755);
+        try w.startFile(jc.io, "blobs/sha256/", 0o040000 | 0o755);
 
         var path_buf: [128]u8 = undefined;
         for (blobs.items) |blob| {
@@ -515,19 +515,18 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
     });
 
     while (try it.next()) |file| {
-        // Tar names may carry a leading "./" and directories a trailing "/"
-        // (Alpine's minirootfs uses both). Normalize so the stored paths match
-        // the rest of wantfs ("bin/sh", not "./bin/sh/"); the root "./" entry
-        // trims to "" and is skipped.
+        // Tar names may carry a leading "./" (Alpine's minirootfs uses it).
+        // Normalize it away so the stored paths match the rest of wantfs
+        // ("bin/sh", not "./bin/sh"). Directories keep their trailing slash:
+        // directories are stored with one (see wantfs.comparePaths), so a
+        // directory's entry sorts immediately before its children. A name
+        // that is only slashes is the archive root, and is skipped.
         var trimmed = file.name;
         while (std.mem.startsWith(u8, trimmed, "./")) trimmed = trimmed[2..];
-        while (trimmed.len > 0 and trimmed[trimmed.len - 1] == '/') {
-            trimmed = trimmed[0 .. trimmed.len - 1];
-        }
-        if (trimmed.len == 0) continue;
-        const name = try names.allocator().dupe(u8, trimmed);
+        if (trimmed.len == 0 or std.mem.trim(u8, trimmed, "/").len == 0) continue;
         switch (file.kind) {
             .file => {
+                const name = try names.allocator().dupe(u8, trimmed);
                 var fbuf = std.Io.Writer.Allocating.init(jc.allocator);
                 defer fbuf.deinit();
                 try it.streamRemaining(file, &fbuf.writer);
@@ -536,16 +535,23 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
                 try w.putFile(jc.io, name, file.mode, data);
             },
             // Tar directory entries often carry only permission bits, so tag
-            // them with the directory type bits: materialize (and want.ls)
-            // tell directories apart by the mode's type bits, and the stored
-            // path has no trailing slash.
-            .directory => try w.startFile(jc.io, name, 0o040000 | (file.mode & 0o7777)),
+            // them with the directory type bits as well; materialize and
+            // want.ls can tell directories by either. Some tars omit the
+            // trailing slash, so add it when missing.
+            .directory => {
+                const name = if (std.mem.endsWith(u8, trimmed, "/"))
+                    try names.allocator().dupe(u8, trimmed)
+                else
+                    try std.fmt.allocPrint(names.allocator(), "{s}/", .{trimmed});
+                try w.startFile(jc.io, name, 0o040000 | (file.mode & 0o7777));
+            },
             // A symlink is stored as a regular file with the symlink type bits
             // set and the link target as its contents (wantfs.porting), so
             // distro rootfs tarballs (Alpine's /bin/sh and applet links, the
             // musl loader) materialize with their symlinks intact. The target
             // is duped into the names arena, which outlives the flush.
             .sym_link => {
+                const name = try names.allocator().dupe(u8, trimmed);
                 const target = try names.allocator().dupe(u8, file.link_name);
                 try w.putFile(jc.io, name, 0o120000 | (file.mode & 0o777), target);
             },
@@ -645,8 +651,8 @@ fn extractZipEntry(
     try fr.seekTo(data_offset);
 
     if (path.len > 0 and path[path.len - 1] == '/') {
-        // Directory entries have no content. The trailing slash is preserved
-        // so directory paths keep the archive's sorted byte order.
+        // Directory entries have no content. The trailing slash is the stored
+        // form of a directory (see wantfs.comparePaths), so it is kept.
         try w.startFile(jc.io, path, 0o040755);
         return;
     }

@@ -598,6 +598,9 @@ test "plan reports a bad module config's diagnostics" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "WANT:1:") != null);
 }
 
+/// FixtureFile is one file written into a PlanFixture's module tree.
+const FixtureFile = struct { path: []const u8, data: []const u8 };
+
 /// PlanFixture is a test module inside a fresh System: `files` are written
 /// into the system store, and the resulting tree is handed to a want.plan job
 /// (the planner runs inside the job).
@@ -615,7 +618,7 @@ const PlanFixture = struct {
         self.tmp.cleanup();
     }
 
-    fn init(alloc: std.mem.Allocator, files: []const struct { path: []const u8, data: []const u8 }) !PlanFixture {
+    fn init(alloc: std.mem.Allocator, files: []const FixtureFile) !PlanFixture {
         var self: PlanFixture = undefined;
         self.submods = &.{};
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -936,62 +939,132 @@ const buildTreeSnippet =
     \\
 ;
 
+// readTreeSnippet reads the directory output of the hello.txt.want tree
+// producer through a prefix input, the way the build wantfiles read
+// build/zig-pkg: the produced tree lands beneath the producer's output path,
+// and the consumer picks that path back out of its input tree. The `.want`
+// suffix also pulls in the producer's planning file, a sibling that sorts
+// between hello.txt and the hello.txt/... subtree — pick must skip it, as it
+// must skip build/zig-pkg.want beside build/zig-pkg in the real build.
+const readTreeSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\paths = (#import "want:build/paths")
+    \\.input = [{.prefix = "./hello.txt/"}, {.suffix = ".want"}]
+    \\.do = \(ctx: build.Ctx) build.FS {
+    \\  jc = ctx.jobs
+    \\  (build.pickRoot jc ctx.input "hello.txt")
+    \\}
+    \\
+;
+
+// pickDirSnippet re-roots a source subtree, so its produced FS carries an
+// explicit directory root entry ("" with the directory mode) and stored
+// directory child entries. The unit output must keep the root as
+// "pick-dir/" so the output tree still sorts before its children.
+const pickDirSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\paths = (#import "want:build/paths")
+    \\.input = [{.prefix = "./src/"}]
+    \\.do = \(ctx: build.Ctx) build.FS {
+    \\  jc = ctx.jobs
+    \\  (build.pickRoot jc ctx.input "src")
+    \\}
+    \\
+;
+
 // The old build tests moved into the "Build" table at the end of this file:
 // a trivial unit target, a tree return, a multi target with a suffix output,
 // and a module with extra plain sources are all table cases. The merged-output
 // assertions (hello.txt/blob, sub/out.gen) return when the build merges its
 // target results into an output tree.
 
-test "build/execs.want wires zig.pkg into zig.build" {
+/// liveSource reads a source file straight off disk: the writeFiles cache
+/// does not track .sp inputs, so tests use the live files instead of the
+/// embedded stdlib.
+fn liveSource(alloc: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const srcdir = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
+    defer srcdir.close(std.testing.io);
+    return srcdir.readFileAlloc(std.testing.io, path, alloc, .unlimited);
+}
+
+test "build/zig-pkg.want fetches the pinned package directory" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // The live execs.want fetches the module's Zig dependencies with zig.pkg
-    // (audited against the pinned pkgHash) and feeds the result to zig.build.
-    // Planning it verifies the wiring type-checks without running the network
-    // fetch.
-    const srcdir = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
-    defer srcdir.close(std.testing.io);
-    const data = try srcdir.readFileAlloc(std.testing.io, "build/execs.want", alloc, .unlimited);
+    // The live zig-pkg.want fetches the module's Zig dependencies with zig.pkg
+    // (audited against its pinned pkgHash); the derived output path is
+    // build/zig-pkg. Planning it verifies the wiring type-checks without
+    // running the network fetch.
+    const data = try liveSource(alloc, "build/zig-pkg.want");
 
     var f = try PlanFixture.init(alloc, &.{
         .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
-        .{ .path = "build/execs.want", .data = data },
+        .{ .path = "build/zig-pkg.want", .data = data },
     });
     defer f.deinit();
 
     const plan = try f.plan(alloc);
     try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
-    try std.testing.expectEqualStrings("build/execs.want", plan.targets[0].defined_at.path);
+    try std.testing.expectEqualStrings("build/zig-pkg.want", plan.targets[0].defined_at.path);
+    // The unit output is derived from the file name; specs stay in the
+    // target's frame (build/), so the module-frame output is build/zig-pkg.
+    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
+    try std.testing.expectEqualStrings("zig-pkg", plan.targets[0].output[0].unit);
     // The do proc compiled to a real Proc.
     try std.testing.expect(plan.targets[0].work.prog.has_data);
 }
 
-test "build/test.want wires zig.pkg into zig.buildArgs" {
+test "build wantfiles read the package directory from build/zig-pkg" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // The live test.want fetches the module's Zig dependencies with zig.pkg
-    // (audited against the pinned pkgHash) and runs the `test` build step with
-    // zig.buildArgs. Planning it verifies the wiring type-checks without
-    // running the network fetch or the tests.
-    const srcdir = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{ .iterate = true });
-    defer srcdir.close(std.testing.io);
-    const data = try srcdir.readFileAlloc(std.testing.io, "build/test.want", alloc, .unlimited);
+    // The live build wantfiles: zig-pkg fetches the package directory and
+    // check/test/execs each read it through their inputs, so planning the set
+    // verifies the wiring type-checks and that every consumer needs the
+    // producer. The order is ascending: PlanFixture's writer requires it.
+    const consumers = [_][]const u8{ "build/check.want", "build/execs.want", "build/test.want" };
+    var files: [1 + consumers.len + 1]FixtureFile = undefined;
+    files[0] = .{ .path = "WANT", .data = "{.vcs = \"git\"}" };
+    for (consumers, 0..) |path, i| {
+        files[1 + i] = .{ .path = path, .data = try liveSource(alloc, path) };
+    }
+    files[files.len - 1] = .{ .path = "build/zig-pkg.want", .data = try liveSource(alloc, "build/zig-pkg.want") };
 
-    var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
-        .{ .path = "build/test.want", .data = data },
-    });
+    var f = try PlanFixture.init(alloc, &files);
     defer f.deinit();
 
     const plan = try f.plan(alloc);
-    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
-    try std.testing.expectEqualStrings("build/test.want", plan.targets[0].defined_at.path);
-    // The do proc compiled to a real Proc.
-    try std.testing.expect(plan.targets[0].work.prog.has_data);
+    // Each wantfile yields one target; the WANT file is not a target.
+    try std.testing.expectEqual(consumers.len + 1, plan.targets.len);
+
+    // zig-pkg is the producer: find its index and its derived output path.
+    var pkg_index: ?u32 = null;
+    for (plan.targets, 0..) |t, i| {
+        if (std.mem.eql(u8, t.defined_at.path, "build/zig-pkg.want")) {
+            pkg_index = @intCast(i);
+            // Frame-relative: build/zig-pkg lives under the file's dir (build/).
+            try std.testing.expectEqualStrings("zig-pkg", t.output[0].unit);
+        }
+    }
+    try std.testing.expect(pkg_index != null);
+
+    // Every other target needs it: its zig-pkg prefix input reaches the
+    // producer's output subtree, so the build runs the fetch first.
+    for (plan.targets) |t| {
+        if (std.mem.eql(u8, t.defined_at.path, "build/zig-pkg.want")) continue;
+        var needs_pkg = false;
+        for (t.needs) |n| {
+            if (n == pkg_index.?) needs_pkg = true;
+        }
+        if (!needs_pkg) {
+            std.debug.print("target {s} does not need build/zig-pkg\n", .{t.defined_at.path});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "shapeResult rejects an undeclared output path" {
@@ -1335,6 +1408,8 @@ test "Build" {
     const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "hi from the table\n");
     const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
     const tree_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildTreeSnippet);
+    const read_tree_file = try file(io, fw.wo(), "read-tree.want", 0o100644, readTreeSnippet);
+    const pick_dir_file = try file(io, fw.wo(), "pick-dir.want", 0o100644, pickDirSnippet);
     const missing_file = try file(io, fw.wo(), "missing.txt.want", 0o100644, missingInputSnippet);
     const seed_file = try file(io, fw.wo(), "seed.txt", 0o100644, "seed");
     const multi_file = try file(io, fw.wo(), "sub/gen.wants", 0o100644, buildMultiSnippet);
@@ -1357,9 +1432,10 @@ test "Build" {
         data: []const u8,
     };
     // checkOutput reads each expected file from a successful build's outfs,
-    // and checks that srcfs still holds the submodule's original file.
+    // and, when the case carries a submodule, checks that srcfs still holds
+    // the submodule's original file.
     const checkOutput = struct {
-        fn check(system: *sys.System, out: want.Output, want_files: []const OutputCheck) anyerror!void {
+        fn check(system: *sys.System, out: want.Output, want_files: []const OutputCheck, sub_seed: bool) anyerror!void {
             const sio = system.io;
             const salloc = system.alloc;
             const sro = system.fsstore.rw().ro();
@@ -1368,10 +1444,12 @@ test "Build" {
                 defer salloc.free(data);
                 try std.testing.expectEqualStrings(f.data, data);
             }
-            // srcfs is unchanged: it still holds the submodule's original file.
-            const seed = try wantfs.readFileAlloc(sio, salloc, sro, out.srcfs, "sub/seed.txt");
-            defer salloc.free(seed);
-            try std.testing.expectEqualStrings("sub seed\n", seed);
+            if (sub_seed) {
+                // srcfs is unchanged: it still holds the submodule's original file.
+                const seed = try wantfs.readFileAlloc(sio, salloc, sro, out.srcfs, "sub/seed.txt");
+                defer salloc.free(seed);
+                try std.testing.expectEqualStrings("sub seed\n", seed);
+            }
         }
     };
 
@@ -1381,7 +1459,7 @@ test "Build" {
         /// want_err is the error the build should surface, or null on success.
         want_err: ?anyerror,
         /// check, when set, inspects a successful build's output.
-        check: ?struct { files: []const OutputCheck } = null,
+        check: ?struct { files: []const OutputCheck, sub_seed: bool = true } = null,
     };
     const built_checks = [_]OutputCheck{
         .{ .path = "read-built", .data = "sub seed\n" },
@@ -1394,6 +1472,17 @@ test "Build" {
         .{ .path = "read-suffix", .data = "sub seed\n" },
         .{ .path = "sub/out.txt", .data = "sub seed\n" },
     };
+    const tree_checks = [_]OutputCheck{
+        .{ .path = "read-tree/blob", .data = "hi from the table\n" },
+    };
+    const pick_dir_checks = [_]OutputCheck{
+        .{ .path = "pick-dir/main.zig", .data = "pub fn main() void {}" },
+        .{ .path = "pick-dir/util/util.sp", .data = "x = 1\n" },
+    };
+    // Directory entries as they are stored: with a trailing slash (see
+    // wantfs.comparePaths).
+    const src_dir_entry = wantfs.Entry{ .key = .{ .path = "src/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } };
+    const util_dir_entry = wantfs.Entry{ .key = .{ .path = "src/util/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } };
     const cases = [_]Case{
         // A module with a unit target whose do proc picks a file the input
         // tree holds: the whole build runs and succeeds.
@@ -1409,6 +1498,27 @@ test "Build" {
             tree_file[0],  tree_file[1],
             input_file[0], input_file[1],
         }), .want_err = null },
+        // A target that reads another unit target's directory output through a
+        // prefix input: the produced tree lands beneath the producer's output
+        // path and the consumer picks that path back out of its input tree.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],      want_file[1],
+            tree_file[0],      tree_file[1],
+            input_file[0],     input_file[1],
+            read_tree_file[0], read_tree_file[1],
+        }), .want_err = null, .check = .{ .files = &tree_checks, .sub_seed = false } },
+        // A unit target that re-roots a source subtree (so its produced FS has
+        // an explicit directory root entry): the output keeps the root as
+        // "pick-dir/" and the tree's stored directory entries, and the final
+        // output tree reads back through them.
+        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
+            want_file[0],     want_file[1],
+            pick_dir_file[0], pick_dir_file[1],
+            src_dir_entry,
+            main_file[0],     main_file[1],
+            util_dir_entry,
+            util_file[0],     util_file[1],
+        }), .want_err = null, .check = .{ .files = &pick_dir_checks, .sub_seed = false } },
         // A multi target in a subdirectory with a suffix output.
         .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
             want_file[0],  want_file[1],
@@ -1511,6 +1621,6 @@ test "Build" {
             continue;
         };
         try std.testing.expectEqual(case.want_err, @as(?anyerror, null));
-        if (case.check) |check| try checkOutput.check(&system, out, check.files);
+        if (case.check) |check| try checkOutput.check(&system, out, check.files, check.sub_seed);
     }
 }

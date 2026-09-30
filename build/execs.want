@@ -4,11 +4,6 @@ build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:zig")
 
-// pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
-// package tree `zig build --fetch` downloads from the dependencies in
-// build.zig.zon, audited by download.checked. Moving the pin is an edit here.
-pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
-
 /// Target is one release platform. `triple` is the Zig target the CLI is
 /// cross-compiled for; `os` and `arch` name the published binary
 /// `want_<os>_<arch>` (the shape compiler_test.zig documents).
@@ -30,17 +25,18 @@ Target = (#Struct {
     (paths.prefix "src/")
     (paths.prefix "stdlib/")
     (paths.prefix "vendor/")
+    (paths.prefix "./zig-pkg/")
 ]
 .do = \(ctx: build.Ctx) build.FS {
     // input is the filtered view of the filesystem based on needs, defined above
     input = ctx.input
     jc = ctx.jobs
 
-    // Download the Zig dependencies declared by build.zig.zon once; the same
-    // package directory is mounted at /src/zig-pkg (ZIG_LOCAL_PKG_DIR) for
-    // every target's build.
+    // The Zig dependencies come from build/zig-pkg (fetched once, audited
+    // against its pinned checksum); the same package directory is mounted at
+    // /src/zig-pkg (ZIG_LOCAL_PKG_DIR) for every target's build.
     zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
-    pkgfs = (zig.pkg zigctx input pkgHash)
+    pkgfs = (build.pickRoot jc input "build/zig-pkg")
 
     // targets is the release matrix: every platform to build and publish.
     targets = ((#List Target) [

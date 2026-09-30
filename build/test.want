@@ -6,13 +6,10 @@ build = (#import "want:build")
 paths = (#import "want:build/paths")
 zig   = (#import "want:zig")
 
-// pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
-// package tree `zig build --fetch` downloads from the dependencies in
-// build.zig.zon, audited by download.checked. It is the same pin as
-// build/execs.want and build/check.want; moving it is an edit in every file
-// that pins it.
-pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
-
+// The source `zig build test` reads. `tool/` and `build/` are included because
+// the test suite reads those files (tool scripts and planning files); the
+// zig-pkg prefix pulls in build/zig-pkg, the fetched package directory mounted
+// at /src/zig-pkg.
 .input = [
     (paths.unit "build.zig")
     (paths.unit "build.zig.zon")
@@ -21,20 +18,20 @@ pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d0038
     (paths.prefix "vendor/")
     (paths.prefix "tool/")
     (paths.prefix "build/")
+    (paths.prefix "./zig-pkg/")
 ]
 .do = \(ctx: build.Ctx) build.FS {
     input = ctx.input
     jc = ctx.jobs
 
-    // Download the Zig dependencies declared by build.zig.zon into a package
-    // directory (audited against the pinned checksum), then run the `test`
-    // build step with it mounted at /src/zig-pkg (ZIG_LOCAL_PKG_DIR). The
-    // input carries tool/ and build/ because the test suite reads those files
-    // (tool scripts and planning files). Run headless so the UI target does not
-    // need a Wayland/X11 dev stack, and with -j1 so compile parallelism cannot
-    // exhaust the container's memory budget while nested containers run.
+    // The Zig dependencies come from build/zig-pkg (fetched once, audited
+    // against its pinned checksum); mount them at /src/zig-pkg
+    // (ZIG_LOCAL_PKG_DIR) while running the `test` build step. Run headless
+    // so the UI target does not need a Wayland/X11 dev stack, and with -j1 so
+    // compile parallelism cannot exhaust the container's memory budget while
+    // nested containers run.
     zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
-    pkgfs = (zig.pkg zigctx input pkgHash)
+    pkgfs = (build.pickRoot jc input "build/zig-pkg")
     res = (zig.buildArgs zigctx input pkgfs ["test", "-Draylib_display=headless", "-j1"])
 
     _ = (zig.checkExit (res 0))

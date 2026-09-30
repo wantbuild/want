@@ -645,7 +645,7 @@ pub fn build(b: *std.Build) void {
         },
         // The build-integration tests. Naming these precisely keeps them
         // disjoint from group 2 (e.g. the "build-context" test above).
-        &.{ "Build", "build/execs", "build/test.want" },
+        &.{ "Build", "build/execs", "build/test.want", "build/zig-pkg" },
     };
     wantTestFilterGuard(b, "src/want/test.zig", &want_test_filters);
     const want_test_runs = blk: {

@@ -40,13 +40,7 @@ prev_end_at: u64 = 0,
 // un-decoded: its delta is relative to the entry before it, not to itself).
 pending_value: ?Value = null,
 
-/// cmp orders paths by ascending byte order, matching the wire format's
-/// strictly increasing path requirement.
-pub fn pathCompare(a: wantfs.Path, b: wantfs.Path) std.math.Order {
-    return std.mem.order(u8, a, b);
-}
-
-pub const PathSpan = Span(wantfs.Path, pathCompare);
+pub const PathSpan = Span(wantfs.Path, wantfs.comparePaths);
 
 /// init constructs an Iter over `seg` reading from `ro`. The marshalled
 /// entry slice is owned by the iterator and freed by `deinit`.

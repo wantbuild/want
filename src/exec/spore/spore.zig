@@ -957,7 +957,7 @@ test "spore.eval Task syncs a directory tree across stores" {
     const io = std.testing.io;
     var w = wantfs.Writer.init(alloc, src.wo());
     defer w.deinit();
-    try w.startFile(io, "mod", 0o040000);
+    try w.startFile(io, "mod/", 0o040000);
     try w.putFile(io, "mod/a.sp", 0o100644, ".a = 1\n");
     try w.putFile(io, "mod/b.sp", 0o100644, ".b = 2\n");
     const root = try w.flush(io);
@@ -997,7 +997,7 @@ test "spore.run with multiple source files" {
     const io = std.testing.io;
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    try w.startFile(io, "mod", 0o040000);
+    try w.startFile(io, "mod/", 0o040000);
     try w.putFile(io, "mod/app.sp", 0o100644, ".entry = \\() B8 {77}\nentry\n");
     try w.putFile(io, "mod/lib.sp", 0o100644, ".h = 99\n");
     const root = try w.flush(io);
@@ -1128,9 +1128,9 @@ test "spore.build compiles a module through a cached spore.compile job" {
 
     var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    try w.startFile(io, "app", 0o040000);
+    try w.startFile(io, "app/", 0o040000);
     try w.putFile(io, "app/app.sp", 0o100644, "d = (#import \"dep\")\n.use = d.sentinel\n");
-    try w.startFile(io, "dep", 0o040000);
+    try w.startFile(io, "dep/", 0o040000);
     try w.putFile(io, "dep/dep.sp", 0o100644, ".real = 1\n");
     const root = try w.flush(io);
 
@@ -1332,7 +1332,7 @@ test "spore.run_tests runs passing and failing tests" {
     // A package with two tests: one passes, one panics at runtime.
     var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    try w.startFile(io, "lib", 0o040000);
+    try w.startFile(io, "lib/", 0o040000);
     try w.putFile(io, "lib/t.sp", 0o100644, "(#test \"passes\" \\() Unit {42})\n" ++
         "(#test \"fails\" \\() Unit {(#panic \"boom\")})\n");
     const root = try w.flush(io);
@@ -1385,9 +1385,9 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     // Two modules with tests: a passes, b has one passing and one failing.
     var w = wantfs.Writer.init(alloc, rw.wo());
     defer w.deinit();
-    try w.startFile(io, "a", 0o040000);
+    try w.startFile(io, "a/", 0o040000);
     try w.putFile(io, "a/a_test.sp", 0o100644, "(#test \"a passes\" \\() Unit {1})\n");
-    try w.startFile(io, "b", 0o040000);
+    try w.startFile(io, "b/", 0o040000);
     try w.putFile(io, "b/b_test.sp", 0o100644, "(#test \"b passes\" \\() Unit {1})\n" ++
         "(#test \"b fails\" \\() Unit {(#panic \"b boom\")})\n");
     const root = try w.flush(io);

@@ -494,13 +494,16 @@ fn sortChildren(node: *Node) void {
 }
 
 fn insertEntry(root: *Node, allocator: std.mem.Allocator, rel_path: []const u8, kind: EntryKind, mode: u32, expanded: *const std.StringHashMapUnmanaged(void)) !void {
-    if (rel_path.len == 0) return;
+    // Directories are stored with a trailing slash (see wantfs.comparePaths);
+    // the slash is a marker, not a component, so drop it before splitting.
+    const path = std.mem.trimEnd(u8, rel_path, "/");
+    if (path.len == 0) return;
 
-    var parts = std.mem.splitScalar(u8, rel_path, '/');
+    var parts = std.mem.splitScalar(u8, path, '/');
     var current = root;
 
     var part_count: usize = 0;
-    var counter = std.mem.splitScalar(u8, rel_path, '/');
+    var counter = std.mem.splitScalar(u8, path, '/');
     while (counter.next()) |_| {
         part_count += 1;
     }

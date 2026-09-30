@@ -1,0 +1,35 @@
+// Evaluates to the module's Zig package directory: the trees `zig build
+// --fetch` materializes for the remote dependencies declared in
+// build.zig.zon, audited against the pinned checksum below. It is a unit
+// target, so the result lands at build/zig-pkg/ (the derived output path);
+// other targets read that tree through an input prefix (see build/check.want)
+// and mount it at /src/zig-pkg for their builds.
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+zig   = (#import "want:zig")
+
+// pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
+// package tree `zig build --fetch` downloads from the dependencies in
+// build.zig.zon. On a mismatch the target faults with the actual checksum,
+// which should be pasted back here.
+pkgHash = (B256 @23b78d1ddbb7ab9081dce75faa0b6c6ca1bb76bfe7ae54cfb9aec5f063d00383)
+
+// .input is exactly the manifests the fetch reads: the root build.zig.zon and
+// the manifest of every vendored path dependency it names (`zig build
+// --fetch` resolves each to discover the remote dependencies it brings in).
+// No other file affects the fetched package set, so source edits leave the
+// input unchanged and the target keeps its cached package directory instead
+// of downloading it again.
+.input = [
+    (paths.unit "build.zig.zon")
+    (paths.unit "vendor/lmdb/build.zig.zon")
+    (paths.unit "vendor/ordered/build.zig.zon")
+    (paths.unit "vendor/zwasm/build.zig.zon")
+]
+.do = \(ctx: build.Ctx) build.FS {
+    jc = ctx.jobs
+
+    // Fetch with the pinned Zig toolchain in a network-enabled container.
+    zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
+    (zig.pkg zigctx ctx.input pkgHash)
+}

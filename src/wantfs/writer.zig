@@ -118,7 +118,7 @@ pub fn putFile(self: *This, io: std.Io, path: []const u8, mode: u32, data: []con
 /// path would corrupt the resulting Segment.
 pub fn startFile(self: *This, io: std.Io, path: []const u8, mode: u32) !void {
     if (self.entries.items.len > 0) {
-        if (std.mem.order(u8, self.prev_buf[0..self.prev_len], path) != .lt) return error.OutOfOrderPath;
+        if (wantfs.comparePaths(self.prev_buf[0..self.prev_len], path) != .lt) return error.OutOfOrderPath;
     }
     try self.push(io, .{
         .key = .{ .path = path, .end_at = 0 },

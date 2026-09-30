@@ -225,9 +225,11 @@ pub const Importer = struct {
             switch (entry.mode & 0o170000) {
                 0o040000 => {
                     // A subtree. Git records no permissions for a directory,
-                    // so use the conventional 0755.
+                    // so use the conventional 0755. Directories are stored
+                    // with a trailing slash (see wantfs.comparePaths), so a
+                    // directory's entry sorts immediately before its children.
                     try w.push(io, .{
-                        .key = .{ .path = path, .end_at = 0 },
+                        .key = .{ .path = try std.fmt.allocPrint(paths, "{s}/", .{path}), .end_at = 0 },
                         .value = .{ .info = .{ .mode = 0o040755 } },
                     });
                     try self.importTree(io, a, paths, w, window, path, entry.value);

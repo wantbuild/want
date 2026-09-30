@@ -277,7 +277,7 @@ test "build_test includes _test.sp sources" {
     // A package directory with a test file next to its source.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
-    try w.startFile(io, "lib", 0o040000);
+    try w.startFile(io, "lib/", 0o040000);
     try w.putFile(io, "lib/a.sp", 0o100644, ".X = 1\n");
     try w.putFile(io, "lib/a_test.sp", 0o100644, "(#test \"a\" \\() Unit {42})\n");
     const root = try w.flush(io);

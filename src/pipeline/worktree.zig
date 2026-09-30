@@ -14,9 +14,7 @@ const file_mode: u32 = 0o100644;
 const btree_branching_factor = 8;
 
 fn keyCompare(a: wantfs.Key, b: wantfs.Key) std.math.Order {
-    const path_order = std.mem.order(u8, a.path, b.path);
-    if (path_order != .eq) return path_order;
-    return std.math.order(a.end_at, b.end_at);
+    return wantfs.Key.compare(a, b);
 }
 
 const EntryMap = ordered.BTreeMap(wantfs.Key, wantfs.Value, keyCompare, btree_branching_factor);

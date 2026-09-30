@@ -176,6 +176,73 @@ test "want.pick shifts a directory subtree to the root" {
     try std.testing.expectEqualStrings("foo", files.items[1].path);
 }
 
+test "want.pick skips a sibling that extends the target name" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
+    defer w.deinit();
+    // "usr.txt" sorts between the target "usr" and its subtree "usr/..."
+    // ('\x2e' < '/'), the same shape as a planning file beside its output
+    // (build/zig-pkg.want next to the picked build/zig-pkg subtree).
+    try w.putFile(io, "usr.txt", 0o100644, "sibling");
+    try w.putFile(io, "usr/bin/bash", 0o100755, "bash-content");
+    try w.putFile(io, "usr/bin/foo", 0o100644, "foo-content");
+    const root = try w.flush(io);
+
+    const picked = try runPick(&system, rw.ro(), wo, root, "usr");
+
+    var files = try collectTree(std.testing.allocator, io, rw.ro(), picked);
+    defer freeTree(&files);
+
+    // The sibling is not part of the subtree: only usr/bin's files re-root.
+    try std.testing.expectEqual(@as(usize, 2), files.items.len);
+    try std.testing.expectEqualStrings("bin/bash", files.items[0].path);
+    try std.testing.expectEqualStrings("bin/foo", files.items[1].path);
+}
+
+test "want.pick keeps a directory entry with its children past a sibling" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const io = std.testing.io;
+    var w = wantfs.Writer.init(std.heap.page_allocator, wo);
+    defer w.deinit();
+    // The directory's stored entry ("usr/"), a sibling that sorts before it
+    // ("usr.txt": '.' orders before '/'), then the children. The scan must
+    // keep the directory with its children and drop the sibling.
+    try w.putFile(io, "usr.txt", 0o100644, "sibling");
+    try w.push(io, .{ .key = .{ .path = "usr/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } });
+    try w.putFile(io, "usr/bin/bash", 0o100755, "bash-content");
+    try w.putFile(io, "usr/bin/foo", 0o100644, "foo-content");
+    const root = try w.flush(io);
+
+    const picked = try runPick(&system, rw.ro(), wo, root, "usr");
+
+    var files = try collectTree(std.testing.allocator, io, rw.ro(), picked);
+    defer freeTree(&files);
+
+    // The directory's own entry (stripped to the root) plus its two files;
+    // the sibling is not part of the subtree.
+    try std.testing.expectEqual(@as(usize, 3), files.items.len);
+    try std.testing.expectEqualStrings("", files.items[0].path);
+    try std.testing.expectEqualStrings("bin/bash", files.items[1].path);
+    try std.testing.expectEqualStrings("bin/foo", files.items[2].path);
+}
+
 test "want.pick reports FileNotFound for a missing path" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -698,8 +765,8 @@ fn buildLsTree(wo: stores.WO) !wantfs.Segment {
     var w = wantfs.Writer.init(std.heap.page_allocator, wo);
     defer w.deinit();
     try w.putFile(io, "a.txt", 0o100644, "hello");
-    try w.startFile(io, "empty", 0o040000);
-    try w.startFile(io, "sub", 0o040000);
+    try w.startFile(io, "empty/", 0o040000);
+    try w.startFile(io, "sub/", 0o040000);
     try w.putFile(io, "sub/b.txt", 0o100644, "world");
     return try w.flush(io);
 }
@@ -912,15 +979,25 @@ test "want.filterPaths drops directory entries a prefix does not name" {
     const wo = rw.wo();
 
     // The tree has a root file, two directories, and a nested file. Prefix
-    // "sub/" names the nested file but not its "sub" directory entry.
+    // "sub/b" names the nested file but not its "sub/" directory entry (nor
+    // the sibling directory), so only the file survives.
     const root = try buildLsTree(wo);
-    const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .prefix = "sub/" });
+    const filtered = try runFilterPaths(&system, rw.ro(), wo, root, .{ .prefix = "sub/b" });
 
     var files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), filtered);
     defer freeTree(&files);
     try std.testing.expectEqual(@as(usize, 1), files.items.len);
     try std.testing.expectEqualStrings("sub/b.txt", files.items[0].path);
     try std.testing.expectEqualStrings("world", files.items[0].data.items);
+
+    // Prefix "sub/" does name the directory's stored entry ("sub/"; see
+    // wantfs.comparePaths), which survives with its child.
+    const with_dir = try runFilterPaths(&system, rw.ro(), wo, root, .{ .prefix = "sub/" });
+    var dir_files = try collectTree(std.testing.allocator, std.testing.io, rw.ro(), with_dir);
+    defer freeTree(&dir_files);
+    try std.testing.expectEqual(@as(usize, 2), dir_files.items.len);
+    try std.testing.expectEqualStrings("sub/", dir_files.items[0].path);
+    try std.testing.expectEqualStrings("sub/b.txt", dir_files.items[1].path);
 }
 
 test "want.filterPaths yields an empty tree when nothing matches" {

@@ -203,7 +203,23 @@ const PathEntry = struct {
 };
 
 fn lessPathEntry(_: void, a: PathEntry, b: PathEntry) bool {
-    return std.mem.order(u8, a.path, b.path) == .lt;
+    return compareEntryPaths(a, b) == .lt;
+}
+
+/// compareEntryPaths is wantfs.comparePaths over the stored form of two
+/// collected entries: the path is taken as-is for files and with the trailing
+/// slash it is stored with for directories. The sort must match the stored
+/// paths exactly, not the raw walk paths, or the Writer rejects the order.
+fn compareEntryPaths(a: PathEntry, b: PathEntry) std.math.Order {
+    const a_len = a.path.len + @as(usize, @intFromBool(a.kind == .directory));
+    const b_len = b.path.len + @as(usize, @intFromBool(b.kind == .directory));
+    const n = @min(a_len, b_len);
+    for (0..n) |i| {
+        const ac = if (i < a.path.len) a.path[i] else '/';
+        const bc = if (i < b.path.len) b.path[i] else '/';
+        if (ac != bc) return if (ac < bc) .lt else .gt;
+    }
+    return std.math.order(a_len, b_len);
 }
 
 /// pathEntry builds a PathEntry for the already-stat'd entry at root-relative
@@ -546,7 +562,8 @@ pub const Importer = struct {
 
     /// importEntries walks the subtree at `rel` (relative to the root `dir`)
     /// and returns its entries — an info entry per directory and per file,
-    /// followed by each file's extents — keyed by full root-relative path, in
+    /// followed by each file's extents — keyed by full root-relative path
+    /// (directories with their trailing slash; see wantfs.comparePaths), in
     /// strictly increasing order. A file yields one info entry plus its
     /// extents; a directory yields its own info entry plus its descendants.
     /// Paths matched by the filter are skipped and not descended into, so an
@@ -659,8 +676,9 @@ pub const Importer = struct {
     /// `wantfs.Entry` values (info entries and extent entries) with paths
     /// duplicated into `alloc`. File extents come from `scan`, which holds the
     /// result of every file in this scan (freshly read or loaded from the
-    /// persistent cache). Directory entries carry no extents and are never
-    /// cached.
+    /// persistent cache). Directory entries carry no extents, are never
+    /// cached, and are stored with a trailing slash (see wantfs.comparePaths)
+    /// so a directory's entry sorts immediately before its children.
     fn buildEntries(self: *Importer, alloc: std.mem.Allocator, collected: []const PathEntry, scan: *Scan) ![]wantfs.Entry {
         _ = self;
         var count: usize = 0;
@@ -683,7 +701,7 @@ pub const Importer = struct {
         for (collected) |e| switch (e.kind) {
             .directory => {
                 out[n] = .{
-                    .key = .{ .path = try alloc.dupe(u8, e.path), .end_at = 0 },
+                    .key = .{ .path = try std.fmt.allocPrint(alloc, "{s}/", .{e.path}), .end_at = 0 },
                     .value = .{ .info = .{ .mode = 0o040000 | (e.mode & 0o7777) } },
                 };
                 n += 1;

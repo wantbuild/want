@@ -15,6 +15,21 @@ pub const PathSize = u16;
 
 pub const Path = []const u8;
 
+/// comparePaths orders stored entry paths by ascending byte order. This is
+/// the wire format's entry order — each entry's delta is encoded against the
+/// previous entry's path — so every writer, sorter, and scan must use it
+/// rather than ad-hoc comparisons.
+///
+/// It also gives a tree its useful shape. A directory is stored with a
+/// trailing slash ("dir/"), which sorts immediately before its children
+/// ("dir/x") because '/' orders after the characters a sibling extension can
+/// use before it (e.g. "dir.want"). A sibling that only extends a directory's
+/// name therefore sorts *before* the directory entry, and the directory's
+/// own entry and all of its descendants form a contiguous run.
+pub fn comparePaths(a: Path, b: Path) std.math.Order {
+    return std.mem.order(u8, a, b);
+}
+
 // PathBuf is a constant sized buffer capable of holding
 // the longest possible Path.
 pub const PathBuf = [MAX_PATH_LEN]u8;
@@ -29,7 +44,7 @@ pub const Key = struct {
     end_at: u64, // zero for infos, > 0 for extents
 
     pub fn compare(a: Key, b: Key) std.math.Order {
-        const c1 = std.mem.order(u8, a.path, b.path);
+        const c1 = comparePaths(a.path, b.path);
         if (c1 != .eq) return c1;
         const c2 = std.math.order(a.end_at, b.end_at);
         if (c2 != .eq) return c2;
@@ -431,25 +446,24 @@ pub const Segment = packed struct {
     ///
     /// When the whole segment lies under `path/` — the re-root-a-distribution
     /// case — this is a pure prefix removal, done in O(1): only `first`
-    /// changes. Otherwise the subtree is a contiguous run of the entries and
-    /// the run is extracted and re-encoded:
+    /// changes. Otherwise the kept run is extracted and re-encoded: the
+    /// target's own entry (a file's info entry and its extents, or a
+    /// directory's own entry) followed by its children (paths under `path/`).
+    /// Directories are stored with a trailing slash, so the kept entries form
+    /// a contiguous run: a sibling that merely extends the target's name
+    /// ("usr.txt" beside target "usr") sorts before the directory entry
+    /// because '/' orders after '.', and the scan skips such entries while
+    /// searching (see comparePaths).
     ///
-    /// The delta encoding makes this cheap: the subtree occupies a contiguous
-    /// run [k, m) of the source's entries, and within a run every entry's delta
+    /// The delta encoding makes this cheap: within the run every entry's delta
     /// survives the prefix strip unchanged — stripping a common prefix from
     /// consecutive paths alters neither the append suffix nor the backup count
     /// (both are relative to the previous path, which shrinks by the same
-    /// prefix). Only two entries are re-encoded:
-    ///
-    ///   - the run's first entry (the subtree root), which becomes the empty
-    ///     path with a reset end_at, and
-    ///   - the entry right after it, whose append would otherwise keep the
-    ///     stripped separator ("/child" -> "child").
-    ///
-    /// Every other entry is copied verbatim, sharing its append blob by
-    /// reference — content-addressed, already in the store, nothing re-read or
-    /// re-posted. The scan to locate the run walks the delta chain (one small
-    /// blob read per entry into reused buffers, no allocations).
+    /// prefix). Only the run's first entry is re-encoded; every other entry is
+    /// copied verbatim, sharing its append blob by reference —
+    /// content-addressed, already in the store, nothing re-read or re-posted.
+    /// The scan to locate the run walks the delta chain (one small blob read
+    /// per entry into reused buffers, no allocations).
     pub fn pick(seg: Segment, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, path: []const u8) !Segment {
         const target = std.mem.trim(u8, path, "/");
         if (target.len == 0) {
@@ -468,8 +482,8 @@ pub const Segment = packed struct {
             @memcpy(subtree_prefix[0..target.len], target);
             subtree_prefix[target.len] = '/';
             const stripped = seg.removePrefix(io, ro, wo, subtree_prefix) catch |err| switch (err) {
-                // Not a whole-segment prefix (the subtree is partial, or the
-                // target has its own entry): fall through to the range scan.
+                // Not a whole-segment prefix (the subtree is partial): fall
+                // through to the range scan.
                 error.PrefixNotFound => null,
                 else => return err,
             };
@@ -481,10 +495,11 @@ pub const Segment = packed struct {
         const mentries = try zmyc.unmarshal([]MEntry, alloc, io, ro, seg.idx.entries);
         defer alloc.free(mentries);
 
-        // Scan for the subtree run [k, m). Paths are decoded with reused
-        // buffers; the only per-entry cost is fetching the append blob. The
-        // running key is seeded from the index's full first key, since the
-        // entries' deltas are rooted at it.
+        // Locate the kept run [k, m): the file's own entry (`target`) or the
+        // directory's own entry (`target/`) and its children (`target/...`).
+        // Paths are decoded with reused buffers; the only per-entry cost is
+        // fetching the append blob. The running key is seeded from the index's
+        // full first key, since the entries' deltas are rooted at it.
         const first_key = seg.idx.first;
         if (first_key.backup != 0) return error.InvalidWireBackup;
         var bufs: [2][MAX_PATH_LEN]u8 = undefined;
@@ -500,20 +515,13 @@ pub const Segment = packed struct {
         var k: ?usize = null;
         var m: usize = mentries.len;
         var byte_count: u64 = 0;
-        // The second run entry needs re-encoding only when the run's first entry
-        // is the target's own entry (the entry after it is delta-encoded against
-        // the target's full path, which the strip changes). When the tree has no
-        // entry for the target itself, the run starts at a child and every delta
-        // after the first is relative to a stripped path already.
-        var first_is_target = false;
-        var second_stripped: []const u8 = "";
+        // first_stripped is the run's first stripped path ("" for the target's
+        // own entry) and last_stripped the last kept entry's; both feed the new
+        // index's delta keys.
         var first_stripped: []const u8 = "";
-        // The stripped path of the last entry in the run, used to build the
-        // index's `last` delta key.
         var last_stripped: []const u8 = "";
 
         defer {
-            if (second_stripped.len > 0) alloc.free(second_stripped);
             if (first_stripped.len > 0) alloc.free(first_stripped);
             if (last_stripped.len > 0) alloc.free(last_stripped);
         }
@@ -539,22 +547,22 @@ pub const Segment = packed struct {
             prev_len = path_len;
 
             const p = dst;
-            const in_subtree = std.mem.eql(u8, p, target) or
+            const is_target = std.mem.eql(u8, p, target);
+            const in_run = is_target or
                 (p.len > target.len and std.mem.startsWith(u8, p, target) and p[target.len] == '/');
 
             if (k == null) {
-                if (in_subtree) {
+                if (in_run) {
                     k = i;
-                    first_is_target = std.mem.eql(u8, p, target);
-                    // The run's first entry is re-encoded to its stripped path:
-                    // "" for the target's own entry, the child's relative path
-                    // otherwise.
-                    const stripped = if (first_is_target) "" else p[target.len + 1 ..];
+                    const stripped = if (is_target) "" else p[target.len + 1 ..];
                     first_stripped = try alloc.dupe(u8, stripped);
                     last_stripped = try alloc.dupe(u8, stripped);
-                } else if (std.mem.order(u8, p, target) == .gt) {
-                    // Sorted entries: past the target and not inside it — the
-                    // subtree does not exist in this tree.
+                } else if (comparePaths(p, target) == .gt and !std.mem.startsWith(u8, p, target)) {
+                    // Sorted entries (see comparePaths): past the target and
+                    // not an extension of its name — the subtree does not exist
+                    // in this tree. A sibling that extends the name ("usr.txt"
+                    // beside "usr/") sorts before the directory entry, so it is
+                    // skipped rather than read as past the subtree.
                     return error.FileNotFound;
                 }
                 continue;
@@ -565,7 +573,7 @@ pub const Segment = packed struct {
                 .info => {},
             }
 
-            if (!in_subtree) {
+            if (!in_run) {
                 m = i;
                 break;
             }
@@ -573,17 +581,9 @@ pub const Segment = packed struct {
             // This entry is inside the run and past its first entry: record
             // its stripped path as the run's last key so far.
             {
-                const stripped = if (p.len > target.len) p[target.len + 1 ..] else "";
+                const stripped = if (is_target) "" else p[target.len + 1 ..];
                 if (last_stripped.len > 0) alloc.free(last_stripped);
                 last_stripped = try alloc.dupe(u8, stripped);
-            }
-
-            // Save the entry after the subtree root: its delta must be
-            // re-encoded against the new base when the root entry is the
-            // target's own entry.
-            if (i == k.? + 1) {
-                const stripped = if (p.len > target.len) p[target.len + 1 ..] else "";
-                second_stripped = try alloc.dupe(u8, stripped);
             }
         }
 
@@ -591,29 +591,18 @@ pub const Segment = packed struct {
         const count = m - start;
         if (count == 0) return error.FileNotFound;
 
-        // Build the new entries: the run with its first two entries re-encoded
-        // and the rest copied verbatim (sharing the append blob refs).
+        // Build the new entries: the run's first entry is re-based on the new
+        // index's first key; the rest are copied verbatim, sharing the append
+        // blob refs. Their deltas survive the strip because every kept path
+        // shares the stripped prefix.
         const new_entries = try alloc.alloc(MEntry, count);
         defer alloc.free(new_entries);
-
-        // The run's first entry is a zero delta rooted at the index's first
-        // key, which becomes the stripped path with end_at 0. Its value still
-        // comes from the source entry.
         const empty_str = try zmyc.marshal([]const u8, io, wo, "");
         new_entries[0] = .{
             .key = .{ .append = empty_str, .backup = 0, .padding = 0, .end_at_delta = 0 },
             .value = mentries[start].value,
         };
-        if (count > 1 and first_is_target) {
-            const second_str = try zmyc.marshal([]const u8, io, wo, second_stripped);
-            new_entries[1] = .{
-                .key = .{ .append = second_str, .backup = 0, .padding = 0, .end_at_delta = mentries[start + 1].key.end_at_delta },
-                .value = mentries[start + 1].value,
-            };
-            @memcpy(new_entries[2..], mentries[start + 2 .. m]);
-        } else if (count > 1) {
-            @memcpy(new_entries[1..], mentries[start + 1 .. m]);
-        }
+        if (count > 1) @memcpy(new_entries[1..], mentries[start + 1 .. m]);
 
         const entries_list = try zmyc.marshal([]MEntry, io, wo, new_entries);
         // The index's first key is the stripped first path with end_at 0.
@@ -736,10 +725,10 @@ pub const Segment = packed struct {
     }
 };
 
-/// lessPlacement orders placements by name, the byte order the merged entries
-/// require after each file is mounted at its name.
+/// lessPlacement orders placements by name, the order the merged entries
+/// require after each file is mounted at its name (see comparePaths).
 fn lessPlacement(_: void, a: Placement, b: Placement) bool {
-    return std.mem.order(u8, a.name, b.name) == .lt;
+    return comparePaths(a.name, b.name) == .lt;
 }
 
 /// emptyMKey is the wire key of an empty path, for an index with no entries.

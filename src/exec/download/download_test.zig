@@ -738,6 +738,8 @@ test "download.oci_image pulls a container image from a mock registry" {
     for (files.items) |f| {
         const prefix = "blobs/sha256/";
         if (!std.mem.startsWith(u8, f.path, prefix)) continue;
+        // The layout directory's own entry ends in '/' and has no digest.
+        if (std.mem.endsWith(u8, f.path, "/")) continue;
         try std.testing.expectEqual(@as(usize, 64), f.path.len - prefix.len);
 
         var hex_buf: [64]u8 = undefined;
@@ -866,16 +868,16 @@ test "extractTar expands xz and zstd compressed archives" {
         // ./hello.txt, ./sub/, ./sub/nested.txt, plus dir entries.
         try std.testing.expect(entries.len >= 4);
 
-        // extractTar normalizes tar names (no leading "./", no trailing "/")
-        // and tags directory entries with the directory type bits, so
-        // materialize and want.ls can tell them apart.
+        // extractTar normalizes tar names (no leading "./") and stores
+        // directories with their trailing slash and the directory type bits,
+        // so materialize and want.ls can tell them apart.
         var it = try wantfs.Iter.init(std.testing.io, std.testing.allocator, rw.ro(), root, .{});
         defer it.deinit();
         var saw_sub = false;
         var saw_nested = false;
         while (try it.next(std.testing.io)) |e| {
             if (e.key.end_at != 0) continue;
-            if (std.mem.eql(u8, e.key.path, "sub")) {
+            if (std.mem.eql(u8, e.key.path, "sub/")) {
                 try std.testing.expectEqual(@as(u32, 0o040000), e.value.info.mode & 0o170000);
                 saw_sub = true;
             }

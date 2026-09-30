@@ -139,7 +139,9 @@ fn collectPaths(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: wantf
     while (try it.next(io)) |entry| {
         // The info entry is the file itself; extents share its path.
         if (entry.key.end_at != 0) continue;
-        const owned = try alloc.dupe(u8, entry.key.path);
+        // Directories are stored with a trailing slash; the set names source
+        // paths, and an output path never carries one, so strip it.
+        const owned = try alloc.dupe(u8, std.mem.trimEnd(u8, entry.key.path, "/"));
         try map.put(owned, {});
     }
     return map;
@@ -508,7 +510,13 @@ fn shiftTree(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: wantfs.Seg
     while (try it.next(io)) |entry| {
         const rel = entry.key.path;
         const full = if (rel.len == 0)
-            try alloc.dupe(u8, prefix)
+            // The root entry: a directory root keeps the trailing slash it is
+            // stored with (see wantfs.comparePaths), so it still sorts before
+            // its children; a file root lands exactly at the prefix.
+            if (entry.value == .info and (entry.value.info.mode & 0o170000) == 0o040000)
+                try std.fmt.allocPrint(alloc, "{s}/", .{prefix})
+            else
+                try alloc.dupe(u8, prefix)
         else
             try std.fmt.allocPrint(alloc, "{s}/{s}", .{ prefix, rel });
         defer alloc.free(full);
@@ -608,10 +616,15 @@ fn shapeUnit(alloc: std.mem.Allocator, io: std.Io, ro: stores.RO, t: Target, pro
                     data.clearRetainingCapacity();
                 }
                 // The unit output shifts the FS's root entry to the output
-                // path itself; deeper entries land beneath it.
+                // path itself; deeper entries land beneath it. A directory
+                // root keeps the trailing slash it is stored with (see
+                // wantfs.comparePaths), so it still sorts before its children.
                 const rel = entry.key.path;
                 path = if (rel.len == 0)
-                    try alloc.dupe(u8, loc)
+                    if ((info.mode & 0o170000) == 0o040000)
+                        try std.fmt.allocPrint(alloc, "{s}/", .{loc})
+                    else
+                        try alloc.dupe(u8, loc)
                 else
                     try std.fmt.allocPrint(alloc, "{s}/{s}", .{ loc, rel });
                 mode = info.mode;
