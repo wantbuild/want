@@ -10,6 +10,8 @@ const want_stdlib = @import("stdlib");
 const myccanon = @import("myccanon");
 const mvm_root = @import("mvm");
 
+const test_table = @import("test_table.zig");
+
 const mvm = sys_mod.exec.mvm;
 
 const sys = sys_mod;
@@ -623,7 +625,7 @@ const PlanFixture = struct {
         self.submods = &.{};
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer self.tmp.cleanup();
-        self.system = try sys.System.init(alloc, std.testing.io, self.tmp.dir);
+        self.system = try sys.System.initTest(alloc, std.testing.io, self.tmp.dir);
         errdefer self.system.deinit();
 
         const io = std.testing.io;
@@ -1393,6 +1395,75 @@ const buildDerivedSnippet =
     \\
 ;
 
+/// OutputCheck is one file a case expects in a successful build's outfs.
+const OutputCheck = struct {
+    path: []const u8,
+    data: []const u8,
+};
+
+/// checkBuildOutput reads each expected file from a successful build's outfs,
+/// and, when the case carries a submodule, checks that srcfs still holds the
+/// submodule's original file.
+fn checkBuildOutput(system: *sys.System, out: want.Output, want_files: []const OutputCheck, sub_seed: bool) anyerror!void {
+    const sio = system.io;
+    const salloc = system.alloc;
+    const sro = system.fsstore.rw().ro();
+    for (want_files) |f| {
+        const data = try wantfs.readFileAlloc(sio, salloc, sro, out.outfs, f.path);
+        defer salloc.free(data);
+        try std.testing.expectEqualStrings(f.data, data);
+    }
+    if (sub_seed) {
+        // srcfs is unchanged: it still holds the submodule's original file.
+        const seed = try wantfs.readFileAlloc(sio, salloc, sro, out.srcfs, "sub/seed.txt");
+        defer salloc.free(seed);
+        try std.testing.expectEqualStrings("sub seed\n", seed);
+    }
+}
+
+/// BuildCase is one row of the Build test table: the module tree the build
+/// runs against (`srcfs`), the error the build should surface (`want_err`, or
+/// null on success), and an optional inspection of a successful build's
+/// output. The fixture store the tree's blobs live in is read-only during the
+/// run, so every row shares it.
+const BuildCase = struct {
+    name: []const u8,
+    fixtures: stores.RO,
+    srcfs: wantfs.Segment,
+    /// want_err is the error the build should surface, or null on success.
+    want_err: ?anyerror,
+    /// check, when set, inspects a successful build's output.
+    check: ?struct { files: []const OutputCheck, sub_seed: bool = true } = null,
+};
+
+/// runBuildCase runs one Build row: it copies the row's tree into a fresh
+/// System's store (segments are content-addressed, so the copy keeps every
+/// ref valid), runs the build, and checks the outcome.
+fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!void {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // A case's System lives in an arena: the build machinery is still
+    // growing its deinit story, so its allocations must not read as the
+    // testing allocator's leaks.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var system = try sys.System.initTest(aalloc, io, tmp.dir);
+    defer system.deinit();
+
+    // Get the case's tree into this system's store, then build it.
+    const rw = system.fsstore.rw();
+    try sys.exec.task_marshaller.sync(wantfs.Segment, io, aalloc, case.fixtures, rw.wo(), case.srcfs);
+    const out = runBuildOutput(&system, case.srcfs) catch |err| {
+        try std.testing.expectEqual(case.want_err, @as(?anyerror, err));
+        return;
+    };
+    try std.testing.expectEqual(case.want_err, @as(?anyerror, null));
+    if (case.check) |check| try checkBuildOutput(&system, out, check.files, check.sub_seed);
+}
+
 test "Build" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -1403,6 +1474,7 @@ test "Build" {
     var fixtures = stores.Mem.init(alloc);
     defer fixtures.deinit();
     const fw = fixtures.rw();
+    const fro = fw.ro();
 
     const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".vcs = \"git\"\n");
     const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "hi from the table\n");
@@ -1426,41 +1498,6 @@ test "Build" {
     const main_file = try file(io, fw.wo(), "src/main.zig", 0o100644, "pub fn main() void {}");
     const util_file = try file(io, fw.wo(), "src/util/util.sp", 0o100644, "x = 1\n");
 
-    // OutputCheck is one file a case expects in a successful build's outfs.
-    const OutputCheck = struct {
-        path: []const u8,
-        data: []const u8,
-    };
-    // checkOutput reads each expected file from a successful build's outfs,
-    // and, when the case carries a submodule, checks that srcfs still holds
-    // the submodule's original file.
-    const checkOutput = struct {
-        fn check(system: *sys.System, out: want.Output, want_files: []const OutputCheck, sub_seed: bool) anyerror!void {
-            const sio = system.io;
-            const salloc = system.alloc;
-            const sro = system.fsstore.rw().ro();
-            for (want_files) |f| {
-                const data = try wantfs.readFileAlloc(sio, salloc, sro, out.outfs, f.path);
-                defer salloc.free(data);
-                try std.testing.expectEqualStrings(f.data, data);
-            }
-            if (sub_seed) {
-                // srcfs is unchanged: it still holds the submodule's original file.
-                const seed = try wantfs.readFileAlloc(sio, salloc, sro, out.srcfs, "sub/seed.txt");
-                defer salloc.free(seed);
-                try std.testing.expectEqualStrings("sub seed\n", seed);
-            }
-        }
-    };
-
-    const Case = struct {
-        /// srcfs is the module tree the build runs against.
-        srcfs: wantfs.Segment,
-        /// want_err is the error the build should surface, or null on success.
-        want_err: ?anyerror,
-        /// check, when set, inspects a successful build's output.
-        check: ?struct { files: []const OutputCheck, sub_seed: bool = true } = null,
-    };
     const built_checks = [_]OutputCheck{
         .{ .path = "read-built", .data = "sub seed\n" },
         .{ .path = "sub/out.txt", .data = "sub seed\n" },
@@ -1483,144 +1520,203 @@ test "Build" {
     // wantfs.comparePaths).
     const src_dir_entry = wantfs.Entry{ .key = .{ .path = "src/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } };
     const util_dir_entry = wantfs.Entry{ .key = .{ .path = "src/util/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } };
-    const cases = [_]Case{
+    const cases = [_]BuildCase{
         // A module with a unit target whose do proc picks a file the input
         // tree holds: the whole build runs and succeeds.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],  want_file[1],
-            unit_file[0],  unit_file[1],
-            input_file[0], input_file[1],
-        }), .want_err = null },
+        .{
+            .name = "unit target",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],  want_file[1],
+                unit_file[0],  unit_file[1],
+                input_file[0], input_file[1],
+            }),
+            .want_err = null,
+        },
         // A unit target whose do proc returns a tree: the whole produced tree
         // shifts beneath the derived output path.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],  want_file[1],
-            tree_file[0],  tree_file[1],
-            input_file[0], input_file[1],
-        }), .want_err = null },
+        .{
+            .name = "tree result",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],  want_file[1],
+                tree_file[0],  tree_file[1],
+                input_file[0], input_file[1],
+            }),
+            .want_err = null,
+        },
         // A target that reads another unit target's directory output through a
         // prefix input: the produced tree lands beneath the producer's output
         // path and the consumer picks that path back out of its input tree.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],      want_file[1],
-            tree_file[0],      tree_file[1],
-            input_file[0],     input_file[1],
-            read_tree_file[0], read_tree_file[1],
-        }), .want_err = null, .check = .{ .files = &tree_checks, .sub_seed = false } },
+        .{
+            .name = "read tree prefix",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],      want_file[1],
+                tree_file[0],      tree_file[1],
+                input_file[0],     input_file[1],
+                read_tree_file[0], read_tree_file[1],
+            }),
+            .want_err = null,
+            .check = .{ .files = &tree_checks, .sub_seed = false },
+        },
         // A unit target that re-roots a source subtree (so its produced FS has
         // an explicit directory root entry): the output keeps the root as
         // "pick-dir/" and the tree's stored directory entries, and the final
         // output tree reads back through them.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],     want_file[1],
-            pick_dir_file[0], pick_dir_file[1],
-            src_dir_entry,
-            main_file[0],     main_file[1],
-            util_dir_entry,
-            util_file[0],     util_file[1],
-        }), .want_err = null, .check = .{ .files = &pick_dir_checks, .sub_seed = false } },
+        .{
+            .name = "pick directory",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                pick_dir_file[0], pick_dir_file[1],
+                src_dir_entry,    main_file[0],
+                main_file[1],     util_dir_entry,
+                util_file[0],     util_file[1],
+            }),
+            .want_err = null,
+            .check = .{ .files = &pick_dir_checks, .sub_seed = false },
+        },
         // A multi target in a subdirectory with a suffix output.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],  want_file[1],
-            seed_file[0],  seed_file[1],
-            multi_file[0], multi_file[1],
-        }), .want_err = null },
+        .{
+            .name = "multi suffix",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],  want_file[1],
+                seed_file[0],  seed_file[1],
+                multi_file[0], multi_file[1],
+            }),
+            .want_err = null,
+        },
         // Two chained targets: the consumer reads the file the producer
         // writes, so the build succeeds only when needs order the targets and
         // the producer's placed result is merged into the consumer's input.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],    want_file[1],
-            derived_file[0], derived_file[1],
-            seed_file[0],    seed_file[1],
-        }), .want_err = null },
+        .{
+            .name = "chained targets",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],    want_file[1],
+                derived_file[0], derived_file[1],
+                seed_file[0],    seed_file[1],
+            }),
+            .want_err = null,
+        },
         // A parent target that reads a file only the submodule's build
         // produces: the parent waits for the submodule and merges its output.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],       want_file[1],
-            read_built_file[0], read_built_file[1],
-            sub_want_file[0],   sub_want_file[1],
-            sub_out_file[0],    sub_out_file[1],
-            sub_seed_file[0],   sub_seed_file[1],
-        }), .want_err = null, .check = .{ .files = &built_checks } },
+        .{
+            .name = "submodule built file",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],       want_file[1],
+                read_built_file[0], read_built_file[1],
+                sub_want_file[0],   sub_want_file[1],
+                sub_out_file[0],    sub_out_file[1],
+                sub_seed_file[0],   sub_seed_file[1],
+            }),
+            .want_err = null,
+            .check = .{ .files = &built_checks },
+        },
         // A parent target that reads a submodule's original file.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],        want_file[1],
-            read_source_file[0], read_source_file[1],
-            sub_want_file[0],    sub_want_file[1],
-            sub_out_file[0],     sub_out_file[1],
-            sub_seed_file[0],    sub_seed_file[1],
-        }), .want_err = null, .check = .{ .files = &source_checks } },
+        .{
+            .name = "submodule source file",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],        want_file[1],
+                read_source_file[0], read_source_file[1],
+                sub_want_file[0],    sub_want_file[1],
+                sub_out_file[0],     sub_out_file[1],
+                sub_seed_file[0],    sub_seed_file[1],
+            }),
+            .want_err = null,
+            .check = .{ .files = &source_checks },
+        },
         // A suffix input reaches every submodule; through it the target reads
         // the submodule's built file.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],        want_file[1],
-            read_suffix_file[0], read_suffix_file[1],
-            sub_want_file[0],    sub_want_file[1],
-            sub_out_file[0],     sub_out_file[1],
-            sub_seed_file[0],    sub_seed_file[1],
-        }), .want_err = null, .check = .{ .files = &suffix_checks } },
+        .{
+            .name = "suffix reaches submodule",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],        want_file[1],
+                read_suffix_file[0], read_suffix_file[1],
+                sub_want_file[0],    sub_want_file[1],
+                sub_out_file[0],     sub_out_file[1],
+                sub_seed_file[0],    sub_seed_file[1],
+            }),
+            .want_err = null,
+            .check = .{ .files = &suffix_checks },
+        },
         // A submodule whose target fails fails the whole build.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],     want_file[1],
-            sub_want_file[0], sub_want_file[1],
-            sub_bad_file[0],  sub_bad_file[1],
-        }), .want_err = error.SubbuildFailed },
+        .{
+            .name = "failing submodule",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                sub_want_file[0], sub_want_file[1],
+                sub_bad_file[0],  sub_bad_file[1],
+            }),
+            .want_err = error.SubbuildFailed,
+        },
         // Planning files plus plain module sources: files planning cannot
         // reach do not disturb the plan.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],  want_file[1],
-            unit_file[0],  unit_file[1],
-            input_file[0], input_file[1],
-            main_file[0],  main_file[1],
-            util_file[0],  util_file[1],
-        }), .want_err = null },
+        .{
+            .name = "plain sources",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],  want_file[1],
+                unit_file[0],  unit_file[1],
+                input_file[0], input_file[1],
+                main_file[0],  main_file[1],
+                util_file[0],  util_file[1],
+            }),
+            .want_err = null,
+        },
         // A target whose output is a path the source tree already holds: the
         // plan fails before any target runs.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],      want_file[1],
-            overwrite_file[0], overwrite_file[1],
-            seed_file[0],      seed_file[1],
-        }), .want_err = error.InvalidPlan },
+        .{
+            .name = "overwritten source path",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],      want_file[1],
+                overwrite_file[0], overwrite_file[1],
+                seed_file[0],      seed_file[1],
+            }),
+            .want_err = error.InvalidPlan,
+        },
         // A target whose output lands inside a submodule: the planner rejects
         // the write (the submodule's subtree is a gap in this module), so the
         // plan job fails before any target runs.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],      want_file[1],
-            sub_want_file[0],  sub_want_file[1],
-            submodule_file[0], submodule_file[1],
-        }), .want_err = error.PlanFailed },
+        .{
+            .name = "write into submodule",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],      want_file[1],
+                sub_want_file[0],  sub_want_file[1],
+                submodule_file[0], submodule_file[1],
+            }),
+            .want_err = error.PlanFailed,
+        },
         // No WANT at the root: the tree is not a module.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{ unit_file[0], unit_file[1] }), .want_err = error.PlanFailed },
+        .{
+            .name = "no module config",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{ unit_file[0], unit_file[1] }),
+            .want_err = error.PlanFailed,
+        },
         // A target whose do proc picks a file the input tree does not hold:
         // the target fails, so the build's targets are not all ok.
-        .{ .srcfs = try segment(io, alloc, fw.wo(), &.{
-            want_file[0],    want_file[1],
-            missing_file[0], missing_file[1],
-        }), .want_err = error.BuildFailed },
+        .{
+            .name = "missing input",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],    want_file[1],
+                missing_file[0], missing_file[1],
+            }),
+            .want_err = error.BuildFailed,
+        },
     };
 
-    for (cases) |case| {
-        var tmp = std.testing.tmpDir(.{ .iterate = true });
-        defer tmp.cleanup();
-
-        // A case's System lives in an arena: the build machinery is still
-        // growing its deinit story, so its allocations must not read as the
-        // testing allocator's leaks.
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const aalloc = arena.allocator();
-
-        var system = try sys.System.init(aalloc, io, tmp.dir);
-        defer system.deinit();
-
-        // Get the case's tree into this system's store, then build it.
-        const rw = system.fsstore.rw();
-        try sys.exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fixtures.ro(), rw.wo(), case.srcfs);
-        const out = runBuildOutput(&system, case.srcfs) catch |err| {
-            try std.testing.expectEqual(case.want_err, @as(?anyerror, err));
-            continue;
-        };
-        try std.testing.expectEqual(case.want_err, @as(?anyerror, null));
-        if (case.check) |check| try checkOutput.check(&system, out, check.files, check.sub_seed);
-    }
+    // Rows are independent (each owns a System and a tmp dir), so run them a
+    // few at a time: a batch of six keeps the suite's memory bounded while
+    // still filling the machine with the builds' internal parallelism.
+    try test_table.run(io, alloc, &cases, runBuildCase, 6);
 }

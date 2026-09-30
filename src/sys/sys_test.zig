@@ -25,7 +25,7 @@ test "system spawns mvm.identity task and awaits result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     var mem = stores.Mem.init(std.testing.allocator);
@@ -84,7 +84,7 @@ test "a successful job with a running child fails ChildrenStillRunning" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -112,7 +112,7 @@ test "an unstarted job reports spawned" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -139,7 +139,7 @@ test "a job reports queued until a worker pops it" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -267,7 +267,7 @@ test "a failed job keeps its error and cancels its children" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     // An op with no executor route: the task fails with an application error.
@@ -298,7 +298,7 @@ test "job is cancelled after exceeding max_duration" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();

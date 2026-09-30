@@ -839,7 +839,7 @@ test "build-git imports a revision's tree and builds it" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.init(alloc, io, state_tmp.dir);
+    var system = try sys.System.initTest(alloc, io, state_tmp.dir);
     defer system.deinit();
 
     // The git-imported tree is the build source. The build runs as a root
@@ -872,7 +872,7 @@ test "gitSource rejects a directory that is not a git repository" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.init(alloc, io, state_tmp.dir);
+    var system = try sys.System.initTest(alloc, io, state_tmp.dir);
     defer system.deinit();
 
     try std.testing.expectError(error.NotAGitRepository, gitSource(io, alloc, plain_tmp.dir, &system, "HEAD"));
@@ -929,7 +929,7 @@ test "assembleCtx interns the well-known run-context ports" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(alloc, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(alloc, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -995,7 +995,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(alloc, io, tmp.dir);
+    var system = try sys.System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     // An unknown op finishes the job as a system-error failure; no executor
@@ -1027,7 +1027,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(alloc, io, tmp.dir);
+    var system = try sys.System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     // The parent fails while its child succeeds -- the shape of a failed
@@ -1067,7 +1067,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(alloc, io, tmp.dir);
+    var system = try sys.System.initTest(alloc, io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();

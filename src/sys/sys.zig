@@ -59,6 +59,21 @@ pub const System = struct {
     const PortHM = std.AutoHashMap(MycPort, Capability);
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
+        return initWithMode(allocator, io, state_dir, false);
+    }
+
+    /// initTest initializes a System for tests: unlike `init`, LMDB commits
+    /// are not fsynced (see `test_mode` in initWithMode). Tests create many
+    /// short-lived Systems whose cache writes need not survive a crash, so
+    /// the per-commit fsync is pure overhead.
+    pub fn initTest(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
+        return initWithMode(allocator, io, state_dir, true);
+    }
+
+    /// initWithMode opens the System's state. test_mode relaxes durability:
+    /// the LMDB environment opens with MDB_NOSYNC, so a write transaction
+    /// commits without flushing to disk. Use it only in tests.
+    fn initWithMode(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, test_mode: bool) !System {
         try state_dir.createDirPath(io, "blob");
         const blob_dir = try state_dir.openDir(io, "blob", .{});
 
@@ -84,7 +99,11 @@ pub const System = struct {
         // The map must fit the task cache, filesystem importer cache, and git
         // importer cache together. LMDB cannot grow it on its own, and a full
         // map makes a write transaction's commit fail with MDB_MAP_FULL.
-        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{ .max_dbs = 3, .map_size = 1 << 30 });
+        const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{
+            .max_dbs = 3,
+            .map_size = 1 << 30,
+            .no_sync = test_mode,
+        });
         const executor = try exec.Executor.init(io, allocator, lmdb_env, exec_dir);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);

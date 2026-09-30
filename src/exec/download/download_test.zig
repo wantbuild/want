@@ -105,7 +105,7 @@ test "download.checked injects internet and verifies the callback FS" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -142,7 +142,7 @@ test "download.checked reports the actual checksum on mismatch" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -189,7 +189,7 @@ test "system spawns download.oci_image root job" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -253,7 +253,7 @@ test "system spawns download.file root job" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -316,7 +316,7 @@ fn downloadFileBytes(alloc: std.mem.Allocator, urls: [][]const u8, expected: sto
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -474,7 +474,7 @@ test "download.tree stitches chunks from multiple URLs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -518,7 +518,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -610,7 +610,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
 
-        var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+        var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
         defer system.deinit();
 
         const rw = system.fsstore.rw();
@@ -658,7 +658,7 @@ test "download.oci_image pulls a container image from a mock registry" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -844,7 +844,7 @@ test "extractTar expands xz and zstd compressed archives" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();

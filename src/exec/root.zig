@@ -401,7 +401,7 @@ test "executor returns a pre-seeded cached download result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();

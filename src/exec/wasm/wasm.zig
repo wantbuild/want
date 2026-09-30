@@ -77,7 +77,7 @@ test "basic wasm execution" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(alloc, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(alloc, std.testing.io, tmp.dir);
     defer system.deinit();
 
     var mem_store = stores.Mem.init(alloc);

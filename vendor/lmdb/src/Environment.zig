@@ -16,6 +16,9 @@ pub const Options = struct {
     write_map: bool = false,
     no_tls: bool = false,
     no_lock: bool = false,
+    /// Don't fsync on commit (MDB_NOSYNC). A crash may lose recent commits,
+    /// so use it only where durability does not matter (e.g. tests).
+    no_sync: bool = false,
     mode: u16 = 0o664,
 };
 
@@ -43,6 +46,7 @@ pub fn init(path: [*:0]const u8, options: Options) !Environment {
     if (options.write_map) flags |= c.MDB_WRITEMAP;
     if (options.no_lock) flags |= c.MDB_NOLOCK;
     if (options.no_tls) flags |= c.MDB_NOTLS;
+    if (options.no_sync) flags |= c.MDB_NOSYNC;
 
     try throw(c.mdb_env_open(env.ptr, path, flags, options.mode));
 

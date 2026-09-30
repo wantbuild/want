@@ -598,14 +598,52 @@ pub fn build(b: *std.Build) void {
     });
     sys_tests.step.dependOn(&embedded_bins.step);
 
-    // `exec` tests run the tests declared inside the exec module itself
-    // (src/exec/root.zig pulls in every executor's test file, e.g.
+    // `exec` runs the tests declared inside the exec module itself in one
+    // artifact (src/exec/root.zig pulls in every executor's test file, e.g.
     // linux/spawn_test.zig and want/want_test.zig). It embeds the
     // shim/payload binaries, so it depends on `embedded_bins` first.
+    //
+    // Every executor subsystem is also exposed as its own step and filtered
+    // artifact (`zig build exec-linux`, `zig build exec-mvm`, ...), so a
+    // focused run recompiles and runs only that subsystem's tests. They are
+    // deliberately kept out of the aggregate `exec`/`test` steps: a test
+    // compile peaks near 500MB RSS, and running all eight plus the other
+    // suites' artifacts exhausts an 8GB machine (observed OOM kills of
+    // compiles and flaky container-limit tests). On a larger machine
+    // `zig build exec-linux exec-spore ...` runs several at once.
+    //
+    // The per-subsystem artifacts are selected by the tests' file-qualified
+    // names: every exec file reaches root.zig (each imports `../root.zig`,
+    // which imports every executor), so per-subsystem root modules would each
+    // pull in the whole suite. `execTestFilterGuard` (defined below) fails the
+    // build at configure time if a test is covered by no group or by more
+    // than one, so the partition cannot silently drift.
+    const exec_test_groups = [_]ExecTestFilters{
+        .{ .step = "exec-root", .desc = "Build and test the exec Executor", .filters = &.{"root."} },
+        .{ .step = "exec-linux", .desc = "Build and test the linux executor", .filters = &.{"linux."} },
+        .{ .step = "exec-download", .desc = "Build and test the download executor", .filters = &.{"download."} },
+        // "mvm.mvm." (not "mvm."), so the spore tests that mention mvm.apply
+        // do not also match this group.
+        .{ .step = "exec-mvm", .desc = "Build and test the mvm executor", .filters = &.{"mvm.mvm."} },
+        .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
+        .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
+        .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
+        .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "singleflight." } },
+    };
+    execTestFilterGuard(b, &exec_test_groups);
     const exec_tests = b.addTest(.{
         .root_module = exec_mod,
     });
     exec_tests.step.dependOn(&embedded_bins.step);
+    const exec_test_runs = blk: {
+        var runs: [exec_test_groups.len]*std.Build.Step.Run = undefined;
+        for (exec_test_groups, 0..) |group, i| {
+            const tests = b.addTest(.{ .root_module = exec_mod, .filters = group.filters });
+            tests.step.dependOn(&embedded_bins.step);
+            runs[i] = b.addRunArtifact(tests);
+        }
+        break :blk runs;
+    };
 
     // `want` tests cover src/want/test.zig. The test artifacts depend on
     // `embedded_bins` for the shim/payload binaries the host modules embed.
@@ -643,9 +681,15 @@ pub fn build(b: *std.Build) void {
             "ctxPort",  "assembleCtx",   "tool/",
             "plan",     "module config", "shapeResult",
         },
-        // The build-integration tests. Naming these precisely keeps them
-        // disjoint from group 2 (e.g. the "build-context" test above).
-        &.{ "Build", "build/execs", "build/test.want", "build/zig-pkg" },
+        // The build-integration tests, one artifact each: the Build table
+        // internally runs its rows in batches, but the live-wiring plan
+        // tests are unrelated heavy tests that would otherwise serialize
+        // ahead of it. Naming these precisely keeps them disjoint from group
+        // 2 (e.g. the "build-context" test above).
+        &.{"Build"},
+        &.{"build/execs.want"},
+        &.{"build/test.want"},
+        &.{"build/zig-pkg"},
     };
     wantTestFilterGuard(b, "src/want/test.zig", &want_test_filters);
     const want_test_runs = blk: {
@@ -705,8 +749,15 @@ pub fn build(b: *std.Build) void {
     const sys_step = b.step("sys", "Build and test the sys module");
     sys_step.dependOn(&b.addRunArtifact(sys_tests).step);
 
-    const exec_step = b.step("exec", "Build and test the exec module");
+    // `exec` is the aggregate step. Each executor subsystem also gets its own
+    // `exec-<name>` step (see exec_test_groups above), so e.g.
+    // `zig build exec-mvm` rebuilds and runs only the mvm executor's tests.
+    const exec_step = b.step("exec", "Build and test every exec module");
     exec_step.dependOn(&b.addRunArtifact(exec_tests).step);
+    for (exec_test_runs, exec_test_groups) |run, group| {
+        const step = b.step(group.step, group.desc);
+        step.dependOn(&run.step);
+    }
 
     const pipeline_step = b.step("pipeline", "Build and test the pipeline module");
     pipeline_step.dependOn(&b.addRunArtifact(pipeline_tests).step);
@@ -878,6 +929,108 @@ fn wantTestFilterGuard(b: *std.Build, path: []const u8, groups: []const []const 
     }
     if (test_count == 0) {
         std.debug.panic("want test filter guard: no tests found in {s}", .{path});
+    }
+}
+
+/// ExecTestFilters names one exec test artifact: the top-level step to expose
+/// (`step`), its description, and the `--test-filter` substrings selecting
+/// that executor's tests.
+const ExecTestFilters = struct {
+    step: []const u8,
+    desc: []const u8,
+    filters: []const []const u8,
+};
+
+/// execTestFilterGuard panics at configure time if any named test declared
+/// under src/exec matches none of `groups`, or matches more than one. Exec
+/// test names are qualified with the declaring file's path relative to the
+/// module root ("linux.spawn_test.test.<name>"), so the filters can partition
+/// by executor file even though every file's import graph reaches the whole
+/// module. Bare `test {` blocks are collected into every artifact (the
+/// compiler only filters named tests), so they are not part of the partition.
+/// The guard keeps it exact: a new test or test file is either covered by a
+/// group or fails the build, and no named test runs twice.
+fn execTestFilterGuard(b: *std.Build, groups: []const ExecTestFilters) void {
+    const io = b.graph.io;
+    const alloc = b.allocator;
+    const dir = b.root.openDir(io, "src/exec", .{ .iterate = true }) catch |err| {
+        std.debug.panic("exec test filter guard: cannot open src/exec: {s}", .{@errorName(err)});
+    };
+    defer dir.close(io);
+
+    var walker = dir.walk(alloc) catch |err| {
+        std.debug.panic("exec test filter guard: cannot walk src/exec: {s}", .{@errorName(err)});
+    };
+    defer walker.deinit();
+
+    const covered = alloc.alloc(usize, groups.len) catch @panic("OOM");
+    defer alloc.free(covered);
+    @memset(covered, 0);
+
+    var test_count: usize = 0;
+    while (walker.next(io) catch |err| {
+        std.debug.panic("exec test filter guard: cannot walk src/exec: {s}", .{@errorName(err)});
+    }) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.path, ".zig")) continue;
+        // A new or edited test file must re-run the configure phase so the
+        // guard sees it.
+        b.dependOnFileContents(b.path(b.pathJoin(&.{ "src/exec", entry.path })));
+        const src = dir.readFileAlloc(io, entry.path, alloc, .unlimited) catch |err| {
+            std.debug.panic("exec test filter guard: cannot read src/exec/{s}: {s}", .{ entry.path, @errorName(err) });
+        };
+        defer alloc.free(src);
+
+        const stem = entry.path[0 .. entry.path.len - ".zig".len];
+        const prefix = std.mem.replaceOwned(u8, alloc, stem, "/", ".") catch @panic("OOM");
+        defer alloc.free(prefix);
+
+        var it = std.mem.splitScalar(u8, src, '\n');
+        while (it.next()) |line| {
+            const trimmed = std.mem.trimStart(u8, line, " \t");
+            if (!std.mem.startsWith(u8, trimmed, "test \"")) continue;
+            const rest = trimmed["test \"".len..];
+            const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+            const name = std.fmt.allocPrint(alloc, "{s}.test.{s}", .{ prefix, rest[0..end] }) catch @panic("OOM");
+            defer alloc.free(name);
+            test_count += 1;
+
+            var matches: usize = 0;
+            for (groups, 0..) |group, gi| {
+                var group_matches = false;
+                for (group.filters) |filter| {
+                    if (std.mem.indexOf(u8, name, filter) != null) {
+                        group_matches = true;
+                        break;
+                    }
+                }
+                if (group_matches) {
+                    matches += 1;
+                    covered[gi] += 1;
+                }
+            }
+            if (matches == 0) {
+                std.debug.panic(
+                    "exec test not covered by any exec-* filter group in build.zig (it would not run): \"{s}\"",
+                    .{name},
+                );
+            }
+            if (matches > 1) {
+                std.debug.panic(
+                    "exec test matches {d} exec-* filter groups in build.zig (it would run {d} times): \"{s}\"",
+                    .{ matches, matches, name },
+                );
+            }
+        }
+    }
+
+    if (test_count == 0) {
+        std.debug.panic("exec test filter guard: no tests found under src/exec", .{});
+    }
+    for (groups, covered) |group, n| {
+        if (n == 0) {
+            std.debug.panic("exec test filter guard: {s} matches no tests", .{group.step});
+        }
     }
 }
 

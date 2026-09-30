@@ -451,7 +451,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -551,7 +551,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     var err_file = try tmp.dir.createFile(std.testing.io, "err.txt", .{ .truncate = true });
     defer err_file.close(std.testing.io);
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
