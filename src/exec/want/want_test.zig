@@ -870,7 +870,7 @@ test "want.emptyDir returns a root with no entries" {
     const rw = system.fsstore.rw();
     const wo = rw.wo();
 
-    const task = want_exec.EmptyDirTask{};
+    const task: want_exec.EmptyDirTask = {};
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_EMPTY_DIR);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.EmptyDirTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };

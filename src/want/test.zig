@@ -99,9 +99,9 @@ test "want stdlib packages compile cleanly" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    // docker, linux, and zig import build; a clean compile proves the FS type,
-    // Task, spawn, pick, and the CSpec container shape all type-check.
-    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman" }) |pkg| {
+    // docker, linux, zig, and go import build; a clean compile proves the FS
+    // type, Task, spawn, pick, and the CSpec container shape all type-check.
+    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);

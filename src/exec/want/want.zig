@@ -81,8 +81,11 @@ pub const LsTask = struct {
 };
 
 /// EmptyDirTask takes no input (a Unit-shaped task) and yields an empty
-/// wantfs.Segment.
-pub const EmptyDirTask = struct {};
+/// wantfs.Segment. Its type is `void`: an empty `struct {}` would marshal as
+/// an annotated empty Struct, which spore cannot construct (a struct literal
+/// needs at least one field), while void marshals to the Unit that
+/// build.emptyDir sends.
+pub const EmptyDirTask = void;
 
 /// FilterPathsTask is the input to the want.filterPaths operator: the FS to
 /// filter and the single PathSet selecting the entries to keep. It mirrors

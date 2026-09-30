@@ -324,9 +324,9 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 
 | Package | What it provides |
 | --- | --- |
-| `zig` | `zig.new jc limits platform version` → `zig.Ctx`, then `zig.dist ctx` (the pinned toolchain re-rooted for a container), `zig.pkg ctx src hash`, `zig.buildArgs ctx src pkgfs args` (runs arbitrary `zig build` steps; `zig.build ctx src pkgfs target` is the `binaries` shorthand), `zig.checkExit`, `zig.run ctx args`, `zig.watch ctx stdin stdout stderr`. |
+| `zig` | `zig.new jc limits platform version` → `zig.Ctx`, then `zig.dist ctx` (the pinned toolchain re-rooted for a container), `zig.pkg ctx src hash`, `zig.cmd ctx cwd args` (run the zig tool over a source tree), `zig.buildArgs ctx src args` (runs arbitrary `zig build` steps; `zig.build ctx src target` is the `binaries` shorthand), `zig.withPkgfs`, `zig.withEnv`, `zig.checkExit`, `zig.run ctx args`, `zig.watch ctx stdin stdout stderr`. |
 | `git` | `git.tool jc` — a pinned static git binary, mountable on `PATH` (set `GIT_TEMPLATE_DIR` to an existing dir). |
-| `go` | `go.build`, `go.test`, `go.testBinaries`, `go.GOOS_*`, `go.GOARCH_*`; the toolchain is pinned in `go/go-version.sp`. |
+| `go` | `go.new jc limits platform version` → `go.Ctx`, then `go.dist ctx` (the pinned toolchain re-rooted for a container), `go.pkg ctx src hash` (fetch the module cache, audited), `go.cmd ctx cwd args` (run the go tool over a module tree), `go.build ctx modfs entrypoint`, `go.test ctx modfs`, `go.testBinaries ctx modfs`, `go.checkExit`; `go.withModcache`, `go.withEnv`, `go.withTarget`; `go.GOOS_*` / `go.GOARCH_*`; the toolchain is pinned in `go/dist.sp`. |
 | `linux` | Container spawning plus mounts, stdio, and network helpers (see the `linux` table below). |
 | `docker` | `docker.pull`, `docker.rootfs`, `docker.fileAt` (OCI image → rootfs, via umoci). |
 | `podman` | `podman.buildImage`, `podman.run` — build/run images inside a `linux.cspawn` container (images come from `docker.pull` or a pinned package like `postgres.image`). |
@@ -519,7 +519,7 @@ Run them with `want sp test <path>` or `want sp test ./...`.
   file". No absolute paths, no `..`.
 - **Determinism.** A task's output is content-addressed and cached; download
   tasks verify a pinned hash. Pin versions/hashes in files like
-  `stdlib/zig/dist.sp`, `stdlib/go/go-version.sp`, and
+  `stdlib/zig/dist.sp`, `stdlib/go/dist.sp`, and
   `stdlib/linux/dist/debian/debian.sp` by editing `version`, `hash`, `topDir`,
   and the tarball/image names together.
 - **Struct values are bodies of exports**, not tables: `{.jobs = ... .input = ...}`.

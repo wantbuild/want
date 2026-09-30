@@ -17,8 +17,8 @@ ns    = (#import "core:ns")
 Callers are responsible for spawning and awaiting Jobs through their job port;
 the standard library functions take that port (`build.JobCtx`) as their first
 argument, by convention.  A tool package may set up a package-specific context
-instead and take it first: the `zig` commands take a `zig.Ctx` (built with
-`zig.new` from the job port, limits, platform, and version).
+instead and take it first: the `zig` and `go` commands take a `zig.Ctx` or
+`go.Ctx` (built with `new` from the job port, limits, platform, and version).
 
 ## `build`
 The core of the build library (`stdlib/build`).
@@ -132,23 +132,60 @@ git binary with no package manager or network.
   `PATH` (e.g. at `/git`) and set `GIT_TEMPLATE_DIR` to an existing directory.
 
 ## `go`
-The pinned Go toolchain.
+The pinned Go toolchain (`stdlib/go`).
 
-- `toolchain jc -> FS`, `rootfs jc dist -> FS`.
-- `build ctx modfs entrypoint modcache goos goarch -> FS`: compile a main
-  package into a static executable.
-- `test ctx modfs modcache goos goarch -> CSpawnResult`.
-- `spawn ...`: run one command in a Go container.
+- `Ctx`: the go environment (`(#Struct {.jc = JobCtx .limits = Limits
+  .platform = Platform .version = Version .modcache = FS .env = (#List
+  String)})`).  Every command takes it as its first argument.
+- `new jc limits platform version -> Ctx`: set up the environment once, then
+  hand it to every command.  `platform`/`version` select the toolchain
+  distribution to fetch; `jc` and `limits` are the job resources commands run
+  under.  The module cache starts empty.
+- `withModcache ctx modcache -> Ctx`: rebind the module cache to the tree
+  `pkg` returned.
+- `withEnv ctx env -> Ctx`: rebind the command-wide environment.  Entries are
+  prepended to the fixed environment and the first entry for a variable wins,
+  so they override it (for example `GOFLAGS`, `GOPROXY`, `CGO_ENABLED`).
+- `withTarget ctx platform -> Ctx`: prepend `GOOS`/`GOARCH` for `platform`,
+  cross-compiling pure-Go builds with the host toolchain.
+- `LATEST`, `v1_27_1`: the pinned `Version` values; `linux_amd64` is the
+  pinned `Platform`; `GOOS_*`/`GOARCH_*` name every target.
+- `dist ctx -> FS`: download the pinned distribution and re-root it as a
+  container root.
+- `pkg ctx src hash -> FS`: run `go mod download` for the module tree `src`
+  (under the context's environment) in a network-enabled container and return
+  the resulting module cache, audited against `hash`.
+- `cmd ctx cwd args -> CSpawnResult`: run the pinned go tool over the module
+  tree `cwd` (mounted at /src) in a container with no network.  `args` is the
+  full argv, e.g. `["go", "build", "-o", "/out/app", "./cmd/foo"]`.
+- `build ctx modfs entrypoint -> FS`: compile the main package at
+  `entrypoint` into a static executable.
+- `test ctx modfs -> CSpawnResult`: run `go test ./...`; its stdout and stderr
+  are captured as `/stdout` and `/stderr` in the output tree.
+- `testBinaries ctx modfs -> CSpawnResult`: compile every package's test
+  binary into the output tree without running them.
+- `checkExit code -> Unit`: fault the build unless `code` is zero.
+
+## `go/dist`
+The Go release pins and the mirror URLs used to fetch them (`stdlib/go/dist.sp`,
+part of the `go` package): `Version`, `LATEST`, `v1_27_1`, `Platform`,
+`linux_amd64`, `tarballName`, `topDir`, `dist`, and `mkurls`.
 
 ## `zig`
 The pinned Zig toolchain.
 
 - `Ctx`: the zig environment (`(#Struct {.jc = JobCtx .limits = Limits
-  .platform = Platform .version = Version .env = (#List String)})`).  Commands
-  take it as their first argument.
+  .platform = Platform .version = Version .pkgfs = FS .env = (#List
+  String)})`).  Commands take it as their first argument.
 - `new jc limits platform version -> Ctx`: set up the environment once, then
   hand it to every command.  `platform`/`version` select the toolchain; `jc`
-  and `limits` are the job resources commands run under.
+  and `limits` are the job resources commands run under.  The package
+  directory starts empty.
+- `withPkgfs ctx pkgfs -> Ctx`: rebind the package directory to the tree
+  `pkg` returned; commands mount it at /src/zig-pkg.
+- `withEnv ctx env -> Ctx`: rebind the command-wide environment.  Entries are
+  prepended to the fixed environment and the first entry for a variable wins,
+  so they override it.
 - `LATEST`, `STABLE`, `v0_16_0`: the pinned `Version` values; `x86_64_linux` is
   the pinned `Platform`.
 - `dist ctx -> FS`: download the pinned distribution and re-root it as a
@@ -156,10 +193,13 @@ The pinned Zig toolchain.
 - `pkg ctx src hash -> FS`: fetch the `build.zig.zon` dependencies of `src`
   through `zig build --fetch`, audited against `hash` (the `zig-pkg`
   fingerprint).
-- `buildArgs ctx src pkgfs args -> CSpawnResult`: run `zig build` with arbitrary
-  `args` (e.g. `test`) over `src`, mounting `pkgfs` for dependencies; returns the
-  exit code plus the captured output tree.
-- `build ctx src pkgfs target -> FS`: run the `binaries` step for the Zig target
+- `cmd ctx cwd args -> CSpawnResult`: run the pinned zig tool over the source
+  tree `cwd` (mounted at /src); `args` is the full argv, e.g.
+  `["/zig/zig", "build", "test"]`.
+- `buildArgs ctx src args -> CSpawnResult`: `cmd` plus the fixed `--build-file`,
+  `--prefix`, and `--cache-dir` flags, for arbitrary `zig build` steps; returns
+  the exit code plus the captured output tree.
+- `build ctx src target -> FS`: run the `binaries` step for the Zig target
   triple `target` and return its output tree.
 - `checkExit code -> Unit`: fault the build unless `code` is zero.
 - `run ctx args -> AnyValue`: run the compiler with stdio wired to the host.

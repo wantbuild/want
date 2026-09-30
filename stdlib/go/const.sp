@@ -1,5 +1,7 @@
 /// GOOS constants name every operating system Go can target. Only linux is
-/// wired up by this module today; the rest are here so callers can spell the
+/// wired up by this module today (the pinned distribution and containers run
+/// there); the rest are here to spell a Platform field or a withTarget target
+/// explicitly, and so the vocabulary is complete.
 /// target explicitly and so the vocabulary can be completed later.
 .GOOS_Aix       = "aix"
 .GOOS_Android   = "android"

@@ -8,27 +8,61 @@ sys    = (#import "sys")
 
 /// Ctx defines a zig environment: the job port commands spawn through, the
 /// resource ceiling they run under, the platform and version of the toolchain
-/// to use, and an `env` slot reserved for a command-wide environment (empty
-/// and unused for now: each command carries the environment its container
-/// needs). Callers set it up once with new and hand it to every zig command.
+/// to use, the zig-pkg directory commands read dependencies from, and a
+/// command-wide environment. Callers set it up once with new and hand it to
+/// every zig command; withPkgfs and withEnv return a copy with those slots
+/// rebound.
 .Ctx = (#Struct {
     .jc       = b.JobCtx
     .limits   = b.Limits
     .platform = Platform
     .version  = Version
+    .pkgfs    = b.FS
     .env      = (#List String)
 })
 
 /// new creates a new Ctx. `platform` and `version` select the toolchain to
-/// fetch; `jc` and `limits` are the job resources commands run under. `env`
-/// is empty for now: each command carries the environment its container needs.
+/// fetch; `jc` and `limits` are the job resources commands run under. The
+/// package directory starts empty, so a module with no remote dependencies
+/// builds as-is; point it at a fetched package directory with withPkgfs. `env`
+/// starts empty; fill it with withEnv.
 .new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, version: Version) Ctx {
     (Ctx {
         .jc       = jc
         .limits   = limits
         .platform = platform
         .version  = version
+        .pkgfs    = (b.emptyDir jc)
         .env      = []
+    })
+}
+
+/// withPkgfs returns the context with its package directory rebound to
+/// `pkgfs`: the tree pkg returned. Commands mount it at /src/zig-pkg, the
+/// value ZIG_LOCAL_PKG_DIR names, so build steps read dependencies from there
+/// instead of the network.
+.withPkgfs = \(ctx: Ctx, pkgfs: b.FS) Ctx {
+    (Ctx {
+        .jc       = ctx.jc
+        .limits   = ctx.limits
+        .platform = ctx.platform
+        .version  = ctx.version
+        .pkgfs    = pkgfs
+        .env      = ctx.env
+    })
+}
+
+/// withEnv returns the context with its command-wide environment rebound to
+/// `env`. cmd prepends the entries to its fixed environment, and the first
+/// entry for a variable wins, so an entry here overrides the fixed value.
+.withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
+    (Ctx {
+        .jc       = ctx.jc
+        .limits   = ctx.limits
+        .platform = ctx.platform
+        .version  = ctx.version
+        .pkgfs    = ctx.pkgfs
+        .env      = env
     })
 }
 
@@ -145,21 +179,21 @@ fetchPkgs = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// buildFlags are the fixed `zig build` arguments appended after the caller's
 /// arguments: the build file inside the mounted source, the install prefix on
 /// the output-capture mount, and the local cache directory (a named cache
-/// volume; see buildArgs). Dependencies are read from the mounted zig-pkg
-/// directory (ZIG_LOCAL_PKG_DIR), never the network.
+/// volume; see cmd). Dependencies are read from the mounted zig-pkg directory
+/// (ZIG_LOCAL_PKG_DIR), never the network.
 buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/out", "--cache-dir", "/cache/local"])
 
-/// buildArgs runs an arbitrary `zig build` command over the source tree `src`
-/// and returns the CSpawnResult: the container's exit code plus the output tree
-/// captured from the /out install mount. `args` are the arguments passed after
-/// `zig build` (for example ["test"] or ["binaries",
-/// "-Draylib_display=headless"]); the fixed --build-file, --prefix, and
-/// --cache-dir flags follow (see buildFlags).
+/// cmd runs the pinned zig tool over the source tree `cwd` and returns the
+/// CSpawnResult: the container's exit code plus the output tree captured from
+/// the /out install mount. `cwd` is mounted at /src and is the command's
+/// working directory; `args` is the full argv (normally starting with
+/// "/zig/zig", for example ["/zig/zig", "build", "test"]). buildArgs adds the
+/// fixed `zig build` flags for the common case.
 ///
 /// The container root is the pinned Debian base: steps like `test` link and
 /// run executables against a libc userland, which the bare Zig distribution
 /// does not provide. The pinned Zig distribution is mounted at /zig, the
-/// fetched package directory `pkgfs` (see pkg) at /src/zig-pkg (the value
+/// context's package directory (see withPkgfs) at /src/zig-pkg (the value
 /// ZIG_LOCAL_PKG_DIR names), and /out is an output-capture mount. /tmp is
 /// scratch (HOME, TMPDIR, git templates). The Zig local cache (--cache-dir)
 /// and global cache are named cache volumes that persist across runs, so a
@@ -171,18 +205,20 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// generated embedded payloads (via addCopyFileToSource) back into the tree;
 /// those additions land on the drive, so the snapshot stays read-only, the
 /// source's materialization cache is reused across runs, and the small root
-/// tmpfs is never involved. The container has no network, so build steps may
-/// only use dependencies already in `pkgfs` or the source tree. stdout/stderr
+/// tmpfs is never involved. The container has no network, so a command may
+/// only use dependencies already in the package directory or the source tree.
+/// ctx.env is prepended to the fixed environment and the first entry for a
+/// variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
-.buildArgs = \(ctx: Ctx, src: b.FS, pkgfs: b.FS, args: (#List String)) linux.CSpawnResult {
+.cmd = \(ctx: Ctx, cwd: b.FS, args: (#List String)) linux.CSpawnResult {
     deb  = (debian.rootfs ctx.jc)
     tool = (dist ctx)
     gitt = (git.tool ctx.jc)
 
     (linux.run ctx.jc {
         .init    = (linux.initPath "/zig/zig")
-        .args    = (#concat ((#List String) ["/zig/zig", "build"]) (#concat args buildFlags))
-        .env     = [
+        .args    = args
+        .env     = (#concat ctx.env ((#List String) [
             "PATH=/git:/usr/bin:/bin",
             "HOME=/tmp",
             "TMPDIR=/tmp",
@@ -192,7 +228,7 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
             // The static git ships no templates directory; point it at an
             // existing empty directory so git does not warn on every run.
             "GIT_TEMPLATE_DIR=/tmp",
-        ]
+        ]))
         .wd      = "/src"
         .mounts  = [
             // The root is writable: the snapshot is the read-only lower and a
@@ -205,8 +241,8 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
             // its generated embedded payloads back into the tree; those
             // additions land on the drive, so the snapshot stays untouched and
             // the small root tmpfs is not involved.
-            (linux.mount "/src" (linux.overlay (linux.snapshot src) (linux.drive 1073741824))),
-            (linux.mount "/src/zig-pkg" (linux.snapshot pkgfs)),
+            (linux.mount "/src" (linux.overlay (linux.snapshot cwd) (linux.drive 1073741824))),
+            (linux.mount "/src/zig-pkg" (linux.snapshot ctx.pkgfs)),
             (linux.mount "/out" (linux.output)),
             // The Zig build caches are named cache volumes shared across runs:
             // the local cache (--cache-dir) holds this project's compiled
@@ -235,6 +271,15 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
     })
 }
 
+/// buildArgs runs an arbitrary `zig build` command over the source tree `src`
+/// through cmd and returns its CSpawnResult. `args` are the arguments passed
+/// after `zig build` (for example ["test"] or ["binaries",
+/// "-Draylib_display=headless"]); the fixed --build-file, --prefix, and
+/// --cache-dir flags follow (see buildFlags).
+.buildArgs = \(ctx: Ctx, src: b.FS, args: (#List String)) linux.CSpawnResult {
+    (cmd ctx src (#concat ((#List String) ["/zig/zig", "build"]) (#concat args buildFlags)))
+}
+
 /// build runs the `binaries` build step over the source tree `src` for the Zig
 /// target triple `target` (see buildArgs) and returns the captured output tree
 /// (the install prefix, containing the installed `want` binary). It builds with
@@ -243,8 +288,8 @@ buildFlags = ((#List String) ["--build-file", "/src/build.zig", "--prefix", "/ou
 /// failed build yields whatever zig wrote before failing, which the caller
 /// observes as a missing or partial tree. Use checkExit when a failure must
 /// fault the build.
-.build = \(ctx: Ctx, src: b.FS, pkgfs: b.FS, target: String) b.FS {
-    res = (buildArgs ctx src pkgfs ((#List String) [
+.build = \(ctx: Ctx, src: b.FS, target: String) b.FS {
+    res = (buildArgs ctx src ((#List String) [
         "binaries",
         "-Draylib_display=headless",
         (#concat "-Dtarget=" target),

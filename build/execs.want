@@ -29,6 +29,7 @@ Target = (#Struct {
     // /src/zig-pkg (ZIG_LOCAL_PKG_DIR) for every target's build.
     zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
     pkgfs  = (build.pickRoot jc input "build/zig-pkg")
+    zigctx = (zig.withPkgfs zigctx pkgfs)
     // targets is the release matrix: every platform to build and publish.
     targets = ((#List Target) [
         {.os = "linux" .arch = "amd64" .triple = "x86_64-linux-musl"},
@@ -36,7 +37,7 @@ Target = (#Struct {
     // Build each target in its own container and mount its binary under
     // want_<os>_<arch>.
     ents = (#map targets \(t: Target) build.PlaceEnt {
-        out  = (zig.build zigctx input pkgfs t.triple)
+        out  = (zig.build zigctx input t.triple)
         name = (#flatten (#list ["want_", t.os, "_", t.arch]))
 
         (build.ent name (build.fileAt jc out "want"))

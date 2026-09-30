@@ -29,7 +29,8 @@ zig   = (#import "want:zig")
     // nested containers run.
     zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
     pkgfs  = (build.pickRoot jc input "build/zig-pkg")
-    res    = (zig.buildArgs zigctx input pkgfs ["check", "-Draylib_display=headless", "-j1"])
+    zigctx = (zig.withPkgfs zigctx pkgfs)
+    res    = (zig.buildArgs zigctx input ["check", "-Draylib_display=headless", "-j1"])
     _ = (zig.checkExit (res 0))
 
     ((res 1) 1)
