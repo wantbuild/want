@@ -300,10 +300,10 @@ sys   = (#import "sys")
     (#unwrapAnyValue CSpawnResult (build.await
         jc
         (build.spawn jc (build.limits jc)
-            "linux.cspawn"
-            (#anyValue cspec)
+        "linux.cspawn"
+        (#anyValue cspec)
         )
-    ))
+        ))
 }
 
 /// fileAtPath pulls a single file out of a container FS/rootfs as a flat

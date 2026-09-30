@@ -84,12 +84,16 @@ fn decodeBody(gen: *Gen, body: ast_mod.Node) !std.ArrayList(ast_mod.Spore.Elemen
 }
 
 /// lastLooseIndex returns the index of the body's last loose expression, or
-/// null when the body has none (only assignments).
+/// null when the body has none (only assignments and layout). Comments and
+/// blank lines are layout, never the result.
 fn lastLooseIndex(elems: []const ast_mod.Spore.Element) ?usize {
     var i = elems.len;
     while (i > 0) {
         i -= 1;
-        if (elems[i] == .loose) return i;
+        switch (elems[i]) {
+            .loose => |n| if (!ast_mod.isLayout(n)) return i,
+            .bind => {},
+        }
     }
     return null;
 }
@@ -979,6 +983,7 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
                 };
             },
             .loose => |node| {
+                if (ast_mod.isLayout(node)) continue;
                 // The result expression is checked against the declared return
                 // type; every other expression is a statement with no expected
                 // type.
@@ -1352,6 +1357,7 @@ fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
         switch (elem) {
             .bind => |b| try compileBinding(io, wo, gen, &body_scope, diags, b, null),
             .loose => |node| {
+                if (ast_mod.isLayout(node)) continue;
                 const exp: ?myc.DynType = if (i == result_idx) expected else null;
                 code = try compileAST(io, wo, gen, &body_scope, diags, node, exp);
             },
@@ -2098,7 +2104,7 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
                 },
             }
         },
-        .loose => return error.StructBodyStatement,
+        .loose => |node| if (!ast_mod.isLayout(node)) return error.StructBodyStatement,
     };
     for (filled[0..layout.fields.len]) |f| {
         if (!f) return error.StructMissingField;
@@ -2199,7 +2205,7 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
                 },
             }
         },
-        .loose => return error.StructBodyStatement,
+        .loose => |node| if (!ast_mod.isLayout(node)) return error.StructBodyStatement,
     };
     if (n_exports != 1) return error.UnionNotSingleCase;
     const sel_u = sel orelse return error.UnionUnknownCase;
@@ -2749,12 +2755,18 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     var arms: [MaxParams]Code = undefined;
     var values: [MaxParams]u16 = undefined;
     var ref_bits: ?u16 = null;
-    if (raw_table.len > MaxParams) return error.TooManyParameters;
-    // The table is a slice into the Builder's node array; compiling an arm
-    // may expand a macro and reallocate it, so take an owned copy of the rows.
+    // Comment rows are layout; only key/value rows are match arms. Arms must
+    // fit the fixed buffer, so the count is checked as they are copied.
     var rows_buf: [MaxParams][2]ast_mod.Node = undefined;
-    for (raw_table, 0..) |row, i| rows_buf[i] = row;
-    const table = rows_buf[0..raw_table.len];
+    var n_rows: usize = 0;
+    for (raw_table) |row| {
+        if (ast_mod.isLayout(row[0]) or ast_mod.isLayout(row[1])) continue;
+        if (n_rows == MaxParams) return error.TooManyParameters;
+        rows_buf[n_rows] = row;
+        n_rows += 1;
+    }
+    const table = rows_buf[0..n_rows];
+    if (table.len == 0) return error.EmptyMatch;
     for (table, 0..) |pair, i| {
         const v = switch (gen.ab.tree().asUnion(pair[0])) {
             .Number => |s| try std.fmt.parseInt(u16, s, 0),

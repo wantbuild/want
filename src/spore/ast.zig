@@ -205,6 +205,14 @@ pub const Node = packed struct(u72) {
     }
 };
 
+/// isLayout reports whether a Node is source layout rather than a value: a
+/// comment or a run of blank lines. The parser keeps layout nodes in Spore
+/// bodies and Table rows so the source round-trips through the printer;
+/// consumers that only want values skip them.
+pub fn isLayout(node: Node) bool {
+    return node.tag == .Newline or node.tag == .Comment;
+}
+
 // Fail is a failure to parse
 pub const Fail = []const u8;
 

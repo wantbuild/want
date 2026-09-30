@@ -195,3 +195,44 @@ test "parser records a diagnostic for an unterminated string" {
     // The diagnostic's range covers the offending string.
     try std.testing.expect(parsed.diags.items[0].beg < parsed.diags.items[0].end);
 }
+
+test "parser keeps comments in nested bodies and tables" {
+    const allocator = std.testing.allocator;
+
+    // A lambda body keeps its comment as a loose (layout) element, so the
+    // printer can put it back where it was.
+    var parsed = try parse(allocator, "x = \\(a: B32) B32 {\n    // note\n    (a)\n}");
+    defer parsed.deinit(allocator);
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+    try std.testing.expectEqual(@as(usize, 1), elems.len);
+    const value = switch (elems[0]) {
+        .bind => |b| b.value,
+        .loose => return error.ExpectedBind,
+    };
+    const lambda = value.asUnion(parsed.buf, parsed.nodes.items).Lambda;
+    const body = lambda.body.asUnion(parsed.buf, parsed.nodes.items).Spore;
+    var it = astx.ElementIterator{ .tree = parsed.tree(), .spore = body };
+    const first = it.next() orelse return error.ExpectedElement;
+    try std.testing.expectEqual(ast.Tag.Comment, first.loose.tag);
+    const second = it.next() orelse return error.ExpectedElement;
+    try std.testing.expectEqual(ast.Tag.SExpr, second.loose.tag);
+    try std.testing.expect(it.next() == null);
+
+    // A Table keeps a comment as a layout row whose members are both the
+    // Comment node, so value-only consumers can filter the row out.
+    var parsed_table = try parse(allocator, "x = {\n    // note\n    a: 1,\n}");
+    defer parsed_table.deinit(allocator);
+    const table_elems = try parsed_table.elements(allocator);
+    defer allocator.free(table_elems);
+    const table_value = switch (table_elems[0]) {
+        .bind => |b| b.value,
+        .loose => return error.ExpectedBind,
+    };
+    const rows = table_value.asUnion(parsed_table.buf, parsed_table.nodes.items).Table;
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqual(ast.Tag.Comment, rows[0][0].tag);
+    try std.testing.expectEqual(ast.Tag.Comment, rows[0][1].tag);
+    try std.testing.expectEqual(ast.Tag.Symbol, rows[1][0].tag);
+    try std.testing.expectEqual(ast.Tag.Number, rows[1][1].tag);
+}

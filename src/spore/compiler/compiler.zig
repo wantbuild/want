@@ -1384,7 +1384,10 @@ pub const Compiler = struct {
                 var it = astx.ElementIterator{ .tree = self.treeView(), .spore = body };
                 while (it.next()) |elem| switch (elem) {
                     .bind => |b| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, b.value)),
-                    .loose => |expr| try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, expr)),
+                    .loose => |expr| {
+                        if (ast_mod.isLayout(expr)) continue;
+                        try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, expr));
+                    },
                 };
                 return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
             },

@@ -113,9 +113,9 @@ fn parseFileSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
 }
 
 /// parseSpore parses a `{stmt...}` Spore: statements separated only by
-/// whitespace. Unlike a Tuple, a Spore has no commas, and comments are
-/// layout between statements rather than elements. Returns the Spore Node
-/// unappended.
+/// whitespace. Unlike a Tuple, a Spore has no commas; comments are kept as
+/// loose elements (layout) so the printer can place them back where they
+/// were. Returns the Spore Node unappended.
 fn parseSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
     try expectChar(c.buf, index, '{');
 
@@ -124,7 +124,10 @@ fn parseSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
 
     while (true) {
         skipWhitespace(c.buf, index);
-        if (parseCommentNode(c.buf, index)) |_| continue;
+        if (parseCommentNode(c.buf, index)) |n| {
+            try elems.append(c.gpa, n);
+            continue;
+        }
         if (consumeIf(c.buf, index, '}')) break;
 
         const item_beg = index.*;
@@ -447,7 +450,9 @@ fn parseArray(c: *Ctx, index: *usize) ParseError!ast.Node {
 }
 
 /// parseTable parses a `{key: value, ...}` Table. Rows are stored as
-/// adjacent Node pairs; comments are layout between rows.
+/// adjacent Node pairs; a comment is layout between rows and is stored as a
+/// row whose two members are the same Comment node, so the printer can put
+/// it back. Consumers that want values skip rows with a layout member.
 fn parseTable(c: *Ctx, index: *usize) ParseError!ast.Node {
     try expectChar(c.buf, index, '{');
 
@@ -457,7 +462,10 @@ fn parseTable(c: *Ctx, index: *usize) ParseError!ast.Node {
     var trailing_comma = false;
     while (true) {
         skipWhitespace(c.buf, index);
-        if (parseCommentNode(c.buf, index)) |_| continue;
+        if (parseCommentNode(c.buf, index)) |n| {
+            try entries.append(c.gpa, .{ n, n });
+            continue;
+        }
         if (consumeIf(c.buf, index, '}')) break;
 
         const key_beg = index.*;

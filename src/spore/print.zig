@@ -287,9 +287,16 @@ const Printer = struct {
                 else => (self.nodeSpan(n) orelse return false).end,
             },
         };
-        const comment_start = @as(usize, node.beg) + 2;
-        if (comment_start < prev_end or comment_start > self.buf.len) return false;
-        for (self.buf[prev_end..comment_start]) |ch| {
+        return self.commentIsTrailing(node, prev_end);
+    }
+
+    /// commentIsTrailing reports whether `comment` begins on the same line as
+    /// `prev_end`, the end of the element it follows. Such comments stay on
+    /// that element's line; every other comment gets its own line.
+    fn commentIsTrailing(self: *Printer, comment: ast.Node, prev_end: usize) bool {
+        const start = @as(usize, comment.beg) + 2;
+        if (start < prev_end or start > self.buf.len) return false;
+        for (self.buf[prev_end..start]) |ch| {
             if (ch == '\n') return false;
         }
         return true;
@@ -415,15 +422,22 @@ const Printer = struct {
 
     /// writeCommaList writes a `[...]`/`{...}`-style comma-separated list. A
     /// trailing comma in the source keeps the list vertical (one element per
-    /// line, with a trailing comma). Without one it is rendered on a single
-    /// line when that fits in max_inline; otherwise it breaks vertically too.
+    /// line, with a trailing comma), as does any element that renders with a
+    /// line break (a comment or blank line). Without either it is rendered on
+    /// a single line when that fits in max_inline; otherwise it breaks
+    /// vertically too.
     fn writeCommaList(self: *Printer, node: ast.Node, open: u8, close: u8, children: []const ast.Node) anyerror!void {
-        if (!self.measuring and node.trailing_comma) {
-            return self.writeVerticalList(open, close, children);
-        }
+        // A comment can never be rendered inline: it would swallow the rest
+        // of the line on re-parse, and its text would be dropped.
+        const forced = self.anyNodeForces(children);
 
         if (self.measuring) {
+            if (forced) return self.writeVerticalList(open, close, children);
             return self.writeInlineList(open, close, children);
+        }
+
+        if (node.trailing_comma or forced) {
+            return self.writeVerticalList(open, close, children);
         }
 
         // Try the one-line form and keep it only if it fits.
@@ -463,13 +477,42 @@ const Printer = struct {
             return;
         }
         self.indent += 1;
-        for (children) |n| {
-            try self.w.writeByte('\n');
-            try self.writeIndent();
-            try self.writeNode(n);
+        var cursor: usize = 0;
+        var prev_end: ?usize = null;
+        for (children, 0..) |n, i| {
+            // A blank-line run is emitted bare: an indent between its
+            // newlines would break the run on re-parse.
+            if (n.tag == .Newline) {
+                try self.w.writeByte('\n');
+                if (self.childSpan(n, cursor)) |s| {
+                    cursor = s.end;
+                    prev_end = s.end;
+                }
+                continue;
+            }
             // Commas are not written after layout nodes: a comma on a
             // comment's line would be absorbed into the comment on re-parse.
-            if (n.tag != .Comment and n.tag != .Newline) try self.w.writeByte(',');
+            // A comment follows the previous element on its line only when
+            // that element is not itself a comment (a comment's span ends
+            // with its newline).
+            if (n.tag == .Comment and i > 0 and !ast.isLayout(children[i - 1]) and
+                prev_end != null and self.commentIsTrailing(n, prev_end.?))
+            {
+                try self.w.writeByte(' ');
+                try self.w.writeAll("//");
+                try self.w.writeAll(trimComment(n.asUnion(self.buf, self.nodes).Comment));
+            } else {
+                try self.w.writeByte('\n');
+                try self.writeIndent();
+                try self.writeNode(n);
+                if (n.tag != .Comment) try self.w.writeByte(',');
+            }
+            if (self.childSpan(n, cursor)) |s| {
+                cursor = s.end;
+                prev_end = s.end;
+            } else {
+                prev_end = null;
+            }
         }
         self.indent -= 1;
         try self.w.writeByte('\n');
@@ -479,15 +522,20 @@ const Printer = struct {
 
     /// writeTable writes a `{key: value, ...}` table. Like arrays and tuples,
     /// a trailing comma keeps it vertical (one row per line, with a trailing
-    /// comma); without one it stays on a single line when it fits in
-    /// max_inline, and otherwise breaks vertically.
+    /// comma), as does any comment row; without either it stays on a single
+    /// line when it fits in max_inline, and otherwise breaks vertically.
     fn writeTable(self: *Printer, node: ast.Node, rows: []const ast.Row, open: u8, close: u8) anyerror!void {
-        if (!self.measuring and node.trailing_comma) {
-            return self.writeVerticalTable(rows, open, close);
-        }
+        // A comment can never be rendered inline: it would swallow the rest
+        // of the line on re-parse, and its text would be dropped.
+        const has_layout = tableHasLayout(rows);
 
         if (self.measuring) {
+            if (has_layout) return self.writeVerticalTable(rows, open, close);
             return self.writeInlineTable(rows, open, close);
+        }
+
+        if (node.trailing_comma or has_layout) {
+            return self.writeVerticalTable(rows, open, close);
         }
 
         var measure_buf: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
@@ -529,8 +577,10 @@ const Printer = struct {
         }
 
         // Vertical form aligns the `:` across rows when every key is simple.
+        // Comment rows take no part in the alignment.
         var key_width: ?usize = 0;
         for (rows) |row| {
+            if (layoutRowNode(row) != null) continue;
             if (self.keyLen(row[0])) |len| {
                 key_width = @max(key_width.?, len);
             } else {
@@ -541,7 +591,27 @@ const Printer = struct {
 
         try self.w.writeByte(open);
         self.indent += 1;
+        var cursor: usize = 0;
+        var prev_end: ?usize = null;
         for (rows) |row| {
+            if (layoutRowNode(row)) |n| {
+                // Blank-line layout is normalized away; only comments must be
+                // reproduced. A comment that began on the previous row's line
+                // stays there; any other comment gets its own line.
+                if (n.tag != .Comment) continue;
+                if (prev_end != null and self.commentIsTrailing(n, prev_end.?)) {
+                    try self.w.writeByte(' ');
+                } else {
+                    try self.w.writeByte('\n');
+                    try self.writeIndent();
+                }
+                try self.w.writeAll("//");
+                try self.w.writeAll(trimComment(n.asUnion(self.buf, self.nodes).Comment));
+                if (self.childSpan(n, cursor)) |s| cursor = s.end;
+                prev_end = null;
+                continue;
+            }
+
             try self.w.writeByte('\n');
             try self.writeIndent();
             try self.writeNode(row[0]);
@@ -554,6 +624,12 @@ const Printer = struct {
             try self.w.writeAll(": ");
             try self.writeNode(row[1]);
             try self.w.writeByte(',');
+            if (self.childSpan(row[1], cursor)) |s| {
+                cursor = s.end;
+                prev_end = s.end;
+            } else {
+                prev_end = null;
+            }
         }
         self.indent -= 1;
         try self.w.writeByte('\n');
@@ -831,6 +907,7 @@ const Printer = struct {
             .Array => |children| return self.anyNodeForces(children),
             .Table => |rows| {
                 for (rows) |row| {
+                    if (layoutRowNode(row) != null) return true;
                     if (self.nodeForces(row[0]) or self.nodeForces(row[1])) return true;
                 }
                 return false;
@@ -905,6 +982,23 @@ const Span = struct {
     beg: usize,
     end: usize,
 };
+
+/// layoutRowNode returns a Table row's layout node, or null for a real
+/// key/value row. A comment row keeps its Comment node in both member slots.
+fn layoutRowNode(row: ast.Row) ?ast.Node {
+    if (ast.isLayout(row[0])) return row[0];
+    if (ast.isLayout(row[1])) return row[1];
+    return null;
+}
+
+/// tableHasLayout reports whether any of a Table's rows is layout (a comment)
+/// rather than a key/value pair.
+fn tableHasLayout(rows: []const ast.Row) bool {
+    for (rows) |row| {
+        if (layoutRowNode(row) != null) return true;
+    }
+    return false;
+}
 
 fn unionSpan(a: ?Span, b: ?Span) ?Span {
     if (a) |x| {
@@ -1050,6 +1144,64 @@ test "collections and comments" {
 test "strings are emitted verbatim" {
     const allocator = std.testing.allocator;
     try expectFormat(allocator, "x = \"a\\nb\"", "x = \"a\\nb\"\n");
+}
+
+test "comments force vertical layouts and are preserved" {
+    const allocator = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        // A comment in a body keeps its own line; the body goes vertical.
+        .{
+            "x = \\(a: B32) B32 {\n    // note\n    (a)\n}",
+            "x = \\(a: B32) B32 {\n    // note\n\n    (a)\n}\n",
+        },
+        .{
+            "x = \\(a: B32) B32 {\n    y = a // trailing\n    (y)\n}",
+            "x = \\(a: B32) B32 {\n    y = a // trailing\n\n    (y)\n}\n",
+        },
+        // A body with only a comment (and no result) stays comment-only.
+        .{
+            "x = \\(a: B32) B32 {\n    // only\n}",
+            "x = \\(a: B32) B32 {\n    // only\n}\n",
+        },
+        // A comment in a table forces it vertical even without a trailing
+        // comma, and a trailing comment stays on its row's line.
+        .{
+            "x = {a: 1, // c\n  b: 2}",
+            "x = {\n    a: 1, // c\n    b: 2,\n}\n",
+        },
+        .{
+            "x = {\n    // before\n    a: 1,\n    // after\n    b: 2,\n}",
+            "x = {\n    // before\n    a: 1,\n    // after\n    b: 2,\n}\n",
+        },
+        // A comment in an array without a trailing comma forces vertical.
+        .{
+            "x = [\n    // c\n    1\n]",
+            "x = [\n    // c\n    1,\n]\n",
+        },
+        .{
+            "x = [1, // c\n  2]",
+            "x = [\n    1, // c\n    2,\n]\n",
+        },
+        // A blank line between comment lines survives (as one blank line) and
+        // stays blank: an indent between the newlines would break the run.
+        .{
+            "x = [\n    // first\n\n    // second\n    1,\n]",
+            "x = [\n    // first\n\n    // second\n    1,\n]\n",
+        },
+        // A forced nested list breaks the enclosing list too.
+        .{
+            "x = [[1, // c\n 2], 3]",
+            "x = [\n    [\n        1, // c\n        2,\n    ],\n    3,\n]\n",
+        },
+        // Comments in a struct type body (an S-expr argument block).
+        .{
+            "x = (#Struct {\n    // field\n    .a = B32\n})",
+            "x = (#Struct {\n    // field\n    .a = B32\n})\n",
+        },
+    };
+    for (cases) |case| {
+        try expectFormat(allocator, case[0], case[1]);
+    }
 }
 
 test "formatting is idempotent" {

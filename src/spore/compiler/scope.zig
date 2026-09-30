@@ -523,7 +523,7 @@ fn typeFieldsFromBody(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, r
                 .ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, b.value, depth),
             });
         },
-        .loose => return error.InvalidTypeExpr,
+        .loose => |node| if (!ast_mod.isLayout(node)) return error.InvalidTypeExpr,
     };
     return fields.toOwnedSlice(allocator);
 }
@@ -928,12 +928,17 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
                     }
                 },
                 .Tuple => |items| {
-                    for (items, 0..) |item, i| {
+                    // Comments are layout between the variants; they do not
+                    // take an index.
+                    var i: u32 = 0;
+                    for (items) |item| {
                         const nm = switch (item.asUnion(tree.buf, tree.nodes)) {
+                            .Newline, .Comment => continue,
                             .Symbol => |s| s,
                             else => return error.InvalidTypeExpr,
                         };
-                        try values.append(allocator, .{ .name = nm, .value = @intCast(i) });
+                        try values.append(allocator, .{ .name = nm, .value = i });
+                        i += 1;
                     }
                 },
                 // A comma-less `{a b}` parses as a Spore of single
@@ -943,7 +948,10 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
                     var it = ElementIterator{ .tree = tree, .spore = body };
                     while (it.next()) |elem| {
                         const item = switch (elem) {
-                            .loose => |n| n,
+                            .loose => |n| switch (n.asUnion(tree.buf, tree.nodes)) {
+                                .Newline, .Comment => continue,
+                                else => n,
+                            },
                             .bind => return error.InvalidTypeExpr,
                         };
                         const nm = switch (item.asUnion(tree.buf, tree.nodes)) {
