@@ -105,7 +105,7 @@ test "download.checked injects internet and verifies the callback FS" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -142,7 +142,7 @@ test "download.checked reports the actual checksum on mismatch" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -189,7 +189,7 @@ test "system spawns download.oci_image root job" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -253,7 +253,7 @@ test "system spawns download.file root job" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -316,7 +316,7 @@ fn downloadFileBytes(alloc: std.mem.Allocator, urls: [][]const u8, expected: sto
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -474,7 +474,7 @@ test "download.tree stitches chunks from multiple URLs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -518,7 +518,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -610,7 +610,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
         var tmp = std.testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
 
-        var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+        var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
         defer system.deinit();
 
         const rw = system.fsstore.rw();
@@ -658,7 +658,7 @@ test "download.oci_image pulls a container image from a mock registry" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -844,23 +844,18 @@ test "extractTar expands xz and zstd compressed archives" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
 
-    // A bare Job is constructed (not spawned) solely to satisfy JobCtx; it owns
+    // A bare Job is constructed (not spawned) solely to provide a Ctx; it owns
     // no resources (children/future/log writers are all empty), so `deinit` is
     // not required here — tmp.cleanup() reclaims the job directory.
     var job = try sys.Job.init(&system, null, tmp.dir, rw.ro(), std.mem.zeroes(sys.Task), .{ .created_at = 0, .random = 0 }, try sys.systemLimit());
 
     for ([_][]const u8{ &xzTar, &zstdTar }) |archive| {
-        var jc = sys.JobCtx{
-            .job = &job,
-            .io = std.testing.io,
-            .allocator = std.testing.allocator,
-            .store = rw,
-        };
+        var jc = job.ctx();
         const root = try download.extractTar(&jc, archive);
 
         const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);

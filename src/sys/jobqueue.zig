@@ -93,6 +93,8 @@ pub const JobQueue = struct {
         defer self.mutex.unlock(self.io);
         if (j.queued or j.running) return error.AlreadyStarted;
         j.done = null;
+        j.queued_at = std.Io.Timestamp.now(self.io, .real);
+        j.running_at = null;
         if (self.stopping) return error.Canceled;
         self.ready.append(&j.queue_node);
         j.queued = true;
@@ -112,8 +114,11 @@ pub const JobQueue = struct {
         j.queued = false;
         if (j.done == null) {
             j.done = .{
-                .result = result,
+                .spawned_at = j.spawned_at,
+                .queued_at = j.queued_at orelse .zero,
+                .running_at = j.running_at orelse .zero,
                 .done_at = std.Io.Timestamp.now(self.io, .real),
+                .result = result,
             };
         }
         const done = j.done.?;
@@ -199,18 +204,29 @@ pub const JobQueue = struct {
     /// outcome (done). A job with none of the three is spawned: it exists but
     /// has not been admitted to the queue. queued and running are mutually
     /// exclusive; done may briefly coexist with running after a cancel of a
-    /// running body.
+    /// running body. The timestamps are the job's transition times, copied out
+    /// under the same mutex.
     pub const State = struct {
         queued: bool,
         running: bool,
         done: ?JobDone,
+        spawned_at: std.Io.Timestamp,
+        queued_at: ?std.Io.Timestamp,
+        running_at: ?std.Io.Timestamp,
     };
 
     /// state snapshots `j`'s lifecycle state under the queue mutex.
     pub fn state(self: *JobQueue, j: *Job) State {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        return .{ .queued = j.queued, .running = j.running, .done = j.done };
+        return .{
+            .queued = j.queued,
+            .running = j.running,
+            .done = j.done,
+            .spawned_at = j.spawned_at,
+            .queued_at = j.queued_at,
+            .running_at = j.running_at,
+        };
     }
 
     /// cancel records a cancellation, unlinks a queued job so it is never run
@@ -225,8 +241,11 @@ pub const JobQueue = struct {
         }
         if (j.done == null) {
             j.done = .{
-                .result = error.Canceled,
+                .spawned_at = j.spawned_at,
+                .queued_at = j.queued_at orelse .zero,
+                .running_at = j.running_at orelse .zero,
                 .done_at = std.Io.Timestamp.now(self.io, .real),
+                .result = error.Canceled,
             };
         }
         self.progress.broadcast(self.io);
@@ -249,6 +268,7 @@ pub const JobQueue = struct {
             j.queued = false;
             if (j.done != null) continue; // canceled while queued
             j.running = true;
+            j.running_at = std.Io.Timestamp.now(self.io, .real);
             self.running += 1;
             return j;
         }

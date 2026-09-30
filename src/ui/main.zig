@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("sys");
+const exec = @import("exec");
 const git = @import("git");
 const ui = @import("ui");
 
@@ -21,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     var runtime_dir = try std.Io.Dir.openDirAbsolute(io, runtime_path, .{ .iterate = true });
     defer runtime_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, runtime_dir);
+    var system = try sys.System.init(alloc, io, runtime_dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     const repo = git.Repo.init(dir, io) catch |err| {

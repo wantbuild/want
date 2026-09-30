@@ -144,7 +144,12 @@ fn nodeFromJob(
         .random = id.random,
         .op = try alloc.dupe(u8, info.opName()),
         .state = stateOf(info.state),
-        .created_ms = info.created_at.toMilliseconds(),
+        .created_ms = switch (info.state) {
+            .spawned => |s| s.spawned_at.toMilliseconds(),
+            .queued => |s| s.spawned_at.toMilliseconds(),
+            .running => |s| s.spawned_at.toMilliseconds(),
+            .done => |d| d.spawned_at.toMilliseconds(),
+        },
         .done_ms = switch (info.state) {
             .spawned, .queued, .running => null,
             .done => |d| d.done_at.toMilliseconds(),
@@ -317,19 +322,28 @@ test "stateOf classifies spawned, queued, running, ok, application errors, and f
     const AnyValue = @TypeOf(@as(sys.JobInfo, undefined).task.input);
     const done_at = std.Io.Timestamp.fromNanoseconds(0);
 
-    try testing.expectEqual(State.spawned, stateOf(.spawned));
-    try testing.expectEqual(State.queued, stateOf(.queued));
-    try testing.expectEqual(State.running, stateOf(.running));
+    try testing.expectEqual(State.spawned, stateOf(.{ .spawned = .{ .spawned_at = done_at } }));
+    try testing.expectEqual(State.queued, stateOf(.{ .queued = .{ .spawned_at = done_at, .queued_at = done_at } }));
+    try testing.expectEqual(State.running, stateOf(.{ .running = .{ .spawned_at = done_at, .queued_at = done_at, .running_at = done_at } }));
 
     try testing.expectEqual(State.ok, stateOf(.{ .done = .{
+        .spawned_at = done_at,
+        .queued_at = done_at,
+        .running_at = done_at,
         .result = .{ .ok = .{ .value = std.mem.zeroes(AnyValue) } },
         .done_at = done_at,
     } }));
     try testing.expectEqual(State.failed, stateOf(.{ .done = .{
+        .spawned_at = done_at,
+        .queued_at = done_at,
+        .running_at = done_at,
         .result = .{ .err = std.mem.zeroes(AnyValue) },
         .done_at = done_at,
     } }));
     try testing.expectEqual(State.failed, stateOf(.{ .done = .{
+        .spawned_at = done_at,
+        .queued_at = done_at,
+        .running_at = done_at,
         .result = error.Canceled,
         .done_at = done_at,
     } }));
@@ -340,11 +354,14 @@ test "computedBy reports the cached producer and nothing otherwise" {
     const done_at = std.Io.Timestamp.fromNanoseconds(0);
     const producer = sys.FQJobID{ .created_at = 3, .random = 4 };
 
-    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.spawned));
-    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.running));
+    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .spawned = .{ .spawned_at = done_at } }));
+    try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .running = .{ .spawned_at = done_at, .queued_at = done_at, .running_at = done_at } }));
 
     // A value served from the cache names the job that computed it.
     try testing.expectEqual(producer, computedBy(.{ .done = .{
+        .spawned_at = done_at,
+        .queued_at = done_at,
+        .running_at = done_at,
         .result = .{ .ok = .{
             .value = std.mem.zeroes(AnyValue),
             .computed_by = producer,
@@ -354,10 +371,16 @@ test "computedBy reports the cached producer and nothing otherwise" {
 
     // A value this job computed, and any failure, name nobody.
     try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .done = .{
+        .spawned_at = done_at,
+        .queued_at = done_at,
+        .running_at = done_at,
         .result = .{ .ok = .{ .value = std.mem.zeroes(AnyValue) } },
         .done_at = done_at,
     } }));
     try testing.expectEqual(@as(?sys.FQJobID, null), computedBy(.{ .done = .{
+        .spawned_at = done_at,
+        .queued_at = done_at,
+        .running_at = done_at,
         .result = .{ .err = std.mem.zeroes(AnyValue) },
         .done_at = done_at,
     } }));

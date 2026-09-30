@@ -5,6 +5,7 @@ const FQJobID = @import("sys.zig").FQJobID;
 const resource = @import("resource.zig");
 const Resources = resource.Resources;
 const ResourceSet = resource.ResourceSet;
+const Ctx = @import("ctx.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 
@@ -62,18 +63,29 @@ pub const JobInfo = struct {
     /// queued while it waits for a worker, running once a worker has picked it
     /// up, done once it has an outcome.
     state: union(JobState) {
-        spawned,
-        queued,
-        running,
+        spawned: struct {
+            spawned_at: std.Io.Timestamp,
+        },
+        queued: struct {
+            spawned_at: std.Io.Timestamp,
+            queued_at: std.Io.Timestamp,
+        },
+        running: struct {
+            spawned_at: std.Io.Timestamp,
+            queued_at: std.Io.Timestamp,
+            running_at: std.Io.Timestamp,
+        },
         done: Done,
     },
-    created_at: std.Io.Timestamp,
-    // result is only set when the job is done.
 
     // Done is information only available when the job is done.
     pub const Done = struct {
-        result: anyerror!Result,
+        spawned_at: std.Io.Timestamp,
+        queued_at: std.Io.Timestamp,
+        running_at: std.Io.Timestamp,
         done_at: std.Io.Timestamp,
+
+        result: anyerror!Result,
     };
 
     pub fn opName(self: *const JobInfo) []const u8 {
@@ -132,7 +144,14 @@ pub const Job = struct {
     /// Guarded by System.jobs.mutex.
     running: bool = false,
     done: ?JobInfo.Done = null,
-    /// output is the out-of-band result slot (see JobCtx.output): an executor
+    /// spawned_at is when the job was created. queued_at and running_at are
+    /// the admission and pickup times; they are null before the job reaches
+    /// that state. All three are guarded by System.jobs.mutex, and are copied
+    /// into JobInfo.Done when the job finishes.
+    spawned_at: std.Io.Timestamp,
+    queued_at: ?std.Io.Timestamp = null,
+    running_at: ?std.Io.Timestamp = null,
+    /// output is the out-of-band result slot (see Ctx.output): an executor
     /// whose program hands its result back through a syscall deposits it here,
     /// and the executor returns it once the program finishes.
     output: ?Result = null,
@@ -160,6 +179,7 @@ pub const Job = struct {
             .task = task,
             .children = .empty,
             .done = null,
+            .spawned_at = std.Io.Timestamp.now(system.io, .real),
         };
     }
 
@@ -207,6 +227,7 @@ pub const Job = struct {
             }
         } else |_| {}
 
+        const spawned_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
         return .{
             .fqid = fqid,
             .dir = dir,
@@ -217,7 +238,14 @@ pub const Job = struct {
             .system = system,
             .task = task,
             .children = children,
-            .done = .{ .result = error.AlreadyDone, .done_at = stat.mtime },
+            .spawned_at = spawned_at,
+            .done = .{
+                .spawned_at = spawned_at,
+                .queued_at = .zero,
+                .running_at = .zero,
+                .done_at = stat.mtime,
+                .result = error.AlreadyDone,
+            },
         };
     }
 
@@ -329,7 +357,6 @@ pub const Job = struct {
         self.system.lock.lockSharedUncancelable(self.system.io);
         defer self.system.lock.unlockShared(self.system.io);
 
-        const created_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(self.fqid.created_at)) * std.time.ns_per_ms);
         const op_name_storage = self.system.op_names.get(self.task.op_name) orelse return error.OpNameNotInterned;
         if (op_name_storage.len > 128) return error.OpNameTooLong;
         const op_name_len = op_name_storage.len;
@@ -339,7 +366,7 @@ pub const Job = struct {
         // runAsync records completion as soon as the body finishes, so a job
         // has no recorded outcome only while it is still in flight: spawned
         // before admission, queued while it waits for a worker, and running
-        // while a worker runs it. Checking done first lets yield_jobs/awaitAny
+        // while a worker runs it. Checking done first lets awaitAny
         // observe completion without an explicit await().
         const state = self.system.jobs.state(self);
         if (state.done) |done| {
@@ -348,7 +375,31 @@ pub const Job = struct {
                 .op_name = op_name,
                 .op_name_len = @intCast(op_name_len),
                 .state = .{ .done = done },
-                .created_at = created_at,
+            };
+        }
+
+        if (state.running) {
+            return .{
+                .task = self.task,
+                .op_name = op_name,
+                .op_name_len = @intCast(op_name_len),
+                .state = .{ .running = .{
+                    .spawned_at = state.spawned_at,
+                    .queued_at = state.queued_at orelse state.spawned_at,
+                    .running_at = state.running_at orelse state.spawned_at,
+                } },
+            };
+        }
+
+        if (state.queued) {
+            return .{
+                .task = self.task,
+                .op_name = op_name,
+                .op_name_len = @intCast(op_name_len),
+                .state = .{ .queued = .{
+                    .spawned_at = state.spawned_at,
+                    .queued_at = state.queued_at orelse state.spawned_at,
+                } },
             };
         }
 
@@ -356,27 +407,30 @@ pub const Job = struct {
             .task = self.task,
             .op_name = op_name,
             .op_name_len = @intCast(op_name_len),
-            .state = if (state.running)
-                .running
-            else if (state.queued)
-                .queued
-            else
-                .spawned,
-            .created_at = created_at,
+            .state = .{ .spawned = .{ .spawned_at = state.spawned_at } },
         };
     }
 
     fn run(self: *Job) !Result {
         self.logStart();
-        var jc = JobCtx{
-            .job = self,
+        var jc = self.ctx();
+        const result = self.system.execs.exec(self.system.execs.userdata, &jc, self.task);
+        self.logEnd(result);
+        return result;
+    }
+
+    /// Ctx returns the erased handle to this job: a Ctx whose vtable is
+    /// backed by this Job. Executors receive it and reach the job system
+    /// only through it.
+    pub fn ctx(self: *Job) Ctx {
+        return .{
+            .userdata = self,
+            .vtable = &job_Ctx_vtable_erased,
             .io = self.system.io,
             .allocator = self.system.alloc,
             .store = self.system.fsstore.rw(),
+            .limits = self.limit,
         };
-        const result = self.system.execs.exec(&jc, self.task);
-        self.logEnd(result);
-        return result;
     }
 
     fn logStart(self: *Job) void {
@@ -721,7 +775,7 @@ pub const Reservation = struct {
     }
 };
 
-/// watch_scratch_len is how many watched jobs yield_jobs/awaitAny resolve on
+/// watch_scratch_len is how many watched jobs awaitAny resolves on
 /// the stack before falling back to the system allocator.
 const watch_scratch_len = 16;
 
@@ -736,161 +790,131 @@ const Watched = struct {
     }
 };
 
-/// JobCtx is the API exposed to programs running inside a Job.
-/// Eventually this will be a VTable.  It is advised to pass around JobCtx by value.
-pub const JobCtx = struct {
-    job: *Job,
-    io: std.Io,
-    allocator: std.mem.Allocator,
-    store: stores.RW,
-
-    /// spawn creates a child job but does not start it yet.
-    pub fn spawn(self: JobCtx, task: Task, child_limit: Resources) !JobID {
-        return try self.job.spawn(task, child_limit);
-    }
-
-    /// start starts a child job.
-    pub fn start(self: JobCtx, child: JobID) !void {
-        const cj = try self.job.getChild(child);
-        return cj.start();
-    }
-
-    /// future returns a handle to a started child job, so the parent can await
-    /// the child's Result without a Job handle. getChild reports an unknown id
-    /// as error.InvalidJobID; a child that was never started reports
-    /// error.JobNotStarted. The handle may be awaited more than once:
-    /// awaiting returns the recorded result.
-    pub fn future(self: JobCtx, child_id: JobID) !JobFuture {
-        const child = try self.job.getChild(child_id);
-        if (!child.started()) return error.JobNotStarted;
-        return .{ .job = child };
-    }
-
-    /// output returns the job's out-of-band result slot. An executor whose
-    /// program hands its result back through a syscall (the wasm executor's
-    /// `output`) writes the Result here; the executor returns it once the
-    /// program finishes. The Job owns the slot, so a JobCtx stays a plain
-    /// by-value handle.
-    pub fn output(self: JobCtx) *?Result {
-        return &self.job.output;
-    }
-
-    /// limit returns this job's spawn-time resource ceiling.
-    pub fn limit(self: JobCtx) Resources {
-        return self.job.limit;
-    }
-
-    /// claim reserves resources on this job, pulling from the root down. The
-    /// executor calls this around the work that needs the resources.
-    pub fn claim(self: JobCtx, resources: Resources) ClaimError!Reservation {
-        return try self.job.acquire(resources);
-    }
-
-    pub fn inspect(self: JobCtx, id: JobID) !JobInfo {
-        const child = try self.job.getChild(id);
-        return try child.info();
-    }
-
-    pub fn cancel(self: JobCtx, id: JobID) !void {
-        const child = try self.job.getChild(id);
-        child.cancel();
-    }
-
-    /// yield_jobs waits until at least one watched child job is done and fills
-    /// `changed` with 1 for every watched job that is done, 0 otherwise. While
-    /// it waits it runs queued jobs on this thread (see JobQueue.awaitAny), so
-    /// a waiter never starves the pool its own children need.
-    pub fn yield_jobs(self: JobCtx, watching: []const JobID, changed: []u1) !void {
-        if (watching.len != changed.len) return error.InvalidArgs;
-        if (watching.len == 0) return error.InvalidArgs;
-
-        var scratch: [watch_scratch_len]*Job = undefined;
-        const watched = try self.watchedJobs(watching, &scratch);
-        defer watched.deinit(self.allocator);
-        if (watched.jobs.len == 0) return error.InvalidJobID;
-
-        while (true) {
-            var any_changed = false;
-            for (watching, 0..) |id, i| {
-                const child = self.job.getChild(id) catch {
-                    changed[i] = 0;
-                    continue;
-                };
-                if (child.finished()) {
-                    changed[i] = 1;
-                    any_changed = true;
-                } else {
-                    changed[i] = 0;
-                }
-            }
-            if (any_changed) return;
-
-            _ = try self.job.system.jobs.awaitAny(watched.jobs);
-        }
-    }
-
-    /// awaitAny blocks until at least one of the watched child jobs is done,
-    /// then returns the id of the first watched job that has completed. While
-    /// it waits it runs queued jobs on this thread (see JobQueue.awaitAny), so
-    /// a waiter never starves the pool its own children need.
-    pub fn awaitAny(self: JobCtx, watching: []const JobID) !JobID {
-        if (watching.len == 0) return error.InvalidArgs;
-
-        var scratch: [watch_scratch_len]*Job = undefined;
-        const watched = try self.watchedJobs(watching, &scratch);
-        defer watched.deinit(self.allocator);
-        if (watched.jobs.len == 0) return error.InvalidJobID;
-
-        const done = try self.job.system.jobs.awaitAny(watched.jobs);
-        for (watching) |id| {
-            const child = self.job.getChild(id) catch continue;
-            if (child == done) return id;
-        }
-        return error.InvalidJobID;
-    }
-
-    /// watchedJobs resolves `watching` child ids to jobs, skipping ids that
-    /// name no child. Short lists use `scratch`; a longer list is allocated
-    /// from the system allocator, so the caller must release it with
-    /// Watched.deinit.
-    fn watchedJobs(self: JobCtx, watching: []const JobID, scratch: []*Job) !Watched {
-        const heap: ?[]*Job = if (watching.len > scratch.len)
-            try self.allocator.alloc(*Job, watching.len)
-        else
-            null;
-        var jobs: []*Job = heap orelse scratch[0..watching.len];
-        var n: usize = 0;
-        for (watching) |id| {
-            const child = self.job.getChild(id) catch continue;
-            jobs[n] = child;
-            n += 1;
-        }
-        return .{ .jobs = jobs[0..n], .heap = heap };
-    }
-
-    pub fn post(self: JobCtx, data: []const u8) !stores.CID {
-        // REFS-POSSIBLE: callers post guest-controlled raw bytes
-        // (exec/wasm/syscall.zig hostPost) that can contain Refs; only the
-        // op_name caller provably posts ref-less String data, so the 0 salt
-        // cannot be proven correct for every caller.
-        return try self.store.post(self.io, 0, data);
-    }
-
-    pub fn get(self: JobCtx, cid: stores.CID, buf: []u8) !u32 {
-        if (self.store.get(self.io, cid, buf)) |len| {
-            return len;
-        } else |_| {
-            return try self.job.input_store.get(self.io, cid, buf);
-        }
-    }
-
-    // openLog opens a log writer.
-    pub fn openLog(self: JobCtx, io: std.Io, name: []const u8) !*std.Io.Writer {
-        _ = io;
-        const lw = self.job.openLog(name);
-        return lw.writer();
-    }
+/// job_Ctx_vtable adapts a Job to Ctx.VTable(Job): each entry is the Job
+/// method (or a small wrapper) that the Ctx method of the same name
+/// dispatches to.
+const job_Ctx_vtable = Ctx.VTable(Job){
+    .spawn = Job.spawn,
+    .start = CtxStart,
+    .cancel = CtxCancel,
+    .future = CtxFuture,
+    .inspect = CtxInspect,
+    .await_any = CtxAwaitAny,
+    .output = CtxOutput,
+    .claim = Job.acquire,
+    .input_store = CtxInputStore,
+    .open_log = Job.openLog,
+    .dir = CtxDir,
+    .task = CtxTask,
+    .fqid = CtxFqid,
+    .system = CtxSystem,
+    .kill_pgid = CtxKillPgid,
 };
+
+/// job_Ctx_vtable_erased is job_Ctx_vtable with its receivers erased;
+/// Job.ctx points every Ctx it hands out at this one shared table.
+const job_Ctx_vtable_erased: Ctx.VTable(anyopaque) = job_Ctx_vtable.cast(anyopaque);
+
+/// CtxStart starts the child job `jid`.
+fn CtxStart(self: *Job, jid: JobID) anyerror!void {
+    const child = try self.getChild(jid);
+    return child.start();
+}
+
+/// CtxCancel cancels the child job `jid`.
+fn CtxCancel(self: *Job, jid: JobID) anyerror!void {
+    const child = try self.getChild(jid);
+    child.cancel();
+}
+
+/// CtxFuture resolves the started child job `jid` to an awaitable handle.
+fn CtxFuture(self: *Job, jid: JobID) anyerror!JobFuture {
+    const child = try self.getChild(jid);
+    if (!child.started()) return error.JobNotStarted;
+    return .{ .job = child };
+}
+
+/// CtxInspect reports the state of the child job `jid`.
+fn CtxInspect(self: *Job, jid: JobID) anyerror!JobInfo {
+    const child = try self.getChild(jid);
+    return child.info();
+}
+
+/// CtxOutput returns the job's out-of-band result slot.
+fn CtxOutput(self: *Job) *?Result {
+    return &self.output;
+}
+
+/// CtxInputStore returns the store the job's task input was posted to.
+fn CtxInputStore(self: *Job) stores.RO {
+    return self.input_store;
+}
+
+/// CtxDir returns the job's private scratch directory.
+fn CtxDir(self: *Job) std.Io.Dir {
+    return self.dir;
+}
+
+/// CtxTask returns the job's task.
+fn CtxTask(self: *Job) Task {
+    return self.task;
+}
+
+/// CtxFqid returns the id of the root job this job belongs to.
+fn CtxFqid(self: *Job) FQJobID {
+    return self.fqid;
+}
+
+/// CtxSystem returns the System the job runs in.
+fn CtxSystem(self: *Job) *System {
+    return self.system;
+}
+
+/// CtxKillPgid returns the slot naming the process group of the container
+/// the executor is waiting on (0 = none); see Job.kill_pgid.
+fn CtxKillPgid(self: *Job) *std.atomic.Value(i32) {
+    return &self.kill_pgid;
+}
+
+/// CtxAwaitAny blocks until at least one of the watched child jobs is done,
+/// then returns the id of the first watched job that has completed. A job
+/// that is already done is returned immediately. While it waits it runs
+/// queued jobs on this thread (see JobQueue.awaitAny), so a waiter never
+/// starves the pool its own children need.
+fn CtxAwaitAny(self: *Job, watching: []const JobID) anyerror!JobID {
+    if (watching.len == 0) return error.InvalidArgs;
+
+    var scratch: [watch_scratch_len]*Job = undefined;
+    const watched = try watchedJobs(self, watching, &scratch);
+    defer watched.deinit(self.system.alloc);
+    if (watched.jobs.len == 0) return error.InvalidJobID;
+
+    const done = try self.system.jobs.awaitAny(watched.jobs);
+    for (watching) |id| {
+        const child = self.getChild(id) catch continue;
+        if (child == done) return id;
+    }
+    return error.InvalidJobID;
+}
+
+/// watchedJobs resolves `watching` child ids to jobs, skipping ids that
+/// name no child. Short lists use `scratch`; a longer list is allocated
+/// from the system allocator, so the caller must release it with
+/// Watched.deinit.
+fn watchedJobs(self: *Job, watching: []const JobID, scratch: []*Job) !Watched {
+    const heap: ?[]*Job = if (watching.len > scratch.len)
+        try self.system.alloc.alloc(*Job, watching.len)
+    else
+        null;
+    var js: []*Job = heap orelse scratch[0..watching.len];
+    var n: usize = 0;
+    for (watching) |id| {
+        const child = self.getChild(id) catch continue;
+        js[n] = child;
+        n += 1;
+    }
+    return .{ .jobs = js[0..n], .heap = heap };
+}
 
 pub const LogWriter = struct {
     name: []const u8,

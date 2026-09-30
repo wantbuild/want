@@ -37,14 +37,14 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         _ = self;
 
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const t = try Task.fromAnyValue(alloc, jc.io, jc.job.input_store, task.input);
+        const t = try Task.fromAnyValue(alloc, jc.io, jc.inputStore(), task.input);
 
         var eng = try zwasm.Engine.init(alloc, .{});
         defer eng.deinit();
@@ -77,7 +77,7 @@ test "basic wasm execution" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(alloc, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, alloc));
     defer system.deinit();
 
     var mem_store = stores.Mem.init(alloc);
@@ -89,12 +89,8 @@ test "basic wasm execution" {
     var root_job = try sys.Job.init(&system, null, job_dir, mem_store.ro(), empty_task, .{ .created_at = 0, .random = 0 }, try sys.systemLimit());
     defer root_job.deinit();
 
-    var jc = sys.JobCtx{
-        .job = &root_job,
-        .io = std.testing.io,
-        .allocator = alloc,
-        .store = mem_store.rw(),
-    };
+    var jc = root_job.ctx();
+    jc.store = mem_store.rw();
 
     var eng = try zwasm.Engine.init(alloc, .{});
     defer eng.deinit();

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys");
+const exec = @import("exec");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
 const stores = @import("stores");
@@ -705,11 +706,11 @@ fn nestedRoot(nested: []const []const u8, path: []const u8) ?[]const u8 {
 /// (src/want/planner.zig), which runs the planning pass inside the module's
 /// want.plan job; each submodule is built by its own want.build job.
 ///
-/// The JobCtx (and the store it wraps) is caller-owned and must outlive the
+/// The Ctx (and the store it wraps) is caller-owned and must outlive the
 /// Build.
 pub const Build = struct {
     // Begin parameters
-    jc: sys.JobCtx,
+    jc: sys.Ctx,
     /// state is where the Build's own long-lived host data comes from: the
     /// module map and its keys, the submodule list and its roots, the target
     /// states, the Output's result list, and the values it unwraps from job
@@ -757,7 +758,7 @@ pub const Build = struct {
     target_cond: std.Io.Condition = .init,
     // End Build state
 
-    pub fn init(jc: sys.JobCtx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: pathset.PathSet) Build {
+    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: pathset.PathSet) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
@@ -783,7 +784,7 @@ pub const Build = struct {
         // and runs its mvm.run child job to completion. The futures are all
         // started before the first is awaited, so a target only ever waits on
         // its needs, not on unrelated targets.
-        var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.JobID)).init(alloc);
+        var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.Ctx.JobID)).init(alloc);
         defer spawning.deinit();
         if (self.targets) |targets| {
             self.target_states = try self.state.alloc(TargetState, targets.len);
@@ -796,7 +797,7 @@ pub const Build = struct {
         // owns a child job and borrows this Build, so none may outlive run.
         // The first error is remembered and returned once the target phase has
         // wound down.
-        var target_jobs = std.array_list.Managed(sys.JobID).init(alloc);
+        var target_jobs = std.array_list.Managed(sys.Ctx.JobID).init(alloc);
         defer target_jobs.deinit();
         var phase_err: ?anyerror = null;
         for (spawning.items) |*fut| {
@@ -819,15 +820,15 @@ pub const Build = struct {
         defer results.deinit();
         var all_ok: bool = true;
         for (target_jobs.items) |id| {
-            const job = try self.jc.job.getChild(id);
-            const res = job.await() catch |err| {
+            const fut = try self.jc.future(id);
+            const res = fut.await(io) catch |err| {
                 logErr("build: target job {d} failed: {s}", .{ id, @errorName(err) });
                 all_ok = false;
                 continue;
             };
             switch (res) {
                 .ok => |ok| {
-                    const produced = sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value) catch |err| {
+                    const produced = exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value) catch |err| {
                         logErr("build: target job {d}: unreadable result: {s}", .{ id, @errorName(err) });
                         all_ok = false;
                         continue;
@@ -924,12 +925,12 @@ pub const Build = struct {
             errdefer self.state.free(key);
             try self.modules.put(key, sub_srcfs);
             const task = sys.Task{
-                .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), sys.exec.want_exec.OP_BUILD),
-                .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.BuildTask, io, self.jc.store.wo(), .{
+                .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), exec.want_exec.OP_BUILD),
+                .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.BuildTask, io, self.jc.store.wo(), .{
                     .srcfs = sub_srcfs,
                 }),
             };
-            const child = try self.jc.spawn(task, self.jc.limit());
+            const child = try self.jc.spawn(task, self.jc.limits);
             try self.jc.start(child);
             // The submodule list owns its root; the map owns the key.
             try self.submodules.append(.{ .root = try self.state.dupe(u8, root), .job = child });
@@ -993,13 +994,13 @@ pub const Build = struct {
         for (self.submodules.items, 0..) |sm, i| submods[i] = sm.root;
 
         const task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), sys.exec.want_exec.OP_PLAN),
-            .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, self.jc.store.wo(), .{
+            .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), exec.want_exec.OP_PLAN),
+            .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.PlanTask, io, self.jc.store.wo(), .{
                 .cfgfs = self.cfgfs,
                 .submods = try zigcelium.marshal([]const []const u8, io, self.jc.store.wo(), submods),
             }),
         };
-        const planJob = try self.jc.spawn(task, self.jc.limit());
+        const planJob = try self.jc.spawn(task, self.jc.limits);
         try self.jc.start(planJob);
         var fut = try self.jc.future(planJob);
         const res = fut.await(io) catch |err| {
@@ -1010,7 +1011,7 @@ pub const Build = struct {
             .ok => |ok| {
                 // The plan op returns this module's Plan; keep its config and
                 // targets for run's target phase.
-                const pl = try sys.exec.task_marshaller.unwrapAnyValue(Plan, io, self.state, self.jc.store.ro(), ok.value);
+                const pl = try exec.task_marshaller.unwrapAnyValue(Plan, io, self.state, self.jc.store.ro(), ok.value);
                 self.modcfg = pl.modcfg;
                 self.targets = pl.targets;
                 // Validate before any target runs: a plan that writes into a
@@ -1084,7 +1085,7 @@ pub const Build = struct {
         var outfs: ?wantfs.Segment = null;
         var failed = false;
         var err_val: ?myc.AnyValue = null;
-        const res: ?sys.Result = if (self.jc.job.getChild(self.submodules.items[index].job)) |child| child.await() catch |err| blk: {
+        const res: ?sys.Result = if (self.jc.future(self.submodules.items[index].job)) |fut| fut.await(io) catch |err| blk: {
             logErr("build: submodule \"{s}\": job failed: {s}", .{ root, @errorName(err) });
             break :blk null;
         } else |err| blk: {
@@ -1093,7 +1094,7 @@ pub const Build = struct {
         };
         if (res) |r| switch (r) {
             .ok => |ok| {
-                if (sys.exec.task_marshaller.unwrapAnyValue(Output, io, self.state, self.jc.store.ro(), ok.value)) |out_const| {
+                if (exec.task_marshaller.unwrapAnyValue(Output, io, self.state, self.jc.store.ro(), ok.value)) |out_const| {
                     var out = out_const;
                     out.modcfg.deinit(self.state);
                     outfs = shiftTree(io, alloc, self.jc.store, out.outfs, root) catch |err| blk: {
@@ -1131,11 +1132,11 @@ pub const Build = struct {
 
     /// logFailure logs a failed job's err payload: its marshalled Failure (a
     /// plain struct of three strings) when it unwraps.
-    fn logFailure(self: *Build, comptime what: []const u8, id: sys.JobID, val: myc.AnyValue) void {
+    fn logFailure(self: *Build, comptime what: []const u8, id: sys.Ctx.JobID, val: myc.AnyValue) void {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
         const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-        if (sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, self.jc.store.ro(), val)) |fail| {
+        if (exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, self.jc.store.ro(), val)) |fail| {
             defer alloc.free(fail.code);
             defer alloc.free(fail.message);
             defer alloc.free(fail.trace);
@@ -1198,7 +1199,7 @@ pub const Build = struct {
         /// root is the submodule's root, relative to this module's root.
         root: []const u8,
         /// job is the want.build child job spawned for it.
-        job: sys.JobID,
+        job: sys.Ctx.JobID,
         /// loading is set while a waiter loads the job's result.
         loading: bool = false,
         /// done is set once the load has recorded its outcome.
@@ -1265,7 +1266,7 @@ pub const Build = struct {
     /// The job's ok value is the FS the do proc produced; the target's placed
     /// result is also recorded in its TargetState for its dependents, and the
     /// caller can read the raw result from the returned id (see shapeResult).
-    fn makeTarget(self: *Build, index: u32, target: Target) anyerror!sys.JobID {
+    fn makeTarget(self: *Build, index: u32, target: Target) anyerror!sys.Ctx.JobID {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
         const wo = self.jc.store.wo();
@@ -1307,39 +1308,39 @@ pub const Build = struct {
         const input = try inputTree(io, alloc, self.jc.store, srcfs, target, derived.items);
 
         // The jobs port is the sys port (token 0): the VM resolves it to the
-        // running job's JobCtx, so the do proc's build ops become children of
+        // running job's Ctx, so the do proc's build ops become children of
         // the target's own mvm.run job.
-        const sys_port = try self.jc.job.system.add_port(.sys);
+        const sys_port = try self.jc.system().add_port(.sys);
         const ctx = models.BuildCtx{
             .jobs = .{ .token = sys_port.token },
             .input = input,
         };
 
         const task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, wo, sys.exec.mvm.OP_RUN),
-            .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.mvm.RunTask, io, wo, .{
+            .op_name = try zigcelium.marshal([]const u8, io, wo, exec.mvm.OP_RUN),
+            .input = try exec.task_marshaller.makeAnyValue(exec.mvm.RunTask, io, wo, .{
                 // The do proc compiles against the permissive Work shape
                 // (Proc build.Ctx AnyValue), so mvm.run flattens the result:
                 // the ok value is the produced FS itself.
-                .main = try sys.exec.task_marshaller.makeAnyValue(models.Work, io, wo, target.work),
-                .env = try sys.exec.task_marshaller.makeAnyValue(models.BuildCtx, io, wo, ctx),
+                .main = try exec.task_marshaller.makeAnyValue(models.Work, io, wo, target.work),
+                .env = try exec.task_marshaller.makeAnyValue(models.BuildCtx, io, wo, ctx),
             }),
         };
-        const child = try self.jc.spawn(task, self.jc.limit());
+        const child = try self.jc.spawn(task, self.jc.limits);
         try self.jc.start(child);
         std.log.info("build: target {s}: spawned mvm.run job {d}", .{ target.defined_at.path, child });
 
         // Wait for the target itself: its dependents start only once it has
         // finished. A job fault stays recorded in the job for run's target
         // phase to report.
-        const job = try self.jc.job.getChild(child);
-        const res = job.await() catch null;
+        const fut = try self.jc.future(child);
+        const res = fut.await(io) catch null;
         var produced: ?wantfs.Segment = null;
         if (res) |r| switch (r) {
             .ok => |ok| {
                 // A successful target contributes its result, placed in
                 // module-frame paths, to the derived filesystem.
-                if (sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value)) |raw| {
+                if (exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value)) |raw| {
                     produced = placeResult(io, alloc, self.jc.store, target, raw) catch |err| blk: {
                         logErr("build: target {s}: unplaceable result: {s}", .{ target.defined_at.path, @errorName(err) });
                         break :blk null;

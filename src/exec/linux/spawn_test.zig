@@ -530,7 +530,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     // Use the system's own store so cspawn can read the imported data.
@@ -598,7 +598,7 @@ test "linux.cspawn enforces the memory limit" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -652,7 +652,7 @@ test "linux.cspawn enforces the cpu limit" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -716,7 +716,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -785,7 +785,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -846,7 +846,7 @@ test "linux.cspawn maps subordinate ids when the host has them" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -900,7 +900,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -957,7 +957,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1056,6 +1056,66 @@ test "linux.cspawn container is killed when the job is cancelled" {
     }
     try std.testing.expect(gone);
 }
+
+test "linux.cspawn job is cancelled after exceeding max_duration" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
+    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
+
+    var mounts = [_]linux.CSpawnTask.Mount{
+        .{ .dst = "/dev", .src = .empty_dir },
+    };
+
+    // The payload loops until killed, so only the job's max_duration can end
+    // it (well before its own 60-second deadline).
+    const cspawn_task = linux.CSpawnTask{
+        .init = .{ .memfd = root },
+        .args = &.{ "payload", "sleep", "/dev/up.txt", "60" },
+        .env = &.{},
+        .wd = "",
+        .mounts = mounts[0..],
+        .stdin = .closed,
+        .stderr = .log,
+        .stdout = .log,
+    };
+
+    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    const task = Task{ .op_name = op_list, .input = input };
+
+    // A one-second ceiling, far shorter than the payload's 60-second loop.
+    var limit = try systemLimit();
+    limit.max_duration = 1;
+
+    const result = try system.spawn(rw.ro(), task, limit);
+    const job = result[1];
+
+    // Let the container register its process group so the timeout's kill has a
+    // target; without this a kill before registration would leave the blocking
+    // waitpid stuck until the payload's own deadline.
+    for (0..250) |_| {
+        if (job.kill_pgid.load(.seq_cst) != 0) break;
+        _ = std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
+    }
+
+    // The ceiling elapses and the job is cancelled automatically; its result
+    // is error.Canceled, not a completed task.
+    try std.testing.expectError(error.Canceled, job.await());
+}
+
 // dirGone reports whether `name` under `dir` no longer exists.
 fn dirGone(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     if (dir.openDir(io, name, .{})) |d| {
@@ -1075,7 +1135,7 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1151,7 +1211,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try System.init(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1240,12 +1300,12 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     // The executor persists named caches by default, so naming a cache is the
     // task's explicit opt-in to sharing state across runs.
-    try std.testing.expectEqual(linux.CacheMode.dirty, system.execs.linux.cache_mode);
+    try std.testing.expectEqual(linux.CacheMode.dirty, exec_root.Executor.concrete(system.execs).linux.cache_mode);
 
     const rw = system.fsstore.rw();
     const wo = rw.wo();
@@ -1273,7 +1333,7 @@ test "linux.cspawn cache mounts persist in dirty mode and reset in empty mode" {
     // Empty mode gives a fresh empty directory, so the same check fails. The
     // task is bit-identical to the dirty check above, which also proves the
     // result cache skipped it: a cached hit would have returned 0.
-    system.execs.linux.cache_mode = .empty;
+    exec_root.Executor.concrete(system.execs).linux.cache_mode = .empty;
     try std.testing.expectEqual(@as(u8, 1), try runPayload(&system, root, &mounts, check_args[0..]));
 }
 
@@ -1310,7 +1370,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1378,7 +1438,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1471,7 +1531,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1535,7 +1595,7 @@ test "linux.cspawn wires no network unless --net is set" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1585,7 +1645,7 @@ test "linux.cspawn names the tun interface from the task" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1635,7 +1695,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try System.initTest(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

@@ -39,7 +39,7 @@ pub const JobPort = myc.Port(
     task_marshaller.typeOfMarshal(mvm.JobResp),
 );
 
-/// sysPortAnyValue wraps a JobCtx (`sys`) port token in an AnyValue typed as
+/// sysPortAnyValue wraps a Ctx (`sys`) port token in an AnyValue typed as
 /// the canonical `(Port JobReq JobResp)`. build.sp's `jobctx` unwraps the sys
 /// context entry with that type, and AnyValue unwrap checks the carried
 /// descriptor, so the host must annotate the port with the same descriptor the
@@ -193,7 +193,7 @@ fn isSystemError(err: anyerror) bool {
 
 // appAnyValue marshals an application error into a Failure AnyValue, ready to be
 // stored in sys.Result.err.
-fn appFailure(jc: *sys.JobCtx, err: anyerror) !myc.AnyValue {
+fn appFailure(jc: *sys.Ctx, err: anyerror) !myc.AnyValue {
     const io = jc.io;
     const wo = jc.store.wo();
     const f = Failure{
@@ -206,65 +206,130 @@ fn appFailure(jc: *sys.JobCtx, err: anyerror) !myc.AnyValue {
 
 // catchSystemError inspects a sub-executor result: system errors are rethrown,
 // application errors are marshalled into Result.err.
-fn catchSystemError(jc: *sys.JobCtx, r: anyerror!sys.Result) anyerror!sys.Result {
+fn catchSystemError(jc: *sys.Ctx, r: anyerror!sys.Result) anyerror!sys.Result {
     return r catch |err| {
         if (isSystemError(err)) return err;
         return .{ .err = try appFailure(jc, err) };
     };
 }
 
+/// Executor is the standard sys.Executor implementation: it owns the task
+/// cache, the single-flight map, and one sub-executor per op family. `create`
+/// heap-allocates one and returns the erased handle System.init takes; the
+/// System opens its state (init callback) and closes it on deinit.
 pub const Executor = struct {
-    /// state_dir is the exec state directory ({sys_state_dir}/exec).
-    /// Every sub-executor gets its own directory beneath it.
-    state_dir: std.Io.Dir,
-    linux: Linux.Executor,
-    wasm: Wasm.Executor,
-    mvm: Mvm.Executor,
-    download: Download.Executor,
-    spore: Spore.Executor,
-    want: want_exec.Executor,
+    io: std.Io,
+    alloc: std.mem.Allocator,
+
+    /// state_dir is the exec state directory ({sys_state_dir}/exec). Every
+    /// sub-executor gets its own directory beneath it.
+    state_dir: std.Io.Dir = undefined,
+    linux: Linux.Executor = undefined,
+    wasm: Wasm.Executor = undefined,
+    mvm: Mvm.Executor = undefined,
+    download: Download.Executor = undefined,
+    spore: Spore.Executor = undefined,
+    want: want_exec.Executor = undefined,
 
     // cache is a handle to the persistent task cache opened by the System.
     // It is optional (null when no cache is configured). Ops matched by
     // shouldCache consult it before executing and store their successful
     // results in it afterwards. A hit is returned as an ok Result whose
     // computed_by names the job that produced the cached value.
-    cache: Cache,
+    cache: Cache = undefined,
 
     // flight collapses concurrent computations of the same Task into one. The
     // cache is consulted before and again inside the per-Task flight, so a hit
     // avoids synchronization entirely and a leader that just published is
     // observed without recomputation. Distinct Tasks are independent.
-    flight: SingleFlight,
+    flight: SingleFlight = undefined,
 
-    pub fn init(io: std.Io, alloc: std.mem.Allocator, lmdb_env: lmdb.Environment, state_dir: std.Io.Dir) !Executor {
-        const cache = try Cache.init(lmdb_env);
+    /// initialized reports whether create's allocation has had its state
+    /// opened, so a failed open can be cleaned up without closing untouched
+    /// handles.
+    initialized: bool = false,
+
+    /// create allocates an Executor bound to `io`/`alloc` and returns the
+    /// erased handle System.init takes. The System opens the executor's state
+    /// through the handle's init callback, and its deinit callback releases
+    /// the state and frees the allocation.
+    pub fn create(io: std.Io, alloc: std.mem.Allocator) !sys.Executor {
+        const self = try alloc.create(Executor);
+        errdefer alloc.destroy(self);
+        self.* = .{ .io = io, .alloc = alloc };
+        return self.executor();
+    }
+
+    /// concrete returns the Executor behind an erased handle from create.
+    /// Tests use it to reach the cache and sub-executor state directly; the
+    /// pointer stays owned by the executor.
+    pub fn concrete(execs: sys.Executor) *Executor {
+        return @ptrCast(@alignCast(execs.userdata));
+    }
+
+    /// executor returns the erased handle bound to this instance.
+    fn executor(self: *Executor) sys.Executor {
         return .{
-            .state_dir = state_dir,
-            .linux = Linux.Executor.init(try subStateDir(io, state_dir, "linux")),
-            .wasm = Wasm.Executor.init(try subStateDir(io, state_dir, "wasm")),
-            .mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm")),
-            .download = Download.Executor.init(try subStateDir(io, state_dir, "download")),
-            .spore = Spore.Executor.init(try subStateDir(io, state_dir, "spore")),
-            .want = want_exec.Executor.init(try subStateDir(io, state_dir, "want")),
-            .cache = cache,
-            .flight = SingleFlight.init(alloc, io),
+            .userdata = self,
+            .init = initImpl,
+            .deinit = deinitImpl,
+            .exec = execImpl,
         };
     }
 
-    pub fn deinit(self: *Executor, io: std.Io) void {
-        self.flight.deinit();
-        self.cache.deinit();
-        self.linux.state_dir.close(io);
-        self.wasm.state_dir.close(io);
-        self.mvm.state_dir.close(io);
-        self.download.state_dir.close(io);
-        self.spore.state_dir.close(io);
-        self.want.state_dir.close(io);
-        self.state_dir.close(io);
+    fn initImpl(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
+        const self: *Executor = @ptrCast(@alignCast(userdata));
+        return self.initState(dir, lmdb_env);
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
+    fn initState(self: *Executor, state_dir: std.Io.Dir, lmdb_env: lmdb.Environment) !void {
+        const io = self.io;
+        const alloc = self.alloc;
+
+        self.cache = try Cache.init(lmdb_env);
+        errdefer self.cache.deinit();
+        self.state_dir = state_dir;
+        errdefer self.state_dir.close(io);
+        self.linux = Linux.Executor.init(try subStateDir(io, state_dir, "linux"));
+        errdefer self.linux.state_dir.close(io);
+        self.wasm = Wasm.Executor.init(try subStateDir(io, state_dir, "wasm"));
+        errdefer self.wasm.state_dir.close(io);
+        self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"));
+        errdefer self.mvm.state_dir.close(io);
+        self.download = Download.Executor.init(try subStateDir(io, state_dir, "download"));
+        errdefer self.download.state_dir.close(io);
+        self.spore = Spore.Executor.init(try subStateDir(io, state_dir, "spore"));
+        errdefer self.spore.state_dir.close(io);
+        self.want = want_exec.Executor.init(try subStateDir(io, state_dir, "want"));
+        errdefer self.want.state_dir.close(io);
+        self.flight = SingleFlight.init(alloc, io);
+        self.initialized = true;
+    }
+
+    fn deinitImpl(userdata: *anyopaque) void {
+        const self: *Executor = @ptrCast(@alignCast(userdata));
+        if (self.initialized) self.deinitState();
+        self.alloc.destroy(self);
+    }
+
+    fn deinitState(self: *Executor) void {
+        self.flight.deinit();
+        self.cache.deinit();
+        self.linux.state_dir.close(self.io);
+        self.wasm.state_dir.close(self.io);
+        self.mvm.state_dir.close(self.io);
+        self.download.state_dir.close(self.io);
+        self.spore.state_dir.close(self.io);
+        self.want.state_dir.close(self.io);
+        self.state_dir.close(self.io);
+    }
+
+    fn execImpl(userdata: *anyopaque, jc: *sys.Ctx, task: sys.Task) anyerror!sys.Result {
+        const self: *Executor = @ptrCast(@alignCast(userdata));
+        return self.exec(jc, task);
+    }
+
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         const cid = task.op_name.ref.cid;
         for (op_routes) |r| {
             if (r.cid != cid) continue;
@@ -321,7 +386,7 @@ pub const Executor = struct {
             // a failed write does not fail the job.
             if (handled) |h| {
                 if (h == .ok and cacheable) {
-                    self.cache.put(jc.io, task, jc.job.fqid, h.ok.value) catch |err| {
+                    self.cache.put(jc.io, task, jc.fqid(), h.ok.value) catch |err| {
                         logCacheError("put", err);
                     };
                 }
@@ -360,15 +425,15 @@ pub fn shouldCache(op: []const u8) bool {
 // non-hermetic: its result can depend on state that persists across runs, so
 // reusing a prior result (or storing this one for later) is unsound. Only
 // linux.cspawn carries mounts, so every other op returns false.
-fn taskUsesCache(jc: *sys.JobCtx, op: []const u8, task: sys.Task) bool {
+fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
     if (!std.mem.eql(u8, op, "linux.cspawn")) return false;
     return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
 }
 
 // opName resolves the task's op name bytes into `buf`. Best-effort: an
 // unresolvable name yields the empty slice, which is never cacheable.
-fn opName(jc: *sys.JobCtx, task: sys.Task, buf: []u8) []const u8 {
-    const len = myc.readString(jc.io, jc.job.input_store, task.op_name, buf) catch 0;
+fn opName(jc: *sys.Ctx, task: sys.Task, buf: []u8) []const u8 {
+    const len = myc.readString(jc.io, jc.inputStore(), task.op_name, buf) catch 0;
     return buf[0..len];
 }
 
@@ -401,7 +466,7 @@ test "executor returns a pre-seeded cached download result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -418,7 +483,7 @@ test "executor returns a pre-seeded cached download result" {
     // previous run had produced it.
     const cached = try zigcelium.makeAnyValue([]const u8, std.testing.io, wo, @as([]const u8, "cached root"));
     const seeded_fqid = sys.FQJobID{ .created_at = 1, .random = 2 };
-    try system.execs.cache.put(std.testing.io, task, seeded_fqid, cached);
+    try Executor.concrete(system.execs).cache.put(std.testing.io, task, seeded_fqid, cached);
 
     const spawned = try system.spawn(rw.ro(), task, try sys.systemLimit());
     const job = spawned[1];

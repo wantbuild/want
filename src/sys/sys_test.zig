@@ -1,31 +1,67 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const System = @import("sys.zig").System;
+const Executor = @import("sys.zig").Executor;
+const Ctx = @import("ctx.zig");
 const FQJobID = @import("sys.zig").FQJobID;
 const job_mod = @import("job.zig");
 const Task = @import("job.zig").Task;
+const Result = @import("job.zig").Result;
 const stores = @import("stores");
-const wantfs = @import("wantfs");
-const exec_root = @import("exec");
-const linux = exec_root.linux;
-const embedded = @import("embedded");
+const lmdb = @import("lmdb");
+const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const systemLimit = @import("resource.zig").systemLimit;
 
-/// importTmpFile imports the file `sub_path` within `dir` into the store.
-/// wantfs.importPath requires an absolute host path, so the sub_path is
-/// resolved first.
-fn importTmpFile(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, dir: std.Io.Dir, sub_path: []const u8) !wantfs.Segment {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = try dir.realPathFile(io, sub_path, &buf);
-    return wantfs.importPath(io, alloc, wo, buf[0..n]);
+/// test_exec_state is the dummy userdata of the test executor (never read).
+var test_exec_state: u8 = 0;
+
+/// test_executor is a minimal Executor for the sys module's tests, so the job
+/// system can be exercised without depending on an executor module. It runs
+/// "mvm.identity" (returning the task input) and "test.sleep" (sleeping until
+/// the job is cancelled); every other op is unknown.
+const test_executor = Executor{
+    .userdata = &test_exec_state,
+    .init = testExecInit,
+    .deinit = testExecDeinit,
+    .exec = testExec,
+};
+
+fn testExecInit(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
+    _ = userdata;
+    _ = dir;
+    _ = lmdb_env;
+}
+
+fn testExecDeinit(userdata: *anyopaque) void {
+    _ = userdata;
+}
+
+fn testExec(userdata: *anyopaque, ctx: *Ctx, task: Task) anyerror!Result {
+    _ = userdata;
+    var op_buf: [64]u8 = undefined;
+    const op_len = myc.readString(ctx.io, ctx.inputStore(), task.op_name, &op_buf) catch 0;
+    const op = op_buf[0..op_len];
+    if (std.mem.eql(u8, op, "mvm.identity")) {
+        return .{ .ok = .{ .value = task.input } };
+    }
+    if (std.mem.eql(u8, op, "test.sleep")) {
+        std.Io.sleep(ctx.io, std.Io.Duration.fromSeconds(60), .awake) catch {};
+        return error.Canceled;
+    }
+    return error.UnknownOp;
+}
+
+/// initSystem builds a System for the sys module's tests, backed by
+/// test_executor.
+fn initSystem(alloc: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
+    return System.initTest(alloc, io, state_dir, test_executor);
 }
 
 test "system spawns mvm.identity task and awaits result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try initSystem(std.testing.allocator, std.testing.io, tmp.dir);
     defer system.deinit();
 
     var mem = stores.Mem.init(std.testing.allocator);
@@ -84,7 +120,7 @@ test "a successful job with a running child fails ChildrenStillRunning" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try initSystem(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -112,7 +148,7 @@ test "an unstarted job reports spawned" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try initSystem(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -139,7 +175,7 @@ test "a job reports queued until a worker pops it" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try initSystem(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -193,7 +229,7 @@ test "awaitAny runs queued work on the waiting thread" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try initSystem(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -207,12 +243,7 @@ test "awaitAny runs queued work on the waiting thread" {
     const child = try parent.getChild(child_id);
     enqueueWithoutWaking(&system, child);
 
-    const jc = job_mod.JobCtx{
-        .job = parent,
-        .io = io,
-        .allocator = alloc,
-        .store = system.fsstore.rw(),
-    };
+    const jc = parent.ctx();
 
     // Nothing but this thread can run the child, so awaitAny must drain the
     // ready list itself before it can observe the child's outcome.
@@ -227,14 +258,14 @@ test "awaitAny runs queued work on the waiting thread" {
     }
 }
 
-test "yield_jobs reports done watched jobs while it runs them" {
+test "awaitAny returns an already-done watched job" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir);
+    var system = try initSystem(alloc, io, tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -244,20 +275,25 @@ test "yield_jobs reports done watched jobs while it runs them" {
         system.alloc.destroy(parent);
     }
 
-    const child_id = try parent.spawn(started[1], try systemLimit());
-    const child = try parent.getChild(child_id);
-    enqueueWithoutWaking(&system, child);
+    // One child has already finished...
+    const done_id = try parent.spawn(started[1], try systemLimit());
+    const done_child = try parent.getChild(done_id);
+    try done_child.start();
+    switch (try done_child.await()) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
 
-    const jc = job_mod.JobCtx{
-        .job = parent,
-        .io = io,
-        .allocator = alloc,
-        .store = system.fsstore.rw(),
-    };
+    // ...while a second is queued and can only run on this thread. awaitAny
+    // returns the finished job immediately, without running the queued one.
+    const queued_id = try parent.spawn(started[1], try systemLimit());
+    const queued_child = try parent.getChild(queued_id);
+    enqueueWithoutWaking(&system, queued_child);
 
-    var changed = [_]u1{0};
-    try jc.yield_jobs(&.{child_id}, &changed);
-    try std.testing.expectEqual(@as(u1, 1), changed[0]);
+    const jc = parent.ctx();
+    const got = try jc.awaitAny(&.{ queued_id, done_id });
+    try std.testing.expectEqual(done_id, got);
+    try std.testing.expect(!queued_child.finished());
 }
 
 test "a failed job keeps its error and cancels its children" {
@@ -267,7 +303,7 @@ test "a failed job keeps its error and cancels its children" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try initSystem(alloc, io, tmp.dir);
     defer system.deinit();
 
     // An op with no executor route: the task fails with an application error.
@@ -289,59 +325,28 @@ test "a failed job keeps its error and cancels its children" {
 }
 
 test "job is cancelled after exceeding max_duration" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
-
-    const payload_binary = embedded.want_payload_test;
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.initTest(alloc, io, tmp.dir);
+    var system = try initSystem(alloc, io, tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
     const wo = rw.wo();
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "payload", .data = payload_binary });
-    const root = try importTmpFile(io, alloc, wo, tmp.dir, "payload");
-
-    var mounts = [_]linux.CSpawnTask.Mount{
-        .{ .dst = "/dev", .src = .empty_dir },
-    };
-
-    // The payload loops until killed, so only the job's max_duration can end
-    // it (well before its own 60-second deadline).
-    const cspawn_task = linux.CSpawnTask{
-        .init = .{ .memfd = root },
-        .args = &.{ "payload", "sleep", "/dev/up.txt", "60" },
-        .env = &.{},
-        .wd = "",
-        .mounts = mounts[0..],
-        .stdin = .closed,
-        .stderr = .log,
-        .stdout = .log,
-    };
-
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
-    const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
+    // test.sleep blocks until the job's max_duration cancels it.
+    const op_list = try zmyc.marshal([]const u8, io, wo, "test.sleep");
+    const input = try zmyc.makeAnyValue([]const u8, io, wo, @as([]const u8, ""));
     const task = Task{ .op_name = op_list, .input = input };
 
-    // A one-second ceiling, far shorter than the payload's 60-second loop.
     var limit = try systemLimit();
     limit.max_duration = 1;
 
     const result = try system.spawn(rw.ro(), task, limit);
     const job = result[1];
-
-    // Let the container register its process group so the timeout's kill has a
-    // target; without this a kill before registration would leave the blocking
-    // waitpid stuck until the payload's own deadline.
-    for (0..250) |_| {
-        if (job.kill_pgid.load(.seq_cst) != 0) break;
-        _ = std.Io.sleep(io, std.Io.Duration.fromMilliseconds(20), .awake) catch {};
-    }
 
     // The ceiling elapses and the job is cancelled automatically; its result
     // is error.Canceled, not a completed task.

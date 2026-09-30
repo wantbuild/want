@@ -66,7 +66,7 @@ pub const JobState = union(enum) {
     done: JobResult,
 };
 
-/// SpawnReq is a JobCtx spawn request: the child's resource ceiling plus the
+/// SpawnReq is a job port spawn request: the child's resource ceiling plus the
 /// plain `sys.Task` Product (task_marshaller never annotates sys.Task),
 /// matching build.sp's spawn shape.
 pub const SpawnReq = struct {
@@ -74,23 +74,23 @@ pub const SpawnReq = struct {
     task: sys.Task,
 };
 
-/// JobReq is the JobCtx port's motor: what a VM program asks the host to do.
+/// JobReq is the job port's motor: what a VM program asks the host to do.
 /// `spawn` carries a SpawnReq; `inspect` and `awaitAny` operate on the 32-bit
-/// child job index (`sys.JobID`). `limits` takes no payload and asks for the
+/// child job index (`sys.Ctx.JobID`). `limits` takes no payload and asks for the
 /// requesting job's own spawn-time ceiling.
 pub const JobReq = union(enum) {
     spawn: SpawnReq,
-    inspect: sys.JobID,
-    awaitAny: []const sys.JobID,
+    inspect: sys.Ctx.JobID,
+    awaitAny: []const sys.Ctx.JobID,
     limits: void,
 };
 
-/// JobResp is the JobCtx port's sensor: the host's response. The active case
+/// JobResp is the job port's sensor: the host's response. The active case
 /// mirrors the request that produced it.
 pub const JobResp = union(enum) {
-    spawned: sys.JobID,
+    spawned: sys.Ctx.JobID,
     inspected: JobState,
-    awaited: sys.JobID,
+    awaited: sys.Ctx.JobID,
     limits: sys.Resources,
 };
 
@@ -115,7 +115,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         _ = self;
         if (task.op_name.ref.cid == identity_cid) {
             return .{ .ok = .{ .value = task.input } };
@@ -162,7 +162,7 @@ pub const RunTask = struct {
 /// IOHandler is built from `jc` + its System, so the proc's ports (sys,
 /// stdin, stdout, ...) resolve: a do proc can spawn sub-jobs and write to
 /// the host's streams.
-fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
+fn run(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
 
@@ -190,7 +190,7 @@ fn run(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
 /// `t.input` as its argument, syncing the result back into the job store. The
 /// VM's IOHandler is built from `jc` + its System, so `interact` can spawn
 /// sub-jobs.
-fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
+fn apply(jc: *sys.Ctx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
 
@@ -225,7 +225,7 @@ fn apply(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
 /// fault distinguishable from a result. When `flatten` is set (only valid
 /// for a Proc whose output is an AnyValue) the result unwraps the inner
 /// AnyValue: the Proc's output cell is replaced by the value it references.
-fn runProc(jc: *sys.JobCtx, alloc: std.mem.Allocator, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
+fn runProc(jc: *sys.Ctx, alloc: std.mem.Allocator, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
     const wo = jc.store.wo();
@@ -287,8 +287,8 @@ fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.An
     return .{ ._type = proc_at, .ref = .{ .cid = cid } };
 }
 
-/// interactFn is the IOHandler callback built from a JobCtx + System. The sys
-/// (JobCtx) port's motor is a JobReq TaggedUnion and its sensor a JobResp
+/// interactFn is the IOHandler callback built from a Ctx + System. The sys
+/// (job) port's motor is a JobReq TaggedUnion and its sensor a JobResp
 /// TaggedUnion: spawn(Task) -> JobID, inspect(JobID) -> JobState,
 /// awaitAny(List[JobID]) -> JobID, all on the 32-bit child job index, and
 /// limits() -> Resources, the requesting job's own ceiling.
@@ -298,9 +298,9 @@ fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.An
 /// and returns it as a String. Any other port (a worktree/host-path port, &c)
 /// is an error until another executor wires it up.
 fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, store: stores.RW) anyerror!myc.AnyValue {
-    const jc: *sys.JobCtx = @ptrCast(@alignCast(ctx));
+    const jc: *sys.Ctx = @ptrCast(@alignCast(ctx));
     const io = jc.io;
-    const system = jc.job.system;
+    const system = jc.system();
     const p = system.get_port(port) orelse return error.UnknownPort;
     return switch (p) {
         .sys => sys_blk: {
@@ -324,8 +324,7 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                     var overlay = stores.OverlayRO{ .a = store.ro(), .b = jc.store.ro() };
                     try value.sync(io, alloc, overlay.ro(), jc.store.wo());
                     const id = try jc.spawn(spawn_req.task, spawn_req.limits);
-                    const child = try jc.job.getChild(id);
-                    try child.start();
+                    try jc.start(id);
                     break :spawn_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .spawned = id });
                 },
                 .inspect => |id| inspect_blk: {
@@ -362,7 +361,7 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                 .limits => limits_blk: {
                     // The caller's own spawn-time ceiling, so a child spawned
                     // with it inherits the parent's limit unchanged.
-                    break :limits_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .limits = jc.limit() });
+                    break :limits_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .limits = jc.limits });
                 },
             };
         },
@@ -379,10 +378,10 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
 
 /// writeOutput decodes `value` (a marshalled String/List[Byte]) and writes its
 /// bytes to `dst`, returning a marshalled Unit.
-fn writeOutput(io: std.Io, dst: std.Io.File, jc: *sys.JobCtx, store: stores.RW, value: myc.AnyValue) anyerror!myc.AnyValue {
+fn writeOutput(io: std.Io, dst: std.Io.File, jc: *sys.Ctx, store: stores.RW, value: myc.AnyValue) anyerror!myc.AnyValue {
     if (value._type.type2.code != myc.TypeCode.LIST) return error.TypeMismatch;
     // The String cell itself was posted into the VM's store, but its byte blob
-    // lives in the shared system store; JobCtx.get falls back to it (and to
+    // lives in the shared system store; Ctx.get falls back to it (and to
     // the job's input store), like the sys-port task path does.
     const str = try myc.load(myc.String, io, store.ro(), .{ .cid = value.ref.cid });
     var buf: [4096]u8 = undefined;
@@ -451,14 +450,14 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    // A parent job whose JobCtx owns the child jobs. It is inert (identity on
+    // A parent job whose Ctx owns the child jobs. It is inert (identity on
     // 0) and only exists so interactFn has a Job to spawn/inspect through.
     const parent_task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
@@ -472,12 +471,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var vm_store = stores.Mem.init(alloc);
     defer vm_store.deinit();
 
-    var jc = sys.JobCtx{
-        .job = parent,
-        .io = io,
-        .allocator = alloc,
-        .store = rw,
-    };
+    var jc = parent.ctx();
     const sys_port = myc.Port(void, void){ .token = 0 };
 
     // The task the port spawns: mvm.identity returns its input (42).
@@ -496,7 +490,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     };
 
     // awaitAny([JobID]) -> JobID
-    const ids = [_]sys.JobID{id};
+    const ids = [_]sys.Ctx.JobID{id};
     const req_await = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .awaitAny = ids[0..] });
     const resp_await_av = try interactFn(@ptrCast(&jc), sys_port, req_await, vm_store.rw());
     const resp_await = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_await_av);
@@ -551,7 +545,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     var err_file = try tmp.dir.createFile(std.testing.io, "err.txt", .{ .truncate = true });
     defer err_file.close(std.testing.io);
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

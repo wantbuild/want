@@ -1,4 +1,4 @@
-//! JobCompilation is the spore Compilation service backed by a sys.JobCtx.
+//! JobCompilation is the spore Compilation service backed by a sys.Ctx.
 //! Each compile is a `spore.compile` / `spore.compile_script` child job, so
 //! compilation is cached, single-flighted, observable, and resource-limited
 //! like any other job. It lives outside the spore module (which must not
@@ -17,15 +17,15 @@ const wantfs = @import("wantfs");
 const spore = @import("spore");
 const exec_spore = @import("spore.zig");
 
-/// JobCompilation wraps a JobCtx as a spore Compilation service. The handle
-/// owns a copy of the JobCtx (a JobCtx is a plain handle around its Job); the
+/// JobCompilation wraps a Ctx as a spore Compilation service. The handle
+/// owns a copy of the Ctx (a Ctx is a plain handle around its Job); the
 /// Job it wraps must outlive the handle. The Session's store must be the
 /// job's store (the job reads the task's files/imports from its input store
 /// and posts its result into the job store).
 pub const JobCompilation = struct {
-    jc: sys.JobCtx,
+    jc: sys.Ctx,
 
-    pub fn init(jc: sys.JobCtx) JobCompilation {
+    pub fn init(jc: sys.Ctx) JobCompilation {
         return .{ .jc = jc };
     }
 
@@ -130,7 +130,7 @@ pub const JobCompilation = struct {
     // error.CompileFailed is returned. Callers materialize the value into
     // their own store.
     fn runCompileRaw(
-        jc: *sys.JobCtx,
+        jc: *sys.Ctx,
         io: std.Io,
         alloc: std.mem.Allocator,
         op: []const u8,
@@ -139,10 +139,10 @@ pub const JobCompilation = struct {
         diags: *spore.Diagnostics,
     ) anyerror!myc.AnyValue {
         const task = try exec_spore.makeTask(io, jc.store.wo(), op, T, input);
-        const id = try jc.spawn(task, jc.limit());
-        const child = try jc.job.getChild(id);
-        try child.start();
-        const res = try child.await();
+        const id = try jc.spawn(task, jc.limits);
+        try jc.start(id);
+        const fut = try jc.future(id);
+        const res = try fut.await(io);
         return switch (res) {
             .ok => |v| v.value,
             .err => |e| {
@@ -185,7 +185,7 @@ const PlainFailure = struct {
 // decodeFailure reads the executor's Failure from `err` and appends its
 // rendered message to `diags` as a single detail-less diagnostic (the wire
 // form carries no source offsets).
-fn decodeFailure(jc: *sys.JobCtx, io: std.Io, alloc: std.mem.Allocator, err: myc.AnyValue, diags: *spore.Diagnostics) !void {
+fn decodeFailure(jc: *sys.Ctx, io: std.Io, alloc: std.mem.Allocator, err: myc.AnyValue, diags: *spore.Diagnostics) !void {
     // The unmarshalled strings are owned by the arena, not the caller.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -200,7 +200,7 @@ test "JobCompilation compiles a module and a script through jobs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -214,14 +214,14 @@ test "JobCompilation compiles a module and a script through jobs" {
     try w.putFile(io, "mod/a.sp", 0o100644, ".x = 1\n");
     const root = try w.flush(io);
 
-    // A parent job to own the JobCtx the compilation service spawns from.
+    // A parent job to own the Ctx the compilation service spawns from.
     const parent_task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
     const parent = (try system.spawn(rw.ro(), parent_task, try sys.systemLimit()))[1];
 
-    const jc = sys.JobCtx{ .job = parent, .io = io, .allocator = alloc, .store = rw };
+    const jc = parent.ctx();
     var jobc = JobCompilation.init(jc);
 
     var wf = spore.WantFSSource.init(rw.ro(), root);

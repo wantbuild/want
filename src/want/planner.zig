@@ -15,13 +15,14 @@
 
 const std = @import("std");
 const sys = @import("sys");
+const exec = @import("exec");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
 const pathset = @import("pathset.zig");
 const models = @import("models.zig");
 
-const want_exec = sys.exec.want_exec;
+const want_exec = exec.want_exec;
 
 /// Plan is what run derives: the module's targets. It is re-exported from
 /// models.zig so callers can name it as Planner.Plan.
@@ -29,7 +30,7 @@ pub const Plan = models.Plan;
 
 const Self = @This();
 
-jc: sys.JobCtx,
+jc: sys.Ctx,
 /// cfgfs is a filtered version of the filesystem containing only what is
 /// relevant for the Plan.
 cfgfs: wantfs.Segment,
@@ -50,7 +51,7 @@ alloc: std.mem.Allocator,
 /// compilation is the compiler service behind session: a JobCompilation over
 /// jc. Heap-allocated so the pointer the session holds into it stays valid if
 /// the Planner is moved.
-compilation: *sys.exec.SporeCompilation,
+compilation: *exec.SporeCompilation,
 /// wf backs session's unnamed worktree source; heap-allocated for the same
 /// reason as compilation.
 wf: *spore.WantFSSource,
@@ -81,7 +82,7 @@ diagnostics: std.array_list.Managed([]u8),
 /// targets index it; error.SubmodsNotSorted is returned otherwise. The caller
 /// owns `submods`: the Planner and the Plan it returns borrow it, and must
 /// not outlive it.
-pub fn init(jc: sys.JobCtx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8) !Self {
+pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8) !Self {
     var i: usize = 1;
     while (i < submods.len) : (i += 1) {
         if (std.mem.order(u8, submods[i - 1], submods[i]) != .lt) return error.SubmodsNotSorted;
@@ -90,9 +91,9 @@ pub fn init(jc: sys.JobCtx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, sub
     // The Session retains pointers into its compilation service and its
     // source list, so both live on the heap rather than inline: a Planner
     // may be moved (returned by value, copied) without dangling them.
-    const jobcomp = try alloc.create(sys.exec.SporeCompilation);
+    const jobcomp = try alloc.create(exec.SporeCompilation);
     errdefer alloc.destroy(jobcomp);
-    jobcomp.* = sys.exec.SporeCompilation.init(jc);
+    jobcomp.* = exec.SporeCompilation.init(jc);
 
     const wf = try alloc.create(spore.WantFSSource);
     errdefer alloc.destroy(wf);
@@ -138,7 +139,7 @@ pub fn init(jc: sys.JobCtx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, sub
 }
 
 /// deinit releases the Session, its compiler service, its source list, and
-/// the collected diagnostics. The JobCtx is copied into the Planner and is
+/// the collected diagnostics. The Ctx is copied into the Planner and is
 /// left untouched.
 pub fn deinit(self: *Self) void {
     const alloc = self.alloc;

@@ -48,7 +48,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -66,14 +66,14 @@ pub const Executor = struct {
         };
     }
 
-    fn cspawn(self: *Executor, jc: *sys.JobCtx, alloc: std.mem.Allocator, task: CSpawnTask) !sys.Result {
+    fn cspawn(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, task: CSpawnTask) !sys.Result {
         const io = jc.io;
         const ro = jc.store.ro();
 
         // Claim the job's whole memory and CPU limit for the container's run.
         // The claim pulls from the root down, so the build never holds more
         // than its limit; the same values become the container's cgroup caps.
-        const limits = jc.limit();
+        const limits = jc.limits;
         const claim = try jc.claim(limits);
         defer claim.release();
 
@@ -102,7 +102,7 @@ pub const Executor = struct {
         // directory. Files written by container ids mapped from subordinate
         // ids cannot be removed by this process; cleanupScratch falls back to
         // the shim's cleanup mode for those.
-        defer cleanupScratch(io, alloc, jc.job.dir, drive_count);
+        defer cleanupScratch(io, alloc, jc.dir(), drive_count);
 
         // Resolve the main payload: the memfd variant reads the executable's
         // bytes out of the wantfs root (spawn copies them into a memfd); the
@@ -116,8 +116,8 @@ pub const Executor = struct {
         };
 
         // Create a rootfs directory within the job dir.
-        try jc.job.dir.createDirPath(io, "rootfs");
-        var rootfs_dir = try jc.job.dir.openDir(io, "rootfs", .{ .iterate = true });
+        try jc.dir().createDirPath(io, "rootfs");
+        var rootfs_dir = try jc.dir().openDir(io, "rootfs", .{ .iterate = true });
         defer rootfs_dir.close(io);
 
         // Convert mounts.
@@ -161,7 +161,7 @@ pub const Executor = struct {
                 // The shim never learns it was a drive: it is presented as
                 // host_rw, which is exactly what it is. `size` is advisory.
                 .drive => blk: {
-                    const dir = try createDriveDir(io, jc.job.dir, drive_count);
+                    const dir = try createDriveDir(io, jc.dir(), drive_count);
                     defer dir.close(io);
                     drive_count += 1;
                     const abs_path = try realDirPath(io, alloc, dir);
@@ -207,7 +207,7 @@ pub const Executor = struct {
                     } } };
                 },
                 .output => blk: {
-                    const dir = try createStagingDir(io, alloc, jc.job.dir, "sync-out", sync_out_count);
+                    const dir = try createStagingDir(io, alloc, jc.dir(), "sync-out", sync_out_count);
                     sync_out_count += 1;
                     output_dir = dir;
                     // abs_path is arena-allocated and lives for the duration of exec().
@@ -216,7 +216,7 @@ pub const Executor = struct {
                     break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
                 },
                 .port => |p| blk: {
-                    const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                    const port = jc.system().get_port(p) orelse return error.UnknownPort;
                     break :blk switch (port) {
                         .host_ro => |path| .{ .dst = m.dst, .src = .{ .host_ro = path } },
                         .host_rw => |path| .{ .dst = m.dst, .src = .{ .host_rw = path } },
@@ -277,7 +277,7 @@ pub const Executor = struct {
                 },
                 .private => try setupTun(alloc, &networks, &tuns, n.name, false, -1),
                 .internet => |token| {
-                    const port = jc.job.system.get_port(token) orelse return error.UnknownPort;
+                    const port = jc.system().get_port(token) orelse return error.UnknownPort;
                     switch (port) {
                         .internet => {},
                         else => return error.InvalidInternetPort,
@@ -285,7 +285,7 @@ pub const Executor = struct {
                     try setupTun(alloc, &networks, &tuns, n.name, true, -1);
                 },
                 .log => |token| {
-                    const port = jc.job.system.get_port(token) orelse return error.UnknownPort;
+                    const port = jc.system().get_port(token) orelse return error.UnknownPort;
                     const file: std.Io.File = switch (port) {
                         .stdout => |f| f,
                         .stderr => |f| f,
@@ -302,14 +302,14 @@ pub const Executor = struct {
             .closed => .closed,
             .empty => .empty,
             .attach => |p| blk: {
-                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stdin => .{ .host = 0 },
                     else => return error.InvalidStdinPort,
                 };
             },
             .port => |p| blk: {
-                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 switch (port) {
                     .stdin => break :blk .{ .host = 0 },
                     else => return error.InvalidStdinPort,
@@ -320,12 +320,12 @@ pub const Executor = struct {
 
         const stdout_fd: spawn_mod.FDConfig = switch (task.stdout) {
             .closed => .closed,
-            .log => .{ .file = jc.job.openLog("stdout").file_writer.file },
+            .log => .{ .file = jc.openLog("stdout").file_writer.file },
             .port => |p| blk: {
-                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stdout => |f| .{ .file = f },
-                    else => .{ .file = jc.job.openLog("stdout").file_writer.file },
+                    else => .{ .file = jc.openLog("stdout").file_writer.file },
                 };
             },
         };
@@ -333,12 +333,12 @@ pub const Executor = struct {
 
         const stderr_fd: spawn_mod.FDConfig = switch (task.stderr) {
             .closed => .closed,
-            .log => .{ .file = jc.job.openLog("stderr").file_writer.file },
+            .log => .{ .file = jc.openLog("stderr").file_writer.file },
             .port => |p| blk: {
-                const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+                const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stderr => |f| .{ .file = f },
-                    else => .{ .file = jc.job.openLog("stderr").file_writer.file },
+                    else => .{ .file = jc.openLog("stderr").file_writer.file },
                 };
             },
         };
@@ -408,10 +408,10 @@ pub const Executor = struct {
         // job, or the CLI's signal handler) can kill it: the wait below is a
         // blocking waitpid that future cancellation cannot interrupt.
         const pgid: i32 = @intCast(child.id.?);
-        jc.job.kill_pgid.store(pgid, .seq_cst);
+        jc.kill_pgid().store(pgid, .seq_cst);
         active_container_pgid.store(pgid, .seq_cst);
         const term = try child.wait(io);
-        jc.job.kill_pgid.store(0, .seq_cst);
+        jc.kill_pgid().store(0, .seq_cst);
         active_container_pgid.store(0, .seq_cst);
 
         // The container is gone; stop and join each proxy thread so no work
@@ -456,7 +456,7 @@ pub const Executor = struct {
 /// container's user namespace, owns the cgroup (the kernel forbids cgroup
 /// management from a non-initial user namespace). On any failure it prints an
 /// obvious warning and returns; the container then runs uncapped.
-fn applyLimitsScope(io: std.Io, jc: *sys.JobCtx, pid: i32, limits: sys.Resources) void {
+fn applyLimitsScope(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Resources) void {
     applyLimitsScopeInner(io, jc, pid, limits) catch |err| {
         std.debug.print(
             "warning: container {d} limits (memory {d} bytes, cpu {d} us/s) not enforced: {s}\n",
@@ -465,14 +465,14 @@ fn applyLimitsScope(io: std.Io, jc: *sys.JobCtx, pid: i32, limits: sys.Resources
     };
 }
 
-fn applyLimitsScopeInner(io: std.Io, jc: *sys.JobCtx, pid: i32, limits: sys.Resources) !void {
+fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Resources) !void {
     const uid = linux.getuid();
     var addr_arg_buf: [80]u8 = undefined;
     const addr_arg = try std.fmt.bufPrint(&addr_arg_buf, "--address=unix:path=/run/user/{d}/bus", .{uid});
 
     // A unique, valid unit name derived from the job id; CollectMode reaps it
     // once the container exits.
-    const hex = jc.job.fqid.toString();
+    const hex = jc.fqid().toString();
     var unit_buf: [64]u8 = undefined;
     const unit = try std.fmt.bufPrint(&unit_buf, "want-{s}.scope", .{hex[0..]});
 
@@ -603,7 +603,7 @@ fn resolveLowerLayer(
     io: std.Io,
     alloc: std.mem.Allocator,
     state_dir: std.Io.Dir,
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     ro: stores.RO,
     src: CSpawnTask.Mount.Src,
     keep: *std.ArrayList(std.Io.Dir),
@@ -615,7 +615,7 @@ fn resolveLowerLayer(
             return dir;
         },
         .port => |p| {
-            const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+            const port = jc.system().get_port(p) orelse return error.UnknownPort;
             const path = switch (port) {
                 .host_ro => |path| path,
                 .host_rw => |path| path,
@@ -636,21 +636,21 @@ fn resolveLowerLayer(
 fn resolveUpperLayer(
     io: std.Io,
     alloc: std.mem.Allocator,
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     src: CSpawnTask.Mount.Src,
     keep: *std.ArrayList(std.Io.Dir),
     drive_count: *u32,
 ) !config.OverlayUpper {
     switch (src) {
         .drive => {
-            const dir = try createDriveDir(io, jc.job.dir, drive_count.*);
+            const dir = try createDriveDir(io, jc.dir(), drive_count.*);
             drive_count.* += 1;
             try keep.append(alloc, dir);
             return .{ .dir = @intCast(dir.handle) };
         },
         .tmpfs => |max_size| return .{ .tmpfs = max_size },
         .port => |p| {
-            const port = jc.job.system.get_port(p) orelse return error.UnknownPort;
+            const port = jc.system().get_port(p) orelse return error.UnknownPort;
             const path = switch (port) {
                 .host_rw => |path| path,
                 else => return error.UnsupportedOverlayUpper,

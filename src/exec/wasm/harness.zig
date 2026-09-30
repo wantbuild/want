@@ -17,7 +17,7 @@ comptime {
 extern "env" fn sys_spawn(op_name_ptr: [*]const u8, op_name_len: u32, input_ptr: [*]const u8, out_job_id_ptr: [*]u32) u32;
 extern "env" fn sys_inspect(job_id: u32, out_ptr: [*]u8) u32;
 extern "env" fn sys_cancel(job_id: u32) u32;
-extern "env" fn sys_yield(watching_ptr: [*]const u32, changed_ptr: [*]u8, len: u32) u32;
+extern "env" fn sys_await_any(watching_ptr: [*]const u32, len: u32, out_job_id_ptr: [*]u32) u32;
 extern "env" fn sys_post(data_ptr: [*]const u8, data_len: u32, out_cid_ptr: [*]u8) u32;
 extern "env" fn sys_get(cid_ptr: [*]const u8, out_buf_ptr: [*]u8, out_buf_len: u32, out_len_ptr: [*]u32) u32;
 extern "env" fn sys_log(name_ptr: [*]const u8, name_len: u32, data_ptr: [*]const u8, data_len: u32) u32;
@@ -69,9 +69,9 @@ pub const Job = struct {
         return self.harness.cancel(self.id);
     }
 
-    /// Yield until this specific job has completed.
+    /// Wait until this specific job has completed.
     pub fn wait(self: Job) !void {
-        return self.harness.yieldUntilDone(self.id);
+        _ = try self.harness.awaitAny(&.{self.id});
     }
 };
 
@@ -171,23 +171,19 @@ pub const Harness = struct {
         if (err != 0) return error.SyscallFailed;
     }
 
-    pub fn yield(self: *Harness, watching: []const JobID, changed: []bool) !void {
+    /// Wait until at least one watched job is done and return its id. A job
+    /// that is already done is returned immediately.
+    pub fn awaitAny(self: *Harness, watching: []const JobID) !JobID {
         _ = self;
-        std.debug.assert(watching.len == changed.len);
-        const changed_ptr: [*]u8 = @ptrCast(changed.ptr);
-        const err = sys_yield(watching.ptr, changed_ptr, @intCast(watching.len));
+        var job_id: u32 = undefined;
+        const job_id_ptr: [*]u32 = @ptrCast(&job_id);
+        const err = sys_await_any(watching.ptr, @intCast(watching.len), job_id_ptr);
         if (err != 0) return error.SyscallFailed;
+        return job_id;
     }
 
-    pub fn yieldUntilDone(self: *Harness, job_id: JobID) !void {
-        const watching = [_]u32{job_id};
-        var changed = [_]bool{false};
-        while (!changed[0]) {
-            try self.yield(&watching, &changed);
-        }
-    }
-
-    pub fn yieldAll(self: *Harness, jobs: []const Job) !void {
+    /// Wait for every job to complete.
+    pub fn awaitAll(self: *Harness, jobs: []const Job) !void {
         _ = self;
         for (jobs) |job| {
             try job.wait();

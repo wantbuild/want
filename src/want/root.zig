@@ -1,6 +1,7 @@
 const std = @import("std");
 pub const wantfs = @import("wantfs");
 const sys = @import("sys");
+const exec = @import("exec");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const spore = @import("spore");
@@ -183,10 +184,10 @@ pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.
         const input_tree = try buildm.filterInputTree(io, alloc, s, mod.srcfs, t);
         const ctx = try assembleBuildCtx(jsys, input_tree);
         const run_task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, s.wo(), sys.exec.mvm.OP_RUN),
-            .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.mvm.RunTask, io, s.wo(), .{
-                .main = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.Work, io, s.wo(), t.work),
-                .env = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.BuildCtx, io, s.wo(), ctx),
+            .op_name = try zigcelium.marshal([]const u8, io, s.wo(), exec.mvm.OP_RUN),
+            .input = try exec.task_marshaller.makeAnyValue(exec.mvm.RunTask, io, s.wo(), .{
+                .main = try exec.task_marshaller.makeAnyValue(exec.want_exec.Work, io, s.wo(), t.work),
+                .env = try exec.task_marshaller.makeAnyValue(exec.want_exec.BuildCtx, io, s.wo(), ctx),
             }),
         };
         const spawned = try jsys.spawn(s.ro(), run_task, try sys.systemLimit());
@@ -219,7 +220,7 @@ pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.
         switch (res) {
             .ok => |ok| {
                 const ro = jsys.fsstore.rw().ro();
-                const produced = sys.exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, ro, ok.value) catch |err| {
+                const produced = exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, ro, ok.value) catch |err| {
                     std.log.err("build: {s}: unreadable result: {s}", .{ r.t.defined_in, @errorName(err) });
                     failures += 1;
                     continue;
@@ -240,7 +241,7 @@ pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.
             .err => |val| {
                 failures += 1;
                 const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-                if (sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, jsys.fsstore.rw().ro(), val)) |f| {
+                if (exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, jsys.fsstore.rw().ro(), val)) |f| {
                     defer alloc.free(f.code);
                     defer alloc.free(f.message);
                     defer alloc.free(f.trace);

@@ -12,9 +12,10 @@ const mvm_root = @import("mvm");
 
 const test_table = @import("test_table.zig");
 
-const mvm = sys_mod.exec.mvm;
+const mvm = exec.mvm;
 
 const sys = sys_mod;
+const exec = @import("exec");
 
 test "want stdlib is embedded and every .sp package parses" {
     const alloc = std.testing.allocator;
@@ -148,7 +149,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // result (download.*, want.pick, wasm.run).
     const fs_at = try resolveStdlibType(io, alloc, &session, "want:build", "FS");
     const host_fs = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(wantfs.Segment),
+        exec.task_marshaller.typeOfMarshal(wantfs.Segment),
         io,
         stores.Null.wo(),
     );
@@ -158,7 +159,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // Input/Output Structs and TaggedUnions.
     const cspec_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpec");
     const host_cspec = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.linux.CSpawnTask),
+        exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnTask),
         io,
         stores.Null.wo(),
     );
@@ -167,7 +168,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // linux.cspawn's CSpawnResult, the result spore reads back from a run.
     const csresult_at = try resolveStdlibType(io, alloc, &session, "want:linux", "CSpawnResult");
     const host_csresult = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.linux.CSpawnResult),
+        exec.task_marshaller.typeOfMarshal(exec.linux.CSpawnResult),
         io,
         stores.Null.wo(),
     );
@@ -176,7 +177,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // download.ArchiveFormat, an Enum Distinct over a 1-bit base.
     const arch_at = try resolveStdlibType(io, alloc, &session, "want:build", "ArchiveFormat");
     const host_arch = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.ArchiveFormat),
+        exec.task_marshaller.typeOfMarshal(exec.download.ArchiveFormat),
         io,
         stores.Null.wo(),
     );
@@ -185,7 +186,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // download.TreeTask now carries the ArchiveFormat enum.
     const tree_at = try resolveStdlibType(io, alloc, &session, "want:build", "TreeTask");
     const host_tree = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.TreeTask),
+        exec.task_marshaller.typeOfMarshal(exec.download.TreeTask),
         io,
         stores.Null.wo(),
     );
@@ -195,7 +196,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // by spore and unwrapped by the host want.place op.
     const place_at = try resolveStdlibType(io, alloc, &session, "want:build", "PlaceTask");
     const host_place = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.PlaceTask),
+        exec.task_marshaller.typeOfMarshal(exec.want_exec.PlaceTask),
         io,
         stores.Null.wo(),
     );
@@ -205,7 +206,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // build/paths Set (the host's PathSet).
     const filter_at = try resolveStdlibType(io, alloc, &session, "want:build", "FilterPathsTask");
     const host_filter = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.want_exec.FilterPathsTask),
+        exec.task_marshaller.typeOfMarshal(exec.want_exec.FilterPathsTask),
         io,
         stores.Null.wo(),
     );
@@ -216,7 +217,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // as the mvm.run env, so the two descriptors must be byte-identical.
     const ctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "Ctx");
     const host_ctx = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(want.BuildCtx),
+        exec.task_marshaller.typeOfMarshal(want.BuildCtx),
         io,
         stores.Null.wo(),
     );
@@ -226,7 +227,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // against, carrying the internet capability port and the jobs port.
     const dctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "DownloadCtx");
     const host_dctx = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.DownloadCtx),
+        exec.task_marshaller.typeOfMarshal(exec.download.DownloadCtx),
         io,
         stores.Null.wo(),
     );
@@ -237,7 +238,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // the opaque input AnyValue plus the pinned checksum.
     const ctask_at = try resolveStdlibType(io, alloc, &session, "want:build", "CheckedTask");
     const host_ctask = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(sys_mod.exec.download.CheckedTask),
+        exec.task_marshaller.typeOfMarshal(exec.download.CheckedTask),
         io,
         stores.Null.wo(),
     );
@@ -248,7 +249,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // shapes and the host unwrapAnyValue descriptor-checks it.
     const req_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobReq");
     const host_req = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobReq),
+        exec.task_marshaller.typeOfMarshal(mvm.JobReq),
         io,
         stores.Null.wo(),
     );
@@ -256,7 +257,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     const resp_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobResp");
     const host_resp = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobResp),
+        exec.task_marshaller.typeOfMarshal(mvm.JobResp),
         io,
         stores.Null.wo(),
     );
@@ -264,7 +265,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     const state_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobState");
     const host_state = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobState),
+        exec.task_marshaller.typeOfMarshal(mvm.JobState),
         io,
         stores.Null.wo(),
     );
@@ -272,7 +273,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     const result_at = try resolveStdlibType(io, alloc, &session, "want:build", "JobResult");
     const host_result = try zigcelium.deriveAnyType(
-        sys_mod.exec.task_marshaller.typeOfMarshal(mvm.JobResult),
+        exec.task_marshaller.typeOfMarshal(mvm.JobResult),
         io,
         stores.Null.wo(),
     );
@@ -391,7 +392,7 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
 
     const entry = try mod.main(io, alloc, ro);
 
-    const sys_av = try sys_mod.exec.sysPortAnyValue(io, wo, .{ .token = 0x1234 });
+    const sys_av = try exec.sysPortAnyValue(io, wo, .{ .token = 0x1234 });
     var entries = [_]mvm.NSEntry{.{
         .key = try myc.String.init(io, wo, "sys"),
         .value = sys_av,
@@ -625,7 +626,7 @@ const PlanFixture = struct {
         self.submods = &.{};
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer self.tmp.cleanup();
-        self.system = try sys.System.initTest(alloc, std.testing.io, self.tmp.dir);
+        self.system = try sys.System.initTest(alloc, std.testing.io, self.tmp.dir, try exec.Executor.create(std.testing.io, alloc));
         errdefer self.system.deinit();
 
         const io = std.testing.io;
@@ -649,8 +650,8 @@ const PlanFixture = struct {
         const io = std.testing.io;
         const rw = self.system.fsstore.rw();
         const task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), sys.exec.want_exec.OP_PLAN),
-            .input = try sys.exec.task_marshaller.makeAnyValue(sys.exec.want_exec.PlanTask, io, rw.wo(), .{
+            .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), exec.want_exec.OP_PLAN),
+            .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.PlanTask, io, rw.wo(), .{
                 .cfgfs = self.root,
                 .submods = try zigcelium.marshal([]const []const u8, io, rw.wo(), self.submods),
             }),
@@ -661,13 +662,13 @@ const PlanFixture = struct {
             .ok => |v| v.value,
             .err => |v| {
                 const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-                const fail = try sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), v);
+                const fail = try exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, rw.ro(), v);
                 alloc.free(fail.code);
                 alloc.free(fail.trace);
                 return .{ .failure = fail.message };
             },
         };
-        const pl = try sys.exec.task_marshaller.unwrapAnyValue(want.Planner.Plan, io, alloc, rw.ro(), got);
+        const pl = try exec.task_marshaller.unwrapAnyValue(want.Planner.Plan, io, alloc, rw.ro(), got);
         return .{ .plan = pl };
     }
 
@@ -1079,7 +1080,7 @@ test "shapeResult rejects an undeclared output path" {
     try w.putFile(std.testing.io, "other.txt", 0o100644, "surprise");
     const produced = try w.flush(std.testing.io);
 
-    const zero_proc = sys_mod.exec.want_exec.Work{
+    const zero_proc = exec.want_exec.Work{
         .prog = std.mem.zeroes(myc.AnyProg),
     };
     const t = want.Target{
@@ -1241,7 +1242,7 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
     const io = system.io;
     const alloc = system.alloc;
     const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-    const fail = sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, system.fsstore.rw().ro(), val) catch return error.BuildFailed;
+    const fail = exec.task_marshaller.unwrapAnyValue(PlainFailure, io, alloc, system.fsstore.rw().ro(), val) catch return error.BuildFailed;
     defer alloc.free(fail.code);
     defer alloc.free(fail.message);
     defer alloc.free(fail.trace);
@@ -1256,13 +1257,13 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
 fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment) anyerror!want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
-    const spawned = try sys.exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), .{ .srcfs = srcfs });
+    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), .{ .srcfs = srcfs });
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
         .ok => |v| v.value,
         .err => |v| return buildError(system, v),
     };
-    return sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, system.alloc, rw.ro(), val);
+    return exec.task_marshaller.unwrapAnyValue(want.Output, io, system.alloc, rw.ro(), val);
 }
 
 const missingInputSnippet =
@@ -1450,12 +1451,12 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var system = try sys.System.initTest(aalloc, io, tmp.dir);
+    var system = try sys.System.initTest(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc));
     defer system.deinit();
 
     // Get the case's tree into this system's store, then build it.
     const rw = system.fsstore.rw();
-    try sys.exec.task_marshaller.sync(wantfs.Segment, io, aalloc, case.fixtures, rw.wo(), case.srcfs);
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, case.fixtures, rw.wo(), case.srcfs);
     const out = runBuildOutput(&system, case.srcfs) catch |err| {
         try std.testing.expectEqual(case.want_err, @as(?anyerror, err));
         return;

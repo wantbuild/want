@@ -150,7 +150,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -181,7 +181,7 @@ pub const Executor = struct {
     /// task.hash. The matching content is streamed into wantfs and its root is
     /// returned marshalled as an AnyValue. If no URL matches, an error is
     /// returned.
-    pub fn execFile(jc: *sys.JobCtx, task: FileTask) !sys.Result {
+    pub fn execFile(jc: *sys.Ctx, task: FileTask) !sys.Result {
         const root = try downloadMatching(jc, task.urls, task.hash, task.algo);
         return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
     }
@@ -193,7 +193,7 @@ pub const Executor = struct {
     /// chunked download (see downloadMatching); if that is not possible the
     /// archive is fetched whole, trying URLs in a random order until one
     /// matches task.hash.
-    pub fn execTree(jc: *sys.JobCtx, task: TreeTask) !sys.Result {
+    pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
         const order = try randomOrder(jc, task.urls.len);
         defer jc.allocator.free(order);
 
@@ -249,7 +249,7 @@ pub const Executor = struct {
     /// The manifest and every blob are verified against their content-address
     /// digest under `task.algo` before being committed. The resulting Segment is
     /// returned marshalled as an AnyValue.
-    pub fn execOciImage(jc: *sys.JobCtx, task: OCIImageTask) !sys.Result {
+    pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
         // The registry repository base URL is the task URL (the registry host
         // including /v2/) with the repository path resolved into it.
         const base = try std.fmt.allocPrint(jc.allocator, "{s}{s}", .{ task.url, task.repo });
@@ -344,10 +344,10 @@ pub const Executor = struct {
     /// result is the FS AnyValue itself; a fingerprint mismatch returns a
     /// Failure whose message carries the actual checksum (so the caller can
     /// update the pinned value) rather than a bare error.
-    pub fn execChecked(jc: *sys.JobCtx, task: CheckedTask) !sys.Result {
+    pub fn execChecked(jc: *sys.Ctx, task: CheckedTask) !sys.Result {
         const io = jc.io;
         const wo = jc.store.wo();
-        const system = jc.job.system;
+        const system = jc.system();
 
         // Intern the internet capability. Drop it when the job returns (on
         // every path) so the token is deactivated rather than left in the
@@ -374,10 +374,10 @@ pub const Executor = struct {
             .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
             .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
         };
-        const id = try jc.spawn(apply_task, jc.limit());
-        const child = try jc.job.getChild(id);
-        try child.start();
-        const res = try child.await();
+        const id = try jc.spawn(apply_task, jc.limits);
+        try jc.start(id);
+        const fut = try jc.future(id);
+        const res = try fut.await(io);
         const got = switch (res) {
             .ok => |ok| ok.value,
             .err => return res,
@@ -434,7 +434,7 @@ fn lessBlob(_: void, a: Blob, b: Blob) bool {
 
 // downloadBytes fetches `uri` into an owned in-memory slice of the response
 // body (HTTP content-encoding decompressed).
-fn downloadBytes(jc: *sys.JobCtx, client: *std.http.Client, uri: std.Uri) ![]u8 {
+fn downloadBytes(jc: *sys.Ctx, client: *std.http.Client, uri: std.Uri) ![]u8 {
     var sink = std.Io.Writer.Allocating.init(jc.allocator);
     defer sink.deinit();
 
@@ -448,7 +448,7 @@ fn downloadBytes(jc: *sys.JobCtx, client: *std.http.Client, uri: std.Uri) ![]u8 
 
 // treeResult expands a hash-verified archive into wantfs and wraps the
 // resulting root as the op's AnyValue result.
-fn treeResult(jc: *sys.JobCtx, archive: []const u8, format: ArchiveFormat) !sys.Result {
+fn treeResult(jc: *sys.Ctx, archive: []const u8, format: ArchiveFormat) !sys.Result {
     const root = switch (format) {
         .tar => try extractTar(jc, archive),
         .zip => try extractZip(jc, archive),
@@ -461,7 +461,7 @@ fn treeResult(jc: *sys.JobCtx, archive: []const u8, format: ArchiveFormat) !sys.
 // writer, returning the resulting Segment. The archive container is detected by
 // magic bytes: gzip (.tar.gz), xz (.tar.xz), zstd (.tar.zst), or a plain
 // uncompressed tar.
-pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
+pub fn extractTar(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
     // A compressed archive is decompressed in full into `plain` before the
     // tar iterator runs; an uncompressed tar passes `archive` through as-is.
     // Compression is detected by magic bytes: gzip (.tar.gz), xz (.tar.xz),
@@ -567,7 +567,7 @@ pub fn extractTar(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
 // ar members are 60-byte headers: name (16), mtime (12), uid (6), gid (6),
 // mode (8), size (10), then a "`\n" terminator, with member data padded to an
 // even offset.
-fn extractDeb(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
+fn extractDeb(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
     const magic = "!<arch>\n";
     if (archive.len < magic.len or !std.mem.eql(u8, archive[0..magic.len], magic))
         return error.NotADebArchive;
@@ -593,9 +593,9 @@ fn extractDeb(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
 // extractZip expands a zip archive into a wantfs writer, returning the
 // resulting Segment. std.zip requires random access, so the archive is first
 // written to a temporary file in the job directory.
-fn extractZip(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
-    try jc.job.dir.writeFile(jc.io, .{ .sub_path = "download.zip", .data = archive });
-    var file = try jc.job.dir.openFile(jc.io, "download.zip", .{});
+fn extractZip(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
+    try jc.dir().writeFile(jc.io, .{ .sub_path = "download.zip", .data = archive });
+    var file = try jc.dir().openFile(jc.io, "download.zip", .{});
     defer file.close(jc.io);
 
     var fr_buf: [64 * 1024]u8 = undefined;
@@ -620,7 +620,7 @@ fn extractZip(jc: *sys.JobCtx, archive: []const u8) !wantfs.Segment {
 }
 
 fn extractZipEntry(
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     fr: *std.Io.File.Reader,
     w: *wantfs.UnorderedWriter,
     names: std.mem.Allocator,
@@ -676,7 +676,7 @@ fn extractZipEntry(
 // randomOrder returns a random permutation of [0, n). Both the URL a chunk
 // is assigned to and the order full-body GETs are tried in vary between
 // attempts, so no mirror is always picked first.
-fn randomOrder(jc: *sys.JobCtx, n: usize) ![]usize {
+fn randomOrder(jc: *sys.Ctx, n: usize) ![]usize {
     const order = try jc.allocator.alloc(usize, n);
     for (order, 0..) |*o, i| o.* = i;
     var i = n;
@@ -701,7 +701,7 @@ fn randomOrder(jc: *sys.JobCtx, n: usize) ![]usize {
 // HEAD or ignore range requests, and chunk failures or hash mismatches, fall
 // back to full-body GETs tried in random order.
 fn downloadMatching(
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     urls: [][]const u8,
     expected: stores.CID,
     algo: []const u8,
@@ -757,7 +757,7 @@ fn downloadMatching(
 // streamMatching parses one URL and runs the full-body GET path for it.
 fn streamMatching(
     comptime H: type,
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     client: *std.http.Client,
     url: []const u8,
     expected: stores.CID,
@@ -818,7 +818,7 @@ fn HashedConsumer(comptime H: type) type {
 // Racing the probes keeps one slow or hung mirror from stalling the download
 // behind it; the remaining probes are canceled as soon as one answers.
 fn probeContentLength(
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     io: std.Io,
     client: *std.http.Client,
     urls: [][]const u8,
@@ -1017,7 +1017,7 @@ fn contentRangeMatches(head_bytes: []const u8, start: u64, end: u64) bool {
 // `order` are the attempt's URL list and its random permutation; `live` is the
 // shared per-URL flag set that chunk tasks clear.
 fn runChunks(
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     io: std.Io,
     client: *std.http.Client,
     urls: [][]const u8,
@@ -1083,7 +1083,7 @@ fn runChunks(
 // match). `urls` must have at least two entries.
 fn parallelAttempt(
     comptime H: type,
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     urls: [][]const u8,
     order: []const usize,
     expected: stores.CID,
@@ -1163,7 +1163,7 @@ fn parallelAttempt(
 // content matches `expected`, or null when the caller should fall back.
 fn parallelFile(
     comptime H: type,
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     urls: [][]const u8,
     order: []const usize,
     expected: stores.CID,
@@ -1175,7 +1175,7 @@ fn parallelFile(
 
     const Sink = struct {
         writer: *wantfs.Writer,
-        jc: *sys.JobCtx,
+        jc: *sys.Ctx,
 
         fn consume(ctx: *anyopaque, data: []const u8) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -1195,7 +1195,7 @@ fn parallelFile(
 // caller should fall back.
 fn parallelBytes(
     comptime H: type,
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     urls: [][]const u8,
     order: []const usize,
     expected: stores.CID,
@@ -1225,7 +1225,7 @@ fn parallelBytes(
 // imported Segment if the body's digest matches `expected`, otherwise null.
 fn streamFile(
     comptime H: type,
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     client: *std.http.Client,
     uri: std.Uri,
     expected: stores.CID,

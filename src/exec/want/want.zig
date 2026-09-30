@@ -123,7 +123,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -164,7 +164,7 @@ pub const Executor = struct {
     /// readable from the payload. The build's compiles go through the
     /// Session's JobCompilation, so they are cached spore.compile child jobs
     /// of `jc`.
-    pub fn execBuild(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: BuildTask) !sys.Result {
+    pub fn execBuild(jc: *sys.Ctx, alloc: std.mem.Allocator, task: BuildTask) !sys.Result {
         _ = alloc;
         // The Build's state (module trees, target states, results, unwrapped
         // plans and outputs) lives in one arena, released when the job
@@ -186,7 +186,7 @@ pub const Executor = struct {
     /// the target prefix. Extent blobs are already content-addressed in the
     /// store, so their references are reused unchanged (no data is re-read or
     /// re-posted); only the entry paths are re-encoded.
-    pub fn execPick(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
+    pub fn execPick(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
         const seg = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
         return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) } };
     }
@@ -194,18 +194,18 @@ pub const Executor = struct {
     /// execPlace mounts each entry's single-file Segment at its name.
     /// wantfs.Segment.place owns the fast-path/merge decision and the wire
     /// work; the op just marshals the result.
-    pub fn execPlace(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
+    pub fn execPlace(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
         const seg = try wantfs.Segment.place(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.ents);
         return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) } };
     }
 
     /// execPlan derives the build Plan from the module's planning tree through
-    /// the want module's Planner: the Planner is bound to this job's JobCtx
+    /// the want module's Planner: the Planner is bound to this job's Ctx
     /// (so its compiles can spawn as child jobs) and to the filtered cfgfs,
     /// and its run evaluates every planning file into the Plan returned here.
     /// A failed run carries its diagnostics (compile errors and rejected path
     /// specs) in the Planner, which become the Failure's message here.
-    pub fn execPlan(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: PlanTask) !sys.Result {
+    pub fn execPlan(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlanTask) !sys.Result {
         // The Planner's host data (decoded submodule roots, parsed planning
         // files, the derived targets, the Session) lives in one arena,
         // released when the job finishes: the Plan is marshalled into the
@@ -229,7 +229,7 @@ pub const Executor = struct {
     /// planFailure marshals a failed want.plan into the Failure carried by a
     /// job's err result: the code is `err` and the message is the Planner's
     /// collected diagnostics, one per line. The trace is empty.
-    fn planFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, planner: *const want.Planner, err: anyerror) !myc.AnyValue {
+    fn planFailure(jc: *sys.Ctx, alloc: std.mem.Allocator, planner: *const want.Planner, err: anyerror) !myc.AnyValue {
         const io = jc.io;
         const wo = jc.store.wo();
         var msg: std.Io.Writer.Allocating = .init(alloc);
@@ -253,7 +253,7 @@ pub const Executor = struct {
     /// be recorded as an explicit entry (a directory or a file) or be implied
     /// by entries strictly beneath it. A path naming a regular file, or one
     /// with no entry at all, is an application error.
-    pub fn execLs(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: LsTask) !sys.Result {
+    pub fn execLs(jc: *sys.Ctx, alloc: std.mem.Allocator, task: LsTask) !sys.Result {
         const io = jc.io;
         const path = std.mem.trim(u8, task.path, "/");
 
@@ -315,7 +315,7 @@ pub const Executor = struct {
 
     /// execEmptyDir takes a Unit-shaped task and returns a wantfs.Segment with no
     /// entries.
-    pub fn execEmptyDir(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: EmptyDirTask) !sys.Result {
+    pub fn execEmptyDir(jc: *sys.Ctx, alloc: std.mem.Allocator, task: EmptyDirTask) !sys.Result {
         _ = task;
         const io = jc.io;
         var w = wantfs.Writer.init(alloc, jc.store.wo());
@@ -329,7 +329,7 @@ pub const Executor = struct {
     /// are unchanged (the tree is filtered, not re-rooted), and extent blobs
     /// are content-addressed and shared by reference, so nothing is re-read or
     /// re-posted.
-    pub fn execFilterPaths(jc: *sys.JobCtx, alloc: std.mem.Allocator, task: FilterPathsTask) !sys.Result {
+    pub fn execFilterPaths(jc: *sys.Ctx, alloc: std.mem.Allocator, task: FilterPathsTask) !sys.Result {
         const io = jc.io;
         var it = try wantfs.Iter.init(io, alloc, jc.store.ro(), task.root, .{});
         defer it.deinit();

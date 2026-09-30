@@ -1,6 +1,5 @@
 const std = @import("std");
 const ordered = @import("ordered");
-const exec = @import("exec");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const myc = @import("mycelium");
@@ -12,7 +11,6 @@ const jobm = @import("job.zig");
 const Job = jobm.Job;
 const Task = jobm.Task;
 const Result = jobm.Result;
-const JobCtx = jobm.JobCtx;
 
 const JobQueue = @import("jobqueue.zig").JobQueue;
 
@@ -30,12 +28,24 @@ fn workerCount() usize {
 
 const btree_branching_factor = 8;
 
+const Ctx = @import("ctx.zig");
+
+/// Executor is the vtable System drives: how a System opens its executor
+/// state, closes it, and runs tasks. `userdata` names the implementation's
+/// state; the built-in implementation is exec.Executor (see its create).
+pub const Executor = struct {
+    userdata: *anyopaque,
+    init: *const fn (userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void,
+    deinit: *const fn (userdata: *anyopaque) void,
+    exec: *const fn (userdata: *anyopaque, ctx: *Ctx, task: Task) anyerror!jobm.Result,
+};
+
 // System manages all the jobs running in the build system.
 pub const System = struct {
-    alloc: std.mem.Allocator = undefined,
     io: std.Io = undefined,
+    alloc: std.mem.Allocator = undefined,
     state_dir: std.Io.Dir,
-    execs: exec.Executor,
+    execs: Executor,
     /// jobs is the admission queue every started job runs through: the pool is
     /// bounded, jobs queue behind it, and waits run queued work (jobqueue.zig).
     jobs: JobQueue,
@@ -58,22 +68,22 @@ pub const System = struct {
     pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Capability);
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
-        return initWithMode(allocator, io, state_dir, false);
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor) !System {
+        return initWithMode(allocator, io, state_dir, execs, false);
     }
 
     /// initTest initializes a System for tests: unlike `init`, LMDB commits
     /// are not fsynced (see `test_mode` in initWithMode). Tests create many
     /// short-lived Systems whose cache writes need not survive a crash, so
     /// the per-commit fsync is pure overhead.
-    pub fn initTest(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
-        return initWithMode(allocator, io, state_dir, true);
+    pub fn initTest(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor) !System {
+        return initWithMode(allocator, io, state_dir, execs, true);
     }
 
     /// initWithMode opens the System's state. test_mode relaxes durability:
     /// the LMDB environment opens with MDB_NOSYNC, so a write transaction
     /// commits without flushing to disk. Use it only in tests.
-    fn initWithMode(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, test_mode: bool) !System {
+    fn initWithMode(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor, test_mode: bool) !System {
         try state_dir.createDirPath(io, "blob");
         const blob_dir = try state_dir.openDir(io, "blob", .{});
 
@@ -104,13 +114,14 @@ pub const System = struct {
             .map_size = 1 << 30,
             .no_sync = test_mode,
         });
-        const executor = try exec.Executor.init(io, allocator, lmdb_env, exec_dir);
+        try execs.init(execs.userdata, exec_dir, lmdb_env);
+        errdefer execs.deinit(execs.userdata);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         var jobs = try JobQueue.init(io, allocator, workerCount());
         errdefer jobs.deinit();
         var self = System{
-            .execs = executor,
+            .execs = execs,
             .jobs = jobs,
             .alloc = allocator,
             .io = io,
@@ -140,7 +151,7 @@ pub const System = struct {
         self.deinitLocked();
         self.lock.unlock(self.io);
 
-        self.execs.deinit(self.io);
+        self.execs.deinit(self.execs.userdata);
         self.fsstore.deinit(self.io);
         self.alloc.destroy(self.fsstore);
     }

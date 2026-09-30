@@ -236,13 +236,9 @@ pub fn build(b: *std.Build) void {
             .{ .name = "mycelium", .module = mycelium_mod },
             .{ .name = "myccanon", .module = myccanon_mod },
             .{ .name = "zigcelium", .module = zigcelium_mod },
-            .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "wantignore", .module = wantignore_mod },
-            .{ .name = "spore", .module = spore_mod },
-            .{ .name = "zwasm", .module = zwasm_module },
             .{ .name = "lmdb", .module = lmdb_module },
-            .{ .name = "embedded", .module = embedded_mod },
         },
         .error_tracing = is_native,
     });
@@ -269,8 +265,8 @@ pub fn build(b: *std.Build) void {
     // `exec` is the executor module (src/exec/root.zig): the job executors
     // System drives (linux, wasm, mvm, download, spore, want) plus the shared
     // task marshaller and single-flight/cache helpers. It imports `sys` for
-    // System/JobCtx and `want` for the want executor's Build state; `sys`
-    // imports it back for the System's `execs` field, so the two modules form a
+    // System/Ctx and `want` for the want executor's Build state; `want`
+    // imports it back for the task marshaller, so the two modules form a
     // cycle, which Zig's lazy analysis handles.
     const exec_mod = b.addModule("exec", .{
         .root_source_file = b.path("src/exec/root.zig"),
@@ -293,9 +289,10 @@ pub fn build(b: *std.Build) void {
         },
         .error_tracing = is_native,
     });
-    // `sys` uses the executor module for System.execs; wire the import after
-    // the fact since exec needs sys first (a module cycle).
-    sys_mod.addImport("exec", exec_mod);
+    // `want` uses the executor module for the task marshaller and the want
+    // executor's task shapes; exec needs want first (the cycle in the comment
+    // above), so wire the import after the fact.
+    want_mod.addImport("exec", exec_mod);
 
     // `pipeline` is the continuous-build module. A WorkTree watches a directory
     // and publishes snapshots of its contents; a Pipeline turns snapshot
@@ -312,6 +309,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ordered", .module = ordered_module },
             .{ .name = "lmdb", .module = lmdb_module },
             .{ .name = "want", .module = want_mod },
+            .{ .name = "exec", .module = exec_mod },
         },
     });
 
@@ -378,6 +376,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "want", .module = want_mod },
             .{ .name = "pipeline", .module = pipeline_mod },
             .{ .name = "tui", .module = tui_mod },
+            .{ .name = "exec", .module = exec_mod },
         },
         .error_tracing = is_native,
     });
@@ -393,6 +392,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "sys", .module = sys_mod },
             .{ .name = "git", .module = git_mod },
             .{ .name = "ui", .module = ui_mod },
+            .{ .name = "exec", .module = exec_mod },
         },
         .error_tracing = is_native,
     });
@@ -591,12 +591,11 @@ pub fn build(b: *std.Build) void {
     tui_tests.step.dependOn(&embedded_bins.step);
     // `sys` tests run the tests declared inside the sys library module itself
     // (src/sys/root.zig pulls in src/sys/test.zig -> sys_test.zig and
-    // resource.zig). It embeds the shim/payload binaries, so it depends on
-    // `embedded_bins` first.
+    // resource.zig). sys sits at the bottom of the dependency graph, so its
+    // tests run against a small test executor defined in sys_test.zig.
     const sys_tests = b.addTest(.{
         .root_module = sys_mod,
     });
-    sys_tests.step.dependOn(&embedded_bins.step);
 
     // `exec` runs the tests declared inside the exec module itself in one
     // artifact (src/exec/root.zig pulls in every executor's test file, e.g.
@@ -668,6 +667,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "want", .module = want_mod },
             .{ .name = "mvm", .module = mvm_mod },
             .{ .name = "zwasm", .module = zwasm_module },
+            .{ .name = "exec", .module = exec_mod },
         },
     });
     // One entry per test artifact. The union of all entries must cover every

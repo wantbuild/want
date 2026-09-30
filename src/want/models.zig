@@ -2,6 +2,7 @@ const std = @import("std");
 const pathset = @import("pathset.zig");
 const myc = @import("mycelium");
 const sys = @import("sys");
+const exec = @import("exec");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 
@@ -28,7 +29,7 @@ pub const ModuleConfig = struct {
 /// stdlib's build.Ctx (`(#Struct {.jobs = JobCtx .input = FS})`). By
 /// convention the jobs port comes first, matching download.DownloadCtx.
 pub const BuildCtx = struct {
-    jobs: sys.exec.JobPort,
+    jobs: exec.JobPort,
     input: wantfs.Segment,
 };
 

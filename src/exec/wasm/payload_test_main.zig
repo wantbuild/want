@@ -31,10 +31,10 @@ export fn _start() void {
     const state = h.inspect(job_id) catch unreachable;
     _ = state;
 
-    // Exercise yield
-    var watching = [_]u32{job_id};
-    var changed = [_]bool{false};
-    h.yield(&watching, &changed) catch unreachable;
+    // Exercise awaitAny
+    const watching = [_]u32{job_id};
+    const done_id = h.awaitAny(&watching) catch unreachable;
+    _ = done_id;
 
     // Exercise cancel
     h.cancel(job_id) catch unreachable;

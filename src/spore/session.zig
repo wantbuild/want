@@ -311,7 +311,7 @@ fn sourceName(prefix: []const u8) []const u8 {
 //
 // Compilation is the compiler-service abstraction (see compilation.zig): the
 // in-process LocalCompilation by default, or a JobCompilation that routes
-// compilation through a JobCtx. The Session never references the job system,
+// compilation through a Ctx. The Session never references the job system,
 // so spore stays independent of the want build infrastructure.
 pub const Session = struct {
     const Self = @This();
@@ -337,7 +337,7 @@ pub const Session = struct {
         store: stores.RW,
         /// compilation is the compiler service the session drives. Null: the
         /// session creates and owns a LocalCompilation. A supplied service
-        /// (e.g. JobCompilation wrapping a JobCtx) is borrowed and must
+        /// (e.g. JobCompilation wrapping a Ctx) is borrowed and must
         /// outlive the session.
         compilation: ?Compilation = null,
     };

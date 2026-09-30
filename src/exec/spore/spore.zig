@@ -131,7 +131,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.JobCtx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
@@ -240,17 +240,17 @@ pub fn spawnRunAllTests(
 // build compiles the module at `t.path` from `t.srcs`. When compilation
 // produces diagnostics (an error in the sources), the details are written to
 // `diags` before error.CompileFailed is returned.
-fn build(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !spore.Module {
+fn build(jc: *sys.Ctx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !spore.Module {
     return buildImpl(jc, alloc, srcs_input, path, diags, false);
 }
 
 // buildTest is build, but with `_test.sp` sources included, so the returned
 // Module carries the package's tests ready for a test runner.
-fn buildTest(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !spore.Module {
+fn buildTest(jc: *sys.Ctx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics) !spore.Module {
     return buildImpl(jc, alloc, srcs_input, path, diags, true);
 }
 
-fn buildImpl(jc: *sys.JobCtx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics, include_tests: bool) !spore.Module {
+fn buildImpl(jc: *sys.Ctx, alloc: std.mem.Allocator, srcs_input: []const Source, path: []const u8, diags: *spore.Diagnostics, include_tests: bool) !spore.Module {
     const io = jc.io;
 
     // Each source becomes a WantFSSource carrying the prefix it was told to
@@ -302,7 +302,7 @@ const PlainFailure = struct {
 
 // appFailure marshals a compile failure into a Failure AnyValue whose message
 // carries the rendered diagnostics.
-fn appFailure(jc: *sys.JobCtx, err: anyerror, diags: *spore.Diagnostics) !myc.AnyValue {
+fn appFailure(jc: *sys.Ctx, err: anyerror, diags: *spore.Diagnostics) !myc.AnyValue {
     const io = jc.io;
     const wo = jc.store.wo();
     const message = if (diags.count() > 0)
@@ -322,7 +322,7 @@ fn appFailure(jc: *sys.JobCtx, err: anyerror, diags: *spore.Diagnostics) !myc.An
 // script's last expression may compile to any value, and only a Proc can be
 // applied. The message pretty-prints the offending value so the user can see
 // what the script produced.
-fn notAProcFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, value: myc.AnyValue) !myc.AnyValue {
+fn notAProcFailure(jc: *sys.Ctx, alloc: std.mem.Allocator, value: myc.AnyValue) !myc.AnyValue {
     const io = jc.io;
     const wo = jc.store.wo();
 
@@ -347,7 +347,7 @@ fn notAProcFailure(jc: *sys.JobCtx, alloc: std.mem.Allocator, value: myc.AnyValu
 // writing to stdout from a job would corrupt a test runner's --listen
 // protocol. The `want sp build` command prints the module's AST directly via
 // the spore Session instead.
-fn buildOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTask) !sys.Result {
+fn buildOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: BuildTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
@@ -365,7 +365,7 @@ fn buildOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTask) !sys.Result 
 // buildTestOp compiles the package at `t.path` including its `_test.sp`
 // sources, like buildOp but for tests. The returned Module carries the
 // package's test Procs (its `tests` list), ready for the spore.run_tests op.
-fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTestTask) !sys.Result {
+fn buildTestOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: BuildTestTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
@@ -382,7 +382,7 @@ fn buildTestOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: BuildTestTask) !sys
 // using the in-process LocalCompilation. The spore Session owns the graph, so
 // this op does not recurse; it is the job-backed half of the spore Compilation
 // service.
-fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result {
+fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
@@ -407,7 +407,7 @@ fn compileOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileTask) !sys.Res
 
 // compileScriptOp compiles one script against a posted expected type,
 // resolving imports from the task, and returns the compiled Lazy AnyValue.
-fn compileScriptOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileScriptTask) !sys.Result {
+fn compileScriptOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileScriptTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
 
@@ -431,16 +431,16 @@ fn compileScriptOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: CompileScriptTa
 /// TestSpawner is the per-test concurrency hook passed to
 /// spore.Session.runTests.
 const TestSpawner = struct {
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
 };
 
 /// TestSpawn is the opaque Spawned handle for one test: it holds the child's
 /// id (re-fetched at wait time, since the parent's children array can
 /// reallocate between spawns) and the owning context.
 const TestSpawn = struct {
-    jc: *sys.JobCtx,
+    jc: *sys.Ctx,
     alloc: std.mem.Allocator,
-    id: sys.JobID,
+    id: sys.Ctx.JobID,
 };
 
 fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.AnyValue) anyerror!spore.Session.Spawned {
@@ -460,7 +460,7 @@ fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.A
         .op_name = try zigcelium.marshal([]const u8, io, jc.store.wo(), "mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, jc.store.wo(), apply_task),
     };
-    const id = try jc.spawn(task, jc.limit());
+    const id = try jc.spawn(task, jc.limits);
     const h = try alloc.create(TestSpawn);
     h.* = .{ .jc = jc, .alloc = alloc, .id = id };
     return @ptrCast(h);
@@ -469,16 +469,14 @@ fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.A
 fn testStart(data: *anyopaque, spawned: spore.Session.Spawned) anyerror!void {
     _ = data;
     const h: *TestSpawn = @ptrCast(@alignCast(spawned));
-    const child = try h.jc.job.getChild(h.id);
-    try child.start();
+    try h.jc.start(h.id);
 }
 
 fn testWait(data: *anyopaque, io: std.Io, spawned: spore.Session.Spawned) anyerror!spore.Session.WaitResult {
     _ = data;
-    _ = io;
     const h: *TestSpawn = @ptrCast(@alignCast(spawned));
-    const child = try h.jc.job.getChild(h.id);
-    const res = try child.await();
+    const fut = try h.jc.future(h.id);
+    const res = try fut.await(io);
     h.alloc.destroy(h);
     return switch (res) {
         .ok => .{ .err = null },
@@ -491,7 +489,7 @@ fn testWait(data: *anyopaque, io: std.Io, spawned: spore.Session.Spawned) anyerr
 // test-running logic in spore.Session, spawning a concurrent mvm.apply
 // child job per test as the spawner. The result is the marshalled
 // `(List (Product String TestOutcome))`.
-fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.Result {
+fn runTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
     const wo = jc.store.wo();
@@ -501,10 +499,10 @@ fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.R
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD_TEST),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTestTask, io, wo, .{ .srcs = t.srcs, .path = t.path }),
     };
-    const build_id = try jc.spawn(build_task, jc.limit());
-    const compile_job = try jc.job.getChild(build_id);
-    try compile_job.start();
-    const compile_res = try compile_job.await();
+    const build_id = try jc.spawn(build_task, jc.limits);
+    try jc.start(build_id);
+    const compile_fut = try jc.future(build_id);
+    const compile_res = try compile_fut.await(io);
 
     const mod = switch (compile_res) {
         .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v.value),
@@ -527,7 +525,7 @@ fn runTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.R
 /// since the parent's children array reallocates between spawns.
 const ModuleRun = struct {
     path: []const u8,
-    id: sys.JobID,
+    id: sys.Ctx.JobID,
 };
 
 /// runAllTestsOp walks every source root of `t`, finds each module that has
@@ -537,7 +535,7 @@ const ModuleRun = struct {
 /// per test-bearing module: the module's prefixed path and its per-test
 /// outcomes. A module whose tests fail to build or run is recorded as a single
 /// failing entry rather than aborting the whole walk.
-fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunAllTestsTask) !sys.Result {
+fn runAllTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunAllTestsTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
     const wo = jc.store.wo();
@@ -561,20 +559,19 @@ fn runAllTestsOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunAllTestsTask) 
             .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_TESTS),
             .input = try exec_root.task_marshaller.makeAnyValue(RunTestsTask, io, wo, module_task),
         };
-        const id = try jc.spawn(task, jc.limit());
+        const id = try jc.spawn(task, jc.limits);
         runs[i] = .{ .path = path, .id = id };
     }
     for (runs) |r| {
-        const child = try jc.job.getChild(r.id);
-        try child.start();
+        try jc.start(r.id);
     }
 
     // Await each and marshal the aggregated groups.
     const groups = try alloc.alloc(spore.Session.ModuleResults, paths.len);
     defer alloc.free(groups);
     for (paths, 0..) |_, i| {
-        const child = try jc.job.getChild(runs[i].id);
-        const res = try child.await();
+        const fut = try jc.future(runs[i].id);
+        const res = try fut.await(io);
         const module = try myc.String.init(io, wo, runs[i].path);
         groups[i] = switch (res) {
             .ok => |v| .{
@@ -649,7 +646,7 @@ fn parentDir(path: []const u8) ?[]const u8 {
 // runOp compiles the module (as a child job) and runs its entrypoint (as an
 // mvm.apply child job), all within this single root spore.run job. The mvm
 // result (an arbitrary bit pattern) is forwarded to the caller.
-fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
+fn runOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
     const wo = jc.store.wo();
@@ -660,10 +657,10 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, .{ .srcs = t.srcs, .path = t.path }),
     };
-    const build_id = try jc.spawn(build_task, jc.limit());
-    const compile_job = try jc.job.getChild(build_id);
-    try compile_job.start();
-    const compile_res = try compile_job.await();
+    const build_id = try jc.spawn(build_task, jc.limits);
+    try jc.start(build_id);
+    const compile_fut = try jc.future(build_id);
+    const compile_res = try compile_fut.await(io);
 
     const mod = switch (compile_res) {
         .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v.value),
@@ -694,10 +691,10 @@ fn runOp(jc: *sys.JobCtx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
         .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, wo, apply_task),
     };
-    const run_id = try jc.spawn(run_task, jc.limit());
-    const run_job = try jc.job.getChild(run_id);
-    try run_job.start();
-    return try run_job.await();
+    const run_id = try jc.spawn(run_task, jc.limits);
+    try jc.start(run_id);
+    const run_fut = try jc.future(run_id);
+    return try run_fut.await(io);
 }
 
 test "spore.build Task marshals and unmarshals" {
@@ -768,7 +765,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -810,7 +807,7 @@ test "spore.run executes an entry point and returns a bit pattern" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -842,7 +839,7 @@ test "spore.run reports a literal module main as not a proc" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const io = std.testing.io;
@@ -880,7 +877,7 @@ test "spore.run fails when the module has no main" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const io = std.testing.io;
@@ -909,7 +906,7 @@ test "spore.run reports a non-proc script result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const io = std.testing.io;
@@ -989,7 +986,7 @@ test "spore.run with multiple source files" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1024,7 +1021,7 @@ test "spore.build surfaces diagnostics in the failure value" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const io = std.testing.io;
@@ -1057,7 +1054,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const io = std.testing.io;
@@ -1093,7 +1090,7 @@ test "spore.build returns a marshalled Module" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1119,7 +1116,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1152,7 +1149,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
         .script = 0,
     });
     const sentinel_av = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, rw.wo(), sentinel_mod);
-    try system.execs.cache.put(io, dep_task, sys.FQJobID{ .created_at = 1, .random = 2 }, sentinel_av);
+    try exec_root.Executor.concrete(system.execs).cache.put(io, dep_task, sys.FQJobID{ .created_at = 1, .random = 2 }, sentinel_av);
 
     const task = BuildTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "app" };
     const spawned = try spawnBuild(io, &system, rw.ro(), rw.wo(), task);
@@ -1169,7 +1166,7 @@ test "spore.build compiles a module through a cached spore.compile job" {
 
 const runSnippet = struct {
     fn run(tmp: std.testing.TmpDir, source: []const u8, comptime T: type, expected: T) !void {
-        var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+        var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
         defer system.deinit();
         const rw = system.fsstore.rw();
         const io = std.testing.io;
@@ -1268,7 +1265,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
     const rw = system.fsstore.rw();
 
@@ -1322,7 +1319,7 @@ test "spore.run_tests runs passing and failing tests" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1375,7 +1372,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1440,7 +1437,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

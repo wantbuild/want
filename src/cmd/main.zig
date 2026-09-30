@@ -1,5 +1,6 @@
 const std = @import("std");
 const sys = @import("sys");
+const exec = @import("exec");
 const git = @import("git");
 const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
@@ -12,7 +13,7 @@ const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
 const tui = @import("tui");
 
-const exec_linux = sys.exec.linux;
+const exec_linux = exec.linux;
 
 /// interrupted tracks whether the user has signalled the process while a
 /// container was active (the handler killed it; the command unwinds and the
@@ -216,7 +217,7 @@ pub fn main(init: std.process.Init) !void {
     var state_dir = try std.Io.Dir.openDirAbsolute(io, state_path, .{ .iterate = true });
     defer state_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, state_dir);
+    var system = try sys.System.init(alloc, io, state_dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     // Host data a command produces (unwrapped build outputs and query trees)
@@ -419,7 +420,7 @@ fn isBuildFailure(err: anyerror) bool {
         err == error.BuildFailed or err == error.DuplicateOutput;
 }
 
-const want_exec = sys.exec.want_exec;
+const want_exec = exec.want_exec;
 
 /// runBuild spawns the workspace build for `source` as a root want.build job,
 /// renders the live job tree while it runs, and returns the build's Output.
@@ -446,7 +447,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
     switch (res) {
         .ok => |ok| {
             finishReporter(rep, .ok);
-            return try sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), ok.value);
+            return try exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), ok.value);
         },
         .err => |val| {
             finishReporter(rep, .failed);
@@ -461,7 +462,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
 /// (a plain struct of three strings) when it unwraps.
 fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
     const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
-    if (sys.exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, system.fsstore.rw().ro(), val)) |fail| {
+    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, system.io, system.alloc, system.fsstore.rw().ro(), val)) |fail| {
         defer system.alloc.free(fail.code);
         defer system.alloc.free(fail.message);
         defer system.alloc.free(fail.trace);
@@ -839,7 +840,7 @@ test "build-git imports a revision's tree and builds it" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.initTest(alloc, io, state_tmp.dir);
+    var system = try sys.System.initTest(alloc, io, state_tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     // The git-imported tree is the build source. The build runs as a root
@@ -853,7 +854,7 @@ test "build-git imports a revision's tree and builds it" {
         .ok => |v| v.value,
         .err => return error.BuildFailed,
     };
-    const out = try sys.exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), val);
+    const out = try exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), val);
 
     // The build reports its targets' results, and composes them into outfs:
     // the derived output path hello.txt holds the file the do proc picked.
@@ -872,7 +873,7 @@ test "gitSource rejects a directory that is not a git repository" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.initTest(alloc, io, state_tmp.dir);
+    var system = try sys.System.initTest(alloc, io, state_tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     try std.testing.expectError(error.NotAGitRepository, gitSource(io, alloc, plain_tmp.dir, &system, "HEAD"));
@@ -929,7 +930,7 @@ test "assembleCtx interns the well-known run-context ports" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, std.testing.io, tmp.dir);
+    var system = try sys.System.initTest(alloc, std.testing.io, tmp.dir, try exec.Executor.create(std.testing.io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -995,7 +996,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, io, tmp.dir);
+    var system = try sys.System.initTest(alloc, io, tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     // An unknown op finishes the job as a system-error failure; no executor
@@ -1027,7 +1028,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, io, tmp.dir);
+    var system = try sys.System.initTest(alloc, io, tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     // The parent fails while its child succeeds -- the shape of a failed
@@ -1067,7 +1068,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, io, tmp.dir);
+    var system = try sys.System.initTest(alloc, io, tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

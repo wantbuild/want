@@ -7,7 +7,7 @@
 //! Two implementations exist:
 //!   * LocalCompilation (this file) runs the in-process Compiler.
 //!   * exec/spore's JobCompilation routes the same two operations through a
-//!     sys.JobCtx, so compilation happens as cacheable child jobs. It lives
+//!     sys.Ctx, so compilation happens as cacheable child jobs. It lives
 //!     outside this module (and outside the spore module), so no spore
 //!     component depends on the want job system.
 //!

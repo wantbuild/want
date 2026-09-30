@@ -1,12 +1,13 @@
 const std = @import("std");
 const sys = @import("sys");
+const exec = @import("exec");
 const stores = @import("stores");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const want = @import("want");
 
-const spore_exec = sys.exec.spore;
+const spore_exec = exec.spore;
 
 /// Source is a snapshot of a workspace tree to run a program against: the
 /// store its blobs live in and the tree itself. The caller (Workspace, or
@@ -51,7 +52,7 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) 
         // `(Port JobReq JobResp)`, so annotate it with that canonical
         // descriptor; the other well-known ports are opaque `Port(Unit, Unit)`.
         const value = if (std.mem.eql(u8, k.key, "sys"))
-            try sys.exec.sysPortAnyValue(io, wo, token)
+            try exec.sysPortAnyValue(io, wo, token)
         else
             try myc.AnyValue.init(myc.Port(void, void), io, wo, token);
         entries[i] = .{
@@ -87,14 +88,14 @@ pub const NetSpec = struct {
 /// capability port (`.internet` and `.stdout` respectively); `private` and
 /// `loopback` need none.
 fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec) !myc.AnyValue {
-    const Backend = sys.exec.linux.CSpawnTask.NetBackend;
+    const Backend = exec.linux.CSpawnTask.NetBackend;
     const backend: Backend = switch (spec.backend) {
         .internet => .{ .internet = try bsys.add_port(.{ .internet = {} }) },
         .private => .private,
         .loopback => .loopback,
         .stdout => .{ .log = try bsys.add_port(.{ .stdout = std.Io.File.stdout() }) },
     };
-    return try sys.exec.task_marshaller.makeAnyValue(Backend, io, wo, backend);
+    return try exec.task_marshaller.makeAnyValue(Backend, io, wo, backend);
 }
 
 /// run compiles and runs the spore program at `path` (in the current working

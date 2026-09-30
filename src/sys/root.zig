@@ -1,25 +1,25 @@
-pub const System = @import("sys.zig").System;
-pub const JobQueue = @import("jobqueue.zig").JobQueue;
-pub const Job = @import("job.zig").Job;
-pub const Task = @import("job.zig").Task;
-pub const JobInfo = @import("job.zig").JobInfo;
-pub const JobCtx = @import("job.zig").JobCtx;
-pub const Result = @import("job.zig").Result;
-pub const JobID = @import("job.zig").JobID;
-pub const LogReader = @import("job.zig").LogReader;
-pub const FQJobID = @import("sys.zig").FQJobID;
-pub const Capability = @import("sys.zig").Capability;
-pub const Resource = @import("resource.zig").Resource;
-pub const Resources = @import("resource.zig").Resources;
-pub const ResourceSet = @import("resource.zig").ResourceSet;
-pub const systemLimit = @import("resource.zig").systemLimit;
-pub const cpu_per_core = @import("resource.zig").cpu_per_core;
-pub const roundCpuQuota = @import("resource.zig").roundCpuQuota;
+pub const Ctx = @import("ctx.zig");
 
-/// exec is the executor module (src/exec/root.zig): the job executors System
-/// drives and the shared task marshaller. It is re-exported here so callers
-/// reach it as `sys.exec`, as before the module split.
-pub const exec = @import("exec");
+const sys = @import("sys.zig");
+pub const System = sys.System;
+pub const Executor = sys.Executor;
+pub const Capability = sys.Capability;
+pub const FQJobID = sys.FQJobID;
+
+const jobs = @import("job.zig");
+pub const LogReader = jobs.LogReader;
+pub const Job = jobs.Job;
+pub const Task = jobs.Task;
+pub const JobInfo = jobs.JobInfo;
+pub const Result = jobs.Result;
+
+const rsc = @import("resource.zig");
+pub const Resource = rsc.Resource;
+pub const Resources = rsc.Resources;
+pub const ResourceSet = rsc.ResourceSet;
+pub const systemLimit = rsc.systemLimit;
+pub const cpu_per_core = rsc.cpu_per_core;
+pub const roundCpuQuota = rsc.roundCpuQuota;
 
 const std = @import("std");
 const myc = @import("mycelium");
