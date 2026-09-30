@@ -80,13 +80,22 @@ pub const CompileTask = struct {
     script: u1 = 0,
 };
 
+/// CompileBinding is one compile-time name a script compile is seeded with:
+/// the name and the mycelium value it resolves to (a type alias is an
+/// AnyValue whose dynamic type is an AnyType).
+pub const CompileBinding = struct {
+    name: []const u8,
+    value: myc.AnyValue,
+};
+
 /// CompileScriptTask compiles one script against `expected` (a posted AnyType
-/// descriptor), resolving imports from `imports`, and returns the compiled
-/// Lazy AnyValue.
+/// descriptor), resolving imports from `imports` and seeding the caller's
+/// `bindings` into the script scope, and returns the compiled Lazy AnyValue.
 pub const CompileScriptTask = struct {
     script: []const u8,
     expected: myc.AnyType,
     imports: []const CompileImport,
+    bindings: []const CompileBinding = &.{},
 };
 
 /// makeTask builds the sys.Task for a spore op: the op name marshalled as a
@@ -417,10 +426,13 @@ fn compileScriptOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileScriptTask)
     const entries = try alloc.alloc(spore.Compilation.ImportTable.Entry, t.imports.len);
     for (t.imports, 0..) |im, i| entries[i] = .{ .raw_path = im.raw_path, .module = im.module };
 
+    const bindings = try alloc.alloc(spore.Binding, t.bindings.len);
+    for (t.bindings, 0..) |b, i| bindings[i] = .{ .name = b.name, .value = b.value };
+
     var lc = spore.LocalCompilation.init(alloc);
     const c = lc.compilation();
     const file = spore.File{ .name = "", .contents = t.script };
-    const av = c.compileScript(io, alloc, jc.store.ro(), wo, file, t.expected, .{ .entries = entries }, &diags) catch |err| {
+    const av = c.compileScript(io, alloc, jc.store.ro(), wo, file, t.expected, .{ .entries = entries }, bindings, &diags) catch |err| {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };

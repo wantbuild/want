@@ -566,17 +566,46 @@ test "module config parses the root WANT via spore evalScript" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    // The script's final table is name-keyed: ModuleConfig marshals as an
-    // annotated Distinct Struct. This is the compile the plan job runs for the
-    // root WANT.
+    // This is the compile the plan job runs for the root WANT; a module with
+    // no deps parses without the preamble bindings.
     var session = try spore.Session.init(alloc, &.{}, .{ .store = store.rw() });
     defer session.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    var cfg = try session.evalScriptD(want.ModuleConfig, &diags, io, alloc, alloc, "{.vcs = \"git\"}\n");
+    var cfg = try session.evalScriptD(want.ModuleConfig, &diags, io, alloc, alloc, "{.deps = []}\n");
     defer cfg.deinit(alloc);
 
-    try std.testing.expectEqualStrings("git", cfg.vcs);
+    try std.testing.expectEqual(@as(usize, 0), cfg.deps.len);
+}
+
+test "module config parses deps with the WANT preamble" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    // The WANT preamble as the planner builds it: Ctx and FS are type
+    // aliases, LATEST is the compiled-in want stdlib as an FS value.
+    const stdlib = try want.STDLIB_WANTFS(alloc, io, store.wo());
+    const ctx_at = try zigcelium.deriveAnyType(zigcelium.typeOfMarshal(want.BuildCtx), io, store.wo());
+    const fs_at = try zigcelium.deriveAnyType(zigcelium.typeOfMarshal(wantfs.Segment), io, store.wo());
+    const prelude = [_]spore.Binding{
+        .{ .name = "Ctx", .value = try zigcelium.makeAnyValue(myc.AnyType, io, store.wo(), ctx_at) },
+        .{ .name = "FS", .value = try zigcelium.makeAnyValue(myc.AnyType, io, store.wo(), fs_at) },
+        .{ .name = "LATEST", .value = try zigcelium.makeAnyValue(wantfs.Segment, io, store.wo(), stdlib) },
+    };
+    var session = try spore.Session.init(alloc, &.{}, .{ .store = store.rw(), .prelude = &prelude });
+    defer session.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
+    defer diags.deinit();
+
+    var cfg = try session.evalScriptD(want.ModuleConfig, &diags, io, alloc, alloc, "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n");
+    defer cfg.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    try std.testing.expectEqual(@as(usize, 1), cfg.deps.len);
+    try std.testing.expectEqualStrings("want", cfg.deps[0].name);
 }
 
 // The Module.load tests moved to the plan job (see PlanFixture): the root
@@ -590,10 +619,10 @@ test "plan reports a bad module config's diagnostics" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // The legacy named-key config shape (deps/vcs) does not parse against the
-    // current schema; the plan job's Failure carries the rendered diagnostics.
+    // The removed `vcs` field does not parse against the current schema; the
+    // plan job's Failure carries the rendered diagnostics.
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{deps: {}, vcs: \"git\"}\n" },
+        .{ .path = "WANT", .data = "{.vcs = \"git\"}\n" },
     });
     defer f.deinit();
 
@@ -649,11 +678,13 @@ const PlanFixture = struct {
     fn planResult(self: *PlanFixture, alloc: std.mem.Allocator) !PlanResult {
         const io = std.testing.io;
         const rw = self.system.fsstore.rw();
+        const stdlib = try want.STDLIB_WANTFS(alloc, io, rw.wo());
         const task = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), exec.want_exec.OP_PLAN),
             .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.PlanTask, io, rw.wo(), .{
                 .cfgfs = self.root,
                 .submods = try zigcelium.marshal([]const []const u8, io, rw.wo(), self.submods),
+                .stdlib = stdlib,
             }),
         };
         const spawned = try self.system.spawn(rw.ro(), task, try sys.systemLimit());
@@ -707,7 +738,7 @@ test "plan validates a module and describes its targets" {
     const alloc = arena.allocator();
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         .{ .path = "gen.wants", .data =
         \\paths = (#import "want:build/paths")
         \\ns = (#import "core:ns")
@@ -741,7 +772,7 @@ test "plan resolves a planning file's unqualified module import" {
     // import another package in the module with a bare, colon-less path. The
     // spore stdlib still needs its "core:" prefix.
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         .{ .path = "hello.txt.want", .data =
         \\util = (#import "util")
         \\ns = (#import "core:ns")
@@ -764,13 +795,99 @@ test "plan resolves a planning file's unqualified module import" {
     try std.testing.expect(plan.targets[0].work.prog.has_data);
 }
 
+test "plan resolves a dep proc into a source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // The WANT declares a custom dep: its proc picks the module's "custom"
+    // subtree (through the build context's jobs port, so the dep runs as a
+    // child job) and the planner registers the result as the "custom:"
+    // source. The planning file imports a package from it.
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data =
+        \\build = (#import "want:build")
+        \\.deps = [
+        \\    {"custom", \(ctx: Ctx) FS { (build.pick ctx.jobs ctx.input "custom") }},
+        \\]
+        \\
+        },
+        .{ .path = "custom/pkgs/pkgs.sp", .data =
+        \\.answer = \() B8 {7}
+        \\
+        },
+        .{ .path = "hello.txt.want", .data =
+        \\pkgs = (#import "custom:pkgs")
+        \\ns = (#import "core:ns")
+        \\.input = []
+        \\.do = \(ctx: ns.NS) AnyValue { (#anyValue (pkgs.answer)) }
+        \\
+        },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
+    // The do proc compiled, so the dep's package resolved from "custom:".
+    try std.testing.expect(plan.targets[0].work.prog.has_data);
+}
+
+test "plan rejects invalid dep names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const cases = [_]struct { want: []const u8, msg: []const u8 }{
+        // An empty name has no source prefix to register under.
+        .{ .want = ".deps = [{\"\", \\(_: Ctx) FS LATEST}]", .msg = "must not be empty" },
+        // A name declared twice would make the source registry ambiguous.
+        .{ .want = ".deps = [{\"dup\", \\(_: Ctx) FS LATEST}, {\"dup\", \\(_: Ctx) FS LATEST}]", .msg = "declared twice" },
+        // "core" is the spore stdlib's reserved namespace.
+        .{ .want = ".deps = [{\"core\", \\(_: Ctx) FS LATEST}]", .msg = "reserved" },
+        // A ':' would make the source prefix ambiguous.
+        .{ .want = ".deps = [{\"a:b\", \\(_: Ctx) FS LATEST}]", .msg = "must not contain ':'" },
+    };
+    for (cases) |case| {
+        var f = try PlanFixture.init(alloc, &.{
+            .{ .path = "WANT", .data = case.want },
+        });
+        defer f.deinit();
+
+        const msg = try f.planFailure(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, msg, case.msg) != null);
+    }
+}
+
+test "plan reports a failed dep proc" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // The dep's proc picks a path the module does not hold: the pick faults,
+    // so the dep's job fails and the plan reports which dep failed.
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data =
+        \\build = (#import "want:build")
+        \\.deps = [
+        \\    {"missing", \(ctx: Ctx) FS { (build.pick ctx.jobs ctx.input "nope") }},
+        \\]
+        \\
+        },
+    });
+    defer f.deinit();
+
+    const msg = try f.planFailure(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "dep \"missing\" failed") != null);
+}
+
 test "plan computes needs from the targets' inputs and outputs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         // The consumer is listed first; the producer (listed second) writes
         // the file the consumer reads, so the plan must order them.
         .{ .path = "gen.wants", .data =
@@ -805,7 +922,7 @@ test "plan reports a cycle of needs" {
     const alloc = arena.allocator();
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         // Each target reads the file the other writes: a need cycle.
         .{ .path = "cycle.wants", .data =
         \\paths = (#import "want:build/paths")
@@ -829,7 +946,7 @@ test "plan records the submodules each target needs" {
     const alloc = arena.allocator();
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         .{ .path = "gen.wants", .data =
         \\paths = (#import "want:build/paths")
         \\ns = (#import "core:ns")
@@ -857,14 +974,14 @@ test "plan rejects a target that writes into a submodule" {
     const alloc = arena.allocator();
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         .{ .path = "gen.wants", .data =
         \\paths = (#import "want:build/paths")
         \\ns = (#import "core:ns")
         \\.targets = [{.input = [] .output = [(paths.unit "sub/out.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}]
         \\
         },
-        .{ .path = "sub/WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "sub/WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
     });
     defer f.deinit();
     f.submods = &.{"sub"};
@@ -879,7 +996,7 @@ test "plan rejects a unit output that exists in the source tree" {
     const alloc = arena.allocator();
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         .{ .path = "hello.txt", .data = "already here" },
         .{ .path = "hello.txt.want", .data = planUnitSnippet },
     });
@@ -897,7 +1014,7 @@ test "plan rejects targets with overlapping outputs" {
     const alloc = arena.allocator();
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         // The multi file declares the same output the unit file derives...
         .{ .path = "gen.wants", .data =
         \\paths = (#import "want:build/paths")
@@ -1004,7 +1121,7 @@ test "build/zig-pkg.want fetches the pinned package directory" {
     const data = try liveSource(alloc, "build/zig-pkg.want");
 
     var f = try PlanFixture.init(alloc, &.{
-        .{ .path = "WANT", .data = "{.vcs = \"git\"}" },
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
         .{ .path = "build/zig-pkg.want", .data = data },
     });
     defer f.deinit();
@@ -1031,7 +1148,7 @@ test "build wantfiles read the package directory from build/zig-pkg" {
     // producer. The order is ascending: PlanFixture's writer requires it.
     const consumers = [_][]const u8{ "build/check.want", "build/execs.want", "build/test.want" };
     var files: [1 + consumers.len + 1]FixtureFile = undefined;
-    files[0] = .{ .path = "WANT", .data = "{.vcs = \"git\"}" };
+    files[0] = .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" };
     for (consumers, 0..) |path, i| {
         files[1 + i] = .{ .path = path, .data = try liveSource(alloc, path) };
     }
@@ -1478,7 +1595,7 @@ test "Build" {
     const fw = fixtures.rw();
     const fro = fw.ro();
 
-    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".vcs = \"git\"\n");
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n");
     const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "hi from the table\n");
     const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
     const tree_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildTreeSnippet);
@@ -1490,7 +1607,7 @@ test "Build" {
     const derived_file = try file(io, fw.wo(), "gen.wants", 0o100644, buildDerivedSnippet);
     const overwrite_file = try file(io, fw.wo(), "overwrite.wants", 0o100644, buildOverwriteSnippet);
     const submodule_file = try file(io, fw.wo(), "submodule.wants", 0o100644, buildSubmoduleSnippet);
-    const sub_want_file = try file(io, fw.wo(), "sub/WANT", 0o100644, ".vcs = \"git\"\n");
+    const sub_want_file = try file(io, fw.wo(), "sub/WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n");
     const sub_seed_file = try file(io, fw.wo(), "sub/seed.txt", 0o100644, "sub seed\n");
     const sub_out_file = try file(io, fw.wo(), "sub/out.txt.want", 0o100644, subOutSnippet);
     const sub_bad_file = try file(io, fw.wo(), "sub/bad.txt.want", 0o100644, badSubSnippet);

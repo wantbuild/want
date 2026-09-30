@@ -1,4 +1,6 @@
-// Module config: `vcs` names the version-control system the module uses.
-// Path filtering for the import is configured by the root `.wantignore`.
-
-.vcs = "git"
+// Module config: `deps` lists the module's dependencies. Each dep is a name
+// and a proc that produces the dependency's filesystem from a build context;
+// the "want" dep provides the compiled-in want standard library.
+.deps = [
+    {"want", \(_: Ctx) FS LATEST},
+]

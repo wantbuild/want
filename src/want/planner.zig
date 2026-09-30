@@ -1,17 +1,19 @@
-//! Planner is state of one planning pass. Its spore Session (session)
-//! compiles spore sources through `jc`: every package compile is a cached
-//! spore.compile child job (the JobCompilation that exec/spore drives), so
-//! planning compiles cache and render like any other job. The session
-//! resolves module-relative (unqualified) imports against an unnamed source
-//! over `cfgfs`, and the embedded want stdlib under "want:"; the spore stdlib
-//! is appended automatically under "core:".
+//! Planner is state of one planning pass. Its spore Sessions compile spore
+//! sources through `jc`: every package compile is a cached spore.compile
+//! child job (the JobCompilation that exec/spore drives), so planning
+//! compiles cache and render like any other job.
 //!
-//! run walks `cfgfs` for the module config at the root and the .want/.wants
-//! planning files, and compiles each one asynchronously against its shape
-//! (ModuleConfig, UnitFile, or MultiFile).
+//! Planning happens in two phases. First the root WANT is compiled alone, in
+//! a bootstrap session seeded with the WANT prelude (`Ctx`, `FS`, `LATEST`)
+//! over the compiled-in want stdlib; its deps are then resolved, each dep
+//! proc run as an mvm.run child job whose returned filesystem is registered
+//! as a spore source under "<name>:". Then every .want/.wants planning file
+//! is compiled asynchronously against those sources (shape: UnitFile or
+//! MultiFile). The spore stdlib is appended automatically under "core:"; the
+//! want stdlib is only visible to planning files if a dep provides it.
 //!
-//! The Job it wraps must outlive the Planner; deinit releases the Session
-//! and everything it borrows.
+//! The Job it wraps must outlive the Planner; deinit releases the Sessions
+//! and everything they borrow.
 
 const std = @import("std");
 const sys = @import("sys");
@@ -19,6 +21,8 @@ const exec = @import("exec");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
+const myc = @import("mycelium");
+const zigcelium = @import("zigcelium");
 const pathset = @import("pathset.zig");
 const models = @import("models.zig");
 
@@ -48,20 +52,38 @@ submods: []const []const u8,
 alloc: std.mem.Allocator,
 
 // Begin Derived Setup
-/// compilation is the compiler service behind session: a JobCompilation over
-/// jc. Heap-allocated so the pointer the session holds into it stays valid if
-/// the Planner is moved.
+/// compilation is the compiler service behind both sessions: a JobCompilation
+/// over jc, so the WANT compile and every planning compile are cached child
+/// jobs. Heap-allocated so the pointers the sessions hold into it stay valid
+/// if the Planner is moved.
 compilation: *exec.SporeCompilation,
-/// wf backs session's unnamed worktree source; heap-allocated for the same
-/// reason as compilation.
+/// wf backs both sessions' unnamed worktree source; heap-allocated for the
+/// same reason as compilation.
 wf: *spore.WantFSSource,
-/// srcs is the source list session borrows for its lifetime.
-srcs: []spore.Source,
-/// session is the spore Session behind every planning file's script eval. Its
-/// store is the job store and its module cache is shared, so the import graph
-/// the planning files have in common is compiled once for the whole pass.
-/// Heap-allocated so the pointer stays valid if the Planner is moved.
-session: *spore.Session,
+/// stdlib_wf backs the bootstrap "want:" source: the compiled-in want stdlib
+/// the WANT file itself is compiled against. Heap-allocated for the same
+/// reason as compilation.
+stdlib_wf: *spore.WantFSSource,
+/// cfg_srcs is the bootstrap session's source list: the worktree and the
+/// compiled-in stdlib under "want:".
+cfg_srcs: []spore.Source,
+/// cfg_session compiles the root WANT file, seeded with the WANT prelude
+/// (Ctx, FS, LATEST) so the config can name them. Heap-allocated so the
+/// pointer stays valid if the Planner is moved.
+cfg_session: *spore.Session,
+/// prelude is the WANT preamble: the bindings cfg_session seeds into the WANT
+/// compile. Owned by the Planner.
+prelude: []spore.Binding,
+/// srcs is the planning session's source list: the worktree plus one source
+/// per resolved dep. Empty until run resolves the deps.
+srcs: []spore.Source = &.{},
+/// dep_roots holds one WantFSSource per resolved dep, pointed into by srcs;
+/// owned by the Planner.
+dep_roots: []*spore.WantFSSource = &.{},
+/// session is the spore Session behind every planning file's script eval. It
+/// is created once the WANT's deps have resolved; until then there is nothing
+/// for a planning file to compile against.
+session: ?*spore.Session = null,
 
 // Begin Planning state
 /// modcfg is the module config parsed from the root WANT file; null until
@@ -79,17 +101,18 @@ diagnostics: std.array_list.Managed([]u8),
 /// Planner reports targets that write into one and derives each target's
 /// need_submodules against it. The list must be in strictly ascending path
 /// order (the order the build's module scan finds the roots in), since
-/// targets index it; error.SubmodsNotSorted is returned otherwise. The caller
-/// owns `submods`: the Planner and the Plan it returns borrow it, and must
-/// not outlive it.
-pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8) !Self {
+/// targets index it; error.SubmodsNotSorted is returned otherwise. `stdlib` is
+/// the compiled-in want stdlib as a filesystem: the WANT preamble's LATEST and
+/// the bootstrap "want:" source. The caller owns `submods` and `stdlib`: the
+/// Planner and the Plan it returns borrow them, and must not outlive them.
+pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8, stdlib: wantfs.Segment) !Self {
     var i: usize = 1;
     while (i < submods.len) : (i += 1) {
         if (std.mem.order(u8, submods[i - 1], submods[i]) != .lt) return error.SubmodsNotSorted;
     }
 
-    // The Session retains pointers into its compilation service and its
-    // source list, so both live on the heap rather than inline: a Planner
+    // The Sessions retain pointers into their compilation service and their
+    // source lists, so those live on the heap rather than inline: a Planner
     // may be moved (returned by value, copied) without dangling them.
     const jobcomp = try alloc.create(exec.SporeCompilation);
     errdefer alloc.destroy(jobcomp);
@@ -99,30 +122,39 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
     errdefer alloc.destroy(wf);
     wf.* = spore.WantFSSource.init(jc.store.ro(), cfgfs);
 
-    // The unnamed source owns the module's cfgfs; the embedded want stdlib is
-    // registered under "want:" so planning files import its packages as
-    // "want:build", "want:build/paths", and so on.
-    const srcs = try alloc.alloc(spore.Source, 2);
-    errdefer alloc.free(srcs);
-    srcs[0] = wf.source();
-    srcs[1] = stdLibSource();
+    const stdlib_wf = try alloc.create(spore.WantFSSource);
+    errdefer alloc.destroy(stdlib_wf);
+    stdlib_wf.* = spore.WantFSSource.init(jc.store.ro(), stdlib);
 
-    // The session allocates churn (source slices, compiler and VM scratch,
-    // module caches) that it frees itself. That churn must not go through the
-    // caller's plan arena: an arena only reclaims at reset, so every eval's
+    // The unnamed source owns the module's cfgfs; the compiled-in want stdlib
+    // is registered under "want:" so the WANT file itself can import its
+    // packages as "want:build", "want:build/paths", and so on. Planning files
+    // see only the sources the WANT's deps provide.
+    const cfg_srcs = try alloc.alloc(spore.Source, 2);
+    errdefer alloc.free(cfg_srcs);
+    cfg_srcs[0] = wf.source();
+    cfg_srcs[1] = stdlib_wf.source();
+    cfg_srcs[1].prefix = "want:";
+
+    const prelude = try buildPrelude(alloc, jc.io, jc.store.wo(), stdlib);
+    errdefer alloc.free(prelude);
+
+    // The sessions allocate churn (source slices, compiler and VM scratch,
+    // module caches) that they free themselves. That churn must not go through
+    // the caller's plan arena: an arena only reclaims at reset, so every eval's
     // scratch would accumulate until the plan job ends. The job allocator
     // really frees.
     const work = jc.allocator;
 
-    // One session for the whole pass: its store (the job store) and module
-    // cache are shared, so the import graph the planning files have in common
-    // is compiled once. Binding the job store also makes JobCompilation's
-    // input and result syncs existence checks instead of copies.
-    const session = try work.create(spore.Session);
-    errdefer work.destroy(session);
-    session.* = try spore.Session.init(work, srcs, .{
+    // The bootstrap session compiles the WANT file with the preamble seeded.
+    // Its store is the job store, so the WANT's compiles and values live
+    // alongside the planning files'.
+    const cfg_session = try work.create(spore.Session);
+    errdefer work.destroy(cfg_session);
+    cfg_session.* = try spore.Session.init(work, cfg_srcs, .{
         .store = jc.store,
         .compilation = jobcomp.compilation(),
+        .prelude = prelude,
     });
 
     return .{
@@ -132,20 +164,55 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
         .alloc = alloc,
         .compilation = jobcomp,
         .wf = wf,
-        .srcs = srcs,
-        .session = session,
+        .stdlib_wf = stdlib_wf,
+        .cfg_srcs = cfg_srcs,
+        .cfg_session = cfg_session,
+        .prelude = prelude,
         .diagnostics = std.array_list.Managed([]u8).init(alloc),
     };
 }
 
-/// deinit releases the Session, its compiler service, its source list, and
-/// the collected diagnostics. The Ctx is copied into the Planner and is
-/// left untouched.
+/// buildPrelude builds the WANT preamble: the bindings every WANT compile is
+/// seeded with. Ctx and FS name the build context and FS types, so a WANT can
+/// write `\(_: Ctx) FS LATEST` without imports; LATEST is the compiled-in want
+/// stdlib as an FS value, the filesystem the default "want" dep returns.
+fn buildPrelude(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, stdlib: wantfs.Segment) ![]spore.Binding {
+    const prelude = try alloc.alloc(spore.Binding, 3);
+    errdefer alloc.free(prelude);
+    prelude[0] = try anyTypeBinding(io, wo, "Ctx", models.MycBuildCtx);
+    prelude[1] = try anyTypeBinding(io, wo, "FS", models.MycFS);
+    prelude[2] = .{
+        .name = "LATEST",
+        .value = try zigcelium.makeAnyValue(wantfs.Segment, io, wo, stdlib),
+    };
+    return prelude;
+}
+
+/// anyTypeBinding builds one type-alias binding: an AnyValue whose dynamic
+/// type is an AnyType, the shape the compiler unwraps for a type name in a
+/// scope it did not compile.
+fn anyTypeBinding(io: std.Io, wo: stores.WO, name: []const u8, comptime T: type) !spore.Binding {
+    const at = try zigcelium.deriveAnyType(T, io, wo);
+    return .{ .name = name, .value = try zigcelium.makeAnyValue(myc.AnyType, io, wo, at) };
+}
+
+/// deinit releases both Sessions, the compiler service, the source lists, the
+/// dep filesystem sources, and the collected diagnostics. The Ctx is copied
+/// into the Planner and is left untouched.
 pub fn deinit(self: *Self) void {
     const alloc = self.alloc;
-    self.session.deinit();
-    self.jc.allocator.destroy(self.session);
-    alloc.free(self.srcs);
+    if (self.session) |s| {
+        s.deinit();
+        self.jc.allocator.destroy(s);
+    }
+    self.cfg_session.deinit();
+    self.jc.allocator.destroy(self.cfg_session);
+    for (self.dep_roots) |root| alloc.destroy(root);
+    if (self.dep_roots.len > 0) alloc.free(self.dep_roots);
+    if (self.srcs.len > 0) alloc.free(self.srcs);
+    alloc.free(self.cfg_srcs);
+    alloc.free(self.prelude);
+    alloc.destroy(self.stdlib_wf);
     alloc.destroy(self.wf);
     alloc.destroy(self.compilation);
     if (self.modcfg) |*cfg| cfg.deinit(alloc);
@@ -186,7 +253,6 @@ fn reportSpec(self: *Self, path: []const u8, spec: pathset.PathSet, err: anyerro
 /// carrying its rendered compile diagnostics; run takes ownership of that
 /// string.
 const Parsed = union(enum) {
-    config: models.ModuleConfig,
     unit: models.UnitFile,
     multi: models.MultiFile,
     fail: []u8,
@@ -203,40 +269,65 @@ fn isPlanningFile(path: []const u8) bool {
         std.mem.endsWith(u8, path, models.WANTS_EXT);
 }
 
-/// parseFile compiles the planning input at `path` as a script through the
-/// Planner's spore Session: the root WANT file against ModuleConfig, a .wants
-/// file against MultiFile, and a .want file against UnitFile. The file's
-/// source is read from cfgfs. `path` is borrowed from run, which owns the
-/// copy and keeps it alive until the parse is awaited. The result's blobs are
-/// synced into the job store, so the parsed Procs outlive the compile. A file
-/// that does not compile yields a `fail` with its rendered diagnostics:
-/// compile failures are collected by run, not raised here.
+/// parseConfig compiles the root WANT file alone, through the bootstrap
+/// session seeded with the WANT preamble. A compile failure collects the
+/// rendered diagnostics and returns error.CompileFailed; a missing WANT is
+/// error.NotAModule (the tree is not a module).
+fn parseConfig(self: *Self) anyerror!models.ModuleConfig {
+    const io = self.jc.io;
+    const alloc = self.alloc;
+    // Per-eval scratch: freed for real as the eval unwinds (see evalScriptD).
+    const scratch = self.jc.allocator;
+    const path = models.MODULE_CONFIG_PATH;
+
+    const src = wantfs.readFileAlloc(io, scratch, self.jc.store.ro(), self.cfgfs, path) catch |err| switch (err) {
+        error.PathNotFound, error.FileNotFound => return error.NotAModule,
+        else => return err,
+    };
+    defer scratch.free(src);
+
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
+    defer diags.deinit();
+    return self.cfg_session.evalScriptD(models.ModuleConfig, &diags, io, scratch, alloc, src) catch |err| switch (err) {
+        error.CompileFailed => {
+            // The rendered diagnostics are the plan's failure message; run
+            // owns the string once appended.
+            const rendered = try renderDiags(alloc, path, src, &diags);
+            try self.diagnostics.append(rendered);
+            return error.CompileFailed;
+        },
+        else => return err,
+    };
+}
+
+/// parseFile compiles the planning file at `path` as a script through the
+/// Planner's planning session: a .wants file against MultiFile and a .want
+/// file against UnitFile. The file's source is read from cfgfs. `path` is
+/// borrowed from run, which owns the copy and keeps it alive until the parse
+/// is awaited. The result's blobs are synced into the job store, so the parsed
+/// Procs outlive the compile. A file that does not compile yields a `fail`
+/// with its rendered diagnostics: compile failures are collected by run, not
+/// raised here.
 fn parseFile(self: *Self, path: []const u8) anyerror!Parsed {
     const io = self.jc.io;
     const alloc = self.alloc;
     // Per-eval scratch: freed for real as the eval unwinds (see evalScriptD).
     const scratch = self.jc.allocator;
+    const session = self.session orelse return error.NoPlanningSession;
 
     const src = try wantfs.readFileAlloc(io, scratch, self.jc.store.ro(), self.cfgfs, path);
     defer scratch.free(src);
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
     defer diags.deinit();
-    if (std.mem.eql(u8, path, models.MODULE_CONFIG_PATH)) {
-        const cfg = self.session.evalScriptD(models.ModuleConfig, &diags, io, scratch, alloc, src) catch |err| switch (err) {
-            error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
-            else => return err,
-        };
-        return .{ .config = cfg };
-    }
     if (std.mem.endsWith(u8, path, models.WANTS_EXT)) {
-        const file = self.session.evalScriptD(models.MultiFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
+        const file = session.evalScriptD(models.MultiFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
             error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
             else => return err,
         };
         return .{ .multi = file };
     }
-    const file = self.session.evalScriptD(models.UnitFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
+    const file = session.evalScriptD(models.UnitFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
         error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
         else => return err,
     };
@@ -275,15 +366,18 @@ fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
     return .{ .line = line, .col = col };
 }
 
-/// run derives the build Plan from the module's planning tree. The wantfs.Iter
-/// walk is serial: each planning input it encounters (the module config at the
-/// root and every .want/.wants file) is started with io.async through the
-/// spore Session, and the futures are then awaited together. Merging happens
-/// in file order — the order the files were started — so the Plan's targets
-/// are deterministic: one target per unit file, one per entry of a multi
-/// file's .targets list. Each target carries its provenance (defined_at), its
-/// inputs normalized to module-root-relative paths, and its outputs in the
-/// frame of its planning file's directory.
+/// run derives the build Plan from the module's planning tree. The root WANT
+/// is compiled first, alone: its deps define the sources the planning files
+/// compile against, so every dep's proc is run (as a child job) and its
+/// returned filesystem registered as a spore source named "<name>:" before
+/// anything else is evaluated. Then the wantfs.Iter walk is serial: each
+/// .want/.wants file is started with io.async through the planning session,
+/// and the futures are then awaited together. Merging happens in file order —
+/// the order the files were started — so the Plan's targets are
+/// deterministic: one target per unit file, one per entry of a multi file's
+/// .targets list. Each target carries its provenance (defined_at), its inputs
+/// normalized to module-root-relative paths, and its outputs in the frame of
+/// its planning file's directory.
 ///
 /// A file whose compile or target conversion fails is reported into
 /// `diagnostics` and skipped; the sweep continues, so one run surfaces every
@@ -293,9 +387,25 @@ pub fn run(self: *Self) !models.Plan {
     const io = self.jc.io;
     const alloc = self.alloc;
 
-    // The iterator reuses its path buffer across entries and the async tasks
-    // outlive the loop, so each file's path is copied out. run owns the
-    // copies (parseFile borrows its path) until the merge below is done.
+    // Phase 1: the root WANT alone. Its compile failure is already in the
+    // diagnostics; a missing WANT is not a module.
+    self.modcfg = self.parseConfig() catch |err| switch (err) {
+        error.NotAModule => return error.NotAModule,
+        error.CompileFailed => return err,
+        else => {
+            try self.report("plan: {s}: {s}", .{ models.MODULE_CONFIG_PATH, @errorName(err) });
+            return error.InvalidPlan;
+        },
+    };
+
+    // Phase 2: run the deps and create the planning session over their
+    // sources. Nothing else can compile until they have resolved.
+    try self.resolveDeps();
+
+    // Phase 3: sweep the .want/.wants files. The iterator reuses its path
+    // buffer across entries and the async tasks outlive the loop, so each
+    // file's path is copied out. run owns the copies (parseFile borrows its
+    // path) until the merge below is done.
     var paths = std.array_list.Managed([]const u8).init(alloc);
     defer {
         for (paths.items) |path| alloc.free(path);
@@ -311,7 +421,9 @@ pub fn run(self: *Self) !models.Plan {
         // The info entry is the file itself; extents share its path.
         if (entry.key.end_at != 0) continue;
         const path = try alloc.dupe(u8, entry.key.path);
-        if (!isPlanningFile(path)) {
+        // The module config was parsed in phase 1; the planning session's
+        // sources do not include the bootstrap stdlib.
+        if (!isPlanningFile(path) or std.mem.eql(u8, path, models.MODULE_CONFIG_PATH)) {
             alloc.free(path);
             continue;
         }
@@ -340,7 +452,6 @@ pub fn run(self: *Self) !models.Plan {
             continue;
         };
         switch (parsed) {
-            .config => |cfg| self.modcfg = cfg,
             .fail => |diags| {
                 // A file that did not compile: keep its rendered diagnostics
                 // (run owns the string once appended).
@@ -407,6 +518,162 @@ pub fn run(self: *Self) !models.Plan {
     };
     std.log.info("plan: {d} target(s) from {d} planning file(s)", .{ plan.targets.len, futures.items.len });
     return plan;
+}
+
+/// resolveDeps runs every parsed dep's proc as a child mvm.run job and
+/// registers the returned filesystem as a planning source under "<name>:".
+/// The dep procs see a build context whose jobs port is this plan job's and
+/// whose input tree is the module's cfgfs, so a dep can spawn build jobs
+/// (downloads, &c) while reading planning-relevant sources only. Finally the
+/// planning session is created over the worktree and the dep sources.
+///
+/// Dep names must be usable as source prefixes: non-empty, without a ':',
+/// unique, and not "core" (the spore stdlib's reserved name). A dep whose proc
+/// fails or returns something other than an FS is reported into diagnostics
+/// and fails the plan with error.InvalidDep.
+fn resolveDeps(self: *Self) !void {
+    const alloc = self.alloc;
+    const deps = (self.modcfg orelse return error.NotAModule).deps;
+
+    for (deps, 0..) |dep, i| try self.checkDepName(dep.name, deps[0..i]);
+
+    // srcs[0] is the unnamed worktree; one dep source follows per dep.
+    const srcs = try alloc.alloc(spore.Source, deps.len + 1);
+    errdefer alloc.free(srcs);
+    const dep_roots = try alloc.alloc(*spore.WantFSSource, deps.len);
+    var roots_done: usize = 0;
+    errdefer {
+        for (dep_roots[0..roots_done]) |root| alloc.destroy(root);
+        alloc.free(dep_roots);
+    }
+
+    // Spawn every dep first so they resolve concurrently; the ids are awaited
+    // in declaration order below.
+    const ids = try alloc.alloc(sys.Ctx.JobID, deps.len);
+    defer alloc.free(ids);
+    for (deps, 0..) |dep, i| ids[i] = try self.spawnDep(dep);
+
+    var first_err: ?anyerror = null;
+    for (deps, 0..) |dep, i| {
+        const fs = self.awaitDep(dep, ids[i]) catch |err| {
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        const root = try alloc.create(spore.WantFSSource);
+        root.* = spore.WantFSSource.init(self.jc.store.ro(), fs);
+        dep_roots[i] = root;
+        roots_done = i + 1;
+        var src = root.source();
+        src.prefix = try std.fmt.allocPrint(alloc, "{s}:", .{dep.name});
+        srcs[i + 1] = src;
+    }
+    if (first_err) |err| return err;
+    srcs[0] = self.wf.source();
+
+    const session = try self.jc.allocator.create(spore.Session);
+    errdefer self.jc.allocator.destroy(session);
+    session.* = try spore.Session.init(self.jc.allocator, srcs, .{
+        .store = self.jc.store,
+        .compilation = self.compilation.compilation(),
+    });
+
+    self.session = session;
+    self.srcs = srcs;
+    self.dep_roots = dep_roots;
+}
+
+/// checkDepName rejects a dep name that cannot be a source prefix: empty, a
+/// duplicate of an earlier dep, containing ':', or "core" (the spore stdlib's
+/// reserved namespace). Each rejection is reported as a diagnostic.
+fn checkDepName(self: *Self, name: []const u8, prior: []const models.Dep) !void {
+    if (name.len == 0) {
+        try self.report("plan: dep name must not be empty", .{});
+        return error.InvalidDep;
+    }
+    if (std.mem.eql(u8, name, "core")) {
+        try self.report("plan: dep name \"{s}\" is reserved for the spore stdlib", .{name});
+        return error.InvalidDep;
+    }
+    if (std.mem.indexOfScalar(u8, name, ':') != null) {
+        try self.report("plan: dep name \"{s}\" must not contain ':'", .{name});
+        return error.InvalidDep;
+    }
+    for (prior) |p| {
+        if (std.mem.eql(u8, p.name, name)) {
+            try self.report("plan: dep name \"{s}\" is declared twice", .{name});
+            return error.InvalidDep;
+        }
+    }
+}
+
+/// spawnDep schedules one dep's proc as an mvm.run child job of the plan job:
+/// the proc is applied to a BuildCtx carrying the plan job's sys (jobs) port
+/// and the module's cfgfs as its input. The job's ok value is the dep's FS.
+fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
+    const io = self.jc.io;
+    const wo = self.jc.store.wo();
+    const sys_port = try self.jc.system().add_port(.sys);
+    const ctx = models.BuildCtx{
+        .jobs = .{ .token = sys_port.token },
+        .input = self.cfgfs,
+    };
+    const task = sys.Task{
+        .op_name = try zigcelium.marshal([]const u8, io, wo, exec.mvm.OP_RUN),
+        .input = try exec.task_marshaller.makeAnyValue(exec.mvm.RunTask, io, wo, .{
+            .main = try zigcelium.makeAnyValue(models.DepWork, io, wo, dep.build),
+            .env = try exec.task_marshaller.makeAnyValue(models.BuildCtx, io, wo, ctx),
+        }),
+    };
+    const id = try self.jc.spawn(task, self.jc.limits);
+    try self.jc.start(id);
+    std.log.info("plan: dep \"{s}\": spawned mvm.run job {d}", .{ dep.name, id });
+    return id;
+}
+
+/// awaitDep waits for one dep job and unwraps its result as the dep's FS. A
+/// failed job (or an unreadable result) is reported into diagnostics and
+/// surfaces as error.InvalidDep.
+fn awaitDep(self: *Self, dep: models.Dep, id: sys.Ctx.JobID) !wantfs.Segment {
+    const io = self.jc.io;
+    const alloc = self.alloc;
+    const fut = self.jc.future(id) catch |err| {
+        try self.report("plan: dep \"{s}\": no such job: {s}", .{ dep.name, @errorName(err) });
+        return error.InvalidDep;
+    };
+    // A job-level fault (the op errored rather than returning a Failure) is
+    // this dep's failure too: report it instead of letting it fail the plan
+    // as a raw system error.
+    const res = fut.await(io) catch |err| {
+        try self.report("plan: dep \"{s}\" failed: {s}", .{ dep.name, @errorName(err) });
+        return error.InvalidDep;
+    };
+    switch (res) {
+        .ok => |ok| {
+            return exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value) catch |err| {
+                try self.report("plan: dep \"{s}\": result is not a filesystem: {s}", .{ dep.name, @errorName(err) });
+                return error.InvalidDep;
+            };
+        },
+        .err => |val| {
+            try self.reportDepFailure(dep, val);
+            return error.InvalidDep;
+        },
+    }
+}
+
+/// reportDepFailure logs one failed dep job's Failure value into the pass's
+/// diagnostics: its code and message when the payload unwraps, else just the
+/// dep's name.
+fn reportDepFailure(self: *Self, dep: models.Dep, val: myc.AnyValue) !void {
+    const io = self.jc.io;
+    var arena = std.heap.ArenaAllocator.init(self.jc.allocator);
+    defer arena.deinit();
+    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    if (exec.task_marshaller.unwrapAnyValue(PlainFailure, io, arena.allocator(), self.jc.store.ro(), val)) |f| {
+        try self.report("plan: dep \"{s}\" failed: {s}: {s}", .{ dep.name, f.code, f.message });
+    } else |_| {
+        try self.report("plan: dep \"{s}\" failed", .{dep.name});
+    }
 }
 
 /// topologize reorders `targets` so every target follows the targets it needs

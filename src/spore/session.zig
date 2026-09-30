@@ -340,11 +340,18 @@ pub const Session = struct {
         /// (e.g. JobCompilation wrapping a Ctx) is borrowed and must
         /// outlive the session.
         compilation: ?Compilation = null,
+        /// prelude are compile-time bindings seeded into every script this
+        /// session evaluates (see Compiler.Binding). The caller owns the
+        /// slice and its names; it must outlive the session.
+        prelude: []const compilation.Binding = &.{},
     };
 
     allocator: std.mem.Allocator,
     srcs: []const Source,
     stdlib: Source,
+    /// prelude is Options.prelude: the bindings every evalScript resolves
+    /// names against.
+    prelude: []const compilation.Binding,
     /// sources indexes `srcs` (plus the appended stdlib) by the part of each
     /// source's prefix before ':' — "core", "want", or "" for the unnamed
     /// worktree — so an explicit "name:path" import is a single hash lookup.
@@ -400,6 +407,7 @@ pub const Session = struct {
             .allocator = allocator,
             .srcs = srcs,
             .stdlib = stdLibSource(),
+            .prelude = options.prelude,
             .sources = std.StringHashMap(Source).init(allocator),
             .compilation = comp,
             .owns_compilation = owns_compilation,
@@ -521,7 +529,7 @@ pub const Session = struct {
         const m: zmyc.Marshaller = comptime zmyc.marshallerOf(T);
         const MT = m.typeOfMarshal(T);
         const expected_at = try zmyc.deriveAnyType(MT, io, store_wo);
-        const av = try self.compilation.compileScript(io, ctx.galloc, store_ro, store_wo, file, expected_at, .{ .entries = table }, diags);
+        const av = try self.compilation.compileScript(io, ctx.galloc, store_ro, store_wo, file, expected_at, .{ .entries = table }, self.prelude, diags);
 
         // Unwrap the Lazy[MT], run it on the mvm (which posts the result into
         // the session store), then unmarshal it back into a Zig T. The VM and

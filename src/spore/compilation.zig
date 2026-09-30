@@ -24,6 +24,8 @@ const Module = @import("module.zig");
 pub const File = compiler.File;
 pub const FileSlice = compiler.FileSlice;
 pub const Diagnostics = compiler.Diagnostics;
+/// Binding is one compile-time name a script compile is seeded with.
+pub const Binding = compiler.Binding;
 
 /// Compilation is a compiler service. `data` is the implementation's state and
 /// `vtable` its methods; construct one with an implementation's `compilation`
@@ -86,7 +88,8 @@ pub const Compilation = struct {
         /// compileScript compiles a single script against the expected result
         /// type descriptor `expected`, returning the compiled `Lazy` value as
         /// an AnyValue (its output descriptor is `expected`). Imports resolve
-        /// against `imports`; the same ownership rules as compile apply.
+        /// against `imports` and the caller's `bindings` are seeded into the
+        /// script's scope; the same ownership rules as compile apply.
         compileScript: *const fn (
             data: *anyopaque,
             io: std.Io,
@@ -96,6 +99,7 @@ pub const Compilation = struct {
             file: File,
             expected: myc.AnyType,
             imports: ImportTable,
+            bindings: []const Binding,
             diags: *Diagnostics,
         ) anyerror!myc.AnyValue,
 
@@ -132,9 +136,10 @@ pub const Compilation = struct {
         file: File,
         expected: myc.AnyType,
         imports: ImportTable,
+        bindings: []const Binding,
         diags: *Diagnostics,
     ) anyerror!myc.AnyValue {
-        return self.vtable.compileScript(self.data, io, alloc, ro, wo, file, expected, imports, diags);
+        return self.vtable.compileScript(self.data, io, alloc, ro, wo, file, expected, imports, bindings, diags);
     }
 
     pub fn deinit(self: Compilation, allocator: std.mem.Allocator) void {
@@ -221,6 +226,7 @@ pub const LocalCompilation = struct {
         file: File,
         expected: myc.AnyType,
         imports: Compilation.ImportTable,
+        bindings: []const Binding,
         diags: *Diagnostics,
     ) anyerror!myc.AnyValue {
         _ = data;
@@ -228,6 +234,7 @@ pub const LocalCompilation = struct {
         defer map.deinit();
         var comp = compiler.Compiler.init(alloc, compiler.preamble, map);
         defer comp.deinit();
+        comp.bindings = bindings;
         return comp.compileScriptAt(io, wo, ro, file, expected, diags);
     }
 };

@@ -8,12 +8,24 @@ check that a directory is supposed to be built by Want.  It is a Spore body
 that evaluates to a module config:
 
 ```spore
-.vcs = "git"
+.deps = [
+    {"want", \(_: Ctx) FS LATEST},
+]
 ```
 
-## `.vcs`
-`.vcs` names the version-control system the module is tracked with.  It is
-currently informational.
+## `.deps`
+`.deps` lists the module's dependencies.  Each dep is a tuple of a name and a
+proc that produces the dependency's filesystem from a build context
+(`(#Product String (#Proc build.Ctx build.FS))`).  At plan time every dep's
+proc runs and its returned filesystem is registered as a Spore source under
+`<name>:`; planning files import its packages as `<name>:pkg`.
+
+The `WANT` file is compiled with a preamble binding `Ctx` (`build.Ctx`), `FS`
+(`build.FS`, a `wantfs.Segment`) and `LATEST` (the compiled-in want standard
+library as an FS), so the default dep above gives the module the standard
+library under `want:` without any imports.  The spore standard library
+(`core:`) is always implicit; a module that does not declare a `want` dep has
+no want stdlib.  `want init` writes the default config above.
 
 ## `.wantignore`
 Which paths are imported into the module is configured separately, by a root

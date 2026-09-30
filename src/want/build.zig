@@ -9,6 +9,7 @@ const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const pathset = @import("pathset.zig");
 const models = @import("models.zig");
+const planner = @import("planner.zig");
 
 /// logErr logs a build failure unless this is a test build: tests exercise
 /// failure cases on purpose, and the test runner fails a run that logs any
@@ -993,11 +994,18 @@ pub const Build = struct {
         defer self.jc.allocator.free(submods);
         for (self.submodules.items, 0..) |sm, i| submods[i] = sm.root;
 
+        // The compiled-in want stdlib as a filesystem travels with the plan
+        // task too: the Planner uses it as the WANT preamble's LATEST and as
+        // the bootstrap "want:" source, and its content keys the plan job's
+        // cache (a new stdlib invalidates cached plans).
+        const stdlib = try planner.wantStdLibRoot(self.jc.allocator, io, self.jc.store.wo());
+
         const task = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), exec.want_exec.OP_PLAN),
             .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.PlanTask, io, self.jc.store.wo(), .{
                 .cfgfs = self.cfgfs,
                 .submods = try zigcelium.marshal([]const []const u8, io, self.jc.store.wo(), submods),
+                .stdlib = stdlib,
             }),
         };
         const planJob = try self.jc.spawn(task, self.jc.limits);

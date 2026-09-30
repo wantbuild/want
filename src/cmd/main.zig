@@ -4,6 +4,7 @@ const exec = @import("exec");
 const git = @import("git");
 const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
+const init_cmd = @import("init.zig");
 const run_cmd = @import("run.zig");
 const want = @import("want");
 const pipeline = @import("pipeline");
@@ -207,6 +208,17 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "config")) {
         try printConfig(io, state_path);
+        return;
+    }
+
+    if (std.mem.eql(u8, command, "init")) {
+        init_cmd.run(io, std.Io.Dir.cwd()) catch |err| switch (err) {
+            error.AlreadyAModule => {
+                std.log.err("init: a WANT file already exists; this directory is already a module", .{});
+                std.process.exit(1);
+            },
+            else => return err,
+        };
         return;
     }
 
@@ -744,6 +756,7 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
 
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
+    try stdout_writer.writeAll("  init    Initialize the current directory as a want module (writes WANT and .wantignore)\n");
     try stdout_writer.writeAll("  build   Import and build the current workspace (--no-tty disables the job tree)\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
@@ -821,7 +834,7 @@ test "build-git imports a revision's tree and builds it" {
     defer repo_tmp.cleanup();
 
     try runGit(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "init", "-q" });
-    try repo_tmp.dir.writeFile(io, .{ .sub_path = "WANT", .data = "{.vcs = \"git\"}\n" });
+    try repo_tmp.dir.writeFile(io, .{ .sub_path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n" });
     try repo_tmp.dir.writeFile(io, .{ .sub_path = "input.txt", .data = "hi from git\n" });
     try repo_tmp.dir.writeFile(io, .{ .sub_path = "hello.txt.want", .data = gitUnitSnippet });
     try runGit(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "add", "." });

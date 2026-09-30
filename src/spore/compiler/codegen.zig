@@ -933,6 +933,18 @@ const AnalysisStore = struct {
 /// compiles, then the program is validated by mycelium's checker against
 /// `ctx`. `diag_beg`/`diag_end` locate an internal-checker diagnostic.
 pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, body: ast_mod.Node, expected: ?myc.DynType, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32, top: bool) anyerror!myc.AnyProg {
+    // A bare body is a single expression: it is the program's result, checked
+    // against `expected`, with no statements or locals to decode.
+    if (body.tag != .Spore) {
+        var body_scope = Scope.init(gen.alloc, scope);
+        defer body_scope.deinit();
+        const code = compileAST(io, wo, gen, &body_scope, diags, body, expected) catch |e| {
+            try recordNodeErr(diags, gen, e, body);
+            return error.CompileFailed;
+        };
+        return finishBodyProgram(io, wo, gen, diags, code, false, ctx, diag_beg, diag_end);
+    }
+
     // The body's elements are decoded to Node values up front: compiling a
     // statement can expand a macro and reallocate the Builder's node array.
     var elems = try decodeBody(gen, body);

@@ -10,6 +10,8 @@ pub const Diagnostic = compiler.Diagnostic;
 pub const Diagnostics = compiler.Diagnostics;
 pub const File = compiler.File;
 pub const FileSlice = compiler.FileSlice;
+/// Binding is one compile-time name a script compile is seeded with.
+pub const Binding = compiler.Binding;
 
 const session = @import("session.zig");
 pub const Session = session.Session;

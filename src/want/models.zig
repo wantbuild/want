@@ -11,16 +11,38 @@ pub const WANT_EXT = ".want";
 pub const WANTS_EXT = ".wants";
 pub const SPORE_EXT = ".sp";
 
-/// ModuleConfig is the parsed form of a module's root WANT file.
+/// Dep is one module dependency: the name it registers its source under (e.g.
+/// "want" names the "want:" source) and the proc that produces the
+/// dependency's filesystem when applied to a build context. On the wire it is
+/// the plain product `(#Product String (#Proc build.Ctx build.FS))`, so a
+/// WANT writes each dep as the tuple `{name, proc}`.
+pub const Dep = struct {
+    name: []const u8,
+    build: DepWork,
+
+    /// deinit frees memory allocated while parsing the config.
+    pub fn deinit(self: Dep, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+    }
+};
+
+/// ModuleConfig is the parsed form of a module's root WANT file. Path
+/// filtering is configured separately by the root `.wantignore` file.
 pub const ModuleConfig = struct {
-    /// vcs is the version-control system the module is tracked with. It is
-    /// currently informational; path filtering is configured separately by the
-    /// root `.wantignore` file.
-    vcs: []const u8,
+    /// deps lists the module's dependencies, in declaration order. The planner
+    /// resolves each dep's proc and registers the resulting filesystem as a
+    /// spore source named "<name>:".
+    deps: []const Dep,
+
+    /// marshaller keeps Dep a plain Product on the wire (rather than an
+    /// annotated Distinct Struct), matching the spore tuple `{name, proc}`
+    /// users write in a WANT.
+    pub const marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{Dep} };
 
     /// deinit frees memory allocated while parsing the config.
     pub fn deinit(self: *ModuleConfig, alloc: std.mem.Allocator) void {
-        alloc.free(self.vcs);
+        for (self.deps) |d| d.deinit(alloc);
+        alloc.free(self.deps);
     }
 };
 
@@ -38,6 +60,15 @@ pub const BuildCtx = struct {
 /// in/out types must be mycelium value types, so Work uses this mapping even
 /// though callers construct and consume the plain BuildCtx struct.
 pub const MycBuildCtx = zigcelium.typeOfMarshal(BuildCtx);
+
+/// MycFS is wantfs.Segment mapped into its marshaled (mycelium) form: the
+/// type the spore stdlib names build.FS.
+pub const MycFS = zigcelium.typeOfMarshal(wantfs.Segment);
+
+/// DepWork is a dependency's build proc: `(#Proc build.Ctx build.FS)`. Unlike
+/// a target's Work (whose output is the permissive AnyValue), a dep's output
+/// is the FS itself, since the planner reads it back as a wantfs.Segment.
+pub const DepWork = myc.Proc(MycBuildCtx, MycFS);
 
 /// Work is something to compute: the proc called to produce a target's
 /// build (DESIGN Target.do: `Proc build.Ctx build.FS`). Its declared output

@@ -564,6 +564,30 @@ test "lambda return type constrains the body's expected type" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
+test "a bare-expression lambda body compiles and applies" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const v = try evalScript(&d.store, &d.diags, u8, ".f = \\(x: B8) B8 x\n(f 7)\n");
+    try std.testing.expectEqual(@as(u8, 7), v);
+}
+
+test "a bare-expression lambda body may call another proc" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const v = try evalScript(&d.store, &d.diags, u8, ".f = \\() B8 {42}\n.g = \\() B8 (f)\n(g)\n");
+    try std.testing.expectEqual(@as(u8, 42), v);
+}
+
+test "a bare-expression lambda body is checked against the return type" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags, ".f = \\() B8 \"nope\"\n") catch {};
+    try std.testing.expect(d.diags.count() > 0);
+}
+
 test "lambda return type rejects an out-of-range body" {
     var d = fresh();
     defer d.store.deinit();

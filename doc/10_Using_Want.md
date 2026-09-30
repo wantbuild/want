@@ -12,12 +12,14 @@ Want operates on Modules.  A Module is just a filesystem tree with a file named
 `WANT` at its root.  The `WANT` file holds module level configuration, and its
 presence is what tells Want that a directory is meant to be built.
 
-To start a new module, create an empty file named `WANT` at the root of your
-project and give it a `.vcs` field naming the version control system the module
-uses:
+To start a new module, run `want init` in your project's root.  It writes a
+`WANT` file with the default module config — the want standard library as a
+dependency — and a default `.wantignore`:
 
 ```spore
-.vcs = "git"
+.deps = [
+    {"want", \(_: Ctx) FS LATEST},
+]
 ```
 
 See [Module Files](./31_Module_Files.md) for what the `WANT` file can contain,

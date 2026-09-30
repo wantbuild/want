@@ -144,6 +144,16 @@ fn collectElements(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.Node
     return out.toOwnedSlice(alloc);
 }
 
+/// Binding is one compile-time name a caller seeds into a script's scope, as
+/// if it were imported from a module: a name and the mycelium value it
+/// resolves to. A type alias is an AnyValue whose dynamic type is an AnyType
+/// (the same shape a `(T ...)` definition produces), so `resolveTypeSym`
+/// unwraps it back into a type.
+pub const Binding = struct {
+    name: []const u8,
+    value: myc.AnyValue,
+};
+
 pub const Compiler = struct {
     const Self = @This();
     allocator: std.mem.Allocator,
@@ -153,6 +163,10 @@ pub const Compiler = struct {
     /// The map (and its backing storage) is owned by the caller and must
     /// outlive the Compiler.
     imports: ImportMap,
+    /// bindings are compile-time names seeded into every script scope before
+    /// its passes run. They are borrowed from the caller, which owns them for
+    /// the compile's duration; module compiles ignore them.
+    bindings: []const Binding = &.{},
     /// ro is the current compilation's read side of the store; Gen uses it
     /// to size craft exemplars. Set at the start of compile/compileSnippet.
     ro: stores.RO = undefined,
@@ -770,6 +784,9 @@ pub const Compiler = struct {
 
         var scope = FileScope.init(self.allocator);
         defer scope.deinit();
+        // The caller's bindings are visible to the whole script, exactly like
+        // symbols dumped from an imported module.
+        for (self.bindings) |b| try scope.put(b.name, b.value);
 
         // Directive-only collect and compile passes: defs and import bindings
         // are lowered into the values index and file scope, exactly like a

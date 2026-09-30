@@ -519,7 +519,12 @@ fn parseLambda(c: *Ctx, index: *usize) ParseError!ast.Node {
     const out_type = try parseValue(c, index);
 
     skipWhitespace(c.buf, index);
-    const body = try parseSpore(c, index);
+    // A `{`-delimited body is a Spore block; any other value is a bare
+    // single-expression body, e.g. `\(x: B8) B8 x`.
+    const body = if (index.* < c.buf.len and c.buf[index.*] == '{')
+        try parseSpore(c, index)
+    else
+        try parseValue(c, index);
 
     const beg = c.nodes.items.len;
     try c.append(input);

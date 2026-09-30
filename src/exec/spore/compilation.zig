@@ -96,6 +96,7 @@ pub const JobCompilation = struct {
         file: spore.File,
         expected: myc.AnyType,
         imports: spore.Compilation.ImportTable,
+        bindings: []const spore.Binding,
         diags: *spore.Diagnostics,
     ) anyerror!myc.AnyValue {
         const self: *JobCompilation = @ptrCast(@alignCast(data));
@@ -105,10 +106,16 @@ pub const JobCompilation = struct {
         try expected.sync(io, alloc, ro, jc.store.wo());
         const task_imports = try toCompileImports(io, alloc, ro, jc.store.wo(), imports);
         defer alloc.free(task_imports);
+        // The bindings travel with the task, so its cache key covers them:
+        // each value (e.g. the stdlib FS a prelude binds) is synced into the
+        // job store and referenced by content.
+        const task_bindings = try toCompileBindings(io, alloc, ro, jc.store.wo(), bindings);
+        defer alloc.free(task_bindings);
         const ct = exec_spore.CompileScriptTask{
             .script = file.contents,
             .expected = expected,
             .imports = task_imports,
+            .bindings = task_bindings,
         };
         const av = try runCompileRaw(jc, io, alloc, exec_spore.OP_COMPILE_SCRIPT, exec_spore.CompileScriptTask, ct, diags);
         // Reconstruct the compiled Lazy in the caller's store. The job
@@ -169,6 +176,25 @@ fn toCompileImports(
     for (imports.entries, 0..) |e, i| {
         try exec_root.task_marshaller.sync(spore.Module, io, alloc, ro, dst, e.module);
         out[i] = .{ .raw_path = e.raw_path, .module = e.module };
+    }
+    return out;
+}
+
+// toCompileBindings converts a script compile's bindings into the wire form,
+// syncing each value from the Session's store (`ro`) into the job store
+// (`dst`) so the compile job can read it. The names are borrowed.
+fn toCompileBindings(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    ro: stores.RO,
+    dst: stores.WO,
+    bindings: []const spore.Binding,
+) ![]exec_spore.CompileBinding {
+    const out = try alloc.alloc(exec_spore.CompileBinding, bindings.len);
+    errdefer alloc.free(out);
+    for (bindings, 0..) |b, i| {
+        try b.value.sync(io, alloc, ro, dst);
+        out[i] = .{ .name = b.name, .value = b.value };
     }
     return out;
 }

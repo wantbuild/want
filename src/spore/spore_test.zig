@@ -3,6 +3,7 @@ const stores = @import("stores");
 const wantfs = @import("wantfs");
 const spore = @import("root.zig");
 const myc = @import("mycelium");
+const zmyc = @import("zigcelium");
 
 test "session builds a simple multi-file module" {
     // The Session owns the loaded source FileSlices, so an arena is used to
@@ -333,6 +334,34 @@ test "session evalScript resolves stdlib imports" {
 
     const v = try session.evalScript(u8, std.testing.io, allocator, "bits = (#import \"core:bits\")\n.f = \\() bits.B8 {9}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 9), v);
+}
+
+test "session prelude bindings resolve in value and type positions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    // A caller seeds a value binding (a plain AnyValue) and a type binding
+    // (an AnyValue whose dynamic type is an AnyType), the two shapes the want
+    // module's WANT preamble uses.
+    const answer = try zmyc.makeAnyValue(u8, io, store.wo(), @as(u8, 41));
+    const byte_at = try zmyc.deriveAnyType(u8, io, store.wo());
+    const byte_av = try zmyc.makeAnyValue(myc.AnyType, io, store.wo(), byte_at);
+    const prelude = [_]spore.Binding{
+        .{ .name = "ANSWER", .value = answer },
+        .{ .name = "Byte", .value = byte_av },
+    };
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw(), .prelude = &prelude });
+    defer session.deinit();
+
+    // The script names the type binding in a parameter annotation and the
+    // value binding as the proc's argument.
+    const v = try session.evalScript(u8, io, allocator, ".f = \\(x: Byte) Byte x\n(f ANSWER)\n");
+    try std.testing.expectEqual(@as(u8, 41), v);
 }
 
 test "session evalScript unmarshals a trailing list literal" {

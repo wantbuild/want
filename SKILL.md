@@ -23,6 +23,7 @@ Lisp-like language that compiles to Mycelium values.
 
 | Command | Purpose |
 | --- | --- |
+| `want init` | Initialize the current directory as a module: write the default `WANT` (and a default `.wantignore` when absent). |
 | `want build` | Load the module in the current directory, plan, and build all targets. On a tty, renders the live job tree (`--no-tty` disables). |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
@@ -85,13 +86,30 @@ built. `want build` reports "not a module" without one.
 
 ### `WANT` (module config)
 
-A Spore body that evaluates to a module config — a struct of exports. Only
-`vcs` is currently read (informational):
+A Spore body that evaluates to a module config — a struct of exports. The one
+field is `deps`, the module's dependency list; each dep is a tuple of a name
+and a proc that produces the dependency's filesystem from a build context
+(`(#Product String (#Proc build.Ctx build.FS))`):
 
 ```spore
 // WANT
-.vcs = "git"
+.deps = [
+    {"want", \(_: Ctx) FS LATEST},
+]
 ```
+
+The `WANT` file is compiled with a preamble that binds `Ctx`
+(`build.Ctx`), `FS` (`build.FS`, a `wantfs.Segment`) and `LATEST` (the
+compiled-in want standard library as an FS), so a dep can produce the stdlib
+without importing anything. `want init` writes exactly this default config
+(plus a `.wantignore`).
+
+Each dep is resolved at plan time — its proc runs with a build context and
+its returned filesystem is registered as a Spore source under `<name>:`.
+Planning files then import its packages as `<name>:pkg`. The default `want`
+dep is what makes `#import "want:build"` (and the rest of the standard
+library) resolve; a module that declares no `want` dep has no want stdlib.
+The **spore** stdlib (`core:`) is always implicit.
 
 Path filtering for the module's file scan is configured separately by the
 root `.wantignore` file (one gitignore-style pattern per line; `#` comments).
@@ -239,7 +257,8 @@ paths = (#import "want:build/paths")
 
 When `want build` runs (DESIGN.md has the full architecture):
 
-1. The `WANT` file is parsed into a module config.
+1. The `WANT` file is parsed into a module config; each dep's proc is run and
+   its filesystem becomes a Spore source (`want:` and friends).
 2. The tree is filtered to `.want`/`.wants` files.
 3. Every planning file is evaluated to a target; the targets form a **Plan**.
 4. The plan is **validated**:

@@ -42,14 +42,15 @@ pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, x
 /// .want/.wants files relevant for planning, plus the .sp package sources
 /// their imports resolve against. `submods` names the roots of this module's
 /// submodules, relative to its root: the Planner rejects targets that write
-/// into one, since a submodule's subtree belongs to its own build. Both key
-/// this op's task cache, so an edit to a file the plan cannot reach leaves a
-/// cached plan intact. The Planner supplies its own stdlib sources (the
-/// embedded want stdlib under "want:", and the spore stdlib appended under
-/// "core:"), so nothing else is carried on the wire.
+/// into one, since a submodule's subtree belongs to its own build. `stdlib` is
+/// the compiled-in want stdlib as a filesystem: the WANT preamble's LATEST
+/// and the bootstrap "want:" source, so its content keys this op's cache
+/// along with the module's own tree. The spore stdlib is appended by the
+/// session automatically under "core:".
 pub const PlanTask = struct {
     cfgfs: wantfs.Segment,
     submods: myc.List(myc.String),
+    stdlib: wantfs.Segment,
 };
 
 /// PickTask selects a path within a wantfs filesystem and re-roots it: the
@@ -218,7 +219,7 @@ pub const Executor = struct {
         defer state.deinit();
         const salloc = state.allocator();
         const submods = try zigcelium.unmarshal([]const []const u8, salloc, jc.io, jc.store.ro(), task.submods);
-        var planner = try want.Planner.init(jc.*, salloc, task.cfgfs, submods);
+        var planner = try want.Planner.init(jc.*, salloc, task.cfgfs, submods, task.stdlib);
         defer planner.deinit();
         const plan = planner.run() catch |err| {
             // A failure that reported diagnostics is surfaced as the job's

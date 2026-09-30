@@ -340,6 +340,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
     const task = want_exec.PlanTask{
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+        .stdlib = try want.STDLIB_WANTFS(alloc, std.testing.io, wo),
     };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -401,7 +402,7 @@ test "want.plan parses a target per planning file" {
     // stdlib tree is empty: the snippets only import the spore stdlib (ns).
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
-    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644, planningSnippet);
     try w.putFile(std.testing.io, "lib/gen.wants", 0o100644, multiSnippet);
     const cfgfs = try w.flush(std.testing.io);
@@ -467,7 +468,12 @@ test "want.plan parses a target's needs specs" {
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
-    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
+    try w.putFile(std.testing.io, "WANT", 0o100644,
+        \\.deps = [
+        \\    {"want", \(_: Ctx) FS LATEST},
+        \\]
+        \\
+    );
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\paths = (#import "want:build/paths")
         \\ns = (#import "core:ns")
@@ -510,7 +516,7 @@ test "want.plan derives a .wants file's targets" {
     // suffix spec cases.
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
-    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "proto/api.wants", 0o100644,
         \\paths = (#import "proto/paths")
         \\ns = (#import "core:ns")
@@ -573,7 +579,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
-    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\ns = (#import "core:ns")
         \\.input = [{.unit = "./input.txt"} {.prefix = "src/"}]
@@ -611,6 +617,7 @@ test "want.plan rejects an absolute input path" {
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\ns = (#import "core:ns")
         \\.input = [{.unit = "/etc/passwd"}]
@@ -625,6 +632,7 @@ test "want.plan rejects an absolute input path" {
     const task = want_exec.PlanTask{
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+        .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -667,6 +675,7 @@ test "want.plan rejects a .. input path" {
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\ns = (#import "core:ns")
         \\.input = [{.unit = "../secret.txt"}]
@@ -681,6 +690,7 @@ test "want.plan rejects a .. input path" {
     const task = want_exec.PlanTask{
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+        .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -721,6 +731,7 @@ test "want.plan reports a planning file's compile diagnostics" {
     // A body whose do export does not compile.
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     try w.putFile(std.testing.io, "build/app.want", 0o100644,
         \\.input = []
         \\.do = missing
@@ -734,6 +745,7 @@ test "want.plan reports a planning file's compile diagnostics" {
     const task = want_exec.PlanTask{
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
+        .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
     const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -1031,7 +1043,7 @@ test "want.plan rejects unsorted submodule paths" {
 
     var w = wantfs.Writer.init(std.testing.allocator, wo);
     defer w.deinit();
-    try w.putFile(std.testing.io, "WANT", 0o100644, "{.vcs = \"git\"}\n");
+    try w.putFile(std.testing.io, "WANT", 0o100644, "{.deps = []}\n");
     const cfgfs = try w.flush(std.testing.io);
 
     // Targets index the submodule list, so the Planner refuses to plan
@@ -1039,6 +1051,7 @@ test "want.plan rejects unsorted submodule paths" {
     const task = want_exec.PlanTask{
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{ "b", "a" }),
+        .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
     const stask = sys.Task{
         .op_name = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN),

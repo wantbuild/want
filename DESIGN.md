@@ -71,6 +71,26 @@ A Want Module is a tree of files with a file named `WANT` as a child in the root
 Not all trees containing `WANT` files are valid Want modules, but they are considered Want modules nontheless.
 Want will refuse to build a tree that is not a module.
 
+The root `WANT` file is the module's configuration: a Spore body that
+evaluates to a module config. Its one field is `deps`, the module's
+dependencies; each dep is a tuple of a name and a proc
+(`(#Product String (#Proc build.Ctx build.FS))`) that produces the
+dependency's filesystem from the build context:
+
+```spore
+.deps = [
+    {"want", \(_: Ctx) FS LATEST},
+]
+```
+
+The `WANT` file is compiled with a preamble binding `Ctx` (the build context
+type, `build.Ctx`), `FS` (the filesystem type, `build.FS`), and `LATEST` (the
+compiled-in want standard library as a filesystem). Each dep's proc is run at
+plan time and its result is registered as a Spore source under `<name>:`, so
+planning files import its packages as `<name>:pkg`. The spore standard
+library (`core:`) is always implicit; the want standard library (`want:`)
+comes from the default `want` dep above. `want init` writes that default.
+
 ## Build
 Everything up until now is just to setup deterministic computation, structured concurrency, and caching.
 

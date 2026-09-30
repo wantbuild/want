@@ -93,6 +93,10 @@ test "parser table" {
         .{ .source = "[]", .expected = .{ .tag = .Array } },
         .{ .source = "\\(a: B32, b: B32) B32 {(bits.addB32 a b)}", .expected = .{ .tag = .Lambda } },
         .{ .source = "\\() Unit {}", .expected = .{ .tag = .Lambda } },
+        // A lambda body may be a bare single expression instead of a {}-block.
+        .{ .source = "\\(x: B8) B8 x", .expected = .{ .tag = .Lambda } },
+        .{ .source = "\\(_: Ctx) FS LATEST", .expected = .{ .tag = .Lambda } },
+        .{ .source = "{\"want\", \\(_: Ctx) FS LATEST}", .expected = .{ .tag = .Tuple } },
         .{ .source = "@0000000000000000000000000000000000000000000000000000000000000000", .expected = .{ .tag = .CID } },
         .{ .source = "42", .expected = .{ .tag = .Number } },
         .{ .source = "alpha.beta", .expected = .{ .tag = .DotPair } },
