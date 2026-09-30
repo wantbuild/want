@@ -200,7 +200,7 @@ test "JobCompilation compiles a module and a script through jobs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

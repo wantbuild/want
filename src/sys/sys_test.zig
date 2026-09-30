@@ -53,15 +53,15 @@ fn testExec(userdata: *anyopaque, ctx: *Ctx, task: Task) anyerror!Result {
 
 /// initSystem builds a System for the sys module's tests, backed by
 /// test_executor.
-fn initSystem(alloc: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir) !System {
-    return System.initTest(alloc, io, state_dir, test_executor);
+fn initSystem(state_dir: std.Io.Dir) !System {
+    return System.initTest(state_dir, test_executor);
 }
 
 test "system spawns mvm.identity task and awaits result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(std.testing.allocator, std.testing.io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     var mem = stores.Mem.init(std.testing.allocator);
@@ -114,13 +114,11 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
 }
 
 test "a successful job with a running child fails ChildrenStillRunning" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(alloc, io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -142,13 +140,11 @@ test "a successful job with a running child fails ChildrenStillRunning" {
 }
 
 test "an unstarted job reports spawned" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(alloc, io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -169,13 +165,12 @@ test "an unstarted job reports spawned" {
 }
 
 test "a job reports queued until a worker pops it" {
-    const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(alloc, io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -223,13 +218,11 @@ fn enqueueWithoutWaking(system: *System, job: *job_mod.Job) void {
 }
 
 test "awaitAny runs queued work on the waiting thread" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(alloc, io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -259,13 +252,11 @@ test "awaitAny runs queued work on the waiting thread" {
 }
 
 test "awaitAny returns an already-done watched job" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(alloc, io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     const started = try startParentJob(&system, "mvm.identity");
@@ -297,13 +288,11 @@ test "awaitAny returns an already-done watched job" {
 }
 
 test "a failed job keeps its error and cancels its children" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(alloc, io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     // An op with no executor route: the task fails with an application error.
@@ -325,13 +314,12 @@ test "a failed job keeps its error and cancels its children" {
 }
 
 test "job is cancelled after exceeding max_duration" {
-    const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try initSystem(alloc, io, tmp.dir);
+    var system = try initSystem(tmp.dir);
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -351,4 +339,87 @@ test "job is cancelled after exceeding max_duration" {
     // The ceiling elapses and the job is cancelled automatically; its result
     // is error.Canceled, not a completed task.
     try std.testing.expectError(error.Canceled, job.await());
+}
+
+test "add_port interns a secret capability value" {
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    var secret_buf = [_]u8{ 'h', 'u', 'n', 't', 'e', 'r', '2' };
+    const token = try system.add_port(.{ .secret = &secret_buf });
+
+    // A secret is an ordinary capability token: non-zero and resolvable.
+    try std.testing.expect(token.token != 0);
+
+    // The system keeps its own interned copy, so overwriting the caller's
+    // buffer afterwards does not change what the token resolves to.
+    @memset(&secret_buf, 0);
+    const got = system.get_port(token) orelse return error.UnknownPort;
+    const secret = switch (got) {
+        .secret => |s| s,
+        else => return error.NotSecret,
+    };
+    try std.testing.expectEqualStrings("hunter2", secret);
+}
+
+test "drop_port frees the bytes the port owns" {
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const secret_token = try system.add_port(.{ .secret = "hunter2" });
+    const path_token = try system.add_port(.{ .host_rw = "/tmp/drop-port-test" });
+    try std.testing.expect(system.get_port(secret_token) != null);
+    try std.testing.expect(system.get_port(path_token) != null);
+
+    // Dropping removes each port and frees its duped bytes. The testing
+    // allocator fails the test if either allocation leaks.
+    system.drop_port(secret_token);
+    system.drop_port(path_token);
+    try std.testing.expect(system.get_port(secret_token) == null);
+    try std.testing.expect(system.get_port(path_token) == null);
+}
+
+test "add_port interns a secrets map" {
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    var secrets = std.StringHashMap([]const u8).init(alloc);
+    defer secrets.deinit();
+    try secrets.put("user", "brendon");
+    try secrets.put("token", "hunter2");
+
+    const token = try system.add_port(.{ .secrets = secrets });
+
+    // The system keeps its own copy: adding to the caller's map afterwards
+    // does not change what the token resolves to.
+    try secrets.put("extra", "nope");
+
+    const got = system.get_port(token) orelse return error.UnknownPort;
+    switch (got) {
+        .secrets => |m| {
+            try std.testing.expectEqual(@as(usize, 2), m.count());
+            try std.testing.expectEqualStrings("brendon", m.get("user").?);
+            try std.testing.expectEqualStrings("hunter2", m.get("token").?);
+            try std.testing.expect(m.get("extra") == null);
+        },
+        else => return error.NotSecrets,
+    }
+
+    // Dropping frees every interned key and value; the testing allocator
+    // reports a leak if any of them is missed.
+    system.drop_port(token);
+    try std.testing.expect(system.get_port(token) == null);
 }

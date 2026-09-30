@@ -22,10 +22,10 @@ pub fn main(init: std.process.Init) !void {
     var runtime_dir = try std.Io.Dir.openDirAbsolute(io, runtime_path, .{ .iterate = true });
     defer runtime_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, runtime_dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.init(alloc, io, runtime_dir, try exec.Executor.create(io, alloc), .{});
     defer system.deinit();
 
-    const repo = git.Repo.init(dir, io) catch |err| {
+    const repo = git.Repo.open(dir, io) catch |err| {
         if (err == error.NotAGitRepository) {
             var stderr_buffer: [4096]u8 = undefined;
             var stderr_file_writer: std.Io.File.Writer = .init(.stderr(), io, &stderr_buffer);

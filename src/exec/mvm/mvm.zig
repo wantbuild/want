@@ -365,11 +365,11 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
                 },
             };
         },
-        .stdout => |f| writeOutput(io, f, jc, store, value),
-        .stderr => |f| writeOutput(io, f, jc, store, value),
-        .stdin => |in_file| blk: {
+        .stdout => |w| writeOutput(io, w, jc, store, value),
+        .stderr => |w| writeOutput(io, w, jc, store, value),
+        .stdin => |r| blk: {
             var buf: [4096]u8 = undefined;
-            const n = in_file.readStreaming(io, &.{&buf}) catch 0;
+            const n = r.readSliceShort(&buf) catch 0;
             break :blk try zigcelium.makeAnyValue([]const u8, io, store.wo(), buf[0..n]);
         },
         else => error.UnsupportedPort,
@@ -377,8 +377,9 @@ fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, 
 }
 
 /// writeOutput decodes `value` (a marshalled String/List[Byte]) and writes its
-/// bytes to `dst`, returning a marshalled Unit.
-fn writeOutput(io: std.Io, dst: std.Io.File, jc: *sys.Ctx, store: stores.RW, value: myc.AnyValue) anyerror!myc.AnyValue {
+/// bytes to `dst`, returning a marshalled Unit. The writer may buffer, so the
+/// bytes are flushed through to the underlying file before returning.
+fn writeOutput(io: std.Io, dst: *std.Io.Writer, jc: *sys.Ctx, store: stores.RW, value: myc.AnyValue) anyerror!myc.AnyValue {
     if (value._type.type2.code != myc.TypeCode.LIST) return error.TypeMismatch;
     // The String cell itself was posted into the VM's store, but its byte blob
     // lives in the shared system store; Ctx.get falls back to it (and to
@@ -387,7 +388,8 @@ fn writeOutput(io: std.Io, dst: std.Io.File, jc: *sys.Ctx, store: stores.RW, val
     var buf: [4096]u8 = undefined;
     const n = try jc.get(str.ref.cid, &buf);
     if (n != str.len) return error.InvalidLoadSize;
-    try dst.writeStreamingAll(io, buf[0..n]);
+    try dst.writeAll(buf[0..n]);
+    try dst.flush();
     return try zigcelium.makeAnyValue(void, io, store.wo(), {});
 }
 
@@ -450,7 +452,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -545,19 +547,28 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     var err_file = try tmp.dir.createFile(std.testing.io, "err.txt", .{ .truncate = true });
     defer err_file.close(std.testing.io);
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
+    // The stdio ports borrow the file interfaces created here; the test frame
+    // owns both, so they stay alive (and unmoved) for the whole test.
+    var stdin_buf: [4096]u8 = undefined;
+    var stdin_reader = std.Io.File.Reader.init(in_file, io, &stdin_buf);
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout_writer = std.Io.File.Writer.init(out_file, io, &stdout_buf);
+    var stderr_buf: [4096]u8 = undefined;
+    var stderr_writer = std.Io.File.Writer.init(err_file, io, &stderr_buf);
+
     // Intern the stdio ports with temp files instead of the process's fds
     // 0/1/2, so the wiring is exercised without touching the host terminal
     // (fd 1/2 in a test would corrupt the runner protocol).
-    const stdin_port = try system.add_port(.{ .stdin = in_file });
-    const stdout_port = try system.add_port(.{ .stdout = out_file });
-    const stderr_port = try system.add_port(.{ .stderr = err_file });
+    const stdin_port = try system.add_port(.{ .stdin = &stdin_reader.interface });
+    const stdout_port = try system.add_port(.{ .stdout = &stdout_writer.interface });
+    const stderr_port = try system.add_port(.{ .stderr = &stderr_writer.interface });
 
     // Program data = Product[stdin, stdout, stderr, out, err, req]; body =
     // ask(stdout, out), ask(stderr, err), ask(stdin, req), and the program

@@ -18,15 +18,26 @@ pub const Source = struct {
     segment: wantfs.Segment,
 };
 
+/// Stdio is the host stdio behind the run context's stdin/stdout/stderr ports.
+/// The ports carry borrowed interface pointers, so the caller owns the
+/// File.Reader/File.Writer values and must keep them alive and unmoved for as
+/// long as the context's ports are used (the run).
+pub const Stdio = struct {
+    stdin: *std.Io.Reader,
+    stdout: *std.Io.Writer,
+    stderr: *std.Io.Writer,
+};
+
 /// assembleCtx builds the context namespace `run` hands to a spore program's
 /// `main`: the well-known keys (`sys`, `stdin`, `stdout`, `stderr`, `cwd`)
-/// mapped to their interned ports. `cwd` is a host_rw port for the current
-/// working directory, so scripts can bind-mount it into containers. When
-/// `net` is set, a `net/<ifname>` entry is added whose `net` port carries
-/// that backend, so scripts can hand networking to a specific container task.
-/// The spore side marshals the same shape (`ns.NS` is
+/// mapped to their interned ports. `stdio` supplies the host streams the
+/// stdio ports resolve to; the caller keeps them alive for the run. `cwd` is a
+/// host_rw port for the current working directory, so scripts can bind-mount
+/// it into containers. When `net` is set, a `net/<ifname>` entry is added
+/// whose `net` port carries that backend, so scripts can hand networking to a
+/// specific container task. The spore side marshals the same shape (`ns.NS` is
 /// `List (Product String AnyValue)`).
-pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) !myccanon.NS {
+pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec, stdio: Stdio) !myccanon.NS {
     // The cwd port binds the current working directory by its absolute host
     // path, so containers can bind-mount it (the shim resolves host_ro/host_rw
     // mounts against the host filesystem before entering the container).
@@ -36,9 +47,9 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) 
     const cwd_len = try std.Io.Dir.realPath(cwd_dir, io, &cwd_buf);
     const known = [_]struct { key: []const u8, port: sys.Capability }{
         .{ .key = "sys", .port = .sys },
-        .{ .key = "stdin", .port = .{ .stdin = std.Io.File.stdin() } },
-        .{ .key = "stdout", .port = .{ .stdout = std.Io.File.stdout() } },
-        .{ .key = "stderr", .port = .{ .stderr = std.Io.File.stderr() } },
+        .{ .key = "stdin", .port = .{ .stdin = stdio.stdin } },
+        .{ .key = "stdout", .port = .{ .stdout = stdio.stdout } },
+        .{ .key = "stderr", .port = .{ .stderr = stdio.stderr } },
         .{ .key = "cwd", .port = .{ .host_rw = cwd_buf[0..cwd_len] } },
         // /dev/null so containers whose payloads spawn children with
         // ignore-stdio (e.g. zig's linker driver) can bind it at /dev/null.
@@ -65,7 +76,7 @@ pub fn assembleCtx(io: std.Io, bsys: *sys.System, wo: stores.WO, net: ?NetSpec) 
         const key = try std.fmt.bufPrint(&key_buf, "net/{s}", .{spec.name});
         entries[n] = .{
             .key = try myc.String.init(io, wo, key),
-            .value = try marshalNetBackend(bsys, io, wo, spec),
+            .value = try marshalNetBackend(bsys, io, wo, spec, stdio),
         };
         n += 1;
     }
@@ -85,15 +96,16 @@ pub const NetSpec = struct {
 
 /// marshalNetBackend turns a CLI net choice into the annotated backend value
 /// bound at `net/<name>` in the context. `internet` and `stdout` each intern a
-/// capability port (`.internet` and `.stdout` respectively); `private` and
-/// `loopback` need none.
-fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec) !myc.AnyValue {
+/// capability port (`.internet` and `.stdout` respectively; the log backend
+/// writes through the context's stdout stream); `private` and `loopback` need
+/// none.
+fn marshalNetBackend(bsys: *sys.System, io: std.Io, wo: stores.WO, spec: NetSpec, stdio: Stdio) !myc.AnyValue {
     const Backend = exec.linux.CSpawnTask.NetBackend;
     const backend: Backend = switch (spec.backend) {
         .internet => .{ .internet = try bsys.add_port(.{ .internet = {} }) },
         .private => .private,
         .loopback => .loopback,
-        .stdout => .{ .log = try bsys.add_port(.{ .stdout = std.Io.File.stdout() }) },
+        .stdout => .{ .log = try bsys.add_port(.{ .stdout = stdio.stdout }) },
     };
     return try exec.task_marshaller.makeAnyValue(Backend, io, wo, backend);
 }
@@ -112,6 +124,21 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
     const ro = source.ro;
     const wo = bsys.fsstore.rw().wo();
 
+    // The context's stdio ports borrow these interfaces, so they must stay
+    // alive (and unmoved) for the whole run. Reads and writes go through them,
+    // keeping the port semantics independent of the host fd numbers.
+    var ctx_stdin_buf: [4096]u8 = undefined;
+    var ctx_stdin = std.Io.File.Reader.init(.stdin(), io, &ctx_stdin_buf);
+    var ctx_stdout_buf: [4096]u8 = undefined;
+    var ctx_stdout = std.Io.File.Writer.init(.stdout(), io, &ctx_stdout_buf);
+    var ctx_stderr_buf: [4096]u8 = undefined;
+    var ctx_stderr = std.Io.File.Writer.init(.stderr(), io, &ctx_stderr_buf);
+    const stdio = Stdio{
+        .stdin = &ctx_stdin.interface,
+        .stdout = &ctx_stdout.interface,
+        .stderr = &ctx_stderr.interface,
+    };
+
     const stdlib_seg = try want.STDLIB_WANTFS(allocator, io, wo);
     const task = spore_exec.RunTask{
         .srcs = &.{
@@ -119,11 +146,16 @@ pub fn run(io: std.Io, bsys: *sys.System, source: Source, path: []const u8, net:
             .{ .prefix = "want:", .root = stdlib_seg },
         },
         .path = path,
-        .ns = try assembleCtx(io, bsys, wo, net),
+        .ns = try assembleCtx(io, bsys, wo, net, stdio),
     };
     const spawned = try spore_exec.spawnRun(io, bsys, ro, wo, task);
     const job = spawned[1];
     const result = try job.await();
+
+    // The program's writes went through the buffered context writers; flush
+    // them so they land before the result line below.
+    ctx_stdout.interface.flush() catch {};
+    ctx_stderr.interface.flush() catch {};
 
     // Printing the returned value is a CLI concern; the ops never write to the
     // shared stdout. The value's blobs live in the system store.

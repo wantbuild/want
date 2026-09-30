@@ -11,6 +11,7 @@ pub const wasm = @import("wasm/wasm.zig");
 pub const mvm = @import("mvm/mvm.zig");
 pub const download = @import("download/download.zig");
 pub const spore = @import("spore/spore.zig");
+pub const upload = @import("upload/root.zig");
 pub const SporeCompilation = @import("spore/compilation.zig").JobCompilation;
 pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
@@ -60,8 +61,9 @@ const Wasm = wasm;
 const Mvm = mvm;
 const Download = download;
 const Spore = spore;
+const Upload = upload;
 
-const ExecutorKind = enum { linux, wasm, mvm, download, spore, want };
+const ExecutorKind = enum { linux, wasm, mvm, download, spore, want, upload };
 
 const sub_executors = .{
     .{ .kind = .linux, .Exec = Linux.Executor },
@@ -70,6 +72,7 @@ const sub_executors = .{
     .{ .kind = .download, .Exec = Download.Executor },
     .{ .kind = .spore, .Exec = Spore.Executor },
     .{ .kind = .want, .Exec = want_exec.Executor },
+    .{ .kind = .upload, .Exec = Upload.Executor },
 };
 
 const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
@@ -230,6 +233,7 @@ pub const Executor = struct {
     download: Download.Executor = undefined,
     spore: Spore.Executor = undefined,
     want: want_exec.Executor = undefined,
+    upload: Upload.Executor = undefined,
 
     // cache is a handle to the persistent task cache opened by the System.
     // It is optional (null when no cache is configured). Ops matched by
@@ -302,6 +306,8 @@ pub const Executor = struct {
         errdefer self.spore.state_dir.close(io);
         self.want = want_exec.Executor.init(try subStateDir(io, state_dir, "want"));
         errdefer self.want.state_dir.close(io);
+        self.upload = Upload.Executor.init(try subStateDir(io, state_dir, "upload"), &self.linux);
+        errdefer self.upload.state_dir.close(io);
         self.flight = SingleFlight.init(alloc, io);
         self.initialized = true;
     }
@@ -321,6 +327,7 @@ pub const Executor = struct {
         self.download.state_dir.close(self.io);
         self.spore.state_dir.close(self.io);
         self.want.state_dir.close(self.io);
+        self.upload.state_dir.close(self.io);
         self.state_dir.close(self.io);
     }
 
@@ -378,6 +385,7 @@ pub const Executor = struct {
                 .download => self.download.exec(jc, task),
                 .spore => self.spore.exec(jc, task),
                 .want => self.want.exec(jc, task),
+                .upload => self.upload.exec(jc, task),
             };
             const handled = catchSystemError(jc, result);
 
@@ -458,6 +466,7 @@ test {
     _ = @import("spore/spore.zig");
     _ = @import("spore/compilation.zig");
     _ = @import("want/want.zig");
+    _ = @import("upload/root.zig");
     _ = @import("cache.zig");
     _ = @import("singleflight.zig");
 }
@@ -466,7 +475,7 @@ test "executor returns a pre-seeded cached download result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(std.testing.allocator, std.testing.io, tmp.dir, try Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

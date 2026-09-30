@@ -263,9 +263,9 @@ pub fn build(b: *std.Build) void {
     });
 
     // `exec` is the executor module (src/exec/root.zig): the job executors
-    // System drives (linux, wasm, mvm, download, spore, want) plus the shared
-    // task marshaller and single-flight/cache helpers. It imports `sys` for
-    // System/Ctx and `want` for the want executor's Build state; `want`
+    // System drives (linux, wasm, mvm, download, spore, want, upload) plus the
+    // shared task marshaller and single-flight/cache helpers. It imports `sys`
+    // for System/Ctx and `want` for the want executor's Build state; `want`
     // imports it back for the task marshaller, so the two modules form a
     // cycle, which Zig's lazy analysis handles.
     const exec_mod = b.addModule("exec", .{
@@ -327,6 +327,9 @@ pub fn build(b: *std.Build) void {
     wantfs_mod.addImport("git", git_mod);
     // `sys` builds a git.Repo for System.gitImporter; wire it after the fact too.
     sys_mod.addImport("git", git_mod);
+    // The upload executor (src/exec/upload/root.zig) uses the git module; wire
+    // it after the fact since git is declared below the exec module.
+    exec_mod.addImport("git", git_mod);
 
     // `ui` is the interactive UI library. It depends on `sys`, `want`,
     // `pipeline`, `git`, and raylib. It must not be referenced by `cmd`, so the
@@ -555,6 +558,9 @@ pub fn build(b: *std.Build) void {
     const stores_tests = b.addTest(.{
         .root_module = stores_mod,
     });
+    const git_tests = b.addTest(.{
+        .root_module = git_mod,
+    });
     const mycelium_tests = b.addTest(.{
         .root_module = mycelium_mod,
     });
@@ -627,6 +633,7 @@ pub fn build(b: *std.Build) void {
         .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
+        .{ .step = "exec-upload", .desc = "Build and test the upload executor", .filters = &.{"upload."} },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);
@@ -725,6 +732,9 @@ pub fn build(b: *std.Build) void {
     const stores_step = b.step("stores", "Build and test the stores module");
     stores_step.dependOn(&b.addRunArtifact(stores_tests).step);
 
+    const git_step = b.step("git", "Build and test the git module");
+    git_step.dependOn(&b.addRunArtifact(git_tests).step);
+
     const mycelium_step = b.step("mycelium", "Build and test the mycelium module");
     mycelium_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
 
@@ -780,6 +790,7 @@ pub fn build(b: *std.Build) void {
     // UI. Use `zig build` or `build-git` to validate the executables.
     const test_step = b.step("test", "Run all tests");
     test_step.dependOn(stores_step);
+    test_step.dependOn(git_step);
     test_step.dependOn(mycelium_step);
     test_step.dependOn(mvm_step);
     test_step.dependOn(spore_step);

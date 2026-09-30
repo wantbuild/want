@@ -40,6 +40,13 @@ pub const Executor = struct {
     exec: *const fn (userdata: *anyopaque, ctx: *Ctx, task: Task) anyerror!jobm.Result,
 };
 
+/// Config tunes a System's behavior.
+pub const Config = struct {
+    /// db_sync forces each LMDB commit to be fsynced to disk. initTest turns
+    /// it off: test caches need not survive a crash.
+    db_sync: bool = true,
+};
+
 // System manages all the jobs running in the build system.
 pub const System = struct {
     io: std.Io = undefined,
@@ -68,22 +75,17 @@ pub const System = struct {
     pub const MycPort = myc.Port(void, void);
     const PortHM = std.AutoHashMap(MycPort, Capability);
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor) !System {
-        return initWithMode(allocator, io, state_dir, execs, false);
-    }
-
     /// initTest initializes a System for tests: unlike `init`, LMDB commits
-    /// are not fsynced (see `test_mode` in initWithMode). Tests create many
-    /// short-lived Systems whose cache writes need not survive a crash, so
-    /// the per-commit fsync is pure overhead.
-    pub fn initTest(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor) !System {
-        return initWithMode(allocator, io, state_dir, execs, true);
+    /// are not fsynced (cfg.db_sync false). Tests create many short-lived
+    /// Systems whose cache writes need not survive a crash, so the per-commit
+    /// fsync is pure overhead. The allocator and io are the test runner's.
+    pub inline fn initTest(state_dir: std.Io.Dir, execs: Executor) !System {
+        const allocator = std.testing.allocator;
+        const io = std.testing.io;
+        return init(allocator, io, state_dir, execs, .{ .db_sync = false });
     }
 
-    /// initWithMode opens the System's state. test_mode relaxes durability:
-    /// the LMDB environment opens with MDB_NOSYNC, so a write transaction
-    /// commits without flushing to disk. Use it only in tests.
-    fn initWithMode(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor, test_mode: bool) !System {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor, cfg: Config) !System {
         try state_dir.createDirPath(io, "blob");
         const blob_dir = try state_dir.openDir(io, "blob", .{});
 
@@ -112,7 +114,7 @@ pub const System = struct {
         const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{
             .max_dbs = 3,
             .map_size = 1 << 30,
-            .no_sync = test_mode,
+            .no_sync = !cfg.db_sync,
         });
         try execs.init(execs.userdata, exec_dir, lmdb_env);
         errdefer execs.deinit(execs.userdata);
@@ -184,10 +186,12 @@ pub const System = struct {
 
         var pit = self.ports.iterator();
         while (pit.next()) |entry| {
-            // host ports carry an interned copy of their path (see add_port);
-            // the interned bytes are freed with the system.
+            // host ports, secrets, and secrets maps carry system-owned copies
+            // (see add_port); anything still registered is freed with the
+            // system. Ports already dropped were freed by drop_port.
             switch (entry.value_ptr.*) {
-                .host_ro, .host_rw => |path| self.alloc.free(path),
+                .host_ro, .host_rw, .secret => |bytes| self.alloc.free(bytes),
+                .secrets => |m| self.deinitSecrets(m),
                 else => {},
             }
         }
@@ -222,7 +226,7 @@ pub const System = struct {
     // contain `.git`; the caller must keep the handle open for as long as the
     // returned importer is used.
     pub fn gitImporter(self: *System, dir: std.Io.Dir) !wantfs.GitImporter {
-        const repo = try git.Repo.init(dir, self.io);
+        const repo = try git.Repo.open(dir, self.io);
         return wantfs.GitImporter.init(repo, &self.git_import_cache, self.fsstore.rw().wo());
     }
 
@@ -348,7 +352,11 @@ pub const System = struct {
     }
 
     /// add_port adds a port to the system.
-    /// Ports give access to additional resources on the host.
+    /// Ports give access to additional resources on the host. Variants that
+    /// carry host-side data (host paths, secrets, and secrets maps) are copied
+    /// into system memory, so the caller's buffers are borrowed only for the
+    /// call; the copies live outside the store and are freed by drop_port or
+    /// by deinit. `sys` is the canonical token 0 and is not stored.
     pub fn add_port(self: *System, port: Capability) !MycPort {
         if (port == .sys) {
             return .{ .token = 0 };
@@ -356,18 +364,50 @@ pub const System = struct {
         var ret: MycPort = .{ .token = 0 };
         try self.io.randomSecure(std.mem.asBytes(&ret));
         const port2: Capability = switch (port) {
-            .host_ro => |p| .{ .host_ro = try self.intern_bytes(p) },
-            .host_rw => |p| .{ .host_rw = try self.intern_bytes(p) },
+            .host_ro => |p| .{ .host_ro = try self.alloc.dupe(u8, p) },
+            .host_rw => |p| .{ .host_rw = try self.alloc.dupe(u8, p) },
+            .secret => |s| .{ .secret = try self.alloc.dupe(u8, s) },
+            .secrets => |m| .{ .secrets = try self.internSecrets(m) },
             else => port,
+        };
+        // The map put is the last failure point: free the copied host data if
+        // it fails, so a failed add_port never leaks.
+        errdefer switch (port2) {
+            .host_ro, .host_rw, .secret => |bytes| self.alloc.free(bytes),
+            .secrets => |m| self.deinitSecrets(m),
+            else => {},
         };
         try self.ports.put(ret, port2);
         return ret;
     }
 
-    fn intern_bytes(self: *System, x: []const u8) ![]const u8 {
-        const internal = try self.alloc.alloc(u8, x.len);
-        std.mem.copyForwards(u8, internal, x);
+    /// internSecrets copies `secrets` into system memory: the map itself plus
+    /// every key and value. The copy is owned by the port and freed by
+    /// drop_port (or deinit). The caller's map is left untouched.
+    fn internSecrets(self: *System, secrets: std.StringHashMap([]const u8)) !std.StringHashMap([]const u8) {
+        var internal = std.StringHashMap([]const u8).init(self.alloc);
+        errdefer self.deinitSecrets(internal);
+        var it = secrets.iterator();
+        while (it.next()) |entry| {
+            const key = try self.alloc.dupe(u8, entry.key_ptr.*);
+            errdefer self.alloc.free(key);
+            const value = try self.alloc.dupe(u8, entry.value_ptr.*);
+            errdefer self.alloc.free(value);
+            try internal.put(key, value);
+        }
         return internal;
+    }
+
+    /// deinitSecrets frees an interned secrets map: every key and value, then
+    /// the map's own storage.
+    fn deinitSecrets(self: *System, secrets: std.StringHashMap([]const u8)) void {
+        var m = secrets;
+        var it = m.iterator();
+        while (it.next()) |entry| {
+            self.alloc.free(entry.key_ptr.*);
+            self.alloc.free(entry.value_ptr.*);
+        }
+        m.deinit();
     }
 
     pub fn get_port(self: System, port: MycPort) ?Capability {
@@ -377,10 +417,14 @@ pub const System = struct {
         return self.ports.get(port);
     }
 
+    /// drop_port removes a port from the system, freeing the host data the
+    /// capability owns (host paths, secrets, and secrets maps are copied by
+    /// add_port). Unknown tokens and the canonical sys port are ignored.
     pub fn drop_port(self: *System, x: MycPort) void {
         if (self.get_port(x)) |port| {
             switch (port) {
-                // TODO: need to free host paths here?
+                .host_ro, .host_rw, .secret => |bytes| self.alloc.free(bytes),
+                .secrets => |m| self.deinitSecrets(m),
                 else => {},
             }
             _ = self.ports.remove(x);
@@ -392,20 +436,36 @@ pub const System = struct {
 /// The System can intern ports representing resources
 /// and return myc.Port's as tokens.
 /// myc.Ports can be included arbitrarily in task data.
+///
+/// The stdio variants carry pointers to std.Io.Reader/Writer interfaces that
+/// are embedded in std.Io.File.Reader/File.Writer values owned by the caller.
+/// The caller must keep those values alive (and unmoved) for as long as the
+/// port is used; the port itself owns nothing. Consumers that need the
+/// underlying std.Io.File (fd/tty) recover it from the interface the same way
+/// std's File vtable functions recover their concrete type.
 pub const Capability = union(enum) {
     sys,
-    /// stdin is the process's standard input stream.
-    stdin: std.Io.File,
-    /// stdout is the process's standard output stream.
-    stdout: std.Io.File,
-    /// stderr is the process's standard error stream.
-    stderr: std.Io.File,
+    /// stdin is the stream a job reads input from.
+    stdin: *std.Io.Reader,
+    /// stdout is the stream a job writes output to.
+    stdout: *std.Io.Writer,
+    /// stderr is the stream a job writes diagnostics to.
+    stderr: *std.Io.Writer,
     host_ro: []const u8,
     host_rw: []const u8,
     /// internet grants the capability to reach the internet: a container tun
     /// whose backend names this port may proxy flows to host sockets. It is
     /// void; holding the token is the whole capability.
     internet,
+    /// secret is an opaque credential value. Holding the token is the whole
+    /// capability: add_port keeps a system-owned copy of the bytes (never the
+    /// content store) and get_port resolves the token back to it. The port is
+    /// inert: nothing executes on it.
+    secret: []const u8,
+    /// secrets is a set of named credentials. add_port interns the whole map
+    /// (the map plus every key and value, never the content store) and
+    /// get_port resolves the token back to it. The port is inert.
+    secrets: std.StringHashMap([]const u8),
 };
 
 fn parseFQJobID(name: []const u8) !FQJobID {

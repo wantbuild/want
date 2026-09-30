@@ -146,6 +146,20 @@ pub const Executor = struct {
         var output_dir_path: ?[]const u8 = null;
 
         var sync_out_count: u32 = 0;
+        var secrets_count: u32 = 0;
+
+        // Staging dirs holding materialized secrets mounts. The dirs live on a
+        // tmpfs where available (/dev/shm) so the bytes stay in memory, and the
+        // fds must outlive the spawn (the shim inherits them for the copy-in).
+        // Each dir is closed and removed after the run.
+        var secrets_staging: std.ArrayList(StagedSecrets) = .empty;
+        defer {
+            for (secrets_staging.items) |s| {
+                s.dir.close(io);
+                if (s.path) |path| std.Io.Dir.cwd().deleteTree(io, path) catch {};
+            }
+            secrets_staging.deinit(alloc);
+        }
 
         for (task.mounts) |m| {
             const cfg: MountConfig = switch (m.src) {
@@ -225,6 +239,26 @@ pub const Executor = struct {
                         .stdout => return error.StdoutPortNotForMounts,
                         .stderr => return error.StderrPortNotForMounts,
                         .internet => return error.InternetPortNotForMounts,
+                        .secret => return error.SecretPortNotForMounts,
+                        // A secrets port becomes a directory of files inside
+                        // the container: materialize the map into a staging dir
+                        // (on a host tmpfs where available, so the bytes stay
+                        // in memory) and seed it into a container tmpfs. The
+                        // shim's seeded copy recreates the files as the
+                        // container's root, so private modes survive the id
+                        // mapping and the payload holds no handle to the host
+                        // staging dir.
+                        .secrets => |map| secrets_blk: {
+                            const staged = try createSecretsStagingDir(io, alloc, jc.dir(), jc.fqid(), secrets_count);
+                            secrets_count += 1;
+                            errdefer {
+                                staged.dir.close(io);
+                                if (staged.path) |path| std.Io.Dir.cwd().deleteTree(io, path) catch {};
+                            }
+                            try writeSecretsDir(io, staged.dir, map);
+                            try secrets_staging.append(alloc, staged);
+                            break :secrets_blk .{ .dst = m.dst, .src = .{ .seeded = @intCast(staged.dir.handle) } };
+                        },
                     };
                 },
             };
@@ -287,8 +321,8 @@ pub const Executor = struct {
                 .log => |token| {
                     const port = jc.system().get_port(token) orelse return error.UnknownPort;
                     const file: std.Io.File = switch (port) {
-                        .stdout => |f| f,
-                        .stderr => |f| f,
+                        .stdout => |w| fileOfWriter(w),
+                        .stderr => |w| fileOfWriter(w),
                         else => return error.InvalidLogPort,
                     };
                     try setupTun(alloc, &networks, &tuns, n.name, false, @intCast(file.handle));
@@ -297,21 +331,24 @@ pub const Executor = struct {
         }
 
         // Container stdio, built from the task's stdin/stdout/stderr. These occupy
-        // fds[0]/[1]/[2] of the positional fd table handed to spawn().
+        // fds[0]/[1]/[2] of the positional fd table handed to spawn(). A stdin
+        // port carries the actual stream the capability resolves to (the
+        // caller's fd 0 in the common case), so the container reads exactly
+        // that file.
         const stdin_fd: spawn_mod.FDConfig = switch (task.stdin) {
             .closed => .closed,
             .empty => .empty,
             .attach => |p| blk: {
                 const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
-                    .stdin => .{ .host = 0 },
+                    .stdin => |r| .{ .file = fileOfReader(r) },
                     else => return error.InvalidStdinPort,
                 };
             },
             .port => |p| blk: {
                 const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 switch (port) {
-                    .stdin => break :blk .{ .host = 0 },
+                    .stdin => |r| break :blk .{ .file = fileOfReader(r) },
                     else => return error.InvalidStdinPort,
                 }
             },
@@ -324,7 +361,7 @@ pub const Executor = struct {
             .port => |p| blk: {
                 const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
-                    .stdout => |f| .{ .file = f },
+                    .stdout => |w| .{ .file = fileOfWriter(w) },
                     else => .{ .file = jc.openLog("stdout").file_writer.file },
                 };
             },
@@ -337,7 +374,7 @@ pub const Executor = struct {
             .port => |p| blk: {
                 const port = jc.system().get_port(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
-                    .stderr => |f| .{ .file = f },
+                    .stderr => |w| .{ .file = fileOfWriter(w) },
                     else => .{ .file = jc.openLog("stderr").file_writer.file },
                 };
             },
@@ -583,8 +620,72 @@ fn waitForScope(io: std.Io, pid: i32, unit: []const u8) !void {
     return error.ScopeNotApplied;
 }
 
+/// StagedSecrets is one materialized secrets mount: the open staging dir
+/// (whose fd the shim inherits) and, when staged on a host tmpfs, the absolute
+/// path to remove afterwards. A null path means the dir lives under the job
+/// scratch, which cleanupScratch removes with the rest of the run's scratch.
+const StagedSecrets = struct {
+    dir: std.Io.Dir,
+    path: ?[]const u8,
+};
+
+/// createSecretsStagingDir creates a fresh 0700 directory for one secrets
+/// mount. It prefers /dev/shm so the secret bytes never land on disk-backed
+/// storage, and falls back to the job scratch when no tmpfs is available
+/// there.
+fn createSecretsStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, fqid: sys.FQJobID, n: u32) !StagedSecrets {
+    const hex = fqid.toString();
+    const name = try std.fmt.allocPrint(alloc, "want-secrets-{s}-{d}", .{ hex[0..], n });
+    defer alloc.free(name);
+
+    // A stale dir from a crashed run would otherwise be reused; remove it
+    // before recreating.
+    const shm_path = try std.fs.path.join(alloc, &.{ "/dev/shm", name });
+    std.Io.Dir.cwd().deleteTree(io, shm_path) catch {};
+    if (std.Io.Dir.cwd().createDirPath(io, shm_path)) |_| {
+        std.Io.Dir.cwd().setFilePermissions(io, shm_path, .fromMode(0o700), .{}) catch {};
+        const dir = std.Io.Dir.cwd().openDir(io, shm_path, .{ .iterate = true }) catch |err| {
+            alloc.free(shm_path);
+            return err;
+        };
+        return .{ .dir = dir, .path = shm_path };
+    } else |_| {
+        // No tmpfs at /dev/shm: stage under the job scratch instead. The
+        // secrets are still copied into container RAM by the seeded mount; the
+        // staging copy goes away with the rest of the job scratch.
+        alloc.free(shm_path);
+        const local = try std.fmt.allocPrint(alloc, "sync-in/{s}", .{name});
+        defer alloc.free(local);
+        try job_dir.createDirPath(io, local);
+        try job_dir.setFilePermissions(io, local, .fromMode(0o700), .{});
+        const dir = try job_dir.openDir(io, local, .{ .iterate = true });
+        return .{ .dir = dir, .path = null };
+    }
+}
+
+/// writeSecretsDir writes a secrets map into `dir`: one file per entry, mode
+/// 0700 (OpenSSH accepts no-access-for-others keys, and an executable entry
+/// can ship a helper). Names must be simple file names.
+fn writeSecretsDir(io: std.Io, dir: std.Io.Dir, secrets: std.StringHashMap([]const u8)) !void {
+    var it = secrets.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (name.len == 0) return error.InvalidSecretName;
+        if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidSecretName;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.InvalidSecretName;
+        const file = try dir.createFile(io, name, .{
+            .read = true,
+            .truncate = true,
+            .permissions = .fromMode(0o700),
+        });
+        defer file.close(io);
+        try file.writeStreamingAll(io, entry.value_ptr.*);
+    }
+}
+
 // createStagingDir allocates a fresh empty directory `sub/<n>` under the job
 // dir and returns it opened for iteration.
+
 fn createStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, sub: []const u8, n: u32) !std.Io.Dir {
     const path = try std.fmt.allocPrint(alloc, "{s}/{d}", .{ sub, n });
     defer alloc.free(path);
@@ -1052,6 +1153,31 @@ pub const CSpawnTask = struct {
     stderr: Output,
     stdout: Output,
 };
+
+/// fileOfWriter returns the std.Io.File behind a stdio capability writer.
+/// `w` must point at the `interface` field of a live std.Io.File.Writer (e.g.
+/// init/initStreaming/initDetect), not at a copy of the interface: the
+/// concrete type is recovered the same way File.Writer's own vtable functions
+/// recover it. The writer may hold buffered bytes; flush the interface before
+/// using the file directly.
+fn fileOfWriter(w: *std.Io.Writer) std.Io.File {
+    // File.Writer.drain is public, so it doubles as the concrete-type tag.
+    std.debug.assert(w.vtable.drain == &std.Io.File.Writer.drain);
+    const fw: *std.Io.File.Writer = @alignCast(@fieldParentPtr("interface", w));
+    return fw.file;
+}
+
+/// fileOfReader returns the std.Io.File behind a stdio capability reader.
+/// `r` must point at the `interface` field of a live std.Io.File.Reader, like
+/// fileOfWriter. File.Reader's vtable functions are private, so the concrete
+/// type is identified by its vtable (a comptime constant built by
+/// initInterface) rather than by a function pointer.
+fn fileOfReader(r: *std.Io.Reader) std.Io.File {
+    const ref = std.Io.File.Reader.initInterface(undefined);
+    std.debug.assert(r.vtable == ref.vtable);
+    const fr: *std.Io.File.Reader = @alignCast(@fieldParentPtr("interface", r));
+    return fr.file;
+}
 
 // cspawn spawns a container
 pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struct { sys.FQJobID, *sys.Job } {

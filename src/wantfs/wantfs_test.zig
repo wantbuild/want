@@ -369,7 +369,7 @@ test "GitImporter imports a commit's tree as a root" {
         "init",
     });
 
-    const repo = try git.Repo.init(tmp.dir, io);
+    const repo = try git.Repo.open(tmp.dir, io);
     const head = try repo.resolve(io, alloc, "HEAD");
 
     var mem = stores.Mem.init(alloc);
@@ -408,7 +408,7 @@ test "GitImporter reads packed objects through the git fallback" {
     try runProcess(alloc, io, tmp.dir, &.{ "git", "repack", "-a", "-d" });
     try runProcess(alloc, io, tmp.dir, &.{ "git", "prune-packed" });
 
-    const repo = try git.Repo.init(tmp.dir, io);
+    const repo = try git.Repo.open(tmp.dir, io);
     const head = try repo.resolve(io, alloc, "HEAD");
 
     var mem = stores.Mem.init(alloc);
@@ -445,7 +445,7 @@ test "GitImporter imports from a linked worktree" {
     const wt = try tmp.dir.openDir(io, "wt", .{ .iterate = true });
     defer wt.close(io);
 
-    const repo = try git.Repo.init(wt, io);
+    const repo = try git.Repo.open(wt, io);
     const head = try repo.resolve(io, alloc, "HEAD");
 
     var mem = stores.Mem.init(alloc);
@@ -475,7 +475,7 @@ test "GitImporter caches blob extents by object ID" {
         "init",
     });
 
-    const repo = try git.Repo.init(tmp.dir, io);
+    const repo = try git.Repo.open(tmp.dir, io);
     const head = try repo.resolve(io, alloc, "HEAD");
 
     // The blob ID of hello.txt, read straight from the commit's tree.

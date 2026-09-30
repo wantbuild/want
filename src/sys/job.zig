@@ -744,13 +744,16 @@ pub const Job = struct {
         }
 
         const name_dupe = alloc.dupe(u8, name) catch @panic("OOM");
-        errdefer alloc.free(name_dupe);
 
         const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
         defer alloc.free(log_path);
 
-        const file = self.dir.openFile(io, log_path, .{ .mode = .read_only }) catch return null;
-        errdefer file.close(io);
+        const file = self.dir.openFile(io, log_path, .{ .mode = .read_only }) catch {
+            // No log stream under this name: give back the dupe before
+            // reporting the miss (return null is not an error path).
+            alloc.free(name_dupe);
+            return null;
+        };
 
         const lr = alloc.create(LogReader) catch @panic("OOM");
         lr.* = .{

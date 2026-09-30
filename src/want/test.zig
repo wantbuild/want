@@ -626,7 +626,7 @@ const PlanFixture = struct {
         self.submods = &.{};
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer self.tmp.cleanup();
-        self.system = try sys.System.initTest(alloc, std.testing.io, self.tmp.dir, try exec.Executor.create(std.testing.io, alloc));
+        self.system = try sys.System.initTest(self.tmp.dir, try exec.Executor.create(std.testing.io, alloc));
         errdefer self.system.deinit();
 
         const io = std.testing.io;
@@ -1446,12 +1446,13 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
 
     // A case's System lives in an arena: the build machinery is still
     // growing its deinit story, so its allocations must not read as the
-    // testing allocator's leaks.
+    // testing allocator's leaks. That rules out initTest (which uses the
+    // testing allocator); init takes the arena explicitly.
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var system = try sys.System.initTest(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc));
+    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{});
     defer system.deinit();
 
     // Get the case's tree into this system's store, then build it.

@@ -8,9 +8,44 @@ const Repo = @This();
 /// dir is the directory containing .git
 dir: std.Io.Dir,
 
-pub fn init(dir: std.Io.Dir, io: std.Io) !Repo {
-    _ = dir.statFile(io, ".git", .{}) catch return error.NotAGitRepository;
+/// init returns a Repo for `dir`. With `should_create` false, `dir` must
+/// already contain .git (error.NotAGitRepository otherwise). With
+/// `should_create` true, `git init -q` runs in `dir` first, using the git
+/// binary on PATH.
+pub fn init(dir: std.Io.Dir, io: std.Io, should_create: bool) !Repo {
+    if (should_create) {
+        try initGit(dir, io);
+    } else {
+        _ = dir.statFile(io, ".git", .{}) catch return error.NotAGitRepository;
+    }
     return .{ .dir = dir };
+}
+
+/// open returns a Repo for the existing repository rooted at `dir`. It
+/// returns error.NotAGitRepository when `dir` has no .git.
+pub fn open(dir: std.Io.Dir, io: std.Io) !Repo {
+    return init(dir, io, false);
+}
+
+/// create initializes a new repository in `dir` by shelling out to
+/// `git init -q`, and returns a Repo for it.
+pub fn create(dir: std.Io.Dir, io: std.Io) !Repo {
+    return init(dir, io, true);
+}
+
+/// initGit runs `git init -q` with `dir` as the working directory. The
+/// command's output is discarded; a nonzero exit is error.GitCommandFailed.
+fn initGit(dir: std.Io.Dir, io: std.Io) !void {
+    const page = std.heap.page_allocator;
+    const res = try std.process.run(page, io, .{
+        .argv = &[_][]const u8{ "git", "init", "-q" },
+        .cwd = .{ .dir = dir },
+    });
+    defer {
+        page.free(res.stdout);
+        page.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) return error.GitCommandFailed;
 }
 
 pub fn getFirstRemoteUrl(self: Repo, alloc: std.mem.Allocator, io: std.Io) !?[]const u8 {
@@ -230,4 +265,19 @@ fn runGit(r: Repo, io: std.Io, alloc: std.mem.Allocator, argv: []const []const u
         .argv = argv,
         .cwd = .{ .path = cwd_buf[0..cwd_len] },
     });
+}
+
+test "Repo.create initializes a repository in an empty dir" {
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // A fresh directory is not a repository.
+    try std.testing.expectError(error.NotAGitRepository, Repo.open(tmp.dir, io));
+
+    // create shells out to `git init`, after which open finds it.
+    const repo = try Repo.create(tmp.dir, io);
+    _ = try repo.dir.statFile(io, ".git", .{});
+    _ = try Repo.open(tmp.dir, io);
 }

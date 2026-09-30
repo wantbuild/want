@@ -217,7 +217,7 @@ pub fn main(init: std.process.Init) !void {
     var state_dir = try std.Io.Dir.openDirAbsolute(io, state_path, .{ .iterate = true });
     defer state_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, state_dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.init(alloc, io, state_dir, try exec.Executor.create(io, alloc), .{});
     defer system.deinit();
 
     // Host data a command produces (unwrapped build outputs and query trees)
@@ -840,7 +840,7 @@ test "build-git imports a revision's tree and builds it" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.initTest(alloc, io, state_tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     // The git-imported tree is the build source. The build runs as a root
@@ -873,7 +873,7 @@ test "gitSource rejects a directory that is not a git repository" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.initTest(alloc, io, state_tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     try std.testing.expectError(error.NotAGitRepository, gitSource(io, alloc, plain_tmp.dir, &system, "HEAD"));
@@ -930,11 +930,21 @@ test "assembleCtx interns the well-known run-context ports" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, std.testing.io, tmp.dir, try exec.Executor.create(std.testing.io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(std.testing.io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
-    const ns = try run_cmd.assembleCtx(std.testing.io, &system, rw.wo(), null);
+    var stdin_buf: [64]u8 = undefined;
+    var stdin_reader = std.Io.File.Reader.init(std.Io.File.stdin(), std.testing.io, &stdin_buf);
+    var stdout_buf: [64]u8 = undefined;
+    var stdout_writer = std.Io.File.Writer.init(std.Io.File.stdout(), std.testing.io, &stdout_buf);
+    var stderr_buf: [64]u8 = undefined;
+    var stderr_writer = std.Io.File.Writer.init(std.Io.File.stderr(), std.testing.io, &stderr_buf);
+    const ns = try run_cmd.assembleCtx(std.testing.io, &system, rw.wo(), null, .{
+        .stdin = &stdin_reader.interface,
+        .stdout = &stdout_writer.interface,
+        .stderr = &stderr_writer.interface,
+    });
 
     const entries = try myccanon.nsList(std.testing.io, rw.ro(), alloc, ns);
     defer alloc.free(entries);
@@ -996,7 +1006,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, io, tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     // An unknown op finishes the job as a system-error failure; no executor
@@ -1028,7 +1038,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, io, tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     // The parent fails while its child succeeds -- the shape of a failed
@@ -1068,7 +1078,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(alloc, io, tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
