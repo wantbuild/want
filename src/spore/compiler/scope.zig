@@ -23,11 +23,21 @@ pub const ElementIterator = astx.ElementIterator;
 
 pub const Symbol = []const u8;
 
+/// AstDef is one top-level definition: its AST value and the file scope it
+/// was declared in. A named type's AST is resolved against its declaring
+/// file's scope (and thus that file's import bindings), not against whichever
+/// file later follows the alias: every file that resolves the name must build
+/// the same descriptor.
+pub const AstDef = struct {
+    node: ast_mod.Node,
+    scope: *const FileScope,
+};
+
 // AstIndex and ValueIndex hold the in-memory compile state. They are not the
 // marshalled form; the marshallable NS is built from ValueIndex by compile.
 pub const AstIndex = std.HashMapUnmanaged(
     Symbol,
-    ast_mod.Node,
+    AstDef,
     std.hash_map.StringContext,
     std.hash_map.default_max_load_percentage,
 );
@@ -462,9 +472,11 @@ fn resolveTypeSymDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, 
         const n = std.fmt.parseInt(u16, s[1..], 10) catch return error.InvalidTypeExpr;
         return try bitWidthTy(io, wo, n);
     }
-    // A defined type alias: re-evaluate its `def` value as a type expression.
-    if (ast_index.get(s)) |type_ast| {
-        return resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, type_ast, depth + 1);
+    // A defined type alias: re-evaluate its `def` value as a type expression
+    // in the scope of the file that declared it, so a file that follows the
+    // alias builds the same descriptor its declaring file built.
+    if (ast_index.get(s)) |def| {
+        return resolveTypeDepth(allocator, io, wo, ro, def.scope, ast_index, tree, def.node, depth + 1);
     }
     // A cross-package type alias (`{pkg}.{symbol}`, dumped by dumpModule): the
     // imported module exports it as a value whose dynamic type is an AnyType,
@@ -531,10 +543,11 @@ fn typeFieldsFromBody(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, r
 pub fn resolveStructLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, node: ast_mod.Node, depth: usize) anyerror!?StructLayout {
     if (depth >= max_type_alias_depth) return null;
     switch (tree.asUnion(node)) {
-        // A Symbol is a defined type: follow its `def` value.
+        // A Symbol is a defined type: follow its `def` value, resolved in the
+        // declaring file's scope.
         .Symbol => |s| {
             if (ast_index.get(s)) |def| {
-                return resolveStructLayoutDepth(allocator, io, wo, ro, file_scope, ast_index, tree, def, depth + 1);
+                return resolveStructLayoutDepth(allocator, io, wo, ro, def.scope, ast_index, tree, def.node, depth + 1);
             }
             // A symbol imported from a module this compile did not compile:
             // rebuild the layout from the imported type's posted descriptor.
@@ -594,10 +607,11 @@ pub fn resolveUnionLayout(allocator: std.mem.Allocator, io: std.Io, wo: stores.W
 pub fn resolveUnionLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, node: ast_mod.Node, depth: usize) anyerror!?UnionLayout {
     if (depth >= max_type_alias_depth) return null;
     switch (tree.asUnion(node)) {
-        // A Symbol is a defined type: follow its `def` value.
+        // A Symbol is a defined type: follow its `def` value, resolved in the
+        // declaring file's scope.
         .Symbol => |s| {
             if (ast_index.get(s)) |def| {
-                return resolveUnionLayoutDepth(allocator, io, wo, ro, file_scope, ast_index, tree, def, depth + 1);
+                return resolveUnionLayoutDepth(allocator, io, wo, ro, def.scope, ast_index, tree, def.node, depth + 1);
             }
             // A symbol imported from a module this compile did not compile:
             // rebuild the layout from the imported type's posted descriptor.

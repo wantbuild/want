@@ -613,7 +613,7 @@ pub const Compiler = struct {
                         // source order.
                         if (scope.hasModule(name)) return error.DuplicateSymbol;
                         const spans = tree.diagBindSpan(b.label, b.value);
-                        try self.collectDefName(self.allocator, ast_index, macro_index, def_order.?, name, b.value, spans[0], spans[1]);
+                        try self.collectDefName(self.allocator, ast_index, macro_index, def_order.?, scope, name, b.value, spans[0], spans[1]);
                     },
                     .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, name, b.value),
                 }
@@ -915,12 +915,14 @@ pub const Compiler = struct {
 
     /// collectDefName gathers one definition (from a top-level assignment)
     /// in the collect pass. The definition's name and range are recorded in
-    /// `def_order` for the unused-local check.
-    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, def_order: *std.ArrayList(DefName), name: []const u8, value: ast_mod.Node, beg: u32, end: u32) anyerror!void {
+    /// `def_order` for the unused-local check, and `scope` — the declaring
+    /// file's scope — rides along so the definition's AST resolves against
+    /// the imports its own file bound.
+    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, def_order: *std.ArrayList(DefName), scope: *const FileScope, name: []const u8, value: ast_mod.Node, beg: u32, end: u32) anyerror!void {
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
-        try ast_index.put(alloc, name, value);
+        try ast_index.put(alloc, name, .{ .node = value, .scope = scope });
         try def_order.append(alloc, .{ .name = name, .beg = beg, .end = end });
 
         // A value whose SExpr head resolves to `#macro` defines a compile-time

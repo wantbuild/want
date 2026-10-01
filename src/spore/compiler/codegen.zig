@@ -3956,9 +3956,9 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 
     // A closure-shaped callee: the input is Product[Ctx, In] with Ctx the
     // closure context (empty at a call site). The user-visible arguments
-    // are passed as In, exactly as before; a def'd lambda in this file
-    // supplies declared parameter types to nudge literal widths.
-    const param_types = calleeParamTypes(io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), head);
+    // are passed as In, exactly as before; a def'd lambda supplies declared
+    // parameter types to nudge literal widths.
+    const param_types = calleeParamTypes(io, wo, gen.ro, gen.asts, gen.ab.tree(), head);
     var args: [MaxParams]myc.Builder.Node = undefined;
     var arg_codes: [MaxParams]Code = undefined;
     for (children[1..], 0..) |arg, i| {
@@ -4368,20 +4368,24 @@ pub fn compileSlotCall(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
 /// defined or is defined as something else.
 pub fn calleeLambda(asts: *const AstIndex, head: []const u8) ?ast_mod.Node {
     const def = asts.get(head) orelse return null;
-    if (def.tag != .Lambda) return null;
-    return def;
+    if (def.node.tag != .Lambda) return null;
+    return def.node;
 }
 
 /// calleeParamTypes resolves the declared parameter types of a def'd
-/// lambda. Returns null when the head is not a def'd lambda. The returned
-/// slice is allocated from the page allocator (it outlives the gen).
-pub fn calleeParamTypes(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, asts: *const AstIndex, tree: astx.Tree, head: []const u8) ?[]const ?myc.DynType {
-    const lam = calleeLambda(asts, head) orelse return null;
+/// lambda. The annotations resolve in the declaring file's scope, so a call
+/// from another file sees the same types the declaring file compiled. Returns
+/// null when the head is not a def'd lambda. The returned slice is allocated
+/// from the page allocator (it outlives the gen).
+pub fn calleeParamTypes(io: std.Io, wo: stores.WO, ro: stores.RO, asts: *const AstIndex, tree: astx.Tree, head: []const u8) ?[]const ?myc.DynType {
+    const def = asts.get(head) orelse return null;
+    if (def.node.tag != .Lambda) return null;
+    const lam = def.node;
     const params = tree.inputs(tree.lambda(lam).input);
     const page = std.heap.page_allocator;
     const types = page.alloc(?myc.DynType, params.len) catch return null;
     for (params, types) |pair, *t| {
-        t.* = resolveType(page, io, wo, ro, file_scope, asts, tree, pair[1]) catch null;
+        t.* = resolveType(page, io, wo, ro, def.scope, asts, tree, pair[1]) catch null;
     }
     return types;
 }

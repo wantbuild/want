@@ -2329,6 +2329,39 @@ test "cross-file references within a module resolve" {
     }
 }
 
+test "a named type resolves in its declaring file's scope" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    // Module "leaf" exports a struct type. Only a.sp imports it, so when
+    // b.sp resolves Q — declared in a.sp as a struct whose field is
+    // leaf.T — the field's type must resolve in a.sp's scope, not b.sp's.
+    const mod_leaf = try compileSource(&d.store, &d.diags, ".T = (#Struct {.n = B8})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports.deinit();
+    try imports.put("leaf", mod_leaf);
+
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
+    defer compiler.deinit();
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "leaf = (#import \"leaf\")\n.Q = (#Struct {.t = leaf.T})\n" },
+        .{ .name = "b.sp", .contents = ".f = \\(q: Q) B8 {q.t.n}\n" },
+    };
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &diags);
+
+    if (diags.count() > 0) {
+        const rendered = try diags.render(std.testing.allocator);
+        defer std.testing.allocator.free(rendered);
+        std.debug.print("DIAGS:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+}
+
 test "a def may reference a def declared later" {
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
