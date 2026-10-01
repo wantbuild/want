@@ -171,6 +171,47 @@ The Go release pins and the mirror URLs used to fetch them (`stdlib/go/dist.sp`,
 part of the `go` package): `Version`, `LATEST`, `v1_27_1`, `Platform`,
 `linux_amd64`, `tarballName`, `topDir`, `dist`, and `mkurls`.
 
+## `python`
+The pinned Python toolchains: CPython (the interpreter, from
+python-build-standalone) and uv (the package manager), each fetched from its
+own release artifacts (`stdlib/python`).
+
+- `Ctx`: the python environment (`(#Struct {.jc = JobCtx .limits = Limits
+  .platform = Platform .uv = UvVersion .python = PythonVersion .venv = FS .env
+  = (#List String)})`).  Every command takes it as its first argument.
+- `new jc limits platform uv python -> Ctx`: set up the environment once, then
+  hand it to every command.  `platform` selects both distributions; `uv` and
+  `python` pin the versions to fetch (see below).  `jc` and `limits` are the
+  job resources commands run under.  The project environment starts empty.
+- `withVenv ctx venv -> Ctx`: rebind the project environment to the tree `pkg`
+  returned; commands mount it at /venv and prefer its `bin/` on PATH.
+- `withEnv ctx env -> Ctx`: rebind the command-wide environment.  Entries are
+  prepended to the fixed environment and the first entry for a variable wins,
+  so they override it (for example `UV_NO_DEV`).
+- `UV_LATEST`, `PYTHON_LATEST`, `PYTHON_3_13`: the pinned `UvVersion` and
+  `PythonVersion` values; `x86_64_linux` is the pinned `Platform`.
+- `uvDist ctx -> FS`: the pinned uv distribution (`uv` and `uvx`), to mount at
+  /uv.
+- `pythonDist ctx -> FS`: the pinned CPython distribution, to mount at /python.
+- `pkg ctx src hash -> FS`: run `uv sync --frozen` for the project tree `src`
+  (which must contain pyproject.toml and uv.lock) in a network-enabled
+  container with the pinned toolchains, and return the resulting venv, audited
+  against `hash`.  Mount the result on the context with withVenv before running
+  commands.
+- `cmd ctx cwd argv -> CSpawnResult`: run any command over the tree `cwd` in
+  the hermetic command container; `argv` is resolved on PATH through the venv,
+  the pinned interpreter, and uv, and each element is passed verbatim.
+- `python ctx cwd args`, `uv ctx cwd args`, `sh ctx cwd script`: cmd with the
+  pinned interpreter, uv, or the Debian shell (for pipelines and redirects)
+  as the program.
+- `checkExit code -> Unit`: fault the build unless `code` is zero.
+
+## `python/dist`
+The uv and CPython release pins and the asset URLs used to fetch them
+(`stdlib/python/dist.sp`, part of the `python` package): `UvVersion`,
+`PythonVersion`, `UV_LATEST`, `PYTHON_LATEST`, `PYTHON_3_13`, `Platform`,
+`x86_64_linux`, `uvUrl`, `pythonUrl`, `uvDist`, and `pythonDist`.
+
 ## `zig`
 The pinned Zig toolchain.
 

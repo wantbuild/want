@@ -1,0 +1,48 @@
+// Exercises stdlib/python in a real build, so CI gates on the whole toolchain
+// path: python.pkg fetches the fixture project's locked environment (the
+// pinned CPython interpreter plus the six dependency) with uv, and python.sh
+// then runs the fixture's script, its unittest suite, and uv itself in a
+// hermetic container with that environment mounted. The unit output is the
+// captured report (the derived output name "smoke"), so
+// `want cat stdlib/python/smoke` materializes it.
+build  = (#import "want:build")
+paths  = (#import "want:build/paths")
+python = (#import "want:python")
+
+// pkgHash pins the fingerprint of the venv python.pkg fetches from the
+// fixture's lock. On a mismatch the target faults with the actual checksum,
+// which should be pasted back here.
+pkgHash = (B256 @67e1084ac1b0495791e1cbaa494c6f45e9ce3e9e4103fc529d19596d609cd3eb)
+
+// smokeScript collects evidence from every layer into one report: hello.py
+// imports six from the fetched environment, unittest re-imports it, and uv
+// reports its own version and the environment's contents. The final grep is
+// the assertion that uv looked at the venv, not the bare interpreter: listing
+// six is what fails if VIRTUAL_ENV stops winning over the pinned interpreter.
+smokeScript = (String "set -e; python3 hello.py > /out/report.txt; python3 -m unittest test_hello >> /out/report.txt 2>&1; uv --version >> /out/report.txt; uv pip list --format=freeze >> /out/report.txt; grep -qx 'six==1.17.0' /out/report.txt")
+
+.input = [
+    (paths.unit "./testdata/hello/pyproject.toml"),
+    (paths.unit "./testdata/hello/uv.lock"),
+    (paths.unit "./testdata/hello/hello.py"),
+    (paths.unit "./testdata/hello/test_hello.py"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
+    jc = ctx.jobs
+    // ctx.input keeps module-root-relative paths (this file lives in the
+    // stdlib submodule, so that is python/testdata/hello), so re-root the
+    // fixture before handing it to the python commands (it becomes /src in the
+    // container).
+    src = (build.pickRoot jc ctx.input "python/testdata/hello")
+    // One Ctx for the whole pipeline: new selects both toolchains and starts
+    // with an empty environment; pkg replaces it with the fetched venv.
+    pctx = (python.new jc (build.limits jc) python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
+    venv = (python.pkg pctx src pkgHash)
+    pctx = (python.withVenv pctx venv)
+    // Run the fixture; a failure faults the target.
+    res = (python.sh pctx src smokeScript)
+    _ = (python.checkExit (res 0))
+
+    (build.fileAt jc ((res 1) 1) "report.txt")
+}

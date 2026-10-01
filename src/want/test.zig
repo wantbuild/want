@@ -99,11 +99,12 @@ test "want stdlib packages compile cleanly" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    // docker, linux, zig, go, and protobuf import build; a clean compile
-    // proves the FS type, Task, spawn, pick, and the CSpec container shape all
-    // type-check. protobuf/go also exercises the go library's Ctx from another
-    // package.
-    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf" }) |pkg| {
+    // docker, linux, zig, go, protobuf, and python import build; a clean
+    // compile proves the FS type, Task, spawn, pick, and the CSpec container
+    // shape all type-check. protobuf/go also exercises the go library's Ctx
+    // from another package; python exercises two pinned toolchain
+    // distributions (uv and CPython) from one Ctx.
+    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
