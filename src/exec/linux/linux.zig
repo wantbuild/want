@@ -1186,7 +1186,7 @@ pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struc
         .op_name = try zigcelium.marshal([]const u8, io, wo, "linux.cspawn"),
         .input = try exec_root.task_marshaller.makeAnyValue(CSpawnTask, io, wo, x),
     };
-    return try bsys.spawn(s.ro(), task, try sys.systemLimit());
+    return try bsys.spawn(s.ro(), task);
 }
 
 pub fn createHostPathMountSrc(s: *sys.System, p: []const u8, perm: enum { host_rw, host_ro }) !CSpawnTask.Mount.Src {

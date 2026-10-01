@@ -34,7 +34,7 @@ pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, x
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task, try sys.systemLimit());
+    return try bsys.spawn(ro, task);
 }
 
 /// PlanTask plans a build from a module's planning tree. `cfgfs` is the

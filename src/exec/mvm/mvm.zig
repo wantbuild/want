@@ -405,7 +405,7 @@ pub fn spawn(
         .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task, try sys.systemLimit());
+    return try bsys.spawn(ro, task);
 }
 
 test "mvm.apply Task marshals and unmarshals" {
@@ -466,7 +466,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
     const parent_limit = try sys.systemLimit();
-    const parent = (try system.spawn(rw.ro(), parent_task, parent_limit))[1];
+    const parent = (try system.spawn(rw.ro(), parent_task))[1];
 
     // The VM's read-through writable store; the request/response AnyValues are
     // posted here, as the bytecode INTERACT op would.
@@ -614,7 +614,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
         .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
     };
 
-    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), stask);
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v.value,

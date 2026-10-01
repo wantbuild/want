@@ -180,7 +180,7 @@ pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, x
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task, try sys.systemLimit());
+    return try bsys.spawn(ro, task);
 }
 
 /// spawnRun marshals a spore.run task into `wo` and schedules it as a root job.
@@ -195,7 +195,7 @@ pub fn spawnRun(
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task, try sys.systemLimit());
+    return try bsys.spawn(ro, task);
 }
 
 /// spawnBuildTest marshals a spore.build_test task into `wo` and schedules it
@@ -211,7 +211,7 @@ pub fn spawnBuildTest(
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD_TEST),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTestTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task, try sys.systemLimit());
+    return try bsys.spawn(ro, task);
 }
 
 /// spawnRunTests marshals a spore.run_tests task into `wo` and schedules it as
@@ -227,7 +227,7 @@ pub fn spawnRunTests(
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTestsTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task, try sys.systemLimit());
+    return try bsys.spawn(ro, task);
 }
 
 /// spawnRunAllTests marshals a spore.run_all_tests task into `wo` and schedules
@@ -243,7 +243,7 @@ pub fn spawnRunAllTests(
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_ALL_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunAllTestsTask, io, wo, x),
     };
-    return try bsys.spawn(ro, task, try sys.systemLimit());
+    return try bsys.spawn(ro, task);
 }
 
 // build compiles the module at `t.path` from `t.srcs`. When compilation
@@ -807,7 +807,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, io, rw.wo(), task),
     };
 
-    const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), stask);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -839,7 +839,7 @@ test "spore.run executes an entry point and returns a bit pattern" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
-    const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), stask);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -872,7 +872,7 @@ test "spore.run reports a literal module main as not a proc" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
-    const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), stask);
     const res = try result[1].await();
     const err_val = switch (res) {
         .ok => return error.Unexpected,
@@ -909,7 +909,7 @@ test "spore.run fails when the module has no main" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
-    const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), stask);
     const res = try result[1].await();
     switch (res) {
         .ok => return error.Unexpected,
@@ -940,7 +940,7 @@ test "spore.run reports a non-proc script result" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, io, rw.wo(), task),
     };
 
-    const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), stask);
     const res = try result[1].await();
     const err_val = switch (res) {
         .ok => return error.Unexpected,
@@ -1021,7 +1021,7 @@ test "spore.run with multiple source files" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
-    const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), stask);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1086,7 +1086,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
-    const result = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), stask);
     const root_job = result[1];
     const res = try root_job.await();
 
@@ -1195,7 +1195,7 @@ const runSnippet = struct {
             .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
             .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
         };
-        const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+        const spawned = try system.spawn(rw.ro(), stask);
         const res = try spawned[1].await();
         const got = switch (res) {
             .ok => |v| v.value,
@@ -1310,7 +1310,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, std.testing.io, src.wo(), apply_task),
     };
 
-    const spawned = try system.spawn(src.ro(), stask, try sys.systemLimit());
+    const spawned = try system.spawn(src.ro(), stask);
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1355,7 +1355,7 @@ test "spore.run_tests runs passing and failing tests" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunTestsTask, io, rw.wo(), task),
     };
 
-    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), stask);
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1410,7 +1410,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunAllTestsTask, io, rw.wo(), task),
     };
 
-    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), stask);
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1469,7 +1469,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
         .input = try exec_root.task_marshaller.makeAnyValue(RunAllTestsTask, io, rw.wo(), task),
     };
 
-    const spawned = try system.spawn(rw.ro(), stask, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), stask);
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v.value,

@@ -16,14 +16,25 @@ const JobQueue = @import("jobqueue.zig").JobQueue;
 
 const Resources = @import("resource.zig").Resources;
 const systemLimit = @import("resource.zig").systemLimit;
+const cpu_per_core = @import("resource.zig").cpu_per_core;
 const CachedFS = @import("cachedfs.zig").CachedFS;
 
-/// workerCount is the job pool's ceiling: one worker per CPU, clamped so a
-/// small machine still makes progress and a large one does not reserve a
-/// stack per core for idle workers.
-fn workerCount() usize {
-    const cpus: usize = @intCast(std.Thread.getCpuCount() catch 4);
-    return std.math.clamp(cpus, 2, 32);
+/// workerCount is the job pool's ceiling: one worker per core of the system's
+/// CPU budget, clamped so a small budget still makes progress and a large one
+/// does not reserve a stack per core for idle workers. The caller sets the
+/// budget as Config.limits at init.
+fn workerCount(limits: Resources) usize {
+    const cores: usize = @intCast(limits.cpu / cpu_per_core);
+    return std.math.clamp(cores, 2, 32);
+}
+
+test "workerCount sizes the pool from the cpu budget" {
+    // No budget still gets the floor of two workers; each core adds one.
+    try std.testing.expectEqual(@as(usize, 2), workerCount(.{}));
+    try std.testing.expectEqual(@as(usize, 2), workerCount(.{ .cpu = 2 * cpu_per_core }));
+    try std.testing.expectEqual(@as(usize, 8), workerCount(.{ .cpu = 8 * cpu_per_core }));
+    // A huge budget is capped: idle workers cost a stack each.
+    try std.testing.expectEqual(@as(usize, 32), workerCount(.{ .cpu = 64 * cpu_per_core }));
 }
 
 const btree_branching_factor = 8;
@@ -45,6 +56,11 @@ pub const Config = struct {
     /// db_sync forces each LMDB commit to be fsynced to disk. initTest turns
     /// it off: test caches need not survive a crash.
     db_sync: bool = true,
+    /// limits are the defaults for root jobs: the job pool runs one worker per
+    /// CPU core of `limits.cpu`, and a root job spawned without an explicit
+    /// ceiling gets its resource set from `limits` (see spawn). Required: the
+    /// caller decides the machine budget, commonly sys.systemLimit().
+    limits: Resources,
 };
 
 // System manages all the jobs running in the build system.
@@ -53,6 +69,9 @@ pub const System = struct {
     alloc: std.mem.Allocator = undefined,
     state_dir: std.Io.Dir,
     execs: Executor,
+    /// limits is Config.limits, kept on the System so spawn and loadRootJob
+    /// can reach the configured defaults.
+    limits: Resources,
     /// jobs is the admission queue every started job runs through: the pool is
     /// bounded, jobs queue behind it, and waits run queued work (jobqueue.zig).
     jobs: JobQueue,
@@ -78,14 +97,22 @@ pub const System = struct {
     /// initTest initializes a System for tests: unlike `init`, LMDB commits
     /// are not fsynced (cfg.db_sync false). Tests create many short-lived
     /// Systems whose cache writes need not survive a crash, so the per-commit
-    /// fsync is pure overhead. The allocator and io are the test runner's.
+    /// fsync is pure overhead. The allocator and io are the test runner's, and
+    /// the limits default to the host's systemLimit; a test that needs a
+    /// tighter ceiling spawns with spawnWithLimit.
     pub inline fn initTest(state_dir: std.Io.Dir, execs: Executor) !System {
         const allocator = std.testing.allocator;
         const io = std.testing.io;
-        return init(allocator, io, state_dir, execs, .{ .db_sync = false });
+        return init(allocator, io, state_dir, execs, .{ .db_sync = false, .limits = try systemLimit() });
     }
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, state_dir: std.Io.Dir, execs: Executor, cfg: Config) !System {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        state_dir: std.Io.Dir,
+        execs: Executor,
+        cfg: Config,
+    ) !System {
         try state_dir.createDirPath(io, "blob");
         const blob_dir = try state_dir.openDir(io, "blob", .{});
 
@@ -120,14 +147,16 @@ pub const System = struct {
         errdefer execs.deinit(execs.userdata);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
-        var jobs = try JobQueue.init(io, allocator, workerCount());
+        var jobs = try JobQueue.init(io, allocator, workerCount(cfg.limits));
         errdefer jobs.deinit();
         var self = System{
-            .execs = execs,
-            .jobs = jobs,
-            .alloc = allocator,
             .io = io,
+            .alloc = allocator,
+            .execs = execs,
+            .limits = cfg.limits,
             .state_dir = state_dir,
+
+            .jobs = jobs,
             .fsstore = fsstore,
             .lmdb_env = lmdb_env,
             .import_cache = import_cache,
@@ -230,8 +259,17 @@ pub const System = struct {
         return wantfs.GitImporter.init(repo, &self.git_import_cache, self.fsstore.rw().wo());
     }
 
-    // spawn spawns a root job with the given resource limit and returns it.
-    pub fn spawn(self: *System, ro: stores.RO, task: Task, limit: Resources) !struct { FQJobID, *Job } {
+    // spawn spawns a root job under the system's default limits (System.limits)
+    // and returns it.
+    pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
+        try zigcelium.sync(Task, self.io, self.alloc, ro, self.fsstore.rw().wo(), task);
+        return _spawn(self, null, self.fsstore.rw().ro(), task, self.limits);
+    }
+
+    // spawnWithLimit spawns a root job with an explicit resource ceiling,
+    // overriding the system default. Tests that need a tighter ceiling than
+    // the host's use it; production callers should spawn under System.limits.
+    pub fn spawnWithLimit(self: *System, ro: stores.RO, task: Task, limit: Resources) !struct { FQJobID, *Job } {
         try zigcelium.sync(Task, self.io, self.alloc, ro, self.fsstore.rw().wo(), task);
         return _spawn(self, null, self.fsstore.rw().ro(), task, limit);
     }
@@ -346,7 +384,7 @@ pub const System = struct {
         const root_job = try self.alloc.create(Job);
         errdefer self.alloc.destroy(root_job);
 
-        root_job.* = try Job.initDone(self, sub_dir, id, try systemLimit());
+        root_job.* = try Job.initDone(self, sub_dir, id, self.limits);
         try self.root_job_cache.put(id, root_job);
         return root_job;
     }

@@ -229,7 +229,7 @@ pub fn main(init: std.process.Init) !void {
     var state_dir = try std.Io.Dir.openDirAbsolute(io, state_path, .{ .iterate = true });
     defer state_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, state_dir, try exec.Executor.create(io, alloc), .{});
+    var system = try sys.System.init(alloc, io, state_dir, try exec.Executor.create(io, alloc), .{ .limits = try sys.systemLimit() });
     defer system.deinit();
 
     // Host data a command produces (unwrapped build outputs and query trees)
@@ -1027,7 +1027,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
     const rw = system.fsstore.rw();
     const op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
-    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input });
     const job = spawned[1];
     _ = job.await() catch {};
 
@@ -1060,7 +1060,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     const rw = system.fsstore.rw();
     const bad_op = try zigcelium.marshal([]const u8, io, rw.wo(), "no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
-    const spawned = try system.spawn(rw.ro(), .{ .op_name = bad_op, .input = input }, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = bad_op, .input = input });
     const parent = spawned[1];
     _ = parent.await() catch {};
 
@@ -1097,7 +1097,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     const rw = system.fsstore.rw();
     const op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
-    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input }, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input });
     const job = spawned[1];
     _ = try job.await();
 

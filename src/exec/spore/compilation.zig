@@ -245,7 +245,7 @@ test "JobCompilation compiles a module and a script through jobs" {
         .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
-    const parent = (try system.spawn(rw.ro(), parent_task, try sys.systemLimit()))[1];
+    const parent = (try system.spawn(rw.ro(), parent_task))[1];
 
     const jc = parent.ctx();
     var jobc = JobCompilation.init(jc);

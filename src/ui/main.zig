@@ -22,7 +22,7 @@ pub fn main(init: std.process.Init) !void {
     var runtime_dir = try std.Io.Dir.openDirAbsolute(io, runtime_path, .{ .iterate = true });
     defer runtime_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, runtime_dir, try exec.Executor.create(io, alloc), .{});
+    var system = try sys.System.init(alloc, io, runtime_dir, try exec.Executor.create(io, alloc), .{ .limits = try sys.systemLimit() });
     defer system.deinit();
 
     const repo = git.Repo.open(dir, io) catch |err| {

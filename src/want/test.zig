@@ -689,7 +689,7 @@ const PlanFixture = struct {
                 .stdlib = stdlib,
             }),
         };
-        const spawned = try self.system.spawn(rw.ro(), task, try sys.systemLimit());
+        const spawned = try self.system.spawn(rw.ro(), task);
         const res = try spawned[1].await();
         const got = switch (res) {
             .ok => |v| v.value,
@@ -1571,7 +1571,7 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{});
+    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
     defer system.deinit();
 
     // Get the case's tree into this system's store, then build it.

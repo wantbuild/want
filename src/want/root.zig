@@ -190,7 +190,7 @@ pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.
                 .env = try exec.task_marshaller.makeAnyValue(exec.want_exec.BuildCtx, io, s.wo(), ctx),
             }),
         };
-        const spawned = try jsys.spawn(s.ro(), run_task, try sys.systemLimit());
+        const spawned = try jsys.spawn(s.ro(), run_task);
         sink.add(sink.ctx, .{
             .id = spawned[0],
             .job = spawned[1],

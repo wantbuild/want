@@ -570,7 +570,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     };
 
     // Spawn and await.
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -624,7 +624,7 @@ test "linux.cspawn enforces the memory limit" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, .{ .memory = 64 * 1024 * 1024 });
+    const result = try system.spawnWithLimit(rw.ro(), task, .{ .memory = 64 * 1024 * 1024 });
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -690,7 +690,7 @@ test "linux.cspawn enforces the cpu limit" {
 
     // A quarter of one core (250_000 microseconds per second), which fits
     // comfortably under the root's 75% budget on any host.
-    const result = try system.spawn(rw.ro(), task, .{ .memory = 256 * 1024 * 1024, .cpu = 250_000 });
+    const result = try system.spawnWithLimit(rw.ro(), task, .{ .memory = 256 * 1024 * 1024, .cpu = 250_000 });
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -757,7 +757,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -818,7 +818,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -879,7 +879,7 @@ test "linux.cspawn maps subordinate ids when the host has them" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -941,7 +941,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -999,7 +999,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
     // Wait until the container is up and the executor has registered the
@@ -1105,7 +1105,7 @@ test "linux.cspawn job is cancelled after exceeding max_duration" {
     var limit = try systemLimit();
     limit.max_duration = 1;
 
-    const result = try system.spawn(rw.ro(), task, limit);
+    const result = try system.spawnWithLimit(rw.ro(), task, limit);
     const job = result[1];
 
     // Let the container register its process group so the timeout's kill has a
@@ -1172,7 +1172,7 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
     // The container's write must land in the job's host-backed scratch dir
@@ -1216,7 +1216,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try System.init(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc), .{});
+    var system = try System.init(alloc, io, tmp.dir, try exec_root.Executor.create(io, alloc), .{ .limits = try systemLimit() });
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1249,7 +1249,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
     const res = try job.await();
     const got = switch (res) {
@@ -1286,7 +1286,7 @@ fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.
     const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, rw.wo(), cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1412,7 +1412,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1503,7 +1503,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
     const res = try job.await();
 
@@ -1571,7 +1571,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1628,7 +1628,7 @@ test "linux.cspawn wires no network unless --net is set" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1682,7 +1682,7 @@ test "linux.cspawn names the tun interface from the task" {
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -1736,7 +1736,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
             const op_list = try zmyc.marshal([]const u8, std.testing.io, wo_, "linux.cspawn");
             const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo_, cspawn_task);
             const task = Task{ .op_name = op_list, .input = input };
-            const result = try sys_.spawn(ro, task, try systemLimit());
+            const result = try sys_.spawn(ro, task);
             return try result[1].await();
         }
     };

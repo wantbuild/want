@@ -146,8 +146,7 @@ pub const Pipeline = struct {
             last_gen = snap.gen;
 
             const task = self.task.func(self.task.ctx, self.system.io, self.system.alloc, snap.wo(), snap.segment()) catch continue;
-            const root_limit = sys.systemLimit() catch continue;
-            const spawned = self.system.spawn(snap.ro, task, root_limit) catch continue;
+            const spawned = self.system.spawn(snap.ro, task) catch continue;
             self.state_lock.lockUncancelable(self.system.io);
             self.last_spawned = spawned[0];
             self.state_lock.unlock(self.system.io);

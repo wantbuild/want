@@ -78,8 +78,15 @@ test "system spawns mvm.identity task and awaits result" {
         .input = input,
     };
 
-    const result = try system.spawn(mem.ro(), task, try systemLimit());
+    const result = try system.spawn(mem.ro(), task);
     const job = result[1];
+
+    // A root job spawned without an explicit ceiling gets both its limit and
+    // its resource set from the caller-provided System.limits.
+    try std.testing.expectEqual(system.limits.memory, job.limit.memory);
+    try std.testing.expectEqual(system.limits.cpu, job.limit.cpu);
+    try std.testing.expectEqual(system.limits.memory, job.budget.memory.capacity);
+    try std.testing.expectEqual(system.limits.cpu, job.budget.cpu.capacity);
 
     const res = try job.await();
     const got = switch (res) {
@@ -333,7 +340,7 @@ test "job is cancelled after exceeding max_duration" {
     var limit = try systemLimit();
     limit.max_duration = 1;
 
-    const result = try system.spawn(rw.ro(), task, limit);
+    const result = try system.spawnWithLimit(rw.ro(), task, limit);
     const job = result[1];
 
     // The ceiling elapses and the job is cancelled automatically; its result

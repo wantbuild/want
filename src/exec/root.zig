@@ -494,7 +494,7 @@ test "executor returns a pre-seeded cached download result" {
     const seeded_fqid = sys.FQJobID{ .created_at = 1, .random = 2 };
     try Executor.concrete(system.execs).cache.put(std.testing.io, task, seeded_fqid, cached);
 
-    const spawned = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), task);
     const job = spawned[1];
 
     const res = try job.await();

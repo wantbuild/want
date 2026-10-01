@@ -156,7 +156,7 @@ fn runSetRef(system: *sys.System, io: std.Io, msg: []const u8, tree: wantfs.Segm
     };
     const op_list = try zigcelium.marshal([]const u8, io, wo, upload.OP_GIT_SET_REF);
     const input = try exec_root.task_marshaller.makeAnyValue(upload.GitSetRefTask, io, wo, task);
-    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_list, .input = input }, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), .{ .op_name = op_list, .input = input });
     const job = spawned[1];
     const res = try job.await();
     return .{ .job = job, .res = res };

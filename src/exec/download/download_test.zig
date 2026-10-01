@@ -127,7 +127,7 @@ test "download.checked injects internet and verifies the callback FS" {
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), task);
     const res = try spawned[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -163,7 +163,7 @@ test "download.checked reports the actual checksum on mismatch" {
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
-    const spawned = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const spawned = try system.spawn(rw.ro(), task);
     const res = try spawned[1].await();
     const err_val = switch (res) {
         .ok => return error.Unexpected,
@@ -214,7 +214,7 @@ test "system spawns download.oci_image root job" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
     const got = job.await();
@@ -278,7 +278,7 @@ test "system spawns download.file root job" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
     const got = job.await();
@@ -332,7 +332,7 @@ fn downloadFileBytes(alloc: std.mem.Allocator, urls: [][]const u8, expected: sto
     const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -491,7 +491,7 @@ test "download.tree stitches chunks from multiple URLs" {
     const input = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
-    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const res = try result[1].await();
     const got = switch (res) {
         .ok => |v| v.value,
@@ -546,7 +546,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
     const res = job.await() catch |err| {
@@ -632,7 +632,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .input = input,
         };
 
-        const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+        const result = try system.spawn(rw.ro(), task);
         const job = result[1];
 
         const res = job.await() catch |err| {
@@ -686,7 +686,7 @@ test "download.oci_image pulls a container image from a mock registry" {
         .input = input,
     };
 
-    const result = try system.spawn(rw.ro(), task, try sys.systemLimit());
+    const result = try system.spawn(rw.ro(), task);
     const job = result[1];
 
     const res = try job.await();
