@@ -7,12 +7,18 @@
 const std = @import("std");
 const model = @import("model.zig");
 
-/// Glyphs for the left margin state column. A successful job shows a heavy
-/// check when it did the work and a light check when the value came from the
-/// task cache; a spawned job shows a dim ○ until it is admitted, and a queued
-/// job a Q until a worker starts it.
+/// Glyphs for the left margin state column. Every completed job shows the same
+/// heavy check; the marker column immediately to its left says how the result
+/// was obtained: a black rightwards arrowhead when the job's op actually ran,
+/// a flag when the value came from the task cache. Both markers are plain text
+/// glyphs (U+27A4, U+26F3) that terminals draw with the cell-aligned text
+/// font; emoji-presentation codepoints (e.g. U+1F528) render with the
+/// color-emoji font, whose metrics do not match the tree's one-column margin.
+/// Pending and failed jobs leave the marker column blank. A spawned job shows
+/// a dim ○ until it is admitted, and a queued job a Q until a worker starts it.
+const glyph_built = "➤";
+const glyph_cached = "⛳";
 const glyph_ok = "✔";
-const glyph_cached = "✓";
 const glyph_failed = "✗";
 const glyph_spawned = "○";
 const glyph_queued = "Q";
@@ -86,6 +92,9 @@ fn renderBar(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, snap: *
     else
         .ok;
 
+    // The build's own line has no built/cached marker; the blank marker column
+    // keeps its state glyph in the same column as every job's.
+    try bar.writer.writeByte(' ');
     if (opts.color) try bar.writer.writeAll(stateColor(root_state));
     try bar.writer.writeAll(stateGlyph(root_state, opts.spinner));
     if (opts.color) try bar.writer.writeAll(col_reset);
@@ -346,14 +355,19 @@ fn appendNodeLine(
         try rest.writer.print("  ({d} children)", .{node.children.len});
     }
 
-    const glyph = switch (node.state) {
-        .ok => if (node.computed_by != null) glyph_cached else glyph_ok,
-        else => stateGlyph(node.state, opts.spinner),
+    // The marker column says how a completed job got its result — the arrowhead
+    // when its op ran, the flag when the task cache served it — and stays
+    // blank for every other state so the state glyphs line up.
+    const marker = switch (node.state) {
+        .ok => if (node.computed_by != null) glyph_cached else glyph_built,
+        else => " ",
     };
+    const glyph = stateGlyph(node.state, opts.spinner);
 
-    // The left margin is the state glyph followed by the job's elapsed time in
-    // brackets: a dim ○ before admission, a Q while it waits in the queue, a
-    // spinner while it runs, a check (or x) once it finishes, and the duration
+    // The left margin is the built/cached marker, the state glyph, and the
+    // job's elapsed time in brackets: a arrowhead or flag before a completed
+    // job's check, a blank column otherwise, a dim ○ before admission, a Q
+    // while it waits in the queue, a spinner while it runs, and the duration
     // either way. The number is right-aligned to the widest duration in the
     // frame so the bodies line up.
     var dur_buf: [24]u8 = undefined;
@@ -375,18 +389,19 @@ fn appendNodeLine(
     mi += 1;
     const margin = margin_buf[0..mi];
 
-    // Width: prefix + glyph + margin + space + the rest, truncated to the
-    // terminal. The prefix and margin are plain text, and `rest` is truncated
-    // before any color codes are added, so a cut can never land inside an
-    // escape sequence.
+    // Width: prefix + marker + glyph + margin + space + the rest, truncated to
+    // the terminal. The prefix and margin are plain text, and `rest` is
+    // truncated before any color codes are added, so a cut can never land
+    // inside an escape sequence.
     const prefix_trunc = truncateWidth(prefix, opts.width -| 2);
-    const fixed_w = displayWidth(prefix_trunc) + 1 + margin.len + 1;
+    const fixed_w = displayWidth(prefix_trunc) + displayWidth(marker) + 1 + margin.len + 1;
     const avail = opts.width -| fixed_w;
     const rest_trunc = truncateWidth(rest.written(), avail);
 
     var line = std.ArrayListUnmanaged(u8).empty;
     defer line.deinit(alloc);
     try line.appendSlice(alloc, prefix_trunc);
+    try line.appendSlice(alloc, marker);
     if (opts.color) try line.appendSlice(alloc, stateColor(node.state));
     try line.appendSlice(alloc, glyph);
     if (opts.color) try line.appendSlice(alloc, col_reset);
@@ -569,19 +584,20 @@ test "render draws the build root with a spinner while it runs" {
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
-    try testing.expect(std.mem.startsWith(u8, text, "⠋[1.000s] want build · started 1970-01-01 00:00:00Z"));
+    try testing.expect(std.mem.startsWith(u8, text, " ⠋[1.000s] want build · started 1970-01-01 00:00:00Z"));
 }
 
 test "render draws spawned, queued, and running jobs with their state glyphs" {
     var roots = [_]model.Node{ testLeaf(.spawned, "want.init"), testLeaf(.queued, "want.plan"), testLeaf(.running, "mvm.run") };
     const snap = model.Snapshot{ .started_ms = 0, .now_ms = 1400, .roots = &roots };
 
-    // Spawned, queued, and running jobs all count as in flight in the bar.
+    // Spawned, queued, and running jobs all count as in flight in the bar,
+    // and each leaves the built/cached marker column blank.
     const plain = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(plain);
-    try testing.expect(std.mem.indexOf(u8, plain, "○[0.400s] want.init") != null);
-    try testing.expect(std.mem.indexOf(u8, plain, "Q[0.400s] want.plan") != null);
-    try testing.expect(std.mem.indexOf(u8, plain, "⠋[0.400s] mvm.run") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, " ○[0.400s] want.init") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, " Q[0.400s] want.plan") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, " ⠋[0.400s] mvm.run") != null);
     try testing.expect(std.mem.indexOf(u8, plain, "run: 3") != null);
 
     // The ○ is dim, the Q orange (xterm 256-color 208), the spinner yellow.
@@ -601,8 +617,9 @@ test "render puts each job's elapsed time in the left margin behind its state" {
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
-    // A finished job keeps its total duration next to the check.
-    try testing.expect(std.mem.indexOf(u8, text, "✔[0.200s] want.plan") != null);
+    // A finished job keeps its total duration next to the check, with the
+    // arrowhead marking that the op ran.
+    try testing.expect(std.mem.indexOf(u8, text, "➤✔[0.200s] want.plan") != null);
     // A running job shows a spinner frame and the time so far.
     try testing.expect(std.mem.indexOf(u8, text, "[0.400s] want.pick") != null);
     // The duration is not repeated in the body.
@@ -620,8 +637,8 @@ test "render aligns durations to the widest in the frame" {
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
-    try testing.expect(std.mem.indexOf(u8, text, "✔[ 1.200s] fast") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "✔[30.001s] slow") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "➤✔[ 1.200s] fast") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "➤✔[30.001s] slow") != null);
 }
 
 test "render keeps failures visible when the tree is capped" {
@@ -655,7 +672,7 @@ test "render collapses the children of a completed job" {
     defer testing.allocator.free(text);
 
     // The finished job keeps its line and check; its children are collapsed.
-    try testing.expect(std.mem.indexOf(u8, text, "✔[0.200s] root") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "➤✔[0.200s] root") != null);
     try testing.expect(std.mem.indexOf(u8, text, "child-a") == null);
     try testing.expect(std.mem.indexOf(u8, text, "child-b") == null);
     // Collapsed children are hidden, not cut, so there is no summary line.
@@ -700,7 +717,7 @@ test "render keeps a failure visible under a completed ancestor" {
     try testing.expect(std.mem.indexOf(u8, text, "grand-a") == null);
 }
 
-test "render marks a cached result with a light check" {
+test "render marks built and cached results in the marker column" {
     var nodes = [_]model.Node{ testLeaf(.ok, "cached-op"), testLeaf(.ok, "ran-op") };
     nodes[0].computed_by = .{ .created_at = 7, .random = 9 };
     const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &nodes };
@@ -708,10 +725,11 @@ test "render marks a cached result with a light check" {
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
     defer testing.allocator.free(text);
 
-    // Light check: the value was served from the task cache.
-    try testing.expect(std.mem.indexOf(u8, text, "✓[0.200s] cached-op") != null);
-    // Heavy check: the op actually ran.
-    try testing.expect(std.mem.indexOf(u8, text, "✔[0.200s] ran-op") != null);
+    // Flag: the value was served from the task cache. Both completed jobs
+    // still show the same heavy check.
+    try testing.expect(std.mem.indexOf(u8, text, "⛳✔[0.200s] cached-op") != null);
+    // Hammer: the op actually ran.
+    try testing.expect(std.mem.indexOf(u8, text, "➤✔[0.200s] ran-op") != null);
 }
 
 test "render truncates lines to the requested width" {
@@ -745,6 +763,8 @@ test "render omits ANSI codes when color is disabled" {
     const plain = try render(testing.allocator, &snap, .{ .width = 120, .max_lines = 10, .color = false });
     defer testing.allocator.free(plain);
     try testing.expect(std.mem.indexOfScalar(u8, plain, 0x1b) == null);
+    // A failed job leaves the built/cached marker column blank.
+    try testing.expect(std.mem.indexOf(u8, plain, " ✗[0.200s] mvm.run") != null);
 
     const colored = try render(testing.allocator, &snap, .{ .width = 120, .max_lines = 10, .color = true });
     defer testing.allocator.free(colored);

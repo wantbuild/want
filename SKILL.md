@@ -52,8 +52,8 @@ Environment:
 
 **Live job tree.** On a tty, `build`, `build-git`, `ls`, and `cat` render a
 live job tree on stdout while they run. Every line — starting with the build's
-own root line — follows the same pattern: a state glyph and the elapsed time
-in the left margin, then the rest. The root line reads
+own root line — follows the same pattern: a marker column, a state glyph, and
+the elapsed time in the left margin, then the rest. The root line reads
 `⠋[2.600s] want build · started <UTC> · OK: <n> · run: <n> · fail: <n>`, and
 each job spawned by this invocation (the `want.plan` root, one `mvm.run` root
 per target, and their descendants) follows with its op, planning file, job ID,
@@ -62,11 +62,14 @@ admitted to the queue yet, an orange `Q` while it waits in the job queue
 (`Q[0.041s]`), a spinner while it runs (`⠋[1.200s]`), and a check with the
 total duration once it finishes (`✔[30.001s]`; a red `x` for failures). The
 root line's `run:` counter counts jobs still in flight: spawned, queued, and
-running. The check is heavy (`✔`) when the job's op actually ran and
-light (`✓`) when its result was served from the task cache. A job that
-finishes keeps its own line but collapses its descendants, so a completed
-subtree is one line with its check; a branch containing a failure stays
-rendered, and failed jobs are kept even when the tree is cut to the terminal.
+running. Every completed job shows the same heavy check (`✔`); the marker
+column immediately to its left says how the result was obtained: an arrowhead
+(`➤`) when the job's op actually ran, and a flag (`⛳`) when the result was
+served from the task cache. Pending and failed jobs leave that column blank.
+A job that finishes keeps its own line but collapses its descendants, so a
+completed subtree is one line with its check; a branch containing a failure
+stays rendered, and failed jobs are kept even when the tree is cut to the
+terminal.
 When a build fails, the log streams (`stdout`/`stderr`) of every failed job are
 printed below the frozen tree, so the failing op's output — compiler errors,
 container stderr — is visible without digging through the state directory.

@@ -4,9 +4,9 @@
 //! root want.build job, the plan/sub-build/target jobs beneath it, and every
 //! descendant), with a fixed top bar showing the build's start time, an OK
 //! counter, running/failed counts, and elapsed time. A job that finishes keeps
-//! its own line (with a heavy check when it ran, a light one when its result
-//! came from the task cache) but collapses its descendants; failed jobs stay
-//! rendered with a red x, along with the branch that led to them.
+//! its own line (with an arrowhead before its check when it ran, a flag when its
+//! result came from the task cache) but collapses its descendants; failed jobs
+//! stay rendered with a red x, along with the branch that led to them.
 //!
 //! The module is deliberately free of raylib (and of the `ui` module) so the
 //! static CLI can link it; it depends only on `sys` and `want`.
