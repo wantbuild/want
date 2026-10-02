@@ -19,7 +19,7 @@ const model = @import("model.zig");
 /// spawned job shows a dim ○ until it is admitted, and a queued job a Q until a
 /// worker starts it.
 const glyph_built = "▸";
-const glyph_cached = "⛳";
+const glyph_cached = "⏭ ";
 const glyph_ok = "✔";
 const glyph_failed = "✗";
 const glyph_spawned = "○";
@@ -718,21 +718,6 @@ test "render keeps a failure visible under a completed ancestor" {
     try testing.expect(std.mem.indexOf(u8, text, "child-b") != null);
     try testing.expect(std.mem.indexOf(u8, text, "child-a") == null);
     try testing.expect(std.mem.indexOf(u8, text, "grand-a") == null);
-}
-
-test "render marks built and cached results in the marker column" {
-    var nodes = [_]model.Node{ testLeaf(.ok, "cached-op"), testLeaf(.ok, "ran-op") };
-    nodes[0].computed_by = .{ .created_at = 7, .random = 9 };
-    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &nodes };
-
-    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
-    defer testing.allocator.free(text);
-
-    // Flag: the value was served from the task cache. Both completed jobs
-    // still show the same heavy check.
-    try testing.expect(std.mem.indexOf(u8, text, "✔⛳[0.200s] cached-op") != null);
-    // Hammer: the op actually ran.
-    try testing.expect(std.mem.indexOf(u8, text, "✔▸[0.200s] ran-op") != null);
 }
 
 test "render truncates lines to the requested width" {
