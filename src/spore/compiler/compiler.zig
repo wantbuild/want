@@ -322,6 +322,13 @@ pub const Compiler = struct {
             try file_scopes.append(self.allocator, scope);
         }
 
+        // Every parsed LUT is validated before lowering, so duplicate keys
+        // are diagnosed even in unused defs, macro templates, and nested
+        // case lists.
+        for (ctx._asts.items) |root| {
+            try checkLUTDuplicates(diags, self.treeView(), root);
+        }
+
         // Pass 1 (collect): gather every def's name/AST and resolve import
         // bindings, so cross-file references resolve regardless of file order.
         for (ctx._asts.items[1..], 0..) |root, i| {
@@ -781,6 +788,12 @@ pub const Compiler = struct {
 
         const root = try self.parseInto(file.contents, diags);
         try ctx._asts.append(self.allocator, root);
+
+        // Every parsed LUT is validated before lowering, so duplicate keys
+        // are diagnosed even in unused defs and nested case lists.
+        for (ctx._asts.items) |r| {
+            try checkLUTDuplicates(diags, self.treeView(), r);
+        }
 
         var scope = FileScope.init(self.allocator);
         defer scope.deinit();
@@ -1403,6 +1416,17 @@ pub const Compiler = struct {
                 }
                 return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
             },
+            // A LUT encodes flat like a Table: the cases' keys and values as
+            // one list. It has no runtime meaning of its own.
+            .LUT => |cases| {
+                var items: std.ArrayList(myc.AnyValue) = .empty;
+                defer items.deinit(self.allocator);
+                for (cases) |case| {
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, case[0]));
+                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, case[1]));
+                }
+                return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
+            },
             // A Spore encodes flat like a Table: each statement's value in
             // order (macro templates arrive here as bodies).
             .Spore => |body| {
@@ -1465,6 +1489,10 @@ fn collectUsedNames(alloc: std.mem.Allocator, tree: astx.Tree, roots: []const as
                 .Table => |rows| for (rows) |pair| {
                     try c.walk(pair[0]);
                     try c.walk(pair[1]);
+                },
+                .LUT => |cases| for (cases) |case| {
+                    try c.walk(case[0]);
+                    try c.walk(case[1]);
                 },
                 .Inputs => |rows| for (rows) |pair| {
                     try c.walk(pair[0]);
@@ -1537,6 +1565,10 @@ fn collectDefRefNames(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.N
                     try c.walk(pair[0]);
                     try c.walk(pair[1]);
                 },
+                .LUT => |cases| for (cases) |case| {
+                    try c.walk(case[0]);
+                    try c.walk(case[1]);
+                },
                 // Parameter names are binders, not reads; their types are.
                 .Inputs => |rows| for (rows) |pair| try c.walk(pair[1]),
                 .Lambda => |lambda| {
@@ -1562,6 +1594,87 @@ fn collectDefRefNames(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.N
     var ctx = Ctx{ .tree = tree, .refs = &refs, .alloc = alloc };
     try ctx.walk(root);
     return refs;
+}
+
+/// checkLUTDuplicates walks a parsed root and diagnoses every lookup table
+/// that names the same key twice. Keys compare structurally
+/// (Tree.nodesEqual: literal contents are normalized, composites compare
+/// child-wise); layout cases are skipped, and each duplicate is reported at
+/// the later key's span. The walk continues after a duplicate so every
+/// occurrence in a source is reported, matching the compiler's multi-error
+/// recovery.
+fn checkLUTDuplicates(diags: *Diagnostics, tree: astx.Tree, root: ast_mod.Node) anyerror!void {
+    const Ctx = struct {
+        tree: astx.Tree,
+        diags: *Diagnostics,
+
+        fn walk(c: *@This(), node: ast_mod.Node) anyerror!void {
+            switch (c.tree.asUnion(node)) {
+                .LUT => |cases| {
+                    try c.check(cases);
+                    // Keys are compile-time data, but a key may be any AST:
+                    // recurse into both members (skipping layout) so nested
+                    // LUTs are checked too.
+                    for (cases) |case| {
+                        for (case) |member| {
+                            if (!ast_mod.isLayout(member)) try c.walk(member);
+                        }
+                    }
+                },
+                .SExpr => |children| for (children) |child| try c.walk(child),
+                .Tuple => |children| for (children) |child| try c.walk(child),
+                .Array => |children| for (children) |child| try c.walk(child),
+                .Table, .Inputs => {
+                    const rows = switch (c.tree.asUnion(node)) {
+                        .Table => |r| r,
+                        .Inputs => |r| r,
+                        else => unreachable,
+                    };
+                    for (rows) |pair| {
+                        for (pair) |member| {
+                            if (!ast_mod.isLayout(member)) try c.walk(member);
+                        }
+                    }
+                },
+                .DotPair => |pair| {
+                    try c.walk(pair[0]);
+                    try c.walk(pair[1]);
+                },
+                .Lambda => |lambda| {
+                    try c.walk(lambda.input);
+                    try c.walk(lambda.out_type);
+                    try c.walk(lambda.body);
+                },
+                .Lazy => |lazy| {
+                    try c.walk(lazy.out_type);
+                    try c.walk(lazy.body);
+                },
+                .Spore => |body| {
+                    var it = astx.ElementIterator{ .tree = c.tree, .spore = body };
+                    while (it.next()) |elem| switch (elem) {
+                        .bind => |b| try c.walk(b.value),
+                        .loose => |expr| try c.walk(expr),
+                    };
+                },
+                else => {},
+            }
+        }
+
+        fn check(c: *@This(), cases: []const ast_mod.Case) anyerror!void {
+            for (cases, 0..) |case, i| {
+                if (ast_mod.isLayout(case[0]) or ast_mod.isLayout(case[1])) continue;
+                for (cases[0..i]) |prev| {
+                    if (ast_mod.isLayout(prev[0]) or ast_mod.isLayout(prev[1])) continue;
+                    if (!c.tree.nodesEqual(prev[0], case[0])) continue;
+                    const s = c.tree.diagSpan(case[0]);
+                    try errors.recordErr(c.diags, error.DuplicateCaseKey, s[0], s[1]);
+                    break;
+                }
+            }
+        }
+    };
+    var ctx = Ctx{ .tree = tree, .diags = diags };
+    try ctx.walk(root);
 }
 
 const Pair = struct {

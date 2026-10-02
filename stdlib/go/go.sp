@@ -313,7 +313,7 @@ goFailed = \(av: AnyValue) Unit {
 /// output tree.
 .checkExit = \(code: B8) Unit {
     (#match (#eq code (B8 0)) {
-        0: (#apply goFailed (#anyValue (String "go: command exited with a non-zero status"))),
-        1: {},
+        0 => (#apply goFailed (#anyValue (String "go: command exited with a non-zero status"))),
+        1 => {},
     })
 }

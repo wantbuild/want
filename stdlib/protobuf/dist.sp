@@ -38,8 +38,8 @@ b = (#import "build")
 /// "win" there).
 osName = \(os: String) String {
     (#match (#eq os "windows") {
-        0: os,
-        1: "win",
+        0 => os,
+        1 => "win",
     })
 }
 
@@ -48,17 +48,17 @@ osName = \(os: String) String {
 /// not the Go spellings.
 archName = \(arch: String) String {
     (#match (#eq arch "amd64") {
-        0: (#match (#eq arch "arm64") {
-            0: (#match (#eq arch "386") {
-                0: (#match (#eq arch "ppc64le") {
-                    0: arch,
-                    1: "ppcle_64",
+        0 => (#match (#eq arch "arm64") {
+            0 => (#match (#eq arch "386") {
+                0 => (#match (#eq arch "ppc64le") {
+                    0 => arch,
+                    1 => "ppcle_64",
                 }),
-                1: "x86_32",
+                1 => "x86_32",
             }),
-            1: "aarch_64",
+            1 => "aarch_64",
         }),
-        1: "x86_64",
+        1 => "x86_64",
     })
 }
 

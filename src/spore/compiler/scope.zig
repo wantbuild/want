@@ -335,6 +335,7 @@ pub const CaptureWalker = struct {
                 }
             },
             .Table => |table| for (table) |pair| try self.walkNode(pair[1]),
+            .LUT => |cases| for (cases) |case| try self.walkNode(case[1]),
             .Inputs => |rows| for (rows) |pair| try self.walkNode(pair[1]),
             // A nested lambda compiles to its own Proc value; its own body is
             // analyzed (against this scope) when it is compiled.

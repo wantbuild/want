@@ -52,7 +52,7 @@ SExpr are used for computation
 They are also used for compiler directives
 ```
 (#list 1 2 3 4)
-(#match x {0: "a", 1: "b"})
+(#match x {0 => "a", 1 => "b"})
 ```
 
 Types, products, sums, and arrays can be called.
@@ -129,6 +129,21 @@ Tables are comma separated lists of pairs, where a pair is expressed with a join
   "c": 789,
 }
 ```
+
+### LUT
+A LUT (look-up table) is a comma separated list of Cases, where a Case joins
+a key and a value with `=>`. The `#match` directive's case list is a LUT; a
+case matches when the input equals the case's key.
+```
+{
+  "a" => 123,
+  "b" => 456,
+  "c" => 789,
+}
+```
+The compiler rejects a LUT that names the same key more than once. Keys
+compare structurally: composites compare child-wise, and literal contents are
+normalized (e.g. `1` and `01` are the same key).
 
 ### Lambda
 Lambdas are used to build procedures and closures.

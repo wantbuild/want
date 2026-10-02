@@ -154,8 +154,8 @@ failJob = \(av: AnyValue) Unit {
 /// Unit convention (AnyValue output), so the fault arm erases.
 jobResultValue = \(r: JobResult) Unit {
     (#match (#which r) {
-        0: (r 0),
-        1: (#apply failJob (r 1)),
+        0 => (r 0),
+        1 => (#apply failJob (r 1)),
     })
 }
 
@@ -167,7 +167,7 @@ jobResultValue = \(r: JobResult) Unit {
     st      = (inspect jc done_id)
 
     (#match (#which st) {
-        0: (#apply failJob (#anyValue st)),
-        1: (jobResultValue (st 1)),
+        0 => (#apply failJob (#anyValue st)),
+        1 => (jobResultValue (st 1)),
     })
 }

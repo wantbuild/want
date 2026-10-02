@@ -18,6 +18,7 @@ pub const Tag = enum(u5) {
     Array,
 
     Table,
+    LUT,
     Inputs,
     DotPair,
     Bind,
@@ -81,6 +82,7 @@ pub const Node = packed struct(u72) {
             .Array => |s| fromNodes(.Array, nodes, s),
             .Spore => |s| fromNodes(.Spore, nodes, s.nodes),
             .Table => |pairs| fromPairNodes(.Table, nodes, pairs),
+            .LUT => |cases| fromPairNodes(.LUT, nodes, cases),
             .Inputs => |pairs| fromPairNodes(.Inputs, nodes, pairs),
 
             else => error.Unrepresentable,
@@ -126,6 +128,8 @@ pub const Node = packed struct(u72) {
             .DotPair => .{ .DotPair = .{ nodes[self.beg], nodes[self.beg + 1] } },
             // since Row is just a pair, reinterpret nodes from beg..end as []const Row
             .Table => .{ .Table = pairSlice(Row, nodes[self.beg..self.end]) },
+            // since Case is just a pair, reinterpret nodes from beg..end as []const Case
+            .LUT => .{ .LUT = pairSlice(Case, nodes[self.beg..self.end]) },
             // since Input is just a pair, reinterpret nodes from beg..end as []const Input
             .Inputs => .{ .Inputs = pairSlice(Input, nodes[self.beg..self.end]) },
             // Bind children are relative to the containing Spore's child
@@ -247,6 +251,12 @@ pub const Row = [2]Node;
 /// { ak: av, bk : bv, ... yk: yv, zk: zv}
 pub const Table = []const Row;
 
+/// Case is two nodes separated by a `=>` contained in a LUT.
+/// It is not a proper Node.
+pub const Case = [2]Node;
+/// { ak => av, bk => bv, ... yk => yv, zk => zv}
+pub const LUT = []const Case;
+
 // Input is two nodes separated by a : contained in an Inputs
 // It is not a proper Node
 pub const Input = [2]Node;
@@ -337,6 +347,7 @@ pub const Union = union(Tag) {
     Array: Array,
 
     Table: Table,
+    LUT: LUT,
     Inputs: Inputs,
     DotPair: DotPair,
     Bind: Bind,

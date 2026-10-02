@@ -307,7 +307,8 @@ const Printer = struct {
             .SExpr => |children| try self.writeSExpr(node, children),
             .Tuple => |children| try self.writeCommaList(node, '{', '}', children),
             .Array => |children| try self.writeCommaList(node, '[', ']', children),
-            .Table => |rows| try self.writeTable(node, rows, '{', '}'),
+            .Table => |rows| try self.writePairs(node, rows, '{', '}', ": "),
+            .LUT => |cases| try self.writePairs(node, cases, '{', '}', " => "),
             .Inputs => |rows| try self.writeInputs(rows),
             .Spore => |spore| try self.writeBody(spore, .value),
             .Lambda => |lambda| {
@@ -520,22 +521,23 @@ const Printer = struct {
         try self.w.writeByte(close);
     }
 
-    /// writeTable writes a `{key: value, ...}` table. Like arrays and tuples,
-    /// a trailing comma keeps it vertical (one row per line, with a trailing
-    /// comma), as does any comment row; without either it stays on a single
-    /// line when it fits in max_inline, and otherwise breaks vertically.
-    fn writeTable(self: *Printer, node: ast.Node, rows: []const ast.Row, open: u8, close: u8) anyerror!void {
+    /// writePairs writes a `{key sep value, ...}` pair list: a Table with
+    /// `": "` or a LUT with `" => "`. Like arrays and tuples, a trailing
+    /// comma keeps it vertical (one row per line, with a trailing comma), as
+    /// does any comment row; without either it stays on a single line when it
+    /// fits in max_inline, and otherwise breaks vertically.
+    fn writePairs(self: *Printer, node: ast.Node, rows: []const ast.Row, open: u8, close: u8, sep: []const u8) anyerror!void {
         // A comment can never be rendered inline: it would swallow the rest
         // of the line on re-parse, and its text would be dropped.
-        const has_layout = tableHasLayout(rows);
+        const has_layout = pairsHaveLayout(rows);
 
         if (self.measuring) {
-            if (has_layout) return self.writeVerticalTable(rows, open, close);
-            return self.writeInlineTable(rows, open, close);
+            if (has_layout) return self.writeVerticalPairs(rows, open, close, sep);
+            return self.writeInlinePairs(rows, open, close, sep);
         }
 
         if (node.trailing_comma or has_layout) {
-            return self.writeVerticalTable(rows, open, close);
+            return self.writeVerticalPairs(rows, open, close, sep);
         }
 
         var measure_buf: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
@@ -547,7 +549,7 @@ const Printer = struct {
             .indent = self.indent,
             .measuring = true,
         };
-        try mp.writeInlineTable(rows, open, close);
+        try mp.writeInlinePairs(rows, open, close, sep);
         const one_line = measure_buf.written();
         const fits = std.mem.indexOfScalar(u8, one_line, '\n') == null and
             self.indent * indent_width + one_line.len <= max_inline;
@@ -555,29 +557,29 @@ const Printer = struct {
             try self.w.writeAll(one_line);
             return;
         }
-        return self.writeVerticalTable(rows, open, close);
+        return self.writeVerticalPairs(rows, open, close, sep);
     }
 
-    fn writeInlineTable(self: *Printer, rows: []const ast.Row, open: u8, close: u8) anyerror!void {
+    fn writeInlinePairs(self: *Printer, rows: []const ast.Row, open: u8, close: u8, sep: []const u8) anyerror!void {
         try self.w.writeByte(open);
         for (rows, 0..) |row, i| {
             if (i != 0) try self.w.writeAll(", ");
             try self.writeNode(row[0]);
-            try self.w.writeAll(": ");
+            try self.w.writeAll(sep);
             try self.writeNode(row[1]);
         }
         try self.w.writeByte(close);
     }
 
-    fn writeVerticalTable(self: *Printer, rows: []const ast.Row, open: u8, close: u8) anyerror!void {
+    fn writeVerticalPairs(self: *Printer, rows: []const ast.Row, open: u8, close: u8, sep: []const u8) anyerror!void {
         if (rows.len == 0) {
             try self.w.writeByte(open);
             try self.w.writeByte(close);
             return;
         }
 
-        // Vertical form aligns the `:` across rows when every key is simple.
-        // Comment rows take no part in the alignment.
+        // Vertical form aligns the separator across rows when every key is
+        // simple. Comment rows take no part in the alignment.
         var key_width: ?usize = 0;
         for (rows) |row| {
             if (layoutRowNode(row) != null) continue;
@@ -621,7 +623,7 @@ const Printer = struct {
                     while (pad > 0) : (pad -= 1) try self.w.writeByte(' ');
                 }
             }
-            try self.w.writeAll(": ");
+            try self.w.writeAll(sep);
             try self.writeNode(row[1]);
             try self.w.writeByte(',');
             if (self.childSpan(row[1], cursor)) |s| {
@@ -708,6 +710,9 @@ const Printer = struct {
             .Table => {
                 return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).Table, hint), '{', '}');
             },
+            .LUT => {
+                return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).LUT, hint), '{', '}');
+            },
             .Inputs => {
                 return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).Inputs, hint), '(', ')');
             },
@@ -752,7 +757,7 @@ const Printer = struct {
     fn locateEmpty(self: *Printer, node: ast.Node, hint: usize) ?Span {
         const open: u8 = switch (node.tag) {
             .SExpr, .Inputs => '(',
-            .Tuple, .Table, .Spore => '{',
+            .Tuple, .Table, .LUT, .Spore => '{',
             .Array => '[',
             else => return null,
         };
@@ -763,7 +768,7 @@ const Printer = struct {
             else => unreachable,
         };
         var i = hint;
-        while (i < self.buf.len and (isSpace(self.buf[i]) or self.buf[i] == ',' or self.buf[i] == '=' or self.buf[i] == ':')) i += 1;
+        while (i < self.buf.len and (isSpace(self.buf[i]) or self.buf[i] == ',' or self.buf[i] == '=' or self.buf[i] == '>' or self.buf[i] == ':')) i += 1;
         if (i >= self.buf.len or self.buf[i] != open) return null;
         var j = i + 1;
         while (j < self.buf.len and isSpace(self.buf[j])) j += 1;
@@ -912,6 +917,13 @@ const Printer = struct {
                 }
                 return false;
             },
+            .LUT => |cases| {
+                for (cases) |case| {
+                    if (layoutRowNode(case) != null) return true;
+                    if (self.nodeForces(case[0]) or self.nodeForces(case[1])) return true;
+                }
+                return false;
+            },
             .Inputs => |rows| {
                 for (rows) |row| {
                     if (self.nodeForces(row[0]) or self.nodeForces(row[1])) return true;
@@ -983,17 +995,18 @@ const Span = struct {
     end: usize,
 };
 
-/// layoutRowNode returns a Table row's layout node, or null for a real
-/// key/value row. A comment row keeps its Comment node in both member slots.
+/// layoutRowNode returns a Table row's or LUT case's layout node, or null for
+/// a real key/value pair. A comment row keeps its Comment node in both member
+/// slots.
 fn layoutRowNode(row: ast.Row) ?ast.Node {
     if (ast.isLayout(row[0])) return row[0];
     if (ast.isLayout(row[1])) return row[1];
     return null;
 }
 
-/// tableHasLayout reports whether any of a Table's rows is layout (a comment)
-/// rather than a key/value pair.
-fn tableHasLayout(rows: []const ast.Row) bool {
+/// pairsHaveLayout reports whether any of a pair list's rows is layout (a
+/// comment) rather than a key/value pair.
+fn pairsHaveLayout(rows: []const ast.Row) bool {
     for (rows) |row| {
         if (layoutRowNode(row) != null) return true;
     }
@@ -1134,6 +1147,29 @@ test "collections and comments" {
         .{
             "x = 1 // trailing\ny = 2",
             "x = 1 // trailing\ny = 2\n",
+        },
+    };
+    for (cases) |case| {
+        try expectFormat(allocator, case[0], case[1]);
+    }
+}
+
+test "lookup tables format like tables with fat arrows" {
+    const allocator = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "{\"a\" => 1, \"b\" => 2}", "{\"a\" => 1, \"b\" => 2}\n" },
+        .{ "{\"a\" => 1, \"b\" => 2,}", "{\n    \"a\" => 1,\n    \"b\" => 2,\n}\n" },
+        .{ "{0 => \"a\", 1 => \"b\",}", "{\n    0 => \"a\",\n    1 => \"b\",\n}\n" },
+        // A comment case forces the vertical form and stays on its line.
+        .{
+            "x = {0 => 1, // c\n 1 => 2}",
+            "x = {\n    0 => 1, // c\n    1 => 2,\n}\n",
+        },
+        // An empty literal case value must not strand the enclosing S-expr:
+        // the LUT span is recovered past the `=>`.
+        .{
+            "f = \\() Unit {\n    (#match (#eq code (B8 0)) {\n        0 => 1,\n        1 => {},\n    })\n}\n",
+            "f = \\() Unit {\n    (#match (#eq code (B8 0)) {\n        0 => 1,\n        1 => {},\n    })\n}\n",
         },
     };
     for (cases) |case| {

@@ -403,6 +403,9 @@ shape.circle         // active case of a tagged union
 {0: "zero", 1: "one"}        // sum value (numeral key = case index)
 {.name = "x"}                // struct / tagged-union value (body form)
 
+// LUTs: key => value cases; #match's case list
+{0 => "zero", 1 => "one"}    // match (keys are constant values)
+
 // Bodies: statements in braces; value is the last single expression
 {
   x = 42
@@ -486,7 +489,7 @@ All intrinsics start with `#`. Common ones:
 | `(#import "path")` | Import a package; assign it to a symbol. `want:`/`core:` select a standard library; no prefix means the importing file's own source. |
 | `(#macro (params) body)` | Compile-time macro. |
 | `(#test "desc" proc)` | Register a test; the runner runs every `test/…`. |
-| `(#match input {v: expr, ...})` | Compare `input` against each arm value with `#eq`; first match wins. All arms share a type. |
+| `(#match input {v => expr, ...})` | Compare `input` against each case's value with `#eq`; first match wins. All arms share a type. The removed `{v: expr}` table form is a compile error. |
 | `(#which value)` | Case index (B32) of a sum / tagged union. |
 | `(#apply proc arg)` | Apply a proc. |
 | `(#eval lazy)` | Force a lazy. |

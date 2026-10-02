@@ -1309,6 +1309,9 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Table => |table| compileTableLiteral(io, wo, gen, scope, diags, node, table, expected),
+        // A LUT is a `#match` case list, not a value: there is no runtime
+        // representation of a lookup table itself.
+        .LUT => error.LUTUnsupported,
         // A `{stmt...}` block evaluates to its last single expression
         // (assignments and earlier expressions are statements with no
         // expected type). Against an expected Struct or TaggedUnion the
@@ -2408,7 +2411,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const prim = resolveHeadPrim(gen.ab.tree(), kids);
     if (prim) |p| {
         switch (p) {
-            // match: (match <input> { value : <expr>, ... })
+            // match: (match <input> { value => <expr>, ... })
             .match => {
                 if (kids.len != 3) return error.UnsupportedBody;
                 return compileMatch(io, wo, gen, scope, diags, node, kids, expected);
@@ -2758,44 +2761,46 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     return compileApply(io, wo, gen, scope, diags, node, kids, expected);
 }
 
-/// compileMatch lowers `(match <input> { value : <expr>, ... })` to
-/// cond/condNot/concat/unite. The input is compared against each table
-/// value in order; the first arm whose value equals the input is
+/// compileMatch lowers `(match <input> { value => <expr>, ... })` to
+/// cond/condNot/concat/unite. The input is compared against each case's
+/// value in order; the first case whose value equals the input is
 /// selected. Each arm lowers to `cond(eq(input, v_i), e_i)` with the
 /// "not already matched" condition folded in via `condNot`, and the arms
-/// are united. All arm expressions must be the same type.
+/// are united. All arm expressions must be the same type. The case list
+/// must be a LUT; the removed `value: expr` table form is rejected.
 pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     _ = node;
     const input = try compileAST(io, wo, gen, scope, diags, children[1], null);
-    const raw_table = switch (gen.ab.tree().asUnion(children[2])) {
-        .Table => |t| t,
-        else => return error.ExpectedMatchTable,
+    const raw_cases = switch (gen.ab.tree().asUnion(children[2])) {
+        .LUT => |t| t,
+        .Table => return error.MatchTableRemoved,
+        else => return error.ExpectedMatchCases,
     };
-    if (raw_table.len == 0) return error.EmptyMatch;
+    if (raw_cases.len == 0) return error.EmptyMatch;
 
     // Compile each arm, recording its node, its constant value, and its
     // static bit width so we can enforce that all arms have the same type.
     var arms: [MaxParams]Code = undefined;
     var values: [MaxParams]u16 = undefined;
     var ref_bits: ?u16 = null;
-    // Comment rows are layout; only key/value rows are match arms. Arms must
-    // fit the fixed buffer, so the count is checked as they are copied.
-    var rows_buf: [MaxParams][2]ast_mod.Node = undefined;
-    var n_rows: usize = 0;
-    for (raw_table) |row| {
-        if (ast_mod.isLayout(row[0]) or ast_mod.isLayout(row[1])) continue;
-        if (n_rows == MaxParams) return error.TooManyParameters;
-        rows_buf[n_rows] = row;
-        n_rows += 1;
+    // Comment cases are layout; only key/value cases are match arms. Arms
+    // must fit the fixed buffer, so the count is checked as they are copied.
+    var cases_buf: [MaxParams][2]ast_mod.Node = undefined;
+    var n_cases: usize = 0;
+    for (raw_cases) |case| {
+        if (ast_mod.isLayout(case[0]) or ast_mod.isLayout(case[1])) continue;
+        if (n_cases == MaxParams) return error.TooManyParameters;
+        cases_buf[n_cases] = case;
+        n_cases += 1;
     }
-    const table = rows_buf[0..n_rows];
-    if (table.len == 0) return error.EmptyMatch;
-    for (table, 0..) |pair, i| {
-        const v = switch (gen.ab.tree().asUnion(pair[0])) {
+    const cases = cases_buf[0..n_cases];
+    if (cases.len == 0) return error.EmptyMatch;
+    for (cases, 0..) |case, i| {
+        const v = switch (gen.ab.tree().asUnion(case[0])) {
             .Number => |s| try std.fmt.parseInt(u16, s, 0),
             else => return error.MatchValueNotConstant,
         };
-        const arm = try compileAST(io, wo, gen, scope, diags, pair[1], expected);
+        const arm = try compileAST(io, wo, gen, scope, diags, case[1], expected);
         // If the arm's width is statically known, it must agree with the
         // first statically-known arm.
         if (arm.bits) |b| {
@@ -2814,7 +2819,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // equal-length values, e.g. a B32 WHICH result), else at its own
     // natural width.
     var gates: [MaxParams]myc.Builder.Node = undefined;
-    for (0..table.len) |i| {
+    for (0..cases.len) |i| {
         const v = values[i];
         const cwidth: u8 = if (input.bits) |ib|
             if (ib <= 24) @intCast(ib) else 32
@@ -2824,7 +2829,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         gates[i] = try gen.pb.eq(input.node, c);
     }
 
-    const n = table.len;
+    const n = cases.len;
     // The match's static type: the expected type the arms were conformed
     // to, else the arms' common static type when they agree.
     const result_ty: ?myc.DynType = expected orelse blk: {

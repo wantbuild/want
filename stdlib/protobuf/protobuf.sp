@@ -171,7 +171,7 @@ protobufFailed = \(av: AnyValue) Unit {
 /// accepted partial output tree.
 .checkExit = \(code: B8) Unit {
     (#match (#eq code (B8 0)) {
-        0: (#apply protobufFailed (#anyValue (String "protobuf: protoc exited with a non-zero status"))),
-        1: {},
+        0 => (#apply protobufFailed (#anyValue (String "protobuf: protoc exited with a non-zero status"))),
+        1 => {},
     })
 }

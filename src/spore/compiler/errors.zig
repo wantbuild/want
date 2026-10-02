@@ -28,6 +28,9 @@ pub const CompileError = ParseError || error{
     UnsortedFileSlice,
     UnsupportedBody,
     UnsupportedExpr,
+    /// LUTUnsupported is raised when a lookup table is used where a value is
+    /// required: only a `#match` case list consumes one.
+    LUTUnsupported,
     /// UnknownPrim is raised when an AST `#name` token (at the head of an
     /// SExpr or in a value position) names something that is not one of the
     /// compiler's primitives. It is a semantic error, unlike a syntax error:
@@ -35,7 +38,12 @@ pub const CompileError = ParseError || error{
     UnknownPrim,
     ExpectedSymbol,
     TooManyParameters,
-    ExpectedMatchTable,
+    /// ExpectedMatchCases is raised when a `#match`'s case list is not a
+    /// `{key => value, ...}` LUT.
+    ExpectedMatchCases,
+    /// MatchTableRemoved is raised when a `#match` case list uses the removed
+    /// `key: value` table form; the replacement is `key => value`.
+    MatchTableRemoved,
     EmptyMatch,
     MatchValueNotConstant,
     MatchTypeMismatch,
@@ -105,6 +113,9 @@ pub const CompileError = ParseError || error{
     /// StructDuplicateField is raised when a Struct literal names a declared
     /// field more than once.
     StructDuplicateField,
+    /// DuplicateCaseKey is raised when a lookup table names the same key more
+    /// than once.
+    DuplicateCaseKey,
     /// StructTooManyFields is raised when a Struct declares more than 255
     /// fields (the StructDesc index is a single byte).
     StructTooManyFields,
@@ -247,6 +258,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
     return switch (e) {
         error.CannotInfer => "could not figure out how to compile into the desired type",
         error.UnsupportedExpr => "unsupported expression",
+        error.LUTUnsupported => "a lookup table is only valid as a #match case list",
         error.UnsupportedBody => "unsupported expression form",
         error.EmptyBody => "a body must contain a final expression",
         error.UndefinedSymbol => "undefined symbol",
@@ -266,6 +278,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.NestedFileName => "file names must be single path elements",
         error.UnsortedFileSlice => "package files must be sorted by name",
         error.MatchTypeMismatch => "match arm types differ",
+        error.ExpectedMatchCases => "match requires a `{key => value, ...}` case list",
+        error.MatchTableRemoved => "match cases use `key => value`; the `key: value` form was removed",
         error.EmptyMatch => "match requires at least one arm",
         error.AddTypeMismatch => "add requires two equally-sized #Array[#Bit, n] arguments",
         error.AddWidthUnsupported => "add currently supports only #Array[#Bit, 32]",
@@ -280,6 +294,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.StructArityMismatch => "struct literal must name every field exactly once",
         error.StructUnknownField => "struct literal names an undeclared field",
         error.StructDuplicateField => "struct literal names a field more than once",
+        error.DuplicateCaseKey => "lookup table repeats a case key",
         error.StructTooManyFields => "a struct can have at most 255 fields",
         error.UnionExpectedTable => "a tagged union value must be a name-keyed table",
         error.UnionNotSingleCase => "a tagged union literal must name exactly one case",

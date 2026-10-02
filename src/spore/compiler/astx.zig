@@ -155,6 +155,88 @@ pub const Tree = struct {
         return .{ @intCast(s.beg), @intCast(s.end) };
     }
 
+    /// nodesEqual reports whether two Nodes are structurally equal: every
+    /// composite is equal when its children are, and leaves compare by their
+    /// decoded payload. Number contents are normalized to their integer value
+    /// when both parse (`1` and `01` are equal); layout nodes compare by
+    /// text, so callers that want to ignore layout skip them first.
+    pub fn nodesEqual(self: Tree, a: ast.Node, b: ast.Node) bool {
+        if (a.tag != b.tag) return false;
+        const ua = a.asUnion(self.buf, self.nodes);
+        const ub = b.asUnion(self.buf, self.nodes);
+        return switch (ua) {
+            .Fail => |s| std.mem.eql(u8, s, ub.Fail),
+            .Newline => |n| n == ub.Newline,
+            .Comment => |s| std.mem.eql(u8, s, ub.Comment),
+            .Symbol => |s| std.mem.eql(u8, s, ub.Symbol),
+            .Prim => |s| std.mem.eql(u8, s, ub.Prim),
+            .String => |s| std.mem.eql(u8, s, ub.String),
+            .Number => |s| numberEqual(s, ub.Number),
+            .CID => |c| std.mem.eql(u8, &c.cid, &ub.CID.cid),
+            .DotPair => |p| self.nodesEqual(p[0], ub.DotPair[0]) and
+                self.nodesEqual(p[1], ub.DotPair[1]),
+            .Bind => |bind| self.nodesEqual(bind.label, ub.Bind.label) and
+                self.nodesEqual(bind.value, ub.Bind.value),
+            .SExpr => |cs| self.nodeListEqual(cs, ub.SExpr),
+            .Tuple => |cs| self.nodeListEqual(cs, ub.Tuple),
+            .Array => |cs| self.nodeListEqual(cs, ub.Array),
+            .Table => |cs| self.pairListEqual(cs, ub.Table),
+            .LUT => |cs| self.pairListEqual(cs, ub.LUT),
+            .Inputs => |cs| self.pairListEqual(cs, ub.Inputs),
+            .Lambda => |l| self.nodesEqual(l.input, ub.Lambda.input) and
+                self.nodesEqual(l.out_type, ub.Lambda.out_type) and
+                self.nodesEqual(l.body, ub.Lambda.body),
+            .Lazy => |l| self.nodesEqual(l.out_type, ub.Lazy.out_type) and
+                self.nodesEqual(l.body, ub.Lazy.body),
+            .Spore => |s| self.sporeEqual(s, ub.Spore),
+        };
+    }
+
+    fn nodeListEqual(self: Tree, a: []const ast.Node, b: []const ast.Node) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!self.nodesEqual(x, y)) return false;
+        }
+        return true;
+    }
+
+    fn pairListEqual(self: Tree, a: []const [2]ast.Node, b: []const [2]ast.Node) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (!self.nodesEqual(x[0], y[0])) return false;
+            if (!self.nodesEqual(x[1], y[1])) return false;
+        }
+        return true;
+    }
+
+    /// sporeEqual compares two Spore bodies element-wise, ignoring layout
+    /// (Newline and Comment loose nodes) so formatting does not affect
+    /// equality. Binds compare by label and value.
+    fn sporeEqual(self: Tree, a: ast.Spore, b: ast.Spore) bool {
+        var ia = ElementIterator{ .tree = self, .spore = a };
+        var ib = ElementIterator{ .tree = self, .spore = b };
+        while (true) {
+            const ea = nextElementSkipLayout(&ia);
+            const eb = nextElementSkipLayout(&ib);
+            if (ea == null or eb == null) return ea == null and eb == null;
+            switch (ea.?) {
+                .loose => |na| switch (eb.?) {
+                    .loose => |nb| {
+                        if (!self.nodesEqual(na, nb)) return false;
+                    },
+                    .bind => return false,
+                },
+                .bind => |ba| switch (eb.?) {
+                    .bind => |bb| {
+                        if (!self.nodesEqual(ba.label, bb.label)) return false;
+                        if (!self.nodesEqual(ba.value, bb.value)) return false;
+                    },
+                    .loose => return false,
+                },
+            }
+        }
+    }
+
     fn spanAt(self: Tree, node: ast.Node, hint: usize) ?Span {
         switch (node.tag) {
             .Fail, .Newline, .Comment, .Symbol, .Prim, .CID, .String, .Number => {
@@ -179,6 +261,9 @@ pub const Tree = struct {
             },
             .Table => {
                 return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).Table, hint), '{', '}');
+            },
+            .LUT => {
+                return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).LUT, hint), '{', '}');
             },
             .Inputs => {
                 return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).Inputs, hint), '(', ')');
@@ -221,7 +306,7 @@ pub const Tree = struct {
     fn locateEmpty(self: Tree, node: ast.Node, hint: usize) ?Span {
         const open: u8 = switch (node.tag) {
             .SExpr, .Inputs => '(',
-            .Tuple, .Table, .Spore => '{',
+            .Tuple, .Table, .LUT, .Spore => '{',
             .Array => '[',
             else => return null,
         };
@@ -232,7 +317,7 @@ pub const Tree = struct {
             else => unreachable,
         };
         var i = hint;
-        while (i < self.buf.len and (isSpace(self.buf[i]) or self.buf[i] == ',' or self.buf[i] == '=' or self.buf[i] == ':')) i += 1;
+        while (i < self.buf.len and (isSpace(self.buf[i]) or self.buf[i] == ',' or self.buf[i] == '=' or self.buf[i] == '>' or self.buf[i] == ':')) i += 1;
         if (i >= self.buf.len or self.buf[i] != open) return null;
         var j = i + 1;
         while (j < self.buf.len and isSpace(self.buf[j])) j += 1;
@@ -335,6 +420,28 @@ pub const ElementIterator = struct {
         return elem;
     }
 };
+
+/// nextElementSkipLayout returns the next non-layout element of a Spore, or
+/// null at the end. Layout loose nodes (Newline and Comment) are skipped so
+/// two bodies that differ only in formatting compare equal.
+fn nextElementSkipLayout(it: *ElementIterator) ?ast.Spore.Element {
+    while (it.next()) |elem| {
+        switch (elem) {
+            .loose => |n| if (ast.isLayout(n)) continue else return elem,
+            .bind => return elem,
+        }
+    }
+    return null;
+}
+
+/// numberEqual compares two Number literals by their integer value when both
+/// parse in base 0, falling back to text equality otherwise (fractions and
+/// malformed forms). This normalizes `1` and `01`.
+fn numberEqual(a: []const u8, b: []const u8) bool {
+    const va = std.fmt.parseInt(u64, a, 0) catch return std.mem.eql(u8, a, b);
+    const vb = std.fmt.parseInt(u64, b, 0) catch return std.mem.eql(u8, a, b);
+    return va == vb;
+}
 
 /// Builder owns the unified buffer and node array for a compile. Sources are
 /// concatenated into `buf` and parsed into `nodes`, so leaf spans and node
@@ -478,9 +585,10 @@ fn substituteStable(b: *Builder, params: []const ast.Node, args: []const ast.Nod
             }
             return finishList(b, .Spore, elems.items);
         },
-        .Table, .Inputs => {
+        .Table, .LUT, .Inputs => {
             const rows = switch (node.asUnion(tree.buf, tree.nodes)) {
                 .Table => |r| r,
+                .LUT => |r| r,
                 .Inputs => |r| r,
                 else => unreachable,
             };
@@ -489,14 +597,13 @@ fn substituteStable(b: *Builder, params: []const ast.Node, args: []const ast.Nod
             const stable_rows = try b.gpa.alloc(ast.Row, rows.len);
             defer b.gpa.free(stable_rows);
             @memcpy(stable_rows, rows);
-            const tag: ast.Tag = if (node.tag == .Table) .Table else .Inputs;
             var out = std.ArrayList(ast.Node).empty;
             defer out.deinit(b.gpa);
             for (stable_rows) |row| {
                 try out.append(b.gpa, try substituteStable(b, params, args, row[0]));
                 try out.append(b.gpa, try substituteStable(b, params, args, row[1]));
             }
-            return finishList(b, tag, out.items);
+            return finishList(b, node.tag, out.items);
         },
         .Lambda => {
             const lambda = tree.asUnion(node).Lambda;

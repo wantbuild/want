@@ -32,6 +32,9 @@ pub const ParseError = std.mem.Allocator.Error || error{
     UnterminatedString,
     ExpectedNumber,
     UnexpectedCommaInBody,
+    /// ExpectedFatArrow is raised when a lookup table case's key is not
+    /// followed by the required `=>`.
+    ExpectedFatArrow,
 };
 
 /// parse parses `buf` and appends the resulting ast.Nodes to `nodes`. The
@@ -229,10 +232,11 @@ fn parseValue(c: *Ctx, index: *usize) ParseError!ast.Node {
     const start = index.*;
     const ch = c.buf[index.*];
     if (ch == '{') {
-        // The three brace-delimited types are distinguished by their
-        // top-level content: a `:` makes a Table, a `,` makes a Tuple, and
-        // neither makes a Spore.
+        // The four brace-delimited types are distinguished by their
+        // top-level content: a `=>` makes a LUT, a `:` makes a Table, a `,`
+        // makes a Tuple, and none makes a Spore.
         return switch (braceKind(c.buf, index.*)) {
+            .lut => parseLut(c, index),
             .table => parseTable(c, index),
             .product => parseTuple(c, index),
             .body => parseSpore(c, index),
@@ -506,6 +510,63 @@ fn parseTable(c: *Ctx, index: *usize) ParseError!ast.Node {
     return mkNode(.Table, beg, c.nodes.items.len, trailing_comma);
 }
 
+/// parseLut parses a `{key => value, ...}` LUT. Cases are stored as
+/// adjacent Node pairs; a comment is layout between cases and is stored as a
+/// case whose two members are the same Comment node, so the printer can put
+/// it back. Consumers that want values skip cases with a layout member.
+fn parseLut(c: *Ctx, index: *usize) ParseError!ast.Node {
+    try expectChar(c.buf, index, '{');
+
+    var entries = std.ArrayList(ast.Case).empty;
+    defer entries.deinit(c.gpa);
+
+    var trailing_comma = false;
+    while (true) {
+        skipWhitespace(c.buf, index);
+        if (parseCommentNode(c.buf, index)) |n| {
+            try entries.append(c.gpa, .{ n, n });
+            continue;
+        }
+        if (consumeIf(c.buf, index, '}')) break;
+
+        const key_beg = index.*;
+        const key = parseValue(c, index);
+        if (key) |k| {
+            skipWhitespace(c.buf, index);
+            try expectFatArrow(c.buf, index);
+
+            skipWhitespace(c.buf, index);
+            const val_beg = index.*;
+            const value = parseValue(c, index);
+            if (value) |v| {
+                try entries.append(c.gpa, .{ k, v });
+            } else |err| {
+                try record(c, err, val_beg, index.*);
+                resync(c.buf, index);
+                if (index.* <= val_beg) break;
+            }
+            skipWhitespace(c.buf, index);
+        } else |err| {
+            try record(c, err, key_beg, index.*);
+            resync(c.buf, index);
+            if (index.* <= key_beg) break;
+        }
+
+        if (consumeIf(c.buf, index, ',')) {
+            trailing_comma = true;
+            continue;
+        }
+        trailing_comma = false;
+    }
+
+    const beg = c.nodes.items.len;
+    for (entries.items) |pair| {
+        try c.append(pair[0]);
+        try c.append(pair[1]);
+    }
+    return mkNode(.LUT, beg, c.nodes.items.len, trailing_comma);
+}
+
 /// parseLambda reads a `\` token followed by three nodes: the inputs list
 /// `(name: Type, ...)`, the return type expression, and the body Spore.
 fn parseLambda(c: *Ctx, index: *usize) ParseError!ast.Node {
@@ -730,6 +791,14 @@ fn expectChar(buf: []const u8, index: *usize, ch: u8) ParseError!void {
     index.* += 1;
 }
 
+/// expectFatArrow consumes the `=>` that joins a LUT case's key and value.
+fn expectFatArrow(buf: []const u8, index: *usize) ParseError!void {
+    if (index.* + 1 >= buf.len or buf[index.*] != '=' or buf[index.* + 1] != '>') {
+        return error.ExpectedFatArrow;
+    }
+    index.* += 2;
+}
+
 fn isNumberStart(buf: []const u8, index: usize) bool {
     if (index >= buf.len) return false;
     const ch = buf[index];
@@ -758,6 +827,7 @@ fn record(c: *Ctx, err: anyerror, beg: usize, end: usize) ParseError!void {
         error.UnterminatedString => "unterminated string",
         error.ExpectedNumber => "expected a number",
         error.UnexpectedCommaInBody => "unexpected comma in a body",
+        error.ExpectedFatArrow => "expected '=>' between a lookup table's key and value",
         error.ExpectedInputs => "expected lambda inputs like (name: Type, ...)",
         error.RemovedLambdaInputs => "lambda inputs use (name: Type, ...); the {name: Type} form was removed",
         error.MissingCommaInInputs => "expected ',' between lambda inputs",
@@ -807,10 +877,10 @@ fn mkNode(tag: ast.Tag, beg: usize, end: usize, trailing_comma: bool) ast.Node {
 }
 
 /// braceKind classifies a `{`-delimited literal by its top-level content: a
-/// `:` at depth 0 makes a Table, a `,` at depth 0 makes a Tuple, an
-/// immediately-closed `{}` makes an empty Tuple, and any other content
-/// makes a Spore.
-const BraceKind = enum { table, product, body };
+/// `=>` at depth 0 makes a LUT, a `:` at depth 0 makes a Table, a `,` at
+/// depth 0 makes a Tuple, an immediately-closed `{}` makes an empty Tuple,
+/// and any other content makes a Spore.
+const BraceKind = enum { lut, table, product, body };
 
 fn braceKind(source: []const u8, brace_index: usize) BraceKind {
     var i = brace_index + 1;
@@ -863,6 +933,14 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
             ':' => {
                 if (depth == 0) {
                     return .table;
+                }
+                saw_content = true;
+            },
+            '=' => {
+                // A `=>` at depth 0 is a LUT case separator; a plain `=` is
+                // an assignment inside a Spore.
+                if (depth == 0 and i + 1 < source.len and source[i + 1] == '>') {
+                    return .lut;
                 }
                 saw_content = true;
             },

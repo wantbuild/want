@@ -85,6 +85,14 @@ test "parser table" {
         .{ .source = "{a b}", .expected = .{ .tag = .Spore } },
         .{ .source = "{x = 1 x}", .expected = .{ .tag = .Spore } },
         .{ .source = "{key: value}", .expected = .{ .tag = .Table } },
+        .{ .source = "{key => value}", .expected = .{ .tag = .LUT } },
+        .{ .source = "{a => b, c => d}", .expected = .{ .tag = .LUT } },
+        .{ .source = "{a => b,}", .expected = .{ .tag = .LUT } },
+        // A `=>` inside a comment or a string's contents is opaque to the
+        // kind scan, and a bare `=` is still an assignment.
+        .{ .source = "{a // =>\nb}", .expected = .{ .tag = .Spore } },
+        .{ .source = "{\"a=>b\"}", .expected = .{ .tag = .Spore } },
+        .{ .source = "{a => }", .expected = .{ .err = error.ExpectedSymbol } },
         // A `:` or `,` inside a comment is not table/tuple syntax, and a
         // string's contents are opaque to the kind scan.
         .{ .source = "{a // x: y\nb}", .expected = .{ .tag = .Spore } },
@@ -239,4 +247,28 @@ test "parser keeps comments in nested bodies and tables" {
     try std.testing.expectEqual(ast.Tag.Comment, rows[0][1].tag);
     try std.testing.expectEqual(ast.Tag.Symbol, rows[1][0].tag);
     try std.testing.expectEqual(ast.Tag.Number, rows[1][1].tag);
+}
+
+test "parser decodes LUT cases" {
+    const allocator = std.testing.allocator;
+    var parsed = try parse(allocator, "x = {\n    // note\n    \"a\" => 1,\n    \"b\" => {2, 3},\n}");
+    defer parsed.deinit(allocator);
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+
+    const value = switch (elems[0]) {
+        .bind => |b| b.value,
+        .loose => return error.ExpectedBind,
+    };
+    const cases = value.asUnion(parsed.buf, parsed.nodes.items).LUT;
+    try std.testing.expectEqual(@as(usize, 3), cases.len);
+    // The first case is the comment layout row (both members the comment).
+    try std.testing.expectEqual(ast.Tag.Comment, cases[0][0].tag);
+    try std.testing.expectEqual(ast.Tag.Comment, cases[0][1].tag);
+    try std.testing.expectEqual(ast.Tag.String, cases[1][0].tag);
+    try std.testing.expectEqual(ast.Tag.Number, cases[1][1].tag);
+    try std.testing.expectEqual(ast.Tag.String, cases[2][0].tag);
+    try std.testing.expectEqual(ast.Tag.Tuple, cases[2][1].tag);
+    // The trailing comma after the last case is recorded for the printer.
+    try std.testing.expect(value.trailing_comma);
 }

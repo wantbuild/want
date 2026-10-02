@@ -1497,7 +1497,7 @@ test "match lowers to cond/condNot/unite and selects an arm" {
 
     // select(which, ifzero, ifone) uses match instead of raw cond primitives.
     const source =
-        \\.select = \(which: B1, ifzero: B32, ifone: B32) B32 {(#match which { 0 : ifzero, 1 : ifone })}
+        \\.select = \(which: B1, ifzero: B32, ifone: B32) B32 {(#match which { 0 => ifzero, 1 => ifone })}
         \\
     ;
     const proc_value = try r.compileSymbol(source, "select");
@@ -1526,7 +1526,7 @@ test "match with three arms selects in order" {
 
     // tri(x) matches 0, 1, 2 against an 8-bit input.
     const source =
-        \\.tri = \(x: B8) B8 {(#match x { 0 : 10, 1 : 20, 2 : 30 })}
+        \\.tri = \(x: B8) B8 {(#match x { 0 => 10, 1 => 20, 2 => 30 })}
         \\
     ;
     const proc_value = try r.compileSymbol(source, "tri");
@@ -1551,7 +1551,7 @@ test "match arms of differing widths erase to a common AnyValue" {
     // erased into a real AnyValue cell. Differing concrete widths therefore
     // share the AnyValue type and the match compiles.
     const source =
-        \\.f = \(x: B8) AnyValue {(#match x { 0 : (#anyValue 1), 1 : (#anyValue 256) })}
+        \\.f = \(x: B8) AnyValue {(#match x { 0 => (#anyValue 1), 1 => (#anyValue 256) })}
         \\
     ;
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -1559,6 +1559,92 @@ test "match arms of differing widths erase to a common AnyValue" {
     const mod = try r.compileModule(source, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
+}
+
+test "match rejects the removed table case syntax" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags,
+        ".f = \\(x: B8) B8 {(#match x { 0: 10, 1: 20 })}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("match cases use `key => value`; the `key: value` form was removed", d.diags.items.items[0].msg);
+}
+
+test "match requires a LUT case list" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags,
+        ".f = \\(x: B8) B8 {(#match x {})}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("match requires a `{key => value, ...}` case list", d.diags.items.items[0].msg);
+}
+
+test "lookup table rejects a repeated key" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A macro body is dropped from the runtime namespace, so the duplicate is
+    // the only diagnostic the compile reports.
+    const output = try compileSource(&d.store, &d.diags,
+        ".m = (#macro () {\"a\" => 1, \"a\" => 2})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "lookup table key equality normalizes number literals" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // 1 and 01 parse to the same key value.
+    _ = try compileSource(&d.store, &d.diags,
+        ".m = (#macro () {1 => 2, 01 => 3})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
+}
+
+test "lookup table key equality is structural" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Structurally identical tuple keys collide...
+    _ = try compileSource(&d.store, &d.diags,
+        ".m = (#macro () {{a, b} => 1, {a, b} => 2})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
+}
+
+test "lookup table key equality distinguishes structures" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // ...but keys that differ in any leaf do not.
+    const output = try compileSource(&d.store, &d.diags,
+        ".m = (#macro () {{a, b} => 1, {a, c} => 2})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+    try std.testing.expectEqual(@as(usize, 0), output.ns.len);
+}
+
+test "match case list rejects a repeated key" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags,
+        ".f = \\(x: B8) B8 {(#match x { 0 => 10, 0 => 20 })}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
+}
+
+test "lookup table used as a value is rejected" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags,
+        ".f = \\(x: B8) B8 {{1 => 2}}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a lookup table is only valid as a #match case list", d.diags.items.items[0].msg);
 }
 
 test "macro expands in expression position" {
@@ -1785,10 +1871,10 @@ test "a recursive countdown from 3 to 0 terminates" {
     const proc_value = try r.compileSymbol(
         \\.countdown = \(n: B8) B8 {
         \\    (#match n {
-        \\        0 : 250,
-        \\        1 : (#apply self (B8 0)),
-        \\        2 : (#apply self (B8 1)),
-        \\        3 : (#apply self (B8 2)),
+        \\        0 => 250,
+        \\        1 => (#apply self (B8 0)),
+        \\        2 => (#apply self (B8 1)),
+        \\        3 => (#apply self (B8 2)),
         \\    })
         \\}
         \\
@@ -2151,11 +2237,11 @@ const ns_source =
     \\.getIdx = \(ns: NS, i: B32, name: String) (Maybe AnyValue) {
     \\    len = ((#uncraft ns) 1)
     \\    (#match (#eq i len) {
-    \\        0: (#match (#eq name ((#listslot ns i) 0)) {
-    \\                0: (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
-    \\                1: {.just = ((#listslot ns i) 1)},
+    \\        0 => (#match (#eq name ((#listslot ns i) 0)) {
+    \\                0 => (#apply self ((#Product NS B32 String) {ns, (#add i 1), name})),
+    \\                1 => {.just = ((#listslot ns i) 1)},
     \\            }),
-    \\        1: {.nothing = {}},
+    \\        1 => {.nothing = {}},
     \\    })
     \\}
     \\
@@ -3144,7 +3230,7 @@ test "#loop runs a finite state machine and returns the final state" {
     // run(3): shouldRun(3)=1 -> 4; shouldRun(4)=1 -> 5; shouldRun(5)=0 -> 5.
     const proc_value = try r.compileSymbol(
         \\.cont = \(y: B8) Bit { (#xor (#eq y 5) 1) }
-        \\.step = \(y: B8) B8 { (#match y { 3: 4, 4: 5 }) }
+        \\.step = \(y: B8) B8 { (#match y { 3 => 4, 4 => 5 }) }
         \\.run = \(x: B8) B8 { (#loop x cont step) }
         \\
     , "run");
@@ -3160,7 +3246,7 @@ test "#loop returns its init immediately when shouldRun is false" {
 
     const proc_value = try r.compileSymbol(
         \\.cont = \(y: B8) Bit { (#xor (#eq y 5) 1) }
-        \\.step = \(y: B8) B8 { (#match y { 3: 4, 4: 5 }) }
+        \\.step = \(y: B8) B8 { (#match y { 3 => 4, 4 => 5 }) }
         \\.run = \(x: B8) B8 { (#loop x cont step) }
         \\
     , "run");
@@ -3179,7 +3265,7 @@ test "#loop accepts runtime proc values whose types are known" {
     // runtime, but their Proc types are statically known.
     const proc_value = try r.compileSymbol(
         \\.cont = \(y: B8) Bit { (#xor (#eq y 5) 1) }
-        \\.step = \(y: B8) B8 { (#match y { 3: 4, 4: 5 }) }
+        \\.step = \(y: B8) B8 { (#match y { 3 => 4, 4 => 5 }) }
         \\.runp = \(x: B8, s: (#Proc B8 Bit), t: (#Proc B8 B8)) B8 { (#loop x s t) }
         \\.run2 = \(x: B8) B8 { (runp x cont step) }
         \\
