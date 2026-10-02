@@ -15,7 +15,7 @@ pub const CachedFS = struct {
 
     pub fn init(allocator: std.mem.Allocator, dir: std.Io.Dir) CachedFS {
         return .{
-            .fsstore = FSStore.init(dir),
+            .fsstore = FSStore.init(allocator, dir),
             .cache = stores.Mem.init(allocator),
             .cached = undefined,
         };
@@ -29,7 +29,7 @@ pub const CachedFS = struct {
 
     pub fn deinit(self: *CachedFS, io: std.Io) void {
         self.cache.deinit();
-        self.fsstore.dir.close(io);
+        self.fsstore.deinit(io);
     }
 
     pub fn rw(self: *CachedFS) stores.RW {

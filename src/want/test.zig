@@ -1377,13 +1377,74 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
 fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment) anyerror!want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
-    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), .{ .srcfs = srcfs });
+    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs);
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
         .ok => |v| v.value,
         .err => |v| return buildError(system, v),
     };
-    return exec.task_marshaller.unwrapAnyValue(want.Output, io, system.alloc, rw.ro(), val);
+    return system.unwrapAnyValue(want.Output, io, system.alloc, val);
+}
+
+test "Build caches the root task and keys it by build environment" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{
+        .limits = try sys.systemLimit(),
+        .db_sync = false,
+    });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+    const fro = fw.ro();
+
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n");
+    const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "cache me\n");
+    const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
+    const srcfs = try segment(io, alloc, fw.wo(), &.{
+        want_file[0],  want_file[1],
+        unit_file[0],  unit_file[1],
+        input_file[0], input_file[1],
+    });
+
+    const rw = system.fsstore.rw();
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fro, rw.wo(), srcfs);
+
+    // The task spawnBuild would schedule, reconstructed by hand so the test
+    // can probe the cache directly.
+    const buildTask = struct {
+        fn make(io2: std.Io, s: *sys.System, seg: wantfs.Segment, env: stores.CID) !sys.Task {
+            return .{
+                .op_name = try zigcelium.marshal([]const u8, io2, s.fsstore.rw().wo(), exec.want_exec.OP_BUILD),
+                .input = try s.makeAnyValue(exec.want_exec.BuildTask, io2, .{ .srcfs = seg, .env = env }),
+            };
+        }
+    }.make;
+
+    const env = exec.want_exec.buildEnvID(io);
+    const task = try buildTask(io, &system, srcfs, env);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, task)) == null);
+
+    const out = try runBuildOutput(&system, srcfs);
+    try std.testing.expect(out.all_ok);
+
+    // The successful build stored its Output under the task, so a second
+    // invocation is served from the cache.
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, task)) != null);
+
+    // A different build environment (i.e. a different want binary or stdlib)
+    // must not reuse that entry.
+    const other = try buildTask(io, &system, srcfs, env ^ 1);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, other)) == null);
 }
 
 const missingInputSnippet =

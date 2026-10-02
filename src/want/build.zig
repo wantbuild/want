@@ -72,22 +72,45 @@ pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: 
     var wrote = false;
 
     // A unit output must not already exist in the source tree (DESIGN).
-    // Source paths are collected once and membership-checked per output.
-    var src_paths = try collectPaths(io, alloc, ro, srcfs);
+    // Unit outputs are few, so instead of indexing every source path, collect
+    // the output paths and scan the tree once, marking which ones it holds.
+    // A path is present when the tree has an entry at it or, for a directory,
+    // at it with a trailing slash: directories are stored with a trailing
+    // slash, and an output path never carries one.
+    const UnitOut = struct { path: []u8, present: bool = false };
+    var unit_outs: std.ArrayList(UnitOut) = .empty;
     defer {
-        var kit = src_paths.keyIterator();
-        while (kit.next()) |k| alloc.free(k.*);
-        src_paths.deinit();
+        for (unit_outs.items) |u| alloc.free(u.path);
+        unit_outs.deinit(alloc);
     }
     for (p.targets) |t| {
         const frame = fileDir(t.defined_at.path);
         for (t.output) |o| switch (o) {
-            .unit => |out| {
-                const full = try joinPath(alloc, frame, out);
-                defer alloc.free(full);
-                if (src_paths.contains(full)) {
+            .unit => |out| try unit_outs.append(alloc, .{ .path = try joinPath(alloc, frame, out) }),
+            .prefix, .suffix, .empty, .all => {},
+        };
+    }
+    if (unit_outs.items.len > 0) {
+        var it = try wantfs.Iter.init(io, alloc, ro, srcfs, .{});
+        defer it.deinit();
+        while (try it.next(io)) |entry| {
+            // The info entry is the file itself; extents share its path.
+            if (entry.key.end_at != 0) continue;
+            const path = std.mem.trimEnd(u8, entry.key.path, "/");
+            for (unit_outs.items) |*u| {
+                if (!u.present and std.mem.eql(u8, u.path, path)) u.present = true;
+            }
+        }
+    }
+    var out_i: usize = 0;
+    for (p.targets) |t| {
+        for (t.output) |o| switch (o) {
+            .unit => {
+                const u = unit_outs.items[out_i];
+                out_i += 1;
+                if (u.present) {
                     if (wrote) try buf.writer.writeByte('\n');
-                    try buf.writer.print("plan: {s}: output '{s}' already exists in the source tree", .{ t.defined_at.path, full });
+                    try buf.writer.print("plan: {s}: output '{s}' already exists in the source tree", .{ t.defined_at.path, u.path });
                     wrote = true;
                 }
             },
@@ -123,30 +146,6 @@ pub fn validatePlan(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, srcfs: 
         return null;
     }
     return issues;
-}
-
-/// collectPaths indexes every file path in `root` into a set. The result is
-/// owned by `alloc`: free each key and then deinit (the iterator reuses its
-/// path buffer across entries, so keys are duped).
-fn collectPaths(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, root: wantfs.Segment) !std.StringHashMap(void) {
-    var map = std.StringHashMap(void).init(alloc);
-    errdefer {
-        var kit = map.keyIterator();
-        while (kit.next()) |k| alloc.free(k.*);
-        map.deinit();
-    }
-
-    var it = try wantfs.Iter.init(io, alloc, ro, root, .{});
-    defer it.deinit();
-    while (try it.next(io)) |entry| {
-        // The info entry is the file itself; extents share its path.
-        if (entry.key.end_at != 0) continue;
-        // Directories are stored with a trailing slash; the set names source
-        // paths, and an output path never carries one, so strip it.
-        const owned = try alloc.dupe(u8, std.mem.trimEnd(u8, entry.key.path, "/"));
-        try map.put(owned, {});
-    }
-    return map;
 }
 
 /// SpecKind classifies an output spec for the collision check: unit and
@@ -212,33 +211,6 @@ fn related(path: []const u8, dir: []const u8) bool {
 /// (defined_at.path).
 fn fileDir(path: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
-}
-
-/// specCovers reports whether one of a target's output specs (in the target's
-/// frame) could write the module-frame path `path`. A unit target's whole
-/// produced FS shifts beneath its single output path, so its unit spec covers
-/// the subtree at that path; every other spec covers exactly the paths it
-/// names (a prefix covers a subtree, a suffix any depth under the frame).
-fn specCovers(alloc: std.mem.Allocator, t: Target, frame: []const u8, spec: pathset.PathSet, path: []const u8) !bool {
-    return switch (spec) {
-        .empty => false,
-        .all => within(frame, path),
-        .unit => |p| blk: {
-            const full = try joinPath(alloc, frame, p);
-            defer alloc.free(full);
-            break :blk std.mem.eql(u8, full, path) or (t.unit == 1 and within(full, path));
-        },
-        .prefix => |p| blk: {
-            const full = try joinPath(alloc, frame, p);
-            defer alloc.free(full);
-            break :blk within(full, path);
-        },
-        .suffix => |suf| blk: {
-            if (!within(frame, path)) break :blk false;
-            const rel = if (path.len > frame.len) path[frame.len + 1 ..] else "";
-            break :blk std.mem.endsWith(u8, rel, suf);
-        },
-    };
 }
 
 /// resolveSpec resolves a unit/prefix output spec to its module-frame path
@@ -351,6 +323,19 @@ pub fn filterInputTree(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, srcfs
 /// prefix itself for a root entry), so a submodule's tree can be read through
 /// its parent's input specs. An empty prefix is the module itself.
 pub fn filterInputTreeAt(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, srcfs: wantfs.Segment, t: Target, prefix: []const u8) !wantfs.Segment {
+    // Fast path: when the tree is a module-frame part (empty prefix) that one
+    // input spec covers entirely and no output spec can claim any of it, the
+    // filtered tree is the part itself. This is the common case for a target
+    // reading another target's whole result (e.g. a fetched package tree), and
+    // it avoids decoding the part entry by entry.
+    if (prefix.len == 0) {
+        const span = try srcfs.spanAlloc(io, alloc, s.ro());
+        defer wantfs.freeSpan(alloc, span);
+        const beg = boundPath(span.beg);
+        const end = boundPath(span.end);
+        if (inputCoversSpan(t, beg, end) and !try outputsReach(alloc, t, beg, end)) return srcfs;
+    }
+
     var it = try wantfs.Iter.init(io, alloc, s.ro(), srcfs, .{});
     defer it.deinit();
     var w = wantfs.Writer.init(alloc, s.wo());
@@ -371,6 +356,53 @@ pub fn filterInputTreeAt(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, src
         try w.push(io, .{ .key = .{ .path = full, .end_at = entry.key.end_at }, .value = entry.value });
     }
     return w.flush(io);
+}
+
+/// boundPath returns the path a span bound names ("" for an unbounded edge).
+fn boundPath(bound: wantfs.KeySpan.Bound) []const u8 {
+    return switch (bound) {
+        .include, .exclude => |k| k.path,
+        .none => "",
+    };
+}
+
+/// inputCoversSpan reports whether one of the target's input specs contains
+/// every path in [beg, end]. Paths are ordered, so a prefix spec covers the
+/// whole range when it covers both ends; a unit spec covers only a one-path
+/// range. Suffix specs never prove full coverage.
+fn inputCoversSpan(t: Target, beg: []const u8, end: []const u8) bool {
+    for (t.input) |spec| switch (spec) {
+        .all => return true,
+        .prefix => |p| {
+            if (std.mem.startsWith(u8, beg, p) and std.mem.startsWith(u8, end, p)) return true;
+        },
+        .unit => |p| {
+            if (std.mem.eql(u8, beg, p) and std.mem.eql(u8, end, p)) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+/// outputsReach conservatively reports whether any of the target's output
+/// specs could claim a path in [beg, end]. A suffix or `all` spec is always
+/// reported as reaching; a unit/prefix spec reaches when its extent starts at
+/// or before the range's end, since everything it covers sorts at or after
+/// its resolved path. (`beg` is unused by that rule; it is kept from the
+/// span so callers read symmetrically.)
+fn outputsReach(alloc: std.mem.Allocator, t: Target, beg: []const u8, end: []const u8) !bool {
+    _ = beg;
+    const frame = fileDir(t.defined_at.path);
+    for (t.output) |o| switch (o) {
+        .empty => {},
+        .all, .suffix => return true,
+        .unit, .prefix => |p| {
+            const full = try joinPath(alloc, frame, p);
+            defer alloc.free(full);
+            if (wantfs.comparePaths(full, end) != .gt) return true;
+        },
+    };
+    return false;
 }
 
 /// inputContains reports whether any of the target's input specs contains
@@ -829,7 +861,7 @@ pub const Build = struct {
             };
             switch (res) {
                 .ok => |ok| {
-                    const produced = exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value) catch |err| {
+                    const produced = self.jc.system().unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
                         logErr("build: target job {d}: unreadable result: {s}", .{ id, @errorName(err) });
                         all_ok = false;
                         continue;
@@ -927,8 +959,9 @@ pub const Build = struct {
             try self.modules.put(key, sub_srcfs);
             const task = sys.Task{
                 .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), exec.want_exec.OP_BUILD),
-                .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.BuildTask, io, self.jc.store.wo(), .{
+                .input = try self.jc.system().makeAnyValue(exec.want_exec.BuildTask, io, .{
                     .srcfs = sub_srcfs,
+                    .env = exec.want_exec.buildEnvID(io),
                 }),
             };
             const child = try self.jc.spawn(task, self.jc.limits);
@@ -1002,7 +1035,7 @@ pub const Build = struct {
 
         const task = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), exec.want_exec.OP_PLAN),
-            .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.PlanTask, io, self.jc.store.wo(), .{
+            .input = try self.jc.system().makeAnyValue(exec.want_exec.PlanTask, io, .{
                 .cfgfs = self.cfgfs,
                 .submods = try zigcelium.marshal([]const []const u8, io, self.jc.store.wo(), submods),
                 .stdlib = stdlib,
@@ -1019,7 +1052,7 @@ pub const Build = struct {
             .ok => |ok| {
                 // The plan op returns this module's Plan; keep its config and
                 // targets for run's target phase.
-                const pl = try exec.task_marshaller.unwrapAnyValue(Plan, io, self.state, self.jc.store.ro(), ok.value);
+                const pl = try self.jc.system().unwrapAnyValue(Plan, io, self.state, ok.value);
                 self.modcfg = pl.modcfg;
                 self.targets = pl.targets;
                 // Validate before any target runs: a plan that writes into a
@@ -1102,7 +1135,7 @@ pub const Build = struct {
         };
         if (res) |r| switch (r) {
             .ok => |ok| {
-                if (exec.task_marshaller.unwrapAnyValue(Output, io, self.state, self.jc.store.ro(), ok.value)) |out_const| {
+                if (self.jc.system().unwrapAnyValue(Output, io, self.state, ok.value)) |out_const| {
                     var out = out_const;
                     out.modcfg.deinit(self.state);
                     outfs = shiftTree(io, alloc, self.jc.store, out.outfs, root) catch |err| blk: {
@@ -1169,31 +1202,89 @@ pub const Build = struct {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
 
-        // Every path the module's source tree already holds (module-frame).
-        const srcfs = self.modules.get(modpath) orelse return error.UnknownModule;
-        var src_paths = try collectPaths(io, alloc, self.jc.store.ro(), srcfs);
+        // Every target output spec, with its frame-joined path resolved once
+        // (suffix specs have no joined path). The source tree is scanned once,
+        // testing each source path against the specs, instead of indexing
+        // every source path and then scanning that index per spec.
+        const OutSpec = struct {
+            t: *const Target,
+            frame: []const u8,
+            spec: pathset.PathSet,
+            joined: ?[]const u8 = null,
+            /// matched is the first source path this spec would write over.
+            matched: ?[]u8 = null,
+
+            fn init(a: std.mem.Allocator, t: *const Target, spec: pathset.PathSet) !@This() {
+                const frame = fileDir(t.defined_at.path);
+                return .{
+                    .t = t,
+                    .frame = frame,
+                    .spec = spec,
+                    .joined = switch (spec) {
+                        .unit, .prefix => try joinPath(a, frame, specStr(spec)),
+                        else => null,
+                    },
+                };
+            }
+
+            fn deinit(s: @This(), a: std.mem.Allocator) void {
+                if (s.joined) |j| a.free(@constCast(j));
+                if (s.matched) |m| a.free(@constCast(m));
+            }
+
+            /// covers reports whether this spec could write the module-frame
+            /// path `path`: `all` within its frame, `unit` at its joined path
+            /// (and, for a unit target, the subtree beneath it), `prefix`
+            /// under its joined path, `suffix` at any depth under the frame.
+            fn covers(s: @This(), path: []const u8) bool {
+                return switch (s.spec) {
+                    .empty => false,
+                    .all => within(s.frame, path),
+                    .unit => std.mem.eql(u8, s.joined.?, path) or
+                        (s.t.unit == 1 and within(s.joined.?, path)),
+                    .prefix => within(s.joined.?, path),
+                    .suffix => |suf| blk: {
+                        if (!within(s.frame, path)) break :blk false;
+                        const rel = if (path.len > s.frame.len) path[s.frame.len + 1 ..] else "";
+                        break :blk std.mem.endsWith(u8, rel, suf);
+                    },
+                };
+            }
+        };
+
+        var specs: std.ArrayList(OutSpec) = .empty;
         defer {
-            var kit = src_paths.keyIterator();
-            while (kit.next()) |k| alloc.free(k.*);
-            src_paths.deinit();
+            for (specs.items) |s| s.deinit(alloc);
+            specs.deinit(alloc);
+        }
+        for (pl.targets) |*t| {
+            for (t.output) |spec| try specs.append(alloc, try OutSpec.init(alloc, t, spec));
+        }
+        if (specs.items.len == 0) return;
+
+        const srcfs = self.modules.get(modpath) orelse return error.UnknownModule;
+        var unmatched: usize = specs.items.len;
+        var it = try wantfs.Iter.init(io, alloc, self.jc.store.ro(), srcfs, .{});
+        defer it.deinit();
+        while (try it.next(io)) |entry| {
+            // The info entry is the file itself; extents share its path.
+            if (entry.key.end_at != 0) continue;
+            const path = std.mem.trimEnd(u8, entry.key.path, "/");
+            for (specs.items) |*s| {
+                if (s.matched != null or !s.covers(path)) continue;
+                s.matched = try alloc.dupe(u8, path);
+                unmatched -= 1;
+            }
+            if (unmatched == 0) break;
         }
 
         var invalid = false;
-        for (pl.targets) |t| {
-            const frame = fileDir(t.defined_at.path);
-            for (t.output) |spec| {
-                // Report the first existing file this spec would write over;
-                // the rest would repeat the same violation.
-                var kit = src_paths.keyIterator();
-                while (kit.next()) |path| {
-                    if (!try specCovers(alloc, t, frame, spec, path.*)) continue;
-                    const desc = try describeSpec(alloc, frame, spec);
-                    logErr("plan: {s}: output {s} writes over existing file \"{s}\"", .{ t.defined_at.path, desc, path.* });
-                    alloc.free(desc);
-                    invalid = true;
-                    break;
-                }
-            }
+        for (specs.items) |s| {
+            const path = s.matched orelse continue;
+            const desc = try describeSpec(alloc, s.frame, s.spec);
+            defer alloc.free(desc);
+            logErr("plan: {s}: output {s} writes over existing file \"{s}\"", .{ s.t.defined_at.path, desc, path });
+            invalid = true;
         }
         if (invalid) return error.InvalidPlan;
     }
@@ -1326,12 +1417,12 @@ pub const Build = struct {
 
         const task = sys.Task{
             .op_name = try zigcelium.marshal([]const u8, io, wo, exec.mvm.OP_RUN),
-            .input = try exec.task_marshaller.makeAnyValue(exec.mvm.RunTask, io, wo, .{
+            .input = try self.jc.system().makeAnyValue(exec.mvm.RunTask, io, .{
                 // The do proc compiles against the permissive Work shape
                 // (Proc build.Ctx AnyValue), so mvm.run flattens the result:
                 // the ok value is the produced FS itself.
-                .main = try exec.task_marshaller.makeAnyValue(models.Work, io, wo, target.work),
-                .env = try exec.task_marshaller.makeAnyValue(models.BuildCtx, io, wo, ctx),
+                .main = try self.jc.system().makeAnyValue(models.Work, io, target.work),
+                .env = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
             }),
         };
         const child = try self.jc.spawn(task, self.jc.limits);
@@ -1348,7 +1439,7 @@ pub const Build = struct {
             .ok => |ok| {
                 // A successful target contributes its result, placed in
                 // module-frame paths, to the derived filesystem.
-                if (exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value)) |raw| {
+                if (self.jc.system().unwrapAnyValue(wantfs.Segment, io, alloc, ok.value)) |raw| {
                     produced = placeResult(io, alloc, self.jc.store, target, raw) catch |err| blk: {
                         logErr("build: target {s}: unplaceable result: {s}", .{ target.defined_at.path, @errorName(err) });
                         break :blk null;

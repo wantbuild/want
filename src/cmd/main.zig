@@ -444,7 +444,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
     const rw = system.fsstore.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
-    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), .{ .srcfs = source.segment });
+    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment);
     const job = spawned[1];
 
     const rep = startReporter(system, job, started_ms, tty_opts);
@@ -459,7 +459,7 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
     switch (res) {
         .ok => |ok| {
             finishReporter(rep, .ok);
-            return try exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), ok.value);
+            return try system.unwrapAnyValue(want.Output, io, alloc, ok.value);
         },
         .err => |val| {
             finishReporter(rep, .failed);
@@ -861,13 +861,13 @@ test "build-git imports a revision's tree and builds it" {
     // (rather than runBuild's CLI exit).
     const source = try gitSource(io, alloc, repo_tmp.dir, &system, "HEAD");
     const rw = system.fsstore.rw();
-    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), .{ .srcfs = source.segment });
+    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), source.segment);
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,
         .err => return error.BuildFailed,
     };
-    const out = try exec.task_marshaller.unwrapAnyValue(want.Output, io, alloc, rw.ro(), val);
+    const out = try system.unwrapAnyValue(want.Output, io, alloc, val);
 
     // The build reports its targets' results, and composes them into outfs:
     // the derived output path hello.txt holds the file the do proc picked.

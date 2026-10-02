@@ -54,12 +54,32 @@ pub const Importer = struct {
     pub const Cache = struct {
         env: lmdb.Environment,
         dbi: lmdb.Database.DBI,
+        /// roots_dbi is the commit/tree cache: commit ID → imported root,
+        /// tree ID → parsed tree entries. Git objects are immutable and the
+        /// import is deterministic, so a cached entry never goes stale (only
+        /// blobs are cached in the other table; this table also saves the
+        /// tree walk that fetches and parses every tree through git).
+        roots_dbi: lmdb.Database.DBI,
         /// lock serializes writes: LMDB permits only one writer at a time.
         lock: std.Io.Mutex = .init,
 
         /// database is the name of the named LMDB table holding git blob
         /// entries. Opening it requires the environment to allow databases.
         pub const database = "git_importer";
+
+        /// roots_database is the named table holding the commit-root and
+        /// parsed-tree caches.
+        pub const roots_database = "git_importer_roots";
+
+        /// root_tag and tree_tag prefix the keys in `roots_database`, whose
+        /// two value shapes are distinct.
+        const root_tag: u8 = 0;
+        const tree_tag: u8 = 1;
+
+        /// root_value_len is the fixed encoded size of a cached root: the
+        /// entries list's data ref (u256) and length (u32), then item and byte
+        /// counts (u64 each).
+        const root_value_len = @sizeOf(u256) + @sizeOf(u32) + 2 * @sizeOf(u64);
 
         /// header_len is the fixed size of a cached value's header: the extent
         /// count (u32).
@@ -70,21 +90,29 @@ pub const Importer = struct {
         const extent_len = @sizeOf(u256) + @sizeOf(u32);
 
         /// init opens (creating if necessary) the git importer's named
-        /// database in `env`. The handle is committed into the shared
-        /// environment so later transactions can reuse it directly.
+        /// databases in `env`. The handles are committed into the shared
+        /// environment so later transactions can reuse them directly.
         pub fn init(env: lmdb.Environment) !Cache {
-            const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
             var dbi: lmdb.Database.DBI = undefined;
             {
+                const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
                 errdefer txn.abort();
                 const db = try txn.database(database, .{ .create = true });
                 dbi = db.dbi;
+                // A failed commit already aborted the txn; aborting again would
+                // end the shared write txn twice, freeing it while the
+                // environment still points at it.
+                try txn.commit();
             }
-            // A failed commit already aborted the txn; aborting again would
-            // end the shared write txn twice, freeing it while the
-            // environment still points at it.
-            try txn.commit();
-            return .{ .env = env, .dbi = dbi };
+            var roots_dbi: lmdb.Database.DBI = undefined;
+            {
+                const txn = try lmdb.Transaction.init(env, .{ .mode = .ReadWrite });
+                errdefer txn.abort();
+                const db = try txn.database(roots_database, .{ .create = true });
+                roots_dbi = db.dbi;
+                try txn.commit();
+            }
+            return .{ .env = env, .dbi = dbi, .roots_dbi = roots_dbi };
         }
 
         /// deinit releases the cache. The LMDB environment is caller-owned and
@@ -131,6 +159,77 @@ pub const Importer = struct {
             try txn.commit();
         }
 
+        /// lookupRoot returns the imported root cached for `commit_id`, or
+        /// null on a miss. The root borrows the store the import wrote to (see
+        /// the Cache comment), so its blobs must still exist.
+        pub fn lookupRoot(self: *Cache, io: std.Io, commit_id: git.ID) !?wantfs.Root {
+            _ = io;
+            var key_buf: [1 + git.MAX_HEX_LEN]u8 = undefined;
+            const key = taggedId(root_tag, commit_id, &key_buf);
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+            defer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.roots_dbi };
+            const raw = (try db.get(key)) orelse return null;
+            return try decodeRoot(raw);
+        }
+
+        /// putRoot records `root` as the import of `commit_id`.
+        pub fn putRoot(self: *Cache, io: std.Io, commit_id: git.ID, root: wantfs.Root) !void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+
+            var key_buf: [1 + git.MAX_HEX_LEN]u8 = undefined;
+            const key = taggedId(root_tag, commit_id, &key_buf);
+
+            var value_buf: [root_value_len]u8 = undefined;
+            const value = encodeRoot(&value_buf, root);
+
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+            {
+                errdefer txn.abort();
+                const db = lmdb.Database{ .txn = txn, .dbi = self.roots_dbi };
+                try db.set(key, value);
+            }
+            try txn.commit();
+        }
+
+        /// lookupTree returns the parsed tree cached for `tree_id`, with its
+        /// names and entries allocated from `alloc` (free with
+        /// git.Tree.deinit), or null on a miss.
+        pub fn lookupTree(self: *Cache, alloc: std.mem.Allocator, io: std.Io, tree_id: git.ID) !?git.Tree {
+            _ = io;
+            var key_buf: [1 + git.MAX_HEX_LEN]u8 = undefined;
+            const key = taggedId(tree_tag, tree_id, &key_buf);
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadOnly });
+            defer txn.abort();
+            const db = lmdb.Database{ .txn = txn, .dbi = self.roots_dbi };
+            const raw = (try db.get(key)) orelse return null;
+            return try decodeTree(alloc, raw);
+        }
+
+        /// putTree records the parsed tree `tree` under `tree_id`. The entries
+        /// are copied from `tree`; the caller keeps ownership of it.
+        pub fn putTree(self: *Cache, io: std.Io, tree_id: git.ID, tree: git.Tree) !void {
+            self.lock.lockUncancelable(io);
+            defer self.lock.unlock(io);
+
+            var key_buf: [1 + git.MAX_HEX_LEN]u8 = undefined;
+            const key = taggedId(tree_tag, tree_id, &key_buf);
+
+            const total = encodedTreeLen(tree);
+            const buf = try std.heap.page_allocator.alloc(u8, total);
+            defer std.heap.page_allocator.free(buf);
+            const value = encodeTree(buf, tree);
+
+            const txn = try lmdb.Transaction.init(self.env, .{ .mode = .ReadWrite });
+            {
+                errdefer txn.abort();
+                const db = lmdb.Database{ .txn = txn, .dbi = self.roots_dbi };
+                try db.set(key, value);
+            }
+            try txn.commit();
+        }
+
         /// decode validates `raw` and copies its extents into `alloc`.
         fn decode(alloc: std.mem.Allocator, raw: []const u8) ![]const Extent {
             if (raw.len < header_len) return error.InvalidGitImportCacheValue;
@@ -166,7 +265,109 @@ pub const Importer = struct {
             }
             return buf[0 .. header_len + extents.len * extent_len];
         }
+
+        /// encodeRoot serializes `root` into `buf` (root_value_len bytes
+        /// exactly). The entries list itself lives in the store the import
+        /// wrote to; only its ref and length travel here.
+        fn encodeRoot(buf: []u8, root: wantfs.Root) []const u8 {
+            std.debug.assert(buf.len >= root_value_len);
+            const cid: [@sizeOf(u256)]u8 = @bitCast(root.entries.ref.cid);
+            @memcpy(buf[0..@sizeOf(u256)], &cid);
+            std.mem.writeInt(u32, buf[@sizeOf(u256)..][0..@sizeOf(u32)], root.entries.len, .little);
+            std.mem.writeInt(u64, buf[@sizeOf(u256) + @sizeOf(u32) ..][0..@sizeOf(u64)], root.item_count, .little);
+            std.mem.writeInt(u64, buf[@sizeOf(u256) + @sizeOf(u32) + @sizeOf(u64) ..][0..@sizeOf(u64)], root.byte_count, .little);
+            return buf[0..root_value_len];
+        }
+
+        /// decodeRoot parses an encoded root. The returned root borrows the
+        /// store (it holds only refs).
+        fn decodeRoot(raw: []const u8) !wantfs.Root {
+            if (raw.len != root_value_len) return error.InvalidGitRootCacheValue;
+            const cid = std.mem.readInt(u256, raw[0..@sizeOf(u256)], .little);
+            const len = std.mem.readInt(u32, raw[@sizeOf(u256)..][0..@sizeOf(u32)], .little);
+            const item_count = std.mem.readInt(u64, raw[@sizeOf(u256) + @sizeOf(u32) ..][0..@sizeOf(u64)], .little);
+            const byte_count = std.mem.readInt(u64, raw[@sizeOf(u256) + @sizeOf(u32) + @sizeOf(u64) ..][0..@sizeOf(u64)], .little);
+            const entries: @TypeOf(@as(wantfs.Root, undefined).entries) = .{ .ref = .{ .cid = cid }, .len = len };
+            return .{ .entries = entries, .item_count = item_count, .byte_count = byte_count };
+        }
+
+        /// taggedId writes `tag` then the raw object ID bytes into `buf` and
+        /// returns the used slice.
+        fn taggedId(tag: u8, id: git.ID, buf: *[1 + git.MAX_HEX_LEN]u8) []const u8 {
+            buf[0] = tag;
+            const raw = idBytes(id, buf[1..]);
+            return buf[0 .. 1 + raw.len];
+        }
     };
+
+    /// encodedTreeLen returns the exact serialized size of `tree` in the
+    /// roots database's tree-entry shape.
+    fn encodedTreeLen(tree: git.Tree) usize {
+        var n: usize = @sizeOf(u32);
+        for (tree.entries) |e| {
+            n += 2 * @sizeOf(u32) + e.name.len + 1 + e.value.byteLen();
+        }
+        return n;
+    }
+
+    /// encodeTree writes `tree`'s entries into `buf` and returns the used
+    /// slice: a count, then per entry its mode, name, and raw object ID.
+    fn encodeTree(buf: []u8, tree: git.Tree) []const u8 {
+        std.debug.assert(buf.len >= encodedTreeLen(tree));
+        std.mem.writeInt(u32, buf[0..@sizeOf(u32)], @intCast(tree.entries.len), .little);
+        var off: usize = @sizeOf(u32);
+        for (tree.entries) |e| {
+            var id_buf: [git.MAX_HEX_LEN]u8 = undefined;
+            const id_bytes = idBytes(e.value, &id_buf);
+            std.mem.writeInt(u32, buf[off..][0..@sizeOf(u32)], e.mode, .little);
+            off += @sizeOf(u32);
+            std.mem.writeInt(u32, buf[off..][0..@sizeOf(u32)], @intCast(e.name.len), .little);
+            off += @sizeOf(u32);
+            @memcpy(buf[off..][0..e.name.len], e.name);
+            off += e.name.len;
+            const id_len: u8 = @intCast(id_bytes.len);
+            buf[off] = id_len;
+            off += 1;
+            @memcpy(buf[off..][0..id_len], id_bytes);
+            off += id_len;
+        }
+        return buf[0..off];
+    }
+
+    /// decodeTree parses an encoded tree, allocating its names and entry slice
+    /// from `a` (free with git.Tree.deinit).
+    fn decodeTree(a: std.mem.Allocator, raw: []const u8) !git.Tree {
+        if (raw.len < @sizeOf(u32)) return error.InvalidGitTreeCacheValue;
+        const count = std.mem.readInt(u32, raw[0..@sizeOf(u32)], .little);
+        var entries = std.ArrayList(git.Tree.Entry).empty;
+        errdefer {
+            for (entries.items) |e| a.free(e.name);
+            entries.deinit(a);
+        }
+        var off: usize = @sizeOf(u32);
+        for (0..count) |_| {
+            if (off + 2 * @sizeOf(u32) > raw.len) return error.InvalidGitTreeCacheValue;
+            const mode = std.mem.readInt(u32, raw[off..][0..@sizeOf(u32)], .little);
+            off += @sizeOf(u32);
+            const name_len = std.mem.readInt(u32, raw[off..][0..@sizeOf(u32)], .little);
+            off += @sizeOf(u32);
+            if (off + name_len + 1 > raw.len) return error.InvalidGitTreeCacheValue;
+            const name = raw[off..][0..name_len];
+            off += name_len;
+            const id_len = raw[off];
+            off += 1;
+            if (off + id_len > raw.len) return error.InvalidGitTreeCacheValue;
+            const id = try git.ID.fromBytes(raw[off..][0..id_len]);
+            off += id_len;
+            try entries.append(a, .{
+                .name = try a.dupe(u8, name),
+                .mode = mode,
+                .value = id,
+            });
+        }
+        if (off != raw.len) return error.InvalidGitTreeCacheValue;
+        return .{ .entries = try entries.toOwnedSlice(a) };
+    }
 
     repo: git.Repo,
     dst: stores.WO,
@@ -179,8 +380,14 @@ pub const Importer = struct {
     }
 
     /// importCommit imports the tree of `commit_id` as a wantfs.Root rooted at
-    /// the empty path.
+    /// the empty path. A cached import for the same commit returns immediately;
+    /// git trees are immutable and the import is deterministic, so the mapping
+    /// never goes stale.
     pub fn importCommit(self: Importer, io: std.Io, a: std.mem.Allocator, commit_id: git.ID) !wantfs.Root {
+        if (self.cache) |cache| {
+            if (try cache.lookupRoot(io, commit_id)) |root| return root;
+        }
+
         const commit = try self.getCommit(io, a, commit_id);
 
         var w = wantfs.UnorderedWriter.init(a, self.dst);
@@ -208,7 +415,9 @@ pub const Importer = struct {
         try window.drainAll();
 
         const seg = try w.flush(io);
-        return seg.asRoot();
+        const root = seg.asRoot() catch |err| return err;
+        if (self.cache) |cache| try cache.putRoot(io, commit_id, root);
+        return root;
     }
 
     /// importTree imports the tree `tree_id` as the directory `prefix` (empty
@@ -260,11 +469,16 @@ pub const Importer = struct {
     /// getTree fetches and parses the tree object `id`. The caller owns the
     /// returned entries and frees them with `git.Tree.deinit`.
     fn getTree(self: Importer, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Tree {
+        if (self.cache) |cache| {
+            if (try cache.lookupTree(a, io, id)) |tree| return tree;
+        }
         const obj = try self.repo.getObject(io, a, id);
-        return switch (obj) {
+        const tree = switch (obj) {
             .tree => |tree| tree,
-            else => error.ExpectedTree,
+            else => return error.ExpectedTree,
         };
+        if (self.cache) |cache| try cache.putTree(io, id, tree);
+        return tree;
     }
 };
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
@@ -17,22 +18,62 @@ pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
 pub const OP_FILTER_PATHS = "want.filterPaths";
 
+/// build_epoch is bumped by hand whenever executor or build semantics change
+/// in a way that could change a build's result without changing the embedded
+/// stdlib. It keys the build cache along with the stdlib sources (see
+/// buildEnvID), so a stale cached build is never returned for a new binary.
+const build_epoch: u32 = 1;
+
+/// env_id caches buildEnvID's digest for the process: it is constant for a
+/// given binary.
+var env_id: ?stores.CID = null;
+var env_id_lock: std.Io.Mutex = .init;
+
+/// buildEnvID identifies the compiled-in environment that can affect a
+/// build's result: the executor/build-semantics epoch and the embedded want
+/// stdlib sources (the default dep's LATEST, and the `want:` source every
+/// planning file compiles against). The build task carries it so a cached
+/// build is not reused by a different want binary. Bump `build_epoch` when
+/// build semantics change without a stdlib change.
+pub fn buildEnvID(io: std.Io) stores.CID {
+    env_id_lock.lockUncancelable(io);
+    defer env_id_lock.unlock(io);
+    if (env_id) |id| return id;
+    var h = std.crypto.hash.Blake3.init(.{});
+    var epoch_le: [@sizeOf(u32)]u8 = undefined;
+    std.mem.writeInt(u32, &epoch_le, build_epoch, .little);
+    h.update(&epoch_le);
+    h.update(@tagName(builtin.os.tag));
+    h.update(@tagName(builtin.cpu.arch));
+    h.update(builtin.zig_version_string);
+    h.update(want.Planner.StdLib.data);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    const id: stores.CID = @bitCast(digest);
+    env_id = id;
+    return id;
+}
+
 /// BuildTask builds the module rooted at `srcfs`: the whole tree is the build
 /// input (planning files, module sources, and everything the plan reaches).
 /// `srcfs` is a Segment, not a Root: a submodule's srcfs is picked out of its
-/// parent's tree, so its first key need not be the empty path.
+/// parent's tree, so its first key need not be the empty path. `env` is the
+/// compiled-in build environment (see buildEnvID); it keys the task so a
+/// cached build from a different want binary is never reused.
 pub const BuildTask = struct {
     srcfs: wantfs.Segment,
+    env: stores.CID,
 };
 
 /// spawnBuild marshals a want.build task into `wo` and schedules it as a root
 /// job, returning its id and handle. The entire build (module load, plan, and
 /// every target) runs inside the job through want.Build, so callers watch it
-/// like any other root job.
-pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, x: BuildTask) !struct { sys.FQJobID, *sys.Job } {
+/// like any other root job. `srcfs` is the build's source tree; the
+/// compiled-in build environment is filled in here.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
-        .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, x),
+        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io) }),
     };
     return try bsys.spawn(ro, task);
 }
@@ -179,7 +220,7 @@ pub const Executor = struct {
         defer state.deinit();
         var b = want.Build.init(jc.*, state.allocator(), task.srcfs, .empty);
         const out = try b.run();
-        const av = try exec_root.task_marshaller.makeAnyValue(want.Output, jc.io, jc.store.wo(), out);
+        const av = try jc.system().makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
         return .{ .ok = .{ .value = av } };
     }
@@ -192,7 +233,7 @@ pub const Executor = struct {
     /// re-posted); only the entry paths are re-encoded.
     pub fn execPick(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
         const seg = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) } };
+        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
     /// execPlace mounts each entry's single-file Segment at its name.
@@ -200,7 +241,7 @@ pub const Executor = struct {
     /// work; the op just marshals the result.
     pub fn execPlace(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
         const seg = try wantfs.Segment.place(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.ents);
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), seg) } };
+        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
     /// execPlan derives the build Plan from the module's planning tree through
@@ -227,7 +268,7 @@ pub const Executor = struct {
             if (planner.diagnostics.items.len == 0) return err;
             return .{ .err = try planFailure(jc, alloc, &planner, err) };
         };
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(want.Planner.Plan, jc.io, jc.store.wo(), plan) } };
+        return .{ .ok = .{ .value = try jc.system().makeAnyValue(want.Planner.Plan, jc.io, plan) } };
     }
 
     /// planFailure marshals a failed want.plan into the Failure carried by a
@@ -314,7 +355,7 @@ pub const Executor = struct {
         }
         names.shrinkRetainingCapacity(n);
 
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue([][]const u8, io, jc.store.wo(), names.items) } };
+        return .{ .ok = .{ .value = try jc.system().makeAnyValue([][]const u8, jc.io, names.items) } };
     }
 
     /// execEmptyDir takes a Unit-shaped task and returns a wantfs.Segment with no
@@ -325,7 +366,7 @@ pub const Executor = struct {
         var w = wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         const seg = try w.flush(io);
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
+        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
     /// execFilterPaths keeps only the entries of `task.root` whose path the
@@ -346,7 +387,7 @@ pub const Executor = struct {
         }
 
         const seg = try w.flush(io);
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
+        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 };
 

@@ -9,11 +9,16 @@ const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 
 /// task builds the `want.build` root job whose input is `seg`. It matches
-/// `pipeline.TaskBuilder.func`. The task's blobs are marshalled into `wo`, the
-/// snapshot's own store, so the caller must keep that store alive.
-pub fn task(_: *anyopaque, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, seg: wantfs.Segment) anyerror!sys.Task {
+/// `pipeline.TaskBuilder.func`; `ctx` is the pipeline's borrowed `*sys.System`
+/// (see the builder in the UI's state). The task's blobs are marshalled into
+/// `wo`, the snapshot's own store, so the caller must keep that store alive.
+pub fn task(ctx: *anyopaque, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, seg: wantfs.Segment) anyerror!sys.Task {
     _ = alloc;
+    const bsys: *sys.System = @ptrCast(@alignCast(ctx));
     const op = try zigcelium.marshal([]const u8, io, wo, exec.want_exec.OP_BUILD);
-    const input = try exec.task_marshaller.makeAnyValue(exec.want_exec.BuildTask, io, wo, .{ .srcfs = seg });
+    const input = try bsys.makeAnyValue(exec.want_exec.BuildTask, io, .{
+        .srcfs = seg,
+        .env = exec.want_exec.buildEnvID(io),
+    });
     return .{ .op_name = op, .input = input };
 }

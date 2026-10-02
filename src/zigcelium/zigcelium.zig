@@ -177,6 +177,19 @@ pub const Marshaller = struct {
         const ref = try myc.post(MT, io, ctx.wo, mx);
         return .{ .ref = .{ .cid = ref.cid }, ._type = at };
     }
+
+    /// unwrapAnyValueCtx is unwrapAnyValue with a Ctx: the expected descriptor
+    /// is derived once per Ctx instead of on every call.
+    pub fn unwrapAnyValueCtx(comptime self: Marshaller, ctx: *Ctx, comptime T: type, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, at: values.AnyValue) !T {
+        @setEvalBranchQuota(1_000_000);
+        const MT = comptime self.typeOfMarshal(T);
+        const want = try ctx.anyTypeOf(MT, io);
+        if (at._type.type2 != want.type2 or at._type.ref.cid != want.ref.cid) {
+            return error.TypeMismatch;
+        }
+        const x: MT = try values.load(MT, io, ro, .{ .cid = at.ref.cid });
+        return try self.unmarshal(T, alloc, io, ro, x);
+    }
 };
 
 /// typeOfMarshalCtx is the mapping used by `Marshaller.typeOfMarshal`:
@@ -764,6 +777,10 @@ pub const Ctx = struct {
     alloc: std.mem.Allocator,
     wo: stores.WO,
     cache: std.StringHashMap(myc.AnyType),
+    /// lock guards `cache`: callers marshal from many threads (a build's
+    /// target futures, a planner's parse tasks), and the first derivation of
+    /// each type posts descriptors to the store.
+    lock: std.Io.Mutex = .init,
 
     pub fn init(alloc: std.mem.Allocator, wo: stores.WO) Ctx {
         return .{
@@ -781,6 +798,8 @@ pub const Ctx = struct {
     /// type `T`, posting any not-yet-cached descriptors to this Ctx's store.
     pub fn anyTypeOf(self: *Ctx, comptime T: type, io: std.Io) !myc.AnyType {
         const name = @typeName(T);
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
         if (self.cache.get(name)) |at| return at;
         const at = try deriveAnyType(T, io, self.wo);
         try self.cache.put(name, at);
@@ -842,6 +861,10 @@ pub fn sync(comptime T: type, io: std.Io, alloc: std.mem.Allocator, src: stores.
 
 pub fn makeAnyValueCtx(ctx: *Ctx, comptime T: type, io: std.Io, x: T) !values.AnyValue {
     return (Marshaller{}).makeAnyValueCtx(ctx, T, io, x);
+}
+
+pub fn unwrapAnyValueCtx(ctx: *Ctx, comptime T: type, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, at: values.AnyValue) !T {
+    return (Marshaller{}).unwrapAnyValueCtx(ctx, T, io, alloc, ro, at);
 }
 
 /// marshallerOf returns the Marshaller a type opts into via a `pub const

@@ -236,7 +236,7 @@ fn testEnv(io: std.Io, dir: std.Io.Dir) !lmdb.Environment {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/lmdb", .{real_buf[0..real_len]});
     path_buf[path.len] = 0;
-    return lmdb.Environment.init(@ptrCast(path.ptr), .{ .max_dbs = 2 });
+    return lmdb.Environment.init(@ptrCast(path.ptr), .{ .max_dbs = 3 });
 }
 
 test "importer applies a filter during importEntries" {
@@ -517,4 +517,91 @@ test "GitImporter caches blob extents by object ID" {
     defer alloc.free(buf);
     const n = try mem.ro().get(io, exts[0].ref.cid, buf);
     try std.testing.expectEqualStrings("hello from git\n", buf[0..n]);
+}
+
+test "GitImporter tree cache round-trips entries" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const env = try testEnv(io, tmp.dir);
+    defer env.deinit();
+    var cache = try wantfs.GitImporter.Cache.init(env);
+    defer cache.deinit();
+
+    const names = [_][]const u8{ "a.txt", "sub", "z.bin" };
+    const modes = [_]u32{ 0o100644, 0o040000, 0o100755 };
+    const ids = [_]git.ID{
+        .{ .sha1 = 0x0123456789abcdef0123456789abcdef01234567 },
+        .{ .sha256 = 0x0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef },
+        .{ .sha1 = 0 },
+    };
+    const entries = try alloc.alloc(git.Tree.Entry, names.len);
+    for (entries, 0..) |*e, i| e.* = .{
+        .name = try alloc.dupe(u8, names[i]),
+        .mode = modes[i],
+        .value = ids[i],
+    };
+    var tree = git.Tree{ .entries = entries };
+    defer tree.deinit(alloc);
+
+    const tree_id = git.ID{ .sha1 = 0xabcdef };
+    try std.testing.expect((try cache.lookupTree(alloc, io, tree_id)) == null);
+    try cache.putTree(io, tree_id, tree);
+
+    const got = (try cache.lookupTree(alloc, io, tree_id)).?;
+    defer got.deinit(alloc);
+    try std.testing.expectEqual(entries.len, got.entries.len);
+    for (got.entries, 0..) |e, i| {
+        try std.testing.expectEqualStrings(names[i], e.name);
+        try std.testing.expectEqual(modes[i], e.mode);
+        try std.testing.expectEqual(ids[i], e.value);
+    }
+}
+
+test "GitImporter reuses a cached root without walking the repository" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "cached root\n" });
+    try runProcess(alloc, io, tmp.dir, &.{ "git", "add", "." });
+    try runProcess(alloc, io, tmp.dir, &.{
+        "git",            "-c",     "user.email=test@example.com", "-c",
+        "user.name=Test", "commit", "-q",                          "-m",
+        "init",
+    });
+
+    const repo = try git.Repo.open(tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    const env = try testEnv(io, tmp.dir);
+    defer env.deinit();
+    var cache = try wantfs.GitImporter.Cache.init(env);
+    defer cache.deinit();
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const first = try wantfs.GitImporter.init(repo, &cache, mem.rw().wo()).importCommit(io, alloc, head);
+    const cached = (try cache.lookupRoot(io, head)).?;
+    try std.testing.expectEqual(first.item_count, cached.item_count);
+    try std.testing.expectEqual(first.byte_count, cached.byte_count);
+
+    // Remove every object: a second import can only succeed through the root
+    // cache, since the walk would have nothing to read.
+    try tmp.dir.deleteTree(io, ".git/objects");
+
+    const second = try wantfs.GitImporter.init(repo, &cache, mem.rw().wo()).importCommit(io, alloc, head);
+    try std.testing.expectEqual(first.item_count, second.item_count);
+    try std.testing.expectEqual(first.byte_count, second.byte_count);
+
+    const seg = try second.segment(io, mem.rw().wo());
+    const data = try wantfs.readFileAlloc(io, alloc, mem.rw().ro(), seg, "hello.txt");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("cached root\n", data);
 }

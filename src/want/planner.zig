@@ -136,7 +136,7 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
     cfg_srcs[1] = stdlib_wf.source();
     cfg_srcs[1].prefix = "want:";
 
-    const prelude = try buildPrelude(alloc, jc.io, jc.store.wo(), stdlib);
+    const prelude = try buildPrelude(alloc, jc, stdlib);
     errdefer alloc.free(prelude);
 
     // The sessions allocate churn (source slices, compiler and VM scratch,
@@ -176,14 +176,15 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
 /// seeded with. Ctx and FS name the build context and FS types, so a WANT can
 /// write `\(_: Ctx) FS LATEST` without imports; LATEST is the compiled-in want
 /// stdlib as an FS value, the filesystem the default "want" dep returns.
-fn buildPrelude(alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, stdlib: wantfs.Segment) ![]spore.Binding {
+fn buildPrelude(alloc: std.mem.Allocator, jc: sys.Ctx, stdlib: wantfs.Segment) ![]spore.Binding {
+    const io = jc.io;
     const prelude = try alloc.alloc(spore.Binding, 3);
     errdefer alloc.free(prelude);
-    prelude[0] = try anyTypeBinding(io, wo, "Ctx", models.MycBuildCtx);
-    prelude[1] = try anyTypeBinding(io, wo, "FS", models.MycFS);
+    prelude[0] = try anyTypeBinding(io, jc.store.wo(), "Ctx", models.MycBuildCtx);
+    prelude[1] = try anyTypeBinding(io, jc.store.wo(), "FS", models.MycFS);
     prelude[2] = .{
         .name = "LATEST",
-        .value = try zigcelium.makeAnyValue(wantfs.Segment, io, wo, stdlib),
+        .value = try jc.system().makeAnyValue(wantfs.Segment, io, stdlib),
     };
     return prelude;
 }
@@ -619,9 +620,9 @@ fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
     };
     const task = sys.Task{
         .op_name = try zigcelium.marshal([]const u8, io, wo, exec.mvm.OP_RUN),
-        .input = try exec.task_marshaller.makeAnyValue(exec.mvm.RunTask, io, wo, .{
-            .main = try zigcelium.makeAnyValue(models.DepWork, io, wo, dep.build),
-            .env = try exec.task_marshaller.makeAnyValue(models.BuildCtx, io, wo, ctx),
+        .input = try self.jc.system().makeAnyValue(exec.mvm.RunTask, io, .{
+            .main = try self.jc.system().makeAnyValue(models.DepWork, io, dep.build),
+            .env = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
         }),
     };
     const id = try self.jc.spawn(task, self.jc.limits);
@@ -649,7 +650,7 @@ fn awaitDep(self: *Self, dep: models.Dep, id: sys.Ctx.JobID) !wantfs.Segment {
     };
     switch (res) {
         .ok => |ok| {
-            return exec.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, self.jc.store.ro(), ok.value) catch |err| {
+            return self.jc.system().unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
                 try self.report("plan: dep \"{s}\": result is not a filesystem: {s}", .{ dep.name, @errorName(err) });
                 return error.InvalidDep;
             };

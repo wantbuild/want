@@ -86,6 +86,15 @@ pub const System = struct {
     /// its own named LMDB database in the same environment, keyed by Git
     /// object ID, so imported blob extents survive across sessions.
     git_import_cache: wantfs.GitImporter.Cache,
+    /// type_ctx caches mycelium type descriptors for the System's store: a
+    /// marshaled type's descriptor closure is derived and posted once per
+    /// process instead of once per value (see zigcelium.Ctx).
+    type_ctx: zigcelium.Ctx,
+    /// non_hermetic records root jobs (by FQJobID) whose subtree ran a task
+    /// that reads state outside the content-addressed store (a cache mount).
+    /// A build that did so must not have its result cached: a later run of the
+    /// same task could observe different state. Guarded by `lock`.
+    non_hermetic: std.AutoHashMapUnmanaged(FQJobID, void) = .{},
 
     root_job_cache: RootJobMap,
     op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
@@ -136,10 +145,11 @@ pub const System = struct {
         const exec_dir = try state_dir.openDir(io, "exec", .{});
 
         // The map must fit the task cache, filesystem importer cache, and git
-        // importer cache together. LMDB cannot grow it on its own, and a full
-        // map makes a write transaction's commit fail with MDB_MAP_FULL.
+        // importer caches (blob extents, commit roots, and parsed trees)
+        // together. LMDB cannot grow it on its own, and a full map makes a
+        // write transaction's commit fail with MDB_MAP_FULL.
         const lmdb_env = try lmdb.Environment.init(@ptrCast(db_path.ptr), .{
-            .max_dbs = 3,
+            .max_dbs = 4,
             .map_size = 1 << 30,
             .no_sync = !cfg.db_sync,
         });
@@ -147,6 +157,7 @@ pub const System = struct {
         errdefer execs.deinit(execs.userdata);
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
+        const type_ctx = zigcelium.Ctx.init(allocator, fsstore.rw().wo());
         var jobs = try JobQueue.init(io, allocator, workerCount(cfg.limits));
         errdefer jobs.deinit();
         var self = System{
@@ -161,6 +172,7 @@ pub const System = struct {
             .lmdb_env = lmdb_env,
             .import_cache = import_cache,
             .git_import_cache = git_import_cache,
+            .type_ctx = type_ctx,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
             .op_names = .{},
@@ -227,6 +239,8 @@ pub const System = struct {
         self.ports.deinit();
         self.import_cache.deinit();
         self.git_import_cache.deinit();
+        self.type_ctx.deinit();
+        self.non_hermetic.deinit(self.alloc);
     }
 
     pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {
@@ -257,6 +271,37 @@ pub const System = struct {
     pub fn gitImporter(self: *System, dir: std.Io.Dir) !wantfs.GitImporter {
         const repo = try git.Repo.open(dir, self.io);
         return wantfs.GitImporter.init(repo, &self.git_import_cache, self.fsstore.rw().wo());
+    }
+
+    /// makeAnyValue marshals `x` and wraps it in an AnyValue, using the
+    /// System's shared type-descriptor cache: a type's descriptor closure is
+    /// derived and posted once per process instead of once per value. The
+    /// value and its descriptors are posted to the System's store.
+    pub fn makeAnyValue(self: *System, comptime T: type, io: std.Io, x: T) !myc.AnyValue {
+        return zigcelium.makeAnyValueCtx(&self.type_ctx, T, io, x);
+    }
+
+    /// unwrapAnyValue loads and unwraps an AnyValue the System's store holds,
+    /// using the shared type-descriptor cache.
+    pub fn unwrapAnyValue(self: *System, comptime T: type, io: std.Io, alloc: std.mem.Allocator, at: myc.AnyValue) !T {
+        return zigcelium.unwrapAnyValueCtx(&self.type_ctx, T, io, alloc, self.fsstore.rw().ro(), at);
+    }
+
+    /// markNonHermetic records that the root job `fqid` ran a task whose
+    /// result depends on state outside the store (a cache mount), so a result
+    /// derived from its subtree must not be cached.
+    pub fn markNonHermetic(self: *System, fqid: FQJobID) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.non_hermetic.put(self.alloc, fqid, {}) catch {};
+    }
+
+    /// hasNonHermetic reports whether the root job `fqid`'s subtree ran a
+    /// non-hermetic task.
+    pub fn hasNonHermetic(self: *System, fqid: FQJobID) bool {
+        self.lock.lockSharedUncancelable(self.io);
+        defer self.lock.unlockShared(self.io);
+        return self.non_hermetic.contains(fqid);
     }
 
     // spawn spawns a root job under the system's default limits (System.limits)

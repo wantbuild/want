@@ -862,27 +862,89 @@ pub fn filter(io: std.Io, alloc: std.mem.Allocator, s: stores.RW, seg: Segment, 
 
 /// merge merges a stack of segments, with later segments taking precedence:
 /// an entry from a later segment replaces an earlier entry under the same
-/// key.
+/// key. The merge is a streaming k-way merge over the segments' iterators, so
+/// entries are written once, in order, without buffering the whole result or
+/// sorting it.
 pub fn merge(io: std.Io, a: std.mem.Allocator, s: stores.RW, segs: []const Segment) !Segment {
-    // TODO: try to use mergeOD, detect NotOrdered, NotDisjoint, and fallback.
-    var w = UnorderedWriter.init(a, s.wo());
-    defer w.deinit();
-    // UnorderedWriter borrows each put path until flush, but an iterator's
-    // path buffer is reused across entries (and freed with the iterator), so
-    // every put path is copied out first.
-    var paths = std.array_list.Managed([]u8).init(a);
-    defer {
-        for (paths.items) |p| a.free(p);
-        paths.deinit();
+    // Merging nothing is the empty tree; merging one segment is that segment
+    // (a later segment can only replace an earlier one, and there is none).
+    if (segs.len == 0) {
+        var w = Writer.init(a, s.wo());
+        defer w.deinit();
+        return w.flush(io);
     }
-    for (segs) |seg| {
-        var it = try Iter.init(io, a, s.ro(), seg, .{});
-        defer it.deinit();
-        while (try it.next(io)) |ent| {
-            const path: []u8 = try a.dupe(u8, ent.key.path);
-            errdefer a.free(path);
-            try paths.append(path);
-            try w.put(io, .{ .key = .{ .path = path, .end_at = ent.key.end_at }, .value = ent.value });
+    if (segs.len == 1) return segs[0];
+
+    // Cur is one iterator's current entry. The path is copied out of the
+    // iterator's reused buffer and owned here until the entry is consumed.
+    const Cur = struct {
+        key: Key,
+        value: Value,
+    };
+    const clear = struct {
+        fn clear(a2: std.mem.Allocator, c: *?Cur) void {
+            if (c.*) |cc| a2.free(@constCast(cc.key.path));
+            c.* = null;
+        }
+    }.clear;
+
+    var iters = try a.alloc(Iter, segs.len);
+    var inited: usize = 0;
+    defer {
+        for (iters[0..inited]) |*it| it.deinit();
+        a.free(iters);
+    }
+    var cur = try a.alloc(?Cur, segs.len);
+    defer {
+        for (cur) |*c| clear(a, c);
+        a.free(cur);
+    }
+    for (segs, 0..) |seg, i| {
+        iters[i] = try Iter.init(io, a, s.ro(), seg, .{});
+        inited = i + 1;
+        cur[i] = null;
+        if (try iters[i].next(io)) |ent| {
+            cur[i] = .{
+                .key = .{ .path = try a.dupe(u8, ent.key.path), .end_at = ent.key.end_at },
+                .value = ent.value,
+            };
+        }
+    }
+
+    var w = Writer.init(a, s.wo());
+    defer w.deinit();
+    while (true) {
+        // Pick the smallest current key; on a tie the later segment wins, so
+        // update on equality while walking ascending.
+        var best: ?usize = null;
+        for (cur, 0..) |c, i| {
+            const cc = c orelse continue;
+            if (best == null or Key.compare(cc.key, cur[best.?].?.key) != .gt) best = i;
+        }
+        const win = cur[best orelse break] orelse break;
+        // Copy the winning key's path out of the owned buffer before any of
+        // the buffers are freed below; the comparisons that follow must not
+        // read a path an earlier iteration cleared.
+        var win_buf: PathBuf = undefined;
+        const win_len = win.key.path.len;
+        if (win_len > win_buf.len) return error.PathTooLong;
+        @memcpy(win_buf[0..win_len], win.key.path);
+        const win_key = Key{ .path = win_buf[0..win_len], .end_at = win.key.end_at };
+        try w.push(io, .{ .key = win_key, .value = win.value });
+
+        // Consume every entry with the winning key: the losers are replaced
+        // and the winner is written. Advancing them all keeps later keys in
+        // the running merge.
+        for (cur, 0..) |*c, i| {
+            const cc = c.* orelse continue;
+            if (Key.compare(cc.key, win_key) != .eq) continue;
+            clear(a, c);
+            if (try iters[i].next(io)) |ent| {
+                c.* = .{
+                    .key = .{ .path = try a.dupe(u8, ent.key.path), .end_at = ent.key.end_at },
+                    .value = ent.value,
+                };
+            }
         }
     }
     return w.flush(io);

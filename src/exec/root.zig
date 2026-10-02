@@ -343,7 +343,12 @@ pub const Executor = struct {
 
             var op_buf: [128]u8 = undefined;
             const op = opName(jc, task, &op_buf);
-            const cacheable = shouldCache(op) and !taskUsesCache(jc, op, task);
+            const uses_cache = taskUsesCache(jc, op, task);
+            // A task that reads a cache mount is non-hermetic; record it on the
+            // root job so no result derived from its subtree is cached (see
+            // shouldStore).
+            if (uses_cache) jc.system().markNonHermetic(jc.fqid());
+            const cacheable = shouldCache(op) and !uses_cache;
 
             // First cache probe, deliberately outside the single-flight: a hit
             // is the common case and takes no synchronization.
@@ -390,10 +395,13 @@ pub const Executor = struct {
             const handled = catchSystemError(jc, result);
 
             // Cache store: only successful results are cached (the Cache
-            // contract), and only for ops matched by shouldCache. Best-effort:
-            // a failed write does not fail the job.
+            // contract), only for ops matched by shouldCache, and never when
+            // the root job's subtree touched non-hermetic state (a cache
+            // mount): a later run of the same task could observe different
+            // state, so reusing this result would be unsound. Best-effort: a
+            // failed write does not fail the job.
             if (handled) |h| {
-                if (h == .ok and cacheable) {
+                if (h == .ok and cacheable and !jc.system().hasNonHermetic(jc.fqid())) {
                     self.cache.put(jc.io, task, jc.fqid(), h.ok.value) catch |err| {
                         logCacheError("put", err);
                     };
@@ -422,10 +430,12 @@ pub const Executor = struct {
 };
 
 // shouldCache reports whether results for op `op` should be cached. Every op
-// is cacheable except want.build, which is still under development and is left
-// uncached so each invocation recomputes it.
+// is cacheable, but a result is only stored when the root job's subtree
+// stayed hermetic (see Executor.exec): an op derived from a cache mount's
+// state must not be reused. Leaving want.build cacheable makes a warm build
+// that changed nothing a single cache hit for the whole tree.
 pub fn shouldCache(op: []const u8) bool {
-    if (std.mem.eql(u8, op, "want.build")) return false;
+    _ = op;
     return true;
 }
 
