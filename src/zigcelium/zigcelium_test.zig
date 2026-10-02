@@ -291,6 +291,32 @@ test "assertType returns marshalable types unchanged" {
     }
 }
 
+test "SmallString round-trips its bytes" {
+    const s = try myccanon.SmallString.init("want.pick");
+    try std.testing.expectEqualStrings("want.pick", s.str());
+
+    const empty = try myccanon.SmallString.init("");
+    try std.testing.expectEqualStrings("", empty.str());
+
+    const full = try myccanon.SmallString.init("0123456789012345678901234567890");
+    try std.testing.expectEqualStrings("0123456789012345678901234567890", full.str());
+
+    try std.testing.expectError(error.BigString, myccanon.SmallString.init("01234567890123456789012345678901"));
+}
+
+test "SmallString marshals to the plain product unannotated" {
+    const m: zigcelium.Marshaller = .{ .do_not_annotate = &.{myccanon.SmallString} };
+    try std.testing.expect(m.typeOfMarshal(myccanon.SmallString) == myccanon.MycSmallString);
+
+    var mem = stores.Mem.init(std.testing.allocator);
+    defer mem.deinit();
+
+    const s = try myccanon.SmallString.init("want.pick");
+    const mx = try m.marshal(myccanon.SmallString, std.testing.io, mem.wo(), s);
+    const back = try m.unmarshal(myccanon.SmallString, std.testing.allocator, std.testing.io, mem.ro(), mx);
+    try std.testing.expectEqualStrings("want.pick", back.str());
+}
+
 const WantValue = union(enum(u16)) {
     info: struct { mode: u32 },
     extent: struct { ref: mycelium.Ref(mycelium.Opaque), len: u32 },

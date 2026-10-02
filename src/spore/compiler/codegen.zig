@@ -2376,6 +2376,17 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     if (ty == .sum) {
         return try compileSumLiteral(io, wo, gen, scope, diags, children[1], ty.sum, expected);
     }
+    // A SmallString product applied to a String literal packs the bytes inline
+    // at compile time: `(SmallString "want.pick")`.
+    if (ty.eql(try myccanon.MycSmallString.mtype(io, wo))) {
+        const s = switch (tree.asUnion(children[1])) {
+            .String => |x| x,
+            else => return error.UnsupportedExpr,
+        };
+        const small = myccanon.SmallString.init(s) catch return error.SmallStringTooLong;
+        const result: Code = .{ .node = try gen.addConst(std.mem.asBytes(&small), try anyTypeFor(io, wo, ty)), .bits = 256, .ty = ty };
+        return try conform(io, wo, gen, scope, diags, result, expected, node);
+    }
     const result = try compileAST(io, wo, gen, scope, diags, children[1], ty);
     return try conform(io, wo, gen, scope, diags, result, expected, node);
 }

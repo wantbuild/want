@@ -6,6 +6,7 @@ const exec_root = @import("../root.zig");
 const linux = @import("linux.zig");
 const embedded = @import("embedded");
 const zmyc = @import("zigcelium");
+const myccanon = @import("myccanon");
 const linux_cfg = @import("config.zig");
 const spawn_mod = @import("spawn.zig");
 const stores = @import("stores");
@@ -561,7 +562,7 @@ test "linux.cspawn imports payload, executes, and returns exit code" {
     };
 
     // Marshal the task.
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
@@ -620,7 +621,7 @@ test "linux.cspawn enforces the memory limit" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -684,7 +685,7 @@ test "linux.cspawn enforces the cpu limit" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -749,7 +750,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
@@ -810,7 +811,7 @@ test "linux.cspawn output mount captures container dir into wantfs root" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
@@ -871,7 +872,7 @@ test "linux.cspawn maps subordinate ids when the host has them" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
@@ -933,7 +934,7 @@ test "linux.cspawn binds port-backed stdin/stdout" {
         .stdout = .{ .port = stdout_port },
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo, cspawn_task);
 
     const task = Task{
@@ -995,7 +996,7 @@ test "linux.cspawn container is killed when the job is cancelled" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1097,7 +1098,7 @@ test "linux.cspawn job is cancelled after exceeding max_duration" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1168,7 +1169,7 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1245,7 +1246,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1283,7 +1284,7 @@ fn runPayload(system: *System, root: wantfs.Segment, mounts: []linux.CSpawnTask.
         .stderr = .log,
         .stdout = .log,
     };
-    const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, rw.wo(), cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
     const result = try system.spawn(rw.ro(), task);
@@ -1408,7 +1409,7 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1499,7 +1500,7 @@ test "linux.cspawn proxies outbound TCP through a tun interface" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1567,7 +1568,7 @@ test "linux.cspawn log backend summarizes packets and forwards nothing" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1624,7 +1625,7 @@ test "linux.cspawn wires no network unless --net is set" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1678,7 +1679,7 @@ test "linux.cspawn names the tun interface from the task" {
         .stdout = .log,
     };
 
-    const op_list = try zmyc.marshal([]const u8, io, wo, "linux.cspawn");
+    const op_list = try myccanon.SmallString.init("linux.cspawn");
     const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, io, wo, cspawn_task);
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -1733,7 +1734,7 @@ test "linux.cspawn loopback needs no port but must be named lo" {
                 .stderr = .log,
                 .stdout = .log,
             };
-            const op_list = try zmyc.marshal([]const u8, std.testing.io, wo_, "linux.cspawn");
+            const op_list = try myccanon.SmallString.init("linux.cspawn");
             const input = try exec_root.task_marshaller.makeAnyValue(linux.CSpawnTask, std.testing.io, wo_, cspawn_task);
             const task = Task{ .op_name = op_list, .input = input };
             const result = try sys_.spawn(ro, task);

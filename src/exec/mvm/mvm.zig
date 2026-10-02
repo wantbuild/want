@@ -2,14 +2,10 @@ const std = @import("std");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const mvm = @import("mvm");
-
-const identity_cid = blk: {
-    @setEvalBranchQuota(2_000_000);
-    break :blk stores.hash(0, "mvm.identity");
-};
 
 /// NSEntry maps a symbol in a namespace to its value.
 pub const NSEntry = zigcelium.assertType(struct {
@@ -109,15 +105,20 @@ pub const Executor = struct {
         "mvm.apply",
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
         for (op_names) |name| {
-            try out.append(try zigcelium.marshal([]const u8, io, s, name));
+            try out.append(try myccanon.SmallString.init(name));
         }
     }
 
     pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         _ = self;
-        if (task.op_name.ref.cid == identity_cid) {
+        // Copy the packed field out before slicing: a pointer into the packed
+        // Task cannot coerce to a normal pointer in Zig 0.17.
+        const op_name = task.op_name;
+        if (std.mem.eql(u8, op_name.str(), "mvm.identity")) {
             return .{ .ok = .{ .value = task.input } };
         }
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
@@ -402,7 +403,7 @@ pub fn spawn(
     x: ApplyTask,
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
+        .op_name = try myccanon.SmallString.init("mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -462,7 +463,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     // A parent job whose Ctx owns the child jobs. It is inert (identity on
     // 0) and only exists so interactFn has a Job to spawn/inspect through.
     const parent_task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
     const parent_limit = try sys.systemLimit();
@@ -478,7 +479,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
 
     // The task the port spawns: mvm.identity returns its input (42).
     const child_task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 42)),
     };
 
@@ -610,7 +611,7 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     const main = try makeProcValueAt(io, rw.wo(), in_av._type, out_av._type, prog);
     const apply_task = ApplyTask{ .main = main, .input = in_av };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.apply"),
+        .op_name = try myccanon.SmallString.init("mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
     };
 

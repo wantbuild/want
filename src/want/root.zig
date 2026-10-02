@@ -184,7 +184,7 @@ pub fn buildSink(jsys: *sys.System, s: stores.RW, mod: buildm.Module, p: buildm.
         const input_tree = try buildm.filterInputTree(io, alloc, s, mod.srcfs, t);
         const ctx = try assembleBuildCtx(jsys, input_tree);
         const run_task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, s.wo(), exec.mvm.OP_RUN),
+            .op_name = try myccanon.SmallString.init(exec.mvm.OP_RUN),
             .input = try exec.task_marshaller.makeAnyValue(exec.mvm.RunTask, io, s.wo(), .{
                 .main = try exec.task_marshaller.makeAnyValue(exec.want_exec.Work, io, s.wo(), t.work),
                 .env = try exec.task_marshaller.makeAnyValue(exec.want_exec.BuildCtx, io, s.wo(), ctx),

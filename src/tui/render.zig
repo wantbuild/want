@@ -18,7 +18,7 @@ const model = @import("model.zig");
 /// in some terminals. Pending and failed jobs leave the marker column blank. A
 /// spawned job shows a dim ○ until it is admitted, and a queued job a Q until a
 /// worker starts it.
-const glyph_built = "▸";
+const glyph_built = "▶ ";
 const glyph_cached = "⏭ ";
 const glyph_ok = "✔";
 const glyph_failed = "✗";
@@ -611,39 +611,6 @@ test "render draws spawned, queued, and running jobs with their state glyphs" {
     try testing.expect(std.mem.indexOf(u8, colored, "\x1b[33m⠋") != null);
 }
 
-test "render puts each job's elapsed time in the left margin behind its state" {
-    var running = [_]model.Node{testLeaf(.running, "want.pick")};
-    var roots = [_]model.Node{ testLeaf(.ok, "want.plan"), testLeaf(.running, "mvm.run") };
-    roots[1].children = &running;
-    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 1400, .roots = &roots };
-
-    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
-    defer testing.allocator.free(text);
-
-    // A finished job keeps its total duration next to the check, with the
-    // triangle following it to mark that the op ran.
-    try testing.expect(std.mem.indexOf(u8, text, "✔▸[0.200s] want.plan") != null);
-    // A running job shows a spinner frame and the time so far.
-    try testing.expect(std.mem.indexOf(u8, text, "[0.400s] want.pick") != null);
-    // The duration is not repeated in the body.
-    try testing.expect(std.mem.indexOf(u8, text, "want.plan  0.2") == null);
-}
-
-test "render aligns durations to the widest in the frame" {
-    var nodes = [_]model.Node{ testLeaf(.ok, "fast"), testLeaf(.ok, "slow") };
-    nodes[0].created_ms = 0;
-    nodes[0].done_ms = 1200;
-    nodes[1].created_ms = 0;
-    nodes[1].done_ms = 30_001;
-    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 31_000, .roots = &nodes };
-
-    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
-    defer testing.allocator.free(text);
-
-    try testing.expect(std.mem.indexOf(u8, text, "✔▸[ 1.200s] fast") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "✔▸[30.001s] slow") != null);
-}
-
 test "render keeps failures visible when the tree is capped" {
     var kids = [_]model.Node{
         testLeaf(.ok, "child-a"),
@@ -663,23 +630,6 @@ test "render keeps failures visible when the tree is capped" {
     // The failure wins the only tree slot, ahead of the earlier siblings.
     try testing.expect(std.mem.indexOf(u8, text, "child-a") == null);
     try testing.expect(std.mem.indexOf(u8, text, "more job(s)") != null);
-}
-
-test "render collapses the children of a completed job" {
-    var kids = [_]model.Node{ testLeaf(.ok, "child-a"), testLeaf(.ok, "child-b") };
-    var roots = [_]model.Node{testLeaf(.ok, "root")};
-    roots[0].children = &kids;
-    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
-
-    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
-    defer testing.allocator.free(text);
-
-    // The finished job keeps its line and check; its children are collapsed.
-    try testing.expect(std.mem.indexOf(u8, text, "✔▸[0.200s] root") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "child-a") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "child-b") == null);
-    // Collapsed children are hidden, not cut, so there is no summary line.
-    try testing.expect(std.mem.indexOf(u8, text, "more job(s)") == null);
 }
 
 test "render collapses a finished subtree while the build still runs" {

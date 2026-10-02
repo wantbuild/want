@@ -149,8 +149,7 @@ pub fn awaitAny(self: Ctx, watching: []const JobID) !JobID {
 /// post stores `data` in the Ctx's writable store and returns its ref.
 pub fn post(self: Ctx, data: []const u8) !stores.CID {
     // REFS-POSSIBLE: callers post guest-controlled raw bytes
-    // (exec/wasm/syscall.zig hostPost) that can contain Refs; only the
-    // op_name caller provably posts ref-less String data, so the 0 salt
+    // (exec/wasm/syscall.zig hostPost) that can contain Refs, so the 0 salt
     // cannot be proven correct for every caller.
     return try self.store.post(self.io, 0, data);
 }

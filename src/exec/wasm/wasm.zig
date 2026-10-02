@@ -3,6 +3,7 @@ const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
 const zwasm = @import("zwasm");
 pub const syscall = @import("syscall.zig");
@@ -31,9 +32,11 @@ pub const Executor = struct {
         "wasm.run",
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
         for (op_names) |name| {
-            try out.append(try zigcelium.marshal([]const u8, io, s, name));
+            try out.append(try myccanon.SmallString.init(name));
         }
     }
 
@@ -83,7 +86,7 @@ test "basic wasm execution" {
     var mem_store = stores.Mem.init(alloc);
     defer mem_store.deinit();
 
-    const empty_task = sys.Task{ .op_name = .{ .ref = .{ .cid = 0 }, .len = 0 }, .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque } } };
+    const empty_task = sys.Task{ .op_name = std.mem.zeroes(myccanon.SmallString), .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque } } };
     try tmp.dir.createDirPath(std.testing.io, "job");
     const job_dir = try tmp.dir.openDir(std.testing.io, "job", .{ .iterate = true });
     var root_job = try sys.Job.init(&system, null, job_dir, mem_store.ro(), empty_task, .{ .created_at = 0, .random = 0 }, try sys.systemLimit());

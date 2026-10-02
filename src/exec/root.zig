@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const lmdb = @import("lmdb");
@@ -21,12 +22,12 @@ const SingleFlight = @import("singleflight.zig").SingleFlight;
 /// task_marshaller is the single Marshaller used to marshal and unmarshal
 /// every executor's task input and result. Structs/unions/enums are always
 /// annotated as myccanon Struct/TaggedUnion/Enum, recursively, so a spore
-/// program can address any nested field by name. `sys.Task` is the one
-/// exception: the job envelope stays a plain Product (DESIGN: a Task is
-/// `(Product String AnyValue)`), matching the plain shape build.sp uncrafts
-/// before sending a task through the sys port.
+/// program can address any nested field by name. The job envelope is the one
+/// exception: `sys.Task` and its `myccanon.SmallString` op name stay plain
+/// (DESIGN: a Task is `(Product SmallString AnyValue)`), matching the plain
+/// shape build.sp uncrafts before sending a task through the sys port.
 pub const task_marshaller: zigcelium.Marshaller = .{
-    .do_not_annotate = &.{sys.Task},
+    .do_not_annotate = &.{ sys.Task, myccanon.SmallString },
 };
 
 /// JobPort is the typed jobs-system port: the mycelium Port whose motor is
@@ -337,12 +338,14 @@ pub const Executor = struct {
     }
 
     pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
-        const cid = task.op_name.ref.cid;
+        // Copy the packed field out before slicing: a pointer into the packed
+        // Task cannot coerce to a normal pointer in Zig 0.17.
+        const task_op_name = task.op_name;
+        const cid = stores.hash(0, task_op_name.str());
         for (op_routes) |r| {
             if (r.cid != cid) continue;
 
-            var op_buf: [128]u8 = undefined;
-            const op = opName(jc, task, &op_buf);
+            const op = task_op_name.str();
             const uses_cache = taskUsesCache(jc, op, task);
             // A task that reads a cache mount is non-hermetic; record it on the
             // root job so no result derived from its subtree is cached (see
@@ -448,13 +451,6 @@ fn taskUsesCache(jc: *sys.Ctx, op: []const u8, task: sys.Task) bool {
     return Linux.taskUsesCache(jc.io, jc.allocator, jc.store.ro(), task);
 }
 
-// opName resolves the task's op name bytes into `buf`. Best-effort: an
-// unresolvable name yields the empty slice, which is never cacheable.
-fn opName(jc: *sys.Ctx, task: sys.Task, buf: []u8) []const u8 {
-    const len = myc.readString(jc.io, jc.inputStore(), task.op_name, buf) catch 0;
-    return buf[0..len];
-}
-
 // logCacheHit logs the use of a cached value at info level. Routine
 // diagnostics; skipped in test builds like the per-job logs (see Job.logStart).
 fn logCacheHit(op: []const u8, fqid: sys.FQJobID) void {
@@ -494,7 +490,7 @@ test "executor returns a pre-seeded cached download result" {
     // The op is cacheable, but the task's input is inert: if the cache misses,
     // execution fails the job instead of hitting the network, so the test
     // stays hermetic either way.
-    const op_list = try zigcelium.marshal([]const u8, std.testing.io, wo, "download.file");
+    const op_list = try myccanon.SmallString.init("download.file");
     const input = try zigcelium.makeAnyValue([]const u8, std.testing.io, wo, @as([]const u8, "input"));
     const task = sys.Task{ .op_name = op_list, .input = input };
 

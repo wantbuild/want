@@ -104,7 +104,7 @@ pub const CompileScriptTask = struct {
 /// key) is defined identically for callers and tests.
 pub fn makeTask(io: std.Io, wo: stores.WO, op: []const u8, comptime T: type, input: T) !sys.Task {
     return .{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, op),
+        .op_name = try myccanon.SmallString.init(op),
         .input = try exec_root.task_marshaller.makeAnyValue(T, io, wo, input),
     };
 }
@@ -134,9 +134,11 @@ pub const Executor = struct {
         OP_COMPILE_SCRIPT,
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
         for (op_names) |name| {
-            try out.append(try zigcelium.marshal([]const u8, io, s, name));
+            try out.append(try myccanon.SmallString.init(name));
         }
     }
 
@@ -177,7 +179,7 @@ pub const Executor = struct {
 /// spawnBuild marshals a spore.build task into `wo` and schedules it as a root job.
 pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, x: BuildTask) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
+        .op_name = try myccanon.SmallString.init(OP_BUILD),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -192,7 +194,7 @@ pub fn spawnRun(
     x: RunTask,
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -208,7 +210,7 @@ pub fn spawnBuildTest(
     x: BuildTestTask,
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD_TEST),
+        .op_name = try myccanon.SmallString.init(OP_BUILD_TEST),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTestTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -224,7 +226,7 @@ pub fn spawnRunTests(
     x: RunTestsTask,
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_TESTS),
+        .op_name = try myccanon.SmallString.init(OP_RUN_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTestsTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -240,7 +242,7 @@ pub fn spawnRunAllTests(
     x: RunAllTestsTask,
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_ALL_TESTS),
+        .op_name = try myccanon.SmallString.init(OP_RUN_ALL_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunAllTestsTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);
@@ -469,7 +471,7 @@ fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.A
         .input = input,
     };
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, jc.store.wo(), "mvm.apply"),
+        .op_name = try myccanon.SmallString.init("mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, jc.store.wo(), apply_task),
     };
     const id = try jc.spawn(task, jc.limits);
@@ -508,7 +510,7 @@ fn runTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.Resu
 
     // Build (with tests) as a child job; read the Module back.
     const build_task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD_TEST),
+        .op_name = try myccanon.SmallString.init(OP_BUILD_TEST),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTestTask, io, wo, .{ .srcs = t.srcs, .path = t.path }),
     };
     const build_id = try jc.spawn(build_task, jc.limits);
@@ -568,7 +570,7 @@ fn runAllTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunAllTestsTask) !sy
     for (paths, 0..) |path, i| {
         const module_task = RunTestsTask{ .srcs = t.srcs, .path = path };
         const task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, wo, OP_RUN_TESTS),
+            .op_name = try myccanon.SmallString.init(OP_RUN_TESTS),
             .input = try exec_root.task_marshaller.makeAnyValue(RunTestsTask, io, wo, module_task),
         };
         const id = try jc.spawn(task, jc.limits);
@@ -666,7 +668,7 @@ fn runOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
     // Compile: submit a compile task for the same sources and read the built
     // Module back from its result.
     const build_task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
+        .op_name = try myccanon.SmallString.init(OP_BUILD),
         .input = try exec_root.task_marshaller.makeAnyValue(BuildTask, io, wo, .{ .srcs = t.srcs, .path = t.path }),
     };
     const build_id = try jc.spawn(build_task, jc.limits);
@@ -700,7 +702,7 @@ fn runOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
     // Run: apply the entrypoint Proc to the input via mvm.apply.
     const apply_task = mvm.ApplyTask{ .main = init, .input = input };
     const run_task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
+        .op_name = try myccanon.SmallString.init("mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, wo, apply_task),
     };
     const run_id = try jc.spawn(run_task, jc.limits);
@@ -749,7 +751,7 @@ test "spore.build Task syncs across stores" {
 
     const task = BuildTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "a.sp" };
     const av = try exec_root.task_marshaller.makeAnyValue(BuildTask, std.testing.io, src.wo(), task);
-    const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
+    const stask = sys.Task{ .op_name = try myccanon.SmallString.init("spore.eval"), .input = av };
 
     try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
@@ -803,7 +805,7 @@ test "spore.run passes the task namespace through to mvm.apply" {
 
     const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, io, rw.wo(), task),
     };
 
@@ -835,7 +837,7 @@ test "spore.run executes an entry point and returns a bit pattern" {
     const ns = try myccanon.makeNS(io, rw.wo(), &.{});
     const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
@@ -868,7 +870,7 @@ test "spore.run reports a literal module main as not a proc" {
     const ns = try myccanon.makeNS(io, rw.wo(), &.{});
     const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "mod", .ns = ns };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
@@ -905,7 +907,7 @@ test "spore.run fails when the module has no main" {
     const ns = try myccanon.makeNS(io, rw.wo(), &.{});
     const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "mod", .ns = ns };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
@@ -936,7 +938,7 @@ test "spore.run reports a non-proc script result" {
     const ns = try myccanon.makeNS(io, rw.wo(), &.{});
     const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = source }}, .path = "app.sp", .ns = ns };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, io, rw.wo(), task),
     };
 
@@ -976,7 +978,7 @@ test "spore.eval Task syncs a directory tree across stores" {
 
     const task = BuildTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod" };
     const av = try exec_root.task_marshaller.makeAnyValue(BuildTask, std.testing.io, src.wo(), task);
-    const stask = sys.Task{ .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "spore.eval"), .input = av };
+    const stask = sys.Task{ .op_name = try myccanon.SmallString.init("spore.eval"), .input = av };
 
     try zigcelium.sync(sys.Task, std.testing.io, alloc, src.ro(), dst.wo(), stask);
 
@@ -1017,7 +1019,7 @@ test "spore.run with multiple source files" {
     const ns = try myccanon.makeNS(io, rw.wo(), &.{});
     const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
@@ -1082,7 +1084,7 @@ test "spore.run spawns a compile child and an mvm.apply child" {
     const ns = try myccanon.makeNS(io, rw.wo(), &.{});
     const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+        .op_name = try myccanon.SmallString.init(OP_RUN),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
     };
 
@@ -1192,7 +1194,7 @@ const runSnippet = struct {
         const ns = try myccanon.makeNS(io, rw.wo(), &.{});
         const task = RunTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "mod", .ns = ns };
         const stask = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, std.testing.io, rw.wo(), OP_RUN),
+            .op_name = try myccanon.SmallString.init(OP_RUN),
             .input = try exec_root.task_marshaller.makeAnyValue(RunTask, std.testing.io, rw.wo(), task),
         };
         const spawned = try system.spawn(rw.ro(), stask);
@@ -1306,7 +1308,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
         .input = try zigcelium.makeAnyValue(myc.Unit, std.testing.io, src.wo(), myc.Unit{ .data = .{} }),
     };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, std.testing.io, src.wo(), "mvm.apply"),
+        .op_name = try myccanon.SmallString.init("mvm.apply"),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, std.testing.io, src.wo(), apply_task),
     };
 
@@ -1351,7 +1353,7 @@ test "spore.run_tests runs passing and failing tests" {
 
     const task = RunTestsTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "lib" };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_TESTS),
+        .op_name = try myccanon.SmallString.init(OP_RUN_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunTestsTask, io, rw.wo(), task),
     };
 
@@ -1406,7 +1408,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
 
     const task = RunAllTestsTask{ .srcs = &.{.{ .prefix = "", .root = root }}, .path = "" };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_ALL_TESTS),
+        .op_name = try myccanon.SmallString.init(OP_RUN_ALL_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunAllTestsTask, io, rw.wo(), task),
     };
 
@@ -1465,7 +1467,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
     const stdlib_seg = try materializeStdlibSegment(alloc, io, rw.wo(), spore.Session.StdLib.data);
     const task = RunAllTestsTask{ .srcs = &.{.{ .prefix = "", .root = stdlib_seg }}, .path = "" };
     const stask = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), OP_RUN_ALL_TESTS),
+        .op_name = try myccanon.SmallString.init(OP_RUN_ALL_TESTS),
         .input = try exec_root.task_marshaller.makeAnyValue(RunAllTestsTask, io, rw.wo(), task),
     };
 

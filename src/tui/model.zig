@@ -137,7 +137,7 @@ fn nodeFromJob(
     target: ?*const want.Target,
     depth: usize,
 ) !Node {
-    const info = try job.info();
+    const info = job.info();
 
     var node: Node = .{
         .created_at = id.created_at,

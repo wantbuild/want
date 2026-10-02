@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
@@ -144,9 +145,11 @@ pub const Executor = struct {
         "download.checked",
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
         for (op_names) |name| {
-            try out.append(try zigcelium.marshal([]const u8, io, s, name));
+            try out.append(try myccanon.SmallString.init(name));
         }
     }
 
@@ -371,7 +374,7 @@ pub const Executor = struct {
         const main = try zigcelium.makeAnyValue(myc.Proc(CheckedInput, wantfs.MSegment), io, wo, task.fs);
         const apply = exec_root.mvm.ApplyTask{ .main = main, .input = input };
         const apply_task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, wo, "mvm.apply"),
+            .op_name = try myccanon.SmallString.init("mvm.apply"),
             .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
         };
         const id = try jc.spawn(apply_task, jc.limits);

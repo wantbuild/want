@@ -19,6 +19,7 @@ const std = @import("std");
 const sys = @import("sys");
 const exec = @import("exec");
 const stores = @import("stores");
+const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
 const myc = @import("mycelium");
@@ -612,14 +613,13 @@ fn checkDepName(self: *Self, name: []const u8, prior: []const models.Dep) !void 
 /// and the module's cfgfs as its input. The job's ok value is the dep's FS.
 fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
     const io = self.jc.io;
-    const wo = self.jc.store.wo();
     const sys_port = try self.jc.system().add_port(.sys);
     const ctx = models.BuildCtx{
         .jobs = .{ .token = sys_port.token },
         .input = self.cfgfs,
     };
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, exec.mvm.OP_RUN),
+        .op_name = try myccanon.SmallString.init(exec.mvm.OP_RUN),
         .input = try self.jc.system().makeAnyValue(exec.mvm.RunTask, io, .{
             .main = try self.jc.system().makeAnyValue(models.DepWork, io, dep.build),
             .env = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),

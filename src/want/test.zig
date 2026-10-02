@@ -683,7 +683,7 @@ const PlanFixture = struct {
         const rw = self.system.fsstore.rw();
         const stdlib = try want.STDLIB_WANTFS(alloc, io, rw.wo());
         const task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), exec.want_exec.OP_PLAN),
+            .op_name = try myccanon.SmallString.init(exec.want_exec.OP_PLAN),
             .input = try exec.task_marshaller.makeAnyValue(exec.want_exec.PlanTask, io, rw.wo(), .{
                 .cfgfs = self.root,
                 .submods = try zigcelium.marshal([]const []const u8, io, rw.wo(), self.submods),
@@ -1424,7 +1424,7 @@ test "Build caches the root task and keys it by build environment" {
     const buildTask = struct {
         fn make(io2: std.Io, s: *sys.System, seg: wantfs.Segment, env: stores.CID) !sys.Task {
             return .{
-                .op_name = try zigcelium.marshal([]const u8, io2, s.fsstore.rw().wo(), exec.want_exec.OP_BUILD),
+                .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
                 .input = try s.makeAnyValue(exec.want_exec.BuildTask, io2, .{ .srcfs = seg, .env = env }),
             };
         }

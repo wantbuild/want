@@ -224,6 +224,9 @@ pub const CompileError = ParseError || error{
     /// to an export (`.sym = (#import "path")`): imports bind a local
     /// qualifier symbol only.
     ImportNotExportable,
+    /// SmallStringTooLong is raised when a string literal is packed into a
+    /// SmallString but exceeds its 31-byte capacity.
+    SmallStringTooLong,
 };
 
 /// recordErr appends a Diagnostic describing a CompileError to `diags`,
@@ -317,6 +320,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.StructMissingField => "struct value body does not export a declared field",
         error.SumKeyNumeral => "a sum literal's key is the active case's index: {0: value}",
         error.ImportNotExportable => "an import binds a local qualifier symbol; it cannot write to the exports",
+        error.SmallStringTooLong => "a SmallString literal must be at most 31 bytes",
         else => @errorName(e),
     };
 }

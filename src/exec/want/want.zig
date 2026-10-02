@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
@@ -71,8 +72,9 @@ pub const BuildTask = struct {
 /// like any other root job. `srcfs` is the build's source tree; the
 /// compiled-in build environment is filled in here.
 pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment) !struct { sys.FQJobID, *sys.Job } {
+    _ = wo;
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, OP_BUILD),
+        .op_name = try myccanon.SmallString.init(OP_BUILD),
         .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io) }),
     };
     return try bsys.spawn(ro, task);
@@ -162,9 +164,11 @@ pub const Executor = struct {
         OP_BUILD,
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
         for (op_names) |name| {
-            try out.append(try zigcelium.marshal([]const u8, io, s, name));
+            try out.append(try myccanon.SmallString.init(name));
         }
     }
 

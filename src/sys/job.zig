@@ -7,15 +7,17 @@ const Resources = resource.Resources;
 const ResourceSet = resource.ResourceSet;
 const Ctx = @import("ctx.zig");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
 
 /// ClaimError is what acquiring a resource claim can fail with: cancellation
 /// while blocked, or a request larger than the job's limit.
 pub const ClaimError = std.Io.Cancelable || error{ResourceLimitExceeded};
 
-// Task is a well-defined unit of work.
+// Task is a well-defined unit of work. The op name is a SmallString: short
+// enough to carry inline, so a task holds no store reference for its name.
 pub const Task = packed struct {
-    op_name: myc.String,
+    op_name: myccanon.SmallString,
     input: myc.AnyValue,
 };
 
@@ -57,8 +59,8 @@ pub const JobState = enum(u2) {
 // JobInfo is a sumary of all the Job information
 pub const JobInfo = struct {
     task: Task,
-    op_name: [128]u8,
-    op_name_len: u8,
+    /// op_name is the task's op name, carried inline.
+    op_name: myccanon.SmallString,
     /// state is the job's lifecycle: spawned until the job is admitted,
     /// queued while it waits for a worker, running once a worker has picked it
     /// up, done once it has an outcome.
@@ -89,7 +91,7 @@ pub const JobInfo = struct {
     };
 
     pub fn opName(self: *const JobInfo) []const u8 {
-        return self.op_name[0..self.op_name_len];
+        return self.op_name.str();
     }
 };
 
@@ -353,15 +355,9 @@ pub const Job = struct {
     }
 
     // info return info about the job
-    pub fn info(self: *Job) !JobInfo {
+    pub fn info(self: *Job) JobInfo {
         self.system.lock.lockSharedUncancelable(self.system.io);
         defer self.system.lock.unlockShared(self.system.io);
-
-        const op_name_storage = self.system.op_names.get(self.task.op_name) orelse return error.OpNameNotInterned;
-        if (op_name_storage.len > 128) return error.OpNameTooLong;
-        const op_name_len = op_name_storage.len;
-        var op_name: [128]u8 = @splat(0);
-        @memcpy(op_name[0..op_name_len], op_name_storage[0..op_name_len]);
 
         // runAsync records completion as soon as the body finishes, so a job
         // has no recorded outcome only while it is still in flight: spawned
@@ -372,8 +368,7 @@ pub const Job = struct {
         if (state.done) |done| {
             return .{
                 .task = self.task,
-                .op_name = op_name,
-                .op_name_len = @intCast(op_name_len),
+                .op_name = self.task.op_name,
                 .state = .{ .done = done },
             };
         }
@@ -381,8 +376,7 @@ pub const Job = struct {
         if (state.running) {
             return .{
                 .task = self.task,
-                .op_name = op_name,
-                .op_name_len = @intCast(op_name_len),
+                .op_name = self.task.op_name,
                 .state = .{ .running = .{
                     .spawned_at = state.spawned_at,
                     .queued_at = state.queued_at orelse state.spawned_at,
@@ -394,8 +388,7 @@ pub const Job = struct {
         if (state.queued) {
             return .{
                 .task = self.task,
-                .op_name = op_name,
-                .op_name_len = @intCast(op_name_len),
+                .op_name = self.task.op_name,
                 .state = .{ .queued = .{
                     .spawned_at = state.spawned_at,
                     .queued_at = state.queued_at orelse state.spawned_at,
@@ -405,8 +398,7 @@ pub const Job = struct {
 
         return .{
             .task = self.task,
-            .op_name = op_name,
-            .op_name_len = @intCast(op_name_len),
+            .op_name = self.task.op_name,
             .state = .{ .spawned = .{ .spawned_at = state.spawned_at } },
         };
     }
@@ -442,9 +434,10 @@ pub const Job = struct {
         const w = &aw.writer;
         w.print("job run: created_at={d} op=", .{self.fqid.created_at}) catch return;
 
-        var op_buf: [128]u8 = undefined;
-        const op_len = myc.readString(self.system.io, self.input_store, self.task.op_name, &op_buf) catch 0;
-        myc.print.StringLog(w, op_buf[0..op_len]) catch return;
+        // Copy the packed field out before slicing: a pointer into the packed
+        // Task cannot coerce to a normal pointer in Zig 0.17.
+        const op_name = self.task.op_name;
+        myc.print.StringLog(w, op_name.str()) catch return;
 
         w.writeAll(" input=") catch return;
         myc.print.AnyValueLog(w, self.task.input) catch return;

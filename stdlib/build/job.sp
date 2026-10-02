@@ -1,9 +1,16 @@
 ns = (#import "core:ns")
 
+/// SmallString is a string of up to 31 bytes carried inline: 31 data bytes,
+/// a 5-bit length, and 3 bits of padding. It mirrors the host's
+/// myccanon.SmallString as marshalled into sys.Task (its plain Product form),
+/// and `(SmallString "lit")` builds one from a literal at compile time.
+.SmallString = (#Product (#Array Byte 31) (#Array Bit 5) (#Array Bit 3))
+
 /// Task is a well-defined unit of work handed to the host: the operator name
-/// and the operator's input value. The field order mirrors sys.Task.
+/// and the operator's input value. The field order mirrors sys.Task; the op
+/// name is a SmallString so a task never references the store for its name.
 .Task = (#Struct {
-    .op_name = String
+    .op_name = SmallString
     .input   = AnyValue
 })
 
@@ -35,11 +42,11 @@ ns = (#import "core:ns")
 })
 
 /// SpawnReq is the spawn request payload: the child's limits and its task
-/// (the plain uncrafted `(Product String AnyValue)` the host's sys.Task
+/// (the plain uncrafted `(Product SmallString AnyValue)` the host's sys.Task
 /// marshals to).
 .SpawnReq = (#Struct {
     .limits = Limits
-    .task   = (#Product String AnyValue)
+    .task   = (#Product SmallString AnyValue)
 })
 
 /// JobReq is the JobCtx (sys) port motor: spawn a Task, inspect a JobID,
@@ -66,7 +73,7 @@ ns = (#import "core:ns")
 .JobCtx = (#Port JobReq JobResp)
 
 /// mkTask builds the task envelope a spawn sends through the JobCtx port.
-mkTask = \(op: String, input: AnyValue) Task {
+mkTask = \(op: SmallString, input: AnyValue) Task {
     {.op_name = op .input = input}
 }
 
@@ -97,11 +104,12 @@ jobReqLimits = \() JobReq {
 }
 
 /// spawn asks the host to run the operator op on input as a child job under
-/// `limits`, returning the child's JobID immediately. The task is uncrafted to
-/// its plain Product[String, AnyValue] so the host's sys.Task matches. The host
-/// answers a spawn request with the `.spawned` case, so its payload (`resp 0`)
-/// is the JobID.
-.spawn = \(jc: JobCtx, limits: Limits, op: String, input: AnyValue) JobID {
+/// `limits`, returning the child's JobID immediately. The op name is a
+/// compile-time SmallString literal, e.g. `(SmallString "want.pick")`; the
+/// task is uncrafted to its plain Product[SmallString, AnyValue] so the host's
+/// sys.Task matches. The host answers a spawn request with the `.spawned`
+/// case, so its payload (`resp 0`) is the JobID.
+.spawn = \(jc: JobCtx, limits: Limits, op: SmallString, input: AnyValue) JobID {
     resp = (#interact jc (jobReqSpawn limits (mkTask op input)))
 
     (resp 0)

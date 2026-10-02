@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const zwasm = @import("zwasm");
 
 pub fn defineSyscalls(linker: *zwasm.Linker, jc: *sys.Ctx) !void {
@@ -21,15 +22,14 @@ fn hostSpawn(caller: *zwasm.Caller, op_name_ptr: u32, op_name_len: u32, input_pt
     const mem = caller.memory() orelse return 1;
     const op_name_bytes = mem.sliceAt(op_name_ptr, op_name_len) catch return 1;
 
-    const op_name_cid = jc.post(op_name_bytes) catch return 1;
-    const op_name_list = myc.String{ .ref = .{ .cid = op_name_cid }, .len = op_name_len };
+    const op_name_small = myccanon.SmallString.init(op_name_bytes) catch return 1;
 
     const any_value_bytes = mem.sliceAt(input_ptr, @sizeOf(myc.AnyValue)) catch return 1;
     var input_any_value: myc.AnyValue = undefined;
     @memcpy(std.mem.asBytes(&input_any_value), any_value_bytes);
 
     const task = sys.Task{
-        .op_name = op_name_list,
+        .op_name = op_name_small,
         .input = input_any_value,
     };
 
@@ -127,15 +127,10 @@ fn hostTask(caller: *zwasm.Caller, op_name_ptr: u32, max_op_name_len: u32, out_o
 
     const task = jc.task();
 
-    var op_name_buf: [256]u8 = undefined;
-    var op_name_slice: []const u8 = "";
-    if (task.op_name.len > 0) {
-        if (jc.get(task.op_name.ref.cid, &op_name_buf)) |read_len| {
-            const actual_len = @min(read_len, task.op_name.len);
-            op_name_slice = op_name_buf[0..actual_len];
-        } else |_| {}
-    }
-
+    // Copy the packed field out before slicing: a pointer into the packed
+    // Task cannot coerce to a normal pointer in Zig 0.17.
+    const task_op_name = task.op_name;
+    const op_name_slice = task_op_name.str();
     const to_copy = @min(op_name_slice.len, max_op_name_len);
     if (to_copy > 0 and op_name_ptr != 0) {
         const dest = mem.sliceAt(op_name_ptr, @as(u32, @intCast(to_copy))) catch return 1;

@@ -2,8 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const sys = @import("sys");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
-const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const exec_root = @import("../root.zig");
 const upload = @import("root.zig");
@@ -154,7 +154,7 @@ fn runSetRef(system: *sys.System, io: std.Io, msg: []const u8, tree: wantfs.Segm
         .committer_email = cemail,
         .creds = creds,
     };
-    const op_list = try zigcelium.marshal([]const u8, io, wo, upload.OP_GIT_SET_REF);
+    const op_list = try myccanon.SmallString.init(upload.OP_GIT_SET_REF);
     const input = try exec_root.task_marshaller.makeAnyValue(upload.GitSetRefTask, io, wo, task);
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op_list, .input = input });
     const job = spawned[1];

@@ -1153,6 +1153,43 @@ test "cid literal coerces to a B256 parameter" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
+/// smallStringSource defines the SmallString type (the plain Product of 31
+/// inline bytes, a 5-bit length, and 3 pad bits) and returns it applied to
+/// `literal`.
+fn smallStringSource(comptime literal: []const u8) []const u8 {
+    return ".SS = (#Product (#Array Byte 31) (#Array Bit 5) (#Array Bit 3))\n" ++
+        "(SS \"" ++ literal ++ "\")\n";
+}
+
+test "SmallString literal packs its bytes inline" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const v = try evalScript(&d.store, &d.diags, myccanon.MycSmallString, smallStringSource("want.pick"));
+    const bytes = std.mem.asBytes(&v);
+    // Bytes 0..9 are the literal, byte 31 is the length, the middle is zero.
+    try std.testing.expectEqualStrings("want.pick", bytes[0..9]);
+    try std.testing.expectEqual(@as(u8, 9), bytes[31]);
+    for (bytes[9..31]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+}
+
+test "a top-level SmallString typed constant compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".SS = (#Product (#Array Byte 31) (#Array Bit 5) (#Array Bit 3))\n.s = (SS \"abc\")\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "SmallString literal over 31 bytes records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = evalScript(&d.store, &d.diags, myccanon.MycSmallString, smallStringSource("01234567890123456789012345678901")) catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a SmallString literal must be at most 31 bytes", d.diags.items.items[0].msg);
+}
+
 /// Runner owns the store that everything is compiled into and run against,
 /// so the compiled Proc blob and the input args are all readable by the VM.
 const Runner = struct {

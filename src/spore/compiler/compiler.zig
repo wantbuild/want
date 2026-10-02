@@ -1177,9 +1177,17 @@ pub const Compiler = struct {
         v_node: ast_mod.Node,
     ) anyerror!myc.AnyValue {
         switch (self.treeView().asUnion(v_node)) {
-            .String => {
-                // The natural String value's descriptor is the string type;
-                // the annotation is already carried by the value itself.
+            .String => |s| {
+                // `(SmallString "lit")` packs the bytes into the inline
+                // small-string Product (31 bytes, 5-bit length, 3 pad bits).
+                // Any other string-typed target keeps the natural String
+                // encoding: its descriptor is carried by the value itself.
+                if (ty.eql(try myccanon.MycSmallString.mtype(io, wo))) {
+                    const small = myccanon.SmallString.init(s) catch return error.SmallStringTooLong;
+                    const at = try anyTypeFor(io, wo, ty);
+                    const blob_cid = try wo.post(io, 0, std.mem.asBytes(&small));
+                    return myc.AnyValue{ .ref = .{ .cid = blob_cid }, ._type = at };
+                }
                 return self.encodeLiteral(zctx, io, wo, v_node);
             },
             .CID => |cid| {

@@ -3,13 +3,47 @@ const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const stores = @import("stores");
 
-pub const NSEntry = zmyc.assertType(struct {
+pub const Byte = myc.Array(myc.Bit, 8);
+
+/// SmallString represents a string between 0-31 bytes in length. It is a
+/// plain Zig type; marshalled unannotated (see MycSmallString) it is a
+/// 256-bit Product of the inline bytes, a 5-bit length, and 3 pad bits.
+pub const SmallString = packed struct(u256) {
+    buf: myc.Array(Byte, 31),
+    len: u5,
+    _: u3,
+
+    pub fn init(input: []const u8) !SmallString {
+        if (input.len > 31) return error.BigString;
+        var bytes: [31]Byte = @splat(0);
+        @memcpy(bytes[0..input.len], input);
+        return .{
+            .buf = myc.Array(Byte, 31).init(bytes),
+            .len = @intCast(input.len),
+            ._ = 0,
+        };
+    }
+
+    /// str returns the string's bytes. The slice aliases `self`, which must
+    /// outlive it.
+    pub fn str(self: *const SmallString) []const u8 {
+        return std.mem.asBytes(self)[0..self.len];
+    }
+};
+
+/// MycSmallString is SmallString's plain (unannotated) mycelium form:
+/// `(Product (Array Byte 31) B5 B3)`, matching the spore stdlib's
+/// build.job.SmallString.
+pub const MycSmallString = myc.Product(&.{ myc.Array(Byte, 31), u5, u3 });
+
+pub const NSEntry = struct {
     key: myc.String,
     value: myc.AnyValue,
-});
+};
+pub const MycNSEntry = zmyc.typeOfMarshal(NSEntry);
 
 /// NS is a namespace, it is a mapping from String -> AnyValue
-pub const NS = myc.List(zmyc.typeOfMarshal(NSEntry));
+pub const NS = myc.List(MycNSEntry);
 
 pub const NSKey = []const u8;
 

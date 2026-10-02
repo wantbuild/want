@@ -11,6 +11,7 @@ const std = @import("std");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
+const myccanon = @import("myccanon");
 const myc = @import("mycelium");
 const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
@@ -242,7 +243,7 @@ test "JobCompilation compiles a module and a script through jobs" {
 
     // A parent job to own the Ctx the compilation service spawns from.
     const parent_task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity"),
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
     const parent = (try system.spawn(rw.ro(), parent_task))[1];

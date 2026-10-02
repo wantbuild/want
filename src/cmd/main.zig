@@ -551,7 +551,7 @@ fn printSubtreeLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std
 /// jobFailed reports whether a job's outcome is a failure: an err Result (a
 /// marshalled application error) or a system error that faulted the job.
 fn jobFailed(job: *sys.Job) bool {
-    const info = job.info() catch return false;
+    const info = job.info();
     return switch (info.state) {
         .spawned, .queued, .running => false,
         .done => |d| {
@@ -576,7 +576,7 @@ fn printJobLogs(io: std.Io, alloc: std.mem.Allocator, job: *sys.Job, w: *std.Io.
     }
     if (names.len == 0) return;
 
-    const info = job.info() catch return;
+    const info = job.info();
     const short_id: u32 = @truncate(job.fqid.random);
     var header_written = false;
 
@@ -1025,7 +1025,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
     // An unknown op finishes the job as a system-error failure; no executor
     // runs, so the test stays hermetic.
     const rw = system.fsstore.rw();
-    const op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "no.such.op");
+    const op_name = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input });
     const job = spawned[1];
@@ -1058,13 +1058,13 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     // target whose container exited non-zero: the compiler output is in the
     // child's logs, not the failed job's.
     const rw = system.fsstore.rw();
-    const bad_op = try zigcelium.marshal([]const u8, io, rw.wo(), "no.such.op");
+    const bad_op = try myccanon.SmallString.init("no.such.op");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
     const spawned = try system.spawn(rw.ro(), .{ .op_name = bad_op, .input = input });
     const parent = spawned[1];
     _ = parent.await() catch {};
 
-    const ok_op = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity");
+    const ok_op = try myccanon.SmallString.init("mvm.identity");
     const child_id = try parent.spawn(.{ .op_name = ok_op, .input = input }, try sys.systemLimit());
     const child = try parent.getChild(child_id);
     try child.start();
@@ -1095,7 +1095,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     defer system.deinit();
 
     const rw = system.fsstore.rw();
-    const op_name = try zigcelium.marshal([]const u8, io, rw.wo(), "mvm.identity");
+    const op_name = try myccanon.SmallString.init("mvm.identity");
     const input = try zigcelium.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "in"));
     const spawned = try system.spawn(rw.ro(), .{ .op_name = op_name, .input = input });
     const job = spawned[1];

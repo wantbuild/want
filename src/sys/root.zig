@@ -44,12 +44,11 @@ pub fn UnmarshalTaskResult(comptime pairs: anytype) type {
     return @Union(.auto, Tag, &field_names, &field_types, &@splat(.{}));
 }
 
-// unmarshalTask materializes task.op_name via myc.readString, compares it
-// against each pair's op_name, and on the first match unwraps task.input
-// (using `marshaller`, which must annotate the pair's type T — structs and
-// tagged unions are annotated by default) into T, returning it tagged in a
-// UnmarshalTaskResult(pairs) union. If no pair matches, returns
-// error.UnknownOp.
+// unmarshalTask compares task.op_name against each pair's op_name, and on
+// the first match unwraps task.input (using `marshaller`, which must annotate
+// the pair's type T — structs and tagged unions are annotated by default)
+// into T, returning it tagged in a UnmarshalTaskResult(pairs) union. If no
+// pair matches, returns error.UnknownOp.
 pub fn unmarshalTask(
     comptime pairs: anytype,
     comptime marshaller: zigcelium.Marshaller,
@@ -59,9 +58,10 @@ pub fn unmarshalTask(
     task: Task,
 ) !UnmarshalTaskResult(pairs) {
     const UResult = UnmarshalTaskResult(pairs);
-    var op_name_buf: [128]u8 = undefined;
-    const op_name_len = try myc.readString(io, s, task.op_name, &op_name_buf);
-    const op_name = op_name_buf[0..op_name_len];
+    // Copy the packed field out before slicing: a pointer into the packed
+    // Task cannot coerce to a normal pointer in Zig 0.17.
+    const task_op_name = task.op_name;
+    const op_name = task_op_name.str();
     inline for (pairs) |p| {
         if (std.mem.eql(u8, op_name, p[1])) {
             const T = p[2];

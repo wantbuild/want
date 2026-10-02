@@ -300,7 +300,7 @@ sys   = (#import "sys")
     (#unwrapAnyValue CSpawnResult (build.await
         jc
         (build.spawn jc (build.limits jc)
-        "linux.cspawn"
+        (build.SmallString "linux.cspawn")
         (#anyValue cspec)
         )
         ))

@@ -3,6 +3,7 @@ const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
 const want = @import("want");
@@ -22,7 +23,7 @@ test "want executor advertises its ops" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    var ops = std.array_list.Managed(myc.String).init(alloc);
+    var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
     try std.testing.expectEqual(@as(usize, 7), ops.items.len);
@@ -112,7 +113,7 @@ fn freeTree(files: *std.array_list.Managed(TestFile)) void {
 // returns the resulting Segment.
 fn runPick(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, path: []const u8) !wantfs.Segment {
     const task = want_exec.PickTask{ .root = seg, .path = path };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PICK);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PICK);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, wo, task);
 
     const stask = sys.Task{
@@ -255,7 +256,7 @@ test "want.pick reports FileNotFound for a missing path" {
     const root = try buildTree(rw.wo());
 
     const task = want_exec.PickTask{ .root = root, .path = "does/not/exist" };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, rw.wo(), want_exec.OP_PICK);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PICK);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PickTask, std.testing.io, rw.wo(), task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
@@ -268,7 +269,7 @@ test "want.pick reports FileNotFound for a missing path" {
 // returns the resulting Segment.
 fn runPlace(system: *sys.System, ro: stores.RO, wo: stores.WO, ents: []const want_exec.PlaceEnt) !wantfs.Segment {
     const task = want_exec.PlaceTask{ .ents = ents };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLACE);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PLACE);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlaceTask, std.testing.io, wo, task);
 
     const stask = sys.Task{ .op_name = op_list, .input = input };
@@ -342,7 +343,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(alloc, std.testing.io, wo),
     };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
 
     const stask = sys.Task{
@@ -634,7 +635,7 @@ test "want.plan rejects an absolute input path" {
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
@@ -692,7 +693,7 @@ test "want.plan rejects a .. input path" {
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
@@ -747,7 +748,7 @@ test "want.plan reports a planning file's compile diagnostics" {
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
@@ -787,7 +788,7 @@ fn buildLsTree(wo: stores.WO) !wantfs.Segment {
 // the resulting child list, allocated from `alloc`.
 fn runLs(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, path: []const u8) ![][]const u8 {
     const task = want_exec.LsTask{ .root = seg, .path = path };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_LS);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_LS);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.LsTask, std.testing.io, wo, task);
 
     const stask = sys.Task{ .op_name = op_list, .input = input };
@@ -861,7 +862,7 @@ test "want.ls reports NotADirectory for a file path" {
     const root = try buildLsTree(wo);
 
     const task = want_exec.LsTask{ .root = root, .path = "a.txt" };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_LS);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_LS);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.LsTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
@@ -883,7 +884,7 @@ test "want.emptyDir returns a root with no entries" {
     const wo = rw.wo();
 
     const task: want_exec.EmptyDirTask = {};
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_EMPTY_DIR);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_EMPTY_DIR);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.EmptyDirTask, std.testing.io, wo, task);
     const stask = sys.Task{ .op_name = op_list, .input = input };
 
@@ -901,7 +902,7 @@ test "want.emptyDir returns a root with no entries" {
 // executor and returns the resulting Segment.
 fn runFilterPaths(system: *sys.System, ro: stores.RO, wo: stores.WO, seg: wantfs.Segment, paths: want.PathSet) !wantfs.Segment {
     const task = want_exec.FilterPathsTask{ .root = seg, .paths = paths };
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_FILTER_PATHS);
+    const op_list = try myccanon.SmallString.init(want_exec.OP_FILTER_PATHS);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.FilterPathsTask, std.testing.io, wo, task);
 
     const stask = sys.Task{
@@ -1054,7 +1055,7 @@ test "want.plan rejects unsorted submodule paths" {
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
     };
     const stask = sys.Task{
-        .op_name = try zmyc.marshal([]const u8, std.testing.io, wo, want_exec.OP_PLAN),
+        .op_name = try myccanon.SmallString.init(want_exec.OP_PLAN),
         .input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task),
     };
     const spawned = try system.spawn(rw.ro(), stask);

@@ -148,11 +148,11 @@ pub const SingleFlight = struct {
     }
 };
 
-/// testTask builds a distinct Task for a given tag. Only op_name.ref.cid varies,
-/// which is enough for the byte-keyed map to distinguish tasks.
+/// testTask builds a distinct Task for a given tag. Only the op name's low
+/// byte varies, which is enough for the byte-keyed map to distinguish tasks.
 fn testTask(tag: u256) sys.Task {
     var t = std.mem.zeroes(sys.Task);
-    t.op_name.ref.cid = tag;
+    t.op_name.buf.slots = @truncate(tag);
     t.op_name.len = 1;
     return t;
 }

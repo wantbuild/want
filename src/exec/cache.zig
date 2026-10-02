@@ -1,6 +1,7 @@
 const std = @import("std");
 const sys = @import("sys");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const lmdb = @import("lmdb");
@@ -111,7 +112,7 @@ test "put/get round-trips an entry" {
     defer cache.deinit();
 
     const task = sys.Task{
-        .op_name = .{ .ref = .{ .cid = 0x1234 }, .len = 3 },
+        .op_name = try myccanon.SmallString.init("get"),
         .input = .{ .ref = .{ .cid = 0x5678 }, ._type = .{ .ref = .{ .cid = 0x9abc }, .type2 = .AnyValue } },
     };
     const fqid = sys.FQJobID{ .created_at = 1, .random = 2 };
@@ -139,7 +140,7 @@ test "get returns null for an absent task" {
     defer cache.deinit();
 
     const task = sys.Task{
-        .op_name = .{ .ref = .{ .cid = 0x1 }, .len = 0 },
+        .op_name = try myccanon.SmallString.init(""),
         .input = .{ .ref = .{ .cid = 0x2 }, ._type = .{ .ref = .{ .cid = 0x3 }, .type2 = .AnyValue } },
     };
     try std.testing.expectEqual(@as(?Cache.Entry, null), try cache.get(io, task));
@@ -154,7 +155,7 @@ test "entries persist across reopen" {
     const path = try testCachePath(io, tmp.dir, &path_buf);
 
     const task = sys.Task{
-        .op_name = .{ .ref = .{ .cid = 0xaaaa }, .len = 1 },
+        .op_name = try myccanon.SmallString.init("a"),
         .input = .{ .ref = .{ .cid = 0xbbbb }, ._type = .{ .ref = .{ .cid = 0xcccc }, .type2 = .AnyValue } },
     };
     const fqid = sys.FQJobID{ .created_at = 42, .random = 43 };

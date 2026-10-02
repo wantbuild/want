@@ -6,6 +6,7 @@ const wantfs = @import("wantfs");
 const spore = @import("spore");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
 const pathset = @import("pathset.zig");
 const models = @import("models.zig");
@@ -958,7 +959,7 @@ pub const Build = struct {
             errdefer self.state.free(key);
             try self.modules.put(key, sub_srcfs);
             const task = sys.Task{
-                .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), exec.want_exec.OP_BUILD),
+                .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
                 .input = try self.jc.system().makeAnyValue(exec.want_exec.BuildTask, io, .{
                     .srcfs = sub_srcfs,
                     .env = exec.want_exec.buildEnvID(io),
@@ -1034,7 +1035,7 @@ pub const Build = struct {
         const stdlib = try planner.wantStdLibRoot(self.jc.allocator, io, self.jc.store.wo());
 
         const task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, self.jc.store.wo(), exec.want_exec.OP_PLAN),
+            .op_name = try myccanon.SmallString.init(exec.want_exec.OP_PLAN),
             .input = try self.jc.system().makeAnyValue(exec.want_exec.PlanTask, io, .{
                 .cfgfs = self.cfgfs,
                 .submods = try zigcelium.marshal([]const []const u8, io, self.jc.store.wo(), submods),
@@ -1368,7 +1369,6 @@ pub const Build = struct {
     fn makeTarget(self: *Build, index: u32, target: Target) anyerror!sys.Ctx.JobID {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
-        const wo = self.jc.store.wo();
 
         // A failure anywhere below (a bad need, a failed spawn) marks this
         // target finished too, so the targets that need it never wait on a
@@ -1416,7 +1416,7 @@ pub const Build = struct {
         };
 
         const task = sys.Task{
-            .op_name = try zigcelium.marshal([]const u8, io, wo, exec.mvm.OP_RUN),
+            .op_name = try myccanon.SmallString.init(exec.mvm.OP_RUN),
             .input = try self.jc.system().makeAnyValue(exec.mvm.RunTask, io, .{
                 // The do proc compiles against the permissive Work shape
                 // (Proc build.Ctx AnyValue), so mvm.run flattens the result:

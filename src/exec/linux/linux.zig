@@ -4,6 +4,7 @@ const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 
@@ -42,9 +43,11 @@ pub const Executor = struct {
     };
 
     /// ops writes all the supported operations to out
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myc.String)) !void {
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
         for (op_names) |name| {
-            try out.append(try zigcelium.marshal([]const u8, io, s, name));
+            try out.append(try myccanon.SmallString.init(name));
         }
     }
 
@@ -1183,7 +1186,7 @@ fn fileOfReader(r: *std.Io.Reader) std.Io.File {
 pub fn cspawn(io: std.Io, bsys: *sys.System, s: stores.RW, x: CSpawnTask) !struct { sys.FQJobID, *sys.Job } {
     const wo = s.wo();
     const task = sys.Task{
-        .op_name = try zigcelium.marshal([]const u8, io, wo, "linux.cspawn"),
+        .op_name = try myccanon.SmallString.init("linux.cspawn"),
         .input = try exec_root.task_marshaller.makeAnyValue(CSpawnTask, io, wo, x),
     };
     return try bsys.spawn(s.ro(), task);

@@ -97,7 +97,6 @@ pub const System = struct {
     non_hermetic: std.AutoHashMapUnmanaged(FQJobID, void) = .{},
 
     root_job_cache: RootJobMap,
-    op_names: std.AutoHashMapUnmanaged(myc.String, []const u8) = .{},
     ports: PortHM,
 
     pub const MycPort = myc.Port(void, void);
@@ -175,7 +174,6 @@ pub const System = struct {
             .type_ctx = type_ctx,
             .root_job_cache = RootJobMap.init(allocator),
             .ports = PortHM.init(allocator),
-            .op_names = .{},
         };
         try self.state_dir.createDirPath(self.io, "root_job");
         return self;
@@ -219,12 +217,6 @@ pub const System = struct {
         }
         self.root_job_cache.deinit();
 
-        var oit = self.op_names.iterator();
-        while (oit.next()) |entry| {
-            self.alloc.free(entry.value_ptr.*);
-        }
-        self.op_names.deinit(self.alloc);
-
         var pit = self.ports.iterator();
         while (pit.next()) |entry| {
             // host ports, secrets, and secrets maps carry system-owned copies
@@ -241,17 +233,6 @@ pub const System = struct {
         self.git_import_cache.deinit();
         self.type_ctx.deinit();
         self.non_hermetic.deinit(self.alloc);
-    }
-
-    pub fn intern_opname(self: *System, ro: stores.RO, task: Task) !void {
-        if (self.op_names.contains(task.op_name)) return;
-
-        const op_name = try self.alloc.alloc(u8, task.op_name.len);
-        errdefer self.alloc.free(op_name);
-
-        const n = try ro.get(self.io, task.op_name.ref.cid, op_name);
-        if (n != task.op_name.len) return error.InvalidStringLength;
-        try self.op_names.put(self.alloc, task.op_name, op_name);
     }
 
     // dirImporter builds an Importer rooted at `dir`, sharing the system's
@@ -307,7 +288,7 @@ pub const System = struct {
     // spawn spawns a root job under the system's default limits (System.limits)
     // and returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
-        try zigcelium.sync(Task, self.io, self.alloc, ro, self.fsstore.rw().wo(), task);
+        try task.input.sync(self.io, self.alloc, ro, self.fsstore.rw().wo());
         return _spawn(self, null, self.fsstore.rw().ro(), task, self.limits);
     }
 
@@ -315,7 +296,7 @@ pub const System = struct {
     // overriding the system default. Tests that need a tighter ceiling than
     // the host's use it; production callers should spawn under System.limits.
     pub fn spawnWithLimit(self: *System, ro: stores.RO, task: Task, limit: Resources) !struct { FQJobID, *Job } {
-        try zigcelium.sync(Task, self.io, self.alloc, ro, self.fsstore.rw().wo(), task);
+        try task.input.sync(self.io, self.alloc, ro, self.fsstore.rw().wo());
         return _spawn(self, null, self.fsstore.rw().ro(), task, limit);
     }
 
@@ -329,7 +310,6 @@ pub const System = struct {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
 
-        try self.intern_opname(ro, task);
         const fqid = FQJobID.init(self.io);
 
         const hex_name = fqid.toString();

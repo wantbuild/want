@@ -2,6 +2,7 @@ const std = @import("std");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
+const myccanon = @import("myccanon");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
@@ -26,7 +27,7 @@ test "download executor advertises its ops" {
     var store = stores.Mem.init(alloc);
     defer store.deinit();
 
-    var ops = std.array_list.Managed(myc.String).init(alloc);
+    var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try download.Executor.ops(io, store.wo(), &ops);
     try std.testing.expectEqual(@as(usize, 4), ops.items.len);
@@ -123,7 +124,7 @@ test "download.checked injects internet and verifies the callback FS" {
     const fs = try checkedProcReturningSegment(alloc, io, rw.wo(), root);
     const checked = download.CheckedTask{ .fs = fs, .input = try unitInputAnyValue(io, rw.wo()), .hash = expected };
 
-    const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "download.checked");
+    const op_list = try myccanon.SmallString.init("download.checked");
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
@@ -159,7 +160,7 @@ test "download.checked reports the actual checksum on mismatch" {
     // Deliberately wrong: flip a bit in the expected fingerprint.
     const checked = download.CheckedTask{ .fs = fs, .input = try unitInputAnyValue(io, rw.wo()), .hash = expected ^ 1 };
 
-    const op_list = try zmyc.marshal([]const u8, io, rw.wo(), "download.checked");
+    const op_list = try myccanon.SmallString.init("download.checked");
     const input = try exec_root.task_marshaller.makeAnyValue(download.CheckedTask, io, rw.wo(), checked);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
@@ -206,7 +207,7 @@ test "system spawns download.oci_image root job" {
         .algo = "sha256",
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.oci_image");
+    const op_list = try myccanon.SmallString.init("download.oci_image");
     const input = try exec_root.task_marshaller.makeAnyValue(download.OCIImageTask, std.testing.io, wo, image_task);
 
     const task = sys.Task{
@@ -270,7 +271,7 @@ test "system spawns download.file root job" {
         .algo = "blake3",
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
+    const op_list = try myccanon.SmallString.init("download.file");
     const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
 
     const task = sys.Task{
@@ -328,7 +329,7 @@ fn downloadFileBytes(alloc: std.mem.Allocator, urls: [][]const u8, expected: sto
         .algo = "blake3",
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
+    const op_list = try myccanon.SmallString.init("download.file");
     const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
@@ -487,7 +488,7 @@ test "download.tree stitches chunks from multiple URLs" {
         .format = .tar,
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.tree");
+    const op_list = try myccanon.SmallString.init("download.tree");
     const input = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
     const task = sys.Task{ .op_name = op_list, .input = input };
 
@@ -538,7 +539,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
         .algo = "blake3",
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.file");
+    const op_list = try myccanon.SmallString.init("download.file");
     const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
 
     const task = sys.Task{
@@ -624,7 +625,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .format = blob.format,
         };
 
-        const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.tree");
+        const op_list = try myccanon.SmallString.init("download.tree");
         const input = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
 
         const task = sys.Task{
@@ -678,7 +679,7 @@ test "download.oci_image pulls a container image from a mock registry" {
         .algo = "sha256",
     };
 
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, "download.oci_image");
+    const op_list = try myccanon.SmallString.init("download.oci_image");
     const input = try exec_root.task_marshaller.makeAnyValue(download.OCIImageTask, std.testing.io, wo, image_task);
 
     const task = sys.Task{

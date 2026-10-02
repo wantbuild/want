@@ -9,6 +9,7 @@ const Result = @import("job.zig").Result;
 const stores = @import("stores");
 const lmdb = @import("lmdb");
 const myc = @import("mycelium");
+const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
 const systemLimit = @import("resource.zig").systemLimit;
 
@@ -38,9 +39,10 @@ fn testExecDeinit(userdata: *anyopaque) void {
 
 fn testExec(userdata: *anyopaque, ctx: *Ctx, task: Task) anyerror!Result {
     _ = userdata;
-    var op_buf: [64]u8 = undefined;
-    const op_len = myc.readString(ctx.io, ctx.inputStore(), task.op_name, &op_buf) catch 0;
-    const op = op_buf[0..op_len];
+    // Copy the packed field out before slicing: a pointer into the packed
+    // Task cannot coerce to a normal pointer in Zig 0.17.
+    const op_name = task.op_name;
+    const op = op_name.str();
     if (std.mem.eql(u8, op, "mvm.identity")) {
         return .{ .ok = .{ .value = task.input } };
     }
@@ -69,7 +71,7 @@ test "system spawns mvm.identity task and awaits result" {
     const wo = mem.wo();
 
     const op_name = "mvm.identity";
-    const op_list = try zmyc.marshal([]const u8, std.testing.io, wo, op_name);
+    const op_list = try myccanon.SmallString.init(op_name);
 
     const input = try zmyc.makeAnyValue([]const u8, std.testing.io, wo, @as([]const u8, "hello"));
 
@@ -106,7 +108,7 @@ test "system spawns mvm.identity task and awaits result" {
 fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, Task } {
     const io = system.io;
     const rw = system.fsstore.rw();
-    const op_list = try zmyc.marshal([]const u8, io, rw.wo(), op_name);
+    const op_list = try myccanon.SmallString.init(op_name);
     const task = Task{ .op_name = op_list, .input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, "hello")) };
 
     const fqid = FQJobID.init(io);
@@ -121,7 +123,6 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
 }
 
 test "a successful job with a running child fails ChildrenStillRunning" {
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -147,7 +148,6 @@ test "a successful job with a running child fails ChildrenStillRunning" {
 }
 
 test "an unstarted job reports spawned" {
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -160,11 +160,10 @@ test "an unstarted job reports spawned" {
         job.deinit();
         system.alloc.destroy(job);
     }
-    try system.intern_opname(system.fsstore.rw().ro(), started[1]);
 
     // Never started: the job exists but has not been admitted to the queue.
     try std.testing.expect(!job.started());
-    const info = try job.info();
+    const info = job.info();
     switch (info.state) {
         .spawned => {},
         .queued, .running, .done => return error.JobNotSpawned,
@@ -186,7 +185,6 @@ test "a job reports queued until a worker pops it" {
         job.deinit();
         system.alloc.destroy(job);
     }
-    try system.intern_opname(system.fsstore.rw().ro(), started[1]);
 
     // Enqueue the job without waking the pool: linking the node by hand leaves
     // it queued, because no worker thread exists to pop it.
@@ -196,7 +194,7 @@ test "a job reports queued until a worker pops it" {
     system.jobs.waiting += 1;
     system.jobs.mutex.unlock(io);
 
-    const info = try job.info();
+    const info = job.info();
     switch (info.state) {
         .queued => {},
         .spawned, .running, .done => return error.JobNotQueued,
@@ -225,7 +223,6 @@ fn enqueueWithoutWaking(system: *System, job: *job_mod.Job) void {
 }
 
 test "awaitAny runs queued work on the waiting thread" {
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -259,7 +256,6 @@ test "awaitAny runs queued work on the waiting thread" {
 }
 
 test "awaitAny returns an already-done watched job" {
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -295,7 +291,6 @@ test "awaitAny returns an already-done watched job" {
 }
 
 test "a failed job keeps its error and cancels its children" {
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -333,7 +328,7 @@ test "job is cancelled after exceeding max_duration" {
     const wo = rw.wo();
 
     // test.sleep blocks until the job's max_duration cancels it.
-    const op_list = try zmyc.marshal([]const u8, io, wo, "test.sleep");
+    const op_list = try myccanon.SmallString.init("test.sleep");
     const input = try zmyc.makeAnyValue([]const u8, io, wo, @as([]const u8, ""));
     const task = Task{ .op_name = op_list, .input = input };
 
@@ -349,7 +344,6 @@ test "job is cancelled after exceeding max_duration" {
 }
 
 test "add_port interns a secret capability value" {
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -374,7 +368,6 @@ test "add_port interns a secret capability value" {
 }
 
 test "drop_port frees the bytes the port owns" {
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
