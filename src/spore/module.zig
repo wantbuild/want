@@ -24,7 +24,7 @@ pub fn main(self: This, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) !myc
 /// mainT loads the main entry, which must have type T.
 pub fn mainT(self: This, comptime T: type, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) !T {
     const av = try self.main(io, alloc, s);
-    try av.unwrap(T, io, s);
+    return av.unwrap(T, io, s);
 }
 
 pub fn hasMain(self: This, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) !bool {

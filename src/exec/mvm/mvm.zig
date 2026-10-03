@@ -7,6 +7,11 @@ const stores = @import("stores");
 const zigcelium = @import("zigcelium");
 const mvm = @import("mvm");
 
+/// The marshaled JobReq/JobResp the sys port carries: the spore-side
+/// (Port JobReq JobResp) descriptor names exactly these shapes.
+const MarshaledJobReq = exec_root.task_marshaller.typeOfMarshal(JobReq);
+const MarshaledJobResp = exec_root.task_marshaller.typeOfMarshal(JobResp);
+
 /// NSEntry maps a symbol in a namespace to its value.
 pub const NSEntry = zigcelium.assertType(struct {
     key: myc.String,
@@ -94,9 +99,35 @@ pub const OP_RUN = "mvm.run";
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
+    /// domain is the long-lived translation domain shared by every job this
+    /// executor runs: compiled programs stay cached between jobs. It is
+    /// created on the first job and released by deinit.
+    domain: ?mvm.Domain = null,
+    /// domain_lock serializes the lazy creation in domainGet. Jobs run
+    /// concurrently (a test run starts every test before awaiting any), and an
+    /// unguarded `if (domain == null)` would let two jobs build a domain and
+    /// drop one.
+    domain_lock: std.Io.Mutex = .init,
 
     pub fn init(state_dir: std.Io.Dir) Executor {
         return .{ .state_dir = state_dir };
+    }
+
+    /// domainGet returns the shared translation domain, creating it on first
+    /// use. Every job of one executor has the same system store and allocator,
+    /// so whichever job wins the race builds the domain on everyone's behalf.
+    fn domainGet(self: *Executor, jc: *sys.Ctx) !*mvm.Domain {
+        self.domain_lock.lockUncancelable(jc.io);
+        defer self.domain_lock.unlock(jc.io);
+        if (self.domain == null) self.domain = try mvm.Domain.init(jc.io, jc.allocator, jc.store);
+        return &self.domain.?;
+    }
+
+    /// deinit releases the translation domain. The owner (exec/root.zig) is
+    /// responsible for calling it before closing state_dir.
+    pub fn deinit(self: *Executor) void {
+        if (self.domain) |*d| d.deinit();
+        self.domain = null;
     }
 
     pub const op_names = [_][]const u8{
@@ -114,7 +145,6 @@ pub const Executor = struct {
     }
 
     pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
-        _ = self;
         // Copy the packed field out before slicing: a pointer into the packed
         // Task cannot coerce to a normal pointer in Zig 0.17.
         const op_name = task.op_name;
@@ -137,8 +167,8 @@ pub const Executor = struct {
             task,
         );
         return switch (taskUnion) {
-            .run => |t| run(jc, alloc, t),
-            .apply => |t| apply(jc, alloc, t),
+            .run => |t| run(self, jc, t),
+            .apply => |t| apply(self, jc, t),
         };
     }
 };
@@ -159,11 +189,10 @@ pub const RunTask = struct {
 };
 
 /// run applies `t.main` (a Proc given as an AnyValue) to `t.env` (the
-/// namespace the proc runs against), returning the result. The VM's
-/// IOHandler is built from `jc` + its System, so the proc's ports (sys,
-/// stdin, stdout, ...) resolve: a do proc can spawn sub-jobs and write to
-/// the host's streams.
-fn run(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
+/// namespace the proc runs against), returning the result. Ports resolve
+/// through the job's system (see serveIO), so a do proc can spawn sub-jobs
+/// and write to the host's streams.
+fn run(self: *Executor, jc: *sys.Ctx, t: RunTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
 
@@ -184,14 +213,13 @@ fn run(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
     // An AnyValue output (the permissive Work shape) flattens: the result
     // is the value the output cell references, not the cell itself.
     const flatten: u1 = if (pd.out.type2.code == .ANY_VALUE) 1 else 0;
-    return runProc(jc, alloc, t.main, t.env, flatten);
+    return runProc(self, jc, t.main, t.env, flatten);
 }
 
 /// apply runs the mycelium VM on `t.main` (a Proc given as an AnyValue) with
-/// `t.input` as its argument, syncing the result back into the job store. The
-/// VM's IOHandler is built from `jc` + its System, so `interact` can spawn
-/// sub-jobs.
-fn apply(jc: *sys.Ctx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
+/// `t.input` as its argument. Ports resolve through the job's system (see
+/// serveIO), so `interact` can spawn sub-jobs.
+fn apply(self: *Executor, jc: *sys.Ctx, t: ApplyTask) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
 
@@ -216,57 +244,309 @@ fn apply(jc: *sys.Ctx, alloc: std.mem.Allocator, t: ApplyTask) !sys.Result {
     // the argument directly).
     if (in_at.type2.code != .ANY_VALUE and !sameType(t.input._type, in_at)) return error.InputTypeMismatch;
 
-    return runProc(jc, alloc, t.main, t.input, t.flatten_anyvalue);
+    return runProc(self, jc, t.main, t.input, t.flatten_anyvalue);
+}
+
+/// AdapterConsts accumulates the data-section constants of a generated
+/// adapter program. It mirrors spore codegen's constant pool (addConst /
+/// buildConstProduct) for the handful of constants the adapter needs, so the
+/// adapter can be built here without exporting codegen internals.
+const AdapterConsts = struct {
+    const Field = struct {
+        bytes: []u8,
+        at: myc.AnyType,
+    };
+
+    fields: std.ArrayListUnmanaged(Field) = .empty,
+
+    fn deinit(self: *AdapterConsts, alloc: std.mem.Allocator) void {
+        for (self.fields.items) |f| alloc.free(f.bytes);
+        self.fields.deinit(alloc);
+    }
+
+    /// add records a constant and returns the node that reads it back out of
+    /// the program's data product.
+    fn add(self: *AdapterConsts, alloc: std.mem.Allocator, pb: *myc.Builder, bytes: []const u8, at: myc.AnyType) !myc.Builder.Node {
+        const owned = try alloc.dupe(u8, bytes);
+        errdefer alloc.free(owned);
+        try self.fields.append(alloc, .{ .bytes = owned, .at = at });
+        const dn = try pb.data();
+        return pb.field(dn, try pb.indexConst(@intCast(self.fields.items.len - 1)));
+    }
+
+    /// finish packs the recorded constants into the data product and posts it,
+    /// keyed by its own descriptor cid when the product carries refs.
+    fn finish(self: *AdapterConsts, io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allocator) !myc.AnyValue {
+        const n = self.fields.items.len;
+        const tys = try alloc.allocWithOptions(myc.AnyType, n, std.mem.Alignment.@"1", null);
+        defer alloc.free(tys);
+        const sizes = try alloc.alloc(myc.Size, n);
+        defer alloc.free(sizes);
+        var total_bits: myc.Size = 0;
+        for (self.fields.items, 0..) |f, i| {
+            tys[i] = f.at;
+            var ht = try myc.ManagedType.init(io, alloc, reads, f.at);
+            defer ht.deinit();
+            sizes[i] = try ht.x.sizeOf(io, alloc, reads);
+            total_bits += sizes[i];
+        }
+        const prod_at = try myc.AnyType.initDyn(io, wo, .{ .product = tys });
+        const value = try alloc.alloc(u8, @max(@as(usize, (total_bits + 7) / 8), 1));
+        defer alloc.free(value);
+        @memset(value, 0);
+        var bit_off: myc.Size = 0;
+        for (self.fields.items, 0..) |f, i| {
+            writeBitsAt(value, bit_off, sizes[i], f.bytes);
+            bit_off += sizes[i];
+        }
+        var ht = try myc.ManagedType.init(io, alloc, reads, prod_at);
+        defer ht.deinit();
+        const key: stores.CID = if (try ht.x.containsRefs(io, alloc, reads)) prod_at.ref.cid else 0;
+        const cid = try wo.post(io, key, value);
+        return .{ .ref = .{ .cid = cid }, ._type = prod_at };
+    }
+};
+
+/// writeBitsAt copies len bits from src into dst at bit_off, least
+/// significant bit first, leaving dst's other bits unchanged.
+fn writeBitsAt(dst: []u8, bit_off: u64, len: u64, src: []const u8) void {
+    var i: u64 = 0;
+    while (i < len) : (i += 1) {
+        const d = bit_off + i;
+        const bit: u8 = if (i / 8 < src.len) (src[@intCast(i / 8)] >> @intCast(i % 8)) & 1 else 0;
+        const mask = @as(u8, 1) << @intCast(d % 8);
+        if (bit != 0) dst[@intCast(d / 8)] |= mask else dst[@intCast(d / 8)] &= ~mask;
+    }
+}
+
+/// writeExemplar fills buf at bit_off with a valid zero value of `at`.
+/// Concrete components stay zero, but an AnyValue or AnyType leaf names a
+/// real blob, so it is written as an erased Unit cell / Unit descriptor. The
+/// call-graph analyzer walks a program's constant data, and a zero descriptor
+/// there would fail to load; exemplars are type operands the lowerer never
+/// emits, so only the walk needs them to be valid.
+fn writeExemplar(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allocator, at: myc.AnyType, buf: []u8, bit_off: u64, depth: u32) anyerror!void {
+    if (depth > 32) return;
+    var mt = myc.ManagedType.init(io, alloc, reads, at) catch return;
+    defer mt.deinit();
+    switch (mt.x) {
+        .any_value => {
+            const unit_at = try myc.AnyType.initDyn(io, wo, .{ .product = &.{} });
+            const empty = try wo.post(io, 0, &.{});
+            var av = myc.AnyValue{ .ref = .{ .cid = empty }, ._type = unit_at };
+            writeBitsAt(buf, bit_off, myc.ANY_VALUE_BITS, myc.asBytes(myc.AnyValue, &av));
+        },
+        .any_type => {
+            var unit_at = try myc.AnyType.initDyn(io, wo, .{ .product = &.{} });
+            writeBitsAt(buf, bit_off, myc.ANY_TYPE_BITS, myc.asBytes(myc.AnyType, &unit_at));
+        },
+        .product => |fields| {
+            var off = bit_off;
+            for (fields) |f| {
+                var ft = myc.ManagedType.init(io, alloc, reads, f) catch continue;
+                defer ft.deinit();
+                const sz = ft.x.sizeOf(io, alloc, reads) catch 0;
+                try writeExemplar(io, reads, wo, alloc, f, buf, off, depth + 1);
+                off += sz;
+            }
+        },
+        .array => |a| {
+            var et = myc.ManagedType.init(io, alloc, reads, a.elem) catch return;
+            defer et.deinit();
+            const es = try et.x.sizeOf(io, alloc, reads);
+            var off = bit_off;
+            for (0..a.len) |_| {
+                try writeExemplar(io, reads, wo, alloc, a.elem, buf, off, depth + 1);
+                off += es;
+            }
+        },
+        .distinct => |d| try writeExemplar(io, reads, wo, alloc, d.base, buf, bit_off, depth + 1),
+        .tree => |t| try writeExemplar(io, reads, wo, alloc, t.node, buf, bit_off, depth + 1),
+        .sum => |cases| {
+            if (cases.len == 0) return;
+            try writeExemplar(io, reads, wo, alloc, cases[0], buf, bit_off, depth + 1);
+        },
+        // Refs, lists, procs and further leaves: a zero ref cid is fine for a
+        // type operand that is never emitted (the walker reads a zero cid and
+        // gives up on it).
+        else => {},
+    }
+}
+
+/// buildAdapter generates a Proc[AnyValue, AnyValue] adapter around `proc`:
+/// it unwraps the AnyValue input to the proc's input type `in_at`, applies
+/// the proc, and returns the result as an AnyValue (boxing a concretely typed
+/// result, passing an AnyValue result through). The program depends only on
+/// (proc, in_at, out_at), so the translator caches it across jobs; mkproc
+/// re-analyzes the inner proc under the same descriptors, so a mismatch is a
+/// mycelium type error rather than a VM special case.
+fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allocator, proc: myc.AnyValue, in_at: myc.AnyType, out_at: myc.AnyType) !myc.Proc(myc.AnyValue, myc.AnyValue) {
+    const pb = try alloc.create(myc.Builder);
+    defer alloc.destroy(pb);
+    pb.* = myc.Builder.init(alloc);
+    defer pb.deinit();
+
+    var consts: AdapterConsts = .{};
+    defer consts.deinit(alloc);
+
+    // The proc value is the AnyProg it runs; its constant is typed by the
+    // proc type so mkproc compiles it under the input/output descriptors.
+    var prog_buf: [myc.ANY_PROG_BITS / 8]u8 = undefined;
+    const got = try reads.get(io, proc.ref.cid, &prog_buf);
+    if (got != prog_buf.len) return error.ShortRead;
+    const proc_at = try myc.AnyType.initDyn(io, wo, .{ .proc = .{ .in = in_at, .out = out_at } });
+    const proc_node = try consts.add(alloc, pb, &prog_buf, proc_at);
+
+    // The argument: a proc whose input is AnyValue consumes the cell itself;
+    // any other input is unwrapped to in_at and loaded. The exemplar is a
+    // type operand only; it still has to be a valid zero for the call-graph
+    // walk, which reads the program's constant data.
+    const input_node = try pb.input();
+    const arg = if (in_at.type2.code == .ANY_VALUE) input_node else blk: {
+        var ht = try myc.ManagedType.init(io, alloc, reads, in_at);
+        defer ht.deinit();
+        var bits = try ht.x.sizeOf(io, alloc, reads);
+        if (bits == 0) bits = 1;
+        const zeros = try alloc.alloc(u8, (bits + 7) / 8);
+        defer alloc.free(zeros);
+        @memset(zeros, 0);
+        try writeExemplar(io, reads, wo, alloc, in_at, zeros, 0, 0);
+        const exemplar = try consts.add(alloc, pb, zeros, in_at);
+        break :blk try pb.loadRef(try pb.anyValueUnwrap(exemplar, input_node));
+    };
+
+    // The result: box a concretely typed result into an AnyValue cell; an
+    // AnyValue result is already a cell and passes through. The cell's type
+    // ref and Type2 come from an AnyType constant (unwrapped at runtime),
+    // mirroring anyValueCell: materializing the descriptor ref directly would
+    // make the call-graph walker read a descriptor blob as a value.
+    const applied = try pb.apply(proc_node, arg);
+    const body: myc.Builder.Node = if (out_at.type2.code == .ANY_VALUE) applied else blk: {
+        const ref_v = try pb.postRef(applied);
+        var at = out_at;
+        const at_bytes = myc.asBytes(myc.AnyType, &at);
+        const any_type_at = try myc.AnyType.initDyn(io, wo, .{ .any_type = .{} });
+        const at_node = try consts.add(alloc, pb, at_bytes, any_type_at);
+        var ot = try myc.ManagedType.init(io, alloc, reads, out_at);
+        defer ot.deinit();
+        var obits = try ot.x.sizeOf(io, alloc, reads);
+        if (obits == 0) obits = 1;
+        const ozero = try alloc.alloc(u8, (obits + 7) / 8);
+        defer alloc.free(ozero);
+        @memset(ozero, 0);
+        try writeExemplar(io, reads, wo, alloc, out_at, ozero, 0, 0);
+        const out_exemplar = try consts.add(alloc, pb, ozero, out_at);
+        const ref_t = try pb.anyTypeUnwrap(out_exemplar, at_node);
+        const t2_at = try myc.AnyType.initDyn(io, wo, .{ .type2 = myc.Type2._Type2 });
+        const t2 = try consts.add(alloc, pb, at_bytes[myc.REF_BITS / 8 ..][0..4], t2_at);
+        break :blk try pb.makeAnyValue(ref_v, ref_t, t2);
+    };
+    if (body != pb.n - 1) _ = try pb.identity(body);
+
+    pb.setData(try consts.finish(io, reads, wo, alloc));
+    return pb.flushProc(myc.AnyValue, myc.AnyValue, io, wo);
 }
 
 /// runProc boots the VM on `proc` (a Proc AnyValue whose In/Out have already
-/// been type-checked by the caller) with `input` as its argument and steps it
-/// to halt, syncing the result into the job store. A PANIC fault returns the
-/// faulting value (wrapped in an AnyValue) as the job's err, keeping the
-/// fault distinguishable from a result. When `flatten` is set (only valid
+/// been type-checked by the caller) with `input` as its argument and runs it
+/// to halt. While the program waits on a port, serveIO resolves the request
+/// and delivers it to the typed handler. When `flatten` is set (only valid
 /// for a Proc whose output is an AnyValue) the result unwraps the inner
 /// AnyValue: the Proc's output cell is replaced by the value it references.
-fn runProc(jc: *sys.Ctx, alloc: std.mem.Allocator, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
+fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
     const io = jc.io;
     const ro = jc.store.ro();
-    const wo = jc.store.wo();
 
-    // The Proc value's data is the AnyProg it runs; read it generically and
-    // apply it to the (already type-checked) input.
-    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = proc.ref.cid });
-    const p = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
+    // The translation domain outlives the job, so compiled programs stay
+    // cached across the jobs this executor runs. Concurrent jobs share it.
+    const domain = try self.domainGet(jc);
 
-    // Run the VM directly so a PANIC fault is distinguishable: record the
-    // faulting value (wrapped in an AnyValue) as the job's err, letting a test
-    // runner classify the test as failed with that payload.
-    var vm_state = mvm.VM.init(alloc, io, ro);
-    defer vm_state.deinit();
-    vm_state.io_handler = .{ .ctx = jc, .interact = interactFn };
-    try vm_state.setApply(myc.AnyValue, myc.AnyValue, p, input);
-    while (true) {
-        const step_res = try vm_state.step(1000);
-        if (step_res.is_halted) break;
-    }
-    var result = vm_state.getResult(myc.AnyValue, wo) catch |e| switch (e) {
-        error.Panic => {
-            const fv = vm_state.getFaultValue() orelse return e;
-            try fv.sync(io, alloc, vm_state.reader(), wo);
-            return .{ .err = fv };
-        },
-        else => return e,
+    // The proc's descriptor carries its declared In. Its Out may be the
+    // permissive AnyValue (the Work shape) while the body actually produces a
+    // concrete type, so recover the body's result type before generating the
+    // adapter: the proc must compile under the type it was written against,
+    // and the result must be boxed under that type's descriptor.
+    const tr = domain.translator;
+    var pt = try myc.ManagedType.init(io, jc.allocator, ro, proc._type);
+    defer pt.deinit();
+    const pd = switch (pt.x) {
+        .proc => |p| p,
+        else => return error.NotAProc,
     };
+    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = proc.ref.cid });
+    const out_at = procBodyOut(tr, io, jc.allocator, jc.store.wo(), ro, prog, pd.in, pd.out);
 
-    // flatten (set by the caller for a Proc with an AnyValue output): when
-    // the result is still an AnyValue cell, return the value it references
-    // directly instead of the cell itself. The VM may already have resolved
-    // the output to its concrete value (e.g. the built FS), which is
-    // returned as-is.
-    if (flatten == 1 and result._type.type2.code == .ANY_VALUE) {
-        const inner = try myc.load(myc.AnyValue, io, vm_state.reader(), myc.Ref(myc.AnyValue){ .cid = result.ref.cid });
-        try inner.sync(io, alloc, vm_state.reader(), wo);
-        result = inner;
+    // Descriptors found by analysis may live in the analyzer's private store;
+    // read through both it and the job store while building the adapter.
+    var read_chain = [2]stores.RO{ ro, tr.analyzer.memRO() };
+    const chain: []const stores.RO = &read_chain;
+    const reads = stores.unionRO(&chain);
+    const adapter = try buildAdapter(io, reads, jc.store.wo(), jc.allocator, proc, pd.in, out_at);
+
+    var vm = mvm.VM.init(domain.*, jc.allocator, jc.store);
+    defer vm.deinit();
+    try vm.setApply(myc.AnyValue, myc.AnyValue, adapter, input);
+
+    const budget = mvm.Cost{ .steps = std.math.maxInt(u64) };
+    while (true) {
+        try vm.run(io, budget);
+        if (vm.status != .IO) break;
+        try serveIO(&vm, jc);
+    }
+    // PANIC has no VM fault state yet; once the lowering lands, the faulting
+    // value should be returned as the job's .err here.
+    var result = try vm.output(myc.AnyValue);
+
+    // flatten (set by the caller for a Proc with an AnyValue output): an
+    // erased AnyValue result is loaded once; a concretely typed body already
+    // yields the cell the caller expects.
+    if (flatten == 1 and out_at.type2.code == .ANY_VALUE) {
+        result = try myc.load(myc.AnyValue, io, ro, .{ .cid = result.ref.cid });
     }
     return .{ .ok = .{ .value = result } };
+}
+
+/// procBodyOut returns the type of `prog`'s final node, analyzed under the
+/// proc's declared input. A permissive AnyValue output (the Work shape) does
+/// not match a concretely typed body, and only the body's real result type
+/// lets the adapter compile and box correctly.
+///
+/// The probe uses the free analyzer rather than Lyzer.analyze: it must not
+/// enter the shared analysis cache (that would record the body under the
+/// permissive output and poison the real compile), and it must not touch the
+/// analyzer's maps, which parallel jobs already synchronize through the
+/// translator's mutex.
+fn procBodyOut(tr: anytype, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, ro: stores.RO, prog: myc.AnyProg, in_at: myc.AnyType, fallback: myc.AnyType) myc.AnyType {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Load the program's data value and instruction slots (the analyzer's
+    // loader is private, so this mirrors its decoding).
+    const buf = a.alloc(u8, prog.payloadBytes()) catch return fallback;
+    const n = ro.get(io, prog.ref.cid, buf) catch return fallback;
+    if (n < buf.len) return fallback;
+    const data: ?myc.AnyValue = if (prog.has_data) blk: {
+        var av: myc.AnyValue = undefined;
+        const dst: *[myc.ANY_VALUE_BYTES]u8 = @ptrCast(&av);
+        @memcpy(dst, buf[0..myc.ANY_VALUE_BYTES]);
+        break :blk av;
+    } else null;
+    const base: usize = if (prog.has_data) myc.ANY_VALUE_BYTES else 0;
+    const nodes = a.alloc(myc.I, prog.len) catch return fallback;
+    for (nodes, 0..) |*node, k| {
+        const off = base + k * @sizeOf(u32);
+        node.* = myc.Builder.decode(std.mem.readInt(u32, buf[off..][0..4], .little));
+    }
+    const infos = a.alloc(myc.NodeInfo, prog.len) catch return fallback;
+
+    // Body types may reference descriptors minted into the analyzer's private
+    // store while loading the program, so read through it and the job store;
+    // descriptors minted by the probe land there too, as Lyzer.analyze would.
+    var reads = stores.OverlayRW{ .a = tr.analyzer.mem.rw(), .b = ro };
+    myc.analyze(io, a, reads.rw(), .{ .proc = .{ .in = in_at, .out = fallback } }, data, nodes, infos) catch return fallback;
+    if (infos.len == 0) return fallback;
+    return myc.AnyType.initDyn(io, wo, infos[infos.len - 1].type_) catch return fallback;
 }
 
 /// sameType reports whether two AnyType descriptors name the same type, by
@@ -288,110 +568,106 @@ fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.An
     return .{ ._type = proc_at, .ref = .{ .cid = cid } };
 }
 
-/// interactFn is the IOHandler callback built from a Ctx + System. The sys
-/// (job) port's motor is a JobReq TaggedUnion and its sensor a JobResp
-/// TaggedUnion: spawn(Task) -> JobID, inspect(JobID) -> JobState,
-/// awaitAny(List[JobID]) -> JobID, all on the 32-bit child job index, and
-/// limits() -> Resources, the requesting job's own ceiling.
-/// The stdin/stdout/stderr ports carry the host file they read from/write to
-/// (interning the port resolves it to the file): stdout/stderr write value's
-/// bytes to the file (returning Unit) and stdin reads a chunk from the file
-/// and returns it as a String. Any other port (a worktree/host-path port, &c)
-/// is an error until another executor wires it up.
-fn interactFn(ctx: *anyopaque, port: myc.Port(void, void), value: myc.AnyValue, store: stores.RW) anyerror!myc.AnyValue {
-    const jc: *sys.Ctx = @ptrCast(@alignCast(ctx));
-    const io = jc.io;
+/// serveIO services the VM's pending port request: the request token is
+/// resolved through the job's system to a capability, which selects the typed
+/// handler that receives the motor and produces the sensor.
+fn serveIO(vm: *mvm.VM, jc: *sys.Ctx) !void {
     const system = jc.system();
-    const p = system.get_port(port) orelse return error.UnknownPort;
-    return switch (p) {
-        .sys => sys_blk: {
-            var arena = std.heap.ArenaAllocator.init(jc.allocator);
-            defer arena.deinit();
-            const alloc = arena.allocator();
-
-            // The motor is a JobReq TaggedUnion: spawn/inspect/awaitAny/limits,
-            // dispatched by its active case. The spore side uncrafts the Task
-            // to its plain Product before the request, matching sys.Task
-            // (task_marshaller never annotates it).
-            const req = try exec_root.task_marshaller.unwrapAnyValue(JobReq, io, alloc, store.ro(), value);
-            break :sys_blk switch (req) {
-                .spawn => |spawn_req| spawn_blk: {
-                    // The marshalled task's value blobs live in the VM's
-                    // writable store, while the type descriptors it references
-                    // were posted at compile time into the shared system store.
-                    // Overlay the two and copy the request into the shared
-                    // store before spawning, so the child job can unmarshal
-                    // its input (content-addressed and idempotent).
-                    var overlay = stores.OverlayRO{ .a = store.ro(), .b = jc.store.ro() };
-                    try value.sync(io, alloc, overlay.ro(), jc.store.wo());
-                    const id = try jc.spawn(spawn_req.task, spawn_req.limits);
-                    try jc.start(id);
-                    break :spawn_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .spawned = id });
-                },
-                .inspect => |id| inspect_blk: {
-                    const info = try jc.inspect(id);
-                    // A queued child is not done yet, so VM programs see it as
-                    // running: the wasm guest protocol has no queued state.
-                    const state: JobState = switch (info.state) {
-                        .spawned, .queued, .running => .running,
-                        .done => |d| done_blk: {
-                            const res = d.result catch |e| return e;
-                            const result: JobResult = switch (res) {
-                                .ok => |ok| ok_blk: {
-                                    // Make the result readable to the VM.
-                                    // `store` is the VM's read-through writable
-                                    // view, so this copies only blobs the VM
-                                    // reader cannot already see.
-                                    try ok.value.sync(io, alloc, jc.store.ro(), store.wo());
-                                    break :ok_blk .{ .ok = ok.value };
-                                },
-                                .err => |v| err_blk: {
-                                    try v.sync(io, alloc, jc.store.ro(), store.wo());
-                                    break :err_blk .{ .err = v };
-                                },
-                            };
-                            break :done_blk .{ .done = result };
-                        },
-                    };
-                    break :inspect_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .inspected = state });
-                },
-                .awaitAny => |ids| await_blk: {
-                    const id = try jc.awaitAny(ids);
-                    break :await_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .awaited = id });
-                },
-                .limits => limits_blk: {
-                    // The caller's own spawn-time ceiling, so a child spawned
-                    // with it inherits the parent's limit unchanged.
-                    break :limits_blk try exec_root.task_marshaller.makeAnyValue(JobResp, io, store.wo(), .{ .limits = jc.limits });
-                },
-            };
-        },
-        .stdout => |w| writeOutput(io, w, jc, store, value),
-        .stderr => |w| writeOutput(io, w, jc, store, value),
-        .stdin => |r| blk: {
-            var buf: [4096]u8 = undefined;
-            const n = r.readSliceShort(&buf) catch 0;
-            break :blk try zigcelium.makeAnyValue([]const u8, io, store.wo(), buf[0..n]);
-        },
-        else => error.UnsupportedPort,
-    };
+    const cap = system.get_port(.{ .token = vm.io_state.wait_on }) orelse return error.UnknownPort;
+    switch (cap) {
+        .sys => try vm.serveIOTyped(MarshaledJobReq, MarshaledJobResp, .{ .userdata = jc, .ask = askSys }),
+        .stdout => |w| try serveWrite(vm, jc, w),
+        .stderr => |w| try serveWrite(vm, jc, w),
+        // stdin stays inert until a payload type is wired for it.
+        .stdin => try serveInert(vm),
+        else => return error.UnsupportedPort,
+    }
 }
 
-/// writeOutput decodes `value` (a marshalled String/List[Byte]) and writes its
-/// bytes to `dst`, returning a marshalled Unit. The writer may buffer, so the
-/// bytes are flushed through to the underlying file before returning.
-fn writeOutput(io: std.Io, dst: *std.Io.Writer, jc: *sys.Ctx, store: stores.RW, value: myc.AnyValue) anyerror!myc.AnyValue {
-    if (value._type.type2.code != myc.TypeCode.LIST) return error.TypeMismatch;
-    // The String cell itself was posted into the VM's store, but its byte blob
-    // lives in the shared system store; Ctx.get falls back to it (and to
-    // the job's input store), like the sys-port task path does.
-    const str = try myc.load(myc.String, io, store.ro(), .{ .cid = value.ref.cid });
+/// serveWrite services stdout/stderr. A (Port Unit Unit) ask is inert; a
+/// (Port String Unit) ask writes the string's bytes and acknowledges with
+/// Unit.
+fn serveWrite(vm: *mvm.VM, jc: *sys.Ctx, writer: *std.Io.Writer) !void {
+    if (vm.io_state.motor_bits == 0 and vm.io_state.sensor_bits == 0) return serveInert(vm);
+    if (vm.io_state.motor_bits == myc.LIST_BITS and vm.io_state.sensor_bits == 0) {
+        var wctx = WriteCtx{ .jc = jc, .writer = writer };
+        return vm.serveIOTyped(myc.String, myc.Unit, .{ .userdata = @ptrCast(&wctx), .ask = askWrite });
+    }
+    return error.UnsupportedPort;
+}
+
+/// serveInert acknowledges an inert capability: both motor and sensor are Unit.
+fn serveInert(vm: *mvm.VM) !void {
+    if (vm.io_state.motor_bits != 0 or vm.io_state.sensor_bits != 0) return error.UnsupportedPort;
+    return vm.serveIOTyped(myc.Unit, myc.Unit, .{ .userdata = undefined, .ask = askInert });
+}
+
+fn askInert(_: *anyopaque, _: myc.Unit) anyerror!myc.Unit {
+    return .{ .data = .{} };
+}
+
+const WriteCtx = struct {
+    jc: *sys.Ctx,
+    writer: *std.Io.Writer,
+};
+
+/// askWrite decodes a String motor and writes its bytes, flushing through to
+/// the underlying file, then acknowledges with Unit. The String's byte blob
+/// was flushed into the job store by the VM before the request.
+fn askWrite(ctx: *anyopaque, value: myc.String) anyerror!myc.Unit {
+    const wc: *WriteCtx = @ptrCast(@alignCast(ctx));
     var buf: [4096]u8 = undefined;
-    const n = try jc.get(str.ref.cid, &buf);
-    if (n != str.len) return error.InvalidLoadSize;
-    try dst.writeAll(buf[0..n]);
-    try dst.flush();
-    return try zigcelium.makeAnyValue(void, io, store.wo(), {});
+    const n = try wc.jc.get(value.ref.cid, &buf);
+    if (n != value.len) return error.InvalidLoadSize;
+    try wc.writer.writeAll(buf[0..n]);
+    try wc.writer.flush();
+    return .{ .data = .{} };
+}
+
+/// askSys is the typed JobCtx handler: recover the JobReq motor, run the
+/// requested job operation (spawn(Task) -> JobID, inspect(JobID) -> JobState,
+/// awaitAny(List[JobID]) -> JobID, limits() -> Resources), and marshal the
+/// JobResp sensor. The request's value blobs were posted into the job store
+/// by the VM, so child jobs can read them directly.
+fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
+    const jc: *sys.Ctx = @ptrCast(@alignCast(ctx));
+    const io = jc.io;
+    var arena = std.heap.ArenaAllocator.init(jc.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const req = try exec_root.task_marshaller.unmarshal(JobReq, alloc, io, jc.store.ro(), motor);
+    const resp: JobResp = switch (req) {
+        .spawn => |spawn_req| blk: {
+            // The task's refs live in the job store (the VM writes through to
+            // it), so the child can read its input without a sync.
+            const id = try jc.spawn(spawn_req.task, spawn_req.limits);
+            try jc.start(id);
+            break :blk .{ .spawned = id };
+        },
+        .inspect => |id| blk: {
+            const info = try jc.inspect(id);
+            // A queued child is not done yet, so VM programs see it as
+            // running: the wasm guest protocol has no queued state.
+            const state: JobState = switch (info.state) {
+                .spawned, .queued, .running => .running,
+                .done => |d| done_blk: {
+                    const res = d.result catch |e| return e;
+                    const result: JobResult = switch (res) {
+                        .ok => |ok| .{ .ok = ok.value },
+                        .err => |v| .{ .err = v },
+                    };
+                    break :done_blk .{ .done = result };
+                },
+            };
+            break :blk .{ .inspected = state };
+        },
+        .awaitAny => |ids| .{ .awaited = try jc.awaitAny(ids) },
+        // The caller's own spawn-time ceiling, so a child spawned with it
+        // inherits the parent's limit unchanged.
+        .limits => .{ .limits = jc.limits },
+    };
+    return try exec_root.task_marshaller.marshal(JobResp, io, jc.store.wo(), resp);
 }
 
 /// spawn marshals an mvm.apply task into `wo` and schedules it as a root job.
@@ -434,7 +710,8 @@ test "mvm.apply Task marshals and unmarshals" {
         ._type = try myc.AnyType.initDyn(std.testing.io, store.wo(), .{ .opaque_ = .{} }),
         .ref = .{ .cid = try store.wo().post(std.testing.io, 0, &.{}) },
     };
-    const prog = try builder.flush(std.testing.io, store.wo(), prog_data);
+    builder.setData(prog_data);
+    const prog = try builder.flush(std.testing.io, store.wo());
     const in_av = try zigcelium.makeAnyValue(NS, std.testing.io, store.wo(), ns);
     const out_av = try zigcelium.makeAnyValue(myc.AnyValue, std.testing.io, store.wo(), in_av);
     const main = try makeProcValueAt(std.testing.io, store.wo(), in_av._type, out_av._type, prog);
@@ -449,6 +726,28 @@ test "mvm.apply Task marshals and unmarshals" {
     try std.testing.expectEqual(myc.TypeCode.LIST, got.input._type.type2.code);
 }
 
+/// testParent builds an unstarted parent Job. System.spawn starts root jobs
+/// immediately, and an exiting parent cancels children spawned after it
+/// finishes, so the sys port's child-job operations need a parent that stays
+/// inert for the test's duration.
+fn testParent(system: *sys.System) !*sys.Job {
+    const io = system.io;
+    const rw = system.fsstore.rw();
+    const task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
+    };
+    const fqid = sys.FQJobID.init(io);
+    const hex = fqid.toString();
+    var path_buf: [4 + 32 + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "job/{s}", .{hex[0..]});
+    try system.state_dir.createDirPath(io, path);
+    const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
+    const parent = try system.alloc.create(sys.Job);
+    parent.* = try sys.Job.init(system, null, dir, rw.ro(), task, fqid, try sys.systemLimit());
+    return parent;
+}
+
 test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -460,22 +759,16 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    // A parent job whose Ctx owns the child jobs. It is inert (identity on
-    // 0) and only exists so interactFn has a Job to spawn/inspect through.
-    const parent_task = sys.Task{
-        .op_name = try myccanon.SmallString.init("mvm.identity"),
-        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
-    };
+    // An unstarted parent job supplies the Ctx the sys port operations run
+    // through.
+    const parent = try testParent(&system);
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
     const parent_limit = try sys.systemLimit();
-    const parent = (try system.spawn(rw.ro(), parent_task))[1];
-
-    // The VM's read-through writable store; the request/response AnyValues are
-    // posted here, as the bytecode INTERACT op would.
-    var vm_store = stores.Mem.init(alloc);
-    defer vm_store.deinit();
 
     var jc = parent.ctx();
-    const sys_port = myc.Port(void, void){ .token = 0 };
 
     // The task the port spawns: mvm.identity returns its input (42).
     const child_task = sys.Task{
@@ -483,10 +776,11 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 42)),
     };
 
-    // spawn(Task) -> JobID
-    const req_spawn = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .spawn = .{ .limits = try sys.systemLimit(), .task = child_task } });
-    const resp_spawn_av = try interactFn(@ptrCast(&jc), sys_port, req_spawn, vm_store.rw());
-    const resp_spawn = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_spawn_av);
+    // spawn(Task) -> JobID. Requests are marshaled into the job store, as the
+    // VM's ASK leaves them for the typed handler, and responses are unmarshaled
+    // from the same store.
+    const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.systemLimit(), .task = child_task } });
+    const resp_spawn = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_spawn));
     const id = switch (resp_spawn) {
         .spawned => |x| x,
         else => return error.Unexpected,
@@ -494,9 +788,8 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
 
     // awaitAny([JobID]) -> JobID
     const ids = [_]sys.Ctx.JobID{id};
-    const req_await = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .awaitAny = ids[0..] });
-    const resp_await_av = try interactFn(@ptrCast(&jc), sys_port, req_await, vm_store.rw());
-    const resp_await = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_await_av);
+    const req_await = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .awaitAny = ids[0..] });
+    const resp_await = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_await));
     const id2 = switch (resp_await) {
         .awaited => |x| x,
         else => return error.Unexpected,
@@ -504,9 +797,8 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     try std.testing.expectEqual(id, id2);
 
     // inspect(JobID) -> JobState.done(ok(42))
-    const req_inspect = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .inspect = id2 });
-    const resp_inspect_av = try interactFn(@ptrCast(&jc), sys_port, req_inspect, vm_store.rw());
-    const resp_inspect = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_inspect_av);
+    const req_inspect = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .inspect = id2 });
+    const resp_inspect = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_inspect));
     const state = switch (resp_inspect) {
         .inspected => |s| s,
         else => return error.Unexpected,
@@ -519,14 +811,13 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
         .ok => |v| v,
         .err => return error.Unexpected,
     };
-    const value = try zigcelium.unwrapAnyValue(u8, io, alloc, vm_store.ro(), ok);
+    const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), ok);
     try std.testing.expectEqual(@as(u8, 42), value);
 
     // limits() -> Resources: the requesting job's own spawn-time ceiling, the
     // value a spore caller passes straight back to spawn to propagate it down.
-    const req_limits = try exec_root.task_marshaller.makeAnyValue(JobReq, io, vm_store.wo(), .{ .limits = {} });
-    const resp_limits_av = try interactFn(@ptrCast(&jc), sys_port, req_limits, vm_store.rw());
-    const resp_limits = try exec_root.task_marshaller.unwrapAnyValue(JobResp, io, alloc, vm_store.ro(), resp_limits_av);
+    const req_limits = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .limits = {} });
+    const resp_limits = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_limits));
     const got_limits = switch (resp_limits) {
         .limits => |l| l,
         else => return error.Unexpected,
@@ -536,17 +827,12 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     try std.testing.expectEqual(parent_limit.max_duration, got_limits.max_duration);
 }
 
-test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
+test "serveIO writes stdout strings and is inert on Unit ports" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "in.txt", .data = "hello\n" });
-    var in_file = try tmp.dir.openFile(std.testing.io, "in.txt", .{});
-    defer in_file.close(std.testing.io);
     var out_file = try tmp.dir.createFile(std.testing.io, "out.txt", .{ .truncate = true });
     defer out_file.close(std.testing.io);
-    var err_file = try tmp.dir.createFile(std.testing.io, "err.txt", .{ .truncate = true });
-    defer err_file.close(std.testing.io);
 
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
     defer system.deinit();
@@ -555,79 +841,56 @@ test "mvm.apply interacts on stdin/stdout/stderr ports against the host files" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    // The stdio ports borrow the file interfaces created here; the test frame
+    // The stdout port borrows the file interface created here; the test frame
     // owns both, so they stay alive (and unmoved) for the whole test.
-    var stdin_buf: [4096]u8 = undefined;
-    var stdin_reader = std.Io.File.Reader.init(in_file, io, &stdin_buf);
-    var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.Writer.init(out_file, io, &stdout_buf);
-    var stderr_buf: [4096]u8 = undefined;
-    var stderr_writer = std.Io.File.Writer.init(err_file, io, &stderr_buf);
+    var out_buf: [4096]u8 = undefined;
+    var out_writer = std.Io.File.Writer.init(out_file, io, &out_buf);
+    const stdout_port = try system.add_port(.{ .stdout = &out_writer.interface });
 
-    // Intern the stdio ports with temp files instead of the process's fds
-    // 0/1/2, so the wiring is exercised without touching the host terminal
-    // (fd 1/2 in a test would corrupt the runner protocol).
-    const stdin_port = try system.add_port(.{ .stdin = &stdin_reader.interface });
-    const stdout_port = try system.add_port(.{ .stdout = &stdout_writer.interface });
-    const stderr_port = try system.add_port(.{ .stderr = &stderr_writer.interface });
-
-    // Program data = Product[stdin, stdout, stderr, out, err, req]; body =
-    // ask(stdout, out), ask(stderr, err), ask(stdin, req), and the program
-    // returns the stdin result. The bytecode VM schedules every node, so
-    // naming the asks makes each one evaluate. The ports carry their real
-    // motor/sensor types (write ports send a String and return Unit; the
-    // stdin port sends a String and returns a String), so the asks have
-    // meaningful static types.
-    const OutStr = myc.String;
-    const StdinPort = myc.Port(OutStr, OutStr);
-    const WritePort = myc.Port(OutStr, myc.Unit);
-    const data_v: myc.Product(&.{ StdinPort, WritePort, WritePort, OutStr, OutStr, OutStr }) = .{ .data = .{
-        .@"0" = StdinPort{ .token = stdin_port.token },
-        .@"1" = WritePort{ .token = stdout_port.token },
-        .@"2" = WritePort{ .token = stderr_port.token },
-        .@"3" = try OutStr.init(io, rw.wo(), "hi-out\n"),
-        .@"4" = try OutStr.init(io, rw.wo(), "hi-err\n"),
-        .@"5" = try OutStr.init(io, rw.wo(), ""),
-    } };
-    const data_av = try myc.AnyValue.init(@TypeOf(data_v), io, rw.wo(), data_v);
-
-    var b = myc.Builder.init(alloc);
-    defer b.deinit();
-    const data = try b.data();
-    const z = try b.indexConst(0);
-    const o = try b.indexConst(1);
-    const t = try b.indexConst(2);
-    const three = try b.indexConst(3);
-    const four = try b.indexConst(4);
-    const five = try b.indexConst(5);
-    _ = try b.ask(try b.field(data, o), try b.field(data, three));
-    _ = try b.ask(try b.field(data, t), try b.field(data, four));
-    _ = try b.ask(try b.field(data, z), try b.field(data, five));
-    const prog = try b.flush(io, rw.wo(), data_av);
-
-    const ns = try ns_marshaller.marshal([]NSEntry, io, rw.wo(), &.{});
-    const in_av = try zigcelium.makeAnyValue(NS, io, rw.wo(), ns);
-    const out_av = try zigcelium.makeAnyValue(myc.AnyValue, io, rw.wo(), in_av);
-    const main = try makeProcValueAt(io, rw.wo(), in_av._type, out_av._type, prog);
-    const apply_task = ApplyTask{ .main = main, .input = in_av };
-    const stask = sys.Task{
-        .op_name = try myccanon.SmallString.init("mvm.apply"),
-        .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, rw.wo(), apply_task),
+    // A parent job supplies the Ctx serveIO resolves capabilities through.
+    const parent_task = sys.Task{
+        .op_name = try myccanon.SmallString.init("mvm.identity"),
+        .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
+    var jc = (try system.spawn(rw.ro(), parent_task))[1].ctx();
 
-    const spawned = try system.spawn(rw.ro(), stask);
-    const res = try spawned[1].await();
-    const got = switch (res) {
-        .ok => |v| v.value,
-        .err => return error.Unexpected,
-    };
-    const value = try zigcelium.unwrapAnyValue([]const u8, io, alloc, rw.ro(), got);
-    defer alloc.free(value);
-    try std.testing.expectEqualStrings("hello\n", value);
+    var domain = try mvm.Domain.init(io, alloc, rw);
+    defer domain.deinit();
+    var vm = mvm.VM.init(domain, alloc, rw);
+    defer vm.deinit();
+    // Deinit reads next.handle when the VM is not RESET; this test drives the
+    // IO state directly, so keep the continuation inert.
+    vm.next.handle = null;
 
+    // Prime the VM as the ASK instruction leaves it: a String (LIST entry)
+    // motor on the stack for the stdout port, waiting for IO.
+    var items: std.ArrayList(u8) = .empty;
+    try items.appendSlice(alloc, "hi-out\n");
+    const slot = try vm.values.lists.create(alloc, .{ .items = items, .elem_bits = 8 });
+    try vm.push(slot);
+    vm.status = .IO;
+    vm.io_state = .{ .wait_on = stdout_port.token, .motor_bits = myc.LIST_BITS, .sensor_bits = 0 };
+    try serveIO(&vm, &jc);
+    try std.testing.expectEqual(mvm.Status.RUNNING, vm.status);
+    _ = try vm.popT(myc.Unit);
+
+    // A (Port Unit Unit) ask on the same port is inert: it succeeds with Unit
+    // and writes nothing.
+    try vm.push(0);
+    vm.status = .IO;
+    vm.io_state = .{ .wait_on = stdout_port.token, .motor_bits = 0, .sensor_bits = 0 };
+    try serveIO(&vm, &jc);
+    try std.testing.expectEqual(mvm.Status.RUNNING, vm.status);
+    _ = try vm.popT(myc.Unit);
+
+    // An unknown token is rejected.
+    vm.status = .IO;
+    vm.io_state = .{ .wait_on = 0xdead, .motor_bits = 0, .sensor_bits = 0 };
+    try std.testing.expectError(error.UnknownPort, serveIO(&vm, &jc));
+    vm.status = .RESET;
+
+    // The String was written through and flushed.
     var buf: [64]u8 = undefined;
-    const out_written = try tmp.dir.readFile(io, "out.txt", &buf);
-    try std.testing.expectEqualStrings("hi-out\n", out_written);
-    const err_written = try tmp.dir.readFile(io, "err.txt", &buf);
-    try std.testing.expectEqualStrings("hi-err\n", err_written);
+    const written = try tmp.dir.readFile(io, "out.txt", &buf);
+    try std.testing.expectEqualStrings("hi-out\n", written);
 }

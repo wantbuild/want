@@ -1,4 +1,5 @@
 const types = @import("types.zig");
+const Builder = @import("Builder.zig");
 const isa = @import("isa.zig");
 const std = @import("std");
 
@@ -507,7 +508,7 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         var buf: [stores.MAX_BLOB_SIZE]u8 = undefined;
         @memcpy(buf[0..av_size], std.mem.asBytes(&data)[0..av_size]);
         for (nodes, 0..) |ins, k| {
-            const c: u32 = isa.Builder.encode(ins);
+            const c: u32 = Builder.encode(ins);
             @memcpy(buf[av_size + k * @sizeOf(u32) ..][0..@sizeOf(u32)], std.mem.asBytes(&c));
         }
 
@@ -656,13 +657,22 @@ pub const AnyValue = packed struct {
         return .{};
     }
 
-    /// unwrap unwraps a
+    /// unwrap loads self as T, failing with AnyValueUnwrapFail when the
+    /// value's descriptor is not exactly T's. Mycelium types are
+    /// content-addressed, so a bitwise equal AnyType means an equal type even
+    /// when the descriptors were posted to different stores. The one bit that
+    /// is not identity is a Proc's type2.data: the spore compiler records the
+    /// In-only calling convention there (0 for closures, whose input already
+    /// includes the captured context), so it is normalized away before the
+    /// comparison.
     pub fn unwrap(self: AnyValue, comptime T: type, io: std.Io, s: stores.RO) !T {
         checkIsValue(T);
-        const at = anyTypeOf(T, io, stores.Null.wo());
-        if (at != self._type) error.AnyValueUnwrapFail;
+        const at = try anyTypeOf(T, io, stores.Null.wo());
+        var want = at;
+        if (want.type2.code == .PROC) want.type2.data = self._type.type2.data;
+        if (want != self._type) return error.AnyValueUnwrapFail;
         const ref = self.ref.cast(T);
-        try load(T, io, s, ref);
+        return try load(T, io, s, ref);
     }
 
     /// fingerprint is the content-address of this AnyValue's *contents*: the
@@ -801,7 +811,7 @@ fn divCeil(x: comptime_int, q: comptime_int) comptime_int {
 /// storeKey computes the CID used for the keyed hash.
 /// for types which do not contain refs, the storeKey is 0.
 /// for types that do contain refs, the storeKey is the Ref from posting that type as a value.
-fn storeKey(T: type, io: std.Io, wo: stores.WO) anyerror!stores.CID {
+pub fn storeKey(T: type, io: std.Io, wo: stores.WO) anyerror!stores.CID {
     checkIsValue(T);
     // REFS-POSSIBLE: hasRefs is a structural field scan; packed-slot types
     // (e.g. values.Array(Ref(u32), n)) hide Refs inside an integer field and

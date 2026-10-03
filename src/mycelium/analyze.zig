@@ -21,6 +21,15 @@ pub const ProgInfo = struct {
     /// edges (which callers reference a callee) live in Lyzer.rcs so an
     /// eviction can walk back up the call graph.
     calls_into: []const stores.CID,
+    /// callees are the programs calls_into names, each with the context it
+    /// was analyzed under. check walks them so the whole call graph is
+    /// validated before anything is lowered.
+    callees: []const Callee = &.{},
+    /// checked is set once checkGraph has validated this entry and everything
+    /// it calls into (transitively).
+    checked: bool = false,
+    /// checking guards checkGraph against cycles in the call graph.
+    checking: bool = false,
     /// arena owns this analysis: input.nodes, nodes, calls_into, and every
     /// transient allocation made while analyzing. It is deinitialized by
     /// Lyzer.evict (or deinit).
@@ -47,7 +56,7 @@ fn progIn(ctx: ProgCtx) stores.CID {
 
 /// Callee is a program referenced by another program, together with the
 /// context its Proc/Lazy value declares it should be analyzed under.
-const Callee = struct {
+pub const Callee = struct {
     aprog: myc.AnyProg,
     ctx: ProgCtx,
 };
@@ -167,6 +176,9 @@ pub const Lyzer = struct {
         info.input = prog;
         info.nodes = infos;
         info.calls_into = &.{};
+        info.callees = &.{};
+        info.checked = false;
+        info.checking = false;
 
         // Insert before walking the callees so a self-recursive (or mutually
         // recursive) program resolves to this entry instead of looping.
@@ -193,6 +205,7 @@ pub const Lyzer = struct {
             const cids = try aa.alloc(stores.CID, unique.items.len);
             for (unique.items, 0..) |c, i| cids[i] = c.aprog.ref.cid;
             info.calls_into = cids;
+            info.callees = try aa.dupe(Callee, unique.items);
         }
         // Analyze the referenced programs and record the reverse edges. A
         // referenced value that does not stand on its own as analyzable
@@ -259,17 +272,37 @@ pub const Lyzer = struct {
     }
 
     /// check analyzes the program (caching the result on first use) and then
-    /// runs the post-analysis validation, returning the analysis.
+    /// validates it and every program in its call graph. Nothing that fails a
+    /// check may be lowered, so the Translator compiles through this.
     pub fn check(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
-        const info = try self.analyze(io, s, pctx, aprog);
+        const info: *ProgInfo = @constCast(try self.analyze(io, s, pctx, aprog));
+        try self.checkGraph(io, s, info);
+        return info;
+    }
+
+    /// checkGraph validates info and then every callee it references. A callee
+    /// that fails to analyze is an error here, unlike in analyze, which leaves
+    /// unanalyzable referenced values uncached: the caller is about to lower
+    /// this program and must not lower anything uncheckable. The checking flag
+    /// lets cyclic call graphs terminate.
+    fn checkGraph(self: *Lyzer, io: std.Io, s: stores.RW, info: *ProgInfo) !void {
+        if (info.checked or info.checking) return;
+        info.checking = true;
+        defer info.checking = false;
+
         var tmp = std.heap.ArenaAllocator.init(self.a);
         defer tmp.deinit();
         const a = tmp.allocator();
         const rw = self.readStore(s.ro());
-        try outer.check(io, a, rw, pctx, info.input.data, info.input.nodes, info.nodes);
+        try outer.check(io, a, rw, info.input.ctx, info.input.data, info.input.nodes, info.nodes);
         try outer.assertNoRun(info.input.nodes, info.nodes);
         try outer.assertNoOpaque(io, a, rw, info.input.nodes, info.nodes);
-        return info;
+
+        for (info.callees) |c| {
+            const child: *ProgInfo = @constCast(try self.analyze(io, s, c.ctx, c.aprog));
+            try self.checkGraph(io, s, child);
+        }
+        info.checked = true;
     }
 
     /// checkReport is `check` with diagnostics: it fills `fail` with the first
@@ -596,6 +629,9 @@ pub fn check(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data
 /// unconditionally, and it must evaluate to the context's declared output
 /// type (the proc's `out`, or the lazy's `out`).
 fn checkResult(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, infos: []const NodeInfo) !void {
+    // A zero-node program has no result to type-check; the lowerer rejects it
+    // (it cannot produce a value), so there is nothing to validate here.
+    if (infos.len == 0) return;
     const last = infos[infos.len - 1];
     if (last.loop != null) return error.ResultInLoop;
     if (last.conds.len != 0) return error.ResultConditional;

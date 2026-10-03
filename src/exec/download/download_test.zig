@@ -66,7 +66,8 @@ fn checkedProcReturningSegment(alloc: std.mem.Allocator, io: std.Io, wo: stores.
     var builder = myc.Builder.init(alloc);
     defer builder.deinit();
     _ = try builder.data();
-    const prog = try builder.flush(io, wo, data);
+    builder.setData(data);
+    const prog = try builder.flush(io, wo);
     return .{ .prog = prog };
 }
 

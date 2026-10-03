@@ -298,10 +298,12 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     // helper that pulls a port out of a system context's Maybe-wrapped
     // namespace entries. Regression: ctxPort read field 0, which stopped being
     // the payload when `Maybe` became (TaggedUnion {nothing, just}); the
-    // program then unwrapped a zero-width value and the VM rejected it.
+    // program then unwrapped a zero-width value and the VM rejected it. The
+    // context arrives as an AnyValue cell (the VM has no raw List input) and
+    // is unwrapped to sys.Ctx (= core:ns's NS) in the program.
     const src =
         \\sys = (#import "want:sys")
-        \\\(ctx: sys.Ctx) (#Port Unit Unit) { (sys.ctxPort ctx "stdout") }
+        \\\(ctx: AnyValue) (#Port Unit Unit) { (sys.ctxPort (#unwrapAnyValue sys.Ctx ctx) "stdout") }
     ;
     var json: std.Io.Writer.Allocating = .init(alloc);
     defer json.deinit();
@@ -327,8 +329,6 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     };
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
-    const entry = try mod.main(io, alloc, ro);
-
     // A context ns whose `stdout` entry wraps a Port token, the shape
     // assembleCtx builds: a Maybe.just of the AnyValue-wrapped Port.
     const Port = myc.Port(void, void);
@@ -340,14 +340,12 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, io, wo, entries[0..]);
     const input = try zigcelium.makeAnyValue(mvm.NS, io, wo, ns);
 
-    const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = entry.ref.cid });
-    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
-    const result = try mvm_root.doApply(myc.AnyValue, myc.AnyValue, io, alloc, ro, wo, proc, input);
-
-    const want_port = try myc.AnyValue.init(Port, io, wo, port);
-    try std.testing.expectEqual(want_port._type.type2.code, result._type.type2.code);
-    try std.testing.expectEqual(want_port._type.ref.cid, result._type.ref.cid);
-    try std.testing.expectEqual(want_port.ref.cid, result.ref.cid);
+    // The entry has the declared type (Proc AnyValue (Port Unit Unit)); the
+    // program unwraps the context cell to sys.Ctx, the core:ns NS the host
+    // mirrors as mvm.NS.
+    const proc = try mod.mainT(myc.Proc(myc.AnyValue, Port), io, alloc, ro);
+    const result = try mvm_root.doApply(myc.AnyValue, Port, io, alloc, ro, wo, proc, input);
+    try std.testing.expectEqual(@as(u256, 0x5A5A), result.token);
 }
 
 test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
@@ -403,19 +401,16 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
     const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, io, wo, entries[0..]);
     const input = try zigcelium.makeAnyValue(mvm.NS, io, wo, ns);
 
+    // The entry produces an AnyType; its body never reads its context, so the
+    // permissive AnyValue input is carried but never typed.
     const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = entry.ref.cid });
-    const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = prog };
-    const result = try mvm_root.doApply(myc.AnyValue, myc.AnyValue, io, alloc, ro, wo, proc, input);
+    const proc = myc.Proc(myc.AnyValue, myc.AnyType){ .prog = prog };
+    const result = try mvm_root.doApply(myc.AnyValue, myc.AnyType, io, alloc, ro, wo, proc, input);
 
-    // The result's Ref points at a 36-byte AnyType cell: the spore-side
-    // descriptor. Compare it to the host's sys port descriptor.
-    var buf: [36]u8 = undefined;
-    const n = try ro.get(io, result.ref.cid, &buf);
-    try std.testing.expectEqual(@as(usize, 36), n);
-    var got: myc.AnyType = undefined;
-    @memcpy(std.mem.asBytes(&got)[0..36], &buf);
-    try std.testing.expectEqual(sys_av._type.type2.code, got.type2.code);
-    try std.testing.expectEqual(sys_av._type.ref.cid, got.ref.cid);
+    // The result is the 36-byte AnyType cell the spore program produced;
+    // compare it to the host's sys port descriptor.
+    try std.testing.expectEqual(sys_av._type.type2.code, result.type2.code);
+    try std.testing.expectEqual(sys_av._type.ref.cid, result.ref.cid);
 }
 
 // The run context assembly (assembleCtx) moved to src/cmd/run.zig; its

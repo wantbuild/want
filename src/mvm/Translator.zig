@@ -1,0 +1,1132 @@
+//! Translator manages typechecking and lowering mycelium programs to an executable format.
+const std = @import("std");
+const stores = @import("stores");
+const myc = @import("mycelium");
+
+const vmmod = @import("vm.zig");
+const VM = vmmod.VM;
+
+const bc = @import("bytecode.zig");
+const Pool = @import("Pool.zig");
+
+const Self = @This();
+
+const Analyzer = myc.Analyzer;
+
+/// Compiled is the output of the translator. It holds a reference into the
+/// translator's cache; call release() when the function is no longer needed.
+pub const Compiled = struct {
+    stf: *const vmmod.STF,
+    userdata: *const anyopaque,
+    cost: vmmod.Cost,
+    /// key locates the cache entry this Compiled came from, for release().
+    key: myc.ProgKey = .{ .prog = 0, .in = 0 },
+    /// translator owns the reference this Compiled holds. When a
+    /// COMPILED_PROC pool entry is disposed its deinit releases the
+    /// reference back to the translator.
+    translator: ?*Self = null,
+
+    pub fn deinit(self: Compiled, _: std.mem.Allocator) void {
+        if (self.translator) |t| t.release(self);
+    }
+};
+
+/// Entry is one cache slot: the compiled function and the number of callers
+/// holding it. Entries at zero references are reclaimed by gc().
+const Entry = struct {
+    ref_count: u32,
+    compiled: Compiled,
+};
+
+io: std.Io,
+allocator: std.mem.Allocator,
+/// store is where the translator mints the descriptors it needs (program
+/// contexts). The caller owns it, and it must outlive the Translator.
+store: stores.RW,
+/// mutex guards all translator state: the analyzer, the cache, the accels,
+/// and compilation itself. A Compiled is immutable once built, so callers may
+/// run it without the lock; only compile/install/release/gc take it.
+mutex: std.Io.Mutex = .init,
+/// accels maps a canonical proc key to its native implementation. Entries are
+/// installed per domain at setup and live for the translator's lifetime; they
+/// are not reference-counted (release is a no-op for them).
+accels: std.AutoHashMap(myc.ProgKey, Compiled),
+analyzer: Analyzer,
+cache: std.AutoHashMap(myc.ProgKey, Entry),
+
+pub fn init(io: std.Io, a: std.mem.Allocator, store: stores.RW) Self {
+    return .{
+        .io = io,
+        .allocator = a,
+        .store = store,
+        .accels = std.AutoHashMap(myc.ProgKey, Compiled).init(a),
+        .analyzer = Analyzer.init(a),
+        .cache = std.AutoHashMap(myc.ProgKey, Entry).init(a),
+    };
+}
+
+/// deinit frees every cached Compiled regardless of reference count. The
+/// caller must ensure no compile/release/gc calls are in flight.
+pub fn deinit(self: *Self) void {
+    var it = self.cache.iterator();
+    while (it.next()) |kv| freeCompiled(self, kv.value_ptr.compiled);
+    self.cache.deinit();
+    self.accels.deinit();
+    self.analyzer.deinit();
+}
+
+/// compileProc returns a function that executes proc under Proc[In, Out].
+/// Every successful call adds a reference to the cache entry; hand the
+/// returned Compiled to release() when it is no longer needed.
+pub fn compileProc(self: *Self, in: myc.DynType, out: myc.DynType, prog: myc.AnyProg) !Compiled {
+    const in_at = try in.toAnyType(self.io, self.store.wo());
+    const out_at = try out.toAnyType(self.io, self.store.wo());
+    const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
+    return self.compile(ctx, prog);
+}
+
+/// compileLazy returns a function that evaluates prog under Lazy[Out].
+/// Every successful call adds a reference to the cache entry; hand the
+/// returned Compiled to release() when it is no longer needed.
+pub fn compileLazy(self: *Self, out: myc.DynType, prog: myc.AnyProg) !Compiled {
+    const out_at = try out.toAnyType(self.io, self.store.wo());
+    const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
+    return self.compile(ctx, prog);
+}
+
+fn keyOf(prog: myc.AnyProg, ctx: myc.ProgCtx) myc.ProgKey {
+    return .{
+        .prog = prog.ref.cid,
+        .in = switch (ctx) {
+            .proc => |p| p.in.ref.cid,
+            .lazy => 0,
+        },
+    };
+}
+
+/// installAccel registers a native implementation for the canonical proc
+/// `key`. The entry lives for the translator's lifetime and is not
+/// reference-counted (release is a no-op for it), so callers install
+/// accelerators before compiling anything against them.
+pub fn installAccel(self: *Self, key: myc.ProgKey, compiled: Compiled) !void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    var accel = compiled;
+    accel.key = key;
+    accel.translator = self;
+    try self.accels.put(key, accel);
+}
+
+fn compile(self: *Self, ctx: myc.ProgCtx, prog: myc.AnyProg) !Compiled {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
+    const key = keyOf(prog, ctx);
+    // A canonical proc resolves to its domain's native accelerator, if one is
+    // installed. Accelerators are procs only, and their entries are immortal,
+    // so a hit adds no reference and a Lazy context never matches.
+    if (ctx == .proc) {
+        if (self.accels.get(key)) |accel| return accel;
+    }
+    if (self.cache.getPtr(key)) |entry| {
+        entry.ref_count += 1;
+        return entry.compiled;
+    }
+
+    // The whole call graph must check before anything is lowered: compile
+    // through the analyzer's graph check, not its bare analyze.
+    const info = try self.analyzer.check(self.io, self.store, ctx, prog);
+
+    // Descriptors minted during analysis live in the analyzer's own mem, while
+    // context descriptors and program blobs live in the translator's store, so
+    // lowering reads through both.
+    var read_chain = [2]stores.RO{ self.store.ro(), self.analyzer.memRO() };
+    const chain: []const stores.RO = &read_chain;
+    const reads = stores.unionRO(&chain);
+
+    // Copy the program's data-section value into the Func, so the `data`
+    // instruction can push it without touching the store. The bytes are the
+    // value the AnyValue names (not the cell).
+    var data: []const u8 = &.{};
+    var data_code: Pool.Code = .NO_POOL;
+    if (info.input.data) |av| {
+        var mt = try myc.ManagedType.init(self.io, self.allocator, reads, av._type);
+        defer mt.deinit();
+        const bits = try mt.x.sizeOf(self.io, self.allocator, reads);
+        const nbytes = (@as(u64, bits) + 7) / 8;
+        if (nbytes > 0) {
+            const buf = try self.allocator.alloc(u8, @intCast(nbytes));
+            errdefer self.allocator.free(buf);
+            const got = try reads.get(self.io, av.ref.cid, buf);
+            if (got != nbytes) return error.ShortRead;
+            data = buf;
+        }
+        data_code = bc.codeFor(mt.x, bits);
+    }
+    errdefer if (data.len > 0) self.allocator.free(data);
+
+    // The frame input's representation, for Func.run's move-in and cleanup.
+    var input_code: Pool.Code = .NO_POOL;
+    const has_input = switch (ctx) {
+        .proc => true,
+        .lazy => false,
+    };
+    if (has_input) {
+        var in_mt = try myc.ManagedType.init(self.io, self.allocator, reads, ctx.proc.in);
+        defer in_mt.deinit();
+        const in_bits = try in_mt.x.sizeOf(self.io, self.allocator, reads);
+        input_code = bc.codeFor(in_mt.x, in_bits);
+    }
+
+    var lowerer: Lowerer = .{
+        .io = self.io,
+        .alloc = self.allocator,
+        .reads = reads,
+        .rw = self.store,
+        .info = info,
+    };
+    const lowered = try lowerer.run();
+    const ixs = lowered.ixs;
+    const types = lowered.types;
+
+    const func = try self.allocator.create(bc.Func);
+    errdefer self.allocator.destroy(func);
+    const compiled = Compiled{
+        .stf = &bc.Func.run,
+        .userdata = func,
+        .cost = .{ .steps = @intCast(ixs.len) },
+        .key = key,
+        .translator = self,
+    };
+    errdefer self.allocator.free(ixs);
+    errdefer if (types.len > 0) self.allocator.free(types);
+    func.* = .{
+        .data = data,
+        .data_code = data_code,
+        .has_input = has_input,
+        .input_code = input_code,
+        .types = types,
+        .ixs = ixs,
+    };
+
+    try self.cache.put(key, .{ .ref_count = 1, .compiled = compiled });
+    return compiled;
+}
+
+/// release drops one reference to compiled. The entry is reclaimed by the next
+/// gc() once its reference count reaches zero.
+pub fn release(self: *Self, compiled: Compiled) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    if (self.cache.getPtr(compiled.key)) |entry| {
+        std.debug.assert(entry.ref_count > 0);
+        entry.ref_count -= 1;
+    }
+}
+
+/// gc frees every compiled function whose reference count has reached zero.
+pub fn gc(self: *Self) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+
+    var dead: std.ArrayListUnmanaged(myc.ProgKey) = .empty;
+    defer dead.deinit(self.allocator);
+    dead.ensureTotalCapacity(self.allocator, self.cache.count()) catch return;
+
+    var it = self.cache.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.ref_count == 0) dead.appendAssumeCapacity(kv.key_ptr.*);
+    }
+    for (dead.items) |key| {
+        if (self.cache.fetchRemove(key)) |kv| freeCompiled(self, kv.value.compiled);
+    }
+}
+
+/// freeCompiled releases the Func a cache entry owns.
+fn freeCompiled(self: *Self, compiled: Compiled) void {
+    const func: *bc.Func = @ptrCast(@alignCast(@constCast(compiled.userdata)));
+    if (func.data.len > 0) self.allocator.free(func.data);
+    if (func.types.len > 0) self.allocator.free(func.types);
+    self.allocator.free(func.ixs);
+    self.allocator.destroy(func);
+}
+
+/// Lowerer turns an analyzed program into a linear IX stream.
+///
+/// The VM is a stack machine, so operand order is encoded in the instruction
+/// order: a node's lowering evaluates its operands first (in the order the op
+/// pops them), then emits the op. Nodes with multiple uses are lowered again
+/// at each use; that is only sound for nodes without effects, so effectful
+/// nodes with more than one use are rejected until a duplication strategy
+/// exists.
+const Lowerer = struct {
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    reads: stores.RO,
+    rw: stores.RW,
+    info: *const myc.ProgInfo,
+    ixs: std.ArrayListUnmanaged(bc.IX) = .empty,
+    types: std.ArrayListUnmanaged(myc.AnyType) = .empty,
+    /// computed and uses memoize usesInput across the node graph.
+    computed: []bool = &.{},
+    uses: []bool = &.{},
+    /// known records gate values already decided by an enclosing branch on
+    /// the current emission path, so nested conditions on the same gate fold
+    /// to their live arm. Entries are pushed around arm lowering.
+    known: std.ArrayListUnmanaged(Known) = .empty,
+
+    const Known = struct {
+        gate: usize,
+        value: bool,
+    };
+
+    const Lowered = struct {
+        ixs: []const bc.IX,
+        types: []const myc.AnyType,
+    };
+
+    fn run(self: *Lowerer) !Lowered {
+        const nodes = self.info.input.nodes;
+        if (nodes.len == 0) return error.NotImplemented;
+        errdefer self.ixs.deinit(self.alloc);
+        errdefer self.types.deinit(self.alloc);
+        defer self.known.deinit(self.alloc);
+
+        self.computed = try self.alloc.alloc(bool, nodes.len);
+        defer self.alloc.free(self.computed);
+        self.uses = try self.alloc.alloc(bool, nodes.len);
+        defer self.alloc.free(self.uses);
+        @memset(self.computed, false);
+        @memset(self.uses, false);
+
+        try self.node(nodes.len - 1);
+        const ixs = try self.ixs.toOwnedSlice(self.alloc);
+        errdefer self.alloc.free(ixs);
+        const types: []const myc.AnyType = if (self.types.items.len == 0)
+            &.{}
+        else
+            try self.types.toOwnedSlice(self.alloc);
+        return .{ .ixs = ixs, .types = types };
+    }
+
+    /// internType adds dt to the compiled function's type table and returns
+    /// its index. The descriptor closure is synced into the translator's
+    /// store, so the running VM can resolve it.
+    fn internType(self: *Lowerer, dt: myc.DynType) !u32 {
+        const at = myc.AnyType.initDyn(self.io, self.rw.wo(), dt) catch return error.NotImplemented;
+        for (self.types.items, 0..) |x, i| {
+            if (x == at) return @intCast(i);
+        }
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, at) catch return error.NotImplemented;
+        defer mt.deinit();
+        mt.sync(self.io, self.alloc, self.reads, self.rw.wo()) catch return error.NotImplemented;
+        const idx: u32 = @intCast(self.types.items.len);
+        try self.types.append(self.alloc, at);
+        return idx;
+    }
+
+    /// internAny resolves an AnyType and interns its DynType, keeping the
+    /// resolver alive while internType posts the descriptors.
+    fn internAny(self: *Lowerer, at: myc.AnyType) !u32 {
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, at) catch return error.NotImplemented;
+        defer mt.deinit();
+        return self.internType(mt.x);
+    }
+
+    /// usesInput reports whether the node at `abs` reads the procedure input.
+    /// The input sits at the bottom of the stack, so the operand that reads
+    /// it must be evaluated before any other operand is pushed.
+    fn usesInput(self: *Lowerer, abs: usize) bool {
+        if (self.computed[abs]) return self.uses[abs];
+        const result = switch (self.info.input.nodes[abs]) {
+            .i0 => |ix| ix.class == .SPECIAL and ix.payload.special == .INPUT,
+            .i1 => |ix| self.usesInput(rel(abs, ix.arg0)),
+            .i2 => |ix| self.usesInput(rel(abs, ix.arg0)) or self.usesInput(rel(abs, ix.arg1)),
+            .i3 => |ix| self.usesInput(rel(abs, ix.arg0)) or self.usesInput(rel(abs, ix.arg1)) or self.usesInput(rel(abs, ix.arg2)),
+        };
+        self.uses[abs] = result;
+        self.computed[abs] = true;
+        return result;
+    }
+
+    fn emit(self: *Lowerer, ix: bc.IX) !void {
+        try self.ixs.append(self.alloc, ix);
+    }
+
+    /// canon resolves alias nodes (IDENTITY and CRAFT) to the node whose
+    /// value they pass through, so gates can be compared by identity.
+    fn canon(self: *Lowerer, abs: usize) usize {
+        switch (self.info.input.nodes[abs]) {
+            .i1 => |ix| if (ix.op == .IDENTITY) return self.canon(rel(abs, ix.arg0)),
+            .i2 => |ix| if (ix.op == .CRAFT) return self.canon(rel(abs, ix.arg1)),
+            else => {},
+        }
+        return abs;
+    }
+
+    fn knownGet(self: *Lowerer, gate: usize) ?bool {
+        var i = self.known.items.len;
+        while (i > 0) {
+            i -= 1;
+            const k = self.known.items[i];
+            if (k.gate == gate) return k.value;
+        }
+        return null;
+    }
+
+    fn knownPush(self: *Lowerer, gate: usize, value: bool) !void {
+        try self.known.append(self.alloc, .{ .gate = gate, .value = value });
+    }
+
+    fn knownPop(self: *Lowerer) void {
+        self.known.items.len -= 1;
+    }
+
+    /// emitBranchEq emits a branch_eq with a placeholder delta; patch it once
+    /// the target block's index is known.
+    fn emitBranchEq(self: *Lowerer) !usize {
+        const idx = self.ixs.items.len;
+        try self.emit(.{ .opcode = .branch_eq, .data = 0 });
+        return idx;
+    }
+
+    fn emitJump(self: *Lowerer) !usize {
+        const idx = self.ixs.items.len;
+        try self.emit(.{ .opcode = .jump, .data = 0 });
+        return idx;
+    }
+
+    /// patch makes the branch/jump at `idx` transfer control to `target`.
+    /// A delta replaces the +1 increment, so it is target - idx.
+    fn patch(self: *Lowerer, idx: usize, target: usize) void {
+        const delta: i32 = @intCast(@as(isize, @intCast(target)) - @as(isize, @intCast(idx)));
+        self.ixs.items[idx].data = @as(u32, @bitCast(delta));
+    }
+
+    /// condInfo describes a node that is a COND/COND_NOT, possibly through
+    /// aliases: the gate, the polarity (true for COND) the arm is defined
+    /// under, and the arm's value node.
+    const CondInfo = struct {
+        gate: usize,
+        expected: bool,
+        arm: usize,
+    };
+
+    fn condInfo(self: *Lowerer, abs: usize) ?CondInfo {
+        switch (self.info.input.nodes[abs]) {
+            .i2 => |ix| switch (ix.op) {
+                .COND => return .{ .gate = self.canon(rel(abs, ix.arg0)), .expected = true, .arm = rel(abs, ix.arg1) },
+                .COND_NOT => return .{ .gate = self.canon(rel(abs, ix.arg0)), .expected = false, .arm = rel(abs, ix.arg1) },
+                .CRAFT => return self.condInfo(rel(abs, ix.arg1)),
+                else => {},
+            },
+            .i1 => |ix| switch (ix.op) {
+                .IDENTITY => return self.condInfo(rel(abs, ix.arg0)),
+                else => {},
+            },
+            else => {},
+        }
+        return null;
+    }
+
+    /// isSelf reports whether a node evaluates to the running function, so an
+    /// APPLY of it is a self call (the handle is already compiled).
+    fn isSelf(self: *Lowerer, abs: usize) bool {
+        switch (self.info.input.nodes[abs]) {
+            .i0 => |ix| return ix.class == .SPECIAL and ix.payload.special == .SELF,
+            .i1 => |ix| if (ix.op == .IDENTITY) return self.isSelf(rel(abs, ix.arg0)),
+            .i2 => |ix| if (ix.op == .CRAFT) return self.isSelf(rel(abs, ix.arg1)),
+            else => {},
+        }
+        return false;
+    }
+
+    /// node lowers `abs`, leaving its value on top of the VM stack.
+    fn node(self: *Lowerer, abs: usize) anyerror!void {
+        const ninfo = self.info.nodes[abs];
+        if (ninfo.loop != null) return error.NotImplemented;
+        if (ninfo.out_degree > 1 and ninfo.effects.len != 0) return error.NotImplemented;
+        switch (self.info.input.nodes[abs]) {
+            .i0 => |ix| try self.lowerI0(abs, ix),
+            .i1 => |ix| try self.lowerI1(abs, ninfo, ix),
+            .i2 => |ix| try self.lowerI2(abs, ninfo, ix),
+            .i3 => |ix| try self.lowerI3(abs, ninfo, ix),
+        }
+    }
+
+    fn rel(abs: usize, arg: anytype) usize {
+        return abs - 1 - arg;
+    }
+
+    fn imm(x: u32) bc.IX {
+        return .{ .opcode = .imm32, .data = x };
+    }
+
+    fn constIndex(self: *Lowerer, abs: usize) ?u32 {
+        return myc.constIndex(self.io, self.rw, self.info.input.data, self.info.input.nodes, abs);
+    }
+
+    fn sizeOfType(self: *Lowerer, ty: myc.DynType) !myc.Size {
+        return ty.sizeOf(self.io, self.alloc, self.reads) catch return error.NotImplemented;
+    }
+
+    fn sizeOfAny(self: *Lowerer, at: myc.AnyType) !myc.Size {
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, at) catch return error.NotImplemented;
+        defer mt.deinit();
+        return mt.x.sizeOf(self.io, self.alloc, self.reads) catch return error.NotImplemented;
+    }
+
+    fn lowerI0(self: *Lowerer, abs: usize, ix: myc.I0) !void {
+        _ = abs;
+        switch (ix.class) {
+            .SPECIAL => switch (ix.payload.special) {
+                .ZERO => try self.emit(imm(0)),
+                .ONE => try self.emit(imm(1)),
+                // The frame's input lives in vm.inputs: Func.run moved it off
+                // the stack at entry, so each use pushes a copy.
+                .INPUT => try self.emit(.{ .opcode = .copy_input, .data = 0 }),
+                // DATA pushes the program's data-section value.
+                .DATA => try self.emit(.{ .opcode = .data, .data = 0 }),
+                else => return error.NotImplemented,
+            },
+            .BITARRAY_LITERAL => try self.emit(imm(myc.bitArrayData(ix.payload.bitarray))),
+            .SIZE_LITERAL => try self.emit(imm(ix.payload.size_literal)),
+            else => return error.NotImplemented,
+        }
+    }
+
+    fn lowerI1(self: *Lowerer, abs: usize, ninfo: myc.NodeInfo, ix: myc.I1) !void {
+        switch (ix.op) {
+            // IDENTITY is a pure alias: same type, same representation.
+            .IDENTITY => try self.node(rel(abs, ix.arg0)),
+            // UNCRAFT is bit-preserving but retypes the value, so its runtime
+            // representation may need normalizing.
+            .UNCRAFT => try self.lowerRetype(rel(abs, ix.arg0), self.info.nodes[abs].type_),
+            // POST(x: T) => Ref[T]: x's static type T keys the store blob.
+            .POST => {
+                const x_abs = rel(abs, ix.arg0);
+                const typeidx = try self.internType(self.info.nodes[x_abs].type_);
+                try self.node(x_abs);
+                try self.emit(.{ .opcode = .post, .data = @bitCast(bc.IX.Post{ .typeidx = typeidx }) });
+            },
+            .LOAD => {
+                try self.node(rel(abs, ix.arg0));
+                try self.lowerLoad(ninfo);
+            },
+            // POST_RUN(x: Array[T, n]) => Ref[Run[T]].
+            .POST_RUN => {
+                const x_abs = rel(abs, ix.arg0);
+                const typeidx = try self.internType(self.info.nodes[x_abs].type_);
+                try self.node(x_abs);
+                try self.emit(.{ .opcode = .post_run, .data = @bitCast(bc.IX.PostRun{ .typeidx = typeidx }) });
+            },
+            // WHICH(x: Sum) => B32: the active tag.
+            .WHICH => {
+                const x_abs = rel(abs, ix.arg0);
+                const fields = switch (self.info.nodes[x_abs].type_) {
+                    .sum => |fs| fs,
+                    else => return error.NotImplemented,
+                };
+                var max_bits: myc.Size = 0;
+                for (fields) |f| max_bits = @max(max_bits, try self.sizeOfAny(f));
+                try self.node(x_abs);
+                try self.emit(.{ .opcode = .which, .data = @bitCast(bc.IX.Which{
+                    .max_bits = std.math.cast(u24, max_bits) orelse return error.NotImplemented,
+                    .tag_bits = tagBits(fields.len),
+                }) });
+            },
+            // LIST_CONCAT concatenates n list cells into one list.
+            .LIST_CONCAT => {
+                const ls_abs = rel(abs, ix.arg0);
+                const ls_ty = self.info.nodes[ls_abs].type_;
+                const arr = switch (ls_ty) {
+                    .array => |a| a,
+                    else => return error.NotImplemented,
+                };
+                try self.node(ls_abs);
+                try self.emit(.{ .opcode = .list_concat, .data = @bitCast(bc.IX.ListConcat{
+                    .elem_bits = try self.listElemBitsAny(arr.elem),
+                    .n = std.math.cast(u24, arr.len) orelse return error.NotImplemented,
+                }) });
+            },
+            else => return error.NotImplemented,
+        }
+    }
+
+    fn lowerI2(self: *Lowerer, abs: usize, ninfo: myc.NodeInfo, ix: myc.I2) !void {
+        _ = ninfo;
+        switch (ix.op) {
+            // CRAFT is bit-preserving but retypes the value; normalize the
+            // representation when the target pool differs.
+            .CRAFT => try self.lowerRetype(rel(abs, ix.arg1), self.info.nodes[abs].type_),
+            .CONCAT => try self.lowerConcat(abs, ix),
+            .EQ => try self.lowerEq(abs, ix),
+            .MUX => try self.lowerMux(abs, ix),
+            .SLOT => try self.lowerSlot(rel(abs, ix.arg0), rel(abs, ix.arg1)),
+            .FIELD => try self.lowerField(rel(abs, ix.arg0), rel(abs, ix.arg1)),
+            .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => {
+                // (static T, value) => Ref[T]: arg0 names T, arg1 is the cell
+                // or box to check and unwrap. The value operand runs first.
+                const typeidx = try self.internType(self.info.nodes[rel(abs, ix.arg0)].type_);
+                try self.node(rel(abs, ix.arg1));
+                const opcode: bc.OpCode = if (ix.op == .ANYVALUE_UNWRAP) .anyvalue_unwrap else .anytype_unwrap;
+                try self.emit(.{ .opcode = opcode, .data = @bitCast(bc.IX.TypeIdx{ .typeidx = typeidx }) });
+            },
+            .LIST_SLOT => try self.lowerListSlot(rel(abs, ix.arg0), rel(abs, ix.arg1)),
+            .LIST_APPEND => try self.lowerListAppend(rel(abs, ix.arg0), rel(abs, ix.arg1)),
+            .APPLY => {
+                // (input, proc -- result): lower the input first so it sits
+                // beneath the proc handle, which apply pops. The input may
+                // only be read by the operand evaluated first.
+                const arg1 = rel(abs, ix.arg1);
+                const arg0 = rel(abs, ix.arg0);
+                // A self-apply runs the running function: its handle is the
+                // frame's own, already compiled, so no mkproc is needed.
+                if (self.isSelf(arg0)) {
+                    try self.node(arg1);
+                    try self.emit(.{ .opcode = .self, .data = 0 });
+                    try self.emit(.{ .opcode = .apply, .data = 0 });
+                    return;
+                }
+                // The proc operand is a Proc value; mkproc compiles it under
+                // its declared in/out, leaving the apply-able handle.
+                const pt = switch (self.info.nodes[arg0].type_) {
+                    .proc => |p| p,
+                    else => return error.NotImplemented,
+                };
+                const in_idx = try self.internAny(pt.in);
+                const out_idx = try self.internAny(pt.out);
+                try self.node(arg1);
+                try self.node(arg0);
+                try self.emit(.{ .opcode = .mkproc, .data = @bitCast(bc.IX.MkProc{ .in_typeidx = in_idx, .out_typeidx = out_idx }) });
+                try self.emit(.{ .opcode = .apply, .data = 0 });
+            },
+            // ASK(port: Port[In, Out], x: In) => Out: lower the port first so
+            // it is consumed beneath the request; ask moves the port token to
+            // io_state and suspends, serveIOTyped replaces the request with
+            // the response. The request/response widths are static, so they
+            // ride in the IX.
+            .ASK => {
+                const port_ty = switch (self.info.nodes[rel(abs, ix.arg0)].type_) {
+                    .port => |p| p,
+                    else => return error.NotImplemented,
+                };
+                const motor_bits = try self.sizeOfAny(port_ty.motor);
+                const sensor_bits = try self.sizeOfAny(port_ty.sensor);
+                try self.node(rel(abs, ix.arg0));
+                try self.node(rel(abs, ix.arg1));
+                try self.emit(.{ .opcode = .ask, .data = @bitCast(bc.IX.Ask{
+                    .motor_bits = motor_bits,
+                    .sensor_bits = sensor_bits,
+                }) });
+            },
+            // COND/COND_NOT are erased to their arm: an enclosing UNITE
+            // branch decides which arm is live, and the branch placement
+            // keeps effects out of dead arms.
+            .COND, .COND_NOT => try self.lowerCond(abs, ix),
+            // UNITE is the checker's name for a join: erase it into a branch
+            // on its gate.
+            .UNITE => try self.lowerUnite(abs, ix),
+            else => return error.NotImplemented,
+        }
+    }
+
+    fn lowerI3(self: *Lowerer, abs: usize, ninfo: myc.NodeInfo, ix: myc.I3) !void {
+        _ = ninfo;
+        switch (ix.op) {
+            .SECTION => try self.lowerSection(abs, ix),
+            .MAKE_SUM => try self.lowerMakeSum(abs, ix),
+            .SET_SLOT => try self.lowerSetSlot(abs, ix),
+            .SET_FIELD => try self.lowerSetField(abs, ix),
+            .MAKE_ANYVALUE => {
+                // (refV, refT, t2 -- AnyValue): t2 is on top.
+                try self.node(rel(abs, ix.arg0));
+                try self.node(rel(abs, ix.arg1));
+                try self.node(rel(abs, ix.arg2));
+                try self.emit(.{ .opcode = .make_anyvalue, .data = 0 });
+            },
+            else => return error.NotImplemented,
+        }
+    }
+
+    /// lowerRetype evaluates x, which is bit-identical to a value of `target`
+    /// (CRAFT and UNCRAFT are bit-preserving), and copies its bits into the
+    /// pool `target`'s representation names when the producer's pool differs.
+    /// Every consumer derives an operand's pool from its static type, so
+    /// retyped values must be normalized to keep that invariant.
+    fn lowerRetype(self: *Lowerer, x_abs: usize, target: myc.DynType) !void {
+        const src_ty = self.info.nodes[x_abs].type_;
+        const src_bits = try self.sizeOfType(src_ty);
+        const dst_bits = try self.sizeOfType(target);
+        if (src_bits != dst_bits) return error.NotImplemented;
+        const src_code = bc.codeFor(src_ty, src_bits);
+        const dst_code = bc.codeFor(target, dst_bits);
+        try self.node(x_abs);
+        if (src_code == dst_code) return;
+        // A canonical {ref, len} cell interns into a LIST entry. The reverse
+        // (reading a list entry as its canonical cell) needs a store flush
+        // and is not lowered yet.
+        if (dst_code == .LIST) {
+            try self.emit(.{ .opcode = .list_init, .data = @bitCast(bc.IX.ListInit{
+                .elem_bits = try self.listElemBits(target),
+            }) });
+            return;
+        }
+        if (src_code == .LIST) {
+            const typeidx = try self.internType(src_ty);
+            try self.emit(.{ .opcode = .list_cell, .data = @bitCast(bc.IX.ListType{ .typeidx = typeidx }) });
+            return;
+        }
+        // The codes only differ for values wider than a word: a full-width
+        // pick copies the value's bits into the target pool.
+        if (src_bits <= 32) return error.NotImplemented;
+        if (src_bits % 8 == 0) {
+            const span = bc.IX.Span{
+                .beg = 0,
+                .end = std.math.cast(u24, src_bits / 8) orelse return error.NotImplemented,
+            };
+            try self.emit(.{ .opcode = .pick_bytes, .data = @bitCast(bc.IX.Pick{
+                .pool_code = src_code,
+                .result_code = dst_code,
+                .span = span,
+            }) });
+        } else {
+            const span = bc.IX.Span{
+                .beg = 0,
+                .end = std.math.cast(u24, src_bits) orelse return error.NotImplemented,
+            };
+            try self.emit(.{ .opcode = .pick_bits, .data = @bitCast(bc.IX.Pick{
+                .pool_code = src_code,
+                .result_code = dst_code,
+                .span = span,
+            }) });
+        }
+    }
+
+    /// codeOfAny resolves an AnyType and maps it to its pool code.
+    fn codeOfAny(self: *Lowerer, at: myc.AnyType, bits: myc.Size) !Pool.Code {
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, at) catch return error.NotImplemented;
+        defer mt.deinit();
+        return bc.codeFor(mt.x, bits);
+    }
+
+    /// lowerUnite erases a UNITE into a branch on its gate: each operand's
+    /// arm is lowered only in the branch where that operand is defined. The
+    /// analyzer guarantees the operands' conditions are complementary.
+    fn lowerUnite(self: *Lowerer, abs: usize, ix: myc.I2) !void {
+        const a_abs = rel(abs, ix.arg0);
+        const b_abs = rel(abs, ix.arg1);
+        const ai = self.condInfo(a_abs);
+        const bi = self.condInfo(b_abs);
+
+        var gate: usize = undefined;
+        var arm_one: usize = undefined; // the arm lowered when gate == 1
+        var arm_zero: usize = undefined; // the arm lowered when gate == 0
+        if (ai) |a| {
+            gate = a.gate;
+            if (a.expected) {
+                arm_one = a.arm;
+                arm_zero = if (bi) |b| blk: {
+                    if (b.gate != gate or b.expected) return error.NotImplemented;
+                    break :blk b.arm;
+                } else b_abs;
+            } else {
+                arm_zero = a.arm;
+                arm_one = if (bi) |b| blk: {
+                    if (b.gate != gate or !b.expected) return error.NotImplemented;
+                    break :blk b.arm;
+                } else b_abs;
+            }
+        } else if (bi) |b| {
+            gate = b.gate;
+            if (b.expected) {
+                arm_one = b.arm;
+                arm_zero = a_abs;
+            } else {
+                arm_zero = b.arm;
+                arm_one = a_abs;
+            }
+        } else {
+            return error.NotImplemented;
+        }
+
+        if (self.knownGet(gate)) |bit| {
+            try self.node(if (bit) arm_one else arm_zero);
+            return;
+        }
+
+        // branch_eq pops the constant and the gate; take it when gate == 1.
+        try self.node(gate);
+        try self.emit(imm(1));
+        const br = try self.emitBranchEq();
+        {
+            try self.knownPush(gate, false);
+            defer self.knownPop();
+            try self.node(arm_zero);
+        }
+        const j = try self.emitJump();
+        self.patch(br, self.ixs.items.len);
+        {
+            try self.knownPush(gate, true);
+            defer self.knownPop();
+            try self.node(arm_one);
+        }
+        self.patch(j, self.ixs.items.len);
+    }
+
+    /// lowerCond erases a conditional value to its arm. The gate is only
+    /// evaluated where a UNITE branches on it, and the branch placement
+    /// decides which arm is live, so the condition itself has no lowering.
+    fn lowerCond(self: *Lowerer, abs: usize, ix: myc.I2) !void {
+        try self.node(rel(abs, ix.arg1));
+    }
+
+    /// lowerEq lowers EQ(a, b): compares two values and pushes a Bit.
+    fn lowerEq(self: *Lowerer, abs: usize, ix: myc.I2) !void {
+        const a_abs = rel(abs, ix.arg0);
+        const b_abs = rel(abs, ix.arg1);
+        const ty = self.info.nodes[a_abs].type_;
+        const bits = try self.sizeOfType(ty);
+        try self.node(a_abs);
+        try self.node(b_abs);
+        try self.emit(.{ .opcode = .eq, .data = @bitCast(bc.IX.Eq{
+            .pool_code = bc.codeFor(ty, bits),
+            .bits = bits,
+        }) });
+    }
+
+    /// lowerMux lowers MUX(table, sel) to a dynamic element pick: the table is
+    /// an Array[T, n] and the selector a runtime index in [0, n).
+    fn lowerMux(self: *Lowerer, abs: usize, ix: myc.I2) !void {
+        const table_abs = rel(abs, ix.arg0);
+        const sel_abs = rel(abs, ix.arg1);
+        const table_ty = self.info.nodes[table_abs].type_;
+        const arr = switch (table_ty) {
+            .array => |a| a,
+            else => return error.NotImplemented,
+        };
+        // The table is pushed first and the selector on top.
+        const table_bits = try self.sizeOfType(table_ty);
+        const elem_bits = try self.sizeOfAny(arr.elem);
+        try self.node(table_abs);
+        try self.node(sel_abs);
+        try self.emit(.{ .opcode = .array_slot, .data = @bitCast(bc.IX.ArraySlot{
+            .pool_code = bc.codeFor(table_ty, table_bits),
+            .result_code = try self.codeOfAny(arr.elem, elem_bits),
+            .elem_bits = std.math.cast(u24, elem_bits) orelse return error.NotImplemented,
+            .len = std.math.cast(u24, arr.len) orelse return error.NotImplemented,
+        }) });
+    }
+
+    /// lowerSetSlot lowers SET_SLOT(array, idx, x): a runtime index with a
+    /// copy-replace.
+    fn lowerSetSlot(self: *Lowerer, abs: usize, ix: myc.I3) !void {
+        const arr_abs = rel(abs, ix.arg0);
+        const idx_abs = rel(abs, ix.arg1);
+        const x_abs = rel(abs, ix.arg2);
+        const arr_ty = self.info.nodes[arr_abs].type_;
+        const arr = switch (arr_ty) {
+            .array => |a| a,
+            else => return error.NotImplemented,
+        };
+        // arr, idx, x are pushed in that order.
+        const arr_bits = try self.sizeOfType(arr_ty);
+        const elem_bits = try self.sizeOfAny(arr.elem);
+        try self.node(arr_abs);
+        try self.node(idx_abs);
+        try self.node(x_abs);
+        try self.emit(.{ .opcode = .set_slot, .data = @bitCast(bc.IX.SetSlot{
+            .pool_code = bc.codeFor(arr_ty, arr_bits),
+            .value_code = try self.codeOfAny(arr.elem, elem_bits),
+            .elem_bits = std.math.cast(u24, elem_bits) orelse return error.NotImplemented,
+            .len = std.math.cast(u24, arr.len) orelse return error.NotImplemented,
+        }) });
+    }
+
+    /// lowerSetField lowers SET_FIELD(product, idx, x) for a compile-time
+    /// constant index. A dynamic field index needs per-field widths and is
+    /// not lowered yet.
+    fn lowerSetField(self: *Lowerer, abs: usize, ix: myc.I3) !void {
+        const p_abs = rel(abs, ix.arg0);
+        const idx_abs = rel(abs, ix.arg1);
+        const x_abs = rel(abs, ix.arg2);
+        const prod_ty = self.info.nodes[p_abs].type_;
+        const fields = switch (prod_ty) {
+            .product => |f| f,
+            else => return error.NotImplemented,
+        };
+        const raw_idx = self.constIndex(idx_abs) orelse return error.NotImplemented;
+        const idx: usize = @intCast(raw_idx);
+        if (idx >= fields.len) return error.NotImplemented;
+        var off: u64 = 0;
+        for (fields[0..idx]) |f| off += try self.sizeOfAny(f);
+        const bits = try self.sizeOfAny(fields[idx]);
+        const prod_bits = try self.sizeOfType(prod_ty);
+        try self.node(p_abs);
+        try self.node(x_abs);
+        try self.emit(.{ .opcode = .set_field, .data = @bitCast(bc.IX.SetField{
+            .pool_code = bc.codeFor(prod_ty, prod_bits),
+            .value_code = try self.codeOfAny(fields[idx], bits),
+            .off = std.math.cast(u24, off) orelse return error.NotImplemented,
+            .bits = std.math.cast(u24, bits) orelse return error.NotImplemented,
+        }) });
+    }
+
+    /// lowerConcat lowers CONCAT(a, b): a's bits stay in the low bits of the
+    /// result and b's are concatenated above them. a is deeper on the stack.
+    fn lowerConcat(self: *Lowerer, abs: usize, ix: myc.I2) !void {
+        const a_abs = rel(abs, ix.arg0);
+        const b_abs = rel(abs, ix.arg1);
+        const a_ty = self.info.nodes[a_abs].type_;
+        const b_ty = self.info.nodes[b_abs].type_;
+        const a_bits = try self.sizeOfType(a_ty);
+        const b_bits = try self.sizeOfType(b_ty);
+        try self.node(a_abs);
+        try self.node(b_abs);
+        try self.emit(.{ .opcode = .bitconcat, .data = @bitCast(bc.IX.BitConcat{
+            .left_code = bc.codeFor(a_ty, a_bits),
+            .left_bits = std.math.cast(u24, a_bits) orelse return error.NotImplemented,
+            .right_code = bc.codeFor(b_ty, b_bits),
+            .right_bits = std.math.cast(u24, b_bits) orelse return error.NotImplemented,
+        }) });
+    }
+
+    /// lowerMakeSum lowers MAKE_SUM(ty, idx, payload) with constant ty and
+    /// idx: the result is payload | tag << field_bits.
+    fn lowerMakeSum(self: *Lowerer, abs: usize, ix: myc.I3) !void {
+        const fields = switch (self.info.nodes[rel(abs, ix.arg0)].type_) {
+            .sum => |fs| fs,
+            else => return error.NotImplemented,
+        };
+        const tag = self.constIndex(rel(abs, ix.arg1)) orelse return error.NotImplemented;
+        if (tag >= fields.len) return error.NotImplemented;
+        var field_bits: myc.Size = 0;
+        for (fields) |f| field_bits = @max(field_bits, try self.sizeOfAny(f));
+        const payload_at = fields[@intCast(tag)];
+        const payload_bits = try self.sizeOfAny(payload_at);
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, payload_at) catch return error.NotImplemented;
+        defer mt.deinit();
+        var payload_code = bc.codeFor(mt.x, payload_bits);
+        try self.node(rel(abs, ix.arg2));
+        if (payload_code == .LIST) {
+            // mksum packs raw bytes, so flush the list to its canonical cell
+            // first; the cell needs the element descriptor for its store key.
+            const tidx = try self.internType(mt.x);
+            try self.emit(.{ .opcode = .list_cell, .data = @bitCast(bc.IX.ListType{ .typeidx = tidx }) });
+            payload_code = .MISC;
+        }
+        try self.emit(.{ .opcode = .mksum, .data = @bitCast(bc.IX.MkSum{
+            .tag_bitlen = tagBits(fields.len),
+            .field_bits = std.math.cast(u24, field_bits) orelse return error.NotImplemented,
+            .tag = std.math.cast(u24, tag) orelse return error.NotImplemented,
+            .value_code = payload_code,
+        }) });
+    }
+
+    fn lowerLoad(self: *Lowerer, ninfo: myc.NodeInfo) !void {
+        const bits = try self.sizeOfType(ninfo.type_);
+        var elem_bits: u24 = 0;
+        if (ninfo.type_ == .list) {
+            elem_bits = try self.listElemBits(ninfo.type_);
+        }
+        try self.emit(.{ .opcode = .load, .data = @bitCast(bc.IX.Load{
+            .pool_code = bc.codeFor(ninfo.type_, bits),
+            .bitlen = bits,
+            .elem_bits = elem_bits,
+        }) });
+    }
+
+    /// listElemBits resolves a List[T] DynType to T's bit width.
+    fn listElemBits(self: *Lowerer, list: myc.DynType) !u24 {
+        const l = switch (list) {
+            .list => |x| x,
+            else => return error.NotImplemented,
+        };
+        return std.math.cast(u24, try self.sizeOfAny(l.elem)) orelse return error.NotImplemented;
+    }
+
+    /// listElemBitsAny resolves a List[T] AnyType to T's bit width.
+    fn listElemBitsAny(self: *Lowerer, at: myc.AnyType) !u24 {
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, at) catch return error.NotImplemented;
+        defer mt.deinit();
+        return self.listElemBits(mt.x);
+    }
+
+    /// lowerListSlot lowers LIST_SLOT(list, idx) for a runtime index.
+    fn lowerListSlot(self: *Lowerer, l_abs: usize, idx_abs: usize) !void {
+        const l_ty = self.info.nodes[l_abs].type_;
+        const l = switch (l_ty) {
+            .list => |x| x,
+            else => return error.NotImplemented,
+        };
+        var et = myc.ManagedType.init(self.io, self.alloc, self.reads, l.elem) catch return error.NotImplemented;
+        defer et.deinit();
+        const result_code = bc.codeFor(et.x, try self.sizeOfType(et.x));
+        var inner_bits: u24 = 0;
+        if (result_code == .LIST) {
+            inner_bits = try self.listElemBits(et.x);
+        }
+        try self.node(l_abs);
+        try self.node(idx_abs);
+        try self.emit(.{ .opcode = .list_slot, .data = @bitCast(bc.IX.ListSlot{
+            .result_code = result_code,
+            .inner_bits = inner_bits,
+        }) });
+    }
+
+    /// lowerListAppend lowers LIST_APPEND(list, x). A nested list element is
+    /// appended as its canonical {ref, len} cell: the handler flushes the
+    /// entry under the inner element's Run key, so this names the appended
+    /// List[E] type for it.
+    fn lowerListAppend(self: *Lowerer, l_abs: usize, x_abs: usize) !void {
+        const l_ty = self.info.nodes[l_abs].type_;
+        const l = switch (l_ty) {
+            .list => |x| x,
+            else => return error.NotImplemented,
+        };
+        var et = myc.ManagedType.init(self.io, self.alloc, self.reads, l.elem) catch return error.NotImplemented;
+        defer et.deinit();
+        const value_code = bc.codeFor(et.x, try self.sizeOfType(et.x));
+        var typeidx: u32 = 0;
+        if (value_code == .LIST) typeidx = try self.internAny(l.elem);
+        try self.node(l_abs);
+        try self.node(x_abs);
+        try self.emit(.{ .opcode = .list_append, .data = @bitCast(bc.IX.ListAppend{
+            .value_code = value_code,
+            .typeidx = typeidx,
+        }) });
+    }
+
+    /// lowerSlot lowers SLOT(array, idx) for a compile-time constant index.
+    fn lowerSlot(self: *Lowerer, arr_abs: usize, idx_abs: usize) !void {
+        const arr_ty = self.info.nodes[arr_abs].type_;
+        const arr = switch (arr_ty) {
+            .array => |a| a,
+            else => return error.NotImplemented,
+        };
+        var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, arr.elem) catch return error.NotImplemented;
+        defer mt.deinit();
+        const elem_bits = mt.x.sizeOf(self.io, self.alloc, self.reads) catch return error.NotImplemented;
+        const result_code = bc.codeFor(mt.x, elem_bits);
+        var list_bits: u24 = 0;
+        if (result_code == .LIST) list_bits = try self.listElemBits(mt.x);
+        const container_code = bc.codeFor(arr_ty, try self.sizeOfType(arr_ty));
+
+        if (self.constIndex(idx_abs)) |idx| {
+            try self.node(arr_abs);
+            try self.emitPickRaw(container_code, result_code, list_bits, elem_bits, @as(u64, idx) * elem_bits);
+            return;
+        }
+        // A runtime index uses the dynamic element pick; a list result there
+        // would need its nested element width in the payload too.
+        if (result_code == .LIST) return error.NotImplemented;
+        try self.node(arr_abs);
+        try self.node(idx_abs);
+        try self.emit(.{ .opcode = .array_slot, .data = @bitCast(bc.IX.ArraySlot{
+            .pool_code = container_code,
+            .result_code = result_code,
+            .elem_bits = std.math.cast(u24, elem_bits) orelse return error.NotImplemented,
+            .len = std.math.cast(u24, arr.len) orelse return error.NotImplemented,
+        }) });
+    }
+
+    /// lowerField lowers FIELD(product, idx) or FIELD(sum, idx) for a
+    /// compile-time constant index.
+    fn lowerField(self: *Lowerer, prod_abs: usize, idx_abs: usize) !void {
+        const prod_ty = self.info.nodes[prod_abs].type_;
+        const raw_idx = self.constIndex(idx_abs) orelse return error.NotImplemented;
+        switch (prod_ty) {
+            .product => |fields| {
+                const idx: usize = @intCast(raw_idx);
+                if (idx >= fields.len) return error.NotImplemented;
+                var off: u64 = 0;
+                for (fields[0..idx]) |f| off += try self.sizeOfAny(f);
+                var mt = myc.ManagedType.init(self.io, self.alloc, self.reads, fields[idx]) catch return error.NotImplemented;
+                defer mt.deinit();
+                const bits = mt.x.sizeOf(self.io, self.alloc, self.reads) catch return error.NotImplemented;
+                try self.node(prod_abs);
+                try self.emitPick(prod_ty, mt.x, bits, off);
+            },
+            .sum => |fields| {
+                const tag: u24 = std.math.cast(u24, raw_idx) orelse return error.NotImplemented;
+                if (tag >= fields.len) return error.NotImplemented;
+                const typeidx = try self.internType(prod_ty);
+                try self.node(prod_abs);
+                try self.emit(.{ .opcode = .field_sum, .data = @bitCast(bc.IX.FieldSum{
+                    .typeidx = typeidx,
+                    .tag = tag,
+                    .tag_bits = tagBits(fields.len),
+                }) });
+            },
+            else => return error.NotImplemented,
+        }
+    }
+
+    /// lowerSection lowers SECTION(array, beg, end) with constant bounds.
+    fn lowerSection(self: *Lowerer, abs: usize, ix: myc.I3) !void {
+        const arr_abs = rel(abs, ix.arg0);
+        const arr_ty = self.info.nodes[arr_abs].type_;
+        const elem_at = switch (arr_ty) {
+            .array => |a| a.elem,
+            else => return error.NotImplemented,
+        };
+        const beg = self.constIndex(rel(abs, ix.arg1)) orelse return error.NotImplemented;
+        const end = self.constIndex(rel(abs, ix.arg2)) orelse return error.NotImplemented;
+        if (end < beg) return error.NotImplemented;
+        const elem_bits = try self.sizeOfAny(elem_at);
+        const result = myc.DynType{ .array = .{ .elem = elem_at, .len = end - beg } };
+        try self.node(arr_abs);
+        try self.emitPick(arr_ty, result, (end - beg) * elem_bits, @as(u64, beg) * elem_bits);
+    }
+
+    /// emitPick emits the cheapest pick selecting `bits` bits starting at bit
+    /// `beg` of a value of type `container`.
+    fn emitPick(self: *Lowerer, container: myc.DynType, result: myc.DynType, bits: myc.Size, beg: u64) !void {
+        const container_code = bc.codeFor(container, try self.sizeOfType(container));
+        const result_code = bc.codeFor(result, try self.sizeOfType(result));
+        var list_bits: u24 = 0;
+        if (result_code == .LIST) list_bits = try self.listElemBits(result);
+        try self.emitPickRaw(container_code, result_code, list_bits, bits, beg);
+    }
+
+    /// emitPickRaw emits the cheapest pick of `bits` bits at bit `beg`. A
+    /// LIST result is picked out as the canonical cell bytes and then
+    /// interned with list_init.
+    fn emitPickRaw(self: *Lowerer, container_code: Pool.Code, result_code: Pool.Code, list_bits: u24, bits: myc.Size, beg: u64) !void {
+        const pick_code: Pool.Code = if (result_code == .LIST) .MISC else result_code;
+        const end = beg + bits;
+        if (beg % 8 == 0 and end % 8 == 0) {
+            const span = bc.IX.Span{
+                .beg = std.math.cast(u24, beg / 8) orelse return error.NotImplemented,
+                .end = std.math.cast(u24, end / 8) orelse return error.NotImplemented,
+            };
+            try self.emit(.{ .opcode = .pick_bytes, .data = @bitCast(bc.IX.Pick{
+                .pool_code = container_code,
+                .result_code = pick_code,
+                .span = span,
+            }) });
+        } else {
+            const span = bc.IX.Span{
+                .beg = std.math.cast(u24, beg) orelse return error.NotImplemented,
+                .end = std.math.cast(u24, end) orelse return error.NotImplemented,
+            };
+            try self.emit(.{ .opcode = .pick_bits, .data = @bitCast(bc.IX.Pick{
+                .pool_code = container_code,
+                .result_code = pick_code,
+                .span = span,
+            }) });
+        }
+        if (result_code == .LIST) {
+            try self.emit(.{ .opcode = .list_init, .data = @bitCast(bc.IX.ListInit{ .elem_bits = list_bits }) });
+        }
+    }
+};
+
+/// tagBits returns the number of bits a Sum's tag needs to distinguish n
+/// cases, mirroring dyn.zig and the analyzer.
+fn tagBits(n: usize) u8 {
+    if (n <= 1) return 0;
+    var bits: u8 = 1;
+    while ((@as(usize, 1) << @intCast(bits)) < n) bits += 1;
+    return bits;
+}

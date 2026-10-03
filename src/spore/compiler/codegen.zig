@@ -10,6 +10,7 @@ pub const diag = @import("../diag.zig");
 pub const Diagnostics = diag.Diagnostics;
 pub const errors = @import("errors.zig");
 pub const sc = @import("scope.zig");
+const full_adder = @import("full_adder.zig");
 
 pub const Scope = sc.Scope;
 pub const FileScope = sc.FileScope;
@@ -555,6 +556,10 @@ pub const Gen = struct {
     /// `AnyValue` return is strict: a concrete result must be wrapped with
     /// `#anyValue`.
     implicit_anyvalue: bool = false,
+    /// erase_out erases the body's final result into an AnyValue cell, so the
+    /// compiled Lazy's output is AnyValue regardless of the body's type. The
+    /// body still compiles against its declared expected type.
+    erase_out: bool = false,
     /// consts holds the raw value bytes and types of the compile-time
     /// constants a body references (referenced Proc values, string literals,
     /// type descriptors). They are packed into the program's data product so a
@@ -1019,11 +1024,24 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
 /// needed, builds the constants product, walks the program through mvm's
 /// static analyzer, and flushes the program.
 fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, last: ?Code, had_error: bool, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+    var out = last;
+    // A body compiled with erase_out returns an AnyValue: box its concrete
+    // result before it becomes the program's final node.
+    if (gen.erase_out) {
+        if (out) |code| {
+            const ty = code.ty orelse return error.CannotInfer;
+            if (std.meta.activeTag(ty) != .any_value) {
+                const cell = try anyValueCell(io, wo, gen, code);
+                out = .{ .node = cell, .ty = .{ .any_value = .{} } };
+            }
+        }
+    }
+
     // The program's result is its final node. When the body's result is a
     // node emitted before the last one (e.g. a body that is just a captured
     // variable or a value bound after the result), re-emit it so it is the
     // final node.
-    if (last) |code| {
+    if (out) |code| {
         if (code.node != gen.pb.n - 1) {
             _ = try gen.pb.identity(code.node);
         }
@@ -1033,7 +1051,8 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 
     // Flush the program so it exists in the store under its content address;
     // the analyzer loads and caches it by that address, then validates it.
-    const anyprog = try gen.pb.flush(io, wo, data);
+    gen.pb.setData(data);
+    const anyprog = try gen.pb.flush(io, wo);
 
     // Static analysis: every compiled program is validated by mycelium's
     // checker through the compilation-wide analyzer cache (analyze + check +
@@ -1079,13 +1098,14 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 /// the service signature cannot name `T`). The returned Lazy's output
 /// descriptor is exactly `expected_at`, so it matches
 /// `unwrapAnyValue(myc.Lazy(MT))` for the caller's `MT`.
-pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, expected_at: myc.AnyType, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
+pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, expected_at: myc.AnyType, analyzer: *myc.Analyzer, erase: bool) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
     defer pb.deinit();
     var gen = Gen.init(alloc, pb, ab, values, builtins, file_scope, macros, zctx, asts, ro, analyzer);
     defer gen.deinit();
+    gen.erase_out = erase;
 
     var scope = Scope.init(alloc, null);
     defer scope.deinit();
@@ -1095,8 +1115,13 @@ pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: st
     var expected_arena = std.heap.ArenaAllocator.init(alloc);
     defer expected_arena.deinit();
     const expected: ?myc.DynType = try typeFromAnyType(expected_arena.allocator(), io, ro, expected_at);
-    // The script is a Lazy whose output is `expected_at`.
-    const ctx: myc.ProgCtx = .{ .lazy = .{ .out = expected_at } };
+    // The script is a Lazy whose output is `expected_at`, or AnyValue when
+    // the body's result is erased.
+    const out_at: myc.AnyType = if (erase)
+        try (myc.DynType{ .any_value = .{} }).toAnyType(io, wo)
+    else
+        expected_at;
+    const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
 
     const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body, expected, ctx, diag_beg, diag_end, true);
 
@@ -1104,7 +1129,7 @@ pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: st
     // would for the T whose marshaled descriptor is `expected_at`: derive the
     // Lazy descriptor, then post the program blob keyed by that descriptor's
     // cid (storeKey of a Lazy value), which is the key AnyValue.sync uses.
-    const at = try (myc.DynType{ .lazy = .{ .out = expected_at } }).toAnyType(io, wo);
+    const at = try (myc.DynType{ .lazy = .{ .out = out_at } }).toAnyType(io, wo);
     var prog = anyprog;
     const cid = try wo.post(io, at.ref.cid, std.mem.asBytes(&prog));
     return .{ .ref = .{ .cid = cid }, ._type = at };
@@ -1115,7 +1140,7 @@ pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: st
 /// and used as the expected output.
 pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
     const expected_at = try zmyc.deriveAnyType(scriptMarshaledType(T), io, wo);
-    return compileScriptProgramAt(ro, zctx, io, wo, alloc, diags, ab, body, diag_beg, diag_end, values, builtins, file_scope, macros, asts, expected_at, analyzer);
+    return compileScriptProgramAt(ro, zctx, io, wo, alloc, diags, ab, body, diag_beg, diag_end, values, builtins, file_scope, macros, asts, expected_at, analyzer, false);
 }
 
 /// scriptMarshaledType is the mycelium (marshaled) type a script result of Zig
@@ -1962,6 +1987,60 @@ pub fn anyValueCell(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!m
 pub fn eraseToAnyValue(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!myc.Builder.Node {
     const cell = try anyValueCell(io, wo, gen, code);
     return wrapCellAsUnit(io, wo, gen, cell, .{ .any_value = .{} });
+}
+
+/// wrapAnyValue builds a Proc[AnyValue, AnyValue] adapter around the Proc
+/// value `inner`: it unwraps the input cell as `in_at` (the cell's own
+/// descriptor, which may differ from the symbol's declared input when the
+/// program ignores its input), applies the inner program compiled under
+/// (in_at, out), and erases the result back into an AnyValue cell. `out` is
+/// the inner Proc's declared output. This is the valid
+/// Proc[myc.AnyValue, myc.AnyValue] doApply can run; no VM-side dynamic
+/// typing is involved, the runtime types are baked into the adapter.
+///
+/// Only the constant/exemplar helpers are used, so the AST-context fields of
+/// the Gen are never touched.
+pub fn wrapAnyValue(ro: stores.RO, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, inner: myc.AnyValue, in_at: myc.AnyType) anyerror!myc.AnyProg {
+    var mt = try myc.ManagedType.init(io, alloc, ro, inner._type);
+    defer mt.deinit();
+    const proc_ty = switch (mt.x) {
+        .proc => |p| p,
+        else => return error.NotAProc,
+    };
+    const out_at = proc_ty.out;
+
+    const pb = try alloc.create(myc.Builder);
+    defer alloc.destroy(pb);
+    pb.* = myc.Builder.init(alloc);
+    defer pb.deinit();
+    var gen = Gen.init(alloc, pb, undefined, undefined, undefined, undefined, undefined, undefined, undefined, ro, undefined);
+    defer gen.deinit();
+
+    // in = LOAD(ANYVALUE_UNWRAP(T_in, input)). The cell's descriptor is
+    // T_in, so the check cannot fail.
+    const input_node = try pb.input();
+    const in_exemplar = try gen.craftExemplar(io, wo, in_at);
+    const ref_in = try pb.anyValueUnwrap(in_exemplar, input_node);
+    const val_in = try pb.loadRef(ref_in);
+
+    // The inner Proc value as a data constant: its value bytes are the
+    // AnyProg, typed by Proc[T_in, out] so the analyzer accepts the apply.
+    var buf: [myc.ANY_PROG_BITS / 8]u8 = undefined;
+    const got = try ro.get(io, inner.ref.cid, &buf);
+    if (got != buf.len) return error.ShortRead;
+    const proc_at = try anyTypeFor(io, wo, .{ .proc = .{ .in = in_at, .out = out_at } });
+    const inner_node = try gen.addConst(&buf, proc_at);
+
+    // result = anyValue(APPLY(inner, in)).
+    const out_val = try pb.apply(inner_node, val_in);
+    const out_ty = try gen.loadDynType(io, wo, out_at);
+    _ = try anyValueCell(io, wo, &gen, .{ .node = out_val, .ty = out_ty });
+
+    // finalData only needs the zctx when there are no constants; the adapter
+    // always records at least the input exemplar.
+    const data = try gen.finalData(undefined, io, wo);
+    pb.setData(data);
+    return pb.flush(io, wo);
 }
 
 /// compileProductLiteral compiles a positional `{a, b}` literal against an
@@ -2895,8 +2974,9 @@ pub fn compileAdd(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // bit-equal to Accels.add32.prog, so this apply runs the native
     // wrapping add; the same blob is now in the store, so a VM without the
     // accelerator can still load and interpret the full-adder program.
-    const adder_prog = try vm.accelerators.buildFullAdder(io, wo);
-    std.debug.assert(adder_prog == (try vm.accelerators.Accels.add32()).prog);
+    // TODO(accelerators): buildFullAdder is a temporary spore-local copy of
+    // mvm.accelerators.buildFullAdder, which is not ported to the new VM yet.
+    const adder_prog = try full_adder.buildFullAdder(io, wo);
     const PT = myc.Proc(myc.Product(&.{ u32, u32 }), u32);
     const proc_ty = try zmyc.deriveAnyType(PT, io, wo);
     const proc_node = try gen.addConst(tightBytes(PT, &PT{ .prog = adder_prog }), proc_ty);
@@ -3257,7 +3337,8 @@ fn wrapUnitAt(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.Node, at: 
 /// compileAdd's lowering. Each operand is wrapped and CONCAT'd into the
 /// proc's Product[B32, B32] input.
 fn add32Node(gen: *Gen, io: std.Io, wo: stores.WO, a: myc.Builder.Node, b: myc.Builder.Node) anyerror!myc.Builder.Node {
-    const adder_prog = try vm.accelerators.buildFullAdder(io, wo);
+    // TODO(accelerators): spore-local copy; see compileAdd.
+    const adder_prog = try full_adder.buildFullAdder(io, wo);
     const PT = myc.Proc(myc.Product(&.{ u32, u32 }), u32);
     const proc_ty = try zmyc.deriveAnyType(PT, io, wo);
     const proc_node = try gen.addConst(tightBytes(PT, &PT{ .prog = adder_prog }), proc_ty);
@@ -3298,7 +3379,8 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, ou
     }
 
     const data = try ng.finalData(ng.zctx, io, wo);
-    const anyprog = try pb.flush(io, wo, data);
+    pb.setData(data);
+    const anyprog = try pb.flush(io, wo);
 
     const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
     var analysis_store = AnalysisStore{ .ro = ng.ro, .wo = ng.zctx.wo };
@@ -3678,7 +3760,8 @@ fn identityProcValue(io: std.Io, wo: stores.WO, gen: *Gen, at: myc.AnyType) anye
     _ = try pb.input();
     const P = myc.Product(&.{});
     const data = try zmyc.makeAnyValueCtx(gen.zctx, P, io, P{ .data = .{} });
-    const anyprog = try pb.flush(io, wo, data);
+    pb.setData(data);
+    const anyprog = try pb.flush(io, wo);
     return try makeProcValue(io, wo, at, at, anyprog, proc_input_flag);
 }
 

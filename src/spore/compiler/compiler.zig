@@ -846,7 +846,7 @@ pub const Compiler = struct {
         const prog_root = try astx.finishList(&self.builder, .Spore, prog.items);
         const root_spans = self.treeView().diagSpan(root);
 
-        const lazy_av = codegen.compileScriptProgramAt(ro, &zctx, io, wo, self.allocator, diags, &self.builder, prog_root, root_spans[0], root_spans[1], &values_index, &builtins, &scope, &macro_index, &ast_index, expected_at, &self.analyzer) catch |e| {
+        const lazy_av = codegen.compileScriptProgramAt(ro, &zctx, io, wo, self.allocator, diags, &self.builder, prog_root, root_spans[0], root_spans[1], &values_index, &builtins, &scope, &macro_index, &ast_index, expected_at, &self.analyzer, false) catch |e| {
             // A body whose statements all failed to compile (or which holds
             // neither exports usable as a struct value nor a final
             // expression) is the old "no trailing expression" failure.
@@ -1248,8 +1248,8 @@ pub const Compiler = struct {
                 // A body literal is a constant when it can be evaluated at
                 // compile time: compile it as a zero-input program against the
                 // resolved type (a Struct/TaggedUnion value's exports name its
-                // fields/cases) and run it now. This is what makes a top-level
-                // `(Version {.tag = ... .hash = ...})` a valid constant.
+                // fields/cases), with the result erased into an AnyValue, and
+                // run it now.
                 const expected_at = try anyTypeFor(io, wo, ty);
                 const span = self.treeView().diagSpan(v_node);
                 const lazy_av = try codegen.compileScriptProgramAt(
@@ -1270,8 +1270,11 @@ pub const Compiler = struct {
                     asts,
                     expected_at,
                     &self.analyzer,
+                    true,
                 );
-                return codegen.vm.doEvalAny(io, self.allocator, self.ro, wo, lazy_av);
+                const prog = try myc.load(myc.AnyProg, io, self.ro, lazy_av.ref.cast(myc.AnyProg));
+                const lazy = myc.Lazy(myc.AnyValue){ .prog = prog };
+                return codegen.vm.doEval(myc.AnyValue, io, self.allocator, self.ro, wo, lazy);
             },
             else => return error.UnsupportedConst,
         }

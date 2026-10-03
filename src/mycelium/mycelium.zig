@@ -81,6 +81,7 @@ pub const AnyValue = values.AnyValue;
 pub const Self = values.Self;
 pub const post = values.post;
 pub const load = values.load;
+pub const storeKey = values.storeKey;
 pub const isValue = values.isValue;
 pub const sync = values.sync_value;
 pub const fingerprint = values.fingerprint;
@@ -96,7 +97,6 @@ pub const Unit = values.Unit;
 pub const Opaque = values.Opaque;
 
 const isa = @import("isa.zig");
-pub const Builder = isa.Builder;
 pub const I = isa.I;
 pub const I0 = isa.I0;
 pub const I1 = isa.I1;
@@ -104,6 +104,8 @@ pub const I2 = isa.I2;
 pub const I3 = isa.I3;
 pub const bitArrayLen = isa.bitArrayLen;
 pub const bitArrayData = isa.bitArrayData;
+
+pub const Builder = @import("Builder.zig");
 
 /// Size is the bit width of a typed value, measured in bits (not bytes).
 /// It is a 32-bit unsigned integer: no mycelium value or composite is wider.

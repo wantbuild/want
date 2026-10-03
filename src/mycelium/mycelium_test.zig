@@ -103,6 +103,27 @@ test "fingerprint is defined on the AnyValue format" {
     try std.testing.expect(a.fingerprint() != d.fingerprint());
 }
 
+test "AnyValue.unwrap checks the descriptor and loads the value" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const io = std.testing.io;
+
+    const av = try mycelium.AnyValue.init(u32, io, mem.wo(), @as(u32, 0x5A5A));
+    try std.testing.expectEqual(@as(u32, 0x5A5A), try av.unwrap(u32, io, mem.ro()));
+
+    // A different descriptor is rejected rather than reinterpreted.
+    try std.testing.expectError(error.AnyValueUnwrapFail, av.unwrap(u64, io, mem.ro()));
+
+    // A Proc value made by the spore compiler records the In-only calling
+    // convention in type2.data; that flag is not part of the type.
+    const P = mycelium.Proc(u8, u8);
+    var proc = try mycelium.AnyValue.init(P, io, mem.wo(), P{ .prog = .{ .ref = .{ .cid = 0x1234 }, .len = 0, .has_data = false } });
+    proc._type.type2.data = 1;
+    const got = try proc.unwrap(P, io, mem.ro());
+    try std.testing.expectEqual(@as(u256, 0x1234), got.prog.ref.cid);
+}
+
 fn divCeil(x: u32, q: u32) u32 {
     var ret = x / q;
     if (x % q != 0) {
@@ -610,8 +631,8 @@ test "Analyzer caches program analyses by (program, input)" {
     defer b.deinit();
     _ = try b.input();
     _ = try b.identity(0);
-    const data = try bitData(rw);
-    const aprog = try b.flush(std.testing.io, rw.wo(), data);
+    b.setData(try bitData(rw));
+    const aprog = try b.flush(std.testing.io, rw.wo());
 
     var analyzer = analyze.Lyzer.init(allocator);
     defer analyzer.deinit();
@@ -642,7 +663,8 @@ test "Analyzer records calls_into and evicts callers" {
     defer ab.deinit();
     _ = try ab.input();
     _ = try ab.identity(0);
-    const aprog = try ab.flush(std.testing.io, rw.wo(), try bitData(rw));
+    ab.setData(try bitData(rw));
+    const aprog = try ab.flush(std.testing.io, rw.wo());
 
     // A Proc value carrying A, typed Proc[Bit, Bit].
     const PT = mycelium.Proc(mycelium.Bit, mycelium.Bit);
@@ -664,7 +686,8 @@ test "Analyzer records calls_into and evicts callers" {
     const z = try bb.zero();
     const f = try bb.field(d, z);
     _ = try bb.identity(f);
-    const bprog = try bb.flush(std.testing.io, rw.wo(), b_data);
+    bb.setData(b_data);
+    const bprog = try bb.flush(std.testing.io, rw.wo());
 
     var analyzer = analyze.Lyzer.init(allocator);
     defer analyzer.deinit();

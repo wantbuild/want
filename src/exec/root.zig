@@ -324,6 +324,7 @@ pub const Executor = struct {
         self.cache.deinit();
         self.linux.state_dir.close(self.io);
         self.wasm.state_dir.close(self.io);
+        self.mvm.deinit();
         self.mvm.state_dir.close(self.io);
         self.download.state_dir.close(self.io);
         self.spore.state_dir.close(self.io);

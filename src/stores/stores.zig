@@ -247,98 +247,10 @@ pub fn unionRO(chain: *const []const RO) RO {
     };
 }
 
-/// OverlayRO is a read-only store that tries `a` first and falls back to `b`,
-/// letting the mvm interact handler read value blobs from the VM's writable
-/// store and their type descriptors from the shared system store as one view.
-pub const OverlayRO = struct {
-    a: RO,
-    b: RO,
-
-    pub fn ro(self: *OverlayRO) RO {
-        return .{
-            .ptr = self,
-            .getFn = get,
-            .hashFn = self.a.hashFn,
-            .existsFn = exists,
-        };
-    }
-
-    pub fn get(ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32 {
-        const self: *OverlayRO = @ptrCast(@alignCast(ptr));
-        if (self.a.get(io, cid, buf)) |n| return n else |err| switch (err) {
-            error.BlobNotFound => {},
-            else => return err,
-        }
-        return self.b.get(io, cid, buf);
-    }
-
-    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
-        const self: *OverlayRO = @ptrCast(@alignCast(ptr));
-        if (try self.a.exists(io, cids)) return true;
-        return self.b.exists(io, cids);
-    }
-};
-
-/// OverlayRW is a writable store split over two stores: posts go to `a`, while
-/// reads (get/exists) consult `a` first and fall back to `b`. It is the
-/// writable counterpart to OverlayRO, used where writes must be captured
-/// locally (a VM's scratch store) but values already visible through the
-/// fallback need not be copied before they can be read back through the same
-/// view. In particular, syncing a value into this store is a no-op for every
-/// blob `b` already holds, so a host result need only be copied when the
-/// fallback genuinely cannot see it.
-pub const OverlayRW = struct {
-    a: RW,
-    b: RO,
-
-    pub fn ro(self: *OverlayRW) RO {
-        return .{
-            .ptr = self,
-            .getFn = get,
-            .hashFn = self.a.hashFn,
-            .existsFn = exists,
-        };
-    }
-
-    pub fn wo(self: *OverlayRW) WO {
-        return .{
-            .ptr = self,
-            .postFn = post,
-            .hashFn = self.a.hashFn,
-            .existsFn = exists,
-        };
-    }
-
-    pub fn rw(self: *OverlayRW) RW {
-        return .{
-            .ptr = self,
-            .getFn = get,
-            .postFn = post,
-            .hashFn = self.a.hashFn,
-            .existsFn = exists,
-        };
-    }
-
-    pub fn get(ptr: *anyopaque, io: std.Io, cid: CID, buf: []u8) anyerror!u32 {
-        const self: *OverlayRW = @ptrCast(@alignCast(ptr));
-        if (self.a.get(io, cid, buf)) |n| return n else |err| switch (err) {
-            error.BlobNotFound => {},
-            else => return err,
-        }
-        return self.b.get(io, cid, buf);
-    }
-
-    pub fn post(ptr: *anyopaque, io: std.Io, key: CID, data: []const u8) anyerror!CID {
-        const self: *OverlayRW = @ptrCast(@alignCast(ptr));
-        return self.a.post(io, key, data);
-    }
-
-    pub fn exists(ptr: *anyopaque, io: std.Io, cids: []const CID) anyerror!bool {
-        const self: *OverlayRW = @ptrCast(@alignCast(ptr));
-        if (try self.a.exists(io, cids)) return true;
-        return self.b.exists(io, cids);
-    }
-};
+const overlay = @import("overlay.zig");
+pub const OverlayRO = overlay.OverlayRO;
+pub const OverlayRW = overlay.OverlayRW;
+pub const OverlayROWO = overlay.OverlayROWO;
 
 test {
     std.testing.refAllDecls(@This());
