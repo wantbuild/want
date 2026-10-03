@@ -12,6 +12,32 @@ pub const PathSet = union(enum) {
     //AND: []const PathSet,
     //OR: []const PathSet,
 
+    /// parse interprets a path pattern (as a CLI argument spells one) as a
+    /// PathSet:
+    ///
+    ///   "build/execs"  -> unit   "build/execs"  (exactly this path)
+    ///   "build/*"      -> prefix "build/"       (every path under build/)
+    ///   "*.pb.go"      -> suffix ".pb.go"       (every path ending .pb.go)
+    ///   "*"            -> all                   (every path)
+    ///
+    /// A bare trailing slash is not special: "build/" is the unit path naming
+    /// the directory itself. A wildcard in the middle of a pattern ("a*b") is
+    /// not expressible as one PathSet and is rejected with
+    /// error.UnsupportedPattern. The returned set owns its path part: release
+    /// it with destroy/deinit.
+    pub fn parse(alloc: std.mem.Allocator, pattern: []const u8) !PathSet {
+        if (pattern.len == 0) return error.EmptyPattern;
+        const star = std.mem.indexOfScalar(u8, pattern, '*') orelse
+            return .{ .unit = try alloc.dupe(u8, pattern) };
+        if (std.mem.indexOfScalarPos(u8, pattern, star + 1, '*') != null) return error.TooManyWildcards;
+        if (pattern.len == 1) return .all;
+        // A trailing wildcard makes the pattern a prefix of everything before
+        // it; a leading wildcard makes it a suffix of everything after it.
+        if (star == pattern.len - 1) return .{ .prefix = try alloc.dupe(u8, pattern[0..star]) };
+        if (star == 0) return .{ .suffix = try alloc.dupe(u8, pattern[1..]) };
+        return error.UnsupportedPattern;
+    }
+
     // contains returns true if the PathSet contains the Path
     pub fn contains(self: PathSet, x: Path) bool {
         return switch (self) {

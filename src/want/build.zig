@@ -757,7 +757,11 @@ pub const Build = struct {
     /// e.g. if the root module contains submodules, then srcfs will need to have segments
     /// removed first.
     srcfs: wantfs.Segment,
-    query: pathset.PathSet,
+    /// query is the build query: the OR'd PathSets selecting the targets to
+    /// run. A target runs when its outputs could produce a path one of the
+    /// specs contains, along with every target it needs, transitively. An
+    /// empty list selects the whole plan (the default whole-module build).
+    query: []const pathset.PathSet,
     // End parameters
 
     // Begin Build state
@@ -792,7 +796,7 @@ pub const Build = struct {
     target_cond: std.Io.Condition = .init,
     // End Build state
 
-    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: pathset.PathSet) Build {
+    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
@@ -812,21 +816,35 @@ pub const Build = struct {
         try self.scanModules();
         try self.plan();
 
-        // Run every target concurrently: each makeTarget call blocks until
-        // the targets it needs have finished, then assembles its input tree
-        // from the derived filesystem (sources overlaid with those results)
-        // and runs its mvm.apply child job to completion. The futures are all
-        // started before the first is awaited, so a target only ever waits on
-        // its needs, not on unrelated targets.
+        // Select the targets the build query asks for: the targets whose
+        // outputs could produce a query path, plus every target they need
+        // (transitively, see planner.selectTargets). An empty query selects
+        // the whole plan (the default whole-module build). Only selected
+        // targets get a makeTarget future; the needs each one waits on are
+        // selected too, so nothing waits on a target that will not run.
+        const planned = self.targets orelse &.{};
+        const selected = try planner.selectTargets(alloc, planned, self.query);
+        defer alloc.free(selected);
+
+        // Run every selected target concurrently: each makeTarget call blocks
+        // until the targets it needs have finished, then assembles its input
+        // tree from the derived filesystem (sources overlaid with those
+        // results) and runs its mvm.apply child job to completion. The futures
+        // are all started before the first is awaited, so a target only ever
+        // waits on its needs, not on unrelated targets.
         var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.Ctx.JobID)).init(alloc);
         defer spawning.deinit();
-        if (self.targets) |targets| {
-            self.target_states = try self.state.alloc(TargetState, targets.len);
+        var selected_count: usize = 0;
+        if (planned.len > 0) {
+            self.target_states = try self.state.alloc(TargetState, planned.len);
             for (self.target_states) |*state| state.* = .{};
-            for (targets, 0..) |t, i| {
+            for (planned, 0..) |t, i| {
+                if (!selected[i]) continue;
+                selected_count += 1;
                 try spawning.append(io.async(makeTarget, .{ self, @intCast(i), t }));
             }
         }
+        std.log.info("build: module: {d} of {d} target(s) selected", .{ selected_count, planned.len });
         // Every makeTarget future is awaited even when one fails: each task
         // owns a child job and borrows this Build, so none may outlive run.
         // The first error is remembered and returned once the target phase has
@@ -888,10 +906,8 @@ pub const Build = struct {
         // are not copied in; srcfs stays the original files.
         var out_parts = std.array_list.Managed(wantfs.Segment).init(alloc);
         defer out_parts.deinit();
-        if (self.targets) |targets| {
-            for (self.target_states[0..targets.len]) |state| {
-                if (state.produced) |produced| try out_parts.append(produced);
-            }
+        for (self.target_states[0..planned.len]) |state| {
+            if (state.produced) |produced| try out_parts.append(produced);
         }
         for (self.submodules.items) |sm| {
             if (sm.outfs) |outfs| try out_parts.append(outfs);
@@ -1479,9 +1495,9 @@ pub const Output = struct {
     modcfg: ModuleConfig,
     /// targets is the module's planned targets, in path order.
     targets: []const Target,
-    /// results holds one finished result per target, in plan order. A target
-    /// whose job faulted (rather than returning an err result) leaves no
-    /// entry.
+    /// results holds one finished result per target the build query selected,
+    /// in plan order. A target whose job faulted (rather than returning an
+    /// err result) leaves no entry.
     results: []Result,
     /// all_ok is true when every target succeeded; want_exec passes the
     /// Output as the job's err when it is false.

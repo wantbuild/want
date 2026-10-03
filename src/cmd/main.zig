@@ -252,16 +252,20 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "build-git")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
-        const ref = commandArg(args[2..]) orelse "HEAD";
-        try buildGit(io, aalloc, dir, &system, ref, tty_opts);
+        const positionals = try positionalArgs(aalloc, args[2..]);
+        const ref: []const u8 = if (positionals.len > 0) positionals[0] else "HEAD";
+        const rest: []const []const u8 = if (positionals.len > 0) positionals[1..] else positionals;
+        const query = try parseQuery(aalloc, rest);
+        try buildGit(io, aalloc, dir, &system, ref, query, tty_opts);
         return;
     }
 
     if (std.mem.eql(u8, command, "build")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
+        const query = try parseQuery(aalloc, try positionalArgs(aalloc, args[2..]));
         var ws = try openWorkspace(io, &system);
         defer ws.deinit(system.alloc);
-        var out = try runBuild(&system, aalloc, ws.source(), tty_opts);
+        var out = try runBuild(&system, aalloc, ws.source(), query, tty_opts);
         out.modcfg.deinit(aalloc);
         return;
     }
@@ -382,6 +386,41 @@ fn commandArg(args: []const [:0]const u8) ?[]const u8 {
     return null;
 }
 
+/// positionalArgs returns every command argument that is not the `--no-tty`
+/// flag, in order. `build` reads them as build-query patterns; `build-git`
+/// reads the first as its ref and the rest as the query.
+fn positionalArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) ![]const []const u8 {
+    var list = std.array_list.Managed([]const u8).init(alloc);
+    errdefer list.deinit();
+    for (args) |arg| {
+        if (std.mem.eql(u8, arg, "--no-tty")) continue;
+        try list.append(arg);
+    }
+    return list.toOwnedSlice();
+}
+
+/// parseQuery interprets each positional argument as a PathSet pattern (see
+/// PathSet.parse) and returns the OR'd list. No arguments means the default
+/// query, `all`. The list and its strings are owned by `alloc`.
+fn parseQuery(alloc: std.mem.Allocator, args: []const []const u8) ![]want.PathSet {
+    if (args.len == 0) {
+        const query = try alloc.alloc(want.PathSet, 1);
+        query[0] = .all;
+        return query;
+    }
+    const query = try alloc.alloc(want.PathSet, args.len);
+    var done: usize = 0;
+    errdefer {
+        for (query[0..done]) |*spec| spec.destroy(alloc);
+        alloc.free(query);
+    }
+    for (args, 0..) |arg, i| {
+        query[i] = try want.PathSet.parse(alloc, arg);
+        done = i + 1;
+    }
+    return query;
+}
+
 /// startReporter starts the live job-tree renderer for the build's root job
 /// when tty output is enabled and registers it with the logger and signal
 /// handler. Returns null when rendering is disabled or the renderer cannot
@@ -415,7 +454,8 @@ fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System, tty_opt
     var ws = try openWorkspace(io, bys);
     defer ws.deinit(bys.alloc);
 
-    var out = try runBuild(bys, alloc, ws.source(), tty_opts);
+    const all_query = [_]want.PathSet{.all};
+    var out = try runBuild(bys, alloc, ws.source(), &all_query, tty_opts);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -436,15 +476,16 @@ const want_exec = exec.want_exec;
 
 /// runBuild spawns the workspace build for `source` as a root want.build job,
 /// renders the live job tree while it runs, and returns the build's Output.
+/// `query` selects the targets to build (empty selects the whole plan).
 /// Build failures the builder has already reported exit non-zero with the
 /// frozen tree left on screen; any other error propagates to the caller.
 /// Outputs stay in the store; nothing is materialized on disk.
-fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, tty_opts: TtyOpts) !want.Output {
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, tty_opts: TtyOpts) !want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
-    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment);
+    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment, query);
     const job = spawned[1];
 
     const rep = startReporter(system, job, started_ms, tty_opts);
@@ -689,8 +730,9 @@ fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
 /// buildGit is the `build-git` command: it imports the tree of `ref` (the
 /// optional argument, defaulting to HEAD) from the current repository into the
 /// system store, then builds it exactly as `want build` builds the workspace.
+/// `query` selects the targets to build (empty selects the whole plan).
 /// Outputs stay in the store; nothing is materialized on disk.
-fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8, tty_opts: TtyOpts) !void {
+fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8, query: []const want.PathSet, tty_opts: TtyOpts) !void {
     const source = gitSource(io, alloc, dir, system, ref) catch |err| switch (err) {
         error.NotAGitRepository => {
             std.log.err("build-git: current directory is not a git repository", .{});
@@ -702,7 +744,7 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
         },
         else => return err,
     };
-    var out = try runBuild(system, alloc, source, tty_opts);
+    var out = try runBuild(system, alloc, source, query, tty_opts);
     out.modcfg.deinit(alloc);
 }
 
@@ -757,13 +799,13 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
     try stdout_writer.writeAll("  init    Initialize the current directory as a want module (writes WANT and .wantignore)\n");
-    try stdout_writer.writeAll("  build   Import and build the current workspace (--no-tty disables the job tree)\n");
+    try stdout_writer.writeAll("  build   Import and build the workspace (build [path...]; default all, --no-tty disables the job tree)\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
-    try stdout_writer.writeAll("  build-git [ref]  Build a WANT module loaded from Git (default ref: HEAD)\n");
+    try stdout_writer.writeAll("  build-git [ref] [path...]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
     try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.writeAll("\nOn a tty, build/ls/cat/build-git render a live job tree on stdout.\n");
@@ -861,7 +903,7 @@ test "build-git imports a revision's tree and builds it" {
     // (rather than runBuild's CLI exit).
     const source = try gitSource(io, alloc, repo_tmp.dir, &system, "HEAD");
     const rw = system.fsstore.rw();
-    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), source.segment);
+    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), source.segment, &.{});
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,
@@ -890,6 +932,32 @@ test "gitSource rejects a directory that is not a git repository" {
     defer system.deinit();
 
     try std.testing.expectError(error.NotAGitRepository, gitSource(io, alloc, plain_tmp.dir, &system, "HEAD"));
+}
+
+test "parseQuery parses positional patterns and defaults to all" {
+    const alloc = std.testing.allocator;
+    const Tag = std.meta.Tag(want.PathSet);
+
+    const empty = try parseQuery(alloc, &.{});
+    defer {
+        for (empty) |*spec| spec.destroy(alloc);
+        alloc.free(empty);
+    }
+    try std.testing.expectEqual(@as(usize, 1), empty.len);
+    try std.testing.expectEqual(Tag.all, std.meta.activeTag(empty[0]));
+
+    const query = try parseQuery(alloc, &.{ "build/execs", "build/*", "*.pb.go" });
+    defer {
+        for (query) |*spec| spec.destroy(alloc);
+        alloc.free(query);
+    }
+    try std.testing.expectEqual(@as(usize, 3), query.len);
+    try std.testing.expectEqual(Tag.unit, std.meta.activeTag(query[0]));
+    try std.testing.expectEqualStrings("build/execs", query[0].unit);
+    try std.testing.expectEqual(Tag.prefix, std.meta.activeTag(query[1]));
+    try std.testing.expectEqualStrings("build/", query[1].prefix);
+    try std.testing.expectEqual(Tag.suffix, std.meta.activeTag(query[2]));
+    try std.testing.expectEqualStrings(".pb.go", query[2].suffix);
 }
 
 test "parseLogLevel defaults to errors and accepts level names" {

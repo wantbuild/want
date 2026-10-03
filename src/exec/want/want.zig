@@ -60,22 +60,28 @@ pub fn buildEnvID(io: std.Io) stores.CID {
 /// `srcfs` is a Segment, not a Root: a submodule's srcfs is picked out of its
 /// parent's tree, so its first key need not be the empty path. `env` is the
 /// compiled-in build environment (see buildEnvID); it keys the task so a
-/// cached build from a different want binary is never reused.
+/// cached build from a different want binary is never reused. `query` selects
+/// the targets to build: the OR'd PathSet specs, in module-frame paths. An
+/// empty list selects every target (the default whole-module build), so a
+/// submodule's build — which cannot be narrowed before its own plan exists —
+/// is unaffected.
 pub const BuildTask = struct {
     srcfs: wantfs.Segment,
     env: stores.CID,
+    query: []const want.PathSet = &.{},
 };
 
 /// spawnBuild marshals a want.build task into `wo` and schedules it as a root
 /// job, returning its id and handle. The entire build (module load, plan, and
-/// every target) runs inside the job through want.Build, so callers watch it
-/// like any other root job. `srcfs` is the build's source tree; the
-/// compiled-in build environment is filled in here.
-pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment) !struct { sys.FQJobID, *sys.Job } {
+/// every selected target) runs inside the job through want.Build, so callers
+/// watch it like any other root job. `srcfs` is the build's source tree;
+/// `query` is the build query (empty selects every target); the compiled-in
+/// build environment is filled in here.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet) !struct { sys.FQJobID, *sys.Job } {
     _ = wo;
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_BUILD),
-        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io) }),
+        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io), .query = query }),
     };
     return try bsys.spawn(ro, task);
 }
@@ -222,7 +228,7 @@ pub const Executor = struct {
         // it is produced.
         var state = Arena.init(jc.io, jc.allocator);
         defer state.deinit();
-        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, .empty);
+        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query);
         const out = try b.run();
         const av = try jc.system().makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };

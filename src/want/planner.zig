@@ -908,6 +908,67 @@ fn computeNeedSubmodules(alloc: std.mem.Allocator, targets: []models.Target, sub
     }
 }
 
+/// targetOutputMeets reports whether any of `t`'s output specs could produce
+/// a path that `spec` (a module-frame PathSet) contains. A unit target's
+/// single output covers the whole subtree beneath its derived path, so a
+/// query naming a file under it still matches (see specRegion). The check is
+/// conservative like the plan's other region checks: a true may
+/// over-approximate, a false is exact.
+pub fn targetOutputMeets(alloc: std.mem.Allocator, t: models.Target, spec: pathset.PathSet) !bool {
+    const qreg = try specRegion(alloc, "", false, spec);
+    defer qreg.deinit(alloc);
+    const frame = fileDir(t.defined_at.path);
+    for (t.output) |o| {
+        const oreg = try specRegion(alloc, frame, t.unit == 1, o);
+        defer oreg.deinit(alloc);
+        if (regionsMeet(qreg, oreg)) return true;
+    }
+    return false;
+}
+
+/// selectTargets marks the targets a build with `query` should run: every
+/// target whose outputs could produce a path one of the query's specs
+/// contains, plus every target those targets need, transitively. An empty
+/// query selects every target (the default whole-module build), as does a
+/// query containing `all`. Targets are topologically sorted (a target always
+/// follows the targets it needs), so one reverse pass propagates selection
+/// through the needs graph: a need selected from a later dependent is
+/// processed when the scan reaches it. The result is owned by `alloc`.
+pub fn selectTargets(alloc: std.mem.Allocator, targets: []const models.Target, query: []const pathset.PathSet) ![]bool {
+    const selected = try alloc.alloc(bool, targets.len);
+    errdefer alloc.free(selected);
+    @memset(selected, false);
+
+    if (query.len == 0) {
+        @memset(selected, true);
+        return selected;
+    }
+    for (query) |q| switch (q) {
+        .all => {
+            @memset(selected, true);
+            return selected;
+        },
+        else => {},
+    };
+
+    for (targets, 0..) |t, i| {
+        for (query) |q| {
+            if (try targetOutputMeets(alloc, t, q)) {
+                selected[i] = true;
+                break;
+            }
+        }
+    }
+
+    var i = targets.len;
+    while (i > 0) {
+        i -= 1;
+        if (!selected[i]) continue;
+        for (targets[i].needs) |need| selected[need] = true;
+    }
+    return selected;
+}
+
 /// inputsReachSubmodule reports whether any of `t`'s input specs could name a
 /// path at or under the submodule root `submod`.
 fn inputsReachSubmodule(alloc: std.mem.Allocator, t: models.Target, submod: []const u8) !bool {

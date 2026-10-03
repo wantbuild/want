@@ -687,6 +687,7 @@ pub fn build(b: *std.Build) void {
             "embedded", "importable",    "packages compile",
             "ctxPort",  "assembleCtx",   "tool/",
             "plan",     "module config", "shapeResult",
+            "PathSet",
         },
         // The build-integration tests, one artifact each: the Build table
         // internally runs its rows in batches, but the live-wiring plan

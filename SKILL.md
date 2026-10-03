@@ -24,7 +24,7 @@ Lisp-like language that compiles to Mycelium values.
 | Command | Purpose |
 | --- | --- |
 | `want init` | Initialize the current directory as a module: write the default `WANT` (and a default `.wantignore` when absent). |
-| `want build` | Load the module in the current directory, plan, and build all targets. On a tty, renders the live job tree (`--no-tty` disables). |
+| `want build [path...]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables). |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
 | `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
@@ -33,10 +33,18 @@ Lisp-like language that compiles to Mycelium values.
 | `want sp test <path>` | Build and run tests. `<path>` may be `./...` to run every module in the tree. |
 | `want sp fmt [-w] <dir>` | Check (or with `-w`, rewrite) formatting of `.sp` files. |
 | `want fmt [-w]` | Check/rewrite formatting of `.sp` **and** config (`.want`/`.wants`/`WANT`) files. |
-| `want build-git [ref]` | Build the WANT module at a git revision's tree (default `HEAD`). |
+| `want build-git [ref] [path...]` | Build the WANT module at a git revision's tree (default ref: `HEAD`), targets matching `path...` (default: all). |
 | `want config` | Print the resolved state directory (`WANT_STATE_DIR`). |
 | `want ui` | Interactive UI (must be run inside a git repo). |
 | `want help` | Usage. |
+
+**Build queries.** `build` and `build-git` accept optional path patterns. Each
+pattern is a `PathSet` spec, and the list is OR'd: a target runs when its
+outputs could produce a matching path, along with every target it needs
+(transitively). The planner still plans the whole module, so an unselected
+target is never spawned. A plain path is a unit (`build/execs`), a trailing
+`*` is a prefix (`build/*`), a leading `*` is a suffix (`*.pb.go`), and `*`
+alone is everything. No patterns means `all`.
 
 Environment:
 

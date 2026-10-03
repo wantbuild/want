@@ -730,6 +730,46 @@ const planUnitSnippet =
     \\
 ;
 
+test "PathSet parse interprets patterns as specs" {
+    const alloc = std.testing.allocator;
+
+    const Case = struct {
+        pattern: []const u8,
+        tag: std.meta.Tag(want.PathSet),
+        path: []const u8,
+    };
+    const cases = [_]Case{
+        // A plain path is a unit; a trailing slash is not special (the unit
+        // names the directory entry itself).
+        .{ .pattern = "build/execs", .tag = .unit, .path = "build/execs" },
+        .{ .pattern = "build/", .tag = .unit, .path = "build/" },
+        // A trailing wildcard is a prefix of everything before it.
+        .{ .pattern = "build/*", .tag = .prefix, .path = "build/" },
+        .{ .pattern = "a*", .tag = .prefix, .path = "a" },
+        // A leading wildcard is a suffix of everything after it.
+        .{ .pattern = "*.pb.go", .tag = .suffix, .path = ".pb.go" },
+        .{ .pattern = "*z", .tag = .suffix, .path = "z" },
+        // A lone wildcard is everything.
+        .{ .pattern = "*", .tag = .all, .path = "" },
+    };
+    for (cases) |case| {
+        var spec = try want.PathSet.parse(alloc, case.pattern);
+        defer spec.destroy(alloc);
+        try std.testing.expectEqual(case.tag, std.meta.activeTag(spec));
+        const got = switch (spec) {
+            .unit, .prefix, .suffix => |p| p,
+            .empty, .all => "",
+        };
+        try std.testing.expectEqualStrings(case.path, got);
+    }
+
+    // A middle wildcard cannot be one PathSet; empty and doubled wildcards
+    // are rejected too.
+    try std.testing.expectError(error.EmptyPattern, want.PathSet.parse(alloc, ""));
+    try std.testing.expectError(error.UnsupportedPattern, want.PathSet.parse(alloc, "a*b"));
+    try std.testing.expectError(error.TooManyWildcards, want.PathSet.parse(alloc, "a**"));
+}
+
 test "plan validates a module and describes its targets" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -912,6 +952,73 @@ test "plan computes needs from the targets' inputs and outputs" {
     try std.testing.expectEqualStrings("out.gen", plan.targets[1].output[0].unit);
     try std.testing.expectEqual(@as(usize, 1), plan.targets[1].needs.len);
     try std.testing.expectEqual(@as(u32, 0), plan.targets[1].needs[0]);
+}
+
+test "plan selects targets for a build query" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Four targets: a producer, a consumer that reads the producer's output,
+    // an independent multi target, and a unit target whose whole result is a
+    // subtree. The plan orders them producer, consumer, independent, unit
+    // (the ready targets keep path order; the consumer follows its need).
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+        .{ .path = "gen.wants", .data =
+        \\paths = (#import "want:build/paths")
+        \\ns = (#import "core:ns")
+        \\.targets = [
+        \\  {.input = [(paths.unit "mid.gen")] .output = [(paths.unit "out.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [(paths.unit "seed.txt")] .output = [(paths.unit "mid.gen")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }},
+        \\  {.input = [] .output = [(paths.unit "other.txt")] .do = \(ctx: ns.NS) AnyValue { (#anyValue {}) }}
+        \\]
+        \\
+        },
+        .{ .path = "seed.txt", .data = "seed" },
+        .{ .path = "tree.want", .data = planUnitSnippet },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    try std.testing.expectEqual(@as(usize, 4), plan.targets.len);
+    try std.testing.expectEqualStrings("mid.gen", plan.targets[0].output[0].unit);
+    try std.testing.expectEqualStrings("out.gen", plan.targets[1].output[0].unit);
+    try std.testing.expectEqualStrings("other.txt", plan.targets[2].output[0].unit);
+    try std.testing.expectEqualStrings("tree", plan.targets[3].output[0].unit);
+
+    // A query for the consumer's output selects it and the producer it needs,
+    // but not the independent or unit targets.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .unit = "out.gen" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, false, false }, selected);
+    }
+    // A path under the unit target's derived output matches the unit target:
+    // its whole produced tree lands beneath that path.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .unit = "tree/sub/file" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, false, true }, selected);
+    }
+    // A suffix query matches the multi target that declares the suffix, and
+    // conservatively the unit target, whose tree could contain any path.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.{ .suffix = ".txt" }});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ false, false, true, true }, selected);
+    }
+    // An empty query (the default) and `all` select every target.
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, true, true }, selected);
+    }
+    {
+        const selected = try want.Planner.selectTargets(alloc, plan.targets, &.{.all});
+        defer alloc.free(selected);
+        try std.testing.expectEqualSlices(bool, &.{ true, true, true, true }, selected);
+    }
 }
 
 test "plan reports a cycle of needs" {
@@ -1367,12 +1474,12 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
     return error.BuildFailed;
 }
 
-/// runBuildOutput runs `srcfs` as a root want.build job in `system` and
-/// returns the build's Output, or its error.
-fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment) anyerror!want.Output {
+/// runBuildOutput runs `srcfs` as a root want.build job in `system` with the
+/// given build query and returns the build's Output, or its error.
+fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet) anyerror!want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
-    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs);
+    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query);
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
         .ok => |v| v.value,
@@ -1429,7 +1536,7 @@ test "Build caches the root task and keys it by build environment" {
     const task = try buildTask(io, &system, srcfs, env);
     try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, task)) == null);
 
-    const out = try runBuildOutput(&system, srcfs);
+    const out = try runBuildOutput(&system, srcfs, &.{});
     try std.testing.expect(out.all_ok);
 
     // The successful build stored its Output under the task, so a second
@@ -1572,6 +1679,17 @@ const buildDerivedSnippet =
     \\
 ;
 
+// buildOtherSnippet is a unit wantfile independent of the derived chain: it
+// copies seed.txt to other.txt, so a query that selects only the chain must
+// leave other.txt out of the output.
+const buildOtherSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./seed.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "seed.txt") }
+    \\
+;
+
 /// OutputCheck is one file a case expects in a successful build's outfs.
 const OutputCheck = struct {
     path: []const u8,
@@ -1579,9 +1697,9 @@ const OutputCheck = struct {
 };
 
 /// checkBuildOutput reads each expected file from a successful build's outfs,
-/// and, when the case carries a submodule, checks that srcfs still holds the
-/// submodule's original file.
-fn checkBuildOutput(system: *sys.System, out: want.Output, want_files: []const OutputCheck, sub_seed: bool) anyerror!void {
+/// checks that no `absent` path is present, and, when the case carries a
+/// submodule, checks that srcfs still holds the submodule's original file.
+fn checkBuildOutput(system: *sys.System, out: want.Output, want_files: []const OutputCheck, absent: []const []const u8, sub_seed: bool) anyerror!void {
     const sio = system.io;
     const salloc = system.alloc;
     const sro = system.fsstore.rw().ro();
@@ -1589,6 +1707,12 @@ fn checkBuildOutput(system: *sys.System, out: want.Output, want_files: []const O
         const data = try wantfs.readFileAlloc(sio, salloc, sro, out.outfs, f.path);
         defer salloc.free(data);
         try std.testing.expectEqualStrings(f.data, data);
+    }
+    for (absent) |path| {
+        const data = wantfs.readFileAlloc(sio, salloc, sro, out.outfs, path) catch continue;
+        salloc.free(data);
+        std.debug.print("unexpected output file: {s}\n", .{path});
+        return error.UnexpectedOutput;
     }
     if (sub_seed) {
         // srcfs is unchanged: it still holds the submodule's original file.
@@ -1599,23 +1723,30 @@ fn checkBuildOutput(system: *sys.System, out: want.Output, want_files: []const O
 }
 
 /// BuildCase is one row of the Build test table: the module tree the build
-/// runs against (`srcfs`), the error the build should surface (`want_err`, or
-/// null on success), and an optional inspection of a successful build's
-/// output. The fixture store the tree's blobs live in is read-only during the
-/// run, so every row shares it.
+/// runs against (`srcfs`), the build query (`query`; empty selects the whole
+/// plan), the error the build should surface (`want_err`, or null on
+/// success), and an optional inspection of a successful build's output. The
+/// fixture store the tree's blobs live in is read-only during the run, so
+/// every row shares it.
 const BuildCase = struct {
     name: []const u8,
     fixtures: stores.RO,
     srcfs: wantfs.Segment,
+    /// query is the build query; empty selects the whole plan.
+    query: []const want.PathSet = &.{},
     /// want_err is the error the build should surface, or null on success.
     want_err: ?anyerror,
     /// check, when set, inspects a successful build's output.
-    check: ?struct { files: []const OutputCheck, sub_seed: bool = true } = null,
+    check: ?struct {
+        files: []const OutputCheck,
+        absent: []const []const u8 = &.{},
+        sub_seed: bool = true,
+    } = null,
 };
 
 /// runBuildCase runs one Build row: it copies the row's tree into a fresh
 /// System's store (segments are content-addressed, so the copy keeps every
-/// ref valid), runs the build, and checks the outcome.
+/// ref valid), runs the build with the row's query, and checks the outcome.
 fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!void {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1634,12 +1765,12 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     // Get the case's tree into this system's store, then build it.
     const rw = system.fsstore.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, case.fixtures, rw.wo(), case.srcfs);
-    const out = runBuildOutput(&system, case.srcfs) catch |err| {
+    const out = runBuildOutput(&system, case.srcfs, case.query) catch |err| {
         try std.testing.expectEqual(case.want_err, @as(?anyerror, err));
         return;
     };
     try std.testing.expectEqual(case.want_err, @as(?anyerror, null));
-    if (case.check) |check| try checkBuildOutput(&system, out, check.files, check.sub_seed);
+    if (case.check) |check| try checkBuildOutput(&system, out, check.files, check.absent, check.sub_seed);
 }
 
 test "Build" {
@@ -1664,6 +1795,7 @@ test "Build" {
     const seed_file = try file(io, fw.wo(), "seed.txt", 0o100644, "seed");
     const multi_file = try file(io, fw.wo(), "sub/gen.wants", 0o100644, buildMultiSnippet);
     const derived_file = try file(io, fw.wo(), "gen.wants", 0o100644, buildDerivedSnippet);
+    const other_file = try file(io, fw.wo(), "other.txt.want", 0o100644, buildOtherSnippet);
     const overwrite_file = try file(io, fw.wo(), "overwrite.wants", 0o100644, buildOverwriteSnippet);
     const submodule_file = try file(io, fw.wo(), "submodule.wants", 0o100644, buildSubmoduleSnippet);
     const sub_want_file = try file(io, fw.wo(), "sub/WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n");
@@ -1778,6 +1910,29 @@ test "Build" {
                 seed_file[0],    seed_file[1],
             }),
             .want_err = null,
+        },
+        // A build query selects only the matching target and the targets it
+        // needs: the consumer and its producer run, the independent other.txt
+        // target does not, so its output is absent from outfs.
+        .{
+            .name = "build query",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],    want_file[1],
+                derived_file[0], derived_file[1],
+                other_file[0],   other_file[1],
+                seed_file[0],    seed_file[1],
+            }),
+            .query = &.{.{ .unit = "out.gen" }},
+            .want_err = null,
+            .check = .{
+                .files = &.{
+                    .{ .path = "out.gen", .data = "seed" },
+                    .{ .path = "mid.gen", .data = "seed" },
+                },
+                .absent = &.{"other.txt"},
+                .sub_seed = false,
+            },
         },
         // A parent target that reads a file only the submodule's build
         // produces: the parent waits for the submodule and merges its output.
