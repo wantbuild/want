@@ -16,12 +16,12 @@ const CNode = Builder.Node;
 /// the full adder is the largest program and fits well within it.
 const accel_buffer_size = 32 * 1024;
 
-/// arr1 wraps a lone Bit as an Array[Bit, 1] (same bits, sans CRAFT). The
-/// new analyzer's CONCAT accepts only Products and same-element Arrays, so
-/// single bits must be widened before they can be concatenated.
-fn arr1(b: *Builder, bit: CNode) !CNode {
-    const exemplar = try b.bitArray(1, 0);
-    return b.craft(exemplar, bit);
+/// arr1 wraps a lone Bit as an Array[Bit, 1] (same bits, retyped by CRAFT).
+/// The new analyzer's CONCAT accepts only Products and same-element Arrays, so
+/// single bits must be widened before they can be concatenated. The type
+/// operand is the Array[Bit,1] descriptor carried by DATA's last field.
+fn arr1(b: *Builder, desc: CNode, bit: CNode) !CNode {
+    return b.craft(desc, bit);
 }
 
 /// buildFullAdder builds the Proc[Product[Array[Bit,32],Array[Bit,32]], Array[Bit,32]]
@@ -58,21 +58,22 @@ pub fn buildFullAdder(io_arg: std.Io, wo: stores.WO) !myc.AnyProg {
 
         const sumTable = try b.field(dN, zN); // field 0
         const carryTable = try b.field(dN, oN); // field 1
+        const desc1 = try b.field(dN, try b.sizeConst(2)); // field 2: Array[Bit,1] descriptor
 
         // Constant 32-bit Size index for this bit's SLOT.
         const idx = try b.sizeConst(@intCast(i));
 
-        const ai = try arr1(&b, try b.slot(aN, idx));
-        const bi = try arr1(&b, try b.slot(bN, idx));
+        const ai = try arr1(&b, desc1, try b.slot(aN, idx));
+        const bi = try arr1(&b, desc1, try b.slot(bN, idx));
 
         // sel = (ai + 2*bi + 4*cin), LSB-first: concat(ai, bi, cin).
         const ci = try b.concat(ai, bi);
-        const sel = try b.concat(ci, try arr1(&b, cN));
+        const sel = try b.concat(ci, try arr1(&b, desc1, cN));
 
         const sumI = try b.mux(sumTable, sel);
         const carryI = try b.mux(carryTable, sel);
 
-        const sum1 = try arr1(&b, sumI);
+        const sum1 = try arr1(&b, desc1, sumI);
         result_node = if (result_node) |r| try b.concat(r, sum1) else sum1;
         carry = carryI;
     }
@@ -81,14 +82,18 @@ pub fn buildFullAdder(io_arg: std.Io, wo: stores.WO) !myc.AnyProg {
     return b.flush(io_arg, wo);
 }
 
-const FullAdderData = myc.Product(&.{ myc.Array(myc.Bit, 8), myc.Array(myc.Bit, 8) });
+const FullAdderData = myc.Product(&.{ myc.Array(myc.Bit, 8), myc.Array(myc.Bit, 8), myc.AnyType });
 
 // sum[ai + 2bi + 4cin] = ai xor bi xor cin ; carry[ai+2bi+4cin] = majority.
+// The last field is the Array[Bit,1] descriptor the arr1 CRAFTs name.
 fn fullAdderData(io_arg: std.Io, wo: stores.WO) !myc.AnyValue {
+    const bit_at = try myc.AnyType.init(myc.BitType, io_arg, wo, .{});
+    const arr1_at = try myc.AnyType.init(myc.ArrayType, io_arg, wo, .{ .elem = bit_at, .len = 1 });
     const v: FullAdderData = .{
         .data = .{
             .@"0" = 0b1001_0110, // sum table
             .@"1" = 0b1110_1000, // carry table
+            .@"2" = arr1_at,
         },
     };
     return myc.AnyValue.init(FullAdderData, io_arg, wo, v);

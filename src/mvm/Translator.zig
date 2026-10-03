@@ -554,7 +554,6 @@ const Lowerer = struct {
     }
 
     fn lowerI2(self: *Lowerer, abs: usize, ninfo: myc.NodeInfo, ix: myc.I2) !void {
-        _ = ninfo;
         switch (ix.op) {
             // CRAFT is bit-preserving but retypes the value; normalize the
             // representation when the target pool differs.
@@ -565,9 +564,14 @@ const Lowerer = struct {
             .SLOT => try self.lowerSlot(rel(abs, ix.arg0), rel(abs, ix.arg1)),
             .FIELD => try self.lowerField(rel(abs, ix.arg0), rel(abs, ix.arg1)),
             .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => {
-                // (static T, value) => Ref[T]: arg0 names T, arg1 is the cell
-                // or box to check and unwrap. The value operand runs first.
-                const typeidx = try self.internType(self.info.nodes[rel(abs, ix.arg0)].type_);
+                // (static T, value) => Ref[T]: arg0 is a compile-time type
+                // descriptor, arg1 is the cell or box to check and unwrap. The
+                // result is Ref[T], so the expected AnyType is its pointee.
+                const ref_ty = switch (ninfo.type_) {
+                    .ref => |r| r,
+                    else => return error.NotImplemented,
+                };
+                const typeidx = try self.internAny(ref_ty.elem);
                 try self.node(rel(abs, ix.arg1));
                 const opcode: bc.OpCode = if (ix.op == .ANYVALUE_UNWRAP) .anyvalue_unwrap else .anytype_unwrap;
                 try self.emit(.{ .opcode = opcode, .data = @bitCast(bc.IX.TypeIdx{ .typeidx = typeidx }) });
@@ -892,9 +896,10 @@ const Lowerer = struct {
     }
 
     /// lowerMakeSum lowers MAKE_SUM(ty, idx, payload) with constant ty and
-    /// idx: the result is payload | tag << field_bits.
+    /// idx: the result is payload | tag << field_bits. The type operand is a
+    /// descriptor, so the sum's shape comes from the node's result type.
     fn lowerMakeSum(self: *Lowerer, abs: usize, ix: myc.I3) !void {
-        const fields = switch (self.info.nodes[rel(abs, ix.arg0)].type_) {
+        const fields = switch (self.info.nodes[abs].type_) {
             .sum => |fs| fs,
             else => return error.NotImplemented,
         };

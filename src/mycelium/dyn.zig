@@ -392,6 +392,44 @@ pub const Value = struct {
         try at.sync(io, alloc, src, dst);
     }
 
+    /// syncType2Payload copies the child descriptors referenced by a types.zig
+    /// descriptor value of kind `t2` (see analyze.typeFromDescriptor for the
+    /// inverse decode). The payload's AnyType/AnyValue children are read from
+    /// `value` and synced, so a program carrying a type descriptor in its data
+    /// can resolve the described type in the destination store.
+    fn syncType2Payload(io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO, t2: types.Type2, value: []const u8) anyerror!void {
+        const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
+        if (value.len * 8 < t2.sizeOf()) return;
+        switch (t2.code) {
+            .BIT, .OPAQUE, .ANY_PROG, .ANY_TYPE, .ANY_VALUE, .TYPE2 => {},
+            .ARRAY, .REF, .RUN, .LIST, .LAZY, .TREE => try anyTypeFromBits(value, 0).sync(io, alloc, src, dst),
+            .PROC, .PORT => {
+                try anyTypeFromBits(value, 0).sync(io, alloc, src, dst);
+                try anyTypeFromBits(value, tight).sync(io, alloc, src, dst);
+            },
+            .DISTINCT => {
+                try anyTypeFromBits(value, 0).sync(io, alloc, src, dst);
+                const av_tight = comptime (@bitSizeOf(values.AnyValue) + 7) / 8;
+                var mark: values.AnyValue = std.mem.zeroes(values.AnyValue);
+                @memcpy(std.mem.asBytes(&mark)[0..av_tight], value[tight..][0..av_tight]);
+                try mark.sync(io, alloc, src, dst);
+            },
+            .SUM, .PRODUCT => {
+                var k: usize = 0;
+                while (k < t2.data) : (k += 1) try anyTypeFromBits(value, k * tight).sync(io, alloc, src, dst);
+            },
+        }
+    }
+
+    /// anyTypeFromBits reads the AnyType encoded at byte offset `off` in a
+    /// types.zig descriptor payload (little-endian, tight).
+    fn anyTypeFromBits(value: []const u8, off: usize) values.AnyType {
+        const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
+        var at: values.AnyType = std.mem.zeroes(values.AnyType);
+        @memcpy(std.mem.asBytes(&at)[0..tight], value[off..][0..tight]);
+        return at;
+    }
+
     /// syncPayload copies every blob referenced by a raw value payload of
     /// this type into `dst`. Used for erased payloads — array elements, sum
     /// actives, product fields — whose concrete type is only known at
@@ -414,6 +452,11 @@ pub const Value = struct {
             .product => |elems| try Value.syncProduct(io, alloc, src, dst, elems, value),
             .any_value => try Value.syncAnyValue(io, alloc, src, dst, value),
             .any_type => try Value.syncAnyType(io, alloc, src, dst, value),
+            // A types.zig descriptor value (its static type is `.type2`):
+            // the payload is a struct of AnyType/AnyValue children (e.g. an
+            // Array descriptor's elem, a Proc's in/out). Sync every child
+            // descriptor so the described type resolves in the destination.
+            .type2 => |t2| try Value.syncType2Payload(io, alloc, src, dst, t2, value),
             // A Distinct's bits are exactly its base's bits; sync through the
             // base type so referenced blobs are copied.
             .distinct => |d| {

@@ -27,6 +27,7 @@ pub const Module = @import("module.zig");
 test {
     _ = @import("compilation.zig");
     _ = @import("compiler/compiler_test.zig");
+    _ = @import("compiler/codegen.zig");
     _ = @import("parser_test.zig");
     _ = @import("print.zig");
     _ = @import("format.zig");

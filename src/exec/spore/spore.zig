@@ -1318,7 +1318,6 @@ test "mvm.apply runs a proc synced from a foreign store" {
         .ok => |v| v.value,
         .err => return error.Unexpected,
     };
-
     // m is declared AnyValue, so the result is a real erased AnyValue cell;
     // unwrap it to the List it carries.
     var got_av = got;

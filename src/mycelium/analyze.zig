@@ -682,7 +682,7 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
                 if (!arg_ty.eql(in_ty)) return error.AskInputMismatch;
             },
             // CRAFT's checks live in checkCraft.
-            .CRAFT => try checkCraft(io, a, rw, infos, i, inst.arg0, inst.arg1),
+            .CRAFT => try checkCraft(io, a, rw, data, prog, infos, i, inst.arg0, inst.arg1),
             // MUX: the selector must be Array[Bit, n] and the table
             // must hold exactly 2^n entries.
             .MUX => {
@@ -820,48 +820,73 @@ fn checkSizeIndex(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []cons
 
 /// checkCraft validates a CRAFT(ty, value) node.
 ///
-/// AnyValue and AnyType targets are rejected outright: an erased value is
-/// assembled from its parts by MAKE_ANYVALUE or MAKE_ANYTYPE, never
-/// crafted. Allowing a craft would let a program forge self-describing
-/// bytes the MVM cannot verify.
+/// The target must resolve statically (staticType) to a concrete type: an
+/// AnyValue/AnyType target is assembled by MAKE_ANYVALUE/MAKE_ANYTYPE, never
+/// crafted, and Refs/Runs are not bit-identical retypes. AnyValue and AnyType
+/// targets are rejected outright: allowing a craft would let a program forge
+/// self-describing bytes the MVM cannot verify.
 ///
-/// For every other target, the payload's static size must equal the
-/// target type's static size.
-/// For the general case, CRAFT cannot retype Refs, or change between Refs<==>Bits
-/// Any bit-only type can be CRAFT'd from another bit-only type of equal size.
-fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []const NodeInfo, i: usize, arg0: u32, arg1: u32) !void {
-    const ty = try argType(infos, i, arg0);
+/// CRAFT is a strict, bit-identical retype: the payload's static size must
+/// equal the target's static size, with no silent widening or narrowing. The
+/// only width-1 reinterpretation (Bit <-> Array[Bit, 1]) is covered by the
+/// equal-size rule. The value's retype chain (IDENTITY/CRAFT aliases) must
+/// itself preserve width, so a widened register cannot hide behind an alias;
+/// see craftPreservesWidth.
+fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, i: usize, arg0: u32, arg1: u32) !void {
+    const val_abs = try rel(i, arg1);
+    const ty = try staticType(io, a, rw, data, prog, infos, try rel(i, arg0));
     const val = try argType(infos, i, arg1);
 
     if (ty == .any_value) return error.CraftAnyValue;
     if (ty == .any_type) return error.CraftAnyType;
     if (ty == .ref) return error.CraftRef;
+    if (ty == .run) return error.CraftRun;
+    // The target must be processable by the MVM: no Opaque or Run component
+    // (other than behind a Ref, which is rejected above).
+    if (!isConcrete(io, a, rw, ty)) return error.CraftNotConcrete;
 
     // A List[T] may only be crafted from its canonical shape
-    // Product[Ref[Run[T]], B32]: the backing reference must be a Ref[Run[T]],
-    // never Ref[Array[T, n]], Ref[Opaque], or any other ref. A value that is
-    // already a List[T] is the same cell (ref + len) and may be re-typed
-    // as-is. This is what keeps every list ref of a given element type on one
-    // storeKey.
+    // Product[Ref[Run[T]], B32]. Re-typing a List[T] as a List[U] (including
+    // List[T] -> List[T]) is useless and rejected; the ref must be Ref[Run[T]],
+    // never Ref[Array[T, n]], Ref[Opaque], or any other ref. This is what keeps
+    // every list ref of a given element type on one storeKey.
     if (ty == .list) {
-        if (val == .list) {
-            if (val.list.elem != ty.list.elem) return error.CraftListRef;
-        } else if (val == .product and val.product.len == 2) {
-            const ref_t = try loadType(io, a, rw, val.product[0]);
-            if (ref_t != .ref) return error.CraftListShape;
-            const elem_t = try loadType(io, a, rw, ref_t.ref.elem);
-            if (elem_t != .run) return error.CraftListRef;
-            if (elem_t.run.elem != ty.list.elem) return error.CraftListRef;
-            const len_t = try loadType(io, a, rw, val.product[1]);
-            if (len_t != .array or len_t.array.len != 32) return error.CraftListShape;
-        } else {
-            return error.CraftListShape;
-        }
+        if (val == .list) return error.CraftListIdentity;
+        if (val != .product or val.product.len != 2) return error.CraftListShape;
+        const ref_t = try loadType(io, a, rw, val.product[0]);
+        if (ref_t != .ref) return error.CraftListShape;
+        const elem_t = try loadType(io, a, rw, ref_t.ref.elem);
+        if (elem_t != .run) return error.CraftListRef;
+        if (elem_t.run.elem != ty.list.elem) return error.CraftListRef;
+        const len_t = try loadType(io, a, rw, val.product[1]);
+        if (len_t != .array or len_t.array.len != 32) return error.CraftListShape;
     }
 
     const ts = try knownSize(io, a, rw, ty);
     const vs = try knownSize(io, a, rw, val);
     if (ts != vs) return error.CraftSizeMismatch;
+    // The value's own retype chain must preserve width too, so a widened or
+    // narrowed register hidden behind an IDENTITY/CRAFT alias is rejected
+    // rather than emitted as a lying register.
+    if (!try craftPreservesWidth(io, a, rw, prog, infos, val_abs)) return error.CraftWidthMismatch;
+}
+
+/// craftPreservesWidth reports whether the retype chain rooted at node `abs`
+/// preserves bit width. A CRAFT/IDENTITY may only reinterpret bits, never
+/// widen or narrow them, so every node along the chain must have the same
+/// known size as the node it feeds. It returns false on the first mismatch,
+/// which is the invariant checkCraft asserts for every CRAFT.
+fn craftPreservesWidth(io: std.Io, a: std.mem.Allocator, rw: stores.RW, prog: []const myc.I, infos: []const NodeInfo, abs: usize) !bool {
+    const size = try knownSize(io, a, rw, infos[abs].type_);
+    const src: ?usize = switch (prog[abs]) {
+        .i1 => |inst| if (inst.op == .IDENTITY) abs - 1 - inst.arg0 else null,
+        .i2 => |inst| if (inst.op == .CRAFT) abs - 1 - inst.arg1 else null,
+        else => null,
+    };
+    const s = src orelse return true;
+    const src_size = try knownSize(io, a, rw, infos[s].type_);
+    if (src_size != size) return false;
+    return craftPreservesWidth(io, a, rw, prog, infos, s);
 }
 
 /// hasComplement reports whether some cond in `xs` is complemented by a
@@ -1015,8 +1040,8 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             },
         },
         .i2 => |inst| switch (inst.op) {
-            // CRAFT's result type is arg0's static type.
-            .CRAFT => try argType(infos, i, inst.arg0),
+            // CRAFT's result type is arg0's statically-resolved type descriptor.
+            .CRAFT => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
             .EQ => myc.DynType{ .bit = .{} },
             .MUX => blk: {
                 const t = try argType(infos, i, inst.arg0);
@@ -1082,7 +1107,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             // their described type in arg0 and yield a Ref to the value or
             // descriptor the cell holds.
             .ANYVALUE_UNWRAP, .ANYTYPE_UNWRAP => blk: {
-                const t = try argType(infos, i, inst.arg0);
+                const t = try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0));
                 break :blk myc.DynType{ .ref = .{ .elem = try anyTypeOf(io, rw, t) } };
             },
             // MAKE_ANYTYPE assembles an AnyType cell.
@@ -1109,8 +1134,8 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             // MAKE_ANYVALUE assembles an AnyValue cell.
             .MAKE_ANYVALUE => myc.DynType{ .any_value = .{} },
             .PROC => blk: {
-                const in_ty = try argType(infos, i, inst.arg0);
-                const out_ty = try argType(infos, i, inst.arg1);
+                const in_ty = try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0));
+                const out_ty = try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg1));
                 _ = try argType(infos, i, inst.arg2);
                 break :blk myc.DynType{ .proc = .{
                     .in = try anyTypeOf(io, rw, in_ty),
@@ -1133,7 +1158,9 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 if (beg > end) return error.OutOfRange;
                 break :blk myc.DynType{ .array = .{ .elem = t.list.elem, .len = end - beg } };
             },
-            .SET_SLOT, .SET_FIELD, .MAKE_SUM => try argType(infos, i, inst.arg0),
+            .SET_SLOT, .SET_FIELD => try argType(infos, i, inst.arg0),
+            // MAKE_SUM's result type is the Sum described by the type operand.
+            .MAKE_SUM => try staticType(io, a, rw, maybe_data, nodes, infos, try rel(i, inst.arg0)),
             .ARRAY_SLICE => blk: {
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .array) return error.SliceNonArray;
@@ -1533,6 +1560,230 @@ fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []
         },
         else => null,
     };
+}
+
+/// staticType resolves a statically-known type-operand node to the mycelium
+/// type it describes. Type operands (CRAFT's target, PROC's In/Out,
+/// ANYVALUE_UNWRAP/ANYTYPE_UNWRAP's T, MAKE_SUM's Sum) are values of the
+/// descriptor types in types.zig (e.g. ArrayType, ProductType(n)) or
+/// AnyType/Type2 values; the node must be a compile-time constant. Returns
+/// error.TypeNotStatic when the node's value cannot be resolved statically.
+pub fn staticType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, abs: usize) !myc.DynType {
+    const ty = infos[abs].type_;
+    // A type operand must be a type descriptor: a types.zig descriptor value
+    // (its static type is `.type2 = ...`) or an AnyType value (`.any_type`).
+    // Any other static type is a value exemplar, which must never be used as a
+    // type operand; catch it as an error.
+    switch (ty) {
+        .type2, .any_type => {},
+        else => return error.TypeNotStatic,
+    }
+    var nbits: usize = 0;
+    const bits = if (isDataNode(prog[abs])) blk: {
+        // The whole program data is the descriptor value.
+        const data_av = data orelse return error.TypeNotStatic;
+        const size: usize = switch (ty) {
+            .type2 => |t2| t2.sizeOf(),
+            .any_type => myc.ANY_TYPE_BITS,
+            else => unreachable,
+        };
+        const out = try a.alloc(u8, (size + 7) / 8);
+        @memset(out, 0);
+        _ = rw.ro().get(io, data_av.ref.cid, out) catch return error.TypeNotStatic;
+        nbits = size;
+        break :blk out;
+    } else constBits(io, a, rw, data, prog, abs, &nbits) orelse return error.TypeNotStatic;
+    defer a.free(bits);
+    return interpretTypeBits(io, a, rw, ty, bits, nbits);
+}
+
+/// staticTypeOfDescriptor resolves a descriptor value (its AnyType `at` plus
+/// the packed little-endian `bits`) to the DynType it describes, through the
+/// same decoder staticType uses. It is the public entry point for
+/// descriptor round-trip tests: for every DynType t,
+/// `staticTypeOfDescriptor(descriptorFor(t))` must equal t.
+pub fn staticTypeOfDescriptor(io: std.Io, a: std.mem.Allocator, rw: stores.RW, at: myc.AnyType, bits: []const u8) !myc.DynType {
+    const ty = try loadType(io, a, rw, at);
+    const nbits: usize = switch (ty) {
+        .type2 => |t2| t2.sizeOf(),
+        .any_type => myc.ANY_TYPE_BITS,
+        else => return error.TypeNotStatic,
+    };
+    return interpretTypeBits(io, a, rw, ty, bits, nbits);
+}
+
+/// constBits returns a freshly-allocated, zero-padded byte buffer holding the
+/// little-endian bits of a statically-known constant node, or null when the
+/// node is not a static constant. It folds FIELD(DATA, i) constant slots,
+/// IDENTITY, CONCAT, CRAFT, and the I0 literal classes.
+fn constBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []const myc.I, abs: usize, out_bits: *usize) ?[]const u8 {
+    const ix = prog[abs];
+    switch (ix) {
+        .i0 => |inst| switch (inst.class) {
+            .SPECIAL => switch (inst.payload.special) {
+                .ZERO => return smallBits(a, out_bits, 1, 0),
+                .ONE => return smallBits(a, out_bits, 1, 1),
+                else => return null,
+            },
+            .BITARRAY_LITERAL => return smallBits(a, out_bits, myc.bitArrayLen(inst.payload.bitarray), myc.bitArrayData(inst.payload.bitarray)),
+            .SIZE_LITERAL => return smallBits(a, out_bits, 32, inst.payload.size_literal),
+            _ => return null,
+        },
+        .i1 => |inst| switch (inst.op) {
+            .IDENTITY => return constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg0, out_bits),
+            else => return null,
+        },
+        .i2 => |inst| switch (inst.op) {
+            .CONCAT => {
+                var lo_bits: usize = 0;
+                const lo = constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg0, &lo_bits) orelse return null;
+                defer a.free(lo);
+                var hi_bits: usize = 0;
+                const hi = constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1, &hi_bits) orelse return null;
+                defer a.free(hi);
+                const total = lo_bits + hi_bits;
+                const out = a.alloc(u8, (total + 7) / 8) catch return null;
+                @memset(out, 0);
+                copyBits(out, 0, lo, 0, lo_bits);
+                copyBits(out, lo_bits, hi, 0, hi_bits);
+                out_bits.* = total;
+                return out;
+            },
+            // A crafted value has the same bits as its source operand.
+            .CRAFT => return constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg1, out_bits),
+            .FIELD => {
+                const prod_abs = abs - 1 - inst.arg0;
+                if (!isDataNode(prog[prod_abs])) return null;
+                const data = maybe_data orelse return null;
+                const idx = constIndex(io, rw, maybe_data, prog, abs - 1 - inst.arg1) orelse return null;
+                return dataFieldBits(io, a, rw, data, idx, out_bits);
+            },
+            else => return null,
+        },
+        .i3 => return null,
+    }
+}
+
+fn isDataNode(ix: myc.I) bool {
+    return switch (ix) {
+        .i0 => |z| z.class == .SPECIAL and z.payload.special == .DATA,
+        else => false,
+    };
+}
+
+fn smallBits(a: std.mem.Allocator, out_bits: *usize, nbits: usize, value: u32) ?[]const u8 {
+    const out = a.alloc(u8, (nbits + 7) / 8) catch return null;
+    @memset(out, 0);
+    var i: usize = 0;
+    while (i < nbits) : (i += 1) {
+        if ((value >> @intCast(i)) & 1 == 1) out[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+    }
+    out_bits.* = nbits;
+    return out;
+}
+
+/// dataFieldBits reads the bit-packed value of constant field `idx` out of the
+/// program data product's blob.
+fn dataFieldBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: myc.AnyValue, idx: u32, out_bits: *usize) ?[]const u8 {
+    var mt = myc.ManagedType.init(io, a, rw.ro(), data._type) catch return null;
+    defer mt.deinit();
+    const fields = switch (mt.x) {
+        .product => |p| p,
+        else => return null,
+    };
+    if (idx >= fields.len) return null;
+    var off: usize = 0;
+    for (0..idx) |k| {
+        const ft = loadType(io, a, rw, fields[k]) catch return null;
+        off += knownSize(io, a, rw, ft) catch return null;
+    }
+    const last = loadType(io, a, rw, fields[idx]) catch return null;
+    const size = knownSize(io, a, rw, last) catch return null;
+    const need = (off + size + 7) / 8;
+    const buf = a.alloc(u8, need) catch return null;
+    defer a.free(buf);
+    @memset(buf, 0);
+    if (need != 0) _ = rw.ro().get(io, data.ref.cid, buf) catch return null;
+    const out = a.alloc(u8, (size + 7) / 8) catch return null;
+    @memset(out, 0);
+    copyBits(out, 0, buf, off, size);
+    out_bits.* = size;
+    return out;
+}
+
+fn copyBits(dst: []u8, dst_off: usize, src: []const u8, src_off: usize, count: usize) void {
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const si = src_off + i;
+        const b: u8 = (src[si / 8] >> @intCast(si % 8)) & 1;
+        if (b == 1) {
+            const di = dst_off + i;
+            dst[di / 8] |= @as(u8, 1) << @intCast(di % 8);
+        }
+    }
+}
+
+fn interpretTypeBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynType, bits: []const u8, nbits: usize) !myc.DynType {
+    switch (ty) {
+        .any_type => {
+            if (nbits < myc.ANY_TYPE_BITS) return error.TypeNotStatic;
+            return loadType(io, a, rw, anyTypeAt(bits, 0));
+        },
+        .type2 => |t2| return typeFromDescriptor(a, t2, bits, nbits),
+        else => return error.TypeNotStatic,
+    }
+}
+
+/// typeFromDescriptor interprets the bits of a types.zig descriptor value of
+/// kind `t2` as the dyn.Type it describes.
+fn typeFromDescriptor(a: std.mem.Allocator, t2: myc.Type2, bits: []const u8, nbits: usize) !myc.DynType {
+    const want: usize = t2.sizeOf();
+    if (nbits < want) return error.TypeNotStatic;
+    switch (t2.code) {
+        .TYPE2 => {
+            var x: myc.Type2 = undefined;
+            @memcpy(std.mem.asBytes(&x)[0..4], bits[0..4]);
+            return .{ .type2 = x };
+        },
+        .BIT => return .{ .bit = .{} },
+        .OPAQUE => return .{ .opaque_ = .{} },
+        .ANY_PROG => return .{ .any_prog = .{} },
+        .ANY_TYPE => return .{ .any_type = .{} },
+        .ANY_VALUE => return .{ .any_value = .{} },
+        .ARRAY => return .{ .array = .{ .elem = anyTypeAt(bits, 0), .len = std.mem.readInt(u32, bits[36..40], .little) } },
+        .REF => return .{ .ref = .{ .elem = anyTypeAt(bits, 0) } },
+        .RUN => return .{ .run = .{ .elem = anyTypeAt(bits, 0) } },
+        .LIST => return .{ .list = .{ .elem = anyTypeAt(bits, 0) } },
+        .LAZY => return .{ .lazy = .{ .out = anyTypeAt(bits, 0) } },
+        .TREE => return .{ .tree = .{ .node = anyTypeAt(bits, 0) } },
+        .PROC => return .{ .proc = .{ .in = anyTypeAt(bits, 0), .out = anyTypeAt(bits, 36) } },
+        .PORT => return .{ .port = .{ .motor = anyTypeAt(bits, 0), .sensor = anyTypeAt(bits, 36) } },
+        .DISTINCT => return .{ .distinct = .{ .base = anyTypeAt(bits, 0), .mark = anyValueAt(bits, 36) } },
+        .SUM => {
+            const n = t2.data;
+            const fields = try a.allocWithOptions(myc.AnyType, n, std.mem.Alignment.@"1", null);
+            for (0..n) |k| fields[k] = anyTypeAt(bits, k * 36);
+            return .{ .sum = fields };
+        },
+        .PRODUCT => {
+            const n = t2.data;
+            const fields = try a.allocWithOptions(myc.AnyType, n, std.mem.Alignment.@"1", null);
+            for (0..n) |k| fields[k] = anyTypeAt(bits, k * 36);
+            return .{ .product = fields };
+        },
+    }
+}
+
+fn anyTypeAt(bits: []const u8, off: usize) myc.AnyType {
+    var at: myc.AnyType = undefined;
+    @memcpy(std.mem.asBytes(&at)[0..36], bits[off..][0..36]);
+    return at;
+}
+
+fn anyValueAt(bits: []const u8, off: usize) myc.AnyValue {
+    var av: myc.AnyValue = undefined;
+    @memcpy(std.mem.asBytes(&av)[0..68], bits[off..][0..68]);
+    return av;
 }
 
 /// isConcrete reports whether the MVM can process a type: no Opaque or Run

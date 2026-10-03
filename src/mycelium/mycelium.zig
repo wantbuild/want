@@ -133,6 +133,7 @@ pub const isConcrete = ana.isConcrete;
 pub const assertNoOpaque = ana.assertNoOpaque;
 pub const assertNoRun = ana.assertNoRun;
 pub const knownSize = ana.knownSize;
+pub const staticTypeOfDescriptor = ana.staticTypeOfDescriptor;
 pub const constIndex = ana.constIndex;
 // TODO: until here.
 

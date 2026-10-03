@@ -362,6 +362,16 @@ fn bitData(rw: stores.RW) !mycelium.AnyValue {
     return mycelium.AnyValue.init(mycelium.BitType, std.testing.io, rw.wo(), .{});
 }
 
+/// typeBoxData posts `at` as an AnyType value and returns program data typed
+/// AnyType, so a `data()` node is a statically-resolvable type descriptor (the
+/// type operand form CRAFT/PROC/ANY*_UNWRAP require).
+fn typeBoxData(rw: stores.RW, at: mycelium.AnyType) !mycelium.AnyValue {
+    var boxed = at;
+    const cid = try rw.wo().post(std.testing.io, 0, std.mem.asBytes(&boxed));
+    const box_ty = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
+    return .{ .ref = .{ .cid = cid }, ._type = box_ty };
+}
+
 test "analyze + check infers node info (table)" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);
@@ -567,24 +577,26 @@ test "check rejects CRAFT into an AnyValue target" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The target type node evaluates to the AnyValue erasure. AnyValue cells
-    // are assembled by MAKE_ANYVALUE, so a CRAFT into one is rejected.
+    // The target type operand is a descriptor for the AnyValue erasure.
+    // AnyValue cells are assembled by MAKE_ANYVALUE, so a CRAFT into one is
+    // rejected.
     const av_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_value = .{} });
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = av_at, .out = av_at } };
+    const bit_at = try bitAnyType(rw);
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = av_at } };
 
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     var b = mycelium.Builder.init(fba.allocator());
     defer b.deinit();
-    const in = try b.input();
-    const data = try b.data();
-    _ = try b.craft(in, data);
+    const v = try b.input();
+    const ty = try b.data();
+    _ = try b.craft(ty, v);
 
     const prog = try decodeProg(a, &b);
     const infos = try a.alloc(analyze.NodeInfo, prog.len);
-    const bit_data = try bitData(rw);
-    try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
-    try std.testing.expectError(error.CraftAnyValue, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
+    const data = try typeBoxData(rw, av_at);
+    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+    try std.testing.expectError(error.CraftAnyValue, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
 }
 
 test "check rejects CRAFT into an AnyType target" {
@@ -596,24 +608,25 @@ test "check rejects CRAFT into an AnyType target" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    // The target type node evaluates to the AnyType erasure. AnyType boxes
-    // are assembled by MAKE_ANYTYPE, so a CRAFT into one is rejected.
+    // The target type operand is a descriptor for the AnyType erasure. AnyType
+    // boxes are assembled by MAKE_ANYTYPE, so a CRAFT into one is rejected.
     const at_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .any_type = .{} });
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = at_at, .out = at_at } };
+    const bit_at = try bitAnyType(rw);
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = at_at } };
 
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     var b = mycelium.Builder.init(fba.allocator());
     defer b.deinit();
-    const in = try b.input();
-    const data = try b.data();
-    _ = try b.craft(in, data);
+    const v = try b.input();
+    const ty = try b.data();
+    _ = try b.craft(ty, v);
 
     const prog = try decodeProg(a, &b);
     const infos = try a.alloc(analyze.NodeInfo, prog.len);
-    const bit_data = try bitData(rw);
-    try analyze.analyze(std.testing.io, a, rw, ctx, bit_data, prog, infos);
-    try std.testing.expectError(error.CraftAnyType, analyze.check(std.testing.io, a, rw, ctx, bit_data, prog, infos));
+    const data = try typeBoxData(rw, at_at);
+    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+    try std.testing.expectError(error.CraftAnyType, analyze.check(std.testing.io, a, rw, ctx, data, prog, infos));
 }
 
 test "Analyzer caches program analyses by (program, input)" {
@@ -879,21 +892,24 @@ test "check rejects crafting a List from a Ref[Array] backing" {
 
     const bit_at = try bitAnyType(rw);
     const list_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .list = .{ .elem = bit_at } });
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = list_at, .out = list_at } };
 
-    // Program data typed Product[Ref[Array[Bit, 8]], B32]: a list whose
-    // backing ref keeps its Array shape.
+    // The value being crafted is typed Product[Ref[Array[Bit, 8]], B32]: a
+    // list whose backing ref keeps its Array shape.
     const Byte = mycelium.Array(mycelium.Bit, 8);
     const B32 = mycelium.Array(mycelium.Bit, 32);
     const Bad = mycelium.Product(&.{ mycelium.Ref(Byte), B32 });
-    const data = try mycelium.AnyValue.init(Bad, std.testing.io, rw.wo(), Bad{ .data = .{ .@"0" = .{ .cid = 0 }, .@"1" = 0 } });
+    const bad_at = (try mycelium.AnyValue.init(Bad, std.testing.io, rw.wo(), Bad{ .data = .{ .@"0" = .{ .cid = 0 }, .@"1" = 0 } }))._type;
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = bad_at, .out = list_at } };
+
+    // The type operand is a descriptor for List[Bit].
+    const data = try typeBoxData(rw, list_at);
 
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
     var b = mycelium.Builder.init(fba.allocator());
     defer b.deinit();
-    const ty = try b.input();
-    const v = try b.data();
+    const ty = try b.data();
+    const v = try b.input();
     _ = try b.craft(ty, v);
 
     const prog = try decodeProg(a, &b);
@@ -913,12 +929,45 @@ test "check accepts crafting a List from a Ref[Run] backing" {
 
     const bit_at = try bitAnyType(rw);
     const list_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .list = .{ .elem = bit_at } });
-    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = list_at, .out = list_at } };
 
-    // Program data typed Product[Ref[Run[Bit]], B32]: the canonical list shape.
+    // The value being crafted is typed Product[Ref[Run[Bit]], B32]: the
+    // canonical list shape.
     const B32 = mycelium.Array(mycelium.Bit, 32);
     const Good = mycelium.Product(&.{ mycelium.Ref(mycelium.Run(mycelium.Bit)), B32 });
-    const data = try mycelium.AnyValue.init(Good, std.testing.io, rw.wo(), Good{ .data = .{ .@"0" = .{ .cid = 0 }, .@"1" = 0 } });
+    const good_at = (try mycelium.AnyValue.init(Good, std.testing.io, rw.wo(), Good{ .data = .{ .@"0" = .{ .cid = 0 }, .@"1" = 0 } }))._type;
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = good_at, .out = list_at } };
+
+    // The type operand is a descriptor for List[Bit].
+    const data = try typeBoxData(rw, list_at);
+
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = mycelium.Builder.init(fba.allocator());
+    defer b.deinit();
+    const ty = try b.data();
+    const v = try b.input();
+    _ = try b.craft(ty, v);
+
+    const prog = try decodeProg(a, &b);
+    const infos = try a.alloc(analyze.NodeInfo, prog.len);
+    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+    try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
+}
+
+test "analyzer rejects a value-exemplar type operand" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A List-typed value used as CRAFT's type operand is a value exemplar, not
+    // a type descriptor; the analyzer must reject it.
+    const bit_at = try bitAnyType(rw);
+    const list_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .list = .{ .elem = bit_at } });
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = list_at, .out = list_at } };
 
     var buf: [4096]u8 = undefined;
     var fba = std.heap.FixedBufferAllocator.init(&buf);
@@ -930,6 +979,6 @@ test "check accepts crafting a List from a Ref[Run] backing" {
 
     const prog = try decodeProg(a, &b);
     const infos = try a.alloc(analyze.NodeInfo, prog.len);
-    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
-    try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
+    const data = try bitData(rw);
+    try std.testing.expectError(error.TypeNotStatic, analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos));
 }

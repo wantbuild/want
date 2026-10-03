@@ -349,6 +349,88 @@ pub fn anyTypeFor(io: std.Io, wo: stores.WO, ty: myc.DynType) !myc.AnyType {
     return ty.toAnyType(io, wo);
 }
 
+/// descAnyType returns the AnyType of a types.zig descriptor value of kind t2:
+/// a node holding the descriptor has this static type (`.type2 = t2`).
+fn descAnyType(io: std.Io, wo: stores.WO, t2: myc.Type2) !myc.AnyType {
+    return anyTypeFor(io, wo, .{ .type2 = t2 });
+}
+
+/// bitCastBytes returns a fresh buffer holding the bytes of `x`.
+fn bitCastBytes(a: std.mem.Allocator, comptime n: usize, x: anytype) ![]u8 {
+    const raw: [n]u8 = @bitCast(x);
+    const out = try a.alloc(u8, n);
+    @memcpy(out, &raw);
+    return out;
+}
+
+/// arrayDescBytes encodes a types.Array descriptor (elem AnyType + u32 len).
+fn arrayDescBytes(a: std.mem.Allocator, elem: myc.AnyType, len: u32) ![]u8 {
+    const out = try a.alloc(u8, 40);
+    const eb: [36]u8 = @bitCast(elem);
+    @memcpy(out[0..36], &eb);
+    std.mem.writeInt(u32, out[36..40], len, .little);
+    return out;
+}
+
+/// twoAnyTypes encodes a two-AnyType descriptor payload (Proc In/Out, Port
+/// motor/sensor).
+fn twoAnyTypes(a: std.mem.Allocator, x: myc.AnyType, y: myc.AnyType) ![]u8 {
+    const out = try a.alloc(u8, 72);
+    const xb: [36]u8 = @bitCast(x);
+    const yb: [36]u8 = @bitCast(y);
+    @memcpy(out[0..36], &xb);
+    @memcpy(out[36..72], &yb);
+    return out;
+}
+
+/// distinctDescBytes encodes a types.Distinct descriptor (base AnyType + mark
+/// AnyValue).
+fn distinctDescBytes(a: std.mem.Allocator, x: myc.DistinctType) ![]u8 {
+    const out = try a.alloc(u8, 104);
+    const bb: [36]u8 = @bitCast(x.base);
+    const mb: [68]u8 = @bitCast(x.mark);
+    @memcpy(out[0..36], &bb);
+    @memcpy(out[36..104], &mb);
+    return out;
+}
+
+/// packAnyTypes returns a fresh buffer holding the back-to-back AnyType
+/// encodings of `fields` (the payload of a types.Product(n)/Sum(n) descriptor).
+fn packAnyTypes(a: std.mem.Allocator, fields: []align(1) const myc.AnyType) ![]u8 {
+    const bytes = try a.alloc(u8, fields.len * 36);
+    for (fields, 0..) |f, k| {
+        const fb: [36]u8 = @bitCast(f);
+        @memcpy(bytes[k * 36 ..][0..36], &fb);
+    }
+    return bytes;
+}
+
+/// descriptorForType encodes a resolved type `dt` as a types.zig descriptor
+/// value: the little-endian bytes a TYPE2 descriptor of the matching kind
+/// is built from, plus that descriptor's own AnyType. It is a free function
+/// so tests can round-trip it (see the descriptor round-trip test below).
+pub fn descriptorForType(a: std.mem.Allocator, io: std.Io, wo: stores.WO, dt: myc.DynType) !Gen.Descriptor {
+    switch (dt) {
+        .bit => return .{ .bytes = try a.alloc(u8, 0), .ty = try descAnyType(io, wo, myc.Type2.Bit) },
+        .opaque_ => return .{ .bytes = try a.alloc(u8, 0), .ty = try descAnyType(io, wo, myc.Type2.Opaque) },
+        .any_prog => return .{ .bytes = try a.alloc(u8, 0), .ty = try descAnyType(io, wo, myc.Type2.AnyProg) },
+        .any_type => return .{ .bytes = try a.alloc(u8, 0), .ty = try descAnyType(io, wo, myc.Type2.AnyType) },
+        .any_value => return .{ .bytes = try a.alloc(u8, 0), .ty = try descAnyType(io, wo, myc.Type2.AnyValue) },
+        .type2 => |t2| return .{ .bytes = try bitCastBytes(a, 4, t2), .ty = try descAnyType(io, wo, myc.Type2._Type2) },
+        .array => |x| return .{ .bytes = try arrayDescBytes(a, x.elem, x.len), .ty = try descAnyType(io, wo, myc.Type2.Array) },
+        .ref => |x| return .{ .bytes = try bitCastBytes(a, 36, x.elem), .ty = try descAnyType(io, wo, myc.Type2.Ref) },
+        .run => |x| return .{ .bytes = try bitCastBytes(a, 36, x.elem), .ty = try descAnyType(io, wo, myc.Type2.Run) },
+        .list => |x| return .{ .bytes = try bitCastBytes(a, 36, x.elem), .ty = try descAnyType(io, wo, myc.Type2.List) },
+        .lazy => |x| return .{ .bytes = try bitCastBytes(a, 36, x.out), .ty = try descAnyType(io, wo, myc.Type2.Lazy) },
+        .tree => |x| return .{ .bytes = try bitCastBytes(a, 36, x.node), .ty = try descAnyType(io, wo, myc.Type2.Tree) },
+        .proc => |x| return .{ .bytes = try twoAnyTypes(a, x.in, x.out), .ty = try descAnyType(io, wo, myc.Type2.Proc) },
+        .port => |x| return .{ .bytes = try twoAnyTypes(a, x.motor, x.sensor), .ty = try descAnyType(io, wo, myc.Type2.Port) },
+        .distinct => |x| return .{ .bytes = try distinctDescBytes(a, x), .ty = try descAnyType(io, wo, myc.Type2.Distinct) },
+        .sum => |fields| return .{ .bytes = try packAnyTypes(a, fields), .ty = try descAnyType(io, wo, myc.Type2.Sum(@intCast(fields.len))) },
+        .product => |fields| return .{ .bytes = try packAnyTypes(a, fields), .ty = try descAnyType(io, wo, myc.Type2.Product(@intCast(fields.len))) },
+    }
+}
+
 pub const distinctTypeBytes = @bitSizeOf(myc.DistinctType) / 8;
 
 /// distinctAnyType posts a Distinct descriptor (base type plus StructDesc
@@ -624,114 +706,26 @@ pub const Gen = struct {
         }
         return self.addConst(buf[0 .. (bits + 7) / 8], at);
     }
-    /// compile-time constant and returns its node. CRAFT's type operand is a
-    /// node of the target type itself (its static type is the crafted type);
-    /// its value bits are otherwise ignored by the runtime. The exemplar is
-    /// still a real value in the program's data product, though, and that
-    /// product is synced as real values, so the exemplar must be a *valid*
-    /// zero: an AnyValue cell / AnyType descriptor (at any depth) has to name
-    /// real blobs rather than all-zero bits. writeZeroValue builds those valid
-    /// erased leaves. The recorded byte length must equal the type's runtime
-    /// bit size in bytes, since the VM slices constants out of the data
-    /// product at descriptor sizes.
-    fn craftExemplar(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.Builder.Node {
-        // Bit's descriptor is empty; post the empty blob so type-closure
-        // reads succeed for comptime-derived descriptors.
-        _ = try wo.post(io, 0, &.{});
-        var ht = try myc.ManagedType.init(io, self.alloc, self.ro, at);
-        defer ht.deinit();
-        const bits = try ht.x.sizeOf(io, self.alloc, self.ro);
-        const buf = try self.alloc.alloc(u8, (bits + 7) / 8);
-        defer self.alloc.free(buf);
-        @memset(buf, 0);
-        try self.writeZeroValue(io, wo, at, buf, 0, 0);
-        return self.addConst(buf, at);
+    /// typeNode builds a node whose value is a types.zig descriptor for the
+    /// resolved type `at` (its static type is the descriptor kind, e.g.
+    /// `.type2 = Type2.Array`). It is the type operand for CRAFT, PROC, and
+    /// ANYVALUE_UNWRAP/ANYTYPE_UNWRAP. Encoding the type as a descriptor value
+    /// keeps the program data free of target-typed values: descriptors carry
+    /// only AnyType/Type2 bits, never a `Ref[Run]` or other value that cannot
+    /// be synced.
+    fn typeNode(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType) !myc.Builder.Node {
+        const dt = try self.loadDynType(io, wo, at);
+        const desc = try self.descriptorFor(io, wo, dt);
+        defer self.alloc.free(desc.bytes);
+        return self.addConst(desc.bytes, desc.ty);
     }
 
-    /// writeZeroValue fills `buf` with a valid zero value of `at`, starting at
-    /// bit offset `bit_off`. Concrete components stay zero; an AnyValue or
-    /// AnyType leaf (which a zero value cannot represent: both name blobs) is
-    /// written as an erased Unit cell / Unit descriptor. `depth` bounds
-    /// recursion through recursive (Tree) types.
-    fn writeZeroValue(self: *Gen, io: std.Io, wo: stores.WO, at: myc.AnyType, buf: []u8, bit_off: myc.Size, depth: u32) anyerror!void {
-        if (depth > 32) return;
-        const ty = self.loadDynType(io, wo, at) catch return;
-        switch (ty) {
-            .any_value => {
-                const unit_at = try anyTypeFor(io, wo, .{ .product = &.{} });
-                const empty = try wo.post(io, 0, &.{});
-                const av = myc.AnyValue{ .ref = .{ .cid = empty }, ._type = unit_at };
-                writeBitsConcat(buf, bit_off, myc.ANY_VALUE_BITS, tightBytes(myc.AnyValue, &av));
-            },
-            .any_type => {
-                const unit_at = try anyTypeFor(io, wo, .{ .product = &.{} });
-                writeBitsConcat(buf, bit_off, myc.ANY_TYPE_BITS, tightBytes(myc.AnyType, &unit_at));
-            },
-            .product => |fields| {
-                var off = bit_off;
-                for (fields) |f| {
-                    const ft = self.loadDynType(io, wo, f) catch continue;
-                    const sz = ft.sizeOf(io, self.alloc, self.ro) catch 0;
-                    try self.writeZeroValue(io, wo, f, buf, off, depth + 1);
-                    off += sz;
-                }
-            },
-            .array => |a| {
-                const et = self.loadDynType(io, wo, a.elem) catch return;
-                const es = et.sizeOf(io, self.alloc, self.ro) catch return;
-                var off = bit_off;
-                for (0..a.len) |_| {
-                    try self.writeZeroValue(io, wo, a.elem, buf, off, depth + 1);
-                    off += es;
-                }
-            },
-            .distinct => |d| try self.writeZeroValue(io, wo, d.base, buf, bit_off, depth + 1),
-            .tree => |t| try self.writeZeroValue(io, wo, t.node, buf, bit_off, depth + 1),
-            // A Ref names a real posted value of its element type, keyed the
-            // same way a real value of that type would be.
-            .ref => |r| {
-                const pt = self.loadDynType(io, wo, r.elem) catch return;
-                const pbits = pt.sizeOf(io, self.alloc, self.ro) catch return;
-                const pbuf = try self.alloc.alloc(u8, (pbits + 7) / 8);
-                defer self.alloc.free(pbuf);
-                @memset(pbuf, 0);
-                try self.writeZeroValue(io, wo, r.elem, pbuf, 0, depth + 1);
-                const refs = pt.containsRefs(io, self.alloc, self.ro) catch false;
-                const dsk: stores.CID = if (refs) r.elem.ref.cid else 0;
-                const cid = try wo.post(io, dsk, pbuf);
-                const zero: myc.Ref(myc.Opaque) = .{ .cid = cid };
-                writeBitsConcat(buf, bit_off, myc.REF_BITS, tightBytes(myc.Ref(myc.Opaque), &zero));
-            },
-            // An empty list names a posted empty element-data blob, keyed by
-            // its element's Run type (the shared list storeKey) when the
-            // elements carry refs; leaving the ref zero would be an invalid
-            // List value.
-            .list => |l| {
-                const et = self.loadDynType(io, wo, l.elem) catch return;
-                const refs = et.containsRefs(io, self.alloc, self.ro) catch false;
-                const dsk: stores.CID = if (refs)
-                    (try anyTypeFor(io, wo, .{ .run = .{ .elem = l.elem } })).ref.cid
-                else
-                    0;
-                const empty = try wo.post(io, dsk, &.{});
-                const zero: myc.List(myc.Opaque) = .{ .ref = .{ .cid = empty }, .len = 0 };
-                writeBitsConcat(buf, bit_off, myc.LIST_BITS, tightBytes(myc.List(myc.Opaque), &zero));
-            },
-            // A data-less program still names a posted (empty) prog blob.
-            .lazy, .proc, .any_prog => {
-                const empty = try wo.post(io, 0, &.{});
-                const zero: myc.AnyProg = .{ .ref = .{ .cid = empty }, .len = 0, .has_data = false };
-                writeBitsConcat(buf, bit_off, myc.ANY_PROG_BITS, tightBytes(myc.AnyProg, &zero));
-            },
-            // A zero tag selects case 0. MAKE_SUM lays the payload out first (bit 0)
-            // with the tag in the high bits, so the case-0 payload starts at
-            // bit_off; the tag bits (above the widest payload) stay zero.
-            .sum => |cases| {
-                if (cases.len == 0) return;
-                try self.writeZeroValue(io, wo, cases[0], buf, bit_off, depth + 1);
-            },
-            else => {},
-        }
+    pub const Descriptor = struct { bytes: []u8, ty: myc.AnyType };
+
+    /// descriptorFor encodes a resolved type as a types.zig descriptor value
+    /// (the bytes) plus the descriptor's own AnyType.
+    fn descriptorFor(self: *Gen, io: std.Io, wo: stores.WO, dt: myc.DynType) !Descriptor {
+        return descriptorForType(self.alloc, io, wo, dt);
     }
 
     /// finalData builds the program's data value: the product of any recorded
@@ -829,7 +823,7 @@ pub const Gen = struct {
         // (values.storeKey), independent of len, so every list of this element
         // type shares one storeKey.
         const arr_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = elem_at, .len = @intCast(len) } });
-        const arr_exemplar = try self.craftExemplar(io, wo, arr_at);
+        const arr_exemplar = try self.typeNode(io, wo, arr_at);
         const arr_node = try self.pb.craft(arr_exemplar, bits);
         const ref = try self.pb.postRun(arr_node);
         const len_node = try self.imm(io, wo, 32, @intCast(len));
@@ -839,7 +833,7 @@ pub const Gen = struct {
         const list_bits = try self.pb.concat(ref_unit, len_unit);
         const list_ty: myc.DynType = .{ .list = .{ .elem = elem_at } };
         const list_at = try anyTypeFor(io, wo, list_ty);
-        const exemplar = try self.craftExemplar(io, wo, list_at);
+        const exemplar = try self.typeNode(io, wo, list_at);
         return self.pb.craft(exemplar, list_bits);
     }
 };
@@ -1542,7 +1536,7 @@ pub fn compileEnumValue(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     // Craft the base bits into the Enum Distinct so the runtime value carries
     // the Distinct descriptor (the base bits are layout-identical).
     const at = try distinctAnyType(io, wo, d);
-    const type_node = try gen.craftExemplar(io, wo, at);
+    const type_node = try gen.typeNode(io, wo, at);
     const crafted = try gen.pb.craft(type_node, n);
     const result: Code = .{ .node = crafted, .bits = @intCast(info.width), .ty = .{ .distinct = d } };
     return conform(io, wo, gen, scope, diags, result, expected, node);
@@ -1615,13 +1609,17 @@ pub fn isClosureType(io: std.Io, gen: *Gen, ty: ?myc.DynType) bool {
 /// must have statically-known types (spore is statically typed).
 pub fn buildCtxNode(io: std.Io, wo: stores.WO, gen: *Gen, ctx_at: myc.AnyType, captures: []const Capture) anyerror!myc.Builder.Node {
     if (captures.len == 0) {
-        const ex = try gen.craftExemplar(io, wo, ctx_at);
+        const ex = try gen.typeNode(io, wo, ctx_at);
         return gen.pb.craft(ex, try gen.imm(io, wo, 0, 0));
     }
     if (captures.len == 1) {
         const c = captures[0];
-        _ = c.code.ty orelse return error.CaptureTypeUnknown;
-        const ex = try gen.craftExemplar(io, wo, ctx_at);
+        const ct = c.code.ty orelse return error.CaptureTypeUnknown;
+        // A capture already typed as the context needs no re-type: the CRAFT
+        // would be an identity retype, which the checker rejects for Lists.
+        const ctx_ty = try gen.loadDynType(io, wo, ctx_at);
+        if (ct.eql(ctx_ty)) return c.code.node;
+        const ex = try gen.typeNode(io, wo, ctx_at);
         return gen.pb.craft(ex, c.code.node);
     }
     var acc: ?myc.Builder.Node = null;
@@ -1630,7 +1628,7 @@ pub fn buildCtxNode(io: std.Io, wo: stores.WO, gen: *Gen, ctx_at: myc.AnyType, c
         const unit = try wrapCellAsUnit(io, wo, gen, c.code.node, ct);
         acc = if (acc) |a| try gen.pb.concat(a, unit) else unit;
     }
-    const ex = try gen.craftExemplar(io, wo, ctx_at);
+    const ex = try gen.typeNode(io, wo, ctx_at);
     return gen.pb.craft(ex, acc.?);
 }
 
@@ -1659,7 +1657,7 @@ pub fn buildClosureValue(io: std.Io, wo: stores.WO, gen: *Gen, proc_value: myc.A
         try wrapCellAsUnit(io, wo, gen, proc_node, proc_ty),
     );
     const built = try buildClosureType(io, wo, inner_in_at, out_at, ctx_at);
-    const exemplar = try gen.craftExemplar(io, wo, built.at);
+    const exemplar = try gen.typeNode(io, wo, built.at);
     return .{ .node = try gen.pb.craft(exemplar, pair_bits), .ty = .{ .distinct = built.d } };
 }
 
@@ -1763,7 +1761,7 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
     if (!typesMatch(got, ht.x)) return null;
 
     const unit_at = try anyTypeFor(io, wo, exp);
-    const exemplar = try gen.craftExemplar(io, wo, unit_at);
+    const exemplar = try gen.typeNode(io, wo, unit_at);
     const crafted = try gen.pb.craft(exemplar, result.node);
     return Code{ .node = crafted, .bits = result.bits, .ty = exp };
 }
@@ -1908,7 +1906,7 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
                 bits = try gen.pb.concat(bits.?, e_unit);
             }
             const arr_at = try anyTypeFor(io, wo, exp);
-            const type_node = try gen.craftExemplar(io, wo, arr_at);
+            const type_node = try gen.typeNode(io, wo, arr_at);
             const crafted = try gen.pb.craft(type_node, bits.?);
             return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = exp }, expected, node);
         },
@@ -1960,7 +1958,7 @@ fn concatCellNeedsWrap(declared: myc.DynType) bool {
 /// product's CRAFT.
 pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.Node, declared: myc.DynType) anyerror!myc.Builder.Node {
     const unit_at = try anyTypeFor(io, wo, .{ .product = &.{try anyTypeFor(io, wo, declared)} });
-    const exemplar = try gen.craftExemplar(io, wo, unit_at);
+    const exemplar = try gen.typeNode(io, wo, unit_at);
     return gen.pb.craft(exemplar, node);
 }
 
@@ -1974,7 +1972,7 @@ pub fn anyValueCell(io: std.Io, wo: stores.WO, gen: *Gen, code: Code) anyerror!m
     const ref_v = try gen.pb.postRef(code.node);
     const at_buf = tightBytes(myc.AnyType, &at);
     const at_node = try gen.addConst(at_buf, try anyTypeFor(io, wo, .{ .any_type = .{} }));
-    const type_node = try gen.craftExemplar(io, wo, at);
+    const type_node = try gen.typeNode(io, wo, at);
     const ref_t = try gen.pb.anyTypeUnwrap(type_node, at_node);
     const t2 = try gen.addConst(at_buf[32..36], try anyTypeFor(io, wo, .{ .type2 = myc.Type2._Type2 }));
     return gen.pb.makeAnyValue(ref_v, ref_t, t2);
@@ -2019,7 +2017,7 @@ pub fn wrapAnyValue(ro: stores.RO, io: std.Io, wo: stores.WO, alloc: std.mem.All
     // in = LOAD(ANYVALUE_UNWRAP(T_in, input)). The cell's descriptor is
     // T_in, so the check cannot fail.
     const input_node = try pb.input();
-    const in_exemplar = try gen.craftExemplar(io, wo, in_at);
+    const in_exemplar = try gen.typeNode(io, wo, in_at);
     const ref_in = try pb.anyValueUnwrap(in_exemplar, input_node);
     const val_in = try pb.loadRef(ref_in);
 
@@ -2147,7 +2145,7 @@ pub fn compileProductVals(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
         field_bits = if (field_bits) |b| try gen.pb.concat(b, field_node) else field_node;
     }
     const prod_type = try structAnyType(io, wo, .product, fields);
-    const type_node = try gen.craftExemplar(io, wo, prod_type);
+    const type_node = try gen.typeNode(io, wo, prod_type);
     const crafted = try gen.pb.craft(type_node, field_bits.?);
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .product = fields } }, expected, node);
 }
@@ -2247,7 +2245,7 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
     }
 
     const built = try buildStructType(io, wo, layout);
-    const type_node = try gen.craftExemplar(io, wo, built.at);
+    const type_node = try gen.typeNode(io, wo, built.at);
     const crafted = try gen.pb.craft(type_node, bits.?);
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
@@ -2359,9 +2357,9 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     // union's base Sum, then crafted into the Distinct so the value carries
     // the union's descriptor.
     const built = try buildUnionType(io, wo, layout);
-    const sum_exemplar = try gen.craftExemplar(io, wo, built.d.base);
+    const sum_exemplar = try gen.typeNode(io, wo, built.d.base);
     const sum_node = try gen.pb.makeSum(sum_exemplar, try gen.pb.indexConst(@intCast(sel_u)), payload);
-    const type_node = try gen.craftExemplar(io, wo, built.at);
+    const type_node = try gen.typeNode(io, wo, built.at);
     const crafted = try gen.pb.craft(type_node, sum_node);
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
 }
@@ -2405,7 +2403,7 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
         try gen.imm(io, wo, 0, 0);
 
     const sum_at = try structAnyType(io, wo, .sum, fields);
-    const type_node = try gen.craftExemplar(io, wo, sum_at);
+    const type_node = try gen.typeNode(io, wo, sum_at);
     const built = try gen.pb.makeSum(type_node, try gen.pb.indexConst(@intCast(sel)), payload);
     return conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, value);
 }
@@ -2528,7 +2526,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                     const packed_cells = try gen.pb.concat(a_unit, b_unit);
                     const list_at = try anyTypeFor(io, wo, list_ty);
                     const arr_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = list_at, .len = 2 });
-                    const type_node = try gen.craftExemplar(io, wo, arr_at);
+                    const type_node = try gen.typeNode(io, wo, arr_at);
                     const cells = try gen.pb.craft(type_node, packed_cells);
                     const result: Code = .{ .node = try gen.pb.listConcat(cells), .ty = list_ty };
                     return conform(io, wo, gen, scope, diags, result, expected, node);
@@ -2723,7 +2721,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 // The type node is self-describing, exactly like CRAFT's
                 // exemplar: a zero-valued constant whose static type is T.
                 // Its value bits are never read; only its type matters.
-                const type_node = try gen.craftExemplar(io, wo, try anyTypeFor(io, wo, ty));
+                const type_node = try gen.typeNode(io, wo, try anyTypeFor(io, wo, ty));
                 const av = try compileAST(io, wo, gen, scope, diags, kids[2], null);
                 // Compile-time type node first (arg0), matching CRAFT.
                 const unwrapped = try gen.pb.anyValueUnwrap(type_node, av.node);
@@ -2766,7 +2764,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 if (kids.len != 3) return error.UnsupportedBody;
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), kids[1]);
                 const ty_at = try anyTypeFor(io, wo, ty);
-                const type_node = try gen.craftExemplar(io, wo, ty_at);
+                const type_node = try gen.typeNode(io, wo, ty_at);
                 const box = try compileAST(io, wo, gen, scope, diags, kids[2], null);
                 const ref_ty: myc.DynType = .{ .ref = .{ .elem = ty_at } };
                 const result: Code = .{ .node = try gen.pb.anyTypeUnwrap(type_node, box.node), .bits = dynTypeBits(ref_ty), .ty = ref_ty };
@@ -2787,7 +2785,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                         // A 3+ parameter recursion's concat-built input is
                         // nested; craft it into the lambda's flat parameter
                         // product so its FIELD bindings resolve.
-                        const exemplar = try gen.craftExemplar(io, wo, flat);
+                        const exemplar = try gen.typeNode(io, wo, flat);
                         input_node = try gen.pb.craft(exemplar, input_node);
                     }
                 }
@@ -2799,16 +2797,18 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                     const out_ty = gen.ret_ty orelse expected;
                     if (out_ty) |rt| {
                         if (classifyExpected(rt) != .any) {
-                            // Normalize both the live result and the
-                            // dead-arm placeholder to the declared return
-                            // shape, so every match arm is a single cell
-                            // of that shape.
-                            const out_at = try anyTypeFor(io, wo, rt);
-                            const exemplar = try gen.craftExemplar(io, wo, out_at);
-                            const crafted = try gen.pb.craft(exemplar, result.node);
-                            result = .{ .node = crafted, .ty = rt };
+                            result.ty = rt;
                             if (std.meta.activeTag(rt) == .array) {
                                 result.bits = @intCast(rt.array.len);
+                            }
+                            // Normalize the SELF apply's analyzed shape to the
+                            // declared return shape. A List return needs no
+                            // re-craft (the apply already analyzes as the
+                            // list type, and a List->List CRAFT is rejected).
+                            if (std.meta.activeTag(rt) != .list) {
+                                const out_at = try anyTypeFor(io, wo, rt);
+                                const exemplar = try gen.typeNode(io, wo, out_at);
+                                result.node = try gen.pb.craft(exemplar, result.node);
                             }
                         }
                     }
@@ -3076,7 +3076,7 @@ pub fn compileXor(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .bits => |n| {
             const out_ty = try bitWidthTy(io, wo, n);
             const out_at = try anyTypeFor(io, wo, out_ty);
-            const out_ex = try gen.craftExemplar(io, wo, out_at);
+            const out_ex = try gen.typeNode(io, wo, out_at);
             var bits: myc.Builder.Node = undefined;
             if (n == 0) {
                 bits = try gen.imm(io, wo, 0, 0);
@@ -3084,7 +3084,7 @@ pub fn compileXor(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
                 // Reinterpret each operand as the result array so SLOT can
                 // index it: an operand's node may be a bit string whose static
                 // type is an array but whose shape is a product.
-                const in_ex = try gen.craftExemplar(io, wo, out_at);
+                const in_ex = try gen.typeNode(io, wo, out_at);
                 const a_arr = try gen.pb.craft(in_ex, a.node);
                 const b_arr = try gen.pb.craft(in_ex, b.node);
                 const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
@@ -3114,7 +3114,7 @@ fn bitXorNode(io: std.Io, wo: stores.WO, gen: *Gen, a: myc.Builder.Node, b: myc.
     const a_unit = try wrapCellAsUnit(io, wo, gen, a, bit_ty);
     const b_unit = try wrapCellAsUnit(io, wo, gen, b, bit_ty);
     const sel_bits = try gen.pb.concat(a_unit, b_unit);
-    const sel_ex = try gen.craftExemplar(io, wo, try anyTypeFor(io, wo, try bitWidthTy(io, wo, 2)));
+    const sel_ex = try gen.typeNode(io, wo, try anyTypeFor(io, wo, try bitWidthTy(io, wo, 2)));
     const sel = try gen.pb.craft(sel_ex, sel_bits);
     const table = try gen.imm(io, wo, 4, 0b0110);
     return gen.pb.mux(table, sel);
@@ -3296,7 +3296,7 @@ pub fn applyOperand(ng: *Gen, io: std.Io, wo: stores.WO, fn_node: myc.Builder.No
     const ctx_unit = try wrapCellAsUnit(io, wo, ng, ctx_cell, parts.ctx_ty);
     const arg_unit = try wrapCellAsUnit(io, wo, ng, arg, parts.in_ty);
     const joined = try ng.pb.concat(ctx_unit, arg_unit);
-    const exemplar = try ng.craftExemplar(io, wo, parts.proc_in_at);
+    const exemplar = try ng.typeNode(io, wo, parts.proc_in_at);
     const input = try ng.pb.craft(exemplar, joined);
     return ng.pb.apply(proc_cell, input);
 }
@@ -3407,20 +3407,17 @@ fn loopRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node, i
     const next = try ng.pb.cond(gate, try applyOperand(ng, io, wo, transition, in_dyn.product[1], state));
     // A proc descriptor's out may be AnyValue (e.g. a bare B32 return), so
     // re-craft the transition result to T before it is CONCAT'd.
-    const t_ex = try ng.craftExemplar(io, wo, out_at);
+    const t_ex = try ng.typeNode(io, wo, out_at);
     const next_t = try ng.pb.craft(t_ex, next);
     const sr_unit = try wrapUnitAt(io, wo, ng, should_run, in_dyn.product[0]);
     const tr_unit = try wrapUnitAt(io, wo, ng, transition, in_dyn.product[1]);
     const pair = try ng.pb.concat(sr_unit, tr_unit);
     const next_unit = try wrapUnitAt(io, wo, ng, next_t, out_at);
     const joined = try ng.pb.concat(pair, next_unit);
-    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const exemplar = try ng.typeNode(io, wo, in_at);
     const rec_in = try ng.pb.craft(exemplar, joined);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
-    // Re-craft the recursion result to T: a SELF apply's dead-arm placeholder
-    // is shaped by its input type, which here is the packed engine product.
-    const rec_t = try ng.pb.craft(t_ex, rec);
-    const on_true = try ng.pb.cond(gate, rec_t);
+    const on_true = try ng.pb.cond(gate, rec);
     const on_false = try ng.pb.condNot(gate, state);
     return ng.pb.unite(on_true, on_false);
 }
@@ -3441,13 +3438,11 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     // out-of-range zero cell, and applying the proc to it could fault (e.g. a
     // string concat dereferencing a null ref).
     const mapped = try ng.pb.condNot(done, try applyOperand(ng, io, wo, map_fn, in_dyn.product[0], elem));
-    // Re-craft the mapped element to F: the proc descriptor's out may be
-    // AnyValue, which LIST_APPEND/CONCAT cannot size statically.
+    // The map proc's declared out is corrected to the element type F (see
+    // procWithOut), so `mapped` is already typed F; no re-craft is needed.
     const list_dyn = try ng.loadDynType(io, wo, out_at);
     if (std.meta.activeTag(list_dyn) != .list) return error.ExpectedProcType;
-    const f_ex = try ng.craftExemplar(io, wo, list_dyn.list.elem);
-    const mapped_t = try ng.pb.craft(f_ex, mapped);
-    const out2 = try ng.pb.listAppend(out, mapped_t);
+    const out2 = try ng.pb.listAppend(out, mapped);
     const i_next = try add32Node(ng, io, wo, i, try ng.imm(io, wo, 32, 1));
     const fn_unit = try wrapUnitAt(io, wo, ng, map_fn, in_dyn.product[0]);
     const src_unit = try wrapUnitAt(io, wo, ng, src, in_dyn.product[1]);
@@ -3456,13 +3451,10 @@ fn listMapRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.Node
     const c0 = try ng.pb.concat(fn_unit, src_unit);
     const c1 = try ng.pb.concat(c0, out_unit);
     const c2 = try ng.pb.concat(c1, i_unit);
-    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const exemplar = try ng.typeNode(io, wo, in_at);
     const rec_in = try ng.pb.craft(exemplar, c2);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
-    // Re-craft to List[F]: the dead-arm placeholder is shaped by the packed
-    // engine input otherwise.
-    const rec_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), rec);
-    const on_recurse = try ng.pb.condNot(done, rec_t);
+    const on_recurse = try ng.pb.condNot(done, rec);
     const on_base = try ng.pb.cond(done, out);
     return ng.pb.unite(on_recurse, on_base);
 }
@@ -3482,31 +3474,25 @@ fn listFilterRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.N
     // Guard the predicate apply on !done: on the final iteration `elem` is the
     // out-of-range zero cell, and applying the predicate to it could fault.
     const keep = try ng.pb.condNot(done, try applyOperand(ng, io, wo, pred_fn, in_dyn.product[0], elem));
-    // Re-craft the element to E: the list's element descriptor may differ from
-    // the raw slot cell that LIST_APPEND cannot size statically.
+    // The list's element descriptor is the source list's (filter preserves the
+    // element type), so `elem` is already typed E; no re-craft is needed.
     const list_dyn = try ng.loadDynType(io, wo, out_at);
     if (std.meta.activeTag(list_dyn) != .list) return error.FilterUnsupportedContainer;
-    const e_ex = try ng.craftExemplar(io, wo, list_dyn.list.elem);
-    const elem_t = try ng.pb.craft(e_ex, elem);
-    const appended = try ng.pb.condNot(done, try ng.pb.listAppend(out, elem_t));
+    const appended = try ng.pb.condNot(done, try ng.pb.listAppend(out, elem));
     // out2 = keep ? appended : out, selected bitwise since both are List[E].
     const out2 = try ng.pb.unite(try ng.pb.cond(keep, appended), try ng.pb.condNot(keep, out));
-    const out2_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), out2);
     const i_next = try add32Node(ng, io, wo, i, try ng.imm(io, wo, 32, 1));
     const fn_unit = try wrapUnitAt(io, wo, ng, pred_fn, in_dyn.product[0]);
     const src_unit = try wrapUnitAt(io, wo, ng, src, in_dyn.product[1]);
-    const out_unit = try wrapUnitAt(io, wo, ng, out2_t, out_at);
+    const out_unit = try wrapUnitAt(io, wo, ng, out2, out_at);
     const i_unit = try wrapUnitAt(io, wo, ng, i_next, in_dyn.product[3]);
     const c0 = try ng.pb.concat(fn_unit, src_unit);
     const c1 = try ng.pb.concat(c0, out_unit);
     const c2 = try ng.pb.concat(c1, i_unit);
-    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const exemplar = try ng.typeNode(io, wo, in_at);
     const rec_in = try ng.pb.craft(exemplar, c2);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
-    // Re-craft to List[E]: the dead-arm placeholder is shaped by the packed
-    // engine input otherwise.
-    const rec_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), rec);
-    const on_recurse = try ng.pb.condNot(done, rec_t);
+    const on_recurse = try ng.pb.condNot(done, rec);
     const on_base = try ng.pb.cond(done, out);
     return ng.pb.unite(on_recurse, on_base);
 }
@@ -3519,7 +3505,7 @@ fn concatListNodes(io: std.Io, wo: stores.WO, gen: *Gen, list_ty: myc.DynType, l
     const b_unit = try wrapCellAsUnit(io, wo, gen, b, list_ty);
     const joined = try gen.pb.concat(a_unit, b_unit);
     const arr_at = try myc.AnyType.init(myc.ArrayType, io, wo, .{ .elem = list_at, .len = 2 });
-    const type_node = try gen.craftExemplar(io, wo, arr_at);
+    const type_node = try gen.typeNode(io, wo, arr_at);
     const cells = try gen.pb.craft(type_node, joined);
     return gen.pb.listConcat(cells);
 }
@@ -3550,13 +3536,10 @@ fn listFlattenRecurBody(ng: *Gen, io: std.Io, wo: stores.WO, input: myc.Builder.
     const i_unit = try wrapUnitAt(io, wo, ng, i_next, in_dyn.product[2]);
     const c0 = try ng.pb.concat(src_unit, out_unit);
     const c1 = try ng.pb.concat(c0, i_unit);
-    const exemplar = try ng.craftExemplar(io, wo, in_at);
+    const exemplar = try ng.typeNode(io, wo, in_at);
     const rec_in = try ng.pb.craft(exemplar, c1);
     const rec = try ng.pb.apply(try ng.pb.selfNode(), rec_in);
-    // Re-craft to List[T]: the dead-arm placeholder is shaped by the packed
-    // engine input otherwise.
-    const rec_t = try ng.pb.craft(try ng.craftExemplar(io, wo, out_at), rec);
-    const on_recurse = try ng.pb.condNot(done, rec_t);
+    const on_recurse = try ng.pb.condNot(done, rec);
     const on_base = try ng.pb.cond(done, out);
     return ng.pb.unite(on_recurse, on_base);
 }
@@ -3600,7 +3583,7 @@ pub fn compileLoop(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     const pair = try gen.pb.concat(sr_unit, tr_unit);
     const init_unit = try wrapUnitAt(io, wo, gen, init.node, T_at);
     const joined = try gen.pb.concat(pair, init_unit);
-    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const exemplar = try gen.typeNode(io, wo, in_at);
     const engine_in = try gen.pb.craft(exemplar, joined);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
@@ -3695,7 +3678,7 @@ fn compileFlattenArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
         }
         bits = try concatTree(gen, nodes);
     }
-    const exemplar = try gen.craftExemplar(io, wo, out_at);
+    const exemplar = try gen.typeNode(io, wo, out_at);
     const result: Code = .{ .node = try gen.pb.craft(exemplar, bits), .ty = out_ty };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
@@ -3727,7 +3710,7 @@ fn compileFlattenList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
     const zero_unit = try wrapUnitAt(io, wo, gen, zero, fields[2]);
     const c0 = try gen.pb.concat(src_unit, out_unit);
     const c1 = try gen.pb.concat(c0, zero_unit);
-    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const exemplar = try gen.typeNode(io, wo, in_at);
     const engine_in = try gen.pb.craft(exemplar, c1);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
@@ -3775,7 +3758,7 @@ fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     defer std.heap.page_allocator.free(nodes);
     // Re-craft each result to F: the proc descriptor's out may be AnyValue,
     // which CONCAT cannot size statically.
-    const f_ex = try gen.craftExemplar(io, wo, fp.out_at);
+    const f_ex = try gen.typeNode(io, wo, fp.out_at);
     var k: u32 = 0;
     while (k < n) : (k += 1) {
         const slot = try gen.pb.slot(container.node, try gen.pb.indexConst(k));
@@ -3788,7 +3771,7 @@ fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
 
     const out_ty: myc.DynType = .{ .array = .{ .elem = fp.out_at, .len = n } };
     const out_at = try anyTypeFor(io, wo, out_ty);
-    const exemplar = try gen.craftExemplar(io, wo, out_at);
+    const exemplar = try gen.typeNode(io, wo, out_at);
     const result: Code = .{ .node = try gen.pb.craft(exemplar, bits), .ty = out_ty };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
@@ -3825,7 +3808,7 @@ fn compileMapList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     const c0 = try gen.pb.concat(fn_unit, src_unit);
     const c1 = try gen.pb.concat(c0, out_unit);
     const c2 = try gen.pb.concat(c1, zero_unit);
-    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const exemplar = try gen.typeNode(io, wo, in_at);
     const engine_in = try gen.pb.craft(exemplar, c2);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
@@ -3868,7 +3851,7 @@ fn compileFilterList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags:
     const c0 = try gen.pb.concat(fn_unit, src_unit);
     const c1 = try gen.pb.concat(c0, out_unit);
     const c2 = try gen.pb.concat(c1, zero_unit);
-    const exemplar = try gen.craftExemplar(io, wo, in_at);
+    const exemplar = try gen.typeNode(io, wo, in_at);
     const engine_in = try gen.pb.craft(exemplar, c2);
     const result: Code = .{
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
@@ -3941,7 +3924,7 @@ pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
 
     // Build the flat In value.
     const in_node = if (nargs == 1) nodes[0] else if (nargs == 0) blk: {
-        const ex = try gen.craftExemplar(io, wo, parts.in_at);
+        const ex = try gen.typeNode(io, wo, parts.in_at);
         break :blk try gen.pb.craft(ex, try gen.imm(io, wo, 0, 0));
     } else blk: {
         var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, nodes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnit(io, wo, gen, nodes[1], try gen.loadDynType(io, wo, arg_types[1])));
@@ -3958,7 +3941,7 @@ pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     const ctx_unit = try wrapCellAsUnit(io, wo, gen, ctx_cell, parts.ctx_ty);
     const in_unit = try wrapCellAsUnit(io, wo, gen, in_node, parts.in_ty);
     const joined = try gen.pb.concat(ctx_unit, in_unit);
-    const exemplar = try gen.craftExemplar(io, wo, parts.proc_in_at);
+    const exemplar = try gen.typeNode(io, wo, parts.proc_in_at);
     const input = try gen.pb.craft(exemplar, joined);
 
     const result: Code = .{
@@ -4088,7 +4071,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         else => .{ .ctx = try structAnyType(io, wo, .product, &.{}), .in = pd.in },
     };
     const ctx_wrap_at = try structAnyType(io, wo, .product, &.{decl.ctx});
-    const ctx_ex = try gen.craftExemplar(io, wo, ctx_wrap_at);
+    const ctx_ex = try gen.typeNode(io, wo, ctx_wrap_at);
     const ctx_unit = try gen.pb.craft(ctx_ex, try gen.imm(io, wo, 0, 0));
     const in_node = if (nargs == 1)
         (try wrapCellAsUnit(io, wo, gen, args[0], arg_codes[0].ty orelse return error.CannotInfer))
@@ -4096,7 +4079,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         // Zero arguments: the callee's In is the empty product; craft an
         // empty cell typed as that declared In so it forms a single field.
         const in_wrap_at = try structAnyType(io, wo, .product, &.{decl.in});
-        const in_ex = try gen.craftExemplar(io, wo, in_wrap_at);
+        const in_ex = try gen.typeNode(io, wo, in_wrap_at);
         break :blk try gen.pb.craft(in_ex, try gen.imm(io, wo, 0, 0));
     } else blk: {
         var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, args[0], arg_codes[0].ty orelse return error.CannotInfer), try wrapCellAsUnit(io, wo, gen, args[1], arg_codes[1].ty orelse return error.CannotInfer));
@@ -4114,14 +4097,14 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // declared parameter types so the binding resolves.
     if (nargs >= 3) {
         if (calleeFlatInput(io, wo, gen, head)) |flat| {
-            const exemplar = try gen.craftExemplar(io, wo, flat);
+            const exemplar = try gen.typeNode(io, wo, flat);
             return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty }, expected, node);
         }
         // The callee's declaration (an imported closure: no parameter table
         // in this file) is unavailable, so shape the flat product from the
         // compiled arguments' static types.
         if (argsFlatType(io, wo, arg_codes[0..nargs])) |flat| {
-            const exemplar = try gen.craftExemplar(io, wo, flat);
+            const exemplar = try gen.typeNode(io, wo, flat);
             return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty }, expected, node);
         }
     }
@@ -4213,7 +4196,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         nodes[0]
     else if (nargs == 0) blk: {
         // An empty input is the declared (empty) product value.
-        const exemplar = try gen.craftExemplar(io, wo, in_descriptor);
+        const exemplar = try gen.typeNode(io, wo, in_descriptor);
         break :blk try gen.pb.craft(exemplar, try gen.imm(io, wo, 0, 0));
     } else blk: {
         var acc = try gen.pb.concat(try wrapCellAsUnit(io, wo, gen, nodes[0], try gen.loadDynType(io, wo, arg_types[0])), try wrapCellAsUnit(io, wo, gen, nodes[1], try gen.loadDynType(io, wo, arg_types[1])));
@@ -4221,7 +4204,7 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         break :blk acc;
     };
     if (nargs >= 3) {
-        const exemplar = try gen.craftExemplar(io, wo, in_descriptor);
+        const exemplar = try gen.typeNode(io, wo, in_descriptor);
         const input_node = try gen.pb.craft(exemplar, in_node);
         return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), input_node), .bits = out_bits, .ty = out_ty };
     }
@@ -4501,4 +4484,61 @@ pub fn isSelfRef(tree: astx.Tree, node: ast_mod.Node) bool {
 /// (no closure-context first parameter), as recorded by proc_input_flag.
 pub fn isProcInput(v: myc.AnyValue) bool {
     return v._type.type2.code == .PROC and v._type.type2.data == proc_input_flag;
+}
+
+test "descriptorFor round-trips every DynType through staticTypeOfDescriptor" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const wo = store.wo();
+    const rw = store.rw();
+    const page = std.heap.page_allocator;
+
+    // The decoder allocates the per-variant field slices and loadType seeds an
+    // arena that is intentionally never freed per call; scope them all here.
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try anyTypeFor(io, wo, .{ .bit = .{} });
+    const b32_at = try anyTypeFor(io, wo, .{ .array = .{ .elem = bit_at, .len = 32 } });
+
+    const fields = try page.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer page.free(fields);
+    fields[0] = bit_at;
+    fields[1] = b32_at;
+    const prod_at = try structAnyType(io, wo, .product, fields);
+    const sum_at = try structAnyType(io, wo, .sum, fields);
+
+    const unit_av = try myc.AnyValue.init(myc.Unit, io, wo, myc.Unit{ .data = .{} });
+
+    const variants = [_]myc.DynType{
+        .{ .bit = .{} },
+        .{ .opaque_ = .{} },
+        .{ .any_prog = .{} },
+        .{ .any_type = .{} },
+        .{ .any_value = .{} },
+        .{ .type2 = myc.Type2.Product(2) },
+        .{ .array = .{ .elem = bit_at, .len = 7 } },
+        .{ .ref = .{ .elem = prod_at } },
+        .{ .run = .{ .elem = prod_at } },
+        .{ .list = .{ .elem = prod_at } },
+        .{ .lazy = .{ .out = prod_at } },
+        .{ .tree = .{ .node = prod_at } },
+        .{ .proc = .{ .in = prod_at, .out = sum_at } },
+        .{ .port = .{ .motor = prod_at, .sensor = sum_at } },
+        .{ .distinct = .{ .base = bit_at, .mark = unit_av } },
+        .{ .sum = fields },
+        .{ .product = fields },
+    };
+
+    for (variants) |t| {
+        const desc = try descriptorForType(a, io, wo, t);
+        const got = try myc.staticTypeOfDescriptor(io, a, rw, desc.ty, desc.bytes);
+        if (!t.eql(got)) {
+            std.debug.print("descriptor round-trip mismatch for {s}\n", .{@tagName(t)});
+            return error.DescriptorRoundTripMismatch;
+        }
+    }
 }

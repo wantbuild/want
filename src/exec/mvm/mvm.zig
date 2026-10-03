@@ -319,60 +319,6 @@ fn writeBitsAt(dst: []u8, bit_off: u64, len: u64, src: []const u8) void {
     }
 }
 
-/// writeExemplar fills buf at bit_off with a valid zero value of `at`.
-/// Concrete components stay zero, but an AnyValue or AnyType leaf names a
-/// real blob, so it is written as an erased Unit cell / Unit descriptor. The
-/// call-graph analyzer walks a program's constant data, and a zero descriptor
-/// there would fail to load; exemplars are type operands the lowerer never
-/// emits, so only the walk needs them to be valid.
-fn writeExemplar(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allocator, at: myc.AnyType, buf: []u8, bit_off: u64, depth: u32) anyerror!void {
-    if (depth > 32) return;
-    var mt = myc.ManagedType.init(io, alloc, reads, at) catch return;
-    defer mt.deinit();
-    switch (mt.x) {
-        .any_value => {
-            const unit_at = try myc.AnyType.initDyn(io, wo, .{ .product = &.{} });
-            const empty = try wo.post(io, 0, &.{});
-            var av = myc.AnyValue{ .ref = .{ .cid = empty }, ._type = unit_at };
-            writeBitsAt(buf, bit_off, myc.ANY_VALUE_BITS, myc.asBytes(myc.AnyValue, &av));
-        },
-        .any_type => {
-            var unit_at = try myc.AnyType.initDyn(io, wo, .{ .product = &.{} });
-            writeBitsAt(buf, bit_off, myc.ANY_TYPE_BITS, myc.asBytes(myc.AnyType, &unit_at));
-        },
-        .product => |fields| {
-            var off = bit_off;
-            for (fields) |f| {
-                var ft = myc.ManagedType.init(io, alloc, reads, f) catch continue;
-                defer ft.deinit();
-                const sz = ft.x.sizeOf(io, alloc, reads) catch 0;
-                try writeExemplar(io, reads, wo, alloc, f, buf, off, depth + 1);
-                off += sz;
-            }
-        },
-        .array => |a| {
-            var et = myc.ManagedType.init(io, alloc, reads, a.elem) catch return;
-            defer et.deinit();
-            const es = try et.x.sizeOf(io, alloc, reads);
-            var off = bit_off;
-            for (0..a.len) |_| {
-                try writeExemplar(io, reads, wo, alloc, a.elem, buf, off, depth + 1);
-                off += es;
-            }
-        },
-        .distinct => |d| try writeExemplar(io, reads, wo, alloc, d.base, buf, bit_off, depth + 1),
-        .tree => |t| try writeExemplar(io, reads, wo, alloc, t.node, buf, bit_off, depth + 1),
-        .sum => |cases| {
-            if (cases.len == 0) return;
-            try writeExemplar(io, reads, wo, alloc, cases[0], buf, bit_off, depth + 1);
-        },
-        // Refs, lists, procs and further leaves: a zero ref cid is fine for a
-        // type operand that is never emitted (the walker reads a zero cid and
-        // gives up on it).
-        else => {},
-    }
-}
-
 /// buildAdapter generates a Proc[AnyValue, AnyValue] adapter around `proc`:
 /// it unwraps the AnyValue input to the proc's input type `in_at`, applies
 /// the proc, and returns the result as an AnyValue (boxing a concretely typed
@@ -398,21 +344,15 @@ fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allo
     const proc_node = try consts.add(alloc, pb, &prog_buf, proc_at);
 
     // The argument: a proc whose input is AnyValue consumes the cell itself;
-    // any other input is unwrapped to in_at and loaded. The exemplar is a
-    // type operand only; it still has to be a valid zero for the call-graph
-    // walk, which reads the program's constant data.
+    // any other input is unwrapped to in_at and loaded. The type operand is a
+    // descriptor constant: the AnyType value itself, so the analyzer resolves
+    // it with staticType (an exemplar would be rejected as a value).
     const input_node = try pb.input();
+    const any_type_at = try myc.AnyType.initDyn(io, wo, .{ .any_type = .{} });
     const arg = if (in_at.type2.code == .ANY_VALUE) input_node else blk: {
-        var ht = try myc.ManagedType.init(io, alloc, reads, in_at);
-        defer ht.deinit();
-        var bits = try ht.x.sizeOf(io, alloc, reads);
-        if (bits == 0) bits = 1;
-        const zeros = try alloc.alloc(u8, (bits + 7) / 8);
-        defer alloc.free(zeros);
-        @memset(zeros, 0);
-        try writeExemplar(io, reads, wo, alloc, in_at, zeros, 0, 0);
-        const exemplar = try consts.add(alloc, pb, zeros, in_at);
-        break :blk try pb.loadRef(try pb.anyValueUnwrap(exemplar, input_node));
+        var in_box = in_at;
+        const in_desc = try consts.add(alloc, pb, myc.asBytes(myc.AnyType, &in_box), any_type_at);
+        break :blk try pb.loadRef(try pb.anyValueUnwrap(in_desc, input_node));
     };
 
     // The result: box a concretely typed result into an AnyValue cell; an
@@ -425,18 +365,10 @@ fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allo
         const ref_v = try pb.postRef(applied);
         var at = out_at;
         const at_bytes = myc.asBytes(myc.AnyType, &at);
-        const any_type_at = try myc.AnyType.initDyn(io, wo, .{ .any_type = .{} });
         const at_node = try consts.add(alloc, pb, at_bytes, any_type_at);
-        var ot = try myc.ManagedType.init(io, alloc, reads, out_at);
-        defer ot.deinit();
-        var obits = try ot.x.sizeOf(io, alloc, reads);
-        if (obits == 0) obits = 1;
-        const ozero = try alloc.alloc(u8, (obits + 7) / 8);
-        defer alloc.free(ozero);
-        @memset(ozero, 0);
-        try writeExemplar(io, reads, wo, alloc, out_at, ozero, 0, 0);
-        const out_exemplar = try consts.add(alloc, pb, ozero, out_at);
-        const ref_t = try pb.anyTypeUnwrap(out_exemplar, at_node);
+        var out_box = out_at;
+        const out_desc = try consts.add(alloc, pb, myc.asBytes(myc.AnyType, &out_box), any_type_at);
+        const ref_t = try pb.anyTypeUnwrap(out_desc, at_node);
         const t2_at = try myc.AnyType.initDyn(io, wo, .{ .type2 = myc.Type2._Type2 });
         const t2 = try consts.add(alloc, pb, at_bytes[myc.REF_BITS / 8 ..][0..4], t2_at);
         break :blk try pb.makeAnyValue(ref_v, ref_t, t2);

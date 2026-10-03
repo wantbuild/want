@@ -47,5 +47,5 @@ sys    = (#import "want:sys")
         .stdout  = (linux.stdout ctx)
     })
 
-    (res 0)
+    (#anyValue (res 0))
 }

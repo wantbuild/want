@@ -180,6 +180,29 @@ fn emptyAv(wo: myc.WO) !myc.AnyValue {
     return .{ ._type = at, .ref = .{ .cid = cid } };
 }
 
+/// anyTypeOfValue builds the AnyType descriptor of T by posting a zero value.
+/// The value bytes are never read; only the descriptor is used.
+fn anyTypeOfValue(comptime T: type, wo: stores.WO) !myc.AnyType {
+    const v: T = std.mem.zeroes(T);
+    return (try myc.AnyValue.init(T, std.testing.io, wo, v))._type;
+}
+
+/// typeBoxData posts `at` as an AnyType value and returns program data typed
+/// AnyType, so a `data()` node is a statically-resolvable type descriptor (the
+/// type operand form CRAFT/MAKE_SUM/ANY*_UNWRAP require).
+fn typeBoxData(wo: stores.WO, at: myc.AnyType) !myc.AnyValue {
+    var boxed = at;
+    const cid = try wo.post(std.testing.io, 0, std.mem.asBytes(&boxed));
+    const box_ty = try myc.AnyType.initDyn(std.testing.io, wo, .{ .any_type = .{} });
+    return .{ .ref = .{ .cid = cid }, ._type = box_ty };
+}
+
+/// setTypeData stores `at`'s descriptor as the program's data, so a `data()`
+/// node in the body resolves to it statically.
+fn setTypeData(b: *myc.Builder, wo: stores.WO, comptime T: type) !void {
+    b.setData(try typeBoxData(wo, try anyTypeOfValue(T, wo)));
+}
+
 /// buildOne is a program body that ignores its input and evaluates to Bit 1.
 fn buildOne(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.one();
@@ -230,14 +253,16 @@ fn buildUncraftOne(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.uncraft(try b.one());
 }
 
-/// buildCraftOne crafts Bit 1 from a Bit 0 exemplar and a Bit 1 value.
-fn buildCraftOne(b: *myc.Builder, _: stores.WO) !void {
-    _ = try b.craft(try b.zero(), try b.one());
+/// buildCraftOne crafts Bit 1 from the Bit descriptor and a Bit 1 value.
+fn buildCraftOne(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Bit);
+    _ = try b.craft(try b.data(), try b.one());
 }
 
-/// buildCraftWord crafts Array[Bit, 16] 0x1234 from an exemplar and value.
-fn buildCraftWord(b: *myc.Builder, _: stores.WO) !void {
-    _ = try b.craft(try b.bitArray(16, 0), try b.bitArray(16, 0x1234));
+/// buildCraftWord crafts Array[Bit, 16] 0x1234 from its descriptor and value.
+fn buildCraftWord(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, u16);
+    _ = try b.craft(try b.data(), try b.bitArray(16, 0x1234));
 }
 
 /// buildSection evaluates to bits [0, 16) of a Size constant, exercising a
@@ -263,16 +288,18 @@ fn buildSlotBitZero(b: *myc.Builder, _: stores.WO) !void {
 }
 
 /// buildField crafts a Product[u8, u16] from a 24-bit constant typed by the
-/// input, then selects field 1 with a PICK_BYTES.
-fn buildField(b: *myc.Builder, _: stores.WO) !void {
-    const prod = try b.craft(try b.input(), try b.bitArray(24, 0xABCDEF));
+/// product descriptor in DATA, then selects field 1 with a PICK_BYTES.
+fn buildField(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Product(&.{ u8, u16 }));
+    const prod = try b.craft(try b.data(), try b.bitArray(24, 0xABCDEF));
     _ = try b.field(prod, try b.sizeConst(1));
 }
 
 /// buildSlot crafts an Array[u8, 3] from a 24-bit constant typed by the
-/// input, then selects slot 1 with a PICK_BYTES.
-fn buildSlot(b: *myc.Builder, _: stores.WO) !void {
-    const arr = try b.craft(try b.input(), try b.bitArray(24, 0xABCDEF));
+/// array descriptor in DATA, then selects slot 1 with a PICK_BYTES.
+fn buildSlot(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Array(u8, 3));
+    const arr = try b.craft(try b.data(), try b.bitArray(24, 0xABCDEF));
     _ = try b.slot(arr, try b.sizeConst(1));
 }
 
@@ -281,16 +308,18 @@ fn buildLoadInput(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.loadRef(try b.input());
 }
 
-/// buildSum builds a Sum[u8, u16] whose case 1 holds 0xBEEF; the input is the
-/// statically-known Sum type.
-fn buildSum(b: *myc.Builder, _: stores.WO) !void {
-    _ = try b.makeSum(try b.input(), try b.sizeConst(1), try b.bitArray(16, 0xBEEF));
+/// buildSum builds a Sum[u8, u16] whose case 1 holds 0xBEEF; DATA is the
+/// statically-known Sum descriptor.
+fn buildSum(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Sum(&.{ u8, u16 }));
+    _ = try b.makeSum(try b.data(), try b.sizeConst(1), try b.bitArray(16, 0xBEEF));
 }
 
 /// buildSumNarrow builds Sum[u8, u16] case 0, whose payload is narrower than
 /// the sum's widest field.
-fn buildSumNarrow(b: *myc.Builder, _: stores.WO) !void {
-    _ = try b.makeSum(try b.input(), try b.sizeConst(0), try b.bitArray(8, 0xAB));
+fn buildSumNarrow(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Sum(&.{ u8, u16 }));
+    _ = try b.makeSum(try b.data(), try b.sizeConst(0), try b.bitArray(8, 0xAB));
 }
 
 /// buildPostLoad posts a 16-bit constant and loads it back through its Ref.
@@ -353,16 +382,19 @@ fn buildIdentityInput(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.identity(try b.input());
 }
 
-/// buildUnit crafts the empty product from a zero-width value.
-fn buildUnit(b: *myc.Builder, _: stores.WO) !void {
-    _ = try b.craft(try b.input(), try b.bitArray(0, 0));
+/// buildUnit crafts the empty product from a zero-width value and the Unit
+/// descriptor in DATA.
+fn buildUnit(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Unit);
+    _ = try b.craft(try b.data(), try b.bitArray(0, 0));
 }
 
 /// buildWideField crafts Product[u32, u64] from the concatenation of three
 /// Size constants and selects field 1: 64 bits, a misc-pooled result.
-fn buildWideField(b: *myc.Builder, _: stores.WO) !void {
+fn buildWideField(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Product(&.{ u32, u64 }));
     const v = try b.concat(try concatPair(b), try b.sizeConst(0x03333333));
-    const prod = try b.craft(try b.input(), v);
+    const prod = try b.craft(try b.data(), v);
     _ = try b.field(prod, try b.sizeConst(1));
 }
 
@@ -380,8 +412,9 @@ fn buildLoadWide(b: *myc.Builder, _: stores.WO) !void {
 
 /// buildSumRef builds Sum[Ref[u16], u16] case 0 from a posted Ref, so both the
 /// payload and the sum are wider than a word.
-fn buildSumRef(b: *myc.Builder, _: stores.WO) !void {
-    _ = try b.makeSum(try b.input(), try b.sizeConst(0), try b.postRef(try b.bitArray(16, 0xBEEF)));
+fn buildSumRef(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Sum(&.{ myc.Ref(u16), u16 }));
+    _ = try b.makeSum(try b.data(), try b.sizeConst(0), try b.postRef(try b.bitArray(16, 0xBEEF)));
 }
 
 /// buildSlotWide selects bit 33 of a 64-bit value: the operand is misc-pooled
@@ -420,11 +453,11 @@ fn buildApplyData(b: *myc.Builder, s: stores.WO) !void {
     _ = try b.apply(proc_node, try b.sizeConst(0));
 }
 
-/// buildUnwrapInput unwraps the AnyValue input as its declared u16 and loads
-/// the value out of the cell.
-fn buildUnwrapInput(b: *myc.Builder, _: stores.WO) !void {
-    const exemplar = try b.craft(try b.bitArray(16, 0), try b.bitArray(16, 0));
-    _ = try b.loadRef(try b.anyValueUnwrap(exemplar, try b.input()));
+/// buildUnwrapInput unwraps the AnyValue input as its declared u16 (via the
+/// u16 descriptor in DATA) and loads the value out of the cell.
+fn buildUnwrapInput(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, u16);
+    _ = try b.loadRef(try b.anyValueUnwrap(try b.data(), try b.input()));
 }
 
 /// buildEqTrue compares two equal byte constants.
@@ -442,10 +475,11 @@ fn buildMux(b: *myc.Builder, _: stores.WO) !void {
     _ = try b.mux(try b.bitArray(8, 0b1001_0110), try b.bitArray(3, 1));
 }
 
-/// buildMuxNibble picks a 4-bit element out of a two-element table; the input
-/// supplies the table's type as its exemplar.
-fn buildMuxNibble(b: *myc.Builder, _: stores.WO) !void {
-    const table = try b.craft(try b.input(), try b.bitArray(8, 0xAB));
+/// buildMuxNibble picks a 4-bit element out of a two-element table; the
+/// table's Array[u4,2] descriptor is carried in DATA.
+fn buildMuxNibble(b: *myc.Builder, wo: stores.WO) !void {
+    try setTypeData(b, wo, myc.Array(u4, 2));
+    const table = try b.craft(try b.data(), try b.bitArray(8, 0xAB));
     _ = try b.mux(table, try b.bitArray(1, 0));
 }
 
