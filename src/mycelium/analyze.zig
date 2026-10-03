@@ -73,13 +73,23 @@ pub const Callee = struct {
 /// callee and everything that depends on it without leaving stale edges.
 pub const Lyzer = struct {
     a: std.mem.Allocator,
-    mem: stores.Mem,
+    /// mem is the descriptor store this analyzer owns and mints into, unless
+    /// `shared` is set.
+    mem: stores.Mem = undefined,
+    /// shared, when set, is the descriptor store this analyzer mints and reads
+    /// through. Shards of one Translator share a single store, so a descriptor
+    /// minted by one shard is visible to every other. The owner outlives this
+    /// analyzer.
+    shared: ?*stores.Mem = null,
     cache: std.AutoHashMapUnmanaged(ProgKey, *ProgInfo),
     /// rcs maps a callee program's cid to the caller keys that reference it.
     rcs: std.AutoHashMapUnmanaged(stores.CID, std.ArrayListUnmanaged(ProgKey)),
     /// rw_overlay backs readStore; it must live at a stable address because
     /// the RO/RW values it hands out point back at it.
     rw_overlay: stores.OverlayRW = undefined,
+    /// mutex makes one analyzer safe for concurrent callers. The public entry
+    /// points take it; the internal *Locked functions assume it is held.
+    mutex: std.Io.Mutex = .init,
 
     pub fn init(a: std.mem.Allocator) Lyzer {
         return .{
@@ -88,6 +98,23 @@ pub const Lyzer = struct {
             .cache = .{},
             .rcs = .{},
         };
+    }
+
+    /// initShared creates an analyzer that mints and reads descriptors through
+    /// `mem` instead of a store of its own. The caller owns `mem` and must
+    /// outlive this analyzer.
+    pub fn initShared(a: std.mem.Allocator, mem: *stores.Mem) Lyzer {
+        return .{
+            .a = a,
+            .shared = mem,
+            .cache = .{},
+            .rcs = .{},
+        };
+    }
+
+    /// store returns the descriptor store this analyzer reads and writes.
+    fn store(self: *Lyzer) *stores.Mem {
+        return self.shared orelse &self.mem;
     }
 
     pub fn deinit(self: *Lyzer) void {
@@ -103,14 +130,14 @@ pub const Lyzer = struct {
         while (rit.next()) |entry| entry.value_ptr.deinit(self.a);
         self.rcs.deinit(self.a);
 
-        self.mem.deinit();
+        if (self.shared == null) self.mem.deinit();
     }
 
-    /// store returns the store analysis runs against: descriptors minted during
-    /// analysis are posted to the analyzer's private mem, and reads fall
-    /// through to `s`.
+    /// readStore returns the store analysis runs against: descriptors minted
+    /// during analysis are posted to the analyzer's descriptor store, and reads
+    /// fall through to `s`.
     fn readStore(self: *Lyzer, s: stores.RO) stores.RW {
-        self.rw_overlay = .{ .a = self.mem.rw(), .b = s };
+        self.rw_overlay = .{ .a = self.store().rw(), .b = s };
         return self.rw_overlay.rw();
     }
 
@@ -118,7 +145,7 @@ pub const Lyzer = struct {
     /// later processing (e.g. the mvm's bytecode compiler) must load a cached
     /// analysis' descriptors can read them back.
     pub fn memRO(self: *Lyzer) stores.RO {
-        return self.mem.ro();
+        return self.store().ro();
     }
 
     fn loadProg(self: *Lyzer, io: std.Io, s: stores.RO, ctx: ProgCtx, anyprog: myc.AnyProg, a: std.mem.Allocator) !Prog {
@@ -152,6 +179,13 @@ pub const Lyzer = struct {
     /// use. The returned ProgInfo is owned by the analyzer and stays valid
     /// until it is evicted or the analyzer is deinitialized.
     pub fn analyze(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.analyzeLocked(io, s, pctx, aprog);
+    }
+
+    /// analyzeLocked is analyze with the analyzer's mutex already held.
+    fn analyzeLocked(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
         const key = ProgKey{ .prog = aprog.ref.cid, .in = progIn(pctx) };
         if (self.cache.get(key)) |info| return info;
 
@@ -160,7 +194,7 @@ pub const Lyzer = struct {
         var inserted = false;
         errdefer {
             if (inserted) {
-                self.evict(key.prog);
+                self.evictLocked(key.prog);
             } else {
                 info.arena.deinit();
                 self.a.destroy(info);
@@ -213,7 +247,7 @@ pub const Lyzer = struct {
         // uncached: the caller's own types do not depend on it, so this is not
         // an error, and it has no cached analysis to evict.
         for (unique.items) |c| {
-            _ = self.analyze(io, s, c.ctx, c.aprog) catch continue;
+            _ = self.analyzeLocked(io, s, c.ctx, c.aprog) catch continue;
             try self.addCaller(c.aprog.ref.cid, key);
         }
         return info;
@@ -231,6 +265,13 @@ pub const Lyzer = struct {
     /// so no cached analysis is left holding an edge to a missing entry. It is
     /// safe on cyclic call graphs (including direct recursion).
     pub fn evict(self: *Lyzer, prog: stores.CID) void {
+        self.mutex.lockUncancelable(std.Options.debug_io);
+        defer self.mutex.unlock(std.Options.debug_io);
+        self.evictLocked(prog);
+    }
+
+    /// evictLocked is evict with the analyzer's mutex already held.
+    fn evictLocked(self: *Lyzer, prog: stores.CID) void {
         var stack: std.ArrayListUnmanaged(ProgKey) = .empty;
         defer stack.deinit(self.a);
         var visited: std.AutoHashMapUnmanaged(ProgKey, void) = .empty;
@@ -275,17 +316,24 @@ pub const Lyzer = struct {
     /// validates it and every program in its call graph. Nothing that fails a
     /// check may be lowered, so the Translator compiles through this.
     pub fn check(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
-        const info: *ProgInfo = @constCast(try self.analyze(io, s, pctx, aprog));
-        try self.checkGraph(io, s, info);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.checkLocked(io, s, pctx, aprog);
+    }
+
+    /// checkLocked is check with the analyzer's mutex already held.
+    fn checkLocked(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg) !*const ProgInfo {
+        const info: *ProgInfo = @constCast(try self.analyzeLocked(io, s, pctx, aprog));
+        try self.checkGraphLocked(io, s, info);
         return info;
     }
 
-    /// checkGraph validates info and then every callee it references. A callee
-    /// that fails to analyze is an error here, unlike in analyze, which leaves
-    /// unanalyzable referenced values uncached: the caller is about to lower
-    /// this program and must not lower anything uncheckable. The checking flag
-    /// lets cyclic call graphs terminate.
-    fn checkGraph(self: *Lyzer, io: std.Io, s: stores.RW, info: *ProgInfo) !void {
+    /// checkGraphLocked validates info and then every callee it references. A
+    /// callee that fails to analyze is an error here, unlike in analyze, which
+    /// leaves unanalyzable referenced values uncached: the caller is about to
+    /// lower this program and must not lower anything uncheckable. The checking
+    /// flag lets cyclic call graphs terminate.
+    fn checkGraphLocked(self: *Lyzer, io: std.Io, s: stores.RW, info: *ProgInfo) !void {
         if (info.checked or info.checking) return;
         info.checking = true;
         defer info.checking = false;
@@ -299,8 +347,8 @@ pub const Lyzer = struct {
         try outer.assertNoOpaque(io, a, rw, info.input.nodes, info.nodes);
 
         for (info.callees) |c| {
-            const child: *ProgInfo = @constCast(try self.analyze(io, s, c.ctx, c.aprog));
-            try self.checkGraph(io, s, child);
+            const child: *ProgInfo = @constCast(try self.analyzeLocked(io, s, c.ctx, c.aprog));
+            try self.checkGraphLocked(io, s, child);
         }
         info.checked = true;
     }
@@ -309,7 +357,9 @@ pub const Lyzer = struct {
     /// rejected node, exactly like the free checkReport, but reuses a cached
     /// analysis instead of re-analyzing.
     pub fn checkReport(self: *Lyzer, io: std.Io, s: stores.RW, pctx: ProgCtx, aprog: myc.AnyProg, fail: *CheckFail) !*const ProgInfo {
-        const info = self.analyze(io, s, pctx, aprog) catch |e| {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const info = self.analyzeLocked(io, s, pctx, aprog) catch |e| {
             fail.* = .{ .err = e };
             return e;
         };

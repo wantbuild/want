@@ -11,7 +11,7 @@ test "vm state transitions" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
-    var tr = Translator.init(
+    var tr = try Translator.init(
         std.testing.io,
         alloc,
         mem.rw(),
@@ -74,7 +74,7 @@ test "ask suspends a nested frame and resumes it" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
-    var tr = Translator.init(
+    var tr = try Translator.init(
         std.testing.io,
         alloc,
         mem.rw(),
@@ -130,7 +130,7 @@ test "reset while a frame is suspended drops its handle" {
     var mem = stores.Mem.init(alloc);
     defer mem.deinit();
 
-    var tr = Translator.init(
+    var tr = try Translator.init(
         std.testing.io,
         alloc,
         mem.rw(),

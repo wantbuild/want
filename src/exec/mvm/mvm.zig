@@ -353,11 +353,13 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
         else => return error.NotAProc,
     };
     const prog = try myc.load(myc.AnyProg, io, ro, .{ .cid = proc.ref.cid });
-    const out_at = procBodyOut(tr, io, jc.allocator, jc.store.wo(), ro, prog, pd.in, pd.out);
+    // The body-output probe deliberately avoids the cached analysis (see
+    // Translator.bodyOut); it returns the body's concrete result type.
+    const out_at = tr.bodyOut(prog, pd.in, pd.out, jc.store.wo()) catch pd.out;
 
-    // Descriptors found by analysis may live in the analyzer's private store;
-    // read through both it and the job store while building the adapter.
-    var read_chain = [2]stores.RO{ ro, tr.analyzer.memRO() };
+    // Descriptors found by analysis live in the translator's shared analyzer
+    // store; read through it and the job store while building the adapter.
+    var read_chain = [2]stores.RO{ ro, tr.memRO() };
     const chain: []const stores.RO = &read_chain;
     const reads = stores.unionRO(&chain);
     const adapter = try buildAdapter(io, reads, jc.store.wo(), jc.allocator, proc, pd.in, out_at);
@@ -383,49 +385,6 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
         result = try myc.load(myc.AnyValue, io, ro, .{ .cid = result.ref.cid });
     }
     return .{ .ok = .{ .value = result } };
-}
-
-/// procBodyOut returns the type of `prog`'s final node, analyzed under the
-/// proc's declared input. A permissive AnyValue output (the Work shape) does
-/// not match a concretely typed body, and only the body's real result type
-/// lets the adapter compile and box correctly.
-///
-/// The probe uses the free analyzer rather than Lyzer.analyze: it must not
-/// enter the shared analysis cache (that would record the body under the
-/// permissive output and poison the real compile), and it must not touch the
-/// analyzer's maps, which parallel jobs already synchronize through the
-/// translator's mutex.
-fn procBodyOut(tr: anytype, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, ro: stores.RO, prog: myc.AnyProg, in_at: myc.AnyType, fallback: myc.AnyType) myc.AnyType {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    // Load the program's data value and instruction slots (the analyzer's
-    // loader is private, so this mirrors its decoding).
-    const buf = a.alloc(u8, prog.payloadBytes()) catch return fallback;
-    const n = ro.get(io, prog.ref.cid, buf) catch return fallback;
-    if (n < buf.len) return fallback;
-    const data: ?myc.AnyValue = if (prog.has_data) blk: {
-        var av: myc.AnyValue = undefined;
-        const dst: *[myc.ANY_VALUE_BYTES]u8 = @ptrCast(&av);
-        @memcpy(dst, buf[0..myc.ANY_VALUE_BYTES]);
-        break :blk av;
-    } else null;
-    const base: usize = if (prog.has_data) myc.ANY_VALUE_BYTES else 0;
-    const nodes = a.alloc(myc.I, prog.len) catch return fallback;
-    for (nodes, 0..) |*node, k| {
-        const off = base + k * @sizeOf(u32);
-        node.* = myc.Builder.decode(std.mem.readInt(u32, buf[off..][0..4], .little));
-    }
-    const infos = a.alloc(myc.NodeInfo, prog.len) catch return fallback;
-
-    // Body types may reference descriptors minted into the analyzer's private
-    // store while loading the program, so read through it and the job store;
-    // descriptors minted by the probe land there too, as Lyzer.analyze would.
-    var reads = stores.OverlayRW{ .a = tr.analyzer.mem.rw(), .b = ro };
-    myc.analyze(io, a, reads.rw(), .{ .proc = .{ .in = in_at, .out = fallback } }, data, nodes, infos) catch return fallback;
-    if (infos.len == 0) return fallback;
-    return myc.AnyType.initDyn(io, wo, infos[infos.len - 1].type_) catch return fallback;
 }
 
 /// sameType reports whether two AnyType descriptors name the same type, by

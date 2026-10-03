@@ -58,7 +58,7 @@ pub const Domain = struct {
     pub fn init(io: std.Io, a: std.mem.Allocator, store: stores.RW) !Domain {
         const tr = try a.create(Translator);
         errdefer a.destroy(tr);
-        tr.* = Translator.init(io, a, store);
+        tr.* = try Translator.init(io, a, store);
         errdefer tr.deinit();
         try @import("accelerators.zig").install(io, tr);
         return .{ .translator = tr, .owns = a };
@@ -121,6 +121,16 @@ pub const VM = struct {
     /// frames is the return-address stack: one entry per active call, each
     /// owning its function's compiled reference.
     frames: std.ArrayList(Cont) = .empty,
+    /// data_cache memoizes the pooled copy of each function's immutable
+    /// data-section value, keyed by the function pointer. The cache owns one
+    /// reference to every entry; it is dropped on reset and deinit.
+    data_cache: std.AutoHashMapUnmanaged(usize, DataRef) = .empty,
+
+    /// DataRef names a memoized data value: its pool and slot.
+    pub const DataRef = struct {
+        code: Pool.Code,
+        slot: u32,
+    };
 
     /// IOState is what the VM is expecting from the outside world
     pub const IOState = struct {
@@ -147,6 +157,7 @@ pub const VM = struct {
     /// It releases all VM-owned memory.
     pub fn deinit(vm: *VM) void {
         vm.dropContinuations();
+        vm.dropDataCache();
         vm.frames.deinit(vm.alloc);
         vm.stack.deinit(vm.alloc);
         vm.values.deinit(vm.alloc);
@@ -156,10 +167,21 @@ pub const VM = struct {
     /// but does not necessarily release resources.
     pub fn reset(vm: *VM) void {
         vm.dropContinuations();
+        vm.dropDataCache();
         vm.stack.clearRetainingCapacity();
         vm.values.clear(vm.alloc);
         vm.status = .RESET;
         vm.meter = .{};
+    }
+
+    /// dropDataCache releases the reference the VM holds on every memoized data
+    /// value and empties the cache.
+    fn dropDataCache(vm: *VM) void {
+        var it = vm.data_cache.valueIterator();
+        while (it.next()) |ref| vm.values.incrCode(ref.code, ref.slot, -1);
+        vm.data_cache.deinit(vm.alloc);
+        // deinit leaves the map undefined; keep it usable for a later deinit.
+        vm.data_cache = .empty;
     }
 
     /// dropContinuations releases every live continuation's compiled handle.
@@ -182,11 +204,9 @@ pub const VM = struct {
         if (vm.status != .RESET) return error.NotReset;
         const io = vm.domain.translator.io;
         const proc_ty = try myc.Proc(In, Out).mtype(io, vm.store.wo());
-        var in_mt = try myc.ManagedType.init(io, vm.alloc, vm.store.ro(), proc_ty.proc.in);
-        defer in_mt.deinit();
-        var out_mt = try myc.ManagedType.init(io, vm.alloc, vm.store.ro(), proc_ty.proc.out);
-        defer out_mt.deinit();
-        const compiled = try vm.domain.translator.compileProc(in_mt.x, out_mt.x, proc.prog);
+        // The descriptor already carries the resolved in/out AnyTypes, so
+        // compile against them directly instead of re-resolving DynTypes.
+        const compiled = try vm.domain.translator.compileProcAny(proc_ty.proc.in, proc_ty.proc.out, proc.prog);
         // The pool entry owns the compiled reference from here on; disposing
         // it releases the reference back to the translator.
         const handle = try vm.values.addT(Translator.Compiled, compiled);
@@ -204,9 +224,7 @@ pub const VM = struct {
         if (vm.status != .RESET) return error.NotReset;
         const io = vm.domain.translator.io;
         const lazy_ty = try myc.Lazy(Out).mtype(io, vm.store.wo());
-        var out_mt = try myc.ManagedType.init(io, vm.alloc, vm.store.ro(), lazy_ty.lazy.out);
-        defer out_mt.deinit();
-        const compiled = try vm.domain.translator.compileLazy(out_mt.x, lazy.prog);
+        const compiled = try vm.domain.translator.compileLazyAny(lazy_ty.lazy.out, lazy.prog);
         const handle = try vm.values.addT(Translator.Compiled, compiled);
         vm.next = .{ .stf = compiled.stf, .userdata = compiled.userdata, .pc = 0, .base = 0, .handle = handle };
         vm.status = .RUNNING;

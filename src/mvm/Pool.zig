@@ -131,6 +131,14 @@ pub fn incrRC(self: *Self, idx: anytype, delta: i32) void {
     }
 }
 
+/// incrCode is incrRC for a runtime code: it adjusts the reference count of the
+/// value at `raw` in the pool `code` names.
+pub fn incrCode(self: *Self, code: Code, raw: u32, delta: i32) void {
+    switch (code) {
+        inline else => |c| self.incrRC(Index(c){ .data = raw }, delta),
+    }
+}
+
 pub fn addType(self: *Self, x: Type) Index(.TYPE) {
     _ = self;
     _ = x;

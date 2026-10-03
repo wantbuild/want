@@ -38,29 +38,82 @@ const Entry = struct {
     compiled: Compiled,
 };
 
+/// Flight is the single-flight record for one compile key: the first caller
+/// compiles, later callers wait and reuse the result. A failed compile leaves
+/// the flight reusable so the next caller retries (as an uncached compile
+/// would). Flights live until the Translator is deinitialized.
+const Flight = struct {
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    state: State = .running,
+    compiled: Compiled = undefined,
+    err: ?anyerror = null,
+
+    const State = enum { running, done, failed };
+};
+
+/// MAX_SHARDS bounds the analyzer shards a translator keeps: each shard owns
+/// one analysis cache, so the cap bounds memory.
+const MAX_SHARDS = 8;
+
 io: std.Io,
 allocator: std.mem.Allocator,
 /// store is where the translator mints the descriptors it needs (program
 /// contexts). The caller owns it, and it must outlive the Translator.
 store: stores.RW,
-/// mutex guards all translator state: the analyzer, the cache, the accels,
-/// and compilation itself. A Compiled is immutable once built, so callers may
-/// run it without the lock; only compile/install/release/gc take it.
+/// mutex guards the cache, the accels, the in-flight table, and compilation
+/// bookkeeping. It is never held while a program analyzes or lowers, so
+/// different programs compile concurrently (one leader per key).
 mutex: std.Io.Mutex = .init,
 /// accels maps a canonical proc key to its native implementation. Entries are
 /// installed per domain at setup and live for the translator's lifetime; they
 /// are not reference-counted (release is a no-op for them).
 accels: std.AutoHashMap(myc.ProgKey, Compiled),
-analyzer: Analyzer,
+/// shared_mem is the descriptor store every analyzer shard mints into, so a
+/// descriptor minted while analyzing one program is visible to the lowering
+/// of another and to callers outside the translator.
+shared_mem: *stores.Mem,
+/// shards are independent analyzer analysis caches. Each shard is safe for
+/// concurrent callers; different shards analyze programs in parallel.
+shards: []*Analyzer,
+shard_cursor: std.atomic.Value(usize) = .init(0),
+/// in_flight single-flights compiles: one leader per key, followers wait for
+/// its result instead of repeating the analysis.
+in_flight: std.AutoHashMapUnmanaged(myc.ProgKey, *Flight) = .empty,
 cache: std.AutoHashMap(myc.ProgKey, Entry),
 
-pub fn init(io: std.Io, a: std.mem.Allocator, store: stores.RW) Self {
+pub fn init(io: std.Io, a: std.mem.Allocator, store: stores.RW) !Self {
+    const shared_mem = try a.create(stores.Mem);
+    errdefer a.destroy(shared_mem);
+    shared_mem.* = stores.Mem.init(a);
+    errdefer shared_mem.deinit();
+
+    var n = std.Thread.getCpuCount() catch 1;
+    if (n == 0) n = 1;
+    n = @min(n, MAX_SHARDS);
+    const shards = try a.alloc(*Analyzer, n);
+    errdefer a.free(shards);
+    var made: usize = 0;
+    errdefer {
+        for (shards[0..made]) |s| {
+            s.deinit();
+            a.destroy(s);
+        }
+    }
+    for (shards) |*slot| {
+        const shard = try a.create(Analyzer);
+        shard.* = Analyzer.initShared(a, shared_mem);
+        slot.* = shard;
+        made += 1;
+    }
+
     return .{
         .io = io,
         .allocator = a,
         .store = store,
+        .shared_mem = shared_mem,
+        .shards = shards,
         .accels = std.AutoHashMap(myc.ProgKey, Compiled).init(a),
-        .analyzer = Analyzer.init(a),
         .cache = std.AutoHashMap(myc.ProgKey, Entry).init(a),
     };
 }
@@ -71,8 +124,43 @@ pub fn deinit(self: *Self) void {
     var it = self.cache.iterator();
     while (it.next()) |kv| freeCompiled(self, kv.value_ptr.compiled);
     self.cache.deinit();
+
+    var fit = self.in_flight.iterator();
+    while (fit.next()) |kv| self.allocator.destroy(kv.value_ptr.*);
+    self.in_flight.deinit(self.allocator);
+
     self.accels.deinit();
-    self.analyzer.deinit();
+
+    for (self.shards) |s| {
+        s.deinit();
+        self.allocator.destroy(s);
+    }
+    self.allocator.free(self.shards);
+
+    self.shared_mem.deinit();
+    self.allocator.destroy(self.shared_mem);
+}
+
+/// memRO exposes the descriptor store shared by every analyzer shard, so a
+/// caller whose later processing (the executor building an adapter) can read
+/// descriptors minted during analysis.
+pub fn memRO(self: *Self) stores.RO {
+    return self.shared_mem.ro();
+}
+
+/// compileProcAny is compileProc for an already-resolved input/output
+/// descriptor pair, skipping the descriptor re-posting toAnyType would do.
+/// Every successful call adds a reference to the cache entry; hand the
+/// returned Compiled to release() when it is no longer needed.
+pub fn compileProcAny(self: *Self, in_at: myc.AnyType, out_at: myc.AnyType, prog: myc.AnyProg) !Compiled {
+    const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
+    return self.compile(ctx, prog);
+}
+
+/// compileLazyAny is compileLazy for an already-resolved output descriptor.
+pub fn compileLazyAny(self: *Self, out_at: myc.AnyType, prog: myc.AnyProg) !Compiled {
+    const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
+    return self.compile(ctx, prog);
 }
 
 /// compileProc returns a function that executes proc under Proc[In, Out].
@@ -81,8 +169,7 @@ pub fn deinit(self: *Self) void {
 pub fn compileProc(self: *Self, in: myc.DynType, out: myc.DynType, prog: myc.AnyProg) !Compiled {
     const in_at = try in.toAnyType(self.io, self.store.wo());
     const out_at = try out.toAnyType(self.io, self.store.wo());
-    const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_at, .out = out_at } };
-    return self.compile(ctx, prog);
+    return self.compileProcAny(in_at, out_at, prog);
 }
 
 /// compileLazy returns a function that evaluates prog under Lazy[Out].
@@ -90,8 +177,46 @@ pub fn compileProc(self: *Self, in: myc.DynType, out: myc.DynType, prog: myc.Any
 /// returned Compiled to release() when it is no longer needed.
 pub fn compileLazy(self: *Self, out: myc.DynType, prog: myc.AnyProg) !Compiled {
     const out_at = try out.toAnyType(self.io, self.store.wo());
-    const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
-    return self.compile(ctx, prog);
+    return self.compileLazyAny(out_at, prog);
+}
+
+/// bodyOut returns the concrete result type of `prog`'s final node under the
+/// proc input `in_at`. The probe deliberately uses the free analyzer rather
+/// than the cached analysis: the analyzer's key ignores the output, and SELF
+/// nodes type themselves from the context's declared output, so recording the
+/// body under the permissive `fallback` output would poison the real compile.
+/// The returned descriptor is minted into `wo`; its children live in the
+/// shared analyzer store exposed by memRO.
+pub fn bodyOut(self: *Self, prog: myc.AnyProg, in_at: myc.AnyType, fallback: myc.AnyType, wo: stores.WO) !myc.AnyType {
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Load the program's data value and instruction slots (mirrors the
+    // analyzer's private loader).
+    const buf = try a.alloc(u8, prog.payloadBytes());
+    const n = try self.store.ro().get(self.io, prog.ref.cid, buf);
+    if (n < buf.len) return error.ShortProg;
+    const data: ?myc.AnyValue = if (prog.has_data) blk: {
+        var av: myc.AnyValue = undefined;
+        const dst: *[myc.ANY_VALUE_BYTES]u8 = @ptrCast(&av);
+        @memcpy(dst, buf[0..myc.ANY_VALUE_BYTES]);
+        break :blk av;
+    } else null;
+    const base: usize = if (prog.has_data) myc.ANY_VALUE_BYTES else 0;
+    const nodes = try a.alloc(myc.I, prog.len);
+    for (nodes, 0..) |*node, k| {
+        const off = base + k * @sizeOf(u32);
+        node.* = myc.Builder.decode(std.mem.readInt(u32, buf[off..][0..4], .little));
+    }
+    const infos = try a.alloc(myc.NodeInfo, prog.len);
+
+    // Descriptors minted by the probe land in the shared analyzer store, as
+    // the analyzer's own analysis would.
+    var reads = stores.OverlayRW{ .a = self.shared_mem.rw(), .b = self.store.ro() };
+    try myc.analyze(self.io, a, reads.rw(), .{ .proc = .{ .in = in_at, .out = fallback } }, data, nodes, infos);
+    if (infos.len == 0) return error.NoResult;
+    return myc.AnyType.initDyn(self.io, wo, infos[infos.len - 1].type_);
 }
 
 fn keyOf(prog: myc.AnyProg, ctx: myc.ProgCtx) myc.ProgKey {
@@ -102,6 +227,11 @@ fn keyOf(prog: myc.AnyProg, ctx: myc.ProgCtx) myc.ProgKey {
             .lazy => 0,
         },
     };
+}
+
+fn pickShard(self: *Self) *Analyzer {
+    const i = self.shard_cursor.fetchAdd(1, .monotonic) % self.shards.len;
+    return self.shards[i];
 }
 
 /// installAccel registers a native implementation for the canonical proc
@@ -118,29 +248,92 @@ pub fn installAccel(self: *Self, key: myc.ProgKey, compiled: Compiled) !void {
 }
 
 fn compile(self: *Self, ctx: myc.ProgCtx, prog: myc.AnyProg) !Compiled {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
-
     const key = keyOf(prog, ctx);
-    // A canonical proc resolves to its domain's native accelerator, if one is
-    // installed. Accelerators are procs only, and their entries are immortal,
-    // so a hit adds no reference and a Lazy context never matches.
+
+    // Fast path: an installed accelerator or a cached compile needs only the
+    // bookkeeping lock. A canonical proc resolves to its domain's native
+    // accelerator; accelerators are procs only, and their entries are
+    // immortal, so a hit adds no reference and a Lazy context never matches.
+    self.mutex.lockUncancelable(self.io);
     if (ctx == .proc) {
-        if (self.accels.get(key)) |accel| return accel;
+        if (self.accels.get(key)) |accel| {
+            self.mutex.unlock(self.io);
+            return accel;
+        }
     }
     if (self.cache.getPtr(key)) |entry| {
         entry.ref_count += 1;
-        return entry.compiled;
+        const compiled = entry.compiled;
+        self.mutex.unlock(self.io);
+        return compiled;
     }
+
+    // Single-flight: the first caller of a key compiles it while every other
+    // caller waits on the flight's condition instead of repeating the whole
+    // analysis.
+    const gop = self.in_flight.getOrPut(self.allocator, key) catch |err| {
+        self.mutex.unlock(self.io);
+        return err;
+    };
+    const is_leader = !gop.found_existing;
+    if (is_leader) {
+        const flight = self.allocator.create(Flight) catch |err| {
+            _ = self.in_flight.remove(key);
+            self.mutex.unlock(self.io);
+            return err;
+        };
+        flight.* = .{};
+        gop.value_ptr.* = flight;
+    }
+    const flight = gop.value_ptr.*;
+    self.mutex.unlock(self.io);
+
+    flight.mutex.lockUncancelable(self.io);
+    if (is_leader or flight.state == .failed) {
+        // The leader compiles; a retry after a previous failure also lands
+        // here (an uncached compile would retry too).
+        flight.state = .running;
+        flight.err = null;
+        const result = self.compileMiss(key, ctx, prog);
+        if (result) |compiled| {
+            flight.compiled = compiled;
+            flight.state = .done;
+        } else |err| {
+            flight.err = err;
+            flight.state = .failed;
+        }
+        flight.cond.broadcast(self.io);
+        flight.mutex.unlock(self.io);
+        return result;
+    }
+
+    // Wait for the in-flight compile, then reuse its result.
+    while (flight.state == .running) {
+        flight.cond.waitUncancelable(self.io, &flight.mutex);
+    }
+    const compiled = flight.compiled;
+    flight.mutex.unlock(self.io);
+
+    self.mutex.lockUncancelable(self.io);
+    if (self.cache.getPtr(key)) |entry| entry.ref_count += 1;
+    self.mutex.unlock(self.io);
+    return compiled;
+}
+
+/// compileMiss analyzes and lowers one program under `ctx`, then caches it.
+/// It runs without the translator bookkeeping lock, so different keys compile
+/// concurrently; one analyzer shard serializes only its own callers.
+fn compileMiss(self: *Self, key: myc.ProgKey, ctx: myc.ProgCtx, prog: myc.AnyProg) !Compiled {
+    const shard = self.pickShard();
 
     // The whole call graph must check before anything is lowered: compile
     // through the analyzer's graph check, not its bare analyze.
-    const info = try self.analyzer.check(self.io, self.store, ctx, prog);
+    const info = try shard.check(self.io, self.store, ctx, prog);
 
-    // Descriptors minted during analysis live in the analyzer's own mem, while
-    // context descriptors and program blobs live in the translator's store, so
-    // lowering reads through both.
-    var read_chain = [2]stores.RO{ self.store.ro(), self.analyzer.memRO() };
+    // Descriptors minted during analysis live in the shared analyzer store,
+    // while context descriptors and program blobs live in the translator's
+    // store, so lowering reads through both.
+    var read_chain = [2]stores.RO{ self.store.ro(), self.shared_mem.ro() };
     const chain: []const stores.RO = &read_chain;
     const reads = stores.unionRO(&chain);
 
@@ -187,7 +380,14 @@ fn compile(self: *Self, ctx: myc.ProgCtx, prog: myc.AnyProg) !Compiled {
     };
     const lowered = try lowerer.run();
     const ixs = lowered.ixs;
+    errdefer self.allocator.free(ixs);
     const types = lowered.types;
+    errdefer if (types.len > 0) self.allocator.free(types);
+
+    // Precompute the per-type runtime metadata once, so the interpreter never
+    // resolves a type against a store while running.
+    const metas = try buildMetas(self.io, self.allocator, reads, self.store.wo(), types);
+    errdefer freeMetas(self.allocator, metas);
 
     const func = try self.allocator.create(bc.Func);
     errdefer self.allocator.destroy(func);
@@ -198,19 +398,38 @@ fn compile(self: *Self, ctx: myc.ProgCtx, prog: myc.AnyProg) !Compiled {
         .key = key,
         .translator = self,
     };
-    errdefer self.allocator.free(ixs);
-    errdefer if (types.len > 0) self.allocator.free(types);
     func.* = .{
         .data = data,
         .data_code = data_code,
         .has_input = has_input,
         .input_code = input_code,
         .types = types,
+        .metas = metas,
         .ixs = ixs,
     };
 
     try self.cache.put(key, .{ .ref_count = 1, .compiled = compiled });
     return compiled;
+}
+
+/// buildMetas computes the runtime metadata for every interned type.
+fn buildMetas(io: std.Io, alloc: std.mem.Allocator, reads: stores.RO, wo: stores.WO, types: []const myc.AnyType) ![]const bc.TypeMeta {
+    if (types.len == 0) return &.{};
+    const metas = try alloc.alloc(bc.TypeMeta, types.len);
+    errdefer alloc.free(metas);
+    var made: usize = 0;
+    errdefer for (metas[0..made]) |m| m.deinit(alloc);
+    for (types, 0..) |at, i| {
+        metas[i] = try bc.TypeMeta.compute(io, alloc, reads, wo, at);
+        made += 1;
+    }
+    return metas;
+}
+
+/// freeMetas releases the variable-size parts a metadata table owns.
+fn freeMetas(alloc: std.mem.Allocator, metas: []const bc.TypeMeta) void {
+    for (metas) |m| m.deinit(alloc);
+    if (metas.len > 0) alloc.free(metas);
 }
 
 /// release drops one reference to compiled. The entry is reclaimed by the next
@@ -247,6 +466,7 @@ fn freeCompiled(self: *Self, compiled: Compiled) void {
     const func: *bc.Func = @ptrCast(@alignCast(@constCast(compiled.userdata)));
     if (func.data.len > 0) self.allocator.free(func.data);
     if (func.types.len > 0) self.allocator.free(func.types);
+    freeMetas(self.allocator, func.metas);
     self.allocator.free(func.ixs);
     self.allocator.destroy(func);
 }

@@ -237,7 +237,7 @@ pub const IX = packed struct(u72) {
     pub inline fn do(ix: IX, vm: *VM, func: *const Func, pc: usize, base: usize) !i32 {
         switch (ix.opcode) {
             .imm32 => try vm.pushT(u32, imm(ix)),
-            .data => try pushValue(vm, func.data_code, func.data),
+            .data => try doData(vm, func),
             .copy_input => try doCopyInput(vm, func, base),
             .self => try doSelf(vm),
             .post => try doPost(vm, func, @bitCast(ix.data)),
@@ -439,6 +439,25 @@ pub const IX = packed struct(u72) {
         try vm.push(w);
     }
 
+    /// doData pushes the running function's data-section value. A pooled data
+    /// value is interned once per VM and thereafter shared with a reference
+    /// bump, since the function's bytes are immutable.
+    fn doData(vm: *VM, func: *const Func) !void {
+        if (func.data_code == .NO_POOL) return pushValue(vm, func.data_code, func.data);
+        const key = @intFromPtr(func);
+        if (vm.data_cache.get(key)) |ref| {
+            vm.values.incrCode(ref.code, ref.slot, 1);
+            try vm.push(ref.slot);
+            return;
+        }
+        // pushValue gives the stack a reference; keep that one as the cache's
+        // reference and take a second for the value about to be popped.
+        try pushValue(vm, func.data_code, func.data);
+        const slot = try vm.peek();
+        try vm.data_cache.put(vm.alloc, key, .{ .code = func.data_code, .slot = slot });
+        vm.values.incrCode(func.data_code, slot, 1);
+    }
+
     /// doSelf pushes a new reference to the running function's compiled
     /// handle. next always names the function currently executing, so its
     /// handle is the SELF value.
@@ -494,6 +513,27 @@ pub const IX = packed struct(u72) {
         }
     }
 
+    /// pushValueOwned is pushValue for a caller-owned buffer, which it always
+    /// consumes: MISC takes ownership of the exact bytes (no duplicate), every
+    /// other code copies the bits into its typed pool and frees the buffer.
+    fn pushValueOwned(vm: *VM, code: Pool.Code, bytes: []u8) !void {
+        if (code != .MISC) {
+            defer vm.alloc.free(bytes);
+            return pushValue(vm, code, bytes);
+        }
+        const slot = vm.values.misc.create(vm.alloc, bytes) catch |err| {
+            vm.alloc.free(bytes);
+            return err;
+        };
+        errdefer vm.values.incrRC(Pool.Index(.MISC){ .data = slot }, -1);
+        try vm.push(slot);
+    }
+
+    /// incrRaw adjusts the reference count of the value `raw` in `code`'s pool.
+    fn incrRaw(vm: *VM, code: Pool.Code, raw: u32, d: i32) void {
+        vm.values.incrCode(code, raw, d);
+    }
+
     /// doPick pops the value `in_code` names and pushes the bits [beg, end)
     /// of it. Results that fit in a word are pushed inline; wider results are
     /// pushed in the pool `result_code` names.
@@ -547,9 +587,8 @@ pub const IX = packed struct(u72) {
             return;
         }
         const buf = try vm.alloc.alloc(u8, nbytes);
-        defer vm.alloc.free(buf);
         pickBits(src, beg, len, buf);
-        try pushValue(vm, result_code, buf);
+        try pushValueOwned(vm, result_code, buf);
     }
 
     /// doBitConcat pops (left, right) and pushes left ++ right: left's bits in
@@ -589,9 +628,14 @@ pub const IX = packed struct(u72) {
         maskTail(lbuf, left_bits);
         maskTail(rbuf, right_bits);
 
-        const out = try vm.alloc.alloc(u8, @max(nbytesOf(total), 1));
-        defer vm.alloc.free(out);
-        @memset(out, 0);
+        const total_bytes = nbytesOf(total);
+        const result_code: Pool.Code = if (total <= 32) .NO_POOL else .MISC;
+        var stack_out: [4]u8 = .{ 0, 0, 0, 0 };
+        const out: []u8 = if (result_code == .MISC) blk: {
+            const heap = try vm.alloc.alloc(u8, total_bytes);
+            @memset(heap, 0);
+            break :blk heap;
+        } else &stack_out;
         @memcpy(out[0..nbytesOf(left_bits)], lbuf[0..nbytesOf(left_bits)]);
         var i: u64 = 0;
         while (i < right_bits) : (i += 1) {
@@ -599,8 +643,11 @@ pub const IX = packed struct(u72) {
             const bit = left_bits + i;
             out[@intCast(bit / 8)] |= @as(u8, 1) << @intCast(bit % 8);
         }
-        const result_code: Pool.Code = if (total <= 32) .NO_POOL else .MISC;
-        try pushValue(vm, result_code, out[0..nbytesOf(total)]);
+        if (result_code == .MISC) {
+            try pushValueOwned(vm, .MISC, out);
+        } else {
+            try vm.push(wordFromBytes(out[0..total_bytes]));
+        }
     }
 
     /// doMkSum pops the payload and pushes the sum value `payload | tag <<
@@ -628,9 +675,14 @@ pub const IX = packed struct(u72) {
         @memset(buf, 0);
         _ = try copyValueBytes(vm, data.value_code, raw, buf);
 
-        const out = try vm.alloc.alloc(u8, @max(nbytesOf(total), 1));
-        defer vm.alloc.free(out);
-        @memset(out, 0);
+        const total_bytes = nbytesOf(total);
+        const result_code: Pool.Code = if (total <= 32) .NO_POOL else .MISC;
+        var stack_out: [4]u8 = .{ 0, 0, 0, 0 };
+        const out: []u8 = if (result_code == .MISC) blk: {
+            const heap_out = try vm.alloc.alloc(u8, total_bytes);
+            @memset(heap_out, 0);
+            break :blk heap_out;
+        } else &stack_out;
         @memcpy(out[0..nbytesOf(field_bits)], buf[0..nbytesOf(field_bits)]);
         var i: u64 = 0;
         while (i < tag_bits) : (i += 1) {
@@ -638,45 +690,34 @@ pub const IX = packed struct(u72) {
             const bit = field_bits + i;
             out[@intCast(bit / 8)] |= @as(u8, 1) << @intCast(bit % 8);
         }
-        const result_code: Pool.Code = if (total <= 32) .NO_POOL else .MISC;
-        try pushValue(vm, result_code, out[0..nbytesOf(total)]);
+        if (result_code == .MISC) {
+            try pushValueOwned(vm, .MISC, out);
+        } else {
+            try vm.push(wordFromBytes(out[0..total_bytes]));
+        }
     }
 
     /// doPost pops the value x, posts its bytes to the store under the key its
     /// type requires, and pushes the resulting Ref.
     fn doPost(vm: *VM, func: *const Func, data: Post) !void {
-        if (data.typeidx >= func.types.len) return error.BadInstruction;
+        if (data.typeidx >= func.metas.len) return error.BadInstruction;
+        const meta = func.metas[data.typeidx];
         const at = func.types[data.typeidx];
         const io = vm.run_io;
-        const ro = vm.store.ro();
-        var mt = try myc.ManagedType.init(io, vm.alloc, ro, at);
-        defer mt.deinit();
-        const bits: myc.Size = try mt.x.sizeOf(io, vm.alloc, ro);
-        const code = codeFor(mt.x, bits);
-        const nbytes = nbytesOf(bits);
+        const nbytes = nbytesOf(meta.bits);
         if (nbytes > stores.MAX_BLOB_SIZE) return error.BadInstruction;
 
         const raw = try vm.pop();
-        defer dropValue(vm, code, raw);
+        defer dropValue(vm, meta.code, raw);
 
-        if (code == .LIST) {
+        if (meta.code == .LIST) {
             // Flush the entry: post its element bytes under the Run[T] key,
             // then post the canonical {ref, len} cell.
-            const elem_at = switch (mt.x) {
-                .list => |l| l.elem,
-                else => return error.BadInstruction,
-            };
-            var et = try myc.ManagedType.init(io, vm.alloc, ro, elem_at);
-            defer et.deinit();
-            const want_bits: u24 = std.math.cast(u24, try et.x.sizeOf(io, vm.alloc, ro)) orelse return error.BadInstruction;
+            const want_bits: u24 = std.math.cast(u24, meta.list_elem_bits) orelse return error.BadInstruction;
             const entry = vm.values.lists.get(raw);
             if (entry.elem_bits != want_bits) return error.BadInstruction;
             if (entry.elem_bits < 8) return error.NotImplemented;
-            const item_key: stores.CID = if (try et.x.containsRefs(io, vm.alloc, ro))
-                (try myc.AnyType.initDyn(io, vm.store.wo(), .{ .run = .{ .elem = elem_at } })).ref.cid
-            else
-                0;
-            const item_cid = try vm.store.post(io, item_key, entry.items.items);
+            const item_cid = try vm.store.post(io, meta.list_run_key, entry.items.items);
             var cell: [myc.LIST_BITS / 8]u8 = undefined;
             @memcpy(cell[0 .. myc.REF_BITS / 8], std.mem.asBytes(&item_cid));
             std.mem.writeInt(u32, cell[myc.REF_BITS / 8 ..][0..4], entry.count(), .little);
@@ -687,15 +728,26 @@ pub const IX = packed struct(u72) {
             return;
         }
 
+        // A MISC value already holds its canonical packed bytes in the pool,
+        // so it can be posted directly instead of copied through a scratch
+        // buffer.
+        if (meta.code == .MISC) {
+            const src = vm.values.misc.get(raw);
+            if (src.len == nbytes) {
+                const cid = try vm.store.post(io, meta.store_key, src);
+                const slot = try vm.values.refs.create(vm.alloc, cid);
+                errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
+                try vm.push(slot);
+                return;
+            }
+        }
+
         const buf = try vm.alloc.alloc(u8, @max(nbytes, 1));
         defer vm.alloc.free(buf);
         @memset(buf, 0);
-        _ = try copyValueBytes(vm, code, raw, buf[0..nbytes]);
+        _ = try copyValueBytes(vm, meta.code, raw, buf[0..nbytes]);
 
-        // Values without refs use key 0; those with refs are keyed by the
-        // value's type descriptor.
-        const key: stores.CID = if (try mt.x.containsRefs(io, vm.alloc, ro)) at.ref.cid else 0;
-        const cid = try vm.store.post(io, key, buf[0..nbytes]);
+        const cid = try vm.store.post(io, meta.store_key, buf[0..nbytes]);
 
         const slot = try vm.values.refs.create(vm.alloc, cid);
         errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
@@ -762,14 +814,13 @@ pub const IX = packed struct(u72) {
         defer vm.values.incrRC(Pool.Index(.ANYPROG){ .data = raw }, -1);
         const prog = vm.values.anyprogs.get(raw);
 
-        const io = vm.run_io;
-        const ro = vm.store.ro();
-        var in_mt = try myc.ManagedType.init(io, vm.alloc, ro, func.types[data.in_typeidx]);
-        defer in_mt.deinit();
-        var out_mt = try myc.ManagedType.init(io, vm.alloc, ro, func.types[data.out_typeidx]);
-        defer out_mt.deinit();
-
-        const compiled = try vm.domain.translator.compileProc(in_mt.x, out_mt.x, prog);
+        // The type table already holds the resolved AnyType descriptors, so
+        // compile them directly without re-resolving them via ManagedType.
+        const compiled = try vm.domain.translator.compileProcAny(
+            func.types[data.in_typeidx],
+            func.types[data.out_typeidx],
+            prog,
+        );
         const slot = try vm.values.compiledprocs.create(vm.alloc, compiled);
         errdefer vm.values.incrRC(Pool.Index(.COMPILED_PROC){ .data = slot }, -1);
         try vm.push(slot);
@@ -827,9 +878,8 @@ pub const IX = packed struct(u72) {
             return;
         }
         const buf = try vm.alloc.alloc(u8, rnbytes);
-        defer vm.alloc.free(buf);
         pickBits(src, beg, elem_bits, buf);
-        try pushValue(vm, data.result_code, buf);
+        try pushValueOwned(vm, data.result_code, buf);
     }
 
     /// doSetSlot pops x, a runtime index, and the array, and pushes a copy of
@@ -856,10 +906,9 @@ pub const IX = packed struct(u72) {
         var scratch: [4]u8 = undefined;
         const src = try valueSlice(vm, data.pool_code, araw, total_bits, &scratch);
         const buf = try vm.alloc.alloc(u8, total_bytes);
-        defer vm.alloc.free(buf);
         @memcpy(buf, src[0..total_bytes]);
         writeBitsAt(buf, @as(u64, idx) * data.elem_bits, data.elem_bits, vbytes);
-        try pushValue(vm, data.pool_code, buf);
+        try pushValueOwned(vm, data.pool_code, buf);
     }
 
     /// doSetField pops x and the product, and pushes a copy of the product
@@ -882,10 +931,9 @@ pub const IX = packed struct(u72) {
         var scratch: [4]u8 = undefined;
         const src = try valueSlice(vm, data.pool_code, praw, @as(u64, data.off) + data.bits, &scratch);
         const buf = try vm.alloc.alloc(u8, src.len);
-        defer vm.alloc.free(buf);
         @memcpy(buf, src);
         writeBitsAt(buf, data.off, data.bits, vbytes);
-        try pushValue(vm, data.pool_code, buf);
+        try pushValueOwned(vm, data.pool_code, buf);
     }
 
     /// pushBits pushes `bits` bits at bit `beg` of src, in the pool `code`
@@ -899,85 +947,70 @@ pub const IX = packed struct(u72) {
             return;
         }
         const buf = try vm.alloc.alloc(u8, nbytes);
-        defer vm.alloc.free(buf);
         pickBits(src, beg, bits, buf);
-        try pushValue(vm, code, buf);
+        try pushValueOwned(vm, code, buf);
     }
 
     /// doFieldSum pops a sum and pushes the payload of case `tag`, erroring
     /// when the runtime tag differs (an inactive case has no value).
     fn doFieldSum(vm: *VM, func: *const Func, data: FieldSum) !void {
-        if (data.typeidx >= func.types.len) return error.BadInstruction;
-        const io = vm.run_io;
-        const ro = vm.store.ro();
-        var mt = try myc.ManagedType.init(io, vm.alloc, ro, func.types[data.typeidx]);
-        defer mt.deinit();
-        const fields = switch (mt.x) {
-            .sum => |fs| fs,
-            else => return error.BadInstruction,
-        };
-        if (data.tag >= fields.len) return error.BadInstruction;
+        if (data.typeidx >= func.metas.len) return error.BadInstruction;
+        const meta = func.metas[data.typeidx];
+        if (data.tag >= meta.sum_field_bits.len) return error.BadInstruction;
 
-        var max_bits: myc.Size = 0;
-        for (fields) |f| {
-            var ft = try myc.ManagedType.init(io, vm.alloc, ro, f);
-            defer ft.deinit();
-            max_bits = @max(max_bits, try ft.x.sizeOf(io, vm.alloc, ro));
-        }
-        var ft = try myc.ManagedType.init(io, vm.alloc, ro, fields[@intCast(data.tag)]);
-        defer ft.deinit();
-        const field_bits = try ft.x.sizeOf(io, vm.alloc, ro);
-        const sum_bits: u64 = @as(u64, max_bits) + data.tag_bits;
-        const sum_code = codeFor(mt.x, @intCast(sum_bits));
+        const max_bits: u64 = meta.sum_max_bits;
+        const field_bits: u64 = meta.sum_field_bits[@intCast(data.tag)];
+        const sum_bits: u64 = max_bits + data.tag_bits;
 
         const raw = try vm.pop();
-        defer dropValue(vm, sum_code, raw);
+        defer dropValue(vm, meta.code, raw);
         var scratch: [4]u8 = undefined;
-        const src = try valueSlice(vm, sum_code, raw, sum_bits, &scratch);
+        const src = try valueSlice(vm, meta.code, raw, sum_bits, &scratch);
 
         var tag: u64 = 0;
         var i: u8 = 0;
         while (i < data.tag_bits) : (i += 1) {
-            const bit = @as(u64, max_bits) + i;
+            const bit = max_bits + i;
             const b = (src[@intCast(bit / 8)] >> @intCast(bit % 8)) & 1;
             if (b != 0) tag |= @as(u64, 1) << @intCast(i);
         }
         if (tag != data.tag) return error.InactiveSumField;
-        try pushBits(vm, codeFor(ft.x, field_bits), src, 0, field_bits);
+        try pushBits(vm, meta.sum_field_codes[@intCast(data.tag)], src, 0, field_bits);
     }
 
     /// doPostRun pops an Array[T, n], posts its packed bits keyed by Run[T]
     /// (0 when T carries no refs), and pushes the resulting Ref[Run[T]].
     fn doPostRun(vm: *VM, func: *const Func, data: PostRun) !void {
-        if (data.typeidx >= func.types.len) return error.BadInstruction;
+        if (data.typeidx >= func.metas.len) return error.BadInstruction;
+        const meta = func.metas[data.typeidx];
         const io = vm.run_io;
-        const ro = vm.store.ro();
-        var mt = try myc.ManagedType.init(io, vm.alloc, ro, func.types[data.typeidx]);
-        defer mt.deinit();
-        const elem_at = switch (mt.x) {
-            .array => |a| a.elem,
-            else => return error.BadInstruction,
-        };
-        const bits: u64 = try mt.x.sizeOf(io, vm.alloc, ro);
-        const code = codeFor(mt.x, @intCast(bits));
+        const bits: u64 = meta.bits;
         const nbytes = nbytesOf(bits);
         if (nbytes > stores.MAX_BLOB_SIZE) return error.BadInstruction;
 
         const raw = try vm.pop();
-        defer dropValue(vm, code, raw);
+        defer dropValue(vm, meta.code, raw);
+
+        // A MISC array already holds its canonical packed bytes in the pool,
+        // so it can be posted directly.
+        if (meta.code == .MISC) {
+            const src = vm.values.misc.get(raw);
+            if (src.len == nbytes) {
+                const cid = try vm.store.post(io, meta.array_run_key, src);
+                const slot = try vm.values.refs.create(vm.alloc, cid);
+                errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
+                try vm.push(slot);
+                return;
+            }
+        }
+
         const buf = try vm.alloc.alloc(u8, @max(nbytes, 1));
         defer vm.alloc.free(buf);
         @memset(buf, 0);
-        _ = try copyValueBytes(vm, code, raw, buf[0..nbytes]);
+        _ = try copyValueBytes(vm, meta.code, raw, buf[0..nbytes]);
         maskTail(buf, bits);
 
-        var et = try myc.ManagedType.init(io, vm.alloc, ro, elem_at);
-        defer et.deinit();
-        const key: stores.CID = if (try et.x.containsRefs(io, vm.alloc, ro))
-            (try myc.AnyType.initDyn(io, vm.store.wo(), .{ .run = .{ .elem = elem_at } })).ref.cid
-        else
-            0;
-        const cid = try vm.store.post(io, key, buf[0..nbytes]);
+        const cid = try vm.store.post(io, meta.array_run_key, buf[0..nbytes]);
         const slot = try vm.values.refs.create(vm.alloc, cid);
         errdefer vm.values.incrRC(Pool.Index(.REF){ .data = slot }, -1);
         try vm.push(slot);
@@ -1037,12 +1070,13 @@ pub const IX = packed struct(u72) {
             return;
         }
         const buf = try vm.alloc.alloc(u8, nbytes);
-        defer vm.alloc.free(buf);
-        pickBits(entry.items.items, beg, entry.elem_bits, buf);
         if (data.result_code == .LIST) {
+            defer vm.alloc.free(buf);
+            pickBits(entry.items.items, beg, entry.elem_bits, buf);
             try pushListCell(vm, data.inner_bits, buf);
         } else {
-            try pushValue(vm, data.result_code, buf);
+            pickBits(entry.items.items, beg, entry.elem_bits, buf);
+            try pushValueOwned(vm, data.result_code, buf);
         }
     }
 
@@ -1064,23 +1098,11 @@ pub const IX = packed struct(u72) {
         var heap: ?[]u8 = null;
         defer if (heap) |h| vm.alloc.free(h);
         const vnew: []const u8 = if (data.value_code == .LIST) blk: {
-            if (data.typeidx >= func.types.len) return error.BadInstruction;
+            if (data.typeidx >= func.metas.len) return error.BadInstruction;
+            const meta = func.metas[data.typeidx];
             const io = vm.run_io;
-            const ro = vm.store.ro();
-            var mt = try myc.ManagedType.init(io, vm.alloc, ro, func.types[data.typeidx]);
-            defer mt.deinit();
-            if (try mt.x.sizeOf(io, vm.alloc, ro) != elem_bits) return error.BadInstruction;
-            const elem_at = switch (mt.x) {
-                .list => |l| l.elem,
-                else => return error.BadInstruction,
-            };
-            var et = try myc.ManagedType.init(io, vm.alloc, ro, elem_at);
-            defer et.deinit();
-            const item_key: stores.CID = if (try et.x.containsRefs(io, vm.alloc, ro))
-                (try myc.AnyType.initDyn(io, vm.store.wo(), .{ .run = .{ .elem = elem_at } })).ref.cid
-            else
-                0;
-            const flushed = try vm.values.flushList(io, vm.store.wo(), item_key, .{ .data = vraw });
+            if (meta.bits != elem_bits) return error.BadInstruction;
+            const flushed = try vm.values.flushList(io, vm.store.wo(), meta.list_run_key, .{ .data = vraw });
             var cid = flushed.ref.cid;
             @memcpy(cell[0 .. myc.REF_BITS / 8], std.mem.asBytes(&cid));
             std.mem.writeInt(u32, cell[myc.REF_BITS / 8 ..][0..4], flushed.len, .little);
@@ -1163,29 +1185,17 @@ pub const IX = packed struct(u72) {
     /// doListCell pops a LIST entry, flushes its element bytes to the store
     /// under the Run[T] key, and pushes the canonical {ref, len} cell.
     fn doListCell(vm: *VM, func: *const Func, data: ListType) !void {
-        if (data.typeidx >= func.types.len) return error.BadInstruction;
+        if (data.typeidx >= func.metas.len) return error.BadInstruction;
+        const meta = func.metas[data.typeidx];
         const io = vm.run_io;
-        const ro = vm.store.ro();
-        var mt = try myc.ManagedType.init(io, vm.alloc, ro, func.types[data.typeidx]);
-        defer mt.deinit();
-        const elem_at = switch (mt.x) {
-            .list => |l| l.elem,
-            else => return error.BadInstruction,
-        };
-        var et = try myc.ManagedType.init(io, vm.alloc, ro, elem_at);
-        defer et.deinit();
-        const want_bits: u24 = std.math.cast(u24, try et.x.sizeOf(io, vm.alloc, ro)) orelse return error.BadInstruction;
+        const want_bits: u24 = std.math.cast(u24, meta.list_elem_bits) orelse return error.BadInstruction;
 
         const raw = try vm.pop();
         defer dropValue(vm, .LIST, raw);
         const entry = vm.values.lists.get(raw);
         if (entry.elem_bits != want_bits) return error.BadInstruction;
         if (entry.elem_bits < 8) return error.NotImplemented;
-        const item_key: stores.CID = if (try et.x.containsRefs(io, vm.alloc, ro))
-            (try myc.AnyType.initDyn(io, vm.store.wo(), .{ .run = .{ .elem = elem_at } })).ref.cid
-        else
-            0;
-        const item_cid = try vm.store.post(io, item_key, entry.items.items);
+        const item_cid = try vm.store.post(io, meta.list_run_key, entry.items.items);
         var cell: [myc.LIST_BITS / 8]u8 = undefined;
         @memcpy(cell[0 .. myc.REF_BITS / 8], std.mem.asBytes(&item_cid));
         std.mem.writeInt(u32, cell[myc.REF_BITS / 8 ..][0..4], entry.count(), .little);
@@ -1236,19 +1246,28 @@ pub const IX = packed struct(u72) {
         if (nbytes > stores.MAX_BLOB_SIZE) return error.BadInstruction;
         const io = vm.run_io;
         const buf = try vm.alloc.alloc(u8, @max(nbytes, 1));
-        defer vm.alloc.free(buf);
         @memset(buf, 0);
         if (nbytes > 0) {
-            const got = try vm.store.get(io, cid, buf[0..nbytes]);
-            if (got != nbytes) return error.ShortRead;
+            const got = vm.store.get(io, cid, buf[0..nbytes]) catch |err| {
+                vm.alloc.free(buf);
+                return err;
+            };
+            if (got != nbytes) {
+                vm.alloc.free(buf);
+                return error.ShortRead;
+            }
         }
         // Zero the padding above bitlen so the value is canonical.
         maskTail(buf, bitlen);
         if (data.pool_code == .LIST) {
-            try pushListCell(vm, data.elem_bits, buf[0..nbytes]);
+            pushListCell(vm, data.elem_bits, buf[0..nbytes]) catch |err| {
+                vm.alloc.free(buf);
+                return err;
+            };
+            vm.alloc.free(buf);
             return;
         }
-        try pushValue(vm, data.pool_code, buf[0..nbytes]);
+        try pushValueOwned(vm, data.pool_code, buf);
     }
 };
 
@@ -1280,6 +1299,87 @@ pub fn dropRaw(vm: *VM, code: Pool.Code, raw: u32) void {
     }
 }
 
+/// TypeMeta is the runtime metadata for one entry of Func.types, computed once
+/// at translation time. Handlers read it instead of resolving the AnyType
+/// against a store on every execution.
+pub const TypeMeta = struct {
+    /// Canonical bit width of the type.
+    bits: u32 = 0,
+    /// Pool holding a value's canonical representation.
+    code: Pool.Code = .NO_POOL,
+    /// Store key a posted value of this type uses: 0 unless the type carries
+    /// refs, in which case it is the type descriptor's cid.
+    store_key: stores.CID = 0,
+    /// List[T]: T's bit width.
+    list_elem_bits: u32 = 0,
+    /// List[T]: the Run[T] store key used when flushing (0 when T has no refs).
+    list_run_key: stores.CID = 0,
+    /// Array[T, n]: the Run[T] store key used by post_run (0 when T has none).
+    array_run_key: stores.CID = 0,
+    /// Sum: width of the widest case, plus the per-case widths and codes.
+    sum_max_bits: u32 = 0,
+    sum_field_bits: []const u32 = &.{},
+    sum_field_codes: []const Pool.Code = &.{},
+
+    pub fn deinit(self: TypeMeta, alloc: std.mem.Allocator) void {
+        if (self.sum_field_bits.len > 0) alloc.free(self.sum_field_bits);
+        if (self.sum_field_codes.len > 0) alloc.free(self.sum_field_codes);
+    }
+
+    /// compute resolves `at` and records everything the handlers need. Run
+    /// descriptor keys are minted into `wo`.
+    pub fn compute(io: std.Io, alloc: std.mem.Allocator, reads: stores.RO, wo: stores.WO, at: myc.AnyType) !TypeMeta {
+        var mt = myc.ManagedType.init(io, alloc, reads, at) catch return error.NotImplemented;
+        defer mt.deinit();
+        const bits = mt.x.sizeOf(io, alloc, reads) catch return error.NotImplemented;
+
+        var meta: TypeMeta = .{};
+        meta.bits = std.math.cast(u32, bits) orelse return error.NotImplemented;
+        meta.code = codeFor(mt.x, bits);
+        if (mt.x.containsRefs(io, alloc, reads) catch return error.NotImplemented) {
+            meta.store_key = at.ref.cid;
+        }
+        switch (mt.x) {
+            .list => |l| {
+                var et = myc.ManagedType.init(io, alloc, reads, l.elem) catch return error.NotImplemented;
+                defer et.deinit();
+                const eb = et.x.sizeOf(io, alloc, reads) catch return error.NotImplemented;
+                meta.list_elem_bits = std.math.cast(u32, eb) orelse return error.NotImplemented;
+                if (et.x.containsRefs(io, alloc, reads) catch return error.NotImplemented) {
+                    meta.list_run_key = (try myc.AnyType.initDyn(io, wo, .{ .run = .{ .elem = l.elem } })).ref.cid;
+                }
+            },
+            .array => |a| {
+                var et = myc.ManagedType.init(io, alloc, reads, a.elem) catch return error.NotImplemented;
+                defer et.deinit();
+                if (et.x.containsRefs(io, alloc, reads) catch return error.NotImplemented) {
+                    meta.array_run_key = (try myc.AnyType.initDyn(io, wo, .{ .run = .{ .elem = a.elem } })).ref.cid;
+                }
+            },
+            .sum => |fields| {
+                const fbits = try alloc.alloc(u32, fields.len);
+                errdefer alloc.free(fbits);
+                const fcodes = try alloc.alloc(Pool.Code, fields.len);
+                errdefer alloc.free(fcodes);
+                var max_bits: u32 = 0;
+                for (fields, 0..) |f, i| {
+                    var ft = myc.ManagedType.init(io, alloc, reads, f) catch return error.NotImplemented;
+                    defer ft.deinit();
+                    const fb = ft.x.sizeOf(io, alloc, reads) catch return error.NotImplemented;
+                    fbits[i] = std.math.cast(u32, fb) orelse return error.NotImplemented;
+                    fcodes[i] = codeFor(ft.x, fb);
+                    max_bits = @max(max_bits, fbits[i]);
+                }
+                meta.sum_max_bits = max_bits;
+                meta.sum_field_bits = fbits;
+                meta.sum_field_codes = fcodes;
+            },
+            else => {},
+        }
+        return meta;
+    }
+};
+
 // Func is a slice of IX, and a callback to run them all.
 // Func is an implementation of STF
 pub const Func = struct {
@@ -1298,6 +1398,8 @@ pub const Func = struct {
     /// The entries are AnyTypes whose descriptor closures live in the store
     /// the Func was compiled against (the translator's store).
     types: []const myc.AnyType = &.{},
+    /// metas is the precomputed runtime metadata for `types`, parallel to it.
+    metas: []const TypeMeta = &.{},
     /// ixs are compiled instructions from the nodes of the myc.AnyProg
     /// they do not correspond 1:1, and as much information is discarded
     /// as possible.

@@ -129,7 +129,7 @@ fn runInterpreted(comptime In: type, comptime Out: type, kind: Kind, input: In) 
     const local = try accels.Set.build(io, mem.wo());
     const acc = local.get(kind);
 
-    var tr = Translator.init(io, alloc, mem.rw());
+    var tr = try Translator.init(io, alloc, mem.rw());
     defer tr.deinit();
     const domain = vm.Domain{ .translator = &tr };
 

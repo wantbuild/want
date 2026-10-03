@@ -107,7 +107,7 @@ test "apply" {
         try ApplyCase(myc.Ref(L9), L9).init(l9_appended, lr9, buildListAppend9),
     };
 
-    var tr = Translator.init(
+    var tr = try Translator.init(
         std.testing.io,
         std.testing.allocator,
         test_store.rw(),
@@ -154,7 +154,7 @@ test "eval" {
         .{ try buildLazy(bool, buildMux), true },
     };
 
-    var tr = Translator.init(
+    var tr = try Translator.init(
         std.testing.io,
         std.testing.allocator,
         test_store.rw(),
