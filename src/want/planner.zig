@@ -6,7 +6,7 @@
 //! Planning happens in two phases. First the root WANT is compiled alone, in
 //! a bootstrap session seeded with the WANT prelude (`Ctx`, `FS`, `LATEST`)
 //! over the compiled-in want stdlib; its deps are then resolved, each dep
-//! proc run as an mvm.run child job whose returned filesystem is registered
+//! proc run as an mvm.apply child job whose returned filesystem is registered
 //! as a spore source under "<name>:". Then every .want/.wants planning file
 //! is compiled asynchronously against those sources (shape: UnitFile or
 //! MultiFile). The spore stdlib is appended automatically under "core:"; the
@@ -522,7 +522,7 @@ pub fn run(self: *Self) !models.Plan {
     return plan;
 }
 
-/// resolveDeps runs every parsed dep's proc as a child mvm.run job and
+/// resolveDeps runs every parsed dep's proc as a child mvm.apply job and
 /// registers the returned filesystem as a planning source under "<name>:".
 /// The dep procs see a build context whose jobs port is this plan job's and
 /// whose input tree is the module's cfgfs, so a dep can spawn build jobs
@@ -608,7 +608,7 @@ fn checkDepName(self: *Self, name: []const u8, prior: []const models.Dep) !void 
     }
 }
 
-/// spawnDep schedules one dep's proc as an mvm.run child job of the plan job:
+/// spawnDep schedules one dep's proc as an mvm.apply child job of the plan job:
 /// the proc is applied to a BuildCtx carrying the plan job's sys (jobs) port
 /// and the module's cfgfs as its input. The job's ok value is the dep's FS.
 fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
@@ -619,15 +619,15 @@ fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
         .input = self.cfgfs,
     };
     const task = sys.Task{
-        .op_name = try myccanon.SmallString.init(exec.mvm.OP_RUN),
-        .input = try self.jc.system().makeAnyValue(exec.mvm.RunTask, io, .{
+        .op_name = try myccanon.SmallString.init(exec.mvm.OP_APPLY),
+        .input = try self.jc.system().makeAnyValue(exec.mvm.ApplyTask, io, .{
             .main = try self.jc.system().makeAnyValue(models.DepWork, io, dep.build),
-            .env = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
+            .input = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
         }),
     };
     const id = try self.jc.spawn(task, self.jc.limits);
     try self.jc.start(id);
-    std.log.info("plan: dep \"{s}\": spawned mvm.run job {d}", .{ dep.name, id });
+    std.log.info("plan: dep \"{s}\": spawned mvm.apply job {d}", .{ dep.name, id });
     return id;
 }
 

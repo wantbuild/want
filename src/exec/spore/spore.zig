@@ -471,7 +471,7 @@ fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.A
         .input = input,
     };
     const task = sys.Task{
-        .op_name = try myccanon.SmallString.init("mvm.apply"),
+        .op_name = try myccanon.SmallString.init(mvm.OP_APPLY),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, jc.store.wo(), apply_task),
     };
     const id = try jc.spawn(task, jc.limits);
@@ -702,7 +702,7 @@ fn runOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
     // Run: apply the entrypoint Proc to the input via mvm.apply.
     const apply_task = mvm.ApplyTask{ .main = init, .input = input };
     const run_task = sys.Task{
-        .op_name = try myccanon.SmallString.init("mvm.apply"),
+        .op_name = try myccanon.SmallString.init(mvm.OP_APPLY),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, io, wo, apply_task),
     };
     const run_id = try jc.spawn(run_task, jc.limits);
@@ -1308,7 +1308,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
         .input = try zigcelium.makeAnyValue(myc.Unit, std.testing.io, src.wo(), myc.Unit{ .data = .{} }),
     };
     const stask = sys.Task{
-        .op_name = try myccanon.SmallString.init("mvm.apply"),
+        .op_name = try myccanon.SmallString.init(mvm.OP_APPLY),
         .input = try exec_root.task_marshaller.makeAnyValue(mvm.ApplyTask, std.testing.io, src.wo(), apply_task),
     };
 

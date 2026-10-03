@@ -217,7 +217,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // build.Ctx: the Struct a target's do proc runs against, carrying the
     // typed jobs port and the input tree. The host marshals want_exec.BuildCtx
-    // as the mvm.run env, so the two descriptors must be byte-identical.
+    // as the mvm.apply input, so the two descriptors must be byte-identical.
     const ctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "Ctx");
     const host_ctx = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(want.BuildCtx),

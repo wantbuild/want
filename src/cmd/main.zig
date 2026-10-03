@@ -486,7 +486,7 @@ fn logJobFailure(system: *sys.System, val: myc.AnyValue) void {
 
 /// printFailedLogs prints the logs of every failing branch of the build tree
 /// rooted at `root`, below the frozen tree. A branch is dumped from its
-/// deepest failed job down: the job whose error surfaced (a target's mvm.run
+/// deepest failed job down: the job whose error surfaced (a target's mvm.apply
 /// job) usually holds no logs, while the child that ran the failing container
 /// does -- and a non-zero container exit is an ok Result, so the logs belong to
 /// a job that did not fail itself. Successful branches are not printed, and a

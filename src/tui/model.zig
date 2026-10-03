@@ -34,7 +34,7 @@ pub const Node = struct {
     /// renderer uses it to tell a cache hit from real work.
     computed_by: ?sys.FQJobID = null,
     /// label is the planning file a root job came from ("" for descendants and
-    /// non-target roots); it is what makes a target's mvm.run job readable.
+    /// non-target roots); it is what makes a target's mvm.apply job readable.
     label: []const u8 = "",
     /// target_root is the target's plan root ("" at the module root); valid
     /// only when the job is a target root.
@@ -298,7 +298,7 @@ test "snapshot counts every node at every depth" {
     var roots = [_]Node{
         testNode(.spawned, "want.init", &.{}),
         testNode(.queued, "want.plan", &.{}),
-        testNode(.running, "mvm.run", &kids),
+        testNode(.running, "mvm.apply", &kids),
     };
     const snap = Snapshot{ .started_ms = 0, .now_ms = 5000, .roots = &roots };
     const c = snap.counts();
@@ -314,7 +314,7 @@ test "elapsedMs stops at done_ms and tracks now while running" {
     const done = testNode(.ok, "want.pick", &.{});
     try testing.expectEqual(@as(u64, 500), done.elapsedMs(99_999));
 
-    const running = testNode(.running, "mvm.run", &.{});
+    const running = testNode(.running, "mvm.apply", &.{});
     try testing.expectEqual(@as(u64, 4000), running.elapsedMs(5000));
 }
 

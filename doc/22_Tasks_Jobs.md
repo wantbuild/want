@@ -20,7 +20,7 @@ The operation names one of a small number of built-in operators, for example:
 - `download.tree`
 - `linux.cspawn`
 - `wasm.run`
-- `mvm.run`
+- `mvm.apply`
 
 The input is the operator's argument value.  Both parts are part of the hash
 which becomes the Task's identity, so a Task with the same operation and input

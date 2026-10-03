@@ -563,7 +563,7 @@ fn testLeaf(state: model.State, op: []const u8) model.Node {
 }
 
 test "render draws the build root line with the counters and start time" {
-    var roots = [_]model.Node{ testLeaf(.ok, "want.plan"), testLeaf(.failed, "mvm.run") };
+    var roots = [_]model.Node{ testLeaf(.ok, "want.plan"), testLeaf(.failed, "mvm.apply") };
     const snap = model.Snapshot{ .started_ms = 1_000_000, .now_ms = 3_600_000, .roots = &roots };
 
     const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
@@ -577,7 +577,7 @@ test "render draws the build root line with the counters and start time" {
     try testing.expect(std.mem.indexOf(u8, text, "fail: 1") != null);
     // Both jobs have a line (failed roots stay rendered).
     try testing.expect(std.mem.indexOf(u8, text, "want.plan") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "mvm.run") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "mvm.apply") != null);
 }
 
 test "render draws the build root with a spinner while it runs" {
@@ -591,7 +591,7 @@ test "render draws the build root with a spinner while it runs" {
 }
 
 test "render draws spawned, queued, and running jobs with their state glyphs" {
-    var roots = [_]model.Node{ testLeaf(.spawned, "want.init"), testLeaf(.queued, "want.plan"), testLeaf(.running, "mvm.run") };
+    var roots = [_]model.Node{ testLeaf(.spawned, "want.init"), testLeaf(.queued, "want.plan"), testLeaf(.running, "mvm.apply") };
     const snap = model.Snapshot{ .started_ms = 0, .now_ms = 1400, .roots = &roots };
 
     // Spawned, queued, and running jobs all count as in flight in the bar,
@@ -600,7 +600,7 @@ test "render draws spawned, queued, and running jobs with their state glyphs" {
     defer testing.allocator.free(plain);
     try testing.expect(std.mem.indexOf(u8, plain, "○ [0.400s] want.init") != null);
     try testing.expect(std.mem.indexOf(u8, plain, "Q [0.400s] want.plan") != null);
-    try testing.expect(std.mem.indexOf(u8, plain, "⠋ [0.400s] mvm.run") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "⠋ [0.400s] mvm.apply") != null);
     try testing.expect(std.mem.indexOf(u8, plain, "run: 3") != null);
 
     // The ○ is dim, the Q orange (xterm 256-color 208), the spinner yellow.
@@ -695,14 +695,14 @@ test "render truncates lines to the requested width" {
 }
 
 test "render omits ANSI codes when color is disabled" {
-    var roots = [_]model.Node{testLeaf(.failed, "mvm.run")};
+    var roots = [_]model.Node{testLeaf(.failed, "mvm.apply")};
     const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
 
     const plain = try render(testing.allocator, &snap, .{ .width = 120, .max_lines = 10, .color = false });
     defer testing.allocator.free(plain);
     try testing.expect(std.mem.indexOfScalar(u8, plain, 0x1b) == null);
     // A failed job leaves the built/cached marker column blank.
-    try testing.expect(std.mem.indexOf(u8, plain, "✗ [0.200s] mvm.run") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "✗ [0.200s] mvm.apply") != null);
 
     const colored = try render(testing.allocator, &snap, .{ .width = 120, .max_lines = 10, .color = true });
     defer testing.allocator.free(colored);

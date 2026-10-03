@@ -29,13 +29,6 @@ pub const ns_marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{NSEntry
 /// representation the spore Session produces.
 pub const NS = myc.List(ns_marshaller.typeOfMarshal(NSEntry));
 
-pub const Task = struct {
-    /// main is a mycelium.Proc[NS, AnyValue]
-    main: myc.Proc(myc.String, myc.AnyValue),
-    /// env is used to specify the env that is passed to the mvm.
-    env: NS,
-};
-
 /// ApplyTask is the input to the mvm.apply op: a Proc (as an AnyValue) to run
 /// and the AnyValue it is applied to. `main` must be a Proc value whose type
 /// descriptor carries its In/Out types (checked at the top of the executor);
@@ -95,7 +88,7 @@ pub const JobResp = union(enum) {
     limits: sys.Resources,
 };
 
-pub const OP_RUN = "mvm.run";
+pub const OP_APPLY = "mvm.apply";
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
@@ -131,9 +124,8 @@ pub const Executor = struct {
     }
 
     pub const op_names = [_][]const u8{
-        OP_RUN,
+        OP_APPLY,
         "mvm.identity",
-        "mvm.apply",
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -157,8 +149,7 @@ pub const Executor = struct {
 
         const taskUnion = try sys.unmarshalTask(
             .{
-                .{ "run", OP_RUN, RunTask },
-                .{ "apply", "mvm.apply", ApplyTask },
+                .{ "apply", OP_APPLY, ApplyTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -167,54 +158,10 @@ pub const Executor = struct {
             task,
         );
         return switch (taskUnion) {
-            .run => |t| run(self, jc, t),
             .apply => |t| apply(self, jc, t),
         };
     }
 };
-
-/// RunTask is the input to the mvm.run op: a Proc (as an AnyValue) applied
-/// to `env`, the namespace it runs against (e.g. a build context: the
-/// well-known ports plus the target's input tree). Both fields are
-/// pre-marshalled values so their descriptors are carried exactly: the
-/// build driver builds the env with the canonical ns.NS descriptor and the
-/// main proc with its compiled Proc descriptor. When the Proc's declared
-/// output is AnyValue (a build do proc's is: `Proc build.Ctx build.FS`
-/// compiles against the permissive Work shape), the op returns the value
-/// the output cell references directly rather than wrapping it a second
-/// time.
-pub const RunTask = struct {
-    main: myc.AnyValue,
-    env: myc.AnyValue,
-};
-
-/// run applies `t.main` (a Proc given as an AnyValue) to `t.env` (the
-/// namespace the proc runs against), returning the result. Ports resolve
-/// through the job's system (see serveIO), so a do proc can spawn sub-jobs
-/// and write to the host's streams.
-fn run(self: *Executor, jc: *sys.Ctx, t: RunTask) !sys.Result {
-    const io = jc.io;
-    const ro = jc.store.ro();
-
-    // `main` must be a Proc value; its type descriptor carries the Proc's
-    // In/Out types.
-    if (t.main._type.type2.code != .PROC) return error.NotAProc;
-    var ht = try myc.ManagedType.init(io, std.heap.page_allocator, ro, t.main._type);
-    defer ht.deinit();
-    const pd = switch (ht.x) {
-        .proc => |p| p,
-        else => return error.NotAProc,
-    };
-
-    // The env's descriptor must match the Proc's declared input type. A
-    // Proc whose input is an AnyValue accepts any marshalled value.
-    if (pd.in.type2.code != .ANY_VALUE and !sameType(t.env._type, pd.in)) return error.InputTypeMismatch;
-
-    // An AnyValue output (the permissive Work shape) flattens: the result
-    // is the value the output cell references, not the cell itself.
-    const flatten: u1 = if (pd.out.type2.code == .ANY_VALUE) 1 else 0;
-    return runProc(self, jc, t.main, t.env, flatten);
-}
 
 /// apply runs the mycelium VM on `t.main` (a Proc given as an AnyValue) with
 /// `t.input` as its argument. Ports resolve through the job's system (see
@@ -611,7 +558,7 @@ pub fn spawn(
     x: ApplyTask,
 ) !struct { sys.FQJobID, *sys.Job } {
     const task = sys.Task{
-        .op_name = try myccanon.SmallString.init("mvm.apply"),
+        .op_name = try myccanon.SmallString.init(OP_APPLY),
         .input = try exec_root.task_marshaller.makeAnyValue(ApplyTask, io, wo, x),
     };
     return try bsys.spawn(ro, task);

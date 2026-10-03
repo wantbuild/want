@@ -815,7 +815,7 @@ pub const Build = struct {
         // Run every target concurrently: each makeTarget call blocks until
         // the targets it needs have finished, then assembles its input tree
         // from the derived filesystem (sources overlaid with those results)
-        // and runs its mvm.run child job to completion. The futures are all
+        // and runs its mvm.apply child job to completion. The futures are all
         // started before the first is awaited, so a target only ever waits on
         // its needs, not on unrelated targets.
         var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.Ctx.JobID)).init(alloc);
@@ -1315,7 +1315,7 @@ pub const Build = struct {
     };
 
     /// TargetState is one target's progress in run's target phase: `done` is
-    /// set once the target's mvm.run job has finished (or its spawn failed),
+    /// set once the target's mvm.apply job has finished (or its spawn failed),
     /// so the targets that need it can start; `produced` is the finished
     /// result placed in module-frame paths (see placeResult) — this target's
     /// contribution to the derived filesystem its dependents read. It is null
@@ -1354,7 +1354,7 @@ pub const Build = struct {
     /// validated: it blocks until every target this one needs (`target.needs`,
     /// indexes into the plan) has finished — the inputs it reads may be those
     /// targets' outputs, so they must be in the derived filesystem — then
-    /// spawns the target's do proc as an mvm.run child job of this build,
+    /// spawns the target's do proc as an mvm.apply child job of this build,
     /// waits for that job to finish, and returns the job's id.
     ///
     /// The target runs against a build context assembled here: its input tree
@@ -1408,7 +1408,7 @@ pub const Build = struct {
 
         // The jobs port is the sys port (token 0): the VM resolves it to the
         // running job's Ctx, so the do proc's build ops become children of
-        // the target's own mvm.run job.
+        // the target's own mvm.apply job.
         const sys_port = try self.jc.system().add_port(.sys);
         const ctx = models.BuildCtx{
             .jobs = .{ .token = sys_port.token },
@@ -1416,18 +1416,19 @@ pub const Build = struct {
         };
 
         const task = sys.Task{
-            .op_name = try myccanon.SmallString.init(exec.mvm.OP_RUN),
-            .input = try self.jc.system().makeAnyValue(exec.mvm.RunTask, io, .{
+            .op_name = try myccanon.SmallString.init(exec.mvm.OP_APPLY),
+            .input = try self.jc.system().makeAnyValue(exec.mvm.ApplyTask, io, .{
                 // The do proc compiles against the permissive Work shape
-                // (Proc build.Ctx AnyValue), so mvm.run flattens the result:
-                // the ok value is the produced FS itself.
+                // (Proc build.Ctx AnyValue), so flatten_anyvalue unwraps the
+                // result: the ok value is the produced FS itself.
                 .main = try self.jc.system().makeAnyValue(models.Work, io, target.work),
-                .env = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
+                .input = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
+                .flatten_anyvalue = 1,
             }),
         };
         const child = try self.jc.spawn(task, self.jc.limits);
         try self.jc.start(child);
-        std.log.info("build: target {s}: spawned mvm.run job {d}", .{ target.defined_at.path, child });
+        std.log.info("build: target {s}: spawned mvm.apply job {d}", .{ target.defined_at.path, child });
 
         // Wait for the target itself: its dependents start only once it has
         // finished. A job fault stays recorded in the job for run's target
@@ -1456,7 +1457,7 @@ pub const Build = struct {
 };
 
 /// Result is one finished target's outcome: the FS its do proc produced (ok),
-/// or the Failure value from its mvm.run job (err).
+/// or the Failure value from its mvm.apply job (err).
 pub const Result = union(enum) {
     ok: wantfs.Segment,
     err: myc.AnyValue, // can change this to whatever comes back from a failed Job.

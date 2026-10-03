@@ -374,7 +374,7 @@ pub const Executor = struct {
         const main = try zigcelium.makeAnyValue(myc.Proc(CheckedInput, wantfs.MSegment), io, wo, task.fs);
         const apply = exec_root.mvm.ApplyTask{ .main = main, .input = input };
         const apply_task = sys.Task{
-            .op_name = try myccanon.SmallString.init("mvm.apply"),
+            .op_name = try myccanon.SmallString.init(exec_root.mvm.OP_APPLY),
             .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
         };
         const id = try jc.spawn(apply_task, jc.limits);

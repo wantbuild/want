@@ -55,7 +55,7 @@ live job tree on stdout while they run. Every line — starting with the build's
 own root line — follows the same pattern: a state glyph, a marker column, and
 the elapsed time in the left margin, then the rest. The root line reads
 `⠋[2.600s] want build · started <UTC> · OK: <n> · run: <n> · fail: <n>`, and
-each job spawned by this invocation (the `want.plan` root, one `mvm.run` root
+each job spawned by this invocation (the `want.plan` root, one `mvm.apply` root
 per target, and their descendants) follows with its op, planning file, job ID,
 and input/result refs. The glyph is a dim `○` while the job has not been
 admitted to the queue yet, an orange `Q` while it waits in the job queue
