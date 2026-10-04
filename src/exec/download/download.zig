@@ -6,7 +6,7 @@ const myccanon = @import("myccanon");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
-const oci = @import("oci.zig");
+const oci = @import("oci");
 
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;

@@ -261,6 +261,14 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stdlib", .module = want_stdlib_mod },
         },
     });
+    // oci_mod interacts with OCI image registries
+    const oci_mod = b.addModule("oci", .{
+        .root_source_file = b.path("src/oci/root.zig"),
+        .target = target,
+        .imports = &.{
+            .{ .name = "stores", .module = stores_mod },
+        },
+    });
 
     // `exec` is the executor module (src/exec/root.zig): the job executors
     // System drives (linux, wasm, mvm, download, spore, want, upload) plus the
@@ -286,6 +294,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "lmdb", .module = lmdb_module },
             .{ .name = "want", .module = want_mod },
             .{ .name = "embedded", .module = embedded_mod },
+            .{ .name = "oci", .module = oci_mod },
         },
         .error_tracing = is_native,
     });
@@ -595,6 +604,9 @@ pub fn build(b: *std.Build) void {
         .root_module = tui_mod,
     });
     tui_tests.step.dependOn(&embedded_bins.step);
+    const oci_tests = b.addTest(.{
+        .root_module = sys_mod,
+    });
     // `sys` tests run the tests declared inside the sys library module itself
     // (src/sys/root.zig pulls in src/sys/test.zig -> sys_test.zig and
     // resource.zig). sys sits at the bottom of the dependency graph, so its
@@ -736,6 +748,9 @@ pub fn build(b: *std.Build) void {
     const git_step = b.step("git", "Build and test the git module");
     git_step.dependOn(&b.addRunArtifact(git_tests).step);
 
+    const oci_step = b.step("oci", "build and test the oci module");
+    oci_step.dependOn(&b.addRunArtifact(oci_tests).step);
+
     const mycelium_step = b.step("mycelium", "Build and test the mycelium module");
     mycelium_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
 
@@ -828,6 +843,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(wantfs_step);
     test_fast_step.dependOn(wantignore_step);
     test_fast_step.dependOn(tui_step);
+    test_fast_step.dependOn(oci_step);
 
     // `check` is the step ZLS's build-on-save runs (`zig build check`). It
     // compiles every first-party module, test, and executable but never

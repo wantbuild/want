@@ -6,10 +6,10 @@ const myccanon = @import("myccanon");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const wantfs = @import("wantfs");
-const download = @import("download.zig");
-const oci = @import("oci.zig");
-const oci_mock = @import("oci_mock.zig");
+const oci = @import("oci");
+const oci_mock = oci.oci_mock;
 const http_mock = @import("http_mock.zig");
+const download = @import("download.zig");
 
 // Set to `true` to run the download tests that fetch from remote servers
 // (raw.githubusercontent.com / github.com). They are skipped by default so
