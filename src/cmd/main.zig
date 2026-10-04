@@ -26,6 +26,11 @@ var interrupted = std.atomic.Value(bool).init(false);
 /// being rendered on a tty.
 var active_reporter: std.atomic.Value(?*tui.Reporter) = .init(null);
 
+/// import_lines counts the import progress lines written to a tty by
+/// startImport/finishImport. A successful build erases the live job tree and
+/// then erases these lines too, so the terminal ends as clean as it started.
+var import_lines: usize = 0;
+
 /// log_level is the runtime log filter, configured by WANT_LOG_LEVEL. It
 /// defaults to errors only: normal builds stay quiet (the tty job tree carries
 /// progress), and `WANT_LOG_LEVEL=info`/`debug` restores the chattier output.
@@ -339,15 +344,67 @@ const Workspace = struct {
 };
 
 /// openWorkspace mounts the current working directory as a worktree and takes
-/// a snapshot of it.
+/// a snapshot of it. The host-tree import is reported on stderr: it runs
+/// before any job tree exists (and off a tty there is no tree at all), so the
+/// wait would otherwise be silent.
 fn openWorkspace(io: std.Io, bsys: *sys.System) !Workspace {
     var dir = try std.Io.Dir.cwd().openDir(io, ".", .{ .iterate = true });
     defer dir.close(io);
+    const import_started = startImport(io);
     const wt = try pipeline.WorkTree.createOn(bsys, dir);
+    finishImport(io, import_started);
     errdefer wt.destroy(bsys.alloc);
     var snap = try wt.view(io, null);
     errdefer snap.deinit();
     return .{ .wt = wt, .snap = snap };
+}
+
+/// startImport writes the import start marker to stderr and returns the
+/// timestamp the import is measured from.
+fn startImport(io: std.Io) std.Io.Timestamp {
+    importLine(io, "starting import...\n", .{});
+    return std.Io.Timestamp.now(io, .awake);
+}
+
+/// finishImport writes how long the import took, using the seconds with
+/// millisecond precision (`1.234s`) the job tree's left margin shows for a
+/// completed job.
+fn finishImport(io: std.Io, started: std.Io.Timestamp) void {
+    const elapsed_ms: u64 = @intCast(@max(0, started.untilNow(io, .awake).toMilliseconds()));
+    var buf: [24]u8 = undefined;
+    importLine(io, "imported in {s}s\n", .{formatImportMs(&buf, elapsed_ms)});
+}
+
+/// formatImportMs renders an import duration's seconds and milliseconds
+/// (`1.234`, `0.041`); the caller appends the `s` suffix.
+fn formatImportMs(buf: []u8, ms: u64) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}.{d:0>3}", .{ ms / std.time.ms_per_s, ms % std.time.ms_per_s }) catch "?";
+}
+
+/// importLine writes one import progress line to stderr. Best-effort: a write
+/// failure must not fail the command the line is reporting on. Lines written
+/// to a tty are counted so a successful build can erase them (see
+/// eraseImportLines). The writer streams (rather than positional writes at
+/// offset 0) so each line appends when stderr is a regular file.
+fn importLine(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    var buf: [64]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(.stderr(), io, &buf);
+    fw.interface.print(fmt, args) catch {};
+    fw.interface.flush() catch {};
+    if (std.Io.File.stderr().isTty(io) catch false) import_lines += 1;
+}
+
+/// eraseImportLines clears the import progress lines from the terminal after
+/// the live job tree has been erased (a successful build), leaving the
+/// terminal as if the command had not run. Redirected stderr never counted any
+/// lines, so nothing is erased there.
+fn eraseImportLines(io: std.Io) void {
+    if (import_lines == 0) return;
+    var buf: [32]u8 = undefined;
+    var fw = std.Io.File.Writer.initStreaming(.stderr(), io, &buf);
+    fw.interface.print("\x1b[{d}A\x1b[0J", .{import_lines}) catch {};
+    fw.interface.flush() catch {};
+    import_lines = 0;
 }
 
 /// TtyOpts is the per-command decision on whether (and how) to render the
@@ -500,6 +557,9 @@ fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Sourc
     switch (res) {
         .ok => |ok| {
             finishReporter(rep, .ok);
+            // The job tree is erased on success; its import lines sit directly
+            // above the erased region, so take them with it.
+            if (rep != null) eraseImportLines(io);
             return try system.unwrapAnyValue(want.Output, io, alloc, ok.value);
         },
         .err => |val| {
@@ -761,7 +821,9 @@ fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys
     var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
     const hex = commit_id.hex(&hex_buf);
     std.log.info("build-git: importing {s}...", .{hex});
+    const import_started = startImport(io);
     const root = try gitimp.importCommit(io, alloc, commit_id);
+    finishImport(io, import_started);
     std.log.info("build-git: imported {d} entries, {d} bytes", .{ root.item_count, root.byte_count });
 
     const rw = system.fsstore.rw();
@@ -958,6 +1020,13 @@ test "parseQuery parses positional patterns and defaults to all" {
     try std.testing.expectEqualStrings("build/", query[1].prefix);
     try std.testing.expectEqual(Tag.suffix, std.meta.activeTag(query[2]));
     try std.testing.expectEqualStrings(".pb.go", query[2].suffix);
+}
+
+test "formatImportMs renders seconds with millisecond precision" {
+    var buf: [24]u8 = undefined;
+    try std.testing.expectEqualStrings("1.234", formatImportMs(&buf, 1234));
+    try std.testing.expectEqualStrings("0.041", formatImportMs(&buf, 41));
+    try std.testing.expectEqualStrings("61.000", formatImportMs(&buf, 61_000));
 }
 
 test "parseLogLevel defaults to errors and accepts level names" {

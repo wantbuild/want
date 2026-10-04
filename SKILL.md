@@ -84,6 +84,13 @@ container stderr — is visible without digging through the state directory.
 std.log lines keep streaming on stderr, scrolling above the tree. Pass
 `--no-tty` to force plain log output.
 
+**Import progress.** Importing the host tree (for `build`, `ls`, `cat`, and
+`run`) or the git revision's tree (for `build-git`) happens before the job tree
+exists, so it reports itself on stderr: `starting import...` before it starts
+and `imported in 1.234s` when it finishes, whether or not the build renders a
+tree. On a tty, a successful build erases the import lines along with the job
+tree.
+
 **Outputs are not written to your working tree.** `want build` computes the
 output tree into the content store; `want ls`/`want cat` read it back. To put a
 file on disk, `want cat <path> > <file>`.
