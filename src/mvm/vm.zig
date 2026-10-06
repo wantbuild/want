@@ -125,11 +125,41 @@ pub const VM = struct {
     /// data-section value, keyed by the function pointer. The cache owns one
     /// reference to every entry; it is dropped on reset and deinit.
     data_cache: std.AutoHashMapUnmanaged(usize, DataRef) = .empty,
+    /// maps is the stack of live map states: map_init pushes a state and the
+    /// map's final map_next pops it. It is a stack rather than a single slot
+    /// so nested (and recursive) maps each track their own progress; reset and
+    /// deinit release whatever a suspension left behind.
+    maps: std.ArrayListUnmanaged(*MapState) = .empty,
 
     /// DataRef names a memoized data value: its pool and slot.
     pub const DataRef = struct {
         code: Pool.Code,
         slot: u32,
+    };
+
+    /// MapState is the live state of one MAP loop. It owns a reference to the
+    /// input array when it is pooled and the accumulating output buffer. A
+    /// map whose body suspends on IO keeps its state on the map stack until
+    /// the loop completes.
+    pub const MapState = struct {
+        /// array_code/array_raw name the input Array[T, n] value.
+        array_code: Pool.Code,
+        array_raw: u32,
+        array_total_bits: u64,
+        /// elem_* describe T, the proc's declared input.
+        elem_bits: u32,
+        elem_code: Pool.Code,
+        elem_list_bits: u32,
+        /// out_* describe U, the proc's declared output. out_list_key is the
+        /// Run store key for flushing a List result.
+        out_bits: u32,
+        out_code: Pool.Code,
+        out_list_key: stores.CID,
+        /// n is the array's length; i is the next element to apply.
+        n: u32,
+        i: u32,
+        /// out accumulates the mapped elements: n * out_bits bits, zeroed.
+        out: []u8,
     };
 
     /// IOState is what the VM is expecting from the outside world
@@ -158,6 +188,8 @@ pub const VM = struct {
     pub fn deinit(vm: *VM) void {
         vm.dropContinuations();
         vm.dropDataCache();
+        vm.dropMaps();
+        vm.maps.deinit(vm.alloc);
         vm.frames.deinit(vm.alloc);
         vm.stack.deinit(vm.alloc);
         vm.values.deinit(vm.alloc);
@@ -168,10 +200,22 @@ pub const VM = struct {
     pub fn reset(vm: *VM) void {
         vm.dropContinuations();
         vm.dropDataCache();
+        vm.dropMaps();
         vm.stack.clearRetainingCapacity();
         vm.values.clear(vm.alloc);
         vm.status = .RESET;
         vm.meter = .{};
+    }
+
+    /// dropMaps releases every live map state: the input array reference it
+    /// owns, plus its output buffer and allocation.
+    fn dropMaps(vm: *VM) void {
+        for (vm.maps.items) |m| {
+            if (m.array_code == .MISC) vm.values.incrCode(m.array_code, m.array_raw, -1);
+            vm.alloc.free(m.out);
+            vm.alloc.destroy(m);
+        }
+        vm.maps.clearRetainingCapacity();
     }
 
     /// dropDataCache releases the reference the VM holds on every memoized data

@@ -3403,7 +3403,7 @@ test "#xor rejects operands that do not match" {
     try std.testing.expect(found);
 }
 
-test "#map over an Array builds a concat tree" {
+test "#map over an Array maps in a loop scope" {
     var r = Runner.init();
     defer r.deinit();
 

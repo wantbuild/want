@@ -568,6 +568,133 @@ test "analyze/check reject malformed programs (table)" {
     }
 }
 
+test "MAP_ENTER/MAP_EXIT track a map context and type the exit array" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const rw = mem.rw();
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bit_at = try bitAnyType(rw);
+    const u8_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 8 } });
+    const u16_at = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = bit_at, .len = 16 } });
+    const in_arr = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = u8_at, .len = 3 } });
+    const out_arr = try mycelium.AnyType.initDyn(std.testing.io, rw.wo(), .{ .array = .{ .elem = u16_at, .len = 3 } });
+
+    // \(xs: Array[u8, 3]) Array[u16, 3] { MAP_EXIT(x ++ 1) } with x from
+    // MAP_ENTER(xs). The concat consumes the element, so it is in the scope.
+    var bbuf: [4096]u8 = undefined;
+    var bfba = std.heap.FixedBufferAllocator.init(&bbuf);
+    var b = mycelium.Builder.init(bfba.allocator());
+    defer b.deinit();
+    const arr = try b.input(); // 0
+    const elem = try b.mapEnter(arr); // 1
+    const widened = try b.concat(elem, try b.bitArray(8, 1)); // 2 literal, 3 concat
+    _ = try b.mapExit(widened); // 4
+
+    const prog = try decodeProg(a, &b);
+    const ctx: analyze.ProgCtx = .{ .proc = .{ .in = in_arr, .out = out_arr } };
+    const data = try bitData(rw);
+    const infos = try a.alloc(analyze.NodeInfo, prog.len);
+    try analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos);
+    try analyze.check(std.testing.io, a, rw, ctx, data, prog, infos);
+
+    // MAP_ENTER's context is itself; the body inherits it; the exit is
+    // outside the scope it closes.
+    try std.testing.expectEqual(@as(?u32, null), infos[0].map);
+    try std.testing.expectEqual(@as(?u32, 1), infos[1].map);
+    try std.testing.expectEqual(@as(?u32, null), infos[2].map);
+    try std.testing.expectEqual(@as(?u32, 1), infos[3].map);
+    try std.testing.expectEqual(@as(?u32, null), infos[4].map);
+    const want: mycelium.DynType = .{ .array = .{ .elem = u16_at, .len = 3 } };
+    try std.testing.expect(want.eql(infos[4].type_));
+
+    // MAP_ENTER only accepts Arrays.
+    const bit_ctx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = bit_at } };
+    const bit_infos = try a.alloc(analyze.NodeInfo, prog.len);
+    try std.testing.expectError(
+        error.MapNonArray,
+        analyze.analyze(std.testing.io, a, rw, bit_ctx, data, prog, bit_infos),
+    );
+
+    // A MAP_EXIT whose operand is not in a map scope has no results to
+    // aggregate.
+    var ebuf: [4096]u8 = undefined;
+    var efba = std.heap.FixedBufferAllocator.init(&ebuf);
+    var eb = mycelium.Builder.init(efba.allocator());
+    defer eb.deinit();
+    _ = try eb.mapExit(try eb.bitArray(8, 1));
+    const eprog = try decodeProg(a, &eb);
+    const ectx: analyze.ProgCtx = .{ .proc = .{ .in = bit_at, .out = bit_at } };
+    const einfos = try a.alloc(analyze.NodeInfo, eprog.len);
+    try std.testing.expectError(
+        error.MapExitWithoutEnter,
+        analyze.analyze(std.testing.io, a, rw, ectx, data, eprog, einfos),
+    );
+
+    // The result must not be a value computed inside a map scope: the last
+    // node's context must be null.
+    var rbuf: [4096]u8 = undefined;
+    var rfba = std.heap.FixedBufferAllocator.init(&rbuf);
+    var rb = mycelium.Builder.init(rfba.allocator());
+    defer rb.deinit();
+    const rarr = try rb.input();
+    const relem = try rb.mapEnter(rarr);
+    _ = try rb.identity(relem);
+    const rprog = try decodeProg(a, &rb);
+    const rctx: analyze.ProgCtx = .{ .proc = .{ .in = in_arr, .out = u8_at } };
+    const rinfos = try a.alloc(analyze.NodeInfo, rprog.len);
+    try analyze.analyze(std.testing.io, a, rw, rctx, data, rprog, rinfos);
+    try std.testing.expectError(
+        error.ResultInMap,
+        analyze.check(std.testing.io, a, rw, rctx, data, rprog, rinfos),
+    );
+
+    // Two scopes over the same value are siblings, so a node cannot consume
+    // an element from both.
+    var mbuf: [4096]u8 = undefined;
+    var mfba = std.heap.FixedBufferAllocator.init(&mbuf);
+    var mb = mycelium.Builder.init(mfba.allocator());
+    defer mb.deinit();
+    const marr = try mb.input();
+    const m1 = try mb.mapEnter(marr);
+    const m2 = try mb.mapEnter(marr);
+    _ = try mb.concat(m1, m2);
+    const mprog = try decodeProg(a, &mb);
+    const mctx: analyze.ProgCtx = .{ .proc = .{ .in = in_arr, .out = out_arr } };
+    const minfos = try a.alloc(analyze.NodeInfo, mprog.len);
+    try std.testing.expectError(
+        error.MapContextMismatch,
+        analyze.analyze(std.testing.io, a, rw, mctx, data, mprog, minfos),
+    );
+
+    // An effectful value from outside a scope cannot be recomputed once per
+    // element inside it.
+    const PortIn = mycelium.Product(&.{mycelium.Port(u8, u8)});
+    const port_in: PortIn = .{ .data = .{ .@"0" = .{ .token = 0x1234 } } };
+    const port_data = try mycelium.AnyValue.init(PortIn, std.testing.io, rw.wo(), port_in);
+    var fbuf: [4096]u8 = undefined;
+    var ffba = std.heap.FixedBufferAllocator.init(&fbuf);
+    var fb = mycelium.Builder.init(ffba.allocator());
+    defer fb.deinit();
+    fb.setData(port_data);
+    const port = try fb.field(try fb.data(), try fb.sizeConst(0));
+    const asked = try fb.ask(port, try fb.bitArray(8, 0x11));
+    const farr = try fb.input();
+    const felem = try fb.mapEnter(farr);
+    _ = try fb.mapExit(try fb.concat(asked, felem));
+    const fprog = try decodeProg(a, &fb);
+    const fctx: analyze.ProgCtx = .{ .proc = .{ .in = in_arr, .out = out_arr } };
+    const finfos = try a.alloc(analyze.NodeInfo, fprog.len);
+    try analyze.analyze(std.testing.io, a, rw, fctx, port_data, fprog, finfos);
+    try std.testing.expectError(
+        error.MapContextEffect,
+        analyze.check(std.testing.io, a, rw, fctx, port_data, fprog, finfos),
+    );
+}
+
 test "check rejects CRAFT into an AnyValue target" {
     const allocator = std.testing.allocator;
     var mem = stores.Mem.init(allocator);

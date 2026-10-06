@@ -158,6 +158,29 @@ pub const OpCode = enum(u8) {
     /// pushes the canonical cell as raw bytes. The type index is needed for
     /// the store key, which is the element type descriptor's cid.
     list_cell,
+    /// (arr: Array[T, n]) => (map state)
+    /// params: array_typeidx, out_typeidx
+    /// pops the input array and pushes the map state onto the VM's map stack.
+    /// A MAP_ENTER/MAP_EXIT scope compiles to the
+    /// map_next/body/map_collect loop that follows, so its elements are not
+    /// unrolled into the instruction stream.
+    map_init,
+    /// (map state) => Array[U, n] | (loop continues)
+    /// params: delta (the loop exit, patched by the lowerer)
+    /// loop head: once the array is exhausted, pushes the mapped array, pops
+    /// the map state, and jumps to the exit; otherwise falls through into the
+    /// scope body.
+    map_next,
+    /// (map state, depth) => T
+    /// params: depth
+    /// pushes a copy of the current element of the map `depth` levels down
+    /// the map stack (0 is the innermost running loop).
+    map_current,
+    /// (U) => (map state)
+    /// params: back
+    /// pops the scope body's result, accumulates it, and jumps back to the
+    /// loop head by `back` (a negative delta).
+    map_collect,
 };
 
 /// IX is the instruction format: a u64 payload plus the opcode, packed into
@@ -214,6 +237,14 @@ pub const IX = packed struct(u72) {
     pub const ListType = packed struct(u64) { typeidx: u32, _reserved: u32 = 0 };
     /// mkproc: the in/out type indices for the compiled Proc.
     pub const MkProc = packed struct(u64) { in_typeidx: u32, out_typeidx: u32 };
+    /// map_init: array_typeidx names the Array[T, n] operand (n and T's width
+    /// and representation come from its metadata), out_typeidx names U.
+    pub const Map = packed struct(u64) { array_typeidx: u32, out_typeidx: u32 };
+    /// map_current: depth is the distance from the innermost running map.
+    pub const MapCurrent = packed struct(u64) { depth: u32, _reserved: u32 = 0 };
+    /// map_collect: back is the negative delta from the collect instruction to
+    /// the map_next loop head.
+    pub const MapCollect = packed struct(u64) { back: i32, _reserved: u32 = 0 };
     /// ask: motor_bits/sensor_bits are the port's request/response widths.
     pub const Ask = packed struct(u64) { motor_bits: u32, sensor_bits: u32 };
 
@@ -295,6 +326,10 @@ pub const IX = packed struct(u72) {
             .list_concat => try doListConcat(vm, @bitCast(ix.data)),
             .list_init => try doListInit(vm, @bitCast(ix.data)),
             .list_cell => try doListCell(vm, func, @bitCast(ix.data)),
+            .map_init => try doMapInit(vm, func, @bitCast(ix.data)),
+            .map_next => return try doMapNext(vm, delta(ix)),
+            .map_current => try doMapCurrent(vm, @bitCast(ix.data)),
+            .map_collect => return try doMapCollect(vm, @bitCast(ix.data)),
             .ask => {
                 const a: Ask = @bitCast(ix.data);
                 if (vm.stack.items.len < 2) return error.StackUnderflow;
@@ -1202,6 +1237,175 @@ pub const IX = packed struct(u72) {
         try pushValue(vm, .MISC, &cell);
     }
 
+    /// doMapInit starts a MAP loop: it pops the input array, builds the map
+    /// state, and pushes it onto the VM's map stack. The
+    /// map_next/body/map_collect loop that follows consumes it; the state
+    /// stays on the stack across any IO suspension until the loop ends.
+    fn doMapInit(vm: *VM, func: *const Func, data: Map) !void {
+        if (data.array_typeidx >= func.metas.len or data.out_typeidx >= func.metas.len) return error.BadInstruction;
+        const ameta = func.metas[data.array_typeidx];
+        const ometa = func.metas[data.out_typeidx];
+        if (@as(u64, ameta.bits) > stores.MAX_BLOB_SIZE * 8) return error.BadInstruction;
+        if (ameta.array_elem_code == .LIST and ameta.array_elem_list_bits < 8) return error.NotImplemented;
+        if (ometa.code == .LIST and ometa.list_elem_bits < 8) return error.NotImplemented;
+        const total_bits: u64 = @as(u64, ometa.bits) * ameta.array_len;
+        if (total_bits > stores.MAX_BLOB_SIZE * 8) return error.BadInstruction;
+
+        const araw = try vm.pop();
+        const m = try vm.alloc.create(VM.MapState);
+        // The state owns the array reference from here on; every failure below
+        // releases it again.
+        m.* = .{
+            .array_code = if (ameta.bits <= 32) .NO_POOL else .MISC,
+            .array_raw = araw,
+            .array_total_bits = ameta.bits,
+            .elem_bits = ameta.array_elem_bits,
+            .elem_code = ameta.array_elem_code,
+            .elem_list_bits = ameta.array_elem_list_bits,
+            .out_bits = ometa.bits,
+            .out_code = ometa.code,
+            .out_list_key = ometa.list_run_key,
+            .n = ameta.array_len,
+            .i = 0,
+            .out = &.{},
+        };
+        m.out = vm.alloc.alloc(u8, @max(nbytesOf(total_bits), 1)) catch |e| {
+            mapRelease(vm, m);
+            vm.alloc.destroy(m);
+            return e;
+        };
+        @memset(m.out, 0);
+        vm.maps.append(vm.alloc, m) catch |e| {
+            mapRelease(vm, m);
+            vm.alloc.destroy(m);
+            return e;
+        };
+    }
+
+    /// doMapNext is the loop head: once the array is exhausted it pushes the
+    /// mapped array, releases the state, and jumps to the loop exit
+    /// (`done_delta`); otherwise it falls through into the scope body.
+    fn doMapNext(vm: *VM, done_delta: i32) !i32 {
+        if (vm.maps.items.len == 0) return error.BadInstruction;
+        const m = vm.maps.items[vm.maps.items.len - 1];
+        if (m.i >= m.n) {
+            try mapFinish(vm, m);
+            return done_delta;
+        }
+        return 1;
+    }
+
+    /// doMapCurrent pushes a copy of the current element of the map `depth`
+    /// levels down the map stack, in that map's element representation. It
+    /// lowers each reference to a MAP_ENTER inside its scope.
+    fn doMapCurrent(vm: *VM, data: MapCurrent) !void {
+        if (data.depth >= vm.maps.items.len) return error.BadInstruction;
+        const m = vm.maps.items[vm.maps.items.len - 1 - data.depth];
+        try mapElement(vm, m);
+    }
+
+    /// doMapCollect pops the scope body's result, accumulates it into the
+    /// output, and returns the payload delta back to the loop head. A body
+    /// that suspended on IO resumes here through its caller continuation.
+    fn doMapCollect(vm: *VM, data: MapCollect) !i32 {
+        if (vm.maps.items.len == 0) return error.BadInstruction;
+        const m = vm.maps.items[vm.maps.items.len - 1];
+        try mapAccumulate(vm, m);
+        return data.back;
+    }
+
+    /// mapElement pushes element m.i in the element representation.
+    fn mapElement(vm: *VM, m: *VM.MapState) !void {
+        var scratch: [4]u8 = undefined;
+        const src = try valueSlice(vm, m.array_code, m.array_raw, m.array_total_bits, &scratch);
+        const beg = @as(u64, m.i) * m.elem_bits;
+        if (m.elem_code == .LIST) {
+            const nbytes = nbytesOf(m.elem_bits);
+            const buf = try vm.alloc.alloc(u8, nbytes);
+            defer vm.alloc.free(buf);
+            pickBits(src, beg, m.elem_bits, buf);
+            const inner_bits: u24 = std.math.cast(u24, m.elem_list_bits) orelse return error.BadInstruction;
+            try pushListCell(vm, inner_bits, buf);
+        } else {
+            const buf = try vm.alloc.alloc(u8, @max(nbytesOf(m.elem_bits), 1));
+            pickBits(src, beg, m.elem_bits, buf);
+            try pushValueOwned(vm, m.elem_code, buf);
+        }
+    }
+
+    /// mapAccumulate pops the last application's result, converts it to its
+    /// canonical bits, and writes it into the output at element m.i.
+    fn mapAccumulate(vm: *VM, m: *VM.MapState) !void {
+        const raw = try vm.pop();
+        const off = @as(u64, m.i) * m.out_bits;
+        if (m.out_code == .LIST) {
+            defer vm.values.incrRC(Pool.Index(.LIST){ .data = raw }, -1);
+            const cell = try vm.values.flushList(vm.run_io, vm.store.wo(), m.out_list_key, .{ .data = raw });
+            var c = cell;
+            writeBitsAt(m.out, off, m.out_bits, myc.asBytes(myc.List(myc.Opaque), &c));
+            m.i += 1;
+            return;
+        }
+        defer vm.values.incrCode(m.out_code, raw, -1);
+        const nbytes = nbytesOf(m.out_bits);
+        var stack: [4]u8 = undefined;
+        var heap: ?[]u8 = null;
+        defer if (heap) |h| vm.alloc.free(h);
+        var buf: []u8 = &stack;
+        if (nbytes > stack.len) {
+            heap = try vm.alloc.alloc(u8, nbytes);
+            buf = heap.?;
+        }
+        @memset(buf[0..nbytes], 0);
+        _ = try copyValueBytes(vm, m.out_code, raw, buf[0..nbytes]);
+        writeBitsAt(m.out, off, m.out_bits, buf);
+        m.i += 1;
+    }
+
+    /// mapFinish pushes the completed Array[U, n] and releases the map state,
+    /// unlinking it from the map stack.
+    fn mapFinish(vm: *VM, m: *VM.MapState) !void {
+        const total: u64 = @as(u64, m.out_bits) * m.n;
+        maskTail(m.out, total);
+        if (total <= 32) {
+            vm.push(wordFromBytes(m.out[0..nbytesOf(total)])) catch |e| {
+                mapDestroy(vm, m);
+                return e;
+            };
+            vm.alloc.free(m.out);
+            m.out = &.{};
+        } else {
+            pushValueOwned(vm, .MISC, m.out) catch |e| {
+                // pushValueOwned frees a misc buffer that it cannot store.
+                m.out = &.{};
+                mapDestroy(vm, m);
+                return e;
+            };
+            m.out = &.{};
+        }
+        mapDestroy(vm, m);
+    }
+
+    /// mapRelease releases the references and buffers a map state owns. It
+    /// does not unlink the state from vm.maps.
+    fn mapRelease(vm: *VM, m: *VM.MapState) void {
+        if (m.array_code == .MISC) vm.values.incrCode(m.array_code, m.array_raw, -1);
+        if (m.out.len > 0) vm.alloc.free(m.out);
+    }
+
+    /// mapDestroy releases a map state and destroys it, unlinking it from
+    /// vm.maps first. The state is always the top of the map stack.
+    fn mapDestroy(vm: *VM, m: *VM.MapState) void {
+        for (vm.maps.items, 0..) |x, k| {
+            if (x == m) {
+                _ = vm.maps.swapRemove(k);
+                break;
+            }
+        }
+        mapRelease(vm, m);
+        vm.alloc.destroy(m);
+    }
+
     /// valueSlice returns the value's bytes: the scratch word for NO_POOL, or
     /// the pool entry's bytes for MISC. bits is the minimum width the caller
     /// needs.
@@ -1316,6 +1520,12 @@ pub const TypeMeta = struct {
     list_run_key: stores.CID = 0,
     /// Array[T, n]: the Run[T] store key used by post_run (0 when T has none).
     array_run_key: stores.CID = 0,
+    /// Array[T, n]: n, and T's width and canonical representation. When T is
+    /// a List, array_elem_list_bits is that list's element width.
+    array_len: u32 = 0,
+    array_elem_bits: u32 = 0,
+    array_elem_code: Pool.Code = .NO_POOL,
+    array_elem_list_bits: u32 = 0,
     /// Sum: width of the widest case, plus the per-case widths and codes.
     sum_max_bits: u32 = 0,
     sum_field_bits: []const u32 = &.{},
@@ -1352,6 +1562,16 @@ pub const TypeMeta = struct {
             .array => |a| {
                 var et = myc.ManagedType.init(io, alloc, reads, a.elem) catch return error.NotImplemented;
                 defer et.deinit();
+                const eb = et.x.sizeOf(io, alloc, reads) catch return error.NotImplemented;
+                meta.array_len = a.len;
+                meta.array_elem_bits = std.math.cast(u32, eb) orelse return error.NotImplemented;
+                meta.array_elem_code = codeFor(et.x, eb);
+                if (et.x == .list) {
+                    var it = myc.ManagedType.init(io, alloc, reads, et.x.list.elem) catch return error.NotImplemented;
+                    defer it.deinit();
+                    const ib = it.x.sizeOf(io, alloc, reads) catch return error.NotImplemented;
+                    meta.array_elem_list_bits = std.math.cast(u32, ib) orelse return error.NotImplemented;
+                }
                 if (et.x.containsRefs(io, alloc, reads) catch return error.NotImplemented) {
                     meta.array_run_key = (try myc.AnyType.initDyn(io, wo, .{ .run = .{ .elem = a.elem } })).ref.cid;
                 }

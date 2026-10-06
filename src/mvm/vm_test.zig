@@ -69,6 +69,180 @@ fn nestedAskProc(wo: myc.WO) !myc.Proc(myc.Port(u8, u8), u8) {
     return eb.flushProc(myc.Port(u8, u8), u8, std.testing.io, wo);
 }
 
+/// mapAskProc builds Proc[Array[u8, 3], Array[u8, 3]] whose map scope body
+/// asks on a port carried in the program's DATA. The body suspends once per
+/// element, so the map state must survive three suspensions.
+fn mapAskProc(wo: myc.WO) !myc.Proc(myc.Array(u8, 3), myc.Array(u8, 3)) {
+    const alloc = std.testing.allocator;
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    const P = myc.Product(&.{myc.Port(u8, u8)});
+    const pv: P = .{ .data = .{ .@"0" = .{ .token = 0x1234 } } };
+    b.setData(try myc.AnyValue.init(P, std.testing.io, wo, pv));
+    const port = try b.field(try b.data(), try b.sizeConst(0));
+    const arr = try b.input();
+    const elem = try b.mapEnter(arr);
+    _ = try b.mapExit(try b.ask(port, elem));
+    return b.flushProc(myc.Array(u8, 3), myc.Array(u8, 3), std.testing.io, wo);
+}
+
+test "map suspends and resumes through each element application" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(
+        std.testing.io,
+        alloc,
+        mem.rw(),
+    );
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try mapAskProc(mem.wo());
+    const input = myc.Array(u8, 3).init(.{ 1, 2, 3 });
+
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.Array(u8, 3), myc.Array(u8, 3), entry, input);
+
+    const Handler = struct {
+        requests: []u8,
+        count: *usize,
+
+        fn ask(ctx: *anyopaque, x: u8) anyerror!u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.requests[self.count.*] = x;
+            self.count.* += 1;
+            return x + 1;
+        }
+    };
+    var requests: [4]u8 = undefined;
+    var nreq: usize = 0;
+    var handler = Handler{ .requests = &requests, .count = &nreq };
+    const ioh = VM.IO(u8, u8){ .userdata = &handler, .ask = Handler.ask };
+
+    const budget = vmmod.Cost{ .steps = std.math.maxInt(u64) };
+    var nio: usize = 0;
+    while (true) {
+        try machine.run(std.testing.io, budget);
+        if (machine.status != .IO) break;
+        nio += 1;
+        try machine.serveIOTyped(u8, u8, ioh);
+    }
+
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    // One suspension per element, in order.
+    try std.testing.expectEqual(@as(usize, 3), nio);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, requests[0..nreq]);
+    try std.testing.expectEqual(myc.Array(u8, 3).init(.{ 2, 3, 4 }), try machine.output(myc.Array(u8, 3)));
+}
+
+/// nestedMapAskProc builds Proc[Array[u8, 2], Array[u8, 2]] with a map scope
+/// whose body maps each element over a one-element array and asks on a port
+/// inside the inner scope. Each outer iteration therefore suspends inside a
+/// nested map, exercising resumption with one map state inside another.
+fn nestedMapAskProc(wo: myc.WO) !myc.Proc(myc.Array(u8, 2), myc.Array(u8, 2)) {
+    const alloc = std.testing.allocator;
+    const arr_at = (try myc.AnyValue.init(myc.Array(u8, 1), std.testing.io, wo, myc.Array(u8, 1).init(.{0})))._type;
+    const P = myc.Product(&.{ myc.Port(u8, u8), myc.AnyType });
+    const pv: P = .{ .data = .{ .@"0" = .{ .token = 0x42 }, .@"1" = arr_at } };
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    b.setData(try myc.AnyValue.init(P, std.testing.io, wo, pv));
+    const port = try b.field(try b.data(), try b.sizeConst(0));
+    const arr_ex = try b.field(try b.data(), try b.sizeConst(1));
+
+    const arr = try b.input();
+    const outer = try b.mapEnter(arr);
+    const one = try b.craft(arr_ex, outer);
+    const inner = try b.mapEnter(one);
+    const asked = try b.ask(port, inner);
+    const mapped = try b.mapExit(asked);
+    _ = try b.mapExit(try b.slot(mapped, try b.sizeConst(0)));
+    return b.flushProc(myc.Array(u8, 2), myc.Array(u8, 2), std.testing.io, wo);
+}
+
+test "nested maps resume through each other's interrupted applications" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(
+        std.testing.io,
+        alloc,
+        mem.rw(),
+    );
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try nestedMapAskProc(mem.wo());
+
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.Array(u8, 2), myc.Array(u8, 2), entry, myc.Array(u8, 2).init(.{ 10, 20 }));
+
+    const Handler = struct {
+        requests: []u8,
+        count: *usize,
+
+        fn ask(ctx: *anyopaque, x: u8) anyerror!u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.requests[self.count.*] = x;
+            self.count.* += 1;
+            return x + 7;
+        }
+    };
+    var requests: [4]u8 = undefined;
+    var nreq: usize = 0;
+    var handler = Handler{ .requests = &requests, .count = &nreq };
+    const ioh = VM.IO(u8, u8){ .userdata = &handler, .ask = Handler.ask };
+
+    const budget = vmmod.Cost{ .steps = std.math.maxInt(u64) };
+    var nio: usize = 0;
+    while (true) {
+        try machine.run(std.testing.io, budget);
+        if (machine.status != .IO) break;
+        nio += 1;
+        try machine.serveIOTyped(u8, u8, ioh);
+    }
+
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    try std.testing.expectEqual(@as(usize, 2), nio);
+    try std.testing.expectEqualSlices(u8, &.{ 10, 20 }, requests[0..nreq]);
+    try std.testing.expectEqual(myc.Array(u8, 2).init(.{ 17, 27 }), try machine.output(myc.Array(u8, 2)));
+}
+
+test "reset while a map is suspended releases its state" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(
+        std.testing.io,
+        alloc,
+        mem.rw(),
+    );
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try mapAskProc(mem.wo());
+
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.Array(u8, 3), myc.Array(u8, 3), entry, myc.Array(u8, 3).init(.{ 1, 2, 3 }));
+    try machine.run(std.testing.io, .{ .steps = std.math.maxInt(u64) });
+
+    // The first element application is suspended: the map state is live.
+    try std.testing.expectEqual(vmmod.Status.IO, machine.status);
+    try std.testing.expectEqual(@as(usize, 1), machine.maps.items.len);
+
+    machine.reset();
+    try std.testing.expectEqual(vmmod.Status.RESET, machine.status);
+    try std.testing.expectEqual(@as(usize, 0), machine.maps.items.len);
+    try std.testing.expectEqual(@as(usize, 0), machine.frames.items.len);
+}
+
 test "ask suspends a nested frame and resumes it" {
     const alloc = std.testing.allocator;
     var mem = stores.Mem.init(alloc);

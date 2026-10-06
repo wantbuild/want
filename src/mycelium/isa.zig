@@ -95,6 +95,19 @@ pub const I1 = packed struct(u30) {
         /// WHICH returns the index of the active case of a Sum as a 32-bit
         /// (Array[Bit, 32]) value.
         WHICH = 9,
+        /// MAP_ENTER (arr: Array[T, n]) => T
+        /// MAP_ENTER begins a map scope: it evaluates to the current element
+        /// of arr and sets the map context of the nodes that consume it. A
+        /// matching MAP_EXIT closes the scope. MAP_ENTER is only defined for
+        /// Arrays: a List's length is a runtime value, so mapping one has no
+        /// statically-known result length.
+        MAP_ENTER,
+        /// MAP_EXIT (x: U) => Array[U, n]
+        /// MAP_EXIT closes the innermost map scope of its operand: the
+        /// scope's nodes are evaluated once per element of the MAP_ENTER's
+        /// Array[T, n], and MAP_EXIT evaluates to the Array[U, n] of their
+        /// results. MAP_EXIT itself is outside the scope it closes.
+        MAP_EXIT,
     },
     arg0: u24,
 };

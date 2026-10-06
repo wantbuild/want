@@ -191,6 +191,25 @@ pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
     return self.n - 1;
 }
 
+/// mapEnter(arr) begins a map scope over the Array `arr`: it evaluates to the
+/// current element of the array, and the nodes that consume it form the
+/// scope's body. A matching mapExit closes the scope. MAP is not defined for
+/// Lists.
+pub fn mapEnter(self: *@This(), arr: Node) !Node {
+    const r_arr = try self.rel24(arr);
+    try self.emit(I{ .i1 = I1{ .op = .MAP_ENTER, .arg0 = r_arr } });
+    return self.n - 1;
+}
+
+/// mapExit(x) closes the innermost map scope of `x` and evaluates to the
+/// Array of the body's results, one per element the matching mapEnter
+/// produced. MAP_EXIT itself is outside the scope.
+pub fn mapExit(self: *@This(), x: Node) !Node {
+    const r_x = try self.rel24(x);
+    try self.emit(I{ .i1 = I1{ .op = .MAP_EXIT, .arg0 = r_x } });
+    return self.n - 1;
+}
+
 pub fn eval(self: *@This(), lazy: Node) !Node {
     const r_lazy = try self.rel24(lazy);
     try self.emit(I{ .i1 = I1{ .op = .EVAL, .arg0 = r_lazy } });

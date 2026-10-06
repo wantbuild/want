@@ -501,6 +501,11 @@ const Lowerer = struct {
     /// the current emission path, so nested conditions on the same gate fold
     /// to their live arm. Entries are pushed around arm lowering.
     known: std.ArrayListUnmanaged(Known) = .empty,
+    /// map_stack is the stack of MAP_ENTER nodes whose loop bodies are being
+    /// emitted. A reference to a MAP_ENTER inside its own body lowers to a
+    /// MAP_CURRENT for the corresponding map state (the stack depth is the
+    /// distance from the innermost loop).
+    map_stack: std.ArrayListUnmanaged(u32) = .empty,
 
     const Known = struct {
         gate: usize,
@@ -518,6 +523,7 @@ const Lowerer = struct {
         errdefer self.ixs.deinit(self.alloc);
         errdefer self.types.deinit(self.alloc);
         defer self.known.deinit(self.alloc);
+        defer self.map_stack.deinit(self.alloc);
 
         self.computed = try self.alloc.alloc(bool, nodes.len);
         defer self.alloc.free(self.computed);
@@ -776,8 +782,64 @@ const Lowerer = struct {
                     .n = std.math.cast(u24, arr.len) orelse return error.NotImplemented,
                 }) });
             },
+            // A MAP_ENTER reached as a value can only be a reference to the
+            // current element of an enclosing map loop, which pushes a copy of
+            // that loop's element through MAP_CURRENT. The depth names the
+            // loop: 0 is the innermost one being emitted.
+            .MAP_ENTER => {
+                const depth = self.mapDepth(abs) orelse return error.NotImplemented;
+                try self.emit(.{ .opcode = .map_current, .data = @bitCast(bc.IX.MapCurrent{ .depth = depth }) });
+            },
+            // MAP_EXIT closes the scope its operand is in and drives the
+            // whole loop: the scope's body is lowered once inside the loop.
+            .MAP_EXIT => try self.lowerMapExit(abs, ix),
             else => return error.NotImplemented,
         }
+    }
+
+    /// mapDepth returns the stack depth of the MAP_ENTER node `abs` among the
+    /// loops currently being emitted, or null when it is not one of them.
+    fn mapDepth(self: *Lowerer, abs: usize) ?u32 {
+        var k = self.map_stack.items.len;
+        while (k > 0) {
+            k -= 1;
+            if (self.map_stack.items[k] == abs) return @intCast(self.map_stack.items.len - 1 - k);
+        }
+        return null;
+    }
+
+    /// lowerMapExit lowers a MAP_EXIT(x) into the map loop: it evaluates the
+    /// MAP_ENTER's array, opens the loop, lowers `x` (the scope body) inside
+    /// it, and closes the loop. The exit's value is the accumulated array the
+    /// loop leaves behind.
+    fn lowerMapExit(self: *Lowerer, abs: usize, ix: myc.I1) !void {
+        const x_abs = rel(abs, ix.arg0);
+        const enter = self.info.nodes[x_abs].map orelse return error.NotImplemented;
+        const enter_ix = switch (self.info.input.nodes[enter]) {
+            .i1 => |e| e,
+            else => return error.NotImplemented,
+        };
+        if (enter_ix.op != .MAP_ENTER) return error.NotImplemented;
+        const arr_abs = rel(enter, enter_ix.arg0);
+        const arr_ty = self.info.nodes[arr_abs].type_;
+        const u_ty = self.info.nodes[x_abs].type_;
+        const arr_idx = try self.internType(arr_ty);
+        const out_idx = try self.internType(u_ty);
+
+        try self.node(arr_abs);
+        try self.emit(.{ .opcode = .map_init, .data = @bitCast(bc.IX.Map{ .array_typeidx = arr_idx, .out_typeidx = out_idx }) });
+        const loop: usize = self.ixs.items.len;
+        try self.emit(.{ .opcode = .map_next, .data = 0 });
+        try self.map_stack.append(self.alloc, enter);
+        defer self.map_stack.items.len -= 1;
+        try self.node(x_abs);
+        const collect: usize = self.ixs.items.len;
+        try self.emit(.{ .opcode = .map_collect, .data = 0 });
+        const exit: usize = self.ixs.items.len;
+        // map_next jumps to the exit once the array is exhausted; map_collect
+        // jumps back to the loop head after each element.
+        self.patch(loop, exit);
+        self.patch(collect, loop);
     }
 
     fn lowerI2(self: *Lowerer, abs: usize, ninfo: myc.NodeInfo, ix: myc.I2) !void {
@@ -832,6 +894,7 @@ const Lowerer = struct {
                 try self.emit(.{ .opcode = .mkproc, .data = @bitCast(bc.IX.MkProc{ .in_typeidx = in_idx, .out_typeidx = out_idx }) });
                 try self.emit(.{ .opcode = .apply, .data = 0 });
             },
+
             // ASK(port: Port[In, Out], x: In) => Out: lower the port first so
             // it is consumed beneath the request; ask moves the port token to
             // io_state and suspends, serveIOTyped replaces the request with

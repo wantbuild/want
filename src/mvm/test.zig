@@ -68,6 +68,17 @@ test "apply" {
     const lr9 = try myc.Ref(L9).init(std.testing.io, test_store.wo(), l9);
     const l9_appended = try L9.initPacked(std.testing.io, std.testing.allocator, test_store.wo(), &.{ 0x155, 0x0AA, 0x1FF });
 
+    // Expected map output when every element (u8) maps to a one-element List.
+    const singles = [_]L{
+        try L.init(std.testing.io, test_store.wo(), &.{1}),
+        try L.init(std.testing.io, test_store.wo(), &.{2}),
+    };
+    const single_cells: [2]myc.List(myc.Opaque) = .{
+        .{ .ref = singles[0].ref.cast(myc.Run(myc.Opaque)), .len = singles[0].len },
+        .{ .ref = singles[1].ref.cast(myc.Run(myc.Opaque)), .len = singles[1].len },
+    };
+    const list_map: Apt = .{ .slots = @bitCast(single_cells) };
+
     const tcs = .{
         try ApplyCase(u32, bool).init(true, 1, buildOne),
         try ApplyCase(u64, bool).init(true, 1, buildIdentityOne),
@@ -105,6 +116,36 @@ test "apply" {
         try ApplyCase(Apt, myc.Ref(L)).init(lr_concat, list_pair, buildListConcat),
         try ApplyCase(myc.Ref(L9), u9).init(0x0AA, lr9, buildListSlot),
         try ApplyCase(myc.Ref(L9), L9).init(l9_appended, lr9, buildListAppend9),
+        try ApplyCase(myc.Array(u8, 3), myc.Array(u16, 3)).init(
+            myc.Array(u16, 3).init(.{ 0x0101, 0x0102, 0x0103 }),
+            myc.Array(u8, 3).init(.{ 1, 2, 3 }),
+            buildMapArray,
+        ),
+        try ApplyCase(myc.Array(u4, 2), myc.Array(u8, 2)).init(
+            myc.Array(u8, 2).init(.{ 0xFA, 0xFB }),
+            myc.Array(u4, 2).init(.{ 0xA, 0xB }),
+            buildMapNibbles,
+        ),
+        try ApplyCase(myc.Array(u8, 2), myc.Array(u64, 2)).init(
+            myc.Array(u64, 2).init(.{ 0x3333333322222201, 0x3333333322222202 }),
+            myc.Array(u8, 2).init(.{ 1, 2 }),
+            buildMapWide,
+        ),
+        try ApplyCase(Apt, myc.Array(u8, 2)).init(
+            myc.Array(u8, 2).init(.{ 0xAA, 0xDD }),
+            list_pair,
+            buildMapLists,
+        ),
+        try ApplyCase(myc.Array(u8, 2), Apt).init(
+            list_map,
+            myc.Array(u8, 2).init(.{ 1, 2 }),
+            buildMapToList,
+        ),
+        try ApplyCase(myc.Array(u8, 2), myc.Array(u16, 2)).init(
+            myc.Array(u16, 2).init(.{ 0x0101, 0x0202 }),
+            myc.Array(u8, 2).init(.{ 1, 2 }),
+            buildNestedMap,
+        ),
     };
 
     var tr = try Translator.init(
@@ -451,6 +492,75 @@ fn buildApplyData(b: *myc.Builder, s: stores.WO) !void {
     b.setData(try myc.AnyValue.init(P, std.testing.io, s, v));
     const proc_node = try b.field(try b.data(), try b.sizeConst(0));
     _ = try b.apply(proc_node, try b.sizeConst(0));
+}
+
+/// buildMapArray maps the input Array[u8, 3] to Array[u16, 3], concatenating
+/// a constant high byte onto every element in the scope body.
+fn buildMapArray(b: *myc.Builder, _: stores.WO) !void {
+    const arr = try b.input();
+    const elem = try b.mapEnter(arr);
+    _ = try b.mapExit(try b.concat(elem, try b.bitArray(8, 0x01)));
+}
+
+/// buildMapNibbles maps Array[u4, 2] to Array[u8, 2], exercising unaligned
+/// element extraction.
+fn buildMapNibbles(b: *myc.Builder, _: stores.WO) !void {
+    const arr = try b.input();
+    const elem = try b.mapEnter(arr);
+    _ = try b.mapExit(try b.concat(elem, try b.bitArray(4, 0xF)));
+}
+
+/// buildMapWide maps Array[u8, 2] to Array[u64, 2]: each element is widened
+/// past a word, so results accumulate through the misc pool.
+fn buildMapWide(b: *myc.Builder, _: stores.WO) !void {
+    const arr = try b.input();
+    const elem = try b.mapEnter(arr);
+    const lo = try b.concat(elem, try b.bitArray(24, 0x222222));
+    _ = try b.mapExit(try b.concat(lo, try b.indexConst(0x33333333)));
+}
+
+/// buildMapLists maps Array[List[u8], 2] to Array[u8, 2] by selecting element
+/// 0 of each list element, exercising List-element extraction (each cell is
+/// interned into the list pool before the body runs).
+fn buildMapLists(b: *myc.Builder, _: stores.WO) !void {
+    const arr = try b.input();
+    const elem = try b.mapEnter(arr);
+    _ = try b.mapExit(try b.listSlot(elem, try b.sizeConst(0)));
+}
+
+/// buildMapToList maps Array[u8, 2] to Array[List[u8], 2] by appending each
+/// element to an empty list seed from DATA, so every scope result is a List
+/// flushed and packed into the output array.
+fn buildMapToList(b: *myc.Builder, s: stores.WO) !void {
+    const L = myc.List(u8);
+    const empty = try L.init(std.testing.io, s, &.{});
+    const P = myc.Product(&.{L});
+    const pv: P = .{ .data = .{ .@"0" = empty } };
+    b.setData(try myc.AnyValue.init(P, std.testing.io, s, pv));
+    const seed = try b.field(try b.data(), try b.sizeConst(0));
+    const arr = try b.input();
+    const elem = try b.mapEnter(arr);
+    _ = try b.mapExit(try b.listAppend(seed, elem));
+}
+
+/// buildNestedMap maps Array[u8, 2] to Array[u16, 2] with a nested map in the
+/// scope body: each outer element is re-typed as Array[u8, 1] and mapped by
+/// an inner scope whose body concatenates the inner element with the outer
+/// one. The inner body therefore reads both map depths while it runs.
+fn buildNestedMap(b: *myc.Builder, s: stores.WO) !void {
+    const arr_at = (try myc.AnyValue.init(myc.Array(u8, 1), std.testing.io, s, myc.Array(u8, 1).init(.{0})))._type;
+    const P = myc.Product(&.{myc.AnyType});
+    const pv: P = .{ .data = .{ .@"0" = arr_at } };
+    b.setData(try myc.AnyValue.init(P, std.testing.io, s, pv));
+    const arr_ex = try b.field(try b.data(), try b.sizeConst(0));
+
+    const arr = try b.input();
+    const outer = try b.mapEnter(arr);
+    const one = try b.craft(arr_ex, outer);
+    const inner = try b.mapEnter(one);
+    const widened = try b.concat(inner, outer);
+    const mapped = try b.mapExit(widened);
+    _ = try b.mapExit(try b.slot(mapped, try b.sizeConst(0)));
 }
 
 /// buildUnwrapInput unwraps the AnyValue input as its declared u16 (via the

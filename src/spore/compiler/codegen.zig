@@ -2682,7 +2682,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // from init and evaluates to the final state T.
             .loop => return compileLoop(io, wo, gen, scope, diags, node, kids, expected),
             // map(container, fn) applies fn to every element of a known-size
-            // Array (a concat tree) or a List (a loop).
+            // Array (an inline loop scope) or a List (a recursive loop).
             .map => return compileMap(io, wo, gen, scope, diags, node, kids, expected),
             // filter(list, pred) keeps the elements of a List for which the
             // predicate Proc returns 1.
@@ -3694,10 +3694,10 @@ pub fn compileLoop(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
 }
 
 /// compileMap lowers `(#map container fn)`. The container's type must be a
-/// known-size Array or a List. An Array lowers to a balanced CONCAT tree of
-/// `fn` applied to each slot (its size is known); a List lowers to a loop that
-/// walks the list and appends each mapped element, using the same recursive
-/// engine as `#loop`.
+/// known-size Array or a List. An Array lowers to an inline
+/// MAP_ENTER/MAP_EXIT loop scope that applies `fn` to the element; a List
+/// lowers to a loop that walks the list and appends each mapped element,
+/// using the same recursive engine as `#loop`.
 pub fn compileMap(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     if (children.len != 3) return error.MapArity;
     const raw = try compileAST(io, wo, gen, scope, diags, children[1], null);
@@ -3848,31 +3848,25 @@ fn identityProcValue(io: std.Io, wo: stores.WO, gen: *Gen, at: myc.AnyType) anye
     return try makeProcValue(io, wo, at, at, anyprog, proc_input_flag);
 }
 
+/// compileMapArray lowers `#map` over an Array to a MAP_ENTER/MAP_EXIT loop
+/// scope: MAP_ENTER yields each element, the scope body applies `fn` to it,
+/// and MAP_EXIT gathers the results into an Array. The scope is compiled
+/// once, so the array length is not unrolled into the instruction stream.
 fn compileMapArray(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, container: Code, elem_at: myc.AnyType, n: u32, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     const map_fn = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
     const fp = try procParts(io, wo, gen, map_fn);
     const elem_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, elem_at);
     if (!typesMatch(fp.in_ty, elem_ty)) return error.MapElemMismatch;
 
-    const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, n);
-    defer std.heap.page_allocator.free(nodes);
-    // Re-craft each result to F: the proc descriptor's out may be AnyValue,
-    // which CONCAT cannot size statically.
+    const elem = try gen.pb.mapEnter(container.node);
+    const res = try applyOperand(gen, io, wo, map_fn.node, map_fn.at, elem);
+    // Re-craft the result to F: the proc descriptor's out may be AnyValue,
+    // while MAP_EXIT's element type is the scope body's static type.
     const f_ex = try gen.typeNode(io, wo, fp.out_at);
-    var k: u32 = 0;
-    while (k < n) : (k += 1) {
-        const slot = try gen.pb.slot(container.node, try gen.pb.indexConst(k));
-        const res = try applyOperand(gen, io, wo, map_fn.node, map_fn.at, slot);
-        // Wrap each element in a unit Product so CONCAT joins Products, and
-        // the final CRAFT flattens the resulting tree into Array[F, n].
-        nodes[k] = try wrapCellAsUnit(io, wo, gen, try gen.pb.craft(f_ex, res), fp.out_ty);
-    }
-    const bits = if (n == 0) try gen.imm(io, wo, 0, 0) else try concatTree(gen, nodes);
+    const mapped = try gen.pb.mapExit(try gen.pb.craft(f_ex, res));
 
     const out_ty: myc.DynType = .{ .array = .{ .elem = fp.out_at, .len = n } };
-    const out_at = try anyTypeFor(io, wo, out_ty);
-    const exemplar = try gen.typeNode(io, wo, out_at);
-    const result: Code = .{ .node = try gen.pb.craft(exemplar, bits), .ty = out_ty };
+    const result: Code = .{ .node = mapped, .ty = out_ty };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 

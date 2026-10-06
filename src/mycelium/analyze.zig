@@ -622,6 +622,12 @@ pub const NodeInfo = struct {
     effects: []const u32,
     /// loop if set is the LOOP_ENTER node
     loop: ?u32,
+    /// map, when set, is the MAP_ENTER node whose per-element scope this
+    /// node's value is computed in. A MAP_ENTER's own map is itself: its
+    /// value is that scope's element. Every other node's map is the
+    /// innermost map of its operands; nodes in no map are computed once.
+    /// MAP_EXIT's map is the enclosing scope of the scope it closes.
+    map: ?u32,
     /// out_degree is the number of nodes referencing this one.
     /// I1's have the longest reach at u24.
     out_degree: u24,
@@ -637,13 +643,16 @@ pub const ProgCtx = union(enum) {
 pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, data: ?myc.AnyValue, prog: []const myc.I, infos: []NodeInfo) !void {
     if (prog.len != infos.len) return error.LengthMismatch;
     for (prog, 0..) |_, i| {
+        const iu: u32 = @intCast(i);
+        const map = try analyzeMap(infos, prog, iu);
         infos[i] = .{
-            .type_ = try analyzeType(io, a, rw, ctx, data, infos, prog, @intCast(i)),
-            .conds = try analyzeCond(a, infos, prog, @intCast(i)),
-            .known_at = analyzeKnownAt(infos, prog, @intCast(i)),
-            .effects = try analyzeEffects(a, infos, prog, @intCast(i)),
+            .type_ = try analyzeType(io, a, rw, ctx, data, infos, prog, iu),
+            .conds = try analyzeCond(a, infos, prog, iu),
+            .known_at = analyzeKnownAt(infos, prog, iu),
+            .effects = try analyzeEffects(a, infos, prog, iu),
             .out_degree = 0, // need to compute at the end,
             .loop = null,
+            .map = map,
         };
     }
     for (prog, 0..) |ix, i| {
@@ -663,6 +672,89 @@ pub fn analyze(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, da
             },
         }
     }
+}
+
+/// analyzeMap computes the map context of the node at index `i`: the
+/// MAP_ENTER whose per-element scope the node's value is computed in, or null
+/// when the node is computed once.
+///
+/// MAP_ENTER's own context is itself (its value is that scope's element), so
+/// the enclosing context of a map is the context of its array operand.
+/// MAP_EXIT is outside the scope it closes and takes its context from the
+/// MAP_ENTER that its operand belongs to. Every other node's context is the
+/// innermost context of its operands; operands from separate, unnested maps
+/// are rejected.
+fn analyzeMap(infos: []const NodeInfo, nodes: []const myc.I, i: u32) !?u32 {
+    const ix = nodes[i];
+    return switch (ix) {
+        .i0 => null,
+        .i1 => |inst| switch (inst.op) {
+            .MAP_ENTER => i,
+            .MAP_EXIT => blk: {
+                const x_abs = try rel(i, inst.arg0);
+                const enter = infos[x_abs].map orelse return error.MapExitWithoutEnter;
+                break :blk mapParent(infos, nodes, enter);
+            },
+            else => joinMaps(infos, nodes, &.{
+                infos[try rel(i, inst.arg0)].map,
+            }),
+        },
+        .i2 => |inst| joinMaps(infos, nodes, &.{
+            infos[try rel(i, inst.arg0)].map,
+            infos[try rel(i, inst.arg1)].map,
+        }),
+        .i3 => |inst| joinMaps(infos, nodes, &.{
+            infos[try rel(i, inst.arg0)].map,
+            infos[try rel(i, inst.arg1)].map,
+            infos[try rel(i, inst.arg2)].map,
+        }),
+    };
+}
+
+/// mapParent returns the map context enclosing the context `ctx` (a MAP_ENTER
+/// node): the context its array operand is evaluated in.
+fn mapParent(infos: []const NodeInfo, nodes: []const myc.I, ctx: u32) ?u32 {
+    const inst = switch (nodes[ctx]) {
+        .i1 => |ix| ix,
+        else => return null,
+    };
+    if (inst.op != .MAP_ENTER) return null;
+    const arr_abs = rel(ctx, inst.arg0) catch return null;
+    return infos[arr_abs].map;
+}
+
+/// isAncestor reports whether the map context `ancestor` encloses `of`:
+/// `of` itself or one of its parent contexts is `ancestor`.
+fn isAncestor(infos: []const NodeInfo, nodes: []const myc.I, ancestor: u32, of: u32) bool {
+    if (ancestor == of) return true;
+    var cur = mapParent(infos, nodes, of);
+    while (cur) |c| {
+        if (c == ancestor) return true;
+        cur = mapParent(infos, nodes, c);
+    }
+    return false;
+}
+
+/// joinMaps returns the innermost of the operand contexts `maps`, or null when
+/// all are null. Contexts must nest: two contexts from separate maps are an
+/// error.
+fn joinMaps(infos: []const NodeInfo, nodes: []const myc.I, maps: []const ?u32) !?u32 {
+    var best: ?u32 = null;
+    for (maps) |m| {
+        const x = m orelse continue;
+        const b = best orelse {
+            best = x;
+            continue;
+        };
+        if (b == x) continue;
+        if (isAncestor(infos, nodes, b, x)) {
+            best = x;
+            continue;
+        }
+        if (isAncestor(infos, nodes, x, b)) continue;
+        return error.MapContextMismatch;
+    }
+    return best;
 }
 
 /// check runs post-analysis validation over the computed NodeInfos: any
@@ -685,6 +777,9 @@ fn checkResult(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, in
     const last = infos[infos.len - 1];
     if (last.loop != null) return error.ResultInLoop;
     if (last.conds.len != 0) return error.ResultConditional;
+    // The result is evaluated once, so it must not be a value computed inside
+    // a map scope; a map's results leave through MAP_EXIT.
+    if (last.map != null) return error.ResultInMap;
     const out_at: myc.AnyType = switch (ctx) {
         .proc => |p| p.out,
         .lazy => |l| l.out,
@@ -695,12 +790,44 @@ fn checkResult(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, in
 
 /// checkOne runs check's per-instruction constraints on node `i`.
 fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue, prog: []const myc.I, infos: []const NodeInfo, ix: myc.I, i: usize) !void {
+    // A value computed outside the consumer's map scope is re-lowered inside
+    // the loop, so it must be effect-free: recomputing a port effect once per
+    // element is not the same program. MAP_ENTER's array is the loop setup and
+    // MAP_EXIT's operand is the aggregated body, so neither is recomputed.
+    switch (ix) {
+        .i0 => {},
+        .i1 => |inst| switch (inst.op) {
+            .MAP_ENTER, .MAP_EXIT => {},
+            else => try checkMapOperand(infos, i, inst.arg0),
+        },
+        .i2 => |inst| {
+            try checkMapOperand(infos, i, inst.arg0);
+            try checkMapOperand(infos, i, inst.arg1);
+        },
+        .i3 => |inst| {
+            try checkMapOperand(infos, i, inst.arg0);
+            try checkMapOperand(infos, i, inst.arg1);
+            try checkMapOperand(infos, i, inst.arg2);
+        },
+    }
     switch (ix) {
         .i1 => |inst| switch (inst.op) {
             // WHICH extracts the active case index of a Sum.
             .WHICH => {
                 const t = try argType(infos, i, inst.arg0);
                 if (t != .sum) return error.WhichNonSum;
+            },
+            // MAP_ENTER maps over Arrays only: a List's length is a runtime
+            // value, so its mapped result has no statically-known length.
+            .MAP_ENTER => {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.MapNonArray;
+            },
+            // MAP_EXIT takes its scope from its operand: a value that is not
+            // in a map scope has no results to aggregate.
+            .MAP_EXIT => {
+                const x = try rel(i, inst.arg0);
+                if (infos[x].map == null) return error.MapExitWithoutEnter;
             },
             // UNCRAFT on a List must yield the canonical
             // Product[Ref[Run[T]], B32] layout.
@@ -856,6 +983,21 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
         },
         else => {},
     }
+}
+
+/// checkMapOperand rejects an effectful operand that crosses a map scope
+/// boundary. A value from outside the consumer's scope is re-lowered inside
+/// the loop, so its effects would run once per element. Contexts nest, so a
+/// non-null operand context that differs from the consumer's is an ancestor;
+/// a null context is outside every map.
+fn checkMapOperand(infos: []const NodeInfo, i: usize, arg: u32) !void {
+    if (infos[i].map == null) return;
+    const a = try rel(i, arg);
+    const am = infos[a].map;
+    if (am == infos[i].map) return;
+    // The operand is computed outside the consumer's scope (null context or
+    // an enclosing map) and is re-lowered inside the loop.
+    if (infos[a].effects.len != 0) return error.MapContextEffect;
 }
 
 /// checkSizeIndex verifies that the node referenced by `arg` is a Size:
@@ -1087,6 +1229,30 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             .WHICH => blk: {
                 _ = try argType(infos, i, inst.arg0);
                 break :blk myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } };
+            },
+            // MAP_ENTER(arr: Array[T, n]) => T: the scope's element type.
+            .MAP_ENTER => blk: {
+                const t = try argType(infos, i, inst.arg0);
+                if (t != .array) return error.MapNonArray;
+                break :blk try loadType(io, a, rw, t.array.elem);
+            },
+            // MAP_EXIT(x: U) => Array[U, n], where T and n come from the
+            // MAP_ENTER whose scope `x` is computed in.
+            .MAP_EXIT => blk: {
+                const x_abs = try rel(i, inst.arg0);
+                const u_ty = try argType(infos, i, inst.arg0);
+                const enter = infos[x_abs].map orelse return error.MapExitWithoutEnter;
+                const enter_ix = switch (nodes[enter]) {
+                    .i1 => |e| e,
+                    else => return error.MapExitWithoutEnter,
+                };
+                if (enter_ix.op != .MAP_ENTER) return error.MapExitWithoutEnter;
+                const arr_abs = try rel(enter, enter_ix.arg0);
+                const n = switch (infos[arr_abs].type_) {
+                    .array => |arr| arr.len,
+                    else => return error.MapNonArray,
+                };
+                break :blk myc.DynType{ .array = .{ .elem = try anyTypeOf(io, rw, u_ty), .len = n } };
             },
         },
         .i2 => |inst| switch (inst.op) {
