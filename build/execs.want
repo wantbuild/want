@@ -19,7 +19,14 @@ Target = (#Struct {
     .triple = String
 })
 
-.input = [(paths.unit "build.zig"), (paths.unit "build.zig.zon"), (paths.prefix "src/"), (paths.prefix "stdlib/"), (paths.prefix "vendor/"), (paths.prefix "./zig-pkg/")]
+.input = [
+    (paths.unit "build.zig"),
+    (paths.unit "build.zig.zon"),
+    (paths.prefix "src/"),
+    (paths.prefix "stdlib/"),
+    (paths.prefix "vendor/"),
+    (paths.prefix "./zig-pkg/"),
+]
 .do    = \(ctx: build.Ctx) build.FS {
     // input is the filtered view of the filesystem based on needs, defined above
     input = ctx.input

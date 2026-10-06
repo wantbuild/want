@@ -82,17 +82,18 @@ mkurls = \(filename: String) (#List String) {
 /// ctx.version) through the download executor, expands it into a wantfs tree,
 /// then re-roots it so its top-level directory (e.g.
 /// "zig-x86_64-linux-0.17.0-dev.2307+392b17125") becomes the container root.
-/// The archive is xz-compressed, so `download.tree` detects the container by
-/// magic bytes and decompresses it before unpacking the tar. Each mirror is
-/// tried in order until the tarball's sha256 matches the pinned hash. The zig
-/// toolchain is fully self-contained (a statically-linked `zig` binary plus its
-/// bundled lib/), so this re-rooted tree is all a container needs to run zig.
+/// The archive is xz-compressed, so `download.tree` is told to decompress it
+/// before unpacking the tar. Each mirror is tried in order until the
+/// tarball's sha256 matches the pinned hash. The zig toolchain is fully
+/// self-contained (a statically-linked `zig` binary plus its bundled lib/), so
+/// this re-rooted tree is all a container needs to run zig.
 .dist = \(ctx: Ctx) b.FS {
     archive = (b.downloadTree ctx.jc {
-        .urls   = (mkurls (tarballName ctx.platform ctx.version))
-        .hash   = ctx.version.hash
-        .algo   = "sha256"
-        .format = tar
+        .urls        = (mkurls (tarballName ctx.platform ctx.version))
+        .hash        = ctx.version.hash
+        .algo        = "sha256"
+        .format      = tar
+        .compression = xz
     })
 
     (b.pickRoot ctx.jc archive (topDir ctx.platform ctx.version))

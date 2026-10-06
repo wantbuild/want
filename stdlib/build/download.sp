@@ -28,13 +28,22 @@ ns = (#import "core:ns")
     (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.checked") (#anyValue task))))
 }
 
+/// CompressionFormat names the compression applied to a downloaded payload.
+/// The names mirror the host's download.CompressionFormat enum (none = 0,
+/// gzip = 1, xz = 2, zstd = 3); values are their positional indices, and
+/// `none` is an uncompressed payload. An Enum serializes as its base value in
+/// the declared width, so it is two bits here.
+.CompressionFormat = (#enum 2 {none, gzip, xz, zstd})
+
 /// FileTask is the input to the download.file operator: a set of URLs to try
-/// in order, the content-address hash the downloaded bytes must match, and
-/// the hash algorithm. The field order mirrors download.FileTask.
+/// in order, the content-address hash the downloaded bytes must match, the
+/// hash algorithm, and the compression the downloaded payload is in. The field
+/// order mirrors download.FileTask.
 .FileTask = (#Struct {
-    .urls = (#List String)
-    .hash = B256
-    .algo = String
+    .urls        = (#List String)
+    .hash        = B256
+    .algo        = String
+    .compression = CompressionFormat
 })
 
 /// downloadFile fetches a file from one of `task.urls` (verified against
@@ -53,13 +62,15 @@ ns = (#import "core:ns")
 
 /// TreeTask is the input to the download.tree operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, the
-/// hash algorithm, and the archive format. The field order mirrors
-/// download.TreeTask.
+/// hash algorithm, the archive format, and the compression applied to the
+/// archive payload (the outer archive for tar and zip, the data.tar member for
+/// deb). The field order mirrors download.TreeTask.
 .TreeTask = (#Struct {
-    .urls   = (#List String)
-    .hash   = B256
-    .algo   = String
-    .format = ArchiveFormat
+    .urls        = (#List String)
+    .hash        = B256
+    .algo        = String
+    .format      = ArchiveFormat
+    .compression = CompressionFormat
 })
 
 /// downloadTree fetches an archive from one of the URLs (verified against

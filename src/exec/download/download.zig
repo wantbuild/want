@@ -41,6 +41,10 @@ pub const FileTask = struct {
     hash: stores.CID,
     /// algo is the hash algorithm, sha256 and blake3 are supported.
     algo: []const u8,
+    /// compression is the compression the downloaded payload is in. The
+    /// payload is verified against `hash` as downloaded, then decompressed;
+    /// the returned file holds the decompressed bytes.
+    compression: CompressionFormat = .none,
 };
 
 /// ArchiveFormat is the archive container used by a tree payload. `deb` is a
@@ -49,6 +53,17 @@ pub const ArchiveFormat = enum {
     zip,
     tar,
     deb,
+};
+
+/// CompressionFormat is the compression applied to a downloaded payload.
+/// `none` is an uncompressed payload; gzip, xz, and zstd are supported. It is
+/// always declared by the task, so the bytes are never sniffed for a
+/// compression magic.
+pub const CompressionFormat = enum {
+    none,
+    gzip,
+    xz,
+    zstd,
 };
 
 /// TreeTask downloads an archive and expands it into a wantfs filesystem,
@@ -64,6 +79,10 @@ pub const TreeTask = struct {
     algo: []const u8,
     /// format is the archive format the downloaded content is in.
     format: ArchiveFormat,
+    /// compression is the compression applied to the archive payload: the
+    /// outer archive for tar and zip, or the data.tar member for deb (the ar
+    /// container itself is never compressed). `none` is uncompressed.
+    compression: CompressionFormat = .none,
 };
 
 /// OCIImageTask pulls a container image from a Docker/OCI registry and
@@ -184,8 +203,14 @@ pub const Executor = struct {
     /// task.hash. The matching content is streamed into wantfs and its root is
     /// returned marshalled as an AnyValue. If no URL matches, an error is
     /// returned.
+    ///
+    /// task.compression is the compression of the downloaded payload; the
+    /// hash covers the bytes as downloaded and the returned file holds the
+    /// decompressed bytes. The body streams through the decompressor, so a
+    /// compressed payload is never buffered whole (it takes the full-body GET
+    /// path even with several URLs).
     pub fn execFile(jc: *sys.Ctx, task: FileTask) !sys.Result {
-        const root = try downloadMatching(jc, task.urls, task.hash, task.algo);
+        const root = try downloadMatching(jc, task.urls, task.hash, task.algo, task.compression);
         return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
     }
 
@@ -193,9 +218,10 @@ pub const Executor = struct {
     /// wantfs filesystem, returning its root marshalled as an AnyValue.
     ///
     /// With more than one URL the archive is first attempted as a parallel
-    /// chunked download (see downloadMatching); if that is not possible the
+    /// chunked download (see parallelBytes); if that is not possible the
     /// archive is fetched whole, trying URLs in a random order until one
-    /// matches task.hash.
+    /// matches task.hash. The verified archive is decompressed per
+    /// task.compression before task.format is expanded.
     pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
         const order = try randomOrder(jc, task.urls.len);
         defer jc.allocator.free(order);
@@ -209,7 +235,7 @@ pub const Executor = struct {
                 return error.UnsupportedAlgorithm;
             if (archive) |bytes| {
                 defer jc.allocator.free(bytes);
-                return try treeResult(jc, bytes, task.format);
+                return try treeResult(jc, bytes, task.format, task.compression);
             }
         }
 
@@ -234,7 +260,7 @@ pub const Executor = struct {
                 continue;
             }
 
-            return try treeResult(jc, archive, task.format);
+            return try treeResult(jc, archive, task.format, task.compression);
         }
         return error.NoUrlMatchesHash;
     }
@@ -451,54 +477,89 @@ fn downloadBytes(jc: *sys.Ctx, client: *std.http.Client, uri: std.Uri) ![]u8 {
 
 // treeResult expands a hash-verified archive into wantfs and wraps the
 // resulting root as the op's AnyValue result.
-fn treeResult(jc: *sys.Ctx, archive: []const u8, format: ArchiveFormat) !sys.Result {
+fn treeResult(jc: *sys.Ctx, archive: []const u8, format: ArchiveFormat, compression: CompressionFormat) !sys.Result {
     const root = switch (format) {
-        .tar => try extractTar(jc, archive),
-        .zip => try extractZip(jc, archive),
-        .deb => try extractDeb(jc, archive),
+        .tar => try extractTar(jc, archive, compression),
+        .zip => try extractZip(jc, archive, compression),
+        .deb => try extractDeb(jc, archive, compression),
     };
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
 
-// extractTar expands a (optionally compressed) tar archive into a wantfs
-// writer, returning the resulting Segment. The archive container is detected by
-// magic bytes: gzip (.tar.gz), xz (.tar.xz), zstd (.tar.zst), or a plain
-// uncompressed tar.
-pub fn extractTar(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
-    // A compressed archive is decompressed in full into `plain` before the
-    // tar iterator runs; an uncompressed tar passes `archive` through as-is.
-    // Compression is detected by magic bytes: gzip (.tar.gz), xz (.tar.xz),
-    // zstd (.tar.zst), or none (plain tar).
-    const is_gzip = archive.len >= 2 and archive[0] == 0x1f and archive[1] == 0x8b;
-    const is_xz = archive.len >= 6 and std.mem.eql(u8, archive[0..6], &.{ 0xfd, '7', 'z', 'X', 'Z', 0x00 });
-    const is_zstd = archive.len >= 4 and std.mem.eql(u8, archive[0..4], &.{ 0x28, 0xb5, 0x2f, 0xfd });
+// Inflater decompresses the payload of one of the supported formats from a
+// reader. It is initialized in place with `start`, because the decompressors
+// hold pointers into its own state; an Inflater must not be moved after start.
+const Inflater = struct {
+    format: CompressionFormat,
+    input: *std.Io.Reader,
+    alloc: std.mem.Allocator = undefined,
+    gzip: std.compress.flate.Decompress = undefined,
+    xz: std.compress.xz.Decompress = undefined,
+    zstd: std.compress.zstd.Decompress = undefined,
+    gzip_buf: [64 * 1024]u8 = undefined,
+    zstd_buf: ?[]u8 = null,
 
-    var plain: []const u8 = archive;
-    var decompressed: ?[]u8 = null;
-    defer if (decompressed) |d| jc.allocator.free(d);
-    if (is_gzip or is_xz or is_zstd) {
-        var in = std.Io.Reader.fixed(archive);
-        var out = std.Io.Writer.Allocating.init(jc.allocator);
-        defer out.deinit();
-        if (is_gzip) {
-            var gz_buf: [64 * 1024]u8 = undefined;
-            var gz = std.compress.flate.Decompress.init(&in, .gzip, &gz_buf);
-            _ = try gz.reader.streamRemaining(&out.writer);
-        } else if (is_xz) {
-            const xz_buf = try jc.allocator.alloc(u8, 64 * 1024);
-            var xz = try std.compress.xz.Decompress.init(&in, jc.allocator, xz_buf);
-            defer xz.deinit();
-            _ = try xz.reader.streamRemaining(&out.writer);
-        } else {
-            var zstd = std.compress.zstd.Decompress.init(&in, &.{}, .{});
-            _ = try zstd.reader.streamRemaining(&out.writer);
+    // start selects the decompressor for `format` over `input`; `none` leaves
+    // the input uncompressed.
+    fn start(self: *Inflater, alloc: std.mem.Allocator, input: *std.Io.Reader, format: CompressionFormat) !void {
+        self.format = format;
+        self.input = input;
+        self.alloc = alloc;
+        switch (format) {
+            .none => {},
+            .gzip => self.gzip = std.compress.flate.Decompress.init(input, .gzip, &self.gzip_buf),
+            .xz => {
+                const buf = try alloc.alloc(u8, 64 * 1024);
+                self.xz = std.compress.xz.Decompress.init(input, alloc, buf) catch |err| {
+                    // init only takes ownership of the buffer on success.
+                    alloc.free(buf);
+                    return err;
+                };
+            },
+            .zstd => {
+                // Reader-based zstd decompression needs the sliding window
+                // buffered between the input and the decompressed reader.
+                const buf = try alloc.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
+                self.zstd = std.compress.zstd.Decompress.init(input, buf, .{});
+                self.zstd_buf = buf;
+            },
         }
-        decompressed = try out.toOwnedSlice();
-        plain = decompressed.?;
     }
 
-    var tar_reader = std.Io.Reader.fixed(plain);
+    // reader is the stream of decompressed bytes (the input itself for none).
+    fn reader(self: *Inflater) *std.Io.Reader {
+        return switch (self.format) {
+            .none => self.input,
+            .gzip => &self.gzip.reader,
+            .xz => &self.xz.reader,
+            .zstd => &self.zstd.reader,
+        };
+    }
 
+    fn deinit(self: *Inflater) void {
+        switch (self.format) {
+            .xz => self.xz.deinit(),
+            .zstd => if (self.zstd_buf) |buf| self.alloc.free(buf),
+            else => {},
+        }
+    }
+};
+
+// extractTar expands a tar archive into a wantfs writer, returning the
+// resulting Segment. `compression` names the tar payload's compression: gzip
+// (.tar.gz), xz (.tar.xz), zstd (.tar.zst), or none (plain tar). The payload
+// streams through the decompressor; it is never buffered whole.
+pub fn extractTar(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat) !wantfs.Segment {
+    var in = std.Io.Reader.fixed(archive);
+    var inflater: Inflater = undefined;
+    try inflater.start(jc.allocator, &in, compression);
+    defer inflater.deinit();
+    return expandTar(jc, inflater.reader());
+}
+
+// expandTar iterates the tar stream on `reader` into an UnorderedWriter and
+// returns the resulting Segment.
+fn expandTar(jc: *sys.Ctx, reader: *std.Io.Reader) !wantfs.Segment {
     // Tar entries arrive in archive (walk) order, not byte order, so the
     // UnorderedWriter buffers them and flushes in sorted key order.
     var w = wantfs.UnorderedWriter.init(jc.allocator, jc.store.wo());
@@ -512,7 +573,7 @@ pub fn extractTar(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
 
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var it = std.tar.Iterator.init(&tar_reader, .{
+    var it = std.tar.Iterator.init(reader, .{
         .file_name_buffer = &name_buf,
         .link_name_buffer = &link_buf,
     });
@@ -566,11 +627,11 @@ pub fn extractTar(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
 
 // extractDeb expands a Debian binary package (.deb) into a wantfs tree. A
 // .deb is an ar archive whose `data.tar.*` member holds the filesystem tree;
-// the member's own compression is detected by magic bytes (see extractTar).
-// ar members are 60-byte headers: name (16), mtime (12), uid (6), gid (6),
-// mode (8), size (10), then a "`\n" terminator, with member data padded to an
-// even offset.
-fn extractDeb(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
+// `compression` names the member's compression (the ar container itself is
+// never compressed). ar members are 60-byte headers: name (16), mtime (12),
+// uid (6), gid (6), mode (8), size (10), then a "`\n" terminator, with member
+// data padded to an even offset.
+fn extractDeb(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat) !wantfs.Segment {
     const magic = "!<arch>\n";
     if (archive.len < magic.len or !std.mem.eql(u8, archive[0..magic.len], magic))
         return error.NotADebArchive;
@@ -586,7 +647,7 @@ fn extractDeb(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
         const data_end = data_start + size;
         if (data_end > archive.len) return error.TruncatedDebMember;
         if (std.mem.startsWith(u8, name, "data.tar")) {
-            return extractTar(jc, archive[data_start..data_end]);
+            return extractTar(jc, archive[data_start..data_end], compression);
         }
         off = data_end + (size & 1);
     }
@@ -594,10 +655,22 @@ fn extractDeb(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
 }
 
 // extractZip expands a zip archive into a wantfs writer, returning the
-// resulting Segment. std.zip requires random access, so the archive is first
-// written to a temporary file in the job directory.
-fn extractZip(jc: *sys.Ctx, archive: []const u8) !wantfs.Segment {
-    try jc.dir().writeFile(jc.io, .{ .sub_path = "download.zip", .data = archive });
+// resulting Segment. std.zip requires random access, so the archive is
+// streamed (decompressing per `compression`) to a temporary file in the job
+// directory.
+fn extractZip(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat) !wantfs.Segment {
+    var out = try jc.dir().createFile(jc.io, "download.zip", .{});
+    defer out.close(jc.io);
+    var out_buf: [64 * 1024]u8 = undefined;
+    var out_writer = std.Io.File.Writer.init(out, jc.io, &out_buf);
+
+    var in = std.Io.Reader.fixed(archive);
+    var inflater: Inflater = undefined;
+    try inflater.start(jc.allocator, &in, compression);
+    defer inflater.deinit();
+    _ = try inflater.reader().streamRemaining(&out_writer.interface);
+    try out_writer.interface.flush();
+
     var file = try jc.dir().openFile(jc.io, "download.zip", .{});
     defer file.close(jc.io);
 
@@ -695,24 +768,28 @@ fn randomOrder(jc: *sys.Ctx, n: usize) ![]usize {
 
 // downloadMatching downloads from `urls` until one of them matches `expected`
 // hash, streaming the content into wantfs and returning the imported Segment
-// (error.NoUrlMatchesHash if none match).
+// (error.NoUrlMatchesHash if none match). `compression` is the compression the
+// downloaded payload is in; the hash covers the downloaded bytes and the
+// decompressed bytes are what lands in wantfs.
 //
 // With more than one URL the file is first tried as a parallel chunked
 // download: the size comes from a HEAD request, byte ranges are assigned to
-// the URLs round-robin, and the chunks are fetched concurrently on
-// small-stack threads and stitched together in order. Servers that reject
-// HEAD or ignore range requests, and chunk failures or hash mismatches, fall
-// back to full-body GETs tried in random order.
+// the URLs round-robin, and the chunks are fetched concurrently on small-stack
+// threads and stitched together in order. Servers that reject HEAD or ignore
+// range requests, and chunk failures or hash mismatches, fall back to
+// full-body GETs tried in random order. A compressed payload skips the
+// parallel path, whose raw chunk sink cannot feed a streaming decompressor.
 fn downloadMatching(
     jc: *sys.Ctx,
     urls: [][]const u8,
     expected: stores.CID,
     algo: []const u8,
+    compression: CompressionFormat,
 ) !wantfs.Segment {
     const order = try randomOrder(jc, urls.len);
     defer jc.allocator.free(order);
 
-    if (urls.len > 1) {
+    if (compression == .none and urls.len > 1) {
         const parallel: ?wantfs.Segment = if (std.mem.eql(u8, algo, "blake3"))
             try parallelFile(Blake3, jc, urls, order, expected, .{ .key = blake3_salt })
         else if (std.mem.eql(u8, algo, "sha256"))
@@ -737,9 +814,9 @@ fn downloadMatching(
         const url = urls[i];
 
         const attempt = if (std.mem.eql(u8, algo, "blake3"))
-            streamMatching(Blake3, jc, &client, url, expected, .{ .key = blake3_salt })
+            streamMatching(Blake3, jc, &client, url, expected, .{ .key = blake3_salt }, compression)
         else if (std.mem.eql(u8, algo, "sha256"))
-            streamMatching(sha2.Sha256, jc, &client, url, expected, .{})
+            streamMatching(sha2.Sha256, jc, &client, url, expected, .{}, compression)
         else
             return error.UnsupportedAlgorithm;
 
@@ -765,9 +842,10 @@ fn streamMatching(
     url: []const u8,
     expected: stores.CID,
     init_opts: H.Options,
+    compression: CompressionFormat,
 ) !?wantfs.Segment {
     const uri = std.Uri.parse(url) catch return null;
-    return streamFile(H, jc, client, uri, expected, init_opts);
+    return streamFile(H, jc, client, uri, expected, init_opts, compression);
 }
 
 // Chunk is one byte range of a file together with the first URL (as a
@@ -1224,8 +1302,10 @@ fn parallelBytes(
 }
 
 // streamFile downloads `uri` and streams the response body into wantfs while a
-// `Reader.Hashed` middleware computes its running hash. It returns the
-// imported Segment if the body's digest matches `expected`, otherwise null.
+// `Reader.Hashed` middleware computes its running hash. `compression` is the
+// payload's own compression; the body streams through the decompressor, so the
+// hash still covers the downloaded bytes. It returns the imported Segment if
+// the body's digest matches `expected`, otherwise null.
 fn streamFile(
     comptime H: type,
     jc: *sys.Ctx,
@@ -1233,6 +1313,7 @@ fn streamFile(
     uri: std.Uri,
     expected: stores.CID,
     init_opts: H.Options,
+    compression: CompressionFormat,
 ) !?wantfs.Segment {
     var req = try client.request(.GET, uri, .{});
     defer req.deinit();
@@ -1258,7 +1339,20 @@ fn streamFile(
     var hash_buf: [8192]u8 = undefined;
     var hashed = std.Io.Reader.hashed(body, hstate, &hash_buf);
 
-    const root = try wantfs.importStream(jc.io, jc.store.wo(), &hashed.reader);
+    var inflater: Inflater = undefined;
+    try inflater.start(jc.allocator, &hashed.reader, compression);
+    defer inflater.deinit();
+
+    const root = try wantfs.importStream(jc.io, jc.store.wo(), inflater.reader());
+
+    // A decompressor stops at the end of its compressed stream, which may
+    // leave trailing bytes (stream padding, a further frame); drain them
+    // through the hasher so the digest covers the whole downloaded payload.
+    // For `none` the import consumed the body, so this is a no-op.
+    _ = hashed.reader.discardRemaining() catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
+        else => |e| return e,
+    };
 
     if (@as(stores.CID, @bitCast(finalDigest(H, &hashed.hasher))) != expected) return null;
     return root;

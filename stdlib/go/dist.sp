@@ -68,17 +68,17 @@ mkurl = \(mirror: String, file: String) String {
 /// dist downloads the Go distribution pinned by `ctx` (ctx.platform and
 /// ctx.version) through the download executor, expands it into a wantfs tree,
 /// then re-roots it so its top-level directory ("go") becomes the container
-/// root. The archive is a gzip-compressed tar, so download.tree detects the
-/// container by magic bytes and decompresses it before unpacking the tar. Each
-/// mirror is tried in order until the tarball's sha256 matches the pinned
-/// hash. Mount the result at /usr/local/go: it is the `go` binary plus its
-/// bundled GOROOT.
+/// root. The archive is a gzip-compressed tar, so download.tree is told to
+/// decompress it before unpacking the tar. Each mirror is tried in order until
+/// the tarball's sha256 matches the pinned hash. Mount the result at
+/// /usr/local/go: it is the `go` binary plus its bundled GOROOT.
 .dist = \(ctx: Ctx) b.FS {
     archive = (b.downloadTree ctx.jc {
-        .urls   = (mkurls (tarballName ctx.platform ctx.version))
-        .hash   = ctx.version.hash
-        .algo   = "sha256"
-        .format = tar
+        .urls        = (mkurls (tarballName ctx.platform ctx.version))
+        .hash        = ctx.version.hash
+        .algo        = "sha256"
+        .format      = tar
+        .compression = gzip
     })
 
     (b.pickRoot ctx.jc archive topDir)

@@ -25,14 +25,15 @@ hash = (B256 @85498865362aa7ebececa0d725a2f2e4db7ac4e4b2850b8df21645afa0d03ee3)
 url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-minirootfs-3.23.4-x86_64.tar.gz"
 
 /// rootfs expands the pinned minirootfs tarball into a wantfs tree. The
-/// archive is gzip-compressed, so download.tree detects the container by magic
-/// bytes and decompresses it before unpacking the tar.
+/// archive is gzip-compressed, so download.tree is told to decompress it
+/// before unpacking the tar.
 .rootfs = \(jc: build.JobCtx) build.FS {
     (build.downloadTree jc {
-        .urls   = [url]
-        .hash   = hash
-        .algo   = "sha256"
-        .format = tar
+        .urls        = [url]
+        .hash        = hash
+        .algo        = "sha256"
+        .format      = tar
+        .compression = gzip
     })
 }
 

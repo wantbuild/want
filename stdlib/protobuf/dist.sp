@@ -94,9 +94,10 @@ url = \(platform: Platform, ver: Version) String {
 /// through a path init.
 .dist = \(ctx: Ctx) b.FS {
     (b.downloadTree ctx.jc {
-        .urls   = [(url ctx.platform ctx.version)]
-        .hash   = ctx.version.hash
-        .algo   = "sha256"
-        .format = zip
+        .urls        = [(url ctx.platform ctx.version)]
+        .hash        = ctx.version.hash
+        .algo        = "sha256"
+        .format      = zip
+        .compression = none
     })
 }

@@ -55,15 +55,18 @@ caDebHash = (B256 @0d5f444f594e48c1e16a41d8fc628a09b24c658916a1274025c2330f2a802
 caRootsDir = (String "usr/share/ca-certificates/mozilla")
 
 /// caRoots returns the Mozilla CA roots from the pinned ca-certificates package
-/// (see caDebURL) as a wantfs tree of PEM files. Mount it at /etc/ssl/certs in
-/// a container to give TLS clients a trust store: Zig scans that directory and
+/// (see caDebURL) as a wantfs tree of PEM files. The package's data.tar member
+/// is xz-compressed (bookworm's dpkg default), so download.tree is told to
+/// decompress it before unpacking. Mount the result at /etc/ssl/certs in a
+/// container to give TLS clients a trust store: Zig scans that directory and
 /// loads every certificate it finds.
 .caRoots = \(jc: build.JobCtx) build.FS {
     pkg = (build.downloadTree jc {
-        .urls   = ((#List String) [caDebURL])
-        .hash   = caDebHash
-        .algo   = "sha256"
-        .format = deb
+        .urls        = ((#List String) [caDebURL])
+        .hash        = caDebHash
+        .algo        = "sha256"
+        .format      = deb
+        .compression = xz
     })
 
     (build.pickRoot jc pkg caRootsDir)

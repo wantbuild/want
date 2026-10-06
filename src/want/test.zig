@@ -186,7 +186,17 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(arch_at, host_arch);
 
-    // download.TreeTask now carries the ArchiveFormat enum.
+    // download.CompressionFormat, an Enum Distinct over a 2-bit base.
+    const compression_at = try resolveStdlibType(io, alloc, &session, "want:build", "CompressionFormat");
+    const host_compression = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.download.CompressionFormat),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(compression_at, host_compression);
+
+    // download.TreeTask now carries the ArchiveFormat and CompressionFormat
+    // enums.
     const tree_at = try resolveStdlibType(io, alloc, &session, "want:build", "TreeTask");
     const host_tree = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(exec.download.TreeTask),

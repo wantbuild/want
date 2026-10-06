@@ -145,10 +145,11 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
 /// the static `uv` and `uvx` binaries; mount it at /uv.
 .uvDist = \(ctx: Ctx) b.FS {
     archive = (b.downloadTree ctx.jc {
-        .urls   = [(uvUrl ctx.platform ctx.uv)]
-        .hash   = ctx.uv.hash
-        .algo   = "sha256"
-        .format = tar
+        .urls        = [(uvUrl ctx.platform ctx.uv)]
+        .hash        = ctx.uv.hash
+        .algo        = "sha256"
+        .format      = tar
+        .compression = gzip
     })
 
     (b.pickRoot ctx.jc archive (uvTopDir ctx.platform))
@@ -163,10 +164,11 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
 /// path, because a venv records the interpreter path it was created with.
 .pythonDist = \(ctx: Ctx) b.FS {
     archive = (b.downloadTree ctx.jc {
-        .urls   = [(pythonUrl ctx.platform ctx.python)]
-        .hash   = ctx.python.hash
-        .algo   = "sha256"
-        .format = tar
+        .urls        = [(pythonUrl ctx.platform ctx.python)]
+        .hash        = ctx.python.hash
+        .algo        = "sha256"
+        .format      = tar
+        .compression = gzip
     })
 
     (b.pickRoot ctx.jc archive pythonTopDir)

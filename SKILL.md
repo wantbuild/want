@@ -350,8 +350,9 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `build.downloadFile` | Fetch a file by URLs, verified against a `B256` hash. |
 | `build.downloadTree` | Fetch + unpack a `.tar`/`.tar.xz`/`.tar.gz`/`.zip` into an FS. |
 | `build.downloadOciImage` | Pull an OCI image into an OCI-layout FS. |
-| `build.FileTask`, `build.TreeTask`, `build.OCIImageTask` | Task structs (`urls`, `hash`, `algo`, and for trees `format`). |
-| `build.ArchiveFormat` | `#enum 1 {zip, tar}`. |
+| `build.FileTask`, `build.TreeTask`, `build.OCIImageTask` | Task structs (`urls`, `hash`, `algo`; `compression` for files and trees, `format` for trees). |
+| `build.ArchiveFormat` | `#enum 2 {zip, tar, deb}`. |
+| `build.CompressionFormat` | `#enum 2 {none, gzip, xz, zstd}`. |
 
 ### Pathsets — `#import "want:build/paths"`
 

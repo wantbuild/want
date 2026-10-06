@@ -244,11 +244,13 @@ test "tree task round-trips" {
         .hash = @as(stores.CID, 0),
         .algo = "blake3",
         .format = .tar,
+        .compression = .xz,
     };
 
     const av = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, store.wo(), tree_task);
     const got = try exec_root.task_marshaller.unwrapAnyValue(download.TreeTask, std.testing.io, aalloc, store.ro(), av);
     try std.testing.expectEqual(download.ArchiveFormat.tar, got.format);
+    try std.testing.expectEqual(download.CompressionFormat.xz, got.compression);
 }
 
 test "system spawns download.file root job" {
@@ -314,7 +316,12 @@ fn testContent(alloc: std.mem.Allocator, len: usize) !TestContent {
 // downloadFileBytes runs a download.file task for `urls` (which must serve
 // the content addressed by `expected`) through the system and returns the
 // downloaded bytes.
-fn downloadFileBytes(alloc: std.mem.Allocator, urls: [][]const u8, expected: stores.CID) ![]u8 {
+fn downloadFileBytes(
+    alloc: std.mem.Allocator,
+    urls: [][]const u8,
+    expected: stores.CID,
+    compression: download.CompressionFormat,
+) ![]u8 {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -328,6 +335,7 @@ fn downloadFileBytes(alloc: std.mem.Allocator, urls: [][]const u8, expected: sto
         .urls = urls,
         .hash = expected,
         .algo = "blake3",
+        .compression = compression,
     };
 
     const op_list = try myccanon.SmallString.init("download.file");
@@ -370,7 +378,7 @@ test "download.file stitches chunked downloads from multiple URLs" {
         std.testing.allocator.free(urls[1]);
     }
 
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
 
@@ -396,7 +404,7 @@ test "download.file falls back to a full GET when HEAD is rejected" {
         std.testing.allocator.free(urls[1]);
     }
 
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
 
@@ -421,7 +429,7 @@ test "download.file falls back to a full GET when the server ignores ranges" {
         std.testing.allocator.free(urls[1]);
     }
 
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
 
@@ -447,11 +455,50 @@ test "download.file proceeds past an unreachable URL" {
     // it is then dropped and every chunk is served by range from the live
     // URL, with no fallback to a full-body GET.
     var urls = [_][]const u8{ "http://127.0.0.1:9/", url };
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
     try std.testing.expect(server.range_count.load(.acquire) >= 1);
     try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
+}
+
+// gzipPayload is `gzip -n -9` of gzipPayloadPlain, so the mock server can
+// serve a payload the task declares with `compression = .gzip`.
+const gzipPayloadPlain = "download.file decompressed payload\n";
+const gzipPayload = [_]u8{
+    0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x4b, 0xc9, 0x2f, 0xcf, 0xcb, 0xc9, 0x4f, 0x4c, 0xd1, 0x4b, 0xcb, 0xcc, 0x49, 0x55, 0x48, 0x49, 0x4d, 0xce, 0xcf, 0x2d, 0x28, 0x4a, 0x2d, 0x2e, 0x4e, 0x4d, 0x51, 0x28, 0x48, 0xac, 0x04, 0xc9, 0x70, 0x01, 0x00, 0x04, 0x86, 0x74, 0x6e, 0x23, 0x00, 0x00, 0x00,
+};
+
+test "download.file decompresses an explicitly compressed payload" {
+    // The hash covers the payload as downloaded (the compressed bytes); the
+    // returned file holds the decompressed bytes.
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(&gzipPayload, &digest, .{ .key = @as([32]u8, @splat(0)) });
+    const expected: stores.CID = @bitCast(digest);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", &gzipPayload);
+    defer server.deinit();
+    try server.start();
+
+    var urls = try mockUrls(std.testing.allocator, server.base_host);
+    defer {
+        std.testing.allocator.free(urls[0]);
+        std.testing.allocator.free(urls[1]);
+    }
+
+    // Two URLs, but a compressed payload takes the full-body GET path: the
+    // parallel chunk sink cannot feed the streaming decompressor.
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], expected, .gzip);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings(gzipPayloadPlain, got);
+    try std.testing.expectEqual(@as(usize, 0), server.range_count.load(.acquire));
+    try std.testing.expect(server.full_count.load(.acquire) >= 1);
+
+    // One URL also takes the whole-body GET fallback path.
+    const got_one = try downloadFileBytes(std.testing.allocator, urls[0..1], expected, .gzip);
+    defer std.testing.allocator.free(got_one);
+    try std.testing.expectEqualStrings(gzipPayloadPlain, got_one);
+    try std.testing.expect(server.full_count.load(.acquire) >= 2);
 }
 
 test "download.tree stitches chunks from multiple URLs" {
@@ -487,6 +534,7 @@ test "download.tree stitches chunks from multiple URLs" {
         .hash = expected,
         .algo = "blake3",
         .format = .tar,
+        .compression = .xz,
     };
 
     const op_list = try myccanon.SmallString.init("download.tree");
@@ -510,6 +558,79 @@ test "download.tree stitches chunks from multiple URLs" {
     try std.testing.expect(server.head_count.load(.acquire) >= 1);
     try std.testing.expectEqual(@as(usize, 1), server.range_count.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
+}
+
+// arArchiveWithMember builds a minimal ar(5) archive holding one member named
+// `name`, the container shape a .deb uses. After the "!<arch>\n" magic the
+// header is 60 bytes: name (16), mtime (12), uid (6), gid (6), mode (8), size
+// in decimal (10), then "`\n"; member data is padded to an even offset.
+fn arArchiveWithMember(alloc: std.mem.Allocator, name: []const u8, data: []const u8) ![]u8 {
+    var out = std.array_list.Managed(u8).init(alloc);
+    errdefer out.deinit();
+
+    try out.appendSlice("!<arch>\n");
+    var header: [60]u8 = @splat(' ');
+    @memcpy(header[0..name.len], name);
+    _ = try std.fmt.bufPrint(header[48..58], "{d}", .{data.len});
+    @memcpy(header[58..60], "`\n");
+
+    try out.appendSlice(&header);
+    try out.appendSlice(data);
+    if (data.len % 2 == 1) try out.append('\n');
+    return out.toOwnedSlice();
+}
+
+test "download.tree expands a deb with an explicitly compressed data member" {
+    // A minimal .deb: an ar archive whose data.tar.xz member is the xz tar
+    // fixture. The declared compression applies to the member, not the ar
+    // container.
+    const deb = try arArchiveWithMember(std.testing.allocator, "data.tar.xz", &xzTar);
+    defer std.testing.allocator.free(deb);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(deb, &digest, .{ .key = @as([32]u8, @splat(0)) });
+    const expected: stores.CID = @bitCast(digest);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", deb);
+    defer server.deinit();
+    try server.start();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    const url = try std.fmt.allocPrint(std.testing.allocator, "{s}/test.deb", .{server.base_host});
+    defer std.testing.allocator.free(url);
+    var urls = [_][]const u8{url};
+
+    const tree_task = download.TreeTask{
+        .urls = urls[0..],
+        .hash = expected,
+        .algo = "blake3",
+        .format = .deb,
+        .compression = .xz,
+    };
+
+    const op_list = try myccanon.SmallString.init("download.tree");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, wo, tree_task);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.DownloadFailed,
+    };
+
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
+    const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
+    defer std.testing.allocator.free(entries);
+    try std.testing.expect(entries.len >= 4);
 }
 
 test "download.file fetches go.mod from the pinned blobcache commit" {
@@ -594,16 +715,19 @@ test "download.tree expands tar.gz and zip archives through the system" {
     const blobs = [_]struct {
         url: []const u8,
         format: download.ArchiveFormat,
+        compression: download.CompressionFormat,
         cid: stores.CID,
     }{
         .{
             .url = "https://github.com/blobcache/blobcache/archive/refs/tags/v0.8.0.zip",
             .format = .zip,
+            .compression = .none,
             .cid = cidFromHex("74bd14ec8f445e17f04f4eaca467e71eeac24ac3d6a12807b046262f73738f0e"),
         },
         .{
             .url = "https://github.com/blobcache/blobcache/archive/refs/tags/v0.8.0.tar.gz",
             .format = .tar,
+            .compression = .gzip,
             .cid = cidFromHex("c51acaaf4a87f9c64acec333cfbf227f8dba18f931ba9b8088b26e5915f155d7"),
         },
     };
@@ -624,6 +748,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
             .hash = blob.cid,
             .algo = "blake3",
             .format = blob.format,
+            .compression = blob.compression,
         };
 
         const op_list = try myccanon.SmallString.init("download.tree");
@@ -856,9 +981,17 @@ test "extractTar expands xz and zstd compressed archives" {
     // not required here — tmp.cleanup() reclaims the job directory.
     var job = try sys.Job.init(&system, null, tmp.dir, rw.ro(), std.mem.zeroes(sys.Task), .{ .created_at = 0, .random = 0 }, try sys.systemLimit());
 
-    for ([_][]const u8{ &xzTar, &zstdTar }) |archive| {
+    const cases = [_]struct {
+        archive: []const u8,
+        compression: download.CompressionFormat,
+    }{
+        .{ .archive = &xzTar, .compression = .xz },
+        .{ .archive = &zstdTar, .compression = .zstd },
+    };
+
+    for (cases) |case| {
         var jc = job.ctx();
-        const root = try download.extractTar(&jc, archive);
+        const root = try download.extractTar(&jc, case.archive, case.compression);
 
         const entries = try zmyc.unmarshal([]wantfs.MEntry, std.testing.allocator, std.testing.io, rw.ro(), root.idx.entries);
         defer std.testing.allocator.free(entries);

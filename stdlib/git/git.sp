@@ -24,9 +24,10 @@ url = "https://github.com/darkvertex/static-git/releases/download/2.55.0/git-bin
 /// existing directory to silence git's missing-templates warning.
 .tool = \(jc: b.JobCtx) b.FS {
     (b.downloadTree jc {
-        .urls   = [url]
-        .hash   = hash
-        .algo   = "sha256"
-        .format = tar
+        .urls        = [url]
+        .hash        = hash
+        .algo        = "sha256"
+        .format      = tar
+        .compression = gzip
     })
 }

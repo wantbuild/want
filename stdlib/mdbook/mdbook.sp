@@ -29,10 +29,11 @@ url = "https://github.com/rust-lang/mdBook/releases/download/v0.4.43/mdbook-v0.4
 /// tree whose root entry `mdbook` is the static musl binary.
 .tool = \(jc: b.JobCtx) b.FS {
     (b.downloadTree jc {
-        .urls   = [url]
-        .hash   = hash
-        .algo   = "sha256"
-        .format = tar
+        .urls        = [url]
+        .hash        = hash
+        .algo        = "sha256"
+        .format      = tar
+        .compression = gzip
     })
 }
 
