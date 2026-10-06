@@ -8,6 +8,7 @@ const wantfs = @import("wantfs");
 const spore = @import("spore");
 const myccanon = @import("myccanon");
 const mvm = @import("../mvm/mvm.zig");
+const mvm_root = @import("mvm");
 const job_compilation = @import("compilation.zig");
 
 /// Source is a filesystem root plus the prefix its files live under. Every
@@ -70,32 +71,31 @@ pub const CompileImport = struct {
     module: spore.Module,
 };
 
+/// CompileExpected is one entry of a CompileTask's expected-type map: an
+/// exported symbol name (or "" for the main) and the type descriptor its
+/// value must have.
+pub const CompileExpected = struct {
+    name: []const u8,
+    ty: myc.AnyType,
+};
+
 /// CompileTask compiles one package's `files` against its already-compiled
 /// `imports` (the spore Session owns the build graph and recursion, so the job
-/// does not recurse). `script` is 1 to compile the single file as a script
-/// (last-expression entrypoint), else 0 for a package module.
+/// does not recurse). `expected` constrains exported symbols and the main;
+/// `bindings` are compile-time names seeded into every file scope.
 pub const CompileTask = struct {
     files: []const CompileFile,
     imports: []const CompileImport,
-    script: u1 = 0,
+    expected: []const CompileExpected = &.{},
+    bindings: []const CompileBinding = &.{},
 };
 
-/// CompileBinding is one compile-time name a script compile is seeded with:
-/// the name and the mycelium value it resolves to (a type alias is an
-/// AnyValue whose dynamic type is an AnyType).
+/// CompileBinding is one compile-time name a compile is seeded with: the name
+/// and the mycelium value it resolves to (a type alias is an AnyValue whose
+/// dynamic type is an AnyType).
 pub const CompileBinding = struct {
     name: []const u8,
     value: myc.AnyValue,
-};
-
-/// CompileScriptTask compiles one script against `expected` (a posted AnyType
-/// descriptor), resolving imports from `imports` and seeding the caller's
-/// `bindings` into the script scope, and returns the compiled Lazy AnyValue.
-pub const CompileScriptTask = struct {
-    script: []const u8,
-    expected: myc.AnyType,
-    imports: []const CompileImport,
-    bindings: []const CompileBinding = &.{},
 };
 
 /// makeTask builds the sys.Task for a spore op: the op name marshalled as a
@@ -115,7 +115,6 @@ pub const OP_BUILD_TEST = "spore.build_test";
 pub const OP_RUN_TESTS = "spore.run_tests";
 pub const OP_RUN_ALL_TESTS = "spore.run_all_tests";
 pub const OP_COMPILE = "spore.compile";
-pub const OP_COMPILE_SCRIPT = "spore.compile_script";
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
@@ -131,7 +130,6 @@ pub const Executor = struct {
         OP_RUN_TESTS,
         OP_RUN_ALL_TESTS,
         OP_COMPILE,
-        OP_COMPILE_SCRIPT,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -156,7 +154,6 @@ pub const Executor = struct {
                 .{ "run_tests", OP_RUN_TESTS, RunTestsTask },
                 .{ "run_all_tests", OP_RUN_ALL_TESTS, RunAllTestsTask },
                 .{ "compile", OP_COMPILE, CompileTask },
-                .{ "compile_script", OP_COMPILE_SCRIPT, CompileScriptTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -171,7 +168,6 @@ pub const Executor = struct {
             .run_tests => |t| runTestsOp(jc, alloc, t),
             .run_all_tests => |t| runAllTestsOp(jc, alloc, t),
             .compile => |t| compileOp(jc, alloc, t),
-            .compile_script => |t| compileScriptOp(jc, alloc, t),
         };
     }
 };
@@ -330,9 +326,9 @@ fn appFailure(jc: *sys.Ctx, err: anyerror, diags: *spore.Diagnostics) !myc.AnyVa
 }
 
 // notAProcFailure marshals a Failure for a run entrypoint that is not a Proc: a
-// script's last expression may compile to any value, and only a Proc can be
-// applied. The message pretty-prints the offending value so the user can see
-// what the script produced.
+// module's entry may compile to any value, and only a Proc can be applied. The
+// message pretty-prints the offending value so the user can see what the
+// program produced.
 fn notAProcFailure(jc: *sys.Ctx, alloc: std.mem.Allocator, value: myc.AnyValue) !myc.AnyValue {
     const io = jc.io;
     const wo = jc.store.wo();
@@ -404,42 +400,19 @@ fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result
     for (t.files, 0..) |f, i| files[i] = .{ .name = f.name, .contents = f.contents };
     const entries = try alloc.alloc(spore.Compilation.ImportTable.Entry, t.imports.len);
     for (t.imports, 0..) |im, i| entries[i] = .{ .raw_path = im.raw_path, .module = im.module };
-
-    var lc = spore.LocalCompilation.init(alloc);
-    const c = lc.compilation();
-    const mode: spore.Compilation.Mode = if (t.script == 1) .script else .module;
-    const mod = c.compile(io, alloc, jc.store.ro(), wo, files, .{ .entries = entries }, mode, &diags) catch |err| {
-        if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
-        return err;
-    };
-    if (diags.count() > 0) return .{ .err = try appFailure(jc, error.CompileFailed, &diags) };
-    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, mod) } };
-}
-
-// compileScriptOp compiles one script against a posted expected type,
-// resolving imports from the task, and returns the compiled Lazy AnyValue.
-fn compileScriptOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileScriptTask) !sys.Result {
-    const io = jc.io;
-    const wo = jc.store.wo();
-
-    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
-    defer diags.deinit();
-
-    const entries = try alloc.alloc(spore.Compilation.ImportTable.Entry, t.imports.len);
-    for (t.imports, 0..) |im, i| entries[i] = .{ .raw_path = im.raw_path, .module = im.module };
-
+    const expected = try alloc.alloc(spore.Expected.Entry, t.expected.len);
+    for (t.expected, 0..) |e, i| expected[i] = .{ .name = e.name, .ty = e.ty };
     const bindings = try alloc.alloc(spore.Binding, t.bindings.len);
     for (t.bindings, 0..) |b, i| bindings[i] = .{ .name = b.name, .value = b.value };
 
     var lc = spore.LocalCompilation.init(alloc);
     const c = lc.compilation();
-    const file = spore.File{ .name = "", .contents = t.script };
-    const av = c.compileScript(io, alloc, jc.store.ro(), wo, file, t.expected, .{ .entries = entries }, bindings, &diags) catch |err| {
+    const mod = c.compile(io, alloc, jc.store.ro(), wo, files, .{ .entries = entries }, .{ .entries = expected }, bindings, &diags) catch |err| {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
         return err;
     };
     if (diags.count() > 0) return .{ .err = try appFailure(jc, error.CompileFailed, &diags) };
-    return .{ .ok = .{ .value = av } };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, wo, mod) } };
 }
 
 /// TestSpawner is the per-test concurrency hook passed to
@@ -680,7 +653,15 @@ fn runOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTask) !sys.Result {
         .ok => |v| try exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, v.value),
         .err => return compile_res,
     };
-    const init = try mod.main(io, alloc, ro);
+    var init = try mod.main(io, alloc, ro);
+
+    // An SExpr entry is a Lazy; force it so the entrypoint is the value the
+    // expression produced (which may itself be a Proc).
+    if (init._type.type2.code == myc.TypeCode.LAZY) {
+        const prog = try myc.load(myc.AnyProg, io, ro, init.ref.cast(myc.AnyProg));
+        const lazy = myc.Lazy(myc.AnyValue){ .prog = prog };
+        init = try mvm_root.doEval(myc.AnyValue, io, alloc, ro, wo, lazy);
+    }
 
     // The entrypoint must be a typed Proc given as an AnyValue (its type
     // carries In/Out). Anything else is not something `run` can execute: hand
@@ -930,8 +911,8 @@ test "spore.run reports a non-proc script result" {
     const rw = system.fsstore.rw();
     var w = wantfs.Writer.init(std.testing.allocator, rw.wo());
     defer w.deinit();
-    // A single-file path is a script; this one's last expression is a literal,
-    // so its entrypoint is not a Proc.
+    // A single-file path is a one-file module; this one's unassigned
+    // expression is a literal, so its entrypoint is not a Proc.
     try w.putFile(io, "app.sp", 0o100644, "42\n");
     const source = try w.flush(io);
 
@@ -1156,14 +1137,13 @@ test "spore.build compiles a module through a cached spore.compile job" {
     defer diags.deinit();
     var lc = spore.LocalCompilation.init(alloc);
     const sentinel_files = [_]spore.File{.{ .name = "dep.sp", .contents = ".sentinel = 1\n" }};
-    const sentinel_mod = try lc.compilation().compile(io, alloc, rw.ro(), rw.wo(), sentinel_files[0..], .{ .entries = &.{} }, .module, &diags);
+    const sentinel_mod = try lc.compilation().compile(io, alloc, rw.ro(), rw.wo(), sentinel_files[0..], .{ .entries = &.{} }, .{}, &.{}, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const dep_files = [_]CompileFile{.{ .name = "dep.sp", .contents = ".real = 1\n" }};
     const dep_task = try makeTask(io, rw.wo(), OP_COMPILE, CompileTask, CompileTask{
         .files = dep_files[0..],
         .imports = &.{},
-        .script = 0,
     });
     const sentinel_av = try exec_root.task_marshaller.makeAnyValue(spore.Module, io, rw.wo(), sentinel_mod);
     try exec_root.Executor.concrete(system.execs).cache.put(io, dep_task, sys.FQJobID{ .created_at = 1, .random = 2 }, sentinel_av);
@@ -1218,13 +1198,13 @@ const runSnippet = struct {
 test "spore.run executes a lambda with an assignment" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, ".f = \\() B8 { x = 42 x }\nf\n", u8, @as(u8, 42));
+    try runSnippet.run(tmp, ".f = \\() B8 { x = (B8 42) x }\nf\n", u8, @as(u8, 42));
 }
 
 test "spore.run executes a def with a lambda body" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, ".f = \\() Unit {42}\nf\n", u8, @as(u8, 42));
+    try runSnippet.run(tmp, ".f = \\() Unit {(B8 42)}\nf\n", u8, @as(u8, 42));
 }
 
 test "spore.run executes a lambda with a parameter" {
@@ -1239,19 +1219,19 @@ test "spore.run executes a lambda with a parameter" {
 test "spore.run assignments bind multiple variables and returns the named one" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, ".f = \\() B8 { a = 1 b = 2 _ = a b }\nf\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, ".f = \\() B8 { a = (B8 1) b = (B8 2) _ = a b }\nf\n", u8, @as(u8, 2));
 }
 
 test "spore.run assignment shadowing picks the inner binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, ".f = \\() B8 { a = 1 a = 2 a }\nf\n", u8, @as(u8, 2));
+    try runSnippet.run(tmp, ".f = \\() B8 { a = (B8 1) a = (B8 2) a }\nf\n", u8, @as(u8, 2));
 }
 
 test "spore.run assignment body may use an outer binding" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    try runSnippet.run(tmp, ".f = \\() B8 { a = 7 b = a b }\nf\n", u8, @as(u8, 7));
+    try runSnippet.run(tmp, ".f = \\() B8 { a = (B8 7) b = a b }\nf\n", u8, @as(u8, 7));
 }
 
 test "spore.run applies xor to two bits and returns the XOR" {
@@ -1297,7 +1277,7 @@ test "mvm.apply runs a proc synced from a foreign store" {
     var lc = spore.LocalCompilation.init(alloc);
     const c = lc.compilation();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = ".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n" }};
-    const mod = try c.compile(std.testing.io, alloc, src.ro(), src.wo(), files[0..], .{ .entries = &.{} }, .module, &diags);
+    const mod = try c.compile(std.testing.io, alloc, src.ro(), src.wo(), files[0..], .{ .entries = &.{} }, .{}, &.{}, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const proc_value = (try myccanon.nsGet(std.testing.io, alloc, src.ro(), mod.ns, "m")) orelse

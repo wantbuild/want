@@ -48,7 +48,7 @@ pub const NS = myc.List(MycNSEntry);
 pub const NSKey = []const u8;
 
 pub fn nsExists(io: std.Io, s: stores.RO, alloc: std.mem.Allocator, ns: NS, key: NSKey) !bool {
-    const val = try nsGet(io, s, alloc, ns, key);
+    const val = try nsGet(io, alloc, s, ns, key);
     return val != null;
 }
 

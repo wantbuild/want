@@ -31,28 +31,22 @@ fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const 
     var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
-    const out = compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], diags);
+    const out = compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], .{}, diags);
     return out;
 }
 
-/// evalScript compiles `source` as a single-file script and evaluates its last
-/// expression, unmarshalling the result into the Zig type `T`.
+/// evalScript compiles `source` as a single-file script through a Session and
+/// evaluates the module's entry, unmarshalling the result into the Zig type
+/// `T`. A config-shaped T (an annotated Distinct Struct) is assembled from its
+/// exported fields. A script whose value needs VM lowering that is not
+/// implemented yet skips the test.
 fn evalScript(store: *stores.Mem, diags: *spore.Diagnostics, comptime T: type, source: []const u8) !T {
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
-    const file = spore.File{ .name = "a.sp", .contents = source };
-    const av = try compiler.compileScript(T, std.testing.io, store.wo(), store.ro(), file, diags);
-    if (diags.count() > 0) return error.CompileFailed;
-    const MT = zmyc.typeOfMarshal(T);
-    const lazy = try zmyc.unwrapAnyValue(myc.Lazy(MT), std.testing.io, std.testing.allocator, store.ro(), av);
-    // The new VM does not lower every op yet; programs that hit one are
-    // skipped rather than failing the suite. See error.NotImplemented sites
-    // in the Translator.
-    const result = mvm.doEval(MT, std.testing.io, std.testing.allocator, store.ro(), store.wo(), lazy) catch |err| switch (err) {
+    var session = try spore.Session.init(std.testing.allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+    return session.evalScriptD(T, diags, std.testing.io, std.testing.allocator, std.testing.allocator, source) catch |err| switch (err) {
         error.NotImplemented => return error.SkipZigTest,
         else => |e| return e,
     };
-    return zmyc.unmarshal(T, std.testing.allocator, std.testing.io, store.ro(), result);
 }
 
 /// compileFiles compiles a multi-file package, writing diagnostics into
@@ -60,7 +54,7 @@ fn evalScript(store: *stores.Mem, diags: *spore.Diagnostics, comptime T: type, s
 fn compileFiles(store: *stores.Mem, diags: *spore.Diagnostics, files: []const spore.File) !spore.Module {
     var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
-    return compiler.compile(std.testing.io, store.wo(), store.ro(), files, diags);
+    return compiler.compile(std.testing.io, store.wo(), store.ro(), files, .{}, diags);
 }
 
 fn fresh() struct { store: stores.Mem, diags: spore.Diagnostics, allocator: std.mem.Allocator } {
@@ -91,7 +85,7 @@ test "compiler empty package" {
     const files: [0]spore.File = .{};
     var compiler = compiler_mod.Compiler.init(allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
-    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], &diags);
+    const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], .{}, &diags);
 
     try std.testing.expectEqual(@as(usize, 0), diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
@@ -120,7 +114,7 @@ test "compiler import binding" {
     var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = "foo = (#import \"foo/path\")\n" }};
-    const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &d.diags);
+    const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &d.diags);
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
@@ -137,7 +131,7 @@ test "compiler rejects a duplicate import binding" {
     var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = "foo = (#import \"foo\")\nfoo = (#import \"bar\")\n" }};
-    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &d.diags);
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &d.diags);
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
@@ -191,7 +185,7 @@ test "stdlib strings compiles" {
     const files: [0]spore.File = .{};
     var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
     defer compiler.deinit();
-    const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &d.diags);
+    const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &d.diags);
 
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
@@ -236,6 +230,41 @@ test "an unassigned expression with an undefined symbol records a diag" {
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("undefined symbol 'missing'", d.diags.items.items[0].msg);
+}
+
+test "a constrained export that does not conform records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    const at = try zmyc.deriveAnyType(u8, std.testing.io, d.store.wo());
+    const expected = compiler_mod.Expected{ .entries = &.{.{ .name = "x", .ty = at }} };
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+    defer compiler.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents = ".x = 300\n" }};
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], expected, &d.diags);
+
+    // 300 does not fit B8, so the constrained export fails to compile.
+    try std.testing.expect(d.diags.count() > 0);
+}
+
+test "a constrained export coerces its literal to the expected type" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    const at = try zmyc.deriveAnyType(u8, std.testing.io, d.store.wo());
+    const expected = compiler_mod.Expected{ .entries = &.{.{ .name = "x", .ty = at }} };
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+    defer compiler.deinit();
+    const files = [_]spore.File{.{ .name = "a.sp", .contents = ".x = 7\n" }};
+    const mod = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], expected, &d.diags);
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    // The constrained entry carries the expected descriptor, so it unwraps
+    // as a u8 rather than the natural Array[Bit, 3].
+    const av = (try myccanon.nsGet(std.testing.io, std.testing.allocator, d.store.ro(), mod.ns, "x")) orelse return error.MissingExport;
+    _ = try zmyc.unwrapAnyValue(u8, std.testing.io, std.testing.allocator, d.store.ro(), av);
 }
 
 test "a single-argument main's in is the argument's type, not a #Product" {
@@ -371,7 +400,7 @@ test "def with an assignment body compiles to a #Proc" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = 42 x }\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = (B8 42) x }\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -380,7 +409,7 @@ test "a body with an undefined symbol records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = 42 missing x }\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = (B8 42) missing x }\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("undefined symbol 'missing'", d.diags.items.items[0].msg);
@@ -393,7 +422,7 @@ test "an assignment binds into the lambda body's scope" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = 42 x }\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = (B8 42) x }\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -402,7 +431,7 @@ test "an assignment shadows a parameter" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\(a: B8) B8 { a = 7 a }\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\(a: B8) B8 { a = (B8 7) a }\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -411,7 +440,7 @@ test "an assignment can rebind a name" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = 1 x = 2 x }\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() B8 { x = (B8 1) x = (B8 2) x }\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -695,9 +724,10 @@ test "def value expands a macro" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // `(def MyBox (Box 1))` expands the Box macro to `(Product 1)`.
+    // A def value that is a macro call expands the Box macro to the
+    // `((#Product B8 B16) {3, 4})` type application.
     // The macro itself stays out of the namespace; only the alias remains.
-    const output = try compileSource(&d.store, &d.diags, ".Box = (#macro (elem) (#Product elem))\n.MyBox = (Box 1)\n");
+    const output = try compileSource(&d.store, &d.diags, ".Box = (#macro (a b) (#Product a b))\n.MyBox = ((Box B8 B16) {3, 4})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -729,8 +759,8 @@ test "preamble macro is available globally" {
     defer d.diags.deinit();
     // The preamble defines `Maybe` as a macro; it can be called without a local
     // definition. The macro itself stays out of the namespace; only the `Unit`
-    // value and the `MyMaybe` alias remain.
-    const output = try compileSource(&d.store, &d.diags, ".Unit = (#Product)\n.MyMaybe = (Maybe 1)\n");
+    // value and the `MyMaybe` value remain.
+    const output = try compileSource(&d.store, &d.diags, ".Unit = (#Product)\n.MyMaybe = ((Maybe B8) {.just = (B8 3)})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
@@ -1230,7 +1260,7 @@ const Runner = struct {
         defer compiler.deinit();
 
         const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
-        return compiler.compile(self.io(), self.wo(), self.ro(), files[0..], diags);
+        return compiler.compile(self.io(), self.wo(), self.ro(), files[0..], .{}, diags);
     }
 
     /// compileSymbol compiles a single-file package and returns the AnyValue
@@ -1439,7 +1469,7 @@ test "an assignment binds a value the body returns" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".f = \\() B8 { x = 42 x }\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\() B8 { x = (B8 42) x }\n", "f");
 
     const args = try myc.AnyValue.init(u8, r.io(), r.wo(), @as(u8, 0));
     const result = try r.runProc(proc_value, args);
@@ -1727,18 +1757,19 @@ test "macro expansion nests so a macro can feed another" {
     var r = Runner.init();
     defer r.deinit();
 
-    // Ibx (identity box) expands to a Byte; a def with an Ibx value expands
-    // that macro once, then the outer macro expands the result.
+    // Ibx (identity box) expands to its argument; the Inc macro's call then
+    // expands around it, so an inner macro feeds an outer one.
     const source =
-        \\.Pair = (#macro (a b) (#Sum a b))
-        \\.pair = (Pair B8 B16)
+        \\.Ibx = (#macro (x) x)
+        \\.Inc = (#macro (x) (#add x 1))
+        \\.v = (Inc (Ibx (B32 41)))
         \\
     ;
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
     const mod = try r.compileModule(source, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
-    // Both macros are dropped; only the alias remains.
+    // Both macros are dropped; only the value remains.
     try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
 }
 
@@ -1761,7 +1792,7 @@ test "compiled interact dispatches through the registered handler" {
     // request 7 and the response 8 are both B8. The registered handler
     // returns 8. A bare lambda takes In directly, so the input is the port
     // itself.
-    const proc_value = try r.compileSymbol(".f = \\(port: (#Port B8 B8)) AnyValue {(#anyValue (#interact port 7))}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(port: (#Port B8 B8)) AnyValue {(#anyValue (#interact port (B8 7)))}\n", "f");
 
     const args = try myc.AnyValue.init(myc.Port(u8, u8), r.io(), r.wo(), myc.Port(u8, u8){ .token = 0x1234 });
 
@@ -1785,7 +1816,7 @@ test "unwrapAnyValue derefs an AnyValue-wrapped port that interact dispatches" {
     // and response 8). The product field keeps the AnyValue cell intact
     // (the apply input is dereffed by the VM, so a bare AnyValue param
     // would arrive as a Port).
-    const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (#interact (#unwrapAnyValue (#Port B8 B8) (p 0)) 7))}\n", "f");
+    const proc_value = try r.compileSymbol(".f = \\(p: (#Product AnyValue)) AnyValue {(#anyValue (#interact (#unwrapAnyValue (#Port B8 B8) (p 0)) (B8 7)))}\n", "f");
 
     const port_tok = myc.Port(u8, u8){ .token = 0xDEADBEEF };
     const PT = myc.Product(&.{myc.AnyValue});
@@ -2539,7 +2570,7 @@ test "a named type resolves in its declaring file's scope" {
     };
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
-    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &diags);
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
 
     if (diags.count() > 0) {
         const rendered = try diags.render(std.testing.allocator);
@@ -2983,14 +3014,14 @@ test "structs and tagged unions resolve from a foreign module" {
         ".bad = \\(p: a.Point) B8 {p.zed}\n" }};
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
-    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], &diags);
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
 
     // Everything compiles except the unknown field, which is recorded as a
     // diagnostic and does not abort the compile.
     try std.testing.expectEqual(@as(usize, 1), diags.count());
 }
 
-test "compileScript evaluates the last expression with a def" {
+test "evalScript evaluates an SExpr entry with a def" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -3000,7 +3031,7 @@ test "compileScript evaluates the last expression with a def" {
     try std.testing.expectEqual(@as(u8, 7), v);
 }
 
-test "compileScript evaluates a trailing literal" {
+test "evalScript evaluates a literal entry" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -3010,29 +3041,23 @@ test "compileScript evaluates a trailing literal" {
     try std.testing.expectEqual(@as(u8, 42), v);
 }
 
-test "compileScript records diagnostics for a bad final expression" {
+test "evalScript records diagnostics for a bad final expression" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
-    const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {missing}\n(f)\n" };
-    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    try std.testing.expectError(error.CompileFailed, evalScript(&store, &diags, u8, ".f = \\() B8 {missing}\n(f)\n"));
     try std.testing.expect(diags.count() > 0);
 }
 
-test "compileScript names an undefined symbol" {
+test "evalScript names an undefined symbol" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
-    const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {missing}\n(f)\n" };
-    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    try std.testing.expectError(error.CompileFailed, evalScript(&store, &diags, u8, ".f = \\() B8 {missing}\n(f)\n"));
     // The diagnostic names the symbol, not just the error.
     var found = false;
     for (diags.items.items) |d| {
@@ -3041,18 +3066,15 @@ test "compileScript names an undefined symbol" {
     try std.testing.expect(found);
 }
 
-test "compileScript names an undefined qualified symbol" {
+test "evalScript names an undefined qualified symbol" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
     // A call whose head is an unknown dotted name (an unimported package's
     // proc, say) and a bare qualified reference; both name the whole path.
-    const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {a.b}\n.f2 = \\() B8 {(x.y 1)}\nf\n" };
-    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    try std.testing.expectError(error.CompileFailed, evalScript(&store, &diags, u8, ".f = \\() B8 {a.b}\n.f2 = \\() B8 {(x.y 1)}\nf\n"));
     var named_ab = false;
     var named_xy = false;
     for (diags.items.items) |d| {
@@ -3111,20 +3133,17 @@ test "#flatten concatenates a list of lists" {
     try expectValue(&r, result, L32, want);
 }
 
-test "compileScript requires a trailing expression" {
+test "evalScript requires an entry expression" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
-    const file = spore.File{ .name = "a.sp", .contents = ".f = \\() B8 {1}\n" };
-    try std.testing.expectError(error.CompileFailed, compiler.compileScript(u8, std.testing.io, store.wo(), store.ro(), file, &diags));
+    try std.testing.expectError(error.CompileFailed, evalScript(&store, &diags, u8, ".f = \\() B8 {1}\n"));
     try std.testing.expect(diags.count() > 0);
 }
 
-test "compileScript evaluates a trailing list literal" {
+test "evalScript evaluates a list entry" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -3141,7 +3160,7 @@ test "compileScript evaluates a trailing list literal" {
     try std.testing.expectEqualStrings("c", strs[2]);
 }
 
-test "compileScript evaluates a trailing table literal" {
+test "evalScript evaluates a struct body" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -3157,7 +3176,7 @@ test "compileScript evaluates a trailing table literal" {
     try std.testing.expectEqualStrings("y", p.b);
 }
 
-test "compileScript compiles a body of exports against a struct type" {
+test "evalScript assembles a struct from exported fields" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -3183,7 +3202,7 @@ test "compileScript compiles a body of exports against a struct type" {
     try std.testing.expectEqualStrings("w", t.do);
 }
 
-test "compileScript compiles a body with type defs and import bindings" {
+test "evalScript compiles a body with type defs and import bindings" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
@@ -3191,28 +3210,19 @@ test "compileScript compiles a body with type defs and import bindings" {
 
     // An imported module exporting a named union type and a constructor
     // proc for it, like the want stdlib's build/paths package.
-    const mod = try compileSource(&store, &diags,
+    const paths_src =
         \\.Set = (#TaggedUnion {.unit = String .prefix = String})
         \\.unit = \(x: String) Set {
         \\.unit = x
         \\}
         \\
-    );
-    try std.testing.expectEqual(@as(usize, 0), diags.count());
-
-    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
-    defer imports.deinit();
-    try imports.put("paths", mod);
-
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
-    defer compiler.deinit();
+    ;
 
     // The .want shape: import bindings and type defs lower compile-time;
-    // the exports (`.input`/`.do`) compile at runtime against the
-    // Target's field types.
+    // the exports (`.input`/`.do`) compile against the Target's field types.
     const Spec = union(enum) { unit: []const u8, prefix: []const u8 };
     const Target = struct { input: []const Spec, do: u8 };
-    const file = spore.File{ .name = "app.want", .contents =
+    const app_src =
         \\paths = (#import "paths")
         \\Spec = (#TaggedUnion {.unit = String .prefix = String})
         \\mkUnit = \(x: String) Spec {
@@ -3221,16 +3231,26 @@ test "compileScript compiles a body with type defs and import bindings" {
         \\.input = [(mkUnit "build.zig")]
         \\.do = 7
         \\
-    };
-    const av = try compiler.compileScript(Target, std.testing.io, store.wo(), store.ro(), file, &diags);
-    if (diags.count() > 0) return error.CompileFailed;
-    const MT = zmyc.typeOfMarshal(Target);
-    const lazy = try zmyc.unwrapAnyValue(myc.Lazy(MT), std.testing.io, std.testing.allocator, store.ro(), av);
-    const result = mvm.doEval(MT, std.testing.io, std.testing.allocator, store.ro(), store.wo(), lazy) catch |err| switch (err) {
+    ;
+
+    var json: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer json.deinit();
+    try json.writer.writeByte('{');
+    try std.json.Stringify.value("paths/paths.sp", .{}, &json.writer);
+    try json.writer.writeByte(':');
+    try std.json.Stringify.value(paths_src, .{}, &json.writer);
+    try json.writer.writeByte('}');
+    const json_data = try json.toOwnedSlice();
+    defer std.testing.allocator.free(json_data);
+
+    var js = spore.JSONSource.init(json_data);
+    var session = try spore.Session.init(std.testing.allocator, &.{js.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+    const t = session.evalScriptD(Target, &diags, std.testing.io, std.testing.allocator, std.testing.allocator, app_src) catch |err| switch (err) {
         error.NotImplemented => return error.SkipZigTest,
         else => |e| return e,
     };
-    const t = try zmyc.unmarshal(Target, std.testing.allocator, std.testing.io, store.ro(), result);
+    if (diags.count() > 0) return error.CompileFailed;
 
     defer {
         for (t.input) |n| switch (n) {
@@ -3243,51 +3263,60 @@ test "compileScript compiles a body with type defs and import bindings" {
     try std.testing.expectEqual(@as(u8, 7), t.do);
 }
 
-test "compileScriptModule stores a trailing lambda's Proc under the empty key" {
+test "a module stores a trailing lambda's Proc under the empty key" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
     const source = ".f = \\() B8 {7}\nf\n";
-    const mod = try compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), source, &diags);
+    const mod = try compileSource(&store, &diags, source);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
-    // The last expression is the module's `""` entry, a Proc.
+    // The single unassigned expression is the module's `""` entry, a Proc.
     const entry = try mod.main(std.testing.io, std.testing.allocator, store.ro());
     try std.testing.expectEqual(myc.TypeCode.PROC, entry._type.type2.code);
 }
 
-test "compileScriptModule stores a non-proc trailing value as-is" {
+test "a module stores a non-proc trailing value as-is" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
-    const mod = try compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), "42\n", &diags);
+    const mod = try compileSource(&store, &diags, "42\n");
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 
     const entry = try mod.main(std.testing.io, std.testing.allocator, store.ro());
     try std.testing.expect(entry._type.type2.code != .PROC);
+    // 42's natural type is the narrowest Array[Bit, n] that fits it.
+    try std.testing.expectEqual(myc.TypeCode.ARRAY, entry._type.type2.code);
 }
 
-test "compileScriptModule requires a trailing expression" {
+test "an SExpr entry is compiled to a Lazy" {
     var store = stores.Mem.init(std.testing.allocator);
     defer store.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
-    defer compiler.deinit();
-    try std.testing.expectError(
-        error.CompileFailed,
-        compiler.compileScriptModule(std.testing.io, store.wo(), store.ro(), ".f = \\() B8 {1}\n", &diags),
-    );
-    try std.testing.expect(diags.count() > 0);
+    const mod = try compileSource(&store, &diags, ".f = \\() B8 {7}\n(f)\n");
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    // An SExpr main is a Lazy whose output is AnyValue (the inferred result
+    // erased), so a consumer can force it without knowing its type.
+    const entry = try mod.main(std.testing.io, std.testing.allocator, store.ro());
+    try std.testing.expectEqual(myc.TypeCode.LAZY, entry._type.type2.code);
+}
+
+test "a module with only defs compiles without an entry" {
+    var store = stores.Mem.init(std.testing.allocator);
+    defer store.deinit();
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+
+    const mod = try compileSource(&store, &diags, ".f = \\() B8 {1}\n");
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+    try std.testing.expectError(error.NoMain, mod.main(std.testing.io, std.testing.allocator, store.ro()));
 }
 
 test "#loop runs a finite state machine and returns the final state" {

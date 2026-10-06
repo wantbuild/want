@@ -188,14 +188,13 @@ pub const proc_input_flag: u24 = 1;
 ///     closes over enclosing-scope variables is an error.
 pub const LambdaKind = enum { auto, closure, proc };
 
-/// numWidth returns the smallest bit width that can hold `v`: 1 bit for 0/1,
-/// 8 for a byte, 16 for a short, 32 for a word, otherwise 64.
+/// numWidth returns the natural bit width of the number `v`: 1 bit for 0/1,
+/// otherwise the value's significant bits (42 is 6 bits, not 8). A value that
+/// must be a particular width gets it from its expected type (see DESIGN.md,
+/// Natural Types).
 pub fn numWidth(v: u64) u8 {
     if (v <= 1) return 1;
-    if (v <= 0xFF) return 8;
-    if (v <= 0xFFFF) return 16;
-    if (v <= 0xFFFF_FFFF) return 32;
-    return 64;
+    return @intCast(64 - @clz(v));
 }
 
 /// Code is a compiled expression: the program node it lowered to plus its
@@ -1090,9 +1089,10 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 /// comptime Zig type. This is the type-erased entry point a Compilation
 /// service uses (the caller knows `T` and derives `expected_at` from it, but
 /// the service signature cannot name `T`). The returned Lazy's output
-/// descriptor is exactly `expected_at`, so it matches
-/// `unwrapAnyValue(myc.Lazy(MT))` for the caller's `MT`.
-pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, expected_at: myc.AnyType, analyzer: *myc.Analyzer, erase: bool) anyerror!myc.AnyValue {
+/// descriptor is exactly `expected_at` (or AnyValue when `erase` is set or no
+/// expected type is given), so it matches `unwrapAnyValue(myc.Lazy(MT))` for
+/// the caller's `MT`.
+pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, expected_at: ?myc.AnyType, analyzer: *myc.Analyzer, erase: bool) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
@@ -1108,13 +1108,17 @@ pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: st
     // dedicated arena holds it for the duration of the expression's compile.
     var expected_arena = std.heap.ArenaAllocator.init(alloc);
     defer expected_arena.deinit();
-    const expected: ?myc.DynType = try typeFromAnyType(expected_arena.allocator(), io, ro, expected_at);
+    const expected: ?myc.DynType = if (expected_at) |at|
+        try typeFromAnyType(expected_arena.allocator(), io, ro, at)
+    else
+        null;
     // The script is a Lazy whose output is `expected_at`, or AnyValue when
-    // the body's result is erased.
-    const out_at: myc.AnyType = if (erase)
+    // the body's result is erased (or compiled by inference with no expected
+    // type).
+    const out_at: myc.AnyType = if (erase or expected_at == null)
         try (myc.DynType{ .any_value = .{} }).toAnyType(io, wo)
     else
-        expected_at;
+        expected_at.?;
     const ctx: myc.ProgCtx = .{ .lazy = .{ .out = out_at } };
 
     const anyprog = try emitBodyProgram(io, wo, &gen, &scope, diags, body, expected, ctx, diag_beg, diag_end, true);
@@ -1324,6 +1328,10 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         // data. A bare lambda uses the auto rule: a closure only when it
         // closes over enclosing-scope variables.
         .Lambda => compileLambdaExpr(io, wo, gen, scope, diags, node, expected, .auto),
+        // A Lazy compiles to a zero-input program wrapped as a Lazy value
+        // whose output type comes from the annotation (or the expected Lazy
+        // type when one is given).
+        .Lazy => compileLazyExpr(io, wo, gen, scope, diags, node, expected),
         .String => |s| compileStringLiteral(io, wo, gen, scope, diags, node, s, expected),
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
@@ -1423,6 +1431,12 @@ pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
                 return error.CannotInfer;
             },
         }
+    }
+    // Natural type: 0 and 1 are Bit; every other value is the narrowest
+    // Array[Bit, n] that holds it.
+    if (v <= 1) {
+        const n = try gen.imm(io, wo, 1, v);
+        return .{ .node = n, .bits = 1, .ty = .{ .bit = .{} } };
     }
     const width: u8 = numWidth(v);
     const n = try gen.imm(io, wo, width, v);
@@ -1699,6 +1713,26 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = proc_ty };
 }
 
+/// compileLazyExpr compiles a Lazy node (`\T { body }`) to a Lazy value: the
+/// body becomes a zero-input program whose output type is the annotation's
+/// resolved type (or the expected Lazy type's output when one is given), and
+/// the program is referenced as the program's data.
+pub fn compileLazyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    _ = scope;
+    const lazy = gen.ab.tree().asUnion(node).Lazy;
+    var out_ty = try resolveRetType(io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab, gen.macros, lazy.out_type) orelse return error.CannotInfer;
+    if (expected) |e| {
+        if (std.meta.activeTag(e) == .lazy) {
+            out_ty = gen.loadDynType(io, wo, e.lazy.out) catch out_ty;
+        }
+    }
+    const out_at = try anyTypeFor(io, wo, out_ty);
+    const sp = nodeSpan(gen, node);
+    const lazy_av = try compileScriptProgramAt(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, lazy.body, sp.beg, sp.end, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, out_at, gen.analyzer, false);
+    const ty = try typeFromAnyType(gen.alloc, io, gen.ro, lazy_av._type);
+    return .{ .node = try gen.refConst(io, lazy_av), .bits = null, .ty = ty };
+}
+
 /// conform checks a compiled Code against an expected type, returning the
 /// Code unchanged when no expected type is given, the Code when its static
 /// type matches, a value crafted into a unit Product[T] or Array[T, 1]
@@ -1886,7 +1920,9 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
     defer gen.alloc.free(li.all);
     const items = li.kept;
     if (items.len > MaxParams) return error.TooManyParameters;
-    const exp = expected orelse return error.CannotInfer;
+    // With no expected type, an array literal takes its natural type: a List
+    // whose element type is the elements' common natural type.
+    const exp = expected orelse return compileNaturalList(io, wo, gen, scope, diags, node, items);
     switch (exp) {
         .array => |arr| {
             if (items.len != arr.len) return error.CannotInfer;
@@ -1935,6 +1971,44 @@ pub fn compileListLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, d
         },
         else => return error.CannotInfer,
     }
+}
+
+/// compileNaturalList lowers an array literal that has no expected type: it
+/// is a List whose element type is the elements' common natural type. Every
+/// element must have a statically-known natural type and all elements must
+/// agree; an empty array has no natural type (its element type can only come
+/// from context).
+fn compileNaturalList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, items: []const ast_mod.Node) anyerror!Code {
+    _ = node;
+    if (items.len == 0) return error.CannotInfer;
+    var codes: [MaxParams]Code = undefined;
+    var fields: [MaxParams]myc.AnyType = undefined;
+    for (items, 0..) |item, i| {
+        const c = try compileAST(io, wo, gen, scope, diags, item, null);
+        const ty = c.ty orelse return error.CannotInfer;
+        fields[i] = try anyTypeFor(io, wo, ty);
+        if (i > 0 and !anyTypesEqual(fields[i], fields[0])) return error.CannotInfer;
+        codes[i] = c;
+    }
+    const elem_at = fields[0];
+    _ = try wo.post(io, 0, &.{}); // Bit's empty descriptor blob
+    var elem_ht = myc.ManagedType.init(io, gen.alloc, gen.ro, elem_at) catch return error.CannotInfer;
+    defer elem_ht.deinit();
+    var bits: ?myc.Builder.Node = null;
+    for (codes[0..items.len]) |c| {
+        const elem_node = try wrapCellAsUnit(io, wo, gen, c.node, elem_ht.x);
+        bits = if (bits) |b| try gen.pb.concat(b, elem_node) else elem_node;
+    }
+    const crafted = try gen.buildListValue(io, wo, bits.?, items.len, elem_at);
+    return .{ .node = crafted, .ty = .{ .list = .{ .elem = elem_at } } };
+}
+
+/// anyTypesEqual reports whether two type descriptors name the same type:
+/// both the Type2 tag and the descriptor blob must match. Unlike typesMatch
+/// (the compiler's coarse static model), this is the exact equality a value's
+/// AnyValue descriptor is checked with.
+fn anyTypesEqual(a: myc.AnyType, b: myc.AnyType) bool {
+    return a.type2 == b.type2 and a.ref.cid == b.ref.cid;
 }
 
 /// concatCellNeedsWrap reports whether a cell whose declared type is `declared`
@@ -2054,12 +2128,38 @@ pub fn compileProductLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope
         const unit: Code = .{ .node = try gen.imm(io, wo, 0, 0), .bits = 0, .ty = .{ .product = &.{} } };
         return conform(io, wo, gen, scope, diags, unit, expected, node);
     }
-    const exp = expected orelse return error.CannotInfer;
+    const exp = expected orelse return compileNaturalProduct(io, wo, gen, scope, diags, node, items);
     const fields = switch (exp) {
         .product => |fs| fs,
         else => return error.CannotInfer,
     };
     return compileProductVals(io, wo, gen, scope, diags, node, fields, items, expected);
+}
+
+/// compileNaturalProduct lowers a tuple literal that has no expected type: a
+/// Product whose fields are the elements' natural types. Every element must
+/// have a statically-known natural type.
+fn compileNaturalProduct(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, items: []const ast_mod.Node) anyerror!Code {
+    _ = node;
+    var field_at: [MaxParams]myc.AnyType = undefined;
+    var codes: [MaxParams]Code = undefined;
+    for (items, 0..) |item, i| {
+        const c = try compileAST(io, wo, gen, scope, diags, item, null);
+        const ty = c.ty orelse return error.CannotInfer;
+        field_at[i] = try anyTypeFor(io, wo, ty);
+        codes[i] = c;
+    }
+    const fields = try dupAnyTypeSlice(gen.alloc, field_at[0..items.len]);
+    var bits: ?myc.Builder.Node = null;
+    for (codes[0..items.len], fields) |c, at| {
+        const ft = try gen.loadDynType(io, wo, at);
+        const field_node = try wrapCellAsUnit(io, wo, gen, c.node, ft);
+        bits = if (bits) |b| try gen.pb.concat(b, field_node) else field_node;
+    }
+    const prod_at = try structAnyType(io, wo, .product, fields);
+    const type_node = try gen.typeNode(io, wo, prod_at);
+    const crafted = try gen.pb.craft(type_node, bits.?);
+    return .{ .node = crafted, .ty = .{ .product = fields } };
 }
 
 /// compileTableLiteral compiles a `{k: v, ...}` literal against its

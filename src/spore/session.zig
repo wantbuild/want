@@ -4,6 +4,7 @@ const wantfs = @import("wantfs");
 const myc = @import("mycelium");
 const zmyc = @import("zigcelium");
 const mvm = @import("mvm");
+const myccanon = @import("myccanon");
 const compiler = @import("compiler/compiler.zig");
 const compilation = @import("compilation.zig");
 const test_runner = @import("test.zig");
@@ -14,6 +15,44 @@ fn stdLibSource() Source {
     var s = Session.StdLib.source();
     s.prefix = "core:";
     return s;
+}
+
+/// isConfigType reports whether T is config-shaped: a Zig struct that
+/// marshals to an annotated Distinct, whose spore body is a set of exports
+/// naming its fields (a WANT, .want, or .wants shape).
+fn isConfigType(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    const ML = zmyc.marshallerOf(T).typeOfMarshal(T);
+    return @hasDecl(ML, "is_distinct");
+}
+
+/// MLFieldType returns the mycelium wire type of T's i-th field, computed
+/// under T's own marshaller, so its exclusions (e.g. do_not_annotate) apply
+/// exactly as they do when T itself is marshalled.
+fn MLFieldType(comptime T: type, comptime i: usize) type {
+    const ML = zmyc.marshallerOf(T).typeOfMarshal(T);
+    return ML.base_elem.fields[i];
+}
+
+/// evalMain loads a module's entry value and returns it as T. A Lazy entry is
+/// forced on the mvm; a constant entry is unwrapped directly. A module with
+/// no entry records the script diagnostic and fails.
+fn evalMain(comptime T: type, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, diags: *Diagnostics, mod: Module) !T {
+    const av = mod.main(io, scratch, ro) catch |e| switch (e) {
+        error.NoMain => {
+            try diags.append("script must end with an expression", 0, 0);
+            return error.CompileFailed;
+        },
+        else => return e,
+    };
+    const M = comptime zmyc.marshallerOf(T);
+    const MT = M.typeOfMarshal(T);
+    if (av._type.type2.code == .LAZY) {
+        const lazy = try M.unwrapAnyValue(myc.Lazy(MT), io, scratch, ro, av);
+        const value = try mvm.doEval(MT, io, scratch, ro, wo, lazy);
+        return try M.unmarshal(T, result_alloc, io, ro, value);
+    }
+    return try M.unwrapAnyValue(T, io, result_alloc, ro, av);
 }
 
 const File = compiler.File;
@@ -446,15 +485,15 @@ pub const Session = struct {
     // session's store. When the compilation fails (diagnostics are produced),
     // `diags` is populated with the error details and error.CompileFailed is
     // returned. A `path` that resolves to a source file (rather than a
-    // directory/package) is compiled in script mode: its last top-level
-    // expression is the entry.
+    // directory/package) is compiled as a one-file package: its single
+    // unassigned top-level expression is the entry under the empty name.
     pub fn build(self: *Self, io: std.Io, path: []const u8, diags: *Diagnostics) !Module {
         var ctx = BuildCtx.init(self, io, self.ro(), self.wo(), diags);
         defer ctx.deinit();
         try ctx.setup();
         try self.checkRootCycles(&ctx, path, false);
         if (try self.pathIsFile(io, ctx.galloc, path)) {
-            return self.buildScript(&ctx, path, null);
+            return self.buildFile(&ctx, path, null);
         }
         return self.buildPath(&ctx, path, false, null);
     }
@@ -470,13 +509,14 @@ pub const Session = struct {
         return self.buildPath(&ctx, path, true, null);
     }
 
-    // evalScript compiles `script` as a single-file script and evaluates its
-    // last top-level expression, returning the result unmarshalled into the Zig
-    // type `T`. `T`'s marshaled mycelium type is passed to the compiler as the
-    // expected result type, so context-typed literals (lists, tables, structs)
-    // infer correctly. Imports are resolved from the Session's sources and the
-    // standard library; the script and its dependencies are compiled and run in
-    // the session's store, and the mycelium result lives there too.
+    // evalScript compiles `script` as a one-file module and evaluates its
+    // entry, returning the result unmarshalled into the Zig type `T`. The
+    // compiler is given the result type as an expected type, so
+    // context-typed literals (lists, structs) coerce correctly; a
+    // config-shaped T is assembled from its exported fields. Imports are
+    // resolved from the Session's sources and the standard library; the
+    // script and its dependencies are compiled and run in the session's
+    // store, and the mycelium result lives there too.
     pub fn evalScript(self: *Self, comptime T: type, io: std.Io, alloc: std.mem.Allocator, script: []const u8) !T {
         // One allocator serves both scratch and result for one-shot evals.
         return self.evalScriptD(T, null, io, alloc, alloc, script);
@@ -515,7 +555,7 @@ pub const Session = struct {
         const files = [_]File{file};
 
         // Build every imported package into the session store first, then
-        // compile the script against the expected result type.
+        // compile the script against the expected types.
         const imports = try self.compilation.scanImports(io, ctx.galloc, files[0..]);
         defer freeImportSlice(ctx.galloc, imports);
         {
@@ -526,18 +566,48 @@ pub const Session = struct {
         const table = try self.buildImportTable(&ctx, current, "", imports, false, null);
         defer ctx.alloc.free(table);
 
-        const m: zmyc.Marshaller = comptime zmyc.marshallerOf(T);
-        const MT = m.typeOfMarshal(T);
-        const expected_at = try zmyc.deriveAnyType(MT, io, store_wo);
-        const av = try self.compilation.compileScript(io, ctx.galloc, store_ro, store_wo, file, expected_at, .{ .entries = table }, self.prelude, diags);
+        // The expected-type map: the result type under the empty name always,
+        // plus every field of a config-shaped T (an annotated Distinct
+        // Struct), so a body of exports is compiled against its field types.
+        const M = comptime zmyc.marshallerOf(T);
+        const MT = M.typeOfMarshal(T);
+        const n_extra = comptime if (isConfigType(T)) @typeInfo(T).@"struct".field_names.len else 0;
+        var entries: [n_extra + 1]compilation.Expected.Entry = undefined;
+        entries[0] = .{ .name = "", .ty = try zmyc.deriveAnyType(MT, io, store_wo) };
+        var n: usize = 1;
+        if (comptime isConfigType(T)) {
+            inline for (@typeInfo(T).@"struct".field_names, 0..) |name, i| {
+                const FW = MLFieldType(T, i);
+                entries[n] = .{ .name = name, .ty = try zmyc.deriveAnyType(FW, io, store_wo) };
+                n += 1;
+            }
+        }
 
-        // Unwrap the Lazy[MT], run it on the mvm (which posts the result into
-        // the session store), then unmarshal it back into a Zig T. The VM and
-        // the copies are scratch; only the unmarshalled result is allocated
-        // from `result_alloc`.
-        const lazy = try m.unwrapAnyValue(myc.Lazy(MT), io, scratch, store_ro, av);
-        const value = try mvm.doEval(MT, io, scratch, store_ro, store_wo, lazy);
-        return try m.unmarshal(T, result_alloc, io, store_ro, value);
+        const mod = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, .{ .entries = entries[0..n] }, self.prelude, diags);
+        if (diags.count() > 0) return error.CompileFailed;
+
+        if (comptime isConfigType(T)) {
+            // A config runs its main when it has one; otherwise its exports
+            // are its fields.
+            if (try mod.hasMain(io, scratch, store_ro)) {
+                return try evalMain(T, io, scratch, result_alloc, store_ro, store_wo, diags, mod);
+            }
+            var result: T = undefined;
+            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, 0..) |name, ftype, i| {
+                const FW = MLFieldType(T, i);
+                const av = (try myccanon.nsGet(io, scratch, store_ro, mod.ns, name)) orelse {
+                    const msg = try std.fmt.allocPrint(scratch, "missing module export '{s}'", .{name});
+                    defer scratch.free(msg);
+                    try diags.append(msg, 0, 0);
+                    return error.CompileFailed;
+                };
+                const wire = try myc.load(FW, io, store_ro, .{ .cid = av.ref.cid });
+                @field(result, name) = try M.unmarshal(ftype, result_alloc, io, store_ro, wire);
+            }
+            return result;
+        }
+
+        return try evalMain(T, io, scratch, result_alloc, store_ro, store_wo, diags, mod);
     }
 
     // sourceFor returns the source that owns `path`: a "name:path" import
@@ -579,18 +649,18 @@ pub const Session = struct {
         return src.isFile(io, alloc, path) catch return false;
     }
 
-    // buildScript compiles the file at `path` in script mode and returns a
-    // Module whose `""` entry is the compiled value of the script's last
-    // top-level expression. Imports are resolved from the Session's sources and
+    // buildFile compiles the single file at `path` as a one-file package and
+    // returns its Module. Imports are resolved from the Session's sources and
     // the standard library; the imported packages are built into the same store
-    // first, exactly like build. A trailing lambda therefore becomes the
-    // module's main Proc, ready for spore.run.
-    fn buildScript(self: *Self, ctx: *BuildCtx, path: []const u8, chain: ?*const Chain) !Module {
+    // first, exactly like build. The file's single unassigned top-level
+    // expression is the module's entry under the empty name: a trailing lambda
+    // becomes a Proc ready for spore.run, and an SExpr becomes a Lazy.
+    fn buildFile(self: *Self, ctx: *BuildCtx, path: []const u8, chain: ?*const Chain) !Module {
         const current = self.sourceFor(path);
         const files = try self.loadRawFileSlice(ctx, path);
         defer freeFileSlice(ctx.galloc, files);
         if (files.len != 1) return error.ImportNotFound;
-        return self.compileFiles(ctx, current, path, files, false, .script, chain);
+        return self.compileFiles(ctx, current, path, files, false, chain);
     }
 
     // loadFileSlice resolves `path` to its source files via the source that
@@ -673,12 +743,13 @@ pub const Session = struct {
         const current = self.sourceFor(path);
         const file_slice = try self.loadFileSlice(ctx, path, include_tests);
         defer freeFileSlice(ctx.galloc, file_slice);
-        return self.compileFiles(ctx, current, path, file_slice, include_tests, .module, chain);
+        return self.compileFiles(ctx, current, path, file_slice, include_tests, chain);
     }
 
     // compileFiles scans `files` for imports, builds every import concurrently
     // (recursing through buildPath), and then compiles the package with the
-    // resulting import table.
+    // resulting import table. A compilation that produced diagnostics fails
+    // the build (the module is partial and must not be used).
     fn compileFiles(
         self: *Self,
         ctx: *BuildCtx,
@@ -686,7 +757,6 @@ pub const Session = struct {
         path: []const u8,
         files: FileSlice,
         include_tests: bool,
-        mode: Compilation.Mode,
         chain: ?*const Chain,
     ) anyerror!Module {
         const imports = try self.compilation.scanImports(ctx.io, ctx.galloc, files);
@@ -697,18 +767,14 @@ pub const Session = struct {
 
         var local = Diagnostics.init(std.heap.ArenaAllocator.init(ctx.galloc));
         defer local.deinit();
-        const mod = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, mode, &local) catch |err| {
+        const mod = self.compilation.compile(ctx.io, ctx.galloc, ctx.ro, ctx.wo, files, .{ .entries = table }, .{}, &.{}, &local) catch |err| {
             self.mergeDiags(ctx, &local);
             return err;
         };
-        // A package build fails on compile diagnostics; a single-file script
-        // build historically returned the (possibly partial) module with its
-        // diagnostics recorded, so preserve that contract.
-        if (mode == .module and local.count() > 0) {
+        if (local.count() > 0) {
             self.mergeDiags(ctx, &local);
             return error.CompileFailed;
         }
-        if (local.count() > 0) self.mergeDiags(ctx, &local);
         return mod;
     }
 

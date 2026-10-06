@@ -316,7 +316,7 @@ fn buildExpectCleanTest(session: *spore.Session, path: []const u8) !spore.Module
     return mod;
 }
 
-test "session evalScript evaluates the last expression" {
+test "session evalScript evaluates the module entry" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const allocator = arena.allocator();
@@ -433,8 +433,8 @@ test "session build compiles a file path as a script" {
     var store = stores.Mem.init(allocator);
     defer store.deinit();
 
-    // The source root holds a single .sp file; building it by name selects
-    // script mode, so its last expression becomes the module's `""` entry.
+    // The source root holds a single .sp file; building it by name compiles a
+    // one-file module, whose unassigned expression becomes the `""` entry.
     var w = wantfs.Writer.init(allocator, store.wo());
     defer w.deinit();
     try w.putFile(io, "app.sp", 0o100644, "bits = (#import \"core:bits\")\n\\() bits.B8 {9}\n");

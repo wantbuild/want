@@ -1,9 +1,8 @@
 //! JobCompilation is the spore Compilation service backed by a sys.Ctx.
-//! Each compile is a `spore.compile` / `spore.compile_script` child job, so
-//! compilation is cached, single-flighted, observable, and resource-limited
-//! like any other job. It lives outside the spore module (which must not
-//! depend on the want job system); the Session only sees the erased
-//! spore.Compilation vtable.
+//! Each compile is a `spore.compile` child job, so compilation is cached,
+//! single-flighted, observable, and resource-limited like any other job. It
+//! lives outside the spore module (which must not depend on the want job
+//! system); the Session only sees the erased spore.Compilation vtable.
 //!
 //! The Session owns the build graph and passes each package's already-loaded
 //! files and already-compiled imports in the task. The job does not recurse.
@@ -38,7 +37,6 @@ pub const JobCompilation = struct {
     const vtable = spore.Compilation.VTable{
         .scanImports = scanImportsImpl,
         .compile = compileImpl,
-        .compileScript = compileScriptImpl,
         .deinit = deinitImpl,
     };
 
@@ -66,7 +64,8 @@ pub const JobCompilation = struct {
         wo: stores.WO,
         files: spore.FileSlice,
         imports: spore.Compilation.ImportTable,
-        mode: spore.Compilation.Mode,
+        expected: spore.Expected,
+        bindings: []const spore.Binding,
         diags: *spore.Diagnostics,
     ) anyerror!spore.Module {
         const self: *JobCompilation = @ptrCast(@alignCast(data));
@@ -77,59 +76,27 @@ pub const JobCompilation = struct {
         for (files, 0..) |f, i| task_files[i] = .{ .name = f.name, .contents = f.contents };
         const task_imports = try toCompileImports(io, alloc, ro, jc.store.wo(), imports);
         defer alloc.free(task_imports);
+        // The expected descriptors and bindings travel with the task, so its
+        // cache key covers them: each descriptor/value is synced into the job
+        // store and referenced by content.
+        const task_expected = try alloc.alloc(exec_spore.CompileExpected, expected.entries.len);
+        defer alloc.free(task_expected);
+        for (expected.entries, 0..) |e, i| {
+            try e.ty.sync(io, alloc, ro, jc.store.wo());
+            task_expected[i] = .{ .name = e.name, .ty = e.ty };
+        }
+        const task_bindings = try toCompileBindings(io, alloc, ro, jc.store.wo(), bindings);
+        defer alloc.free(task_bindings);
 
         const ct = exec_spore.CompileTask{
             .files = task_files,
             .imports = task_imports,
-            .script = if (mode == .script) 1 else 0,
+            .expected = task_expected,
+            .bindings = task_bindings,
         };
         const av = try runCompileRaw(jc, io, alloc, exec_spore.OP_COMPILE, exec_spore.CompileTask, ct, diags);
         try exec_root.task_marshaller.sync(myc.AnyValue, io, alloc, jc.store.ro(), wo, av);
         return exec_root.task_marshaller.unwrapAnyValue(spore.Module, io, alloc, ro, av);
-    }
-
-    fn compileScriptImpl(
-        data: *anyopaque,
-        io: std.Io,
-        alloc: std.mem.Allocator,
-        ro: stores.RO,
-        wo: stores.WO,
-        file: spore.File,
-        expected: myc.AnyType,
-        imports: spore.Compilation.ImportTable,
-        bindings: []const spore.Binding,
-        diags: *spore.Diagnostics,
-    ) anyerror!myc.AnyValue {
-        const self: *JobCompilation = @ptrCast(@alignCast(data));
-        const jc = &self.jc;
-
-        // The expected descriptor is read by the job from its input store.
-        try expected.sync(io, alloc, ro, jc.store.wo());
-        const task_imports = try toCompileImports(io, alloc, ro, jc.store.wo(), imports);
-        defer alloc.free(task_imports);
-        // The bindings travel with the task, so its cache key covers them:
-        // each value (e.g. the stdlib FS a prelude binds) is synced into the
-        // job store and referenced by content.
-        const task_bindings = try toCompileBindings(io, alloc, ro, jc.store.wo(), bindings);
-        defer alloc.free(task_bindings);
-        const ct = exec_spore.CompileScriptTask{
-            .script = file.contents,
-            .expected = expected,
-            .imports = task_imports,
-            .bindings = task_bindings,
-        };
-        const av = try runCompileRaw(jc, io, alloc, exec_spore.OP_COMPILE_SCRIPT, exec_spore.CompileScriptTask, ct, diags);
-        // Reconstruct the compiled Lazy in the caller's store. The job
-        // compiled against `expected`, so deriving the same Lazy descriptor
-        // here and re-posting the program blob (keyed by the descriptor's cid,
-        // the Lazy storeKey) yields the same value in `wo`. The program's
-        // code/data blobs are synced first.
-        const prog = try myc.load(myc.AnyProg, io, jc.store.ro(), av.ref.cast(myc.AnyProg));
-        try prog.sync(io, alloc, jc.store.ro(), wo);
-        const at = try (myc.DynType{ .lazy = .{ .out = expected } }).toAnyType(io, wo);
-        var p = prog;
-        const cid = try wo.post(io, at.ref.cid, std.mem.asBytes(&p));
-        return .{ .ref = .{ .cid = cid }, ._type = at };
     }
 
     // runCompileRaw marshals `task_input` into the job store, spawns `op` as a
@@ -266,7 +233,8 @@ test "JobCompilation compiles a module and a script through jobs" {
     // module, so the module has a populated namespace.
     try std.testing.expect(mod.ns.len > 0);
 
-    // evalScript routes through compile_script with an expected result type.
+    // evalScript compiles the single-file package through spore.compile with
+    // an expected-type map and evaluates its entry.
     const v = try session.evalScript(u8, io, alloc, ".f = \\() B8 {7}\n(f)\n");
     try std.testing.expectEqual(@as(u8, 7), v);
 }

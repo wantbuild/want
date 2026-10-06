@@ -102,36 +102,6 @@ fn importChildren(tree: astx.Tree, value: ast_mod.Node) ?[]const ast_mod.Node {
     return children;
 }
 
-/// scriptResultNode returns the Node of a script's result: the last top-level
-/// single expression. Scanning from the end, assignments and directives are
-/// skipped, but trailing comments and whitespace are disallowed. A script with
-/// no result records a diagnostic and returns error.CompileFailed.
-fn scriptResultNode(tree: astx.Tree, root: ast_mod.Node, diags: *Diagnostics) !ast_mod.Node {
-    const elems = try collectElements(std.heap.page_allocator, tree, root);
-    defer std.heap.page_allocator.free(elems);
-    var i: usize = elems.len;
-    while (i > 0) {
-        i -= 1;
-        switch (elems[i]) {
-            .bind => continue,
-            .loose => |node| {
-                switch (tree.asUnion(node)) {
-                    .Newline, .Comment => {
-                        const s = tree.diagSpan(node);
-                        try diags.append("script must end with an expression", s[0], s[1]);
-                        return error.CompileFailed;
-                    },
-                    else => {},
-                }
-                if (isDirective(tree, node)) continue;
-                return node;
-            },
-        }
-    }
-    try diags.append("script must end with an expression", 0, 0);
-    return error.CompileFailed;
-}
-
 /// collectElements copies a Spore's decoded elements into an owned slice, so
 /// callers can index them freely while macro expansion appends to the
 /// Builder (which may reallocate the node array).
@@ -154,6 +124,27 @@ pub const Binding = struct {
     value: myc.AnyValue,
 };
 
+/// Expected maps an exported symbol name to the type its value must have.
+/// The empty name constrains the module's single unassigned expression. A
+/// name absent from the map is unconstrained; constrained symbols must be
+/// exported (or be the main), and a value that does not conform is a compile
+/// error.
+pub const Expected = struct {
+    entries: []const Entry = &.{},
+
+    pub const Entry = struct {
+        name: []const u8,
+        ty: myc.AnyType,
+    };
+
+    pub fn get(self: Expected, name: []const u8) ?myc.AnyType {
+        for (self.entries) |e| {
+            if (std.mem.eql(u8, e.name, name)) return e.ty;
+        }
+        return null;
+    }
+};
+
 pub const Compiler = struct {
     const Self = @This();
     allocator: std.mem.Allocator,
@@ -163,10 +154,14 @@ pub const Compiler = struct {
     /// The map (and its backing storage) is owned by the caller and must
     /// outlive the Compiler.
     imports: ImportMap,
-    /// bindings are compile-time names seeded into every script scope before
+    /// bindings are compile-time names seeded into every file scope before
     /// its passes run. They are borrowed from the caller, which owns them for
-    /// the compile's duration; module compiles ignore them.
+    /// the compile's duration.
     bindings: []const Binding = &.{},
+    /// expected constrains exported symbols (and the main, under the empty
+    /// name) to the given types. Borrowed from the caller for the compile's
+    /// duration.
+    expected: Expected = .{},
     /// ro is the current compilation's read side of the store; Gen uses it
     /// to size craft exemplars. Set at the start of compile/compileSnippet.
     ro: stores.RO = undefined,
@@ -208,31 +203,13 @@ pub const Compiler = struct {
     // whose NS maps each symbol to its value. Module data is written to `wo`
     // and temporary state uses the Compiler's allocator. Errors are collected
     // into `diags`; a failed definition or directive is recorded and the rest
-    // of the module still compiles.
-    pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
-        return self.compileMode(.module, io, wo, ro, package, diags);
-    }
-
-    // compileScriptModule compiles a single script (given as raw bytes) into a
-    // Module whose `""` entry is the compiled value of the script's last
-    // top-level expression. Unlike compileScript (which evaluates the last
-    // expression into a Lazy), the expression is compiled as a value: a
-    // trailing lambda therefore becomes the module's main Proc, which spore.run
-    // executes with the build-context namespace.
-    pub fn compileScriptModule(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, script: []const u8, diags: *Diagnostics) !Module {
-        const pkg = [_]File{.{ .name = "", .contents = script }};
-        return self.compileMode(.script, io, wo, ro, pkg[0..], diags);
-    }
-
-    // Mode selects how a package's entrypoint is chosen: a module takes its
-    // single unassigned top-level expression, while a script takes its last
-    // one. In both modes directives (tests), import bindings, and assignments
-    // are processed normally and non-directive expressions are skipped by the
-    // passes.
-    const Mode = enum { module, script };
-
-    fn compileMode(self: *Self, mode: Mode, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, diags: *Diagnostics) !Module {
+    // of the module still compiles. `expected` constrains exported symbols
+    // (and, under the empty name, the module's single unassigned expression).
+    // A one-file package is a script: its entrypoint is that file's single
+    // unassigned expression.
+    pub fn compile(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, package: FileSlice, expected: Expected, diags: *Diagnostics) !Module {
         self.ro = ro;
+        self.expected = expected;
         // The package files must be sorted by name and each name must be a single
         // path element (no slashes), so the source Segment stays flat.
         for (package, 0..) |file, i| {
@@ -317,8 +294,10 @@ pub const Compiler = struct {
             try ctx._asts.append(self.allocator, root);
 
             // Each file has its own scope holding the aliases dumped into it
-            // by its import bindings (e.g. `bits.B8` -> bits module's B8).
-            const scope = FileScope.init(self.allocator);
+            // by its import bindings (e.g. `bits.B8` -> bits module's B8) and
+            // the caller's bindings (e.g. the WANT preamble's Ctx/FS/LATEST).
+            var scope = FileScope.init(self.allocator);
+            for (self.bindings) |b| try scope.put(b.name, b.value);
             try file_scopes.append(self.allocator, scope);
         }
 
@@ -342,7 +321,7 @@ pub const Compiler = struct {
         // and macros are already order-independent from pass 1. Then the
         // non-def statements — test directives and discarded expressions —
         // run against the fully lowered values.
-        try self.lowerDefs(io, wo, ro, &zctx, diags, file_scopes.items, ctx._asts.items[1..], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, false);
+        try self.lowerDefs(io, wo, ro, &zctx, diags, file_scopes.items, ctx._asts.items[1..], &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order);
         for (ctx._asts.items[1..], 0..) |root, i| {
             try self.applyNonDefPass(io, wo, &zctx, diags, &file_scopes.items[i], &ast_index, &values_index, &builtins, &macro_index, &test_names, root);
         }
@@ -354,13 +333,11 @@ pub const Compiler = struct {
         try self.checkTopLevelLocals(diags, &ast_index, &exported, &def_order, ctx._asts.items[1..]);
 
         // The entrypoint is stored in the namespace under the empty key "",
-        // from where Module.main loads it. A script's entrypoint is the
-        // compiled value of its last top-level expression; a module's is its
-        // single unassigned expression.
-        const main_av = switch (mode) {
-            .module => try self.resolveModuleMain(&zctx, io, wo, diags, &values_index, &builtins, &macro_index, ctx._asts.items[1..], file_scopes.items, &ast_index),
-            .script => try self.resolveScriptMain(&zctx, io, wo, diags, &values_index, &builtins, &macro_index, &file_scopes.items[0], &ast_index, ctx._asts.items[1]),
-        };
+        // from where Module.main loads it. It is the package's single
+        // unassigned top-level expression: a constant becomes its own value,
+        // and an SExpr becomes a Lazy (so the consumer decides when to run
+        // it).
+        const main_av = try self.resolveMain(&zctx, io, wo, diags, &values_index, &builtins, &macro_index, ctx._asts.items[1..], file_scopes.items, &ast_index);
 
         // files records the compiled package's source files in the module,
         // marshalled into the store so the Module stays non-owning. The
@@ -408,10 +385,6 @@ pub const Compiler = struct {
     /// ties, so a package with no value dependencies keeps its order. On a
     /// dependency cycle the remaining defs are lowered in declaration order
     /// (their forward references then fail as undefined, as before).
-    ///
-    /// `scratch_exports` routes a script export's diagnostics to a scratch
-    /// sink: the export's value also compiles as a runtime statement, which
-    /// reports any real failure once (see compileScriptAt).
     fn lowerDefs(
         self: *Self,
         io: std.Io,
@@ -427,7 +400,6 @@ pub const Compiler = struct {
         macro_index: *MacroIndex,
         exported: *std.StringHashMapUnmanaged(void),
         def_order: *std.ArrayList(DefName),
-        scratch_exports: bool,
     ) !void {
         const alloc = self.allocator;
         const tree = self.treeView();
@@ -501,21 +473,20 @@ pub const Compiler = struct {
                     if (emitted[i]) continue;
                     emitted[i] = true;
                     remaining -= 1;
-                    try self.lowerOneDef(io, wo, ro, zctx, diags, &file_scopes[entries.items[i].file], ast_index, values_index, builtins, macro_index, exported, def_order, entries.items[i].bind, scratch_exports);
+                    try self.lowerOneDef(io, wo, ro, zctx, diags, &file_scopes[entries.items[i].file], ast_index, values_index, builtins, macro_index, exported, def_order, entries.items[i].bind);
                 }
                 break;
             }
             const k = pick.?;
             emitted[k] = true;
             remaining -= 1;
-            try self.lowerOneDef(io, wo, ro, zctx, diags, &file_scopes[entries.items[k].file], ast_index, values_index, builtins, macro_index, exported, def_order, entries.items[k].bind, scratch_exports);
+            try self.lowerOneDef(io, wo, ro, zctx, diags, &file_scopes[entries.items[k].file], ast_index, values_index, builtins, macro_index, exported, def_order, entries.items[k].bind);
             for (rev.items[k].items) |dependent| indeg[dependent] -= 1;
         }
     }
 
     /// lowerOneDef lowers one top-level definition with its own file's scope,
-    /// recording a failure at the bind's source range. A script export reports
-    /// into a scratch sink (see lowerDefs).
+    /// recording a failure at the bind's source range.
     fn lowerOneDef(
         self: *Self,
         io: std.Io,
@@ -531,16 +502,13 @@ pub const Compiler = struct {
         exported: *std.StringHashMapUnmanaged(void),
         def_order: *std.ArrayList(DefName),
         b: ast_mod.Bind,
-        scratch_exports: bool,
     ) !void {
-        if (scratch_exports and self.treeView().labelKind(b.label) == .@"export") {
-            var scratch = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
-            defer scratch.deinit();
-            self.applyAssign(io, wo, ro, zctx, &scratch, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch {};
-            return;
-        }
         const spans = self.treeView().diagBindSpan(b.label, b.value);
+        const before = diags.count();
         self.applyAssign(io, wo, ro, zctx, diags, scope, ast_index, values_index, builtins, macro_index, exported, def_order, .compile, b) catch |e| {
+            // The failed value may already have recorded a diagnostic at the
+            // failing node; only record the generic error when it did not.
+            if (diags.count() > before) return;
             try errors.recordErr(diags, e, spans[0], spans[1]);
         };
     }
@@ -725,149 +693,7 @@ pub const Compiler = struct {
 
     pub fn compileSnippet(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, source: []const u8, diags: *Diagnostics) !Module {
         const pkg = [_]File{.{ .name = "", .contents = source }};
-        return self.compile(io, wo, ro, pkg[0..], diags);
-    }
-
-    /// compileScript compiles a single file as a script. Unlike compile, it
-    /// does not build a Module: the file's whole Spore compiles into a
-    /// zero-input program and is returned as a `myc.Lazy(MT)` value, where
-    /// `MT` is the mycelium (marshaled) type of `T`. `MT` is also the
-    /// expected type the body is compiled against, so context-typed literals
-    /// infer their type. A body's value is its last single expression, as
-    /// before; a body of assignments only is a value when `MT` is a Distinct
-    /// Struct or TaggedUnion — the body's exports name its fields/cases (a
-    /// `.want` file's `.input`/`.do` naming a Target's fields). Import
-    /// bindings and type defs lower compile-time (they have no runtime
-    /// statement); Newline and Comment nodes are layout. Diagnostics are
-    /// recorded in `diags`; a failed script returns error.CompileFailed.
-    pub fn compileScript(self: *Self, comptime T: type, io: std.Io, wo: stores.WO, ro: stores.RO, file: File, diags: *Diagnostics) !myc.AnyValue {
-        const expected_at = try zmyc.deriveAnyType(codegen.scriptMarshaledType(T), io, wo);
-        return self.compileScriptAt(io, wo, ro, file, expected_at, diags);
-    }
-
-    /// compileScriptAt is compileScript with the expected result type given as
-    /// an already-posted `myc.AnyType` descriptor rather than a comptime Zig
-    /// type. It is the type-erased entry point a Compilation service calls;
-    /// the caller derives `expected_at` from the `T` it will unmarshal.
-    pub fn compileScriptAt(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, file: File, expected_at: myc.AnyType, diags: *Diagnostics) !myc.AnyValue {
-        self.ro = ro;
-        if (std.mem.indexOfScalar(u8, file.name, '/') != null) {
-            return error.NestedFileName;
-        }
-
-        var ast_index: AstIndex = .{};
-        defer ast_index.deinit(self.allocator);
-        var values_index: ValueIndex = .{};
-        defer values_index.deinit(self.allocator);
-        var builtins: ValueIndex = .{};
-        defer builtins.deinit(self.allocator);
-        var ctx: CompileCtx = .{};
-        defer ctx.deinit(self.allocator);
-        var test_names: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (test_names.items) |name| self.allocator.free(name);
-            test_names.deinit(self.allocator);
-        }
-        // Script exports have no namespace to land in; the label kinds are
-        // still validated and the unused-local check still applies.
-        var exported: std.StringHashMapUnmanaged(void) = .empty;
-        defer exported.deinit(self.allocator);
-        var def_order: std.ArrayList(DefName) = .empty;
-        defer def_order.deinit(self.allocator);
-
-        var preamble_diags = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
-        defer preamble_diags.deinit();
-        const preamble_root = try self.parseInto(self.preamble, &preamble_diags);
-        try ctx._asts.append(self.allocator, preamble_root);
-
-        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_root);
-        defer macro_index.deinit();
-
-        var zctx = zmyc.Ctx.init(self.allocator, wo);
-        defer zctx.deinit();
-
-        const root = try self.parseInto(file.contents, diags);
-        try ctx._asts.append(self.allocator, root);
-
-        // Every parsed LUT is validated before lowering, so duplicate keys
-        // are diagnosed even in unused defs and nested case lists.
-        for (ctx._asts.items) |r| {
-            try checkLUTDuplicates(diags, self.treeView(), r);
-        }
-
-        var scope = FileScope.init(self.allocator);
-        defer scope.deinit();
-        // The caller's bindings are visible to the whole script, exactly like
-        // symbols dumped from an imported module.
-        for (self.bindings) |b| try scope.put(b.name, b.value);
-
-        // Directive-only collect and compile passes: defs and import bindings
-        // are lowered into the values index and file scope, exactly like a
-        // module, but ordinary expressions are skipped. A top-level assignment
-        // is a def.
-        try self.applyPass(io, wo, ro, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, &test_names, .collect, root);
-        // Lower defs in dependency order, then the remaining statements. A
-        // script export's compile-time lowering reports into a scratch sink:
-        // its value also compiles below as a runtime statement, which reports
-        // the real failure once.
-        const roots = [_]ast_mod.Node{root};
-        try self.lowerDefs(io, wo, ro, &zctx, diags, (&scope)[0..1], &roots, &ast_index, &values_index, &builtins, &macro_index, &exported, &def_order, true);
-        try self.applyNonDefPass(io, wo, &zctx, diags, &scope, &ast_index, &values_index, &builtins, &macro_index, &test_names, root);
-
-        // A script's locals must each be read at least once; its final
-        // expression is the result and counts as their use.
-        try self.checkTopLevelLocals(diags, &ast_index, &exported, &def_order, ctx._asts.items[1..]);
-
-        // The script compiles as a Spore: its statements evaluate in order and
-        // its value is the last single expression. The passes above lowered
-        // the compile-time statements into the scope and indexes, so the
-        // runtime program carries the remaining statements: value assignments
-        // (including a body's exports — against a Distinct Struct/TaggedUnion
-        // expected type they name the value's fields/cases, as a `.want`
-        // file's `.input`/`.do`) and single expressions. Import bindings and
-        // type defs are compile-time only (an import is a scope dump; a type
-        // constructor expression has no runtime lowering), and Newline/Comment
-        // nodes are layout.
-        const elems = try collectElements(self.allocator, self.treeView(), root);
-        defer self.allocator.free(elems);
-        var prog: std.ArrayList(ast_mod.Node) = .empty;
-        defer prog.deinit(self.allocator);
-        for (elems) |elem| switch (elem) {
-            .bind => |b| {
-                if (importChildren(self.treeView(), b.value) != null) continue;
-                if (isTypeDef(io, wo, ro, &scope, &ast_index, self.treeView(), b.value)) continue;
-                try astx.appendBind(&prog, self.allocator, b.label, b.value);
-            },
-            .loose => |node| switch (self.treeView().asUnion(node)) {
-                .Newline, .Comment => continue,
-                else => try prog.append(self.allocator, node),
-            },
-        };
-        const prog_root = try astx.finishList(&self.builder, .Spore, prog.items);
-        const root_spans = self.treeView().diagSpan(root);
-
-        const lazy_av = codegen.compileScriptProgramAt(ro, &zctx, io, wo, self.allocator, diags, &self.builder, prog_root, root_spans[0], root_spans[1], &values_index, &builtins, &scope, &macro_index, &ast_index, expected_at, &self.analyzer, false) catch |e| {
-            // A body whose statements all failed to compile (or which holds
-            // neither exports usable as a struct value nor a final
-            // expression) is the old "no trailing expression" failure.
-            if (e == error.EmptyBody and diags.count() == 0) {
-                try diags.append("script must end with an expression", root_spans[0], root_spans[1]);
-                return error.CompileFailed;
-            }
-            if (diags.count() > 0) return error.CompileFailed;
-            return e;
-        };
-        if (diags.count() > 0) return error.CompileFailed;
-        return lazy_av;
-    }
-
-    /// isTypeDef reports whether `value` is a type expression: a def whose
-    /// value resolves as a mycelium type is compile-time only. Its AnyType
-    /// value was lowered into the values index by the compile pass, and a
-    /// type constructor has no runtime lowering, so the runtime program must
-    /// not carry the statement.
-    fn isTypeDef(io: std.Io, wo: stores.WO, ro: stores.RO, scope: *const FileScope, ast_index: *const AstIndex, tree: astx.Tree, value: ast_mod.Node) bool {
-        return if (resolveType(std.heap.page_allocator, io, wo, ro, scope, ast_index, tree, value)) |_| true else |_| false;
+        return self.compile(io, wo, ro, pkg[0..], .{}, diags);
     }
 
     /// DefName is one top-level definition's name and source range, recorded in
@@ -971,6 +797,7 @@ pub const Compiler = struct {
         };
         if (is_macro) return;
 
+        const expected_at = self.expected.get(name);
         const any_val = if (resolveType(std.heap.page_allocator, io, wo, self.ro, scope, ast_index, tree, value)) |ty| blk: {
             // A type alias: export the symbol as a value whose dynamic type is an
             // AnyType wrapping the resolved descriptor, so a package that imports
@@ -979,7 +806,7 @@ pub const Compiler = struct {
             // only the posted descriptor kept inside the value survives.
             const at = try anyTypeFor(io, wo, ty);
             break :blk try zmyc.makeAnyValueCtx(zctx, myc.AnyType, io, at);
-        } else |_| try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, value, ast_index);
+        } else |_| try self.compileValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, value, ast_index, expected_at);
         try values_index.put(alloc, name, any_val);
     }
 
@@ -1022,33 +849,60 @@ pub const Compiler = struct {
         return zmyc.unwrapAnyValue([]const u8, io, self.allocator, self.ro, value) catch null;
     }
 
-    /// compileEntryExpr compiles a module's or script's entry expression as a
-    /// value and returns it. A lambda becomes a Proc; any other value is stored
-    /// as-is (spore.run rejects a non-Proc entrypoint at run time). A malformed
-    /// expression is recorded in `diags` and reported as error.CompileFailed.
-    fn compileEntryExpr(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, expr: ast_mod.Node, ast_index: *const AstIndex) anyerror!myc.AnyValue {
-        const spans = self.treeView().diagSpan(expr);
-        return self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index) catch |e| {
-            if (diags.count() > 0) return error.CompileFailed;
-            try errors.recordErr(diags, e, spans[0], spans[1]);
-            return error.CompileFailed;
-        };
+    /// evalLazyAny evaluates a compiled Lazy[AnyValue] program and returns the
+    /// value it produced: an AnyValue carrying the result's own descriptor.
+    fn evalLazyAny(self: *Self, io: std.Io, wo: stores.WO, lazy_av: myc.AnyValue) anyerror!myc.AnyValue {
+        const prog = try myc.load(myc.AnyProg, io, self.ro, lazy_av.ref.cast(myc.AnyProg));
+        const lazy = myc.Lazy(myc.AnyValue){ .prog = prog };
+        return codegen.vm.doEval(myc.AnyValue, io, self.allocator, self.ro, wo, lazy);
     }
 
-    /// resolveScriptMain compiles a script's last top-level expression as its
-    /// entry value.
-    fn resolveScriptMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, ast_index: *const AstIndex, root: ast_mod.Node) anyerror!?myc.AnyValue {
-        const expr = try scriptResultNode(self.treeView(), root, diags);
-        return try self.compileEntryExpr(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index);
+    /// compileValue compiles one value node and returns it as a concrete
+    /// AnyValue. With an expected type the value is compiled against it
+    /// (coercion is allowed) and the returned AnyValue carries exactly that
+    /// descriptor; without one the value takes its natural (inferred) type.
+    /// The value is evaluated now, so the result is a constant in the store.
+    fn compileValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex, expected_at: ?myc.AnyType) anyerror!myc.AnyValue {
+        // A lambda or a value reference is already a concrete value: compile
+        // it directly so its exact descriptor survives (notably a Proc's
+        // type2.data calling-convention flag, which a rebuilt descriptor
+        // would drop).
+        if (expected_at == null) {
+            switch (self.treeView().asUnion(node)) {
+                .Lambda, .Symbol, .DotPair => return self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, node, asts),
+                else => {},
+            }
+        }
+        const spans = self.treeView().diagSpan(node);
+        const lazy_av = try codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, true);
+        const got = try self.evalLazyAny(io, wo, lazy_av);
+        const at = expected_at orelse return got;
+        if (got._type.type2 == at.type2 and got._type.ref.cid == at.ref.cid) return got;
+        // The compiler's conformance model is coarser than the AnyValue
+        // descriptor equality (e.g. a Proc whose body has its own result type
+        // compiled into a permissive Proc position, or Bit vs Array[Bit,1]);
+        // the bits are layout-compatible, so re-tag the value with the exact
+        // descriptor the caller expects.
+        return .{ .ref = got.ref, ._type = at };
     }
 
-    /// resolveModuleMain finds a module's single unassigned expression, if any,
-    /// and compiles it as the module's entry value. An unassigned expression is
-    /// a top-level single expression that is not a directive. A module with more
-    /// than one records error.AmbiguousMain, since the compiler cannot tell
-    /// which one is main. `roots` and `scopes` are the package files (parallel
-    /// arrays); the expression is compiled against its own file's scope.
-    fn resolveModuleMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, roots: []const ast_mod.Node, scopes: []const FileScope, ast_index: *const AstIndex) anyerror!?myc.AnyValue {
+    /// compileLazy compiles one expression node into a Lazy value. With an
+    /// expected type the Lazy's output descriptor is exactly that type;
+    /// without one the value is compiled by inference and erased to AnyValue
+    /// (an un-inferable expression is an error).
+    fn compileLazy(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex, expected_at: ?myc.AnyType) anyerror!myc.AnyValue {
+        const spans = self.treeView().diagSpan(node);
+        return codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, expected_at == null);
+    }
+
+    /// resolveMain finds the package's single unassigned top-level
+    /// expression, if any, and compiles it as the module entrypoint under the
+    /// empty name. A constant becomes its own value; an SExpr becomes a Lazy.
+    /// A package with more than one unassigned expression records
+    /// error.AmbiguousMain. `roots` and `scopes` are the package files
+    /// (parallel arrays); the expression is compiled against its own file's
+    /// scope.
+    fn resolveMain(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, roots: []const ast_mod.Node, scopes: []const FileScope, ast_index: *const AstIndex) anyerror!?myc.AnyValue {
         var found: ?ast_mod.Node = null;
         var found_file: usize = 0;
         for (roots, 0..) |root, i| {
@@ -1075,7 +929,22 @@ pub const Compiler = struct {
             }
         }
         const expr = found orelse return null;
-        return try self.compileEntryExpr(zctx, io, wo, diags, values_index, builtins, macro_index, &scopes[found_file], expr, ast_index);
+        const scope = &scopes[found_file];
+        const expected_at = self.expected.get("");
+        const spans = self.treeView().diagSpan(expr);
+        const before = diags.count();
+        if (expr.tag == .SExpr) {
+            return self.compileLazy(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index, expected_at) catch |e| {
+                if (diags.count() > before) return error.CompileFailed;
+                try errors.recordErr(diags, e, spans[0], spans[1]);
+                return error.CompileFailed;
+            };
+        }
+        return self.compileValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expr, ast_index, expected_at) catch |e| {
+            if (diags.count() > before) return error.CompileFailed;
+            try errors.recordErr(diags, e, spans[0], spans[1]);
+            return error.CompileFailed;
+        };
     }
 
     // dumpModule unmarshals `mod`'s namespace and aliases every symbol into

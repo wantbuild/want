@@ -12,20 +12,21 @@
 //!     component depends on the want job system.
 //!
 //! Both operations write into Session-owned memory: `scanImports` allocates
-//! its result from the Session's allocator, and `compile`/`compileScript`
-//! post their value into the store the Session passes in (using the Session's
-//! allocator for temporaries).
+//! its result from the Session's allocator, and `compile` posts its Module
+//! into the store the Session passes in (using the Session's allocator for
+//! temporaries).
 const std = @import("std");
 const stores = @import("stores");
-const myc = @import("mycelium");
 const compiler = @import("compiler/compiler.zig");
 const Module = @import("module.zig");
 
 pub const File = compiler.File;
 pub const FileSlice = compiler.FileSlice;
 pub const Diagnostics = compiler.Diagnostics;
-/// Binding is one compile-time name a script compile is seeded with.
+/// Binding is one compile-time name a compile is seeded with.
 pub const Binding = compiler.Binding;
+/// Expected maps an exported symbol name to the type its value must have.
+pub const Expected = compiler.Expected;
 
 /// Compilation is a compiler service. `data` is the implementation's state and
 /// `vtable` its methods; construct one with an implementation's `compilation`
@@ -33,11 +34,6 @@ pub const Binding = compiler.Binding;
 pub const Compilation = struct {
     data: *anyopaque,
     vtable: *const VTable,
-
-    /// Mode selects how a package's entrypoint is chosen: `module` takes a
-    /// package's single unassigned top-level expression; `script` treats the
-    /// (single) file as a script and takes its last expression.
-    pub const Mode = enum { module, script };
 
     /// ImportTable maps an import path exactly as spelled in the importing
     /// source to the Module already compiled for it. The compiler asks for
@@ -71,8 +67,10 @@ pub const Compilation = struct {
         ) anyerror![][]const u8,
 
         /// compile compiles `files` into a Module. Imports resolve against
-        /// `imports`. Module data is posted to `wo`; `ro` is the read handle
-        /// for the same store. Temporaries come from `alloc`.
+        /// `imports`; `expected` constrains exported symbols (and the main
+        /// under the empty name); `bindings` are seeded into every file scope.
+        /// Module data is posted to `wo`; `ro` is the read handle for the same
+        /// store. Temporaries come from `alloc`.
         compile: *const fn (
             data: *anyopaque,
             io: std.Io,
@@ -81,27 +79,10 @@ pub const Compilation = struct {
             wo: stores.WO,
             files: FileSlice,
             imports: ImportTable,
-            mode: Mode,
-            diags: *Diagnostics,
-        ) anyerror!Module,
-
-        /// compileScript compiles a single script against the expected result
-        /// type descriptor `expected`, returning the compiled `Lazy` value as
-        /// an AnyValue (its output descriptor is `expected`). Imports resolve
-        /// against `imports` and the caller's `bindings` are seeded into the
-        /// script's scope; the same ownership rules as compile apply.
-        compileScript: *const fn (
-            data: *anyopaque,
-            io: std.Io,
-            alloc: std.mem.Allocator,
-            ro: stores.RO,
-            wo: stores.WO,
-            file: File,
-            expected: myc.AnyType,
-            imports: ImportTable,
+            expected: Expected,
             bindings: []const Binding,
             diags: *Diagnostics,
-        ) anyerror!myc.AnyValue,
+        ) anyerror!Module,
 
         /// deinit frees the implementation's state. `allocator` is the
         /// allocator the implementation was built with (or is otherwise
@@ -121,25 +102,11 @@ pub const Compilation = struct {
         wo: stores.WO,
         files: FileSlice,
         imports: ImportTable,
-        mode: Mode,
-        diags: *Diagnostics,
-    ) anyerror!Module {
-        return self.vtable.compile(self.data, io, alloc, ro, wo, files, imports, mode, diags);
-    }
-
-    pub fn compileScript(
-        self: Compilation,
-        io: std.Io,
-        alloc: std.mem.Allocator,
-        ro: stores.RO,
-        wo: stores.WO,
-        file: File,
-        expected: myc.AnyType,
-        imports: ImportTable,
+        expected: Expected,
         bindings: []const Binding,
         diags: *Diagnostics,
-    ) anyerror!myc.AnyValue {
-        return self.vtable.compileScript(self.data, io, alloc, ro, wo, file, expected, imports, bindings, diags);
+    ) anyerror!Module {
+        return self.vtable.compile(self.data, io, alloc, ro, wo, files, imports, expected, bindings, diags);
     }
 
     pub fn deinit(self: Compilation, allocator: std.mem.Allocator) void {
@@ -173,7 +140,6 @@ pub const LocalCompilation = struct {
     const vtable = Compilation.VTable{
         .scanImports = scanImportsImpl,
         .compile = compileImpl,
-        .compileScript = compileScriptImpl,
         .deinit = deinitImpl,
     };
 
@@ -200,7 +166,8 @@ pub const LocalCompilation = struct {
         wo: stores.WO,
         files: FileSlice,
         imports: Compilation.ImportTable,
-        mode: Compilation.Mode,
+        expected: Expected,
+        bindings: []const Binding,
         diags: *Diagnostics,
     ) anyerror!Module {
         _ = data;
@@ -208,34 +175,8 @@ pub const LocalCompilation = struct {
         defer map.deinit();
         var comp = compiler.Compiler.init(alloc, compiler.preamble, map);
         defer comp.deinit();
-        return switch (mode) {
-            .module => comp.compile(io, wo, ro, files, diags),
-            .script => {
-                if (files.len != 1) return error.ImportNotFound;
-                return comp.compileScriptModule(io, wo, ro, files[0].contents, diags);
-            },
-        };
-    }
-
-    fn compileScriptImpl(
-        data: *anyopaque,
-        io: std.Io,
-        alloc: std.mem.Allocator,
-        ro: stores.RO,
-        wo: stores.WO,
-        file: File,
-        expected: myc.AnyType,
-        imports: Compilation.ImportTable,
-        bindings: []const Binding,
-        diags: *Diagnostics,
-    ) anyerror!myc.AnyValue {
-        _ = data;
-        var map = try importMap(alloc, imports);
-        defer map.deinit();
-        var comp = compiler.Compiler.init(alloc, compiler.preamble, map);
-        defer comp.deinit();
         comp.bindings = bindings;
-        return comp.compileScriptAt(io, wo, ro, file, expected, diags);
+        return comp.compile(io, wo, ro, files, expected, diags);
     }
 };
 

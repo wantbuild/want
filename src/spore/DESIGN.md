@@ -203,7 +203,9 @@ A statement is either a binding or a single expression:
 ```
 A binding is written `label = expr`; its value may refer to bindings
 earlier in the same Body. The value of a Body is its last single
-expression. Scripts require such a final expression; modules do not.
+expression. A Body with no single expression has no value unless its
+exports name a struct/union value (see Natural Types and the compiler's
+expected types).
 At file scope a binding (`x = expr`) defines `x` in the module namespace.
 
 Each statement in a body can either be:
@@ -212,7 +214,7 @@ Each statement in a body can either be:
 localVariable = 42
 ```
 
-2. Or an assignment to an exported variable (a QSymbol with an empty
+2. Or an assignment to an exported variable (a DotPair with an empty
    qualifier). The export is also bound as the local `exportedVariable`
    (the locals are a superset of the exports).
 ```
@@ -271,9 +273,47 @@ Products are constructed from tuples `{a, b, c}` — table literals are not
 product values. A bare Sum value is a single-entry table with a numeral
 key naming the active case: `{0: "abc"}` or `{1: "abc"}`.
 
+## Natural Types
+Every expression has a *natural type*: the type it is given when no expected
+type constrains it. An expected type — a lambda parameter or return
+annotation, a struct/union field, an explicit `(T ...)` application, or the
+expected-type map passed to the compiler — supplies context, and under it much
+more coercion is allowed: number widening, a `String` into any string-typed
+position, a tuple into a `#Product`, an array into a `#List`/`#Array`, a
+lambda into a `#Proc`/`#Closure`, a body into a struct/union value, and Bit ↔
+`Array[Bit, 1]`.
+
+Without an expected type, the compiler assigns literals their natural types:
+
+| AST node | Natural type |
+| --- | --- |
+| `ast.Number` `0`, `1` | `Bit` |
+| `ast.Number` other | the smallest `(#Array Bit n)` that fits the value |
+| `ast.Tuple` | a `(#Product ...)` of the elements' natural types |
+| `ast.Array` | a `(#List T)` where T is the common natural type of the elements |
+| `ast.String` | `String` |
+| `ast.Lambda` | `(#Proc In Out)` from its annotations |
+| `ast.Lazy` | `(#Lazy T)` from its annotation |
+
+Symbols and dotted references take the type of the value they resolve to.
+An SExpr has no natural type: its type must be inferred from its callee (or
+supplied by an expected type); when neither is possible, the expression is a
+compile error. Spore code that needs a wider literal than its natural width
+writes it with an explicit type application, e.g. `(B32 42)`.
+
 ## Compiler
-The compiler produces modules from either a set of files, or a single in-memory script.
- 
+The compiler always produces a Module, from a set of files or from a single
+file (a script). A script is a one-file package: its unassigned top-level
+expression is its result.
+
+### Expected Types
+The compiler takes an expected-type map alongside the package: it maps an
+exported symbol name to the type that symbol's value must have. The empty
+name constrains the single unassigned top-level expression. A name absent
+from the map is unconstrained and may still be exported. A constrained value
+that does not conform is a compile error, and an expected type enables the
+coercions listed under Natural Types.
+
 ### Module Roots
 Each file is a forest of AST nodes.
 These AST's are called the root AST nodes for the file.
@@ -300,9 +340,12 @@ mymodule = (#import "path/to/mymodule")
 ```
 
 Mark the entrypoint for a module by leaving a single unassigned top-level
-expression in its files. The expression does not have to be a Lambda or Lazy.
-A module may have no entrypoint, but it may not have more than one unassigned
-expression across all of its files.
+expression in its files. A module may have no entrypoint, but it may not have
+more than one unassigned expression across all of its files. The entrypoint
+is stored in the module namespace under the empty name:
+* a constant expression is stored as its value, wrapped in an AnyValue like
+  every other namespace entry;
+* an SExpr is compiled to a Lazy, so the consumer decides when to run it.
 ```spore
 \{ctx : Ctx} String { "hello world" }
 ```
@@ -311,5 +354,3 @@ Register a test. The runner runs every `test/` symbol in the namespace.
 ```spore
 (#test "name" \{} Unit {0})
 ```
-
-When compiling a script, its last expression is the script's result.
