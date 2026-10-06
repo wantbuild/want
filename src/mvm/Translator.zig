@@ -408,6 +408,13 @@ fn compileMiss(self: *Self, key: myc.ProgKey, ctx: myc.ProgCtx, prog: myc.AnyPro
         .ixs = ixs,
     };
 
+    // Publish under the bookkeeping lock: another leader may be compiling and
+    // publishing a different key concurrently, and the cache hash map is not
+    // safe against concurrent writers (a rehash under one put would race the
+    // other). The lock is released before compiled is returned, so callers
+    // never hold it while a program runs.
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
     try self.cache.put(key, .{ .ref_count = 1, .compiled = compiled });
     return compiled;
 }

@@ -103,8 +103,9 @@ test "want stdlib packages compile cleanly" {
     // compile proves the FS type, Task, spawn, pick, and the CSpec container
     // shape all type-check. protobuf/go also exercises the go library's Ctx
     // from another package; python exercises two pinned toolchain
-    // distributions (uv and CPython) from one Ctx.
-    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python" }) |pkg| {
+    // distributions (uv and CPython) from one Ctx; git exercises the
+    // download.git_commit_tree wrapper next to the pinned git tool.
+    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);

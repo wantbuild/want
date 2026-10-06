@@ -5,8 +5,13 @@ const flate = std.compress.flate;
 
 const Repo = @This();
 
-/// dir is the directory containing .git
+/// dir is the directory containing .git, or the bare repository itself.
 dir: std.Io.Dir,
+
+/// bare reports whether `dir` is a bare repository (HEAD/objects/refs at the
+/// top level) rather than a checkout containing .git. It selects the loose
+/// object path in readLooseObject.
+bare: bool = false,
 
 /// init returns a Repo for `dir`. With `should_create` false, `dir` must
 /// already contain .git (error.NotAGitRepository otherwise). With
@@ -25,6 +30,15 @@ pub fn init(dir: std.Io.Dir, io: std.Io, should_create: bool) !Repo {
 /// returns error.NotAGitRepository when `dir` has no .git.
 pub fn open(dir: std.Io.Dir, io: std.Io) !Repo {
     return init(dir, io, false);
+}
+
+/// openBare returns a Repo for the bare repository rooted at `dir` (a
+/// `git init --bare`/`git clone --bare` layout: HEAD and objects at the top
+/// level, no .git subdirectory). It returns error.NotAGitRepository when
+/// `dir` is not a bare repository.
+pub fn openBare(dir: std.Io.Dir, io: std.Io) !Repo {
+    _ = dir.statFile(io, "HEAD", .{}) catch return error.NotAGitRepository;
+    return .{ .dir = dir, .bare = true };
 }
 
 /// create initializes a new repository in `dir` by shelling out to
@@ -140,19 +154,21 @@ pub fn getObject(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !git.Obj
 }
 
 /// readLooseObject tries to read `id` as a loose object at
-/// `.git/objects/<first two hex>/<remaining hex>`. Loose objects are stored
-/// zlib-compressed as `<type> <size>\0<payload>`, so a present file is read
-/// and inflated here, avoiding a `git cat-file` subprocess. Returns null when
-/// the object is not loose (packed, absent, or the repository is a linked
-/// worktree whose `.git` is a file rather than a directory) so the caller can
-/// use git. The caller owns the returned memory.
+/// `<objects>/<first two hex>/<remaining hex>`, where `<objects>` is
+/// `.git/objects` in a checkout and `objects` in a bare repository. Loose
+/// objects are stored zlib-compressed as `<type> <size>\0<payload>`, so a
+/// present file is read and inflated here, avoiding a `git cat-file`
+/// subprocess. Returns null when the object is not loose (packed, absent, or
+/// the repository is a linked worktree whose `.git` is a file rather than a
+/// directory) so the caller can use git. The caller owns the returned memory.
 fn readLooseObject(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) !?git.Object {
     var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
     const hex = id.hex(&hex_buf);
 
-    // ".git/objects/" + "xx" + "/" + the remaining hex digits.
+    // "<objects>/" + "xx" + "/" + the remaining hex digits.
     var path_buf: [96]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, ".git/objects/{s}/{s}", .{ hex[0..2], hex[2..] });
+    const objects = if (r.bare) "objects" else ".git/objects";
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}/{s}", .{ objects, hex[0..2], hex[2..] });
 
     const compressed = r.dir.readFileAlloc(io, path, a, .unlimited) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -280,4 +296,73 @@ test "Repo.create initializes a repository in an empty dir" {
     const repo = try Repo.create(tmp.dir, io);
     _ = try repo.dir.statFile(io, ".git", .{});
     _ = try Repo.open(tmp.dir, io);
+}
+
+test "openBare reads a bare repository's loose objects" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // A source checkout with one commit (loose objects).
+    var src = std.testing.tmpDir(.{ .iterate = true });
+    defer src.cleanup();
+    try runGitTest(alloc, io, src.dir, &.{ "init", "-q" });
+    try src.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello from bare\n" });
+    try runGitTest(alloc, io, src.dir, &.{ "add", "." });
+    try runGitTest(alloc, io, src.dir, &.{
+        "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "init",
+    });
+
+    // A local bare clone hardlinks the source's loose objects, so the reads
+    // below exercise the bare loose-object path, not the cat-file fallback.
+    var bare = std.testing.tmpDir(.{ .iterate = true });
+    defer bare.cleanup();
+    var src_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const src_len = try std.Io.Dir.realPath(src.dir, io, &src_path_buf);
+    try runGitTest(alloc, io, bare.dir, &.{ "clone", "--bare", "-q", src_path_buf[0..src_len], "." });
+
+    const repo = try Repo.openBare(bare.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+    const head_obj = try repo.getObject(io, alloc, head);
+    const commit = switch (head_obj) {
+        .commit => |c| c,
+        else => return error.ExpectedCommit,
+    };
+
+    const tree_obj = try repo.getObject(io, alloc, commit.tree);
+    const tree = switch (tree_obj) {
+        .tree => |t| t,
+        else => return error.ExpectedTree,
+    };
+    defer tree.deinit(alloc);
+
+    for (tree.entries) |entry| {
+        if (!std.mem.eql(u8, entry.name, "hello.txt")) continue;
+        const blob_obj = try repo.getObject(io, alloc, entry.value);
+        const blob = switch (blob_obj) {
+            .blob => |b| b,
+            else => return error.ExpectedBlob,
+        };
+        defer alloc.free(blob);
+        try std.testing.expectEqualStrings("hello from bare\n", blob);
+        return;
+    }
+    return error.MissingHelloFile;
+}
+
+// runGitTest runs one git subcommand in `dir`, failing the test on a nonzero
+// exit. It is the shared plumbing for the bare-repo test above.
+fn runGitTest(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, args: []const []const u8) !void {
+    var argv: [16][]const u8 = undefined;
+    argv[0] = "git";
+    @memcpy(argv[1 .. 1 + args.len], args);
+
+    const res = try std.process.run(alloc, io, .{ .argv = argv[0 .. 1 + args.len], .cwd = .{ .dir = dir } });
+    defer {
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("git {s} failed:\n{s}\n", .{ args[0], res.stderr });
+        return error.GitCommandFailed;
+    }
 }

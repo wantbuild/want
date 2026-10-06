@@ -9,6 +9,7 @@ const wantfs = @import("wantfs");
 const oci = @import("oci");
 const oci_mock = oci.oci_mock;
 const http_mock = @import("http_mock.zig");
+const git = @import("git");
 const download = @import("download.zig");
 
 // Set to `true` to run the download tests that fetch from remote servers
@@ -21,6 +22,7 @@ test "download executor advertises its ops" {
     try std.testing.expectEqualStrings("download.tree", download.Executor.op_names[1]);
     try std.testing.expectEqualStrings("download.oci_image", download.Executor.op_names[2]);
     try std.testing.expectEqualStrings("download.checked", download.Executor.op_names[3]);
+    try std.testing.expectEqualStrings("download.git_commit_tree", download.Executor.op_names[4]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -30,7 +32,101 @@ test "download executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try download.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 4), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 5), ops.items.len);
+}
+
+test "looksLikeSHA1 recognizes sha1-shaped CIDs" {
+    // A sha1 digest in the leading 20 bytes with a zero tail looks like sha1.
+    var sha1_bytes: [32]u8 = @splat(0);
+    sha1_bytes[0] = 0xde;
+    sha1_bytes[19] = 0xad;
+    try std.testing.expect(download.looksLikeSHA1(@bitCast(sha1_bytes)));
+
+    // A full 32-byte digest is a sha256 ID, not a sha1 one.
+    const sha256_bytes: [32]u8 = @splat(0xab);
+    try std.testing.expect(!download.looksLikeSHA1(@bitCast(sha256_bytes)));
+
+    // The all-zero CID trivially has a zero tail.
+    try std.testing.expect(download.looksLikeSHA1(@as(stores.CID, 0)));
+}
+
+test "git commit tree task round-trips" {
+    const alloc = std.testing.allocator;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    const tree_task = download.GitCommitTreeTask{
+        .url = "https://example.com/repo.git",
+        .commit = @as(stores.CID, 0x1234),
+    };
+
+    const av = try exec_root.task_marshaller.makeAnyValue(download.GitCommitTreeTask, std.testing.io, store.wo(), tree_task);
+    const got = try exec_root.task_marshaller.unwrapAnyValue(download.GitCommitTreeTask, std.testing.io, aalloc, store.ro(), av);
+    try std.testing.expectEqualStrings("https://example.com/repo.git", got.url);
+    try std.testing.expectEqual(@as(stores.CID, 0x1234), got.commit);
+}
+
+test "download.git_commit_tree imports a commit tree from a bare fetch" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // A source repository with one commit: a top-level file and a nested one.
+    var src_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer src_tmp.cleanup();
+
+    try runGit(alloc, io, src_tmp.dir, &.{ "init", "-q" });
+    try src_tmp.dir.writeFile(io, .{ .sub_path = "hello.txt", .data = "hello from git\n" });
+    try src_tmp.dir.createDirPath(io, "sub");
+    try src_tmp.dir.writeFile(io, .{ .sub_path = "sub/nested.txt", .data = "nested\n" });
+    try runGit(alloc, io, src_tmp.dir, &.{ "add", "." });
+    try runGit(alloc, io, src_tmp.dir, &.{
+        "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "init",
+    });
+
+    const src_repo = try git.Repo.open(src_tmp.dir, io);
+    const head = try src_repo.resolve(io, alloc, "HEAD");
+    var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
+    const head_hex = head.hex(&hex_buf);
+
+    // The task carries a sha1 commit as the leading 20 digest bytes with a
+    // zero tail; the executor recognizes the shape with looksLikeSHA1.
+    const commit_cid = cidFromSha1Hex(head_hex);
+
+    var url_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const url_len = try std.Io.Dir.realPath(src_tmp.dir, io, &url_buf);
+    const url = url_buf[0..url_len];
+
+    var state_tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer state_tmp.cleanup();
+
+    var system = try sys.System.initTest(state_tmp.dir, try exec_root.Executor.create(io, alloc));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const tree_task = download.GitCommitTreeTask{ .url = url, .commit = commit_cid };
+    const op_list = try myccanon.SmallString.init("download.git_commit_tree");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.GitCommitTreeTask, io, rw.wo(), tree_task);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task);
+    const res = try result[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+
+    // The imported tree must carry the commit's files.
+    const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+    const hello = try wantfs.readFileAlloc(io, alloc, rw.ro(), root, "hello.txt");
+    defer alloc.free(hello);
+    try std.testing.expectEqualStrings("hello from git\n", hello);
+    const nested = try wantfs.readFileAlloc(io, alloc, rw.ro(), root, "sub/nested.txt");
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("nested\n", nested);
 }
 
 test "oci image task round-trips" {
@@ -953,6 +1049,37 @@ fn runtimeCidFromHex(hex: []const u8) stores.CID {
         out[i] = (hi << 4) | lo;
     }
     return @bitCast(out);
+}
+
+// cidFromSha1Hex builds the CID encoding for a 40-character git sha1 hex
+// string: the 20 digest bytes followed by 12 zero bytes, matching the
+// executor's looksLikeSHA1 convention.
+fn cidFromSha1Hex(hex: []const u8) stores.CID {
+    var out: [32]u8 = @splat(0);
+    for (0..20) |i| {
+        const hi = std.fmt.charToDigit(hex[i * 2], 16) catch unreachable;
+        const lo = std.fmt.charToDigit(hex[i * 2 + 1], 16) catch unreachable;
+        out[i] = (hi << 4) | lo;
+    }
+    return @bitCast(out);
+}
+
+// runGit runs one git subcommand in `dir`, failing the test on a nonzero exit.
+fn runGit(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, args: []const []const u8) !void {
+    var argv: [16][]const u8 = undefined;
+    argv[0] = "git";
+    std.debug.assert(args.len + 1 <= argv.len);
+    @memcpy(argv[1 .. 1 + args.len], args);
+
+    const res = try std.process.run(alloc, io, .{ .argv = argv[0 .. 1 + args.len], .cwd = .{ .dir = dir } });
+    defer {
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("git {s} failed:\n{s}\n", .{ args[0], res.stderr });
+        return error.GitCommandFailed;
+    }
 }
 
 // xzTar is a tiny xz-compressed tar archive (two files: hello.txt and

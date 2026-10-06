@@ -7,6 +7,8 @@ const stores = @import("stores");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 const oci = @import("oci");
+const git = @import("git");
+const lmdb = @import("lmdb");
 
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;
@@ -106,6 +108,38 @@ pub const OCIImageTask = struct {
     hash: stores.CID,
 };
 
+/// GitCommitTreeTask fetches one commit from a repository and imports its
+/// tree into a wantfs filesystem, returning the resulting root tree.
+///
+/// `url` is any URL the git binary accepts for fetch (https, ssh, file, or a
+/// local path). Only the requested commit is fetched, at depth 1, into a bare
+/// repository in the job's scratch directory.
+pub const GitCommitTreeTask = struct {
+    /// url is the repository to fetch from. schema must be one git supports.
+    url: []const u8,
+    /// commit is the commit whose tree is imported. A git sha1 object ID
+    /// occupies the leading 20 bytes of the CID with the trailing 12 bytes
+    /// zero (see looksLikeSHA1); any other value is a sha256 object ID.
+    commit: stores.CID,
+};
+
+/// looksLikeSHA1 reports whether `cid` carries a git SHA-1 object ID: the
+/// first 20 bytes are the digest and the trailing 12 bytes are all zero.
+/// A sha256 ID fills all 32 bytes, so a zero tail identifies sha1.
+pub fn looksLikeSHA1(cid: stores.CID) bool {
+    const bytes: [32]u8 = @bitCast(cid);
+    return std.mem.allEqual(u8, bytes[20..], 0);
+}
+
+/// gitIdFromCid decodes a task's commit hash into a git object ID: a
+/// sha1-shaped CID (see looksLikeSHA1) carries 20 digest bytes, anything else
+/// the full 32.
+fn gitIdFromCid(cid: stores.CID) !git.ID {
+    const bytes: [32]u8 = @bitCast(cid);
+    if (looksLikeSHA1(cid)) return git.ID.fromBytes(bytes[0..20]);
+    return git.ID.fromBytes(bytes[0..32]);
+}
+
 /// DownloadCtx is the context handed to a download.checked callback: the job
 /// port it uses to spawn network-capable child jobs, and the internet
 /// capability port it may grant them. Its shape mirrors the spore stdlib's
@@ -152,9 +186,24 @@ pub const CheckedTask = struct {
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
+    /// git_import_cache is the persistent git object cache (blob extents,
+    /// parsed trees, and imported commit roots) shared by every
+    /// download.git_commit_tree import this executor runs. It lives in the
+    /// runtime LMDB environment, in named tables separate from the executor
+    /// caches; git objects are immutable, so entries never go stale.
+    git_import_cache: wantfs.GitImporter.Cache,
 
-    pub fn init(state_dir: std.Io.Dir) Executor {
-        return .{ .state_dir = state_dir };
+    pub fn init(state_dir: std.Io.Dir, lmdb_env: lmdb.Environment) !Executor {
+        return .{
+            .state_dir = state_dir,
+            .git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env),
+        };
+    }
+
+    /// deinit releases the executor's state. The LMDB environment is
+    /// caller-owned and is not closed here (see GitImporter.Cache.deinit).
+    pub fn deinit(self: *Executor) void {
+        self.git_import_cache.deinit();
     }
 
     pub const op_names = [_][]const u8{
@@ -162,6 +211,7 @@ pub const Executor = struct {
         "download.tree",
         "download.oci_image",
         "download.checked",
+        "download.git_commit_tree",
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -173,7 +223,6 @@ pub const Executor = struct {
     }
 
     pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
-        _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -184,6 +233,7 @@ pub const Executor = struct {
                 .{ "tree", "download.tree", TreeTask },
                 .{ "oci_image", "download.oci_image", OCIImageTask },
                 .{ "checked", "download.checked", CheckedTask },
+                .{ "git_commit_tree", "download.git_commit_tree", GitCommitTreeTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -196,6 +246,7 @@ pub const Executor = struct {
             .tree => |t| try execTree(jc, t),
             .oci_image => |t| try execOciImage(jc, t),
             .checked => |t| try execChecked(jc, t),
+            .git_commit_tree => |t| try self.execGitCommitTree(jc, t),
         };
     }
 
@@ -437,7 +488,82 @@ pub const Executor = struct {
         }
         return .{ .ok = .{ .value = got } };
     }
+
+    /// execGitCommitTree fetches the commit `task.commit` from the repository
+    /// at `task.url` into a bare, shallow repository in the job scratch,
+    /// imports the commit's tree through the executor's persistent git cache,
+    /// and returns the resulting fs as an AnyValue.
+    pub fn execGitCommitTree(self: *Executor, jc: *sys.Ctx, task: GitCommitTreeTask) !sys.Result {
+        const io = jc.io;
+        const alloc = jc.allocator;
+
+        const id = try gitIdFromCid(task.commit);
+        const repo = try fetchCommit(jc, alloc, task.url, id);
+        defer repo.dir.close(io);
+
+        const imp = wantfs.GitImporter.init(repo, &self.git_import_cache, jc.store.wo());
+        const root = try imp.importCommit(io, alloc, id);
+        const seg = try root.segment(io, jc.store.wo());
+        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
+    }
 };
+
+// fetchCommit initializes a bare repository in the job's scratch directory,
+// fetches `id` from `url` into it at depth 1, and returns the open Repo. A
+// bare repo is enough because the GitImporter reads objects directly; no
+// checkout is materialized. A server that refuses fetching an object ID that
+// is not an advertised ref gets a shallow fetch of the remote's heads as a
+// retry, so a reachable commit still imports without pulling full history.
+fn fetchCommit(jc: *sys.Ctx, alloc: std.mem.Allocator, url: []const u8, id: git.ID) !git.Repo {
+    const io = jc.io;
+    try jc.dir().createDirPath(io, "repo");
+    var repo_dir = try jc.dir().openDir(io, "repo", .{});
+    errdefer repo_dir.close(io);
+
+    // The repository's object format must match the commit hash: a sha1
+    // repository cannot store a sha256 object ID and vice versa.
+    const init_argv: []const []const u8 = switch (id) {
+        .sha1 => &.{ "init", "--bare", "-q" },
+        .sha256 => &.{ "init", "--bare", "-q", "--object-format=sha256" },
+    };
+    try runGit(io, alloc, repo_dir, init_argv);
+
+    var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
+    const hex = id.hex(&hex_buf);
+    runGit(io, alloc, repo_dir, &.{ "fetch", "--depth=1", "--no-tags", "--", url, hex }) catch |err| switch (err) {
+        error.GitCommandFailed => {
+            std.log.warn("download.git_commit_tree: fetching {s} directly failed; fetching refs", .{hex});
+            try runGit(io, alloc, repo_dir, &.{ "fetch", "--depth=1", "--no-tags", "--", url, "+refs/heads/*:refs/heads/*" });
+        },
+        else => return err,
+    };
+
+    return git.Repo.openBare(repo_dir, io);
+}
+
+// runGit runs one git subcommand with `cwd` as its working directory. A
+// nonzero exit is error.GitCommandFailed; the command's stderr is logged.
+fn runGit(io: std.Io, alloc: std.mem.Allocator, cwd: std.Io.Dir, args: []const []const u8) !void {
+    var argv: [16][]const u8 = undefined;
+    argv[0] = "git";
+    std.debug.assert(args.len + 1 <= argv.len);
+    @memcpy(argv[1 .. 1 + args.len], args);
+
+    const res = try std.process.run(alloc, io, .{
+        .argv = argv[0 .. 1 + args.len],
+        .cwd = .{ .dir = cwd },
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 20),
+    });
+    defer {
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        std.log.warn("git {s}: {s}", .{ args[0], std.mem.trim(u8, res.stderr, " \n\r\t") });
+        return error.GitCommandFailed;
+    }
+}
 
 // Blob is a piece of image content together with its content-address hex, for
 // emitting an OCI image layout's blobs/sha256/<hex> files in sorted order.

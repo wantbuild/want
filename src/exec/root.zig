@@ -301,7 +301,11 @@ pub const Executor = struct {
         errdefer self.wasm.state_dir.close(io);
         self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"));
         errdefer self.mvm.state_dir.close(io);
-        self.download = Download.Executor.init(try subStateDir(io, state_dir, "download"));
+        const download_dir = try subStateDir(io, state_dir, "download");
+        self.download = Download.Executor.init(download_dir, lmdb_env) catch |err| {
+            download_dir.close(io);
+            return err;
+        };
         errdefer self.download.state_dir.close(io);
         self.spore = Spore.Executor.init(try subStateDir(io, state_dir, "spore"));
         errdefer self.spore.state_dir.close(io);
@@ -326,6 +330,7 @@ pub const Executor = struct {
         self.wasm.state_dir.close(self.io);
         self.mvm.deinit();
         self.mvm.state_dir.close(self.io);
+        self.download.deinit();
         self.download.state_dir.close(self.io);
         self.spore.state_dir.close(self.io);
         self.want.state_dir.close(self.io);
