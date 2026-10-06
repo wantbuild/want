@@ -247,6 +247,17 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(dctx_at, host_dctx);
 
+    // build.SinkCtx: the Struct a unit wantfile's .sink proc runs against,
+    // carrying the jobs port, the target's do output, and an internet
+    // capability port.
+    const sctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "SinkCtx");
+    const host_sctx = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(want.SinkCtx),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(sctx_at, host_sctx);
+
     // download.CheckedTask: the download.checked input. Its fs Proc takes
     // Product[DownloadCtx, AnyValue] and returns an FS, and the task carries
     // the opaque input AnyValue plus the pinned checksum.
@@ -581,7 +592,10 @@ test "module config parses the root WANT via spore evalScript" {
     defer session.deinit();
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    var cfg = try session.evalScriptD(want.ModuleConfig, &diags, io, alloc, alloc, "{.deps = []}\n");
+    const mod = try session.buildScript(want.ModuleConfig, &diags, io, alloc, "{.deps = []}\n");
+    // The script is a struct literal (a main expression), so it is evaluated
+    // as the config rather than assembled from exports.
+    var cfg = try spore.moduleMain(want.ModuleConfig, &diags, io, alloc, alloc, session.ro(), session.wo(), mod);
     defer cfg.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), cfg.deps.len);
@@ -609,7 +623,8 @@ test "module config parses deps with the WANT preamble" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
 
-    var cfg = try session.evalScriptD(want.ModuleConfig, &diags, io, alloc, alloc, "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n");
+    const mod = try session.buildScript(want.ModuleConfig, &diags, io, alloc, "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n");
+    var cfg = try spore.moduleMain(want.ModuleConfig, &diags, io, alloc, alloc, session.ro(), session.wo(), mod);
     defer cfg.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -741,6 +756,32 @@ const planUnitSnippet =
     \\
 ;
 
+// planSinkSnippet is planUnitSnippet plus a .sink export: the sink compiles
+// against build.SinkCtx and returns Unit. Planning it must record a Sink.
+const planSinkSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = []
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.emptyDir jc) }
+    \\.sink = \(ctx: build.SinkCtx) Unit {
+    \\  jc = ctx.jobs
+    \\  (build.emptyDir jc)
+    \\  {}
+    \\}
+    \\
+;
+
+// badSinkSnippet exports a .sink that is not a Proc: the compiler constrains
+// the export to build.SinkCtx, so planning must fail with its diagnostics.
+const badSinkSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = []
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.emptyDir jc) }
+    \\.sink = 5
+    \\
+;
+
 test "PathSet parse interprets patterns as specs" {
     const alloc = std.testing.allocator;
 
@@ -810,6 +851,89 @@ test "plan validates a module and describes its targets" {
     try std.testing.expectEqualStrings("hello.txt.want", plan.targets[1].defined_at.path);
     try std.testing.expectEqual(@as(usize, 1), plan.targets[1].output.len);
     try std.testing.expect(plan.targets[1].output[0].contains("hello.txt"));
+}
+
+test "plan collects a unit file's optional sink" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    {
+        // A unit file that exports .sink contributes one Sink naming its
+        // target.
+        var f = try PlanFixture.init(alloc, &.{
+            .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+            .{ .path = "sink.txt.want", .data = planSinkSnippet },
+        });
+        defer f.deinit();
+
+        const plan = try f.plan(alloc);
+        try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
+        try std.testing.expectEqual(@as(usize, 1), plan.sinks.len);
+        try std.testing.expectEqual(@as(u32, 0), plan.sinks[0].target);
+        // The sink compiled to a real Proc.
+        try std.testing.expect(plan.sinks[0].work.prog.has_data);
+    }
+    {
+        // A unit file without .sink contributes no Sink (the export is
+        // optional; the file still parses).
+        var f = try PlanFixture.init(alloc, &.{
+            .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+            .{ .path = "hello.txt.want", .data = planUnitSnippet },
+        });
+        defer f.deinit();
+
+        const plan = try f.plan(alloc);
+        try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
+        try std.testing.expectEqual(@as(usize, 0), plan.sinks.len);
+    }
+}
+
+test "plan rejects a non-proc sink export" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // .sink is compiled against build.SinkCtx (Proc[SinkCtx] Unit), so a
+    // non-proc export fails the compile with that file's diagnostics.
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+        .{ .path = "bad.want", .data = badSinkSnippet },
+    });
+    defer f.deinit();
+
+    const msg = try f.planFailure(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, msg, "bad.want:") != null);
+}
+
+test "plan remaps a sink's target through the topological sort" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+        // The consumer sorts first but needs the producer, whose unit file
+        // carries a sink; after the sort the sink must name the producer's
+        // new index.
+        .{ .path = "a.want", .data =
+        \\ns = (#import "core:ns")
+        \\build = (#import "want:build")
+        \\.input = [{.unit = "./z"}]
+        \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "z") }
+        \\
+        },
+        .{ .path = "z.want", .data = planSinkSnippet },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    try std.testing.expectEqual(@as(usize, 2), plan.targets.len);
+    // The producer (and its sink's target) moved to index 0.
+    try std.testing.expectEqualStrings("z.want", plan.targets[0].defined_at.path);
+    try std.testing.expectEqualStrings("a.want", plan.targets[1].defined_at.path);
+    try std.testing.expectEqual(@as(usize, 1), plan.sinks.len);
+    try std.testing.expectEqual(@as(u32, 0), plan.sinks[0].target);
 }
 
 test "plan resolves a planning file's unqualified module import" {
@@ -1487,10 +1611,10 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
 
 /// runBuildOutput runs `srcfs` as a root want.build job in `system` with the
 /// given build query and returns the build's Output, or its error.
-fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet) anyerror!want.Output {
+fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool) anyerror!want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
-    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query);
+    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish);
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
         .ok => |v| v.value,
@@ -1535,19 +1659,19 @@ test "Build caches the root task and keys it by build environment" {
     // The task spawnBuild would schedule, reconstructed by hand so the test
     // can probe the cache directly.
     const buildTask = struct {
-        fn make(io2: std.Io, s: *sys.System, seg: wantfs.Segment, env: stores.CID) !sys.Task {
+        fn make(io2: std.Io, s: *sys.System, seg: wantfs.Segment, env: stores.CID, publish: u1) !sys.Task {
             return .{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
-                .input = try s.makeAnyValue(exec.want_exec.BuildTask, io2, .{ .srcfs = seg, .env = env }),
+                .input = try s.makeAnyValue(exec.want_exec.BuildTask, io2, .{ .srcfs = seg, .env = env, .publish = publish }),
             };
         }
     }.make;
 
     const env = exec.want_exec.buildEnvID(io);
-    const task = try buildTask(io, &system, srcfs, env);
+    const task = try buildTask(io, &system, srcfs, env, 0);
     try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, task)) == null);
 
-    const out = try runBuildOutput(&system, srcfs, &.{});
+    const out = try runBuildOutput(&system, srcfs, &.{}, false);
     try std.testing.expect(out.all_ok);
 
     // The successful build stored its Output under the task, so a second
@@ -1556,8 +1680,17 @@ test "Build caches the root task and keys it by build environment" {
 
     // A different build environment (i.e. a different want binary or stdlib)
     // must not reuse that entry.
-    const other = try buildTask(io, &system, srcfs, env ^ 1);
+    const other = try buildTask(io, &system, srcfs, env ^ 1, 0);
     try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, other)) == null);
+
+    // A publish build must never store its result: a repeated publish has to
+    // run its sinks again. A unit file with a sink publishes; even a sink-less
+    // publish build is keyed separately and marked do_not_cache.
+    const publish_task = try buildTask(io, &system, srcfs, env, 1);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, publish_task)) == null);
+    const pub_out = try runBuildOutput(&system, srcfs, &.{}, true);
+    try std.testing.expect(pub_out.all_ok);
+    try std.testing.expect((try exec.Executor.concrete(system.execs).cache.get(io, publish_task)) == null);
 }
 
 const missingInputSnippet =
@@ -1701,6 +1834,37 @@ const buildOtherSnippet =
     \\
 ;
 
+// sinkUnitSnippet is a unit wantfile with a sink that spawns a want.emptyDir
+// op through its SinkCtx jobs port: publishing succeeds only when the sink's
+// context carries a working jobs capability. Input and do are empty, so the
+// same snippet works at any module depth.
+const sinkUnitSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = []
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.emptyDir jc) }
+    \\.sink = \(ctx: build.SinkCtx) Unit {
+    \\  jc = ctx.jobs
+    \\  (build.emptyDir jc)
+    \\  {}
+    \\}
+    \\
+;
+
+// sinkFaultSnippet is sinkUnitSnippet with a sink that faults: it picks a path
+// its (empty) input does not hold, so the sink's child job fails.
+const sinkFaultSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = []
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.emptyDir jc) }
+    \\.sink = \(ctx: build.SinkCtx) Unit {
+    \\  jc = ctx.jobs
+    \\  (build.pick jc ctx.input "missing.txt")
+    \\}
+    \\
+;
+
 /// OutputCheck is one file a case expects in a successful build's outfs.
 const OutputCheck = struct {
     path: []const u8,
@@ -1745,6 +1909,8 @@ const BuildCase = struct {
     srcfs: wantfs.Segment,
     /// query is the build query; empty selects the whole plan.
     query: []const want.PathSet = &.{},
+    /// publish runs the plan's sinks (the `--publish` flag).
+    publish: bool = false,
     /// want_err is the error the build should surface, or null on success.
     want_err: ?anyerror,
     /// check, when set, inspects a successful build's output.
@@ -1757,7 +1923,8 @@ const BuildCase = struct {
 
 /// runBuildCase runs one Build row: it copies the row's tree into a fresh
 /// System's store (segments are content-addressed, so the copy keeps every
-/// ref valid), runs the build with the row's query, and checks the outcome.
+/// ref valid), runs the build with the row's query and publish flag, and
+/// checks the outcome.
 fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!void {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1776,7 +1943,7 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     // Get the case's tree into this system's store, then build it.
     const rw = system.fsstore.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, case.fixtures, rw.wo(), case.srcfs);
-    const out = runBuildOutput(&system, case.srcfs, case.query) catch |err| {
+    const out = runBuildOutput(&system, case.srcfs, case.query, case.publish) catch |err| {
         try std.testing.expectEqual(case.want_err, @as(?anyerror, err));
         return;
     };
@@ -1807,6 +1974,10 @@ test "Build" {
     const multi_file = try file(io, fw.wo(), "sub/gen.wants", 0o100644, buildMultiSnippet);
     const derived_file = try file(io, fw.wo(), "gen.wants", 0o100644, buildDerivedSnippet);
     const other_file = try file(io, fw.wo(), "other.txt.want", 0o100644, buildOtherSnippet);
+    const sink_file = try file(io, fw.wo(), "sink.txt.want", 0o100644, sinkUnitSnippet);
+    const sink_fault_file = try file(io, fw.wo(), "sink-fault.txt.want", 0o100644, sinkFaultSnippet);
+    const sub_sink_file = try file(io, fw.wo(), "sub/sink.txt.want", 0o100644, sinkUnitSnippet);
+    const sub_sink_fault_file = try file(io, fw.wo(), "sub/sink-fault.txt.want", 0o100644, sinkFaultSnippet);
     const overwrite_file = try file(io, fw.wo(), "overwrite.wants", 0o100644, buildOverwriteSnippet);
     const submodule_file = try file(io, fw.wo(), "submodule.wants", 0o100644, buildSubmoduleSnippet);
     const sub_want_file = try file(io, fw.wo(), "sub/WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n");
@@ -2056,6 +2227,80 @@ test "Build" {
                 missing_file[0], missing_file[1],
             }),
             .want_err = error.BuildFailed,
+        },
+        // A unit target with a sink: publishing runs the sink (which spawns a
+        // want.emptyDir op through its context's jobs port) after the build is
+        // green, and the build still succeeds.
+        .{
+            .name = "sink publish",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0], want_file[1],
+                sink_file[0], sink_file[1],
+            }),
+            .publish = true,
+            .want_err = null,
+        },
+        // The same sink is not run without publish: even a faulting one leaves
+        // the build successful.
+        .{
+            .name = "sink skipped without publish",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],       want_file[1],
+                sink_fault_file[0], sink_fault_file[1],
+            }),
+            .want_err = null,
+        },
+        // With publish, a failing sink fails the build.
+        .{
+            .name = "sink failure fails publish",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],       want_file[1],
+                sink_fault_file[0], sink_fault_file[1],
+            }),
+            .publish = true,
+            .want_err = error.BuildFailed,
+        },
+        // Sinks are per-target: a publish build whose query selects only the
+        // other target never runs the faulting sink's target, so it succeeds.
+        .{
+            .name = "sink target unselected",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],       want_file[1],
+                other_file[0],      other_file[1],
+                seed_file[0],       seed_file[1],
+                sink_fault_file[0], sink_fault_file[1],
+            }),
+            .query = &.{.{ .unit = "other.txt" }},
+            .publish = true,
+            .want_err = null,
+        },
+        // Publish propagates into submodules: their sinks run too.
+        .{
+            .name = "submodule sink publish",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                sub_want_file[0], sub_want_file[1],
+                sub_sink_file[0], sub_sink_file[1],
+            }),
+            .publish = true,
+            .want_err = null,
+        },
+        // A failing submodule sink fails the sub-build, and so the parent.
+        .{
+            .name = "submodule sink failure",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],           want_file[1],
+                sub_want_file[0],       sub_want_file[1],
+                sub_sink_fault_file[0], sub_sink_fault_file[1],
+            }),
+            .publish = true,
+            .want_err = error.SubbuildFailed,
         },
     };
 

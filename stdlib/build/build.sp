@@ -14,3 +14,13 @@
 .withInput = \(ctx: Ctx, fs: FS) Ctx {
     {.jobs = ctx.jobs .input = fs}
 }
+
+/// SinkCtx is the context handed to a unit wantfile's .sink proc: the job port
+/// it uses to spawn child jobs, the FS the .do proc produced, and the internet
+/// capability port it may grant network-capable child jobs. The field order
+/// mirrors build.SinkCtx.
+.SinkCtx = (#Struct {
+    .jobs     = JobCtx
+    .input    = FS
+    .internet = (#Port Unit Unit)
+})

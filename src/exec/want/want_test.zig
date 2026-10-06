@@ -16,7 +16,8 @@ test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_LS, want_exec.Executor.op_names[3]);
     try std.testing.expectEqualStrings(want_exec.OP_EMPTY_DIR, want_exec.Executor.op_names[4]);
     try std.testing.expectEqualStrings(want_exec.OP_FILTER_PATHS, want_exec.Executor.op_names[5]);
-    try std.testing.expectEqualStrings(want_exec.OP_BUILD, want_exec.Executor.op_names[6]);
+    try std.testing.expectEqualStrings(want_exec.OP_SINK, want_exec.Executor.op_names[6]);
+    try std.testing.expectEqualStrings(want_exec.OP_BUILD, want_exec.Executor.op_names[7]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -26,7 +27,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 7), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 8), ops.items.len);
 }
 
 test "pick task round-trips" {

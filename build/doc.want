@@ -37,3 +37,8 @@ summary = (String "# Summary
 
     (mdbook.build jc src book_toml summary)
 }
+
+.sink = \(ctx: build.SinkCtx) Unit {
+    // TODO: deploy to cloudflare
+    {}
+}

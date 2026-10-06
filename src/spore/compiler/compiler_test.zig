@@ -36,17 +36,26 @@ fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const 
 }
 
 /// evalScript compiles `source` as a single-file script through a Session and
-/// evaluates the module's entry, unmarshalling the result into the Zig type
-/// `T`. A config-shaped T (an annotated Distinct Struct) is assembled from its
-/// exported fields. A script whose value needs VM lowering that is not
-/// implemented yet skips the test.
+/// evaluates the module into the Zig type `T`: a module with a main entry is
+/// evaluated as T, otherwise a config-shaped T (an annotated Distinct Struct)
+/// is assembled from its exported fields. A script whose value needs VM
+/// lowering that is not implemented yet skips the test.
 fn evalScript(store: *stores.Mem, diags: *spore.Diagnostics, comptime T: type, source: []const u8) !T {
     var session = try spore.Session.init(std.testing.allocator, &.{}, .{ .store = store.rw() });
     defer session.deinit();
-    return session.evalScriptD(T, diags, std.testing.io, std.testing.allocator, std.testing.allocator, source) catch |err| switch (err) {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const mod = session.buildScript(T, diags, io, alloc, source) catch |err| switch (err) {
         error.NotImplemented => return error.SkipZigTest,
         else => |e| return e,
     };
+    if (try mod.hasMain(io, alloc, store.ro())) {
+        return spore.moduleMain(T, diags, io, alloc, alloc, store.ro(), store.wo(), mod) catch |err| switch (err) {
+            error.NotImplemented => return error.SkipZigTest,
+            else => |e| return e,
+        };
+    }
+    return try spore.moduleAsStruct(T, diags, io, alloc, alloc, store.ro(), mod);
 }
 
 /// compileFiles compiles a multi-file package, writing diagnostics into
@@ -3246,11 +3255,12 @@ test "evalScript compiles a body with type defs and import bindings" {
     var js = spore.JSONSource.init(json_data);
     var session = try spore.Session.init(std.testing.allocator, &.{js.source()}, .{ .store = store.rw() });
     defer session.deinit();
-    const t = session.evalScriptD(Target, &diags, std.testing.io, std.testing.allocator, std.testing.allocator, app_src) catch |err| switch (err) {
+    const mod = session.buildScript(Target, &diags, std.testing.io, std.testing.allocator, app_src) catch |err| switch (err) {
         error.NotImplemented => return error.SkipZigTest,
         else => |e| return e,
     };
     if (diags.count() > 0) return error.CompileFailed;
+    const t = try spore.moduleAsStruct(Target, &diags, std.testing.io, std.testing.allocator, std.testing.allocator, store.ro(), mod);
 
     defer {
         for (t.input) |n| switch (n) {

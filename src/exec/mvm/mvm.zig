@@ -161,6 +161,16 @@ pub const Executor = struct {
             .apply => |t| apply(self, jc, t),
         };
     }
+
+    /// applyInline runs `proc` (a Proc AnyValue whose In/Out the caller has
+    /// already checked) on `input` through this executor's VM, serving port IO
+    /// against `jc`. It exposes the in-process apply path (see runProc) to
+    /// executors whose ops apply a proc with their own job context instead of
+    /// spawning an mvm.apply child (e.g. want.sink). The result is the op-shaped
+    /// Result; a caller that must not be cached sets do_not_cache on it.
+    pub fn applyInline(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValue, flatten: u1) !sys.Result {
+        return runProc(self, jc, proc, input, flatten);
+    }
 };
 
 /// apply runs the mycelium VM on `t.main` (a Proc given as an AnyValue) with

@@ -18,6 +18,7 @@ pub const OP_PLACE = "want.place";
 pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
 pub const OP_FILTER_PATHS = "want.filterPaths";
+pub const OP_SINK = "want.sink";
 
 /// build_epoch is bumped by hand whenever executor or build semantics change
 /// in a way that could change a build's result without changing the embedded
@@ -69,19 +70,23 @@ pub const BuildTask = struct {
     srcfs: wantfs.Segment,
     env: stores.CID,
     query: []const want.PathSet = &.{},
+    /// publish runs the plan's sinks (see Build.publish). A u1 rather than a
+    /// bool so the task stays marshallable stream-free; 0 is a plain build.
+    publish: u1 = 0,
 };
 
 /// spawnBuild marshals a want.build task into `wo` and schedules it as a root
 /// job, returning its id and handle. The entire build (module load, plan, and
 /// every selected target) runs inside the job through want.Build, so callers
 /// watch it like any other root job. `srcfs` is the build's source tree;
-/// `query` is the build query (empty selects every target); the compiled-in
-/// build environment is filled in here.
-pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet) !struct { sys.FQJobID, *sys.Job } {
+/// `query` is the build query (empty selects every target); `publish` makes
+/// the build run its sinks; the compiled-in build environment is filled in
+/// here.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool) !struct { sys.FQJobID, *sys.Job } {
     _ = wo;
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_BUILD),
-        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io), .query = query }),
+        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io), .query = query, .publish = @intFromBool(publish) }),
     };
     return try bsys.spawn(ro, task);
 }
@@ -146,6 +151,20 @@ pub const FilterPathsTask = struct {
     paths: want.PathSet,
 };
 
+/// SinkTask is the input to the want.sink operator: a unit wantfile's .sink
+/// proc and the FS its target's do proc produced. The op sets up a SinkCtx
+/// (its own jobs port and a fresh internet capability, plus `input`) and
+/// applies the proc to it on this executor's VM, in-process. Because a sink
+/// has side effects, the op's successful result is marked do_not_cache, so a
+/// task cache never serves it.
+pub const SinkTask = struct {
+    /// sink is the unit wantfile's sink proc: `Proc[build.SinkCtx] Unit`.
+    sink: want.SinkWork,
+    /// input is the FS the target's do proc produced, handed to the sink as
+    /// SinkCtx.input.
+    input: wantfs.Segment,
+};
+
 /// JobPort is the typed jobs-system port a build context carries: the
 /// capability to spawn/await child jobs. Its descriptor is
 /// `(#Port JobReq JobResp)`, matching the spore stdlib's build.JobCtx.
@@ -155,9 +174,13 @@ pub const Work = want.Work;
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
+    /// mvm is the shared mvm executor, borrowed from the root executor: want
+    /// ops that apply procs in-process (want.sink) go through it rather than
+    /// spawning an mvm.apply child.
+    mvm: *exec_root.mvm.Executor,
 
-    pub fn init(state_dir: std.Io.Dir) Executor {
-        return .{ .state_dir = state_dir };
+    pub fn init(state_dir: std.Io.Dir, mvm: *exec_root.mvm.Executor) Executor {
+        return .{ .state_dir = state_dir, .mvm = mvm };
     }
 
     pub const op_names = [_][]const u8{
@@ -167,6 +190,7 @@ pub const Executor = struct {
         OP_LS,
         OP_EMPTY_DIR,
         OP_FILTER_PATHS,
+        OP_SINK,
         OP_BUILD,
     };
 
@@ -179,7 +203,6 @@ pub const Executor = struct {
     }
 
     pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
-        _ = self;
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -192,6 +215,7 @@ pub const Executor = struct {
                 .{ "ls", OP_LS, LsTask },
                 .{ "empty_dir", OP_EMPTY_DIR, EmptyDirTask },
                 .{ "filter_paths", OP_FILTER_PATHS, FilterPathsTask },
+                .{ "sink", OP_SINK, SinkTask },
                 .{ "build", OP_BUILD, BuildTask },
             },
             exec_root.task_marshaller,
@@ -207,6 +231,7 @@ pub const Executor = struct {
             .ls => |t| try execLs(jc, alloc, t),
             .empty_dir => |t| try execEmptyDir(jc, alloc, t),
             .filter_paths => |t| try execFilterPaths(jc, alloc, t),
+            .sink => |t| try self.execSink(jc, alloc, t),
             .build => |t| try execBuild(jc, alloc, t),
         };
     }
@@ -218,7 +243,9 @@ pub const Executor = struct {
     /// value, so the failure propagates while the per-target results stay
     /// readable from the payload. The build's compiles go through the
     /// Session's JobCompilation, so they are cached spore.compile child jobs
-    /// of `jc`.
+    /// of `jc`. A publish build (publish=1) runs the plan's sinks, so its
+    /// successful result is marked do_not_cache: the task cache must never
+    /// serve a publish run, or a repeated publish would skip its sinks.
     pub fn execBuild(jc: *sys.Ctx, alloc: std.mem.Allocator, task: BuildTask) !sys.Result {
         _ = alloc;
         // The Build's state (module trees, target states, results, unwrapped
@@ -228,11 +255,42 @@ pub const Executor = struct {
         // it is produced.
         var state = Arena.init(jc.io, jc.allocator);
         defer state.deinit();
-        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query);
+        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1);
         const out = try b.run();
         const av = try jc.system().makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
-        return .{ .ok = .{ .value = av } };
+        return .{ .ok = .{ .value = av, .do_not_cache = task.publish == 1 } };
+    }
+
+    /// execSink runs one unit wantfile's sink: it interns this job's jobs
+    /// port and a fresh internet capability, builds the SinkCtx carrying the
+    /// target's do output as `input`, and applies the sink proc to it on the
+    /// shared mvm executor, in-process (no mvm.apply child). The internet
+    /// port is dropped as soon as the proc returns, so the capability cannot
+    /// leak past this op. The successful result is marked do_not_cache: a
+    /// sink has side effects, so the cache must never serve it.
+    pub fn execSink(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, task: SinkTask) !sys.Result {
+        _ = alloc;
+        const io = jc.io;
+        const wo = jc.store.wo();
+        const system = jc.system();
+
+        const internet = try system.add_port(.{ .internet = {} });
+        defer system.drop_port(internet);
+        const sys_port = try system.add_port(.sys);
+        const ctx = want.SinkCtx{
+            .jobs = .{ .token = sys_port.token },
+            .input = task.input,
+            .internet = internet,
+        };
+
+        const main = try exec_root.task_marshaller.makeAnyValue(want.SinkWork, io, wo, task.sink);
+        const input = try exec_root.task_marshaller.makeAnyValue(want.SinkCtx, io, wo, ctx);
+        const res = try self.mvm.applyInline(jc, main, input, 0);
+        return switch (res) {
+            .ok => |ok| .{ .ok = .{ .value = ok.value, .do_not_cache = true } },
+            .err => res,
+        };
     }
 
     /// execPick shifts the selected path to the root of a new filesystem. It

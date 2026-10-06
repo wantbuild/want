@@ -33,9 +33,14 @@ pub const Result = union(enum) {
     // value came from. computed_by is the FQJobID of the job that computed
     // `value`, set when the value was retrieved from the task cache; it is null
     // when this job's op actually produced the value.
+    //
+    // do_not_cache marks a successful result the executor cache must not
+    // store: the op had side effects, so running it again is the point
+    // (want.sink, a publish build). Errors are never cached anyway.
     pub const Ok = struct {
         value: myc.AnyValue,
         computed_by: ?FQJobID = null,
+        do_not_cache: bool = false,
     };
 };
 

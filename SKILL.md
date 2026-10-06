@@ -24,7 +24,7 @@ Lisp-like language that compiles to Mycelium values.
 | Command | Purpose |
 | --- | --- |
 | `want init` | Initialize the current directory as a module: write the default `WANT` (and a default `.wantignore` when absent). |
-| `want build [path...]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables). |
+| `want build [path...] [--publish]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables). `--publish` runs the unit files' `.sink` procs once the build is green. |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
 | `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
@@ -33,7 +33,7 @@ Lisp-like language that compiles to Mycelium values.
 | `want sp test <path>` | Build and run tests. `<path>` may be `./...` to run every module in the tree. |
 | `want sp fmt [-w] <dir>` | Check (or with `-w`, rewrite) formatting of `.sp` files. |
 | `want fmt [-w]` | Check/rewrite formatting of `.sp` **and** config (`.want`/`.wants`/`WANT`) files. |
-| `want build-git [ref] [path...]` | Build the WANT module at a git revision's tree (default ref: `HEAD`), targets matching `path...` (default: all). |
+| `want build-git [ref] [path...] [--publish]` | Build the WANT module at a git revision's tree (default ref: `HEAD`), targets matching `path...` (default: all). |
 | `want config` | Print the resolved state directory (`WANT_STATE_DIR`). |
 | `want ui` | Interactive UI (must be run inside a git repo). |
 | `want help` | Usage. |
@@ -189,7 +189,8 @@ tests. A module's `main` is its single unassigned top-level expression (not
 
 ## 3. Writing `.want` (unit) files
 
-A unit file is a Spore body whose exports are exactly `.input` and `.do`.
+A unit file is a Spore body whose exports are `.input` and `.do`, plus an
+optional `.sink`.
 
 ```spore
 // build/example.want
@@ -214,6 +215,15 @@ paths = (#import "build/paths")
   re-rooted at the file's derived output name. A flat single-file FS lands
   exactly at the output path; any other entry lands beneath it. No `.output`
   is declared for a unit file, and no output filtering happens.
+- `.sink` — **optional**. A proc `\(ctx: build.SinkCtx) Unit`. It is not part
+  of a normal build: `want build --publish` runs it after the entire build is
+  green, in parallel with the other sinks, applied to its target's `do`
+  result. `build.SinkCtx` carries `jobs` (spawn child ops), `input` (the `do`
+  result), and `internet` (a capability port a network-capable child job can
+  be granted, as in `download.DownloadCtx`). Sinks are never cached, so every
+  `--publish` runs them again, and a sink in a submodule runs when the parent
+  build publishes. A sink in a `.wants` (multi) file is not supported and is
+  ignored.
 
 **Path rules** (both `.want` and `.wants`):
 

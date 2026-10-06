@@ -144,6 +144,47 @@ test "session compiles the ns stdlib package" {
     _ = try buildExpectClean(&session, "core:ns");
 }
 
+test "evalScript optional config fields are optional exports" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+    const io = std.testing.io;
+
+    // A config type with one required and one optional field: the optional
+    // field may be omitted (null), and when exported it must be the payload
+    // type itself (not a Maybe/Sum).
+    const Config = struct {
+        required: u8,
+        optional: ?u8,
+    };
+
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    {
+        const cfg = try session.evalScript(Config, io, allocator, ".required = 7\n");
+        try std.testing.expectEqual(@as(u8, 7), cfg.required);
+        try std.testing.expectEqual(@as(?u8, null), cfg.optional);
+    }
+    {
+        const cfg = try session.evalScript(Config, io, allocator, ".required = 7\n.optional = 9\n");
+        try std.testing.expectEqual(@as(u8, 7), cfg.required);
+        try std.testing.expectEqual(@as(?u8, 9), cfg.optional);
+    }
+    {
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
+        defer diags.deinit();
+        try std.testing.expectError(
+            error.CompileFailed,
+            session.buildScript(Config, &diags, io, allocator, ".required = 7\n.optional = \"nope\"\n"),
+        );
+        try std.testing.expect(diags.count() > 0);
+    }
+}
+
 test "lambda body calls an imported ns.get without a local alias" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

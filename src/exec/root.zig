@@ -309,7 +309,7 @@ pub const Executor = struct {
         errdefer self.download.state_dir.close(io);
         self.spore = Spore.Executor.init(try subStateDir(io, state_dir, "spore"));
         errdefer self.spore.state_dir.close(io);
-        self.want = want_exec.Executor.init(try subStateDir(io, state_dir, "want"));
+        self.want = want_exec.Executor.init(try subStateDir(io, state_dir, "want"), &self.mvm);
         errdefer self.want.state_dir.close(io);
         self.upload = Upload.Executor.init(try subStateDir(io, state_dir, "upload"), &self.linux);
         errdefer self.upload.state_dir.close(io);
@@ -404,13 +404,14 @@ pub const Executor = struct {
             const handled = catchSystemError(jc, result);
 
             // Cache store: only successful results are cached (the Cache
-            // contract), only for ops matched by shouldCache, and never when
-            // the root job's subtree touched non-hermetic state (a cache
-            // mount): a later run of the same task could observe different
-            // state, so reusing this result would be unsound. Best-effort: a
-            // failed write does not fail the job.
+            // contract), only for ops matched by shouldCache, never when the
+            // result is marked do_not_cache (the op had side effects), and
+            // never when the root job's subtree touched non-hermetic state (a
+            // cache mount): a later run of the same task could observe
+            // different state, so reusing this result would be unsound.
+            // Best-effort: a failed write does not fail the job.
             if (handled) |h| {
-                if (h == .ok and cacheable and !jc.system().hasNonHermetic(jc.fqid())) {
+                if (h == .ok and cacheable and !h.ok.do_not_cache and !jc.system().hasNonHermetic(jc.fqid())) {
                     self.cache.put(jc.io, task, jc.fqid(), h.ok.value) catch |err| {
                         logCacheError("put", err);
                     };

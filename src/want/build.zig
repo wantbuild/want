@@ -28,6 +28,7 @@ const SPORE_EXT = models.SPORE_EXT;
 const ModuleConfig = models.ModuleConfig;
 const Target = models.Target;
 const Plan = models.Plan;
+const Sink = models.Sink;
 
 /// renderDiags renders compile diagnostics against the config source they
 /// refer to, as `WANT:<line>:<col>: <msg>` lines. The result is owned by
@@ -762,6 +763,10 @@ pub const Build = struct {
     /// specs contains, along with every target it needs, transitively. An
     /// empty list selects the whole plan (the default whole-module build).
     query: []const pathset.PathSet,
+    /// publish makes run execute the plan's sinks after every selected target
+    /// and every sub-build has succeeded (see run). A plain build ignores
+    /// sinks even though the plan carries them.
+    publish: bool = false,
     // End parameters
 
     // Begin Build state
@@ -786,6 +791,9 @@ pub const Build = struct {
     /// targets is this module's planned targets, from the plan job's result,
     /// in path order. Set by plan.
     targets: ?[]const Target = null,
+    /// sinks is this module's planned sinks, from the plan job's result, in
+    /// planning-file order; each Sink's target indexes `targets`. Set by plan.
+    sinks: []const Sink = &.{},
     /// target_states holds one entry per planned target, in plan order: a
     /// target's progress during run's target phase. makeTarget waits on the
     /// entries of the targets it needs before it starts. Set by run.
@@ -796,13 +804,14 @@ pub const Build = struct {
     target_cond: std.Io.Condition = .init,
     // End Build state
 
-    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet) Build {
+    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
             .state = state,
             .srcfs = srcfs,
             .query = query,
+            .publish = publish,
             .modules = modules,
             .submodules = std.array_list.Managed(Submodule).init(state),
         };
@@ -900,6 +909,14 @@ pub const Build = struct {
         // build's last step.
         try self.awaitSubbuilds();
 
+        // The whole build is green: with publish, run the plan's sinks. A
+        // sink belongs to a unit target and consumes that target's do output
+        // (kept in its TargetState.raw); only sinks whose target the query
+        // selected run. Sinks are independent, so every one is scheduled
+        // before any is awaited and a failure never cancels or blocks the
+        // others; any failure leaves the build not-ok.
+        if (self.publish and all_ok) try self.runSinks(planned, selected, &all_ok);
+
         // Compose this module's output: every successful target's placed
         // result, plus every submodule's output placed at its root (a
         // submodule's output already contains its own submodules'). Sources
@@ -923,6 +940,76 @@ pub const Build = struct {
             .results = try results.toOwnedSlice(),
             .all_ok = all_ok,
         };
+    }
+
+    /// runSinks is the build's publish phase: it runs every selected unit
+    /// target's sink. Each sink is a want.sink child job carrying the target's
+    /// do result, so the sink proc receives its SinkCtx (jobs port, input,
+    /// internet) from the op. Every job is scheduled before any is awaited:
+    /// sinks run in parallel, and one sink's failure never cancels or blocks
+    /// another — it only clears all_ok.
+    fn runSinks(self: *Build, planned: []const Target, selected: []const bool, all_ok: *bool) !void {
+        const io = self.jc.io;
+        const alloc = self.jc.allocator;
+        if (self.sinks.len == 0) return;
+
+        // sink_for maps a plan target index to its sink. At most one unit
+        // file defines each target, so at most one sink names it.
+        const sink_for = try alloc.alloc(?models.SinkWork, planned.len);
+        defer alloc.free(sink_for);
+        for (sink_for) |*s| s.* = null;
+        for (self.sinks) |s| {
+            if (s.target < planned.len) sink_for[s.target] = s.work;
+        }
+
+        // Schedule every eligible sink first, collecting their job ids. A
+        // sink is eligible when its target was selected and produced a result
+        // to hand it.
+        var jobs = std.array_list.Managed(sys.Ctx.JobID).init(alloc);
+        defer jobs.deinit();
+        for (planned, 0..) |t, i| {
+            if (!selected[i]) continue;
+            const work = sink_for[i] orelse continue;
+            const raw = self.target_states[i].raw orelse continue;
+            const task = sys.Task{
+                .op_name = try myccanon.SmallString.init(exec.want_exec.OP_SINK),
+                .input = try self.jc.system().makeAnyValue(exec.want_exec.SinkTask, io, .{ .sink = work, .input = raw }),
+            };
+            const child = self.jc.spawn(task, self.jc.limits) catch |err| {
+                logErr("build: sink {s}: spawn failed: {s}", .{ t.defined_at.path, @errorName(err) });
+                all_ok.* = false;
+                continue;
+            };
+            self.jc.start(child) catch |err| {
+                logErr("build: sink {s}: start failed: {s}", .{ t.defined_at.path, @errorName(err) });
+                all_ok.* = false;
+                continue;
+            };
+            try jobs.append(child);
+        }
+        if (jobs.items.len > 0) std.log.info("build: module: {d} sink(s) running", .{jobs.items.len});
+
+        // Await every scheduled sink: none may outlive run, and no failure
+        // may stop the others.
+        for (jobs.items) |id| {
+            const fut = self.jc.future(id) catch |err| {
+                logErr("build: sink job {d}: no such job: {s}", .{ id, @errorName(err) });
+                all_ok.* = false;
+                continue;
+            };
+            const res = fut.await(io) catch |err| {
+                logErr("build: sink job {d} failed: {s}", .{ id, @errorName(err) });
+                all_ok.* = false;
+                continue;
+            };
+            switch (res) {
+                .ok => {},
+                .err => |val| {
+                    all_ok.* = false;
+                    self.logFailure("sink", id, val);
+                },
+            }
+        }
     }
 
     /// scanModules prepares this module and delegates its submodules. The WANT
@@ -979,6 +1066,8 @@ pub const Build = struct {
                 .input = try self.jc.system().makeAnyValue(exec.want_exec.BuildTask, io, .{
                     .srcfs = sub_srcfs,
                     .env = exec.want_exec.buildEnvID(io),
+                    // A publish build publishes in its submodules too.
+                    .publish = @intFromBool(self.publish),
                 }),
             };
             const child = try self.jc.spawn(task, self.jc.limits);
@@ -1067,11 +1156,12 @@ pub const Build = struct {
         };
         switch (res) {
             .ok => |ok| {
-                // The plan op returns this module's Plan; keep its config and
-                // targets for run's target phase.
+                // The plan op returns this module's Plan; keep its config,
+                // targets, and sinks for run's target and sink phases.
                 const pl = try self.jc.system().unwrapAnyValue(Plan, io, self.state, ok.value);
                 self.modcfg = pl.modcfg;
                 self.targets = pl.targets;
+                self.sinks = pl.sinks;
                 // Validate before any target runs: a plan that writes into a
                 // submodule's gap or over a source file fails here, with
                 // checkPlan logging each violation.
@@ -1332,12 +1422,15 @@ pub const Build = struct {
 
     /// TargetState is one target's progress in run's target phase: `done` is
     /// set once the target's mvm.apply job has finished (or its spawn failed),
-    /// so the targets that need it can start; `produced` is the finished
-    /// result placed in module-frame paths (see placeResult) — this target's
-    /// contribution to the derived filesystem its dependents read. It is null
-    /// until the target finishes and when it produced nothing readable.
+    /// so the targets that need it can start; `raw` is the finished do result
+    /// exactly as the proc returned it (the sink's input); `produced` is the
+    /// finished result placed in module-frame paths (see placeResult) — this
+    /// target's contribution to the derived filesystem its dependents read.
+    /// `raw` and `produced` are null until the target finishes and when it
+    /// produced nothing readable.
     const TargetState = struct {
         done: bool = false,
+        raw: ?wantfs.Segment = null,
         produced: ?wantfs.Segment = null,
     };
 
@@ -1354,13 +1447,15 @@ pub const Build = struct {
         }
     }
 
-    /// finishTarget marks the target at `index` done, records the placed
-    /// result it contributes to the derived filesystem (null when it failed
-    /// or produced nothing), and wakes the targets waiting on it.
-    fn finishTarget(self: *Build, index: u32, produced: ?wantfs.Segment) void {
+    /// finishTarget marks the target at `index` done, records the raw result
+    /// it produced (the sink's input) and the placed result it contributes to
+    /// the derived filesystem (both null when it failed or produced nothing),
+    /// and wakes the targets waiting on it.
+    fn finishTarget(self: *Build, index: u32, raw: ?wantfs.Segment, produced: ?wantfs.Segment) void {
         const io = self.jc.io;
         self.target_lock.lockUncancelable(io);
         defer self.target_lock.unlock(io);
+        self.target_states[index].raw = raw;
         self.target_states[index].produced = produced;
         self.target_states[index].done = true;
         self.target_cond.broadcast(io);
@@ -1389,7 +1484,7 @@ pub const Build = struct {
         // A failure anywhere below (a bad need, a failed spawn) marks this
         // target finished too, so the targets that need it never wait on a
         // target that will not run.
-        errdefer self.finishTarget(index, null);
+        errdefer self.finishTarget(index, null, null);
 
         // Block until every target this one needs has finished.
         for (target.needs) |need| try self.awaitTargetDone(need);
@@ -1451,12 +1546,15 @@ pub const Build = struct {
         // phase to report.
         const fut = try self.jc.future(child);
         const res = fut.await(io) catch null;
+        var raw_out: ?wantfs.Segment = null;
         var produced: ?wantfs.Segment = null;
         if (res) |r| switch (r) {
             .ok => |ok| {
                 // A successful target contributes its result, placed in
-                // module-frame paths, to the derived filesystem.
+                // module-frame paths, to the derived filesystem; the raw
+                // result is kept for the sink phase.
                 if (self.jc.system().unwrapAnyValue(wantfs.Segment, io, alloc, ok.value)) |raw| {
+                    raw_out = raw;
                     produced = placeResult(io, alloc, self.jc.store, target, raw) catch |err| blk: {
                         logErr("build: target {s}: unplaceable result: {s}", .{ target.defined_at.path, @errorName(err) });
                         break :blk null;
@@ -1467,7 +1565,7 @@ pub const Build = struct {
             },
             .err => {},
         };
-        self.finishTarget(index, produced);
+        self.finishTarget(index, raw_out, produced);
         return child;
     }
 };

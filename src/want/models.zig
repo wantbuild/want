@@ -76,14 +76,52 @@ pub const DepWork = myc.Proc(MycBuildCtx, MycFS);
 /// build.FS` proc conforms; the real output descriptor rides in the value.
 pub const Work = myc.Proc(MycBuildCtx, myc.AnyValue);
 
+/// SinkCtx is the context handed to a unit wantfile's .sink proc: the build's
+/// job port (so the sink can spawn child ops), the FS the target's do proc
+/// produced (as `input`), and an internet capability port. It mirrors the
+/// spore stdlib's build.SinkCtx (`(#Struct {.jobs = JobCtx .input = FS
+/// .internet = (#Port Unit Unit)})`). By convention the jobs port comes first,
+/// matching build.Ctx and download.DownloadCtx.
+pub const SinkCtx = struct {
+    jobs: exec.JobPort,
+    input: wantfs.Segment,
+    internet: myc.Port(void, void),
+};
+
+/// MycSinkCtx is SinkCtx mapped into its marshaled (mycelium) form: the
+/// annotated Distinct the Proc type system and descriptors address. SinkCtx
+/// is capability-carrying, so SinkWork's in-type uses this mapping while the
+/// host constructs and marshals the plain SinkCtx struct.
+pub const MycSinkCtx = zigcelium.typeOfMarshal(SinkCtx);
+
+/// SinkWork is a unit wantfile's sink proc: `(#Proc build.SinkCtx Unit)`. Its
+/// output is Unit: a sink does its work through its context (jobs and the
+/// internet capability) and returns nothing.
+pub const SinkWork = myc.Proc(MycSinkCtx, myc.Unit);
+
+/// Sink pairs a unit wantfile's .sink proc with the target whose do output it
+/// consumes. The proc runs after the whole build is green (see Build.run),
+/// applied to the do result as SinkCtx.input.
+pub const Sink = struct {
+    /// target indexes Plan.targets (after the plan's topological sort).
+    target: u32,
+    /// work is the .sink proc.
+    work: SinkWork,
+};
+
 /// UnitFile is the shape a unit-wantfile (`.want`) compiles against: its
-/// `.input`/`.do` exports name the fields (DESIGN unit-wantfile). The file's
-/// output path is derived from its name (hello.txt.want produces hello.txt),
-/// so no output is declared. Its input lists are pathset.PathSet wire values,
-/// whose spore definition (stdlib/build/paths) is kept in case-order sync.
+/// `.input`/`.do` exports name the fields (DESIGN unit-wantfile), plus an
+/// optional `.sink` proc run after the target's do. The file's output path is
+/// derived from its name (hello.txt.want produces hello.txt), so no output is
+/// declared. Its input lists are pathset.PathSet wire values, whose spore
+/// definition (stdlib/build/paths) is kept in case-order sync.
 pub const UnitFile = struct {
     input: []const pathset.PathSet,
     do: Work,
+    /// sink is the file's optional post-build side effect: absent when the
+    /// file exports no `.sink`. An optional field is an optional export (see
+    /// spore.moduleAsStruct).
+    sink: ?SinkWork,
 };
 
 /// MultiFile is the shape a multi-wantfile (`.wants`) compiles against: its
@@ -149,6 +187,10 @@ pub const Plan = struct {
     /// WANT file.
     modcfg: ModuleConfig,
     targets: []const Target,
+    /// sinks holds the unit wantfiles' .sink procs, one per unit target that
+    /// exported one, in planning-file order. Each Sink's `target` indexes
+    /// `targets` (rewritten by the planner's topological sort).
+    sinks: []const Sink,
     /// submods names the module's direct submodules, relative to its root, in
     /// ascending path order (the order the module scan finds them in). A
     /// Target's need_submodules indexes this list.

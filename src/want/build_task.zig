@@ -20,6 +20,9 @@ pub fn task(ctx: *anyopaque, io: std.Io, alloc: std.mem.Allocator, wo: stores.WO
     const input = try bsys.makeAnyValue(exec.want_exec.BuildTask, io, .{
         .srcfs = seg,
         .env = exec.want_exec.buildEnvID(io),
+        // Pipeline builds (the watch/UI) never publish; sinks are a `want
+        // build --publish` action.
+        .publish = 0,
     });
     return .{ .op_name = op, .input = input };
 }

@@ -278,7 +278,8 @@ fn isPlanningFile(path: []const u8) bool {
 fn parseConfig(self: *Self) anyerror!models.ModuleConfig {
     const io = self.jc.io;
     const alloc = self.alloc;
-    // Per-eval scratch: freed for real as the eval unwinds (see evalScriptD).
+    // Per-parse scratch: freed for real as the compile unwinds (see
+    // Session.buildScript).
     const scratch = self.jc.allocator;
     const path = models.MODULE_CONFIG_PATH;
 
@@ -290,7 +291,7 @@ fn parseConfig(self: *Self) anyerror!models.ModuleConfig {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
     defer diags.deinit();
-    return self.cfg_session.evalScriptD(models.ModuleConfig, &diags, io, scratch, alloc, src) catch |err| switch (err) {
+    return parseScript(self.cfg_session, models.ModuleConfig, src, io, scratch, alloc, &diags) catch |err| switch (err) {
         error.CompileFailed => {
             // The rendered diagnostics are the plan's failure message; run
             // owns the string once appended.
@@ -302,18 +303,36 @@ fn parseConfig(self: *Self) anyerror!models.ModuleConfig {
     };
 }
 
-/// parseFile compiles the planning file at `path` as a script through the
-/// Planner's planning session: a .wants file against MultiFile and a .want
-/// file against UnitFile. The file's source is read from cfgfs. `path` is
-/// borrowed from run, which owns the copy and keeps it alive until the parse
-/// is awaited. The result's blobs are synced into the job store, so the parsed
-/// Procs outlive the compile. A file that does not compile yields a `fail`
-/// with its rendered diagnostics: compile failures are collected by run, not
-/// raised here.
+/// parseScript is the plan-time evaluation of one planning input: the file's
+/// source is first compiled into a spore Module through `session` (with T's
+/// expected export types), then T is assembled from the module. A module with
+/// a main entry (e.g. a WANT written as a struct literal) evaluates it as T
+/// through moduleMain; one whose value is its exports (e.g. a `.want` body of
+/// `.input`/`.do`) is assembled by moduleAsStruct. The module is built first
+/// so the compile and the assembly fail separately, each with its own
+/// diagnostics. `result_alloc` (the plan arena) owns the assembled value,
+/// whose Procs live in the session's store.
+fn parseScript(session: *spore.Session, comptime T: type, src: []const u8, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, diags: *spore.Diagnostics) !T {
+    const mod = try session.buildScript(T, diags, io, scratch, src);
+    if (try mod.hasMain(io, scratch, session.ro())) {
+        return spore.moduleMain(T, diags, io, scratch, result_alloc, session.ro(), session.wo(), mod);
+    }
+    return spore.moduleAsStruct(T, diags, io, scratch, result_alloc, session.ro(), mod);
+}
+
+/// parseFile compiles the planning file at `path` through the Planner's
+/// planning session: a .wants file against MultiFile and a .want file against
+/// UnitFile. The file's source is read from cfgfs. `path` is borrowed from
+/// run, which owns the copy and keeps it alive until the parse is awaited.
+/// The result's blobs are synced into the job store, so the parsed Procs
+/// outlive the compile. A file that does not compile yields a `fail` with its
+/// rendered diagnostics: compile failures are collected by run, not raised
+/// here.
 fn parseFile(self: *Self, path: []const u8) anyerror!Parsed {
     const io = self.jc.io;
     const alloc = self.alloc;
-    // Per-eval scratch: freed for real as the eval unwinds (see evalScriptD).
+    // Per-parse scratch: freed for real as the compile unwinds (see
+    // Session.buildScript).
     const scratch = self.jc.allocator;
     const session = self.session orelse return error.NoPlanningSession;
 
@@ -323,13 +342,13 @@ fn parseFile(self: *Self, path: []const u8) anyerror!Parsed {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
     defer diags.deinit();
     if (std.mem.endsWith(u8, path, models.WANTS_EXT)) {
-        const file = session.evalScriptD(models.MultiFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
+        const file = parseScript(session, models.MultiFile, src, io, scratch, alloc, &diags) catch |err| switch (err) {
             error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
             else => return err,
         };
         return .{ .multi = file };
     }
-    const file = session.evalScriptD(models.UnitFile, &diags, io, scratch, alloc, src) catch |err| switch (err) {
+    const file = parseScript(session, models.UnitFile, src, io, scratch, alloc, &diags) catch |err| switch (err) {
         error.CompileFailed => return .{ .fail = try renderDiags(alloc, path, src, &diags) },
         else => return err,
     };
@@ -379,7 +398,8 @@ fn lineCol(src: []const u8, offset: u32) struct { line: usize, col: usize } {
 /// deterministic: one target per unit file, one per entry of a multi file's
 /// .targets list. Each target carries its provenance (defined_at), its inputs
 /// normalized to module-root-relative paths, and its outputs in the frame of
-/// its planning file's directory.
+/// its planning file's directory. A unit file that exports `.sink` adds one
+/// Sink to the plan, referring to that file's target.
 ///
 /// A file whose compile or target conversion fails is reported into
 /// `diagnostics` and skipped; the sweep continues, so one run surfaces every
@@ -443,6 +463,11 @@ pub fn run(self: *Self) !models.Plan {
         for (targets.items) |t| freeTarget(alloc, t);
         targets.deinit();
     }
+    // sinks collects one entry per unit target that exported a .sink, in the
+    // same order the targets are appended; each entry's target indexes
+    // `targets` (the topological sort below remaps it).
+    var sinks = std.array_list.Managed(models.Sink).init(alloc);
+    errdefer sinks.deinit();
     for (futures.items, 0..) |*future, i| {
         const path = paths.items[i];
         // Every parse task is awaited even after an earlier failure: a task
@@ -463,7 +488,9 @@ pub fn run(self: *Self) !models.Plan {
             },
             .unit => |file| {
                 if (unitTarget(self, path, file)) |t| {
+                    const idx: u32 = @intCast(targets.items.len);
                     try targets.append(t);
+                    if (file.sink) |work| try sinks.append(.{ .target = idx, .work = work });
                 } else |err| {
                     if (first_err == null) first_err = err;
                 }
@@ -489,6 +516,8 @@ pub fn run(self: *Self) !models.Plan {
         for (owned) |t| freeTarget(alloc, t);
         alloc.free(owned);
     }
+    const owned_sinks = try sinks.toOwnedSlice();
+    errdefer alloc.free(owned_sinks);
     // A target may not write into a submodule: a submodule's subtree is a gap
     // in this module, built by its own build, which the parent may only read.
     // Violations are reported like any other plan problem.
@@ -507,8 +536,9 @@ pub fn run(self: *Self) !models.Plan {
     // `submods`.
     try computeNeedSubmodules(alloc, owned, self.submods);
     // The plan is always topologically sorted: every target lands after the
-    // targets it needs, and its needs indexes are rewritten to the new order.
-    try self.topologize(alloc, owned);
+    // targets it needs, its needs indexes are rewritten to the new order, and
+    // the sinks' target indexes follow their targets.
+    try self.topologize(alloc, owned, owned_sinks);
 
     // A module without a parsed root WANT is not a module (DESIGN): the plan
     // has no config to carry.
@@ -516,6 +546,7 @@ pub fn run(self: *Self) !models.Plan {
     const plan = models.Plan{
         .modcfg = modcfg,
         .targets = owned,
+        .sinks = owned_sinks,
         .submods = self.submods,
     };
     std.log.info("plan: {d} target(s) from {d} planning file(s)", .{ plan.targets.len, futures.items.len });
@@ -680,9 +711,11 @@ fn reportDepFailure(self: *Self, dep: models.Dep, val: myc.AnyValue) !void {
 /// topologize reorders `targets` so every target follows the targets it needs
 /// (`needs`, indexes into `targets`), rewriting each needs list to the new
 /// indexes. Ties keep path order: among the targets whose needs are all
-/// placed, the earliest stays earliest. A need that names no planned target
-/// and a cycle of needs are reported as diagnostics and fail the plan.
-fn topologize(self: *Self, alloc: std.mem.Allocator, targets: []models.Target) !void {
+/// placed, the earliest stays earliest. Sinks index targets too, so their
+/// target indexes are rewritten with the same permutation. A need that names
+/// no planned target and a cycle of needs are reported as diagnostics and fail
+/// the plan.
+fn topologize(self: *Self, alloc: std.mem.Allocator, targets: []models.Target, sinks: []models.Sink) !void {
     const n = targets.len;
     if (n == 0) return;
 
@@ -732,13 +765,15 @@ fn topologize(self: *Self, alloc: std.mem.Allocator, targets: []models.Target) !
         count += 1;
     }
 
-    // Reorder the targets and rewrite every needs index into the new order.
+    // Reorder the targets and rewrite every needs and sink-target index into
+    // the new order.
     const sorted = try alloc.alloc(models.Target, n);
     defer alloc.free(sorted);
     for (order, 0..) |old, k| sorted[k] = targets[old];
     for (sorted) |*t| {
         for (t.needs) |*need| need.* = new_index[need.*];
     }
+    for (sinks) |*s| s.target = new_index[s.target];
     @memcpy(targets, sorted);
 }
 

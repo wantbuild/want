@@ -34,6 +34,26 @@ fn MLFieldType(comptime T: type, comptime i: usize) type {
     return ML.base_elem.fields[i];
 }
 
+/// isOptionalField reports whether T's i-th field is a Zig optional. An
+/// optional field is an optional config export: a body may omit it (the
+/// assembled value is null), and when present it must have the payload type.
+fn isOptionalField(comptime T: type, comptime i: usize) bool {
+    return @typeInfo(@typeInfo(T).@"struct".field_types[i]) == .optional;
+}
+
+/// MLPresentFieldType returns the mycelium wire type T's i-th field is
+/// compiled against when exported: the field's own wire type, or for an
+/// optional field its payload's type — an optional export is absent or the
+/// payload itself, never a Maybe/Sum value.
+fn MLPresentFieldType(comptime T: type, comptime i: usize) type {
+    if (comptime isOptionalField(T, i)) {
+        const F = @typeInfo(T).@"struct".field_types[i];
+        const M = zmyc.marshallerOf(T);
+        return M.typeOfMarshal(@typeInfo(F).optional.child);
+    }
+    return MLFieldType(T, i);
+}
+
 /// evalMain loads a module's entry value and returns it as T. A Lazy entry is
 /// forced on the mvm; a constant entry is unwrapped directly. A module with
 /// no entry records the script diagnostic and fails.
@@ -53,6 +73,71 @@ fn evalMain(comptime T: type, io: std.Io, scratch: std.mem.Allocator, result_all
         return try M.unmarshal(T, result_alloc, io, ro, value);
     }
     return try M.unwrapAnyValue(T, io, result_alloc, ro, av);
+}
+
+/// moduleMain evaluates a compiled module's main entry as T: the single
+/// unassigned top-level expression a script ends with (a trailing lambda
+/// becomes a Proc, an SExpr a Lazy). A module without a main records the
+/// script diagnostic into `out` (or an internal arena when null) and fails
+/// with error.CompileFailed. `scratch` frees the VM state and unwrap copies
+/// as the call unwinds; `result_alloc` owns the unmarshalled result.
+pub fn moduleMain(comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, mod: Module) !T {
+    var internal = Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
+    defer internal.deinit();
+    const diags: *Diagnostics = out orelse &internal;
+    return evalMain(T, io, scratch, result_alloc, ro, wo, diags, mod);
+}
+
+/// moduleAsStruct assembles a config-shaped T (an annotated Distinct Struct,
+/// see isConfigType) from a compiled module's exported fields, one field per
+/// export. A Zig optional field is an optional export: a missing export is
+/// null and a present one must have the payload type (the compiler constrains
+/// it when the module came from buildScript). The module's main entry is not
+/// consulted: exports are the struct's fields. A non-config T has no fields
+/// to assemble — evaluate such a module with moduleMain instead — so this
+/// records "script must end with an expression" and fails. `scratch` frees
+/// the namespace lookups and diagnostics as the call unwinds; `result_alloc`
+/// owns the unmarshalled result.
+pub fn moduleAsStruct(comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, s: stores.RO, mod: Module) !T {
+    var internal = Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
+    defer internal.deinit();
+    const diags: *Diagnostics = out orelse &internal;
+
+    if (comptime isConfigType(T)) {
+        return moduleAsStructFields(T, diags, io, scratch, result_alloc, s, mod);
+    }
+    try diags.append("script must end with an expression", 0, 0);
+    return error.CompileFailed;
+}
+
+/// moduleAsStructFields is moduleAsStruct's field assembly for a config-shaped
+/// T: every export is looked up by field name and unmarshalled into the
+/// field. Optional fields may be absent.
+fn moduleAsStructFields(comptime T: type, diags: *Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, s: stores.RO, mod: Module) !T {
+    const M = comptime zmyc.marshallerOf(T);
+    var result: T = undefined;
+    inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, 0..) |name, ftype, i| {
+        const av = try myccanon.nsGet(io, scratch, s, mod.ns, name);
+        if (comptime isOptionalField(T, i)) {
+            if (av) |present| {
+                const child = @typeInfo(ftype).optional.child;
+                @field(result, name) = @as(ftype, try M.unwrapAnyValue(child, io, result_alloc, s, present));
+            } else {
+                @field(result, name) = null;
+            }
+        } else {
+            const present = av orelse {
+                const msg = try std.fmt.allocPrint(scratch, "missing module export '{s}'", .{name});
+                defer scratch.free(msg);
+                try diags.append(msg, 0, 0);
+                return error.CompileFailed;
+            };
+            const FW = MLFieldType(T, i);
+            const wire = try myc.load(FW, io, s, .{ .cid = present.ref.cid });
+            @field(result, name) = try M.unmarshal(ftype, result_alloc, io, s, wire);
+        }
+    }
+    return result;
 }
 
 const File = compiler.File;
@@ -510,31 +595,38 @@ pub const Session = struct {
     }
 
     // evalScript compiles `script` as a one-file module and evaluates its
-    // entry, returning the result unmarshalled into the Zig type `T`. The
-    // compiler is given the result type as an expected type, so
-    // context-typed literals (lists, structs) coerce correctly; a
-    // config-shaped T is assembled from its exported fields. Imports are
-    // resolved from the Session's sources and the standard library; the
-    // script and its dependencies are compiled and run in the session's
-    // store, and the mycelium result lives there too.
+    // entry, returning the result unmarshalled into the Zig type `T`. A
+    // module with a main entry evaluates it as T (see moduleMain); otherwise
+    // a config-shaped T is assembled from the module's exported fields (see
+    // moduleAsStruct). The compiler is given the result type as an expected
+    // type, so context-typed literals (lists, structs) coerce correctly.
+    // Imports are resolved from the Session's sources and the standard
+    // library; the script and its dependencies are compiled and run in the
+    // session's store, and the mycelium result lives there too. One allocator
+    // serves both scratch and result for one-shot evals.
     pub fn evalScript(self: *Self, comptime T: type, io: std.Io, alloc: std.mem.Allocator, script: []const u8) !T {
-        // One allocator serves both scratch and result for one-shot evals.
-        return self.evalScriptD(T, null, io, alloc, alloc, script);
+        const mod = try self.buildScript(T, null, io, alloc, script);
+        if (try mod.hasMain(io, alloc, self.ro())) {
+            return moduleMain(T, null, io, alloc, alloc, self.ro(), self.wo(), mod);
+        }
+        return moduleAsStruct(T, null, io, alloc, alloc, self.ro(), mod);
     }
 
-    // evalScriptD is evalScript with an optional diagnostics out-param: when
-    // `out` is set, compile diagnostics are recorded into it (the caller owns
-    // and deinits it) so a failed script can be reported with the reason.
-    // Evals on one Session share its store and module cache, so their common
-    // imports compile once.
+    // buildScript compiles `script` (a one-file spore module) into a Module
+    // and returns it. The compiler is expected-type mapped from T: the result
+    // type under the empty name, plus, for a config-shaped T (an annotated
+    // Distinct Struct), every export field's type, so a body of exports is
+    // compiled against its field types (and a trailing expression against the
+    // result type). A Zig optional field is an optional export and is
+    // constrained to its payload type (see MLPresentFieldType); whether it is
+    // present is moduleAsStruct's business.
     //
-    // `scratch` backs everything the eval frees before returning: the VM's
-    // state, unwrap copies, marshalling buffers, and the diagnostics arena. It
-    // should be an allocator that really frees (the job allocator), not a
-    // scope arena: with a plan-lifetime arena every eval's VM would accumulate
-    // there. `result_alloc` owns the unmarshalled result, which the caller
-    // keeps (the plan arena).
-    pub fn evalScriptD(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, script: []const u8) !T {
+    // When `out` is set, compile diagnostics are recorded into it (the caller
+    // owns and deinits it) and error.CompileFailed is returned once any were
+    // recorded, so the caller can report them with the reason. `scratch`
+    // backs everything the compile frees before returning and should be an
+    // allocator that really frees (the job allocator), not a scope arena.
+    pub fn buildScript(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, script: []const u8) !Module {
         const store_ro = self.ro();
         const store_wo = self.wo();
 
@@ -569,6 +661,8 @@ pub const Session = struct {
         // The expected-type map: the result type under the empty name always,
         // plus every field of a config-shaped T (an annotated Distinct
         // Struct), so a body of exports is compiled against its field types.
+        // An optional field is an optional export and is constrained to its
+        // payload type (see MLPresentFieldType).
         const M = comptime zmyc.marshallerOf(T);
         const MT = M.typeOfMarshal(T);
         const n_extra = comptime if (isConfigType(T)) @typeInfo(T).@"struct".field_names.len else 0;
@@ -577,7 +671,7 @@ pub const Session = struct {
         var n: usize = 1;
         if (comptime isConfigType(T)) {
             inline for (@typeInfo(T).@"struct".field_names, 0..) |name, i| {
-                const FW = MLFieldType(T, i);
+                const FW = MLPresentFieldType(T, i);
                 entries[n] = .{ .name = name, .ty = try zmyc.deriveAnyType(FW, io, store_wo) };
                 n += 1;
             }
@@ -585,29 +679,7 @@ pub const Session = struct {
 
         const mod = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, .{ .entries = entries[0..n] }, self.prelude, diags);
         if (diags.count() > 0) return error.CompileFailed;
-
-        if (comptime isConfigType(T)) {
-            // A config runs its main when it has one; otherwise its exports
-            // are its fields.
-            if (try mod.hasMain(io, scratch, store_ro)) {
-                return try evalMain(T, io, scratch, result_alloc, store_ro, store_wo, diags, mod);
-            }
-            var result: T = undefined;
-            inline for (@typeInfo(T).@"struct".field_names, @typeInfo(T).@"struct".field_types, 0..) |name, ftype, i| {
-                const FW = MLFieldType(T, i);
-                const av = (try myccanon.nsGet(io, scratch, store_ro, mod.ns, name)) orelse {
-                    const msg = try std.fmt.allocPrint(scratch, "missing module export '{s}'", .{name});
-                    defer scratch.free(msg);
-                    try diags.append(msg, 0, 0);
-                    return error.CompileFailed;
-                };
-                const wire = try myc.load(FW, io, store_ro, .{ .cid = av.ref.cid });
-                @field(result, name) = try M.unmarshal(ftype, result_alloc, io, store_ro, wire);
-            }
-            return result;
-        }
-
-        return try evalMain(T, io, scratch, result_alloc, store_ro, store_wo, diags, mod);
+        return mod;
     }
 
     // sourceFor returns the source that owns `path`: a "name:path" import

@@ -19,6 +19,9 @@ pub const BuildCtx = models.BuildCtx;
 pub const ModuleConfig = models.ModuleConfig;
 pub const Target = models.Target;
 pub const Work = models.Work;
+pub const Sink = models.Sink;
+pub const SinkCtx = models.SinkCtx;
+pub const SinkWork = models.SinkWork;
 
 pub const Planner = @import("planner.zig");
 pub const STDLIB = Planner.StdLib;
