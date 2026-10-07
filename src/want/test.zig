@@ -227,6 +227,16 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(filter_at, host_filter);
 
+    // want.file's FileTask: bytes plus mode, constructed by spore and
+    // unwrapped by the host want.file op.
+    const filetask_at = try resolveStdlibType(io, alloc, &session, "want:build", "FileTask");
+    const host_filetask = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(exec.want_exec.FileTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(filetask_at, host_filetask);
+
     // build.Ctx: the Struct a target's do proc runs against, carrying the
     // typed jobs port and the input tree. The host marshals want_exec.BuildCtx
     // as the mvm.apply input, so the two descriptors must be byte-identical.
@@ -258,6 +268,27 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(sctx_at, host_sctx);
+
+    // build.GitInfo: the revision a build-git build binds under metadata's
+    // "git" key.
+    const ginfo_at = try resolveStdlibType(io, alloc, &session, "want:build", "GitInfo");
+    const host_ginfo = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(want.GitInfo),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(ginfo_at, host_ginfo);
+
+    // core:ns's NS: the namespace shape BuildCtx.metadata and
+    // SinkCtx.metadata carry. The host's canonical NS must derive to the same
+    // plain `(#List (#Product String AnyValue))` descriptor.
+    const ns_at = try resolveStdlibType(io, alloc, &session, "core:ns", "NS");
+    const host_ns = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(myccanon.NS),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(ns_at, host_ns);
 
     // download.CheckedTask: the download.checked input. Its fs Proc takes
     // Product[DownloadCtx, AnyValue] and returns an FS, and the task carries
@@ -304,6 +335,46 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(result_at, host_result);
+}
+
+test "Build git metadata round-trips GitInfo under the git key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+    const io = std.testing.io;
+    const rw = store.rw();
+
+    // A sha1 object ID occupies the low 160 bits of commit_id; the zero-pad
+    // is implicit in the u256.
+    const sha1: u160 = 0xdeadbeefcafef00d0123456789abcdef01234567;
+    var refs = [_][]const u8{ "refs/heads/main", "refs/remotes/origin/main" };
+    var tags = [_][]const u8{"v1.2.3"};
+    const ns = try want.gitMetadata(io, rw.wo(), .{
+        .commit_id = sha1,
+        .refs = refs[0..],
+        .tags = tags[0..],
+        .initial_ref = "release/v1",
+    });
+
+    const av = (try myccanon.nsGet(io, alloc, rw.ro(), ns, "git")) orelse return error.MissingGitEntry;
+    const got = try exec.task_marshaller.unwrapAnyValue(want.GitInfo, io, alloc, rw.ro(), av);
+    defer {
+        for (got.refs) |name| alloc.free(name);
+        alloc.free(got.refs);
+        for (got.tags) |name| alloc.free(name);
+        alloc.free(got.tags);
+        alloc.free(got.initial_ref);
+    }
+    try std.testing.expectEqual(@as(u256, sha1), got.commit_id);
+    try std.testing.expectEqual(@as(usize, 2), got.refs.len);
+    try std.testing.expectEqualStrings("refs/heads/main", got.refs[0]);
+    try std.testing.expectEqualStrings("refs/remotes/origin/main", got.refs[1]);
+    try std.testing.expectEqual(@as(usize, 1), got.tags.len);
+    try std.testing.expectEqualStrings("v1.2.3", got.tags[0]);
+    try std.testing.expectEqualStrings("release/v1", got.initial_ref);
 }
 
 test "want stdlib ctxPort extracts the Maybe payload" {
@@ -360,7 +431,7 @@ test "want stdlib ctxPort extracts the Maybe payload" {
         .key = try myc.String.init(io, wo, "stdout"),
         .value = try myc.AnyValue.init(Port, io, wo, port),
     }};
-    const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, io, wo, entries[0..]);
+    const ns = try myccanon.makeNS(io, wo, entries[0..]);
     const input = try zigcelium.makeAnyValue(mvm.NS, io, wo, ns);
 
     // The entry has the declared type (Proc AnyValue (Port Unit Unit)); the
@@ -421,7 +492,7 @@ test "assembleCtx sys port descriptor matches the spore (Port JobReq JobResp)" {
         .key = try myc.String.init(io, wo, "sys"),
         .value = sys_av,
     }};
-    const ns = try mvm.ns_marshaller.marshal([]mvm.NSEntry, io, wo, entries[0..]);
+    const ns = try myccanon.makeNS(io, wo, entries[0..]);
     const input = try zigcelium.makeAnyValue(mvm.NS, io, wo, ns);
 
     // The entry produces an AnyType; its body never reads its context, so the
@@ -710,6 +781,7 @@ const PlanFixture = struct {
                 .cfgfs = self.root,
                 .submods = try zigcelium.marshal([]const []const u8, io, rw.wo(), self.submods),
                 .stdlib = stdlib,
+                .metadata = try myccanon.makeNS(io, rw.wo(), &.{}),
             }),
         };
         const spawned = try self.system.spawn(rw.ro(), task);
@@ -1286,6 +1358,25 @@ const buildUnitSnippet =
     \\
 ;
 
+// buildMetadataSnippet is a unit wantfile whose do proc branches on the build
+// metadata: with a non-empty namespace it picks input.txt into the derived
+// output, with an empty one it returns an empty directory instead. The
+// derived output is produced only when the target's BuildCtx carried
+// metadata.
+const buildMetadataSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./input.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS {
+    \\  jc = ctx.jobs
+    \\  (#match (#eq (ns.len ctx.metadata) (B32 0)) {
+    \\      0 => (build.pick jc ctx.input "input.txt"),
+    \\      1 => (build.emptyDir jc),
+    \\  })
+    \\}
+    \\
+;
+
 // buildTreeSnippet returns a whole tree from its do proc: the tree shifts
 // beneath the derived output path (hello.txt/blob), exercising the
 // directory case of the unit-output shift.
@@ -1375,6 +1466,32 @@ test "build/zig-pkg.want fetches the pinned package directory" {
     try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
     try std.testing.expectEqualStrings("zig-pkg", plan.targets[0].output[0].unit);
     // The do proc compiled to a real Proc.
+    try std.testing.expect(plan.targets[0].work.prog.has_data);
+}
+
+test "plan compiles the git metadata smoke wantfile" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // The live stdlib/git/metadata.want resolves its unit output from the
+    // build metadata; planning it verifies build.GitInfo and build.file
+    // type-check against the stdlib. An actual build-git materializes the
+    // file; a plain build (empty metadata) produces nothing.
+    const data = try liveSource(alloc, "stdlib/git/metadata.want");
+
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}" },
+        .{ .path = "git/metadata.want", .data = data },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    try std.testing.expectEqual(@as(usize, 1), plan.targets.len);
+    try std.testing.expectEqualStrings("git/metadata.want", plan.targets[0].defined_at.path);
+    // The unit output is derived from the file name.
+    try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
+    try std.testing.expectEqualStrings("metadata", plan.targets[0].output[0].unit);
     try std.testing.expect(plan.targets[0].work.prog.has_data);
 }
 
@@ -1611,11 +1728,19 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
 }
 
 /// runBuildOutput runs `srcfs` as a root want.build job in `system` with the
-/// given build query and returns the build's Output, or its error.
+/// given build query and returns the build's Output, or its error. It is a
+/// workspace build: no metadata.
 fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool) anyerror!want.Output {
+    return runBuildOutputMeta(system, srcfs, query, publish, null);
+}
+
+/// runBuildOutputMeta is runBuildOutput with an optional metadata namespace:
+/// null is the empty namespace, a value is what `build-git` would pass.
+fn runBuildOutputMeta(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, metadata: ?myccanon.NS) anyerror!want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
-    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish);
+    const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish, md);
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
         .ok => |v| v.value,
@@ -1663,7 +1788,12 @@ test "Build caches the root task and keys it by build environment" {
         fn make(io2: std.Io, s: *sys.System, seg: wantfs.Segment, env: stores.CID, publish: u1) !sys.Task {
             return .{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
-                .input = try s.makeAnyValue(exec.want_exec.BuildTask, io2, .{ .srcfs = seg, .env = env, .publish = publish }),
+                .input = try s.makeAnyValue(exec.want_exec.BuildTask, io2, .{
+                    .srcfs = seg,
+                    .env = env,
+                    .publish = publish,
+                    .metadata = try myccanon.makeNS(io2, s.fsstore.rw().wo(), &.{}),
+                }),
             };
         }
     }.make;
@@ -1912,6 +2042,9 @@ const BuildCase = struct {
     query: []const want.PathSet = &.{},
     /// publish runs the plan's sinks (the `--publish` flag).
     publish: bool = false,
+    /// git_info, when set, is bound into the run's metadata namespace (as
+    /// `build-git` does); unset runs with the empty namespace.
+    git_info: ?want.GitInfo = null,
     /// want_err is the error the build should surface, or null on success.
     want_err: ?anyerror,
     /// check, when set, inspects a successful build's output.
@@ -1944,7 +2077,8 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     // Get the case's tree into this system's store, then build it.
     const rw = system.fsstore.rw();
     try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, case.fixtures, rw.wo(), case.srcfs);
-    const out = runBuildOutput(&system, case.srcfs, case.query, case.publish) catch |err| {
+    const metadata = if (case.git_info) |info| try want.gitMetadata(io, rw.wo(), info) else null;
+    const out = runBuildOutputMeta(&system, case.srcfs, case.query, case.publish, metadata) catch |err| {
         try std.testing.expectEqual(case.want_err, @as(?anyerror, err));
         return;
     };
@@ -1967,6 +2101,12 @@ test "Build" {
     const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n");
     const input_file = try file(io, fw.wo(), "input.txt", 0o100644, "hi from the table\n");
     const unit_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildUnitSnippet);
+    const metadata_file = try file(io, fw.wo(), "meta.txt.want", 0o100644, buildMetadataSnippet);
+    // The live metadata smoke wantfile: under git metadata it resolves to the
+    // revision's initial ref through want.file.
+    const live_metadata = try liveSource(alloc, "stdlib/git/metadata.want");
+    defer alloc.free(live_metadata);
+    const git_metadata_file = try file(io, fw.wo(), "git/metadata.want", 0o100644, live_metadata);
     const tree_file = try file(io, fw.wo(), "hello.txt.want", 0o100644, buildTreeSnippet);
     const read_tree_file = try file(io, fw.wo(), "read-tree.want", 0o100644, readTreeSnippet);
     const pick_dir_file = try file(io, fw.wo(), "pick-dir.want", 0o100644, pickDirSnippet);
@@ -2009,6 +2149,11 @@ test "Build" {
         .{ .path = "pick-dir/main.zig", .data = "pub fn main() void {}" },
         .{ .path = "pick-dir/util/util.sp", .data = "x = 1\n" },
     };
+    // The GitInfo the metadata rows bind. The names only need to live until
+    // gitMetadata marshals them (and the rows' GitInfos) into each System's
+    // store.
+    var metadata_refs = [_][]const u8{"refs/heads/main"};
+    var metadata_tags = [_][]const u8{"v1"};
     // Directory entries as they are stored: with a trailing slash (see
     // wantfs.comparePaths).
     const src_dir_entry = wantfs.Entry{ .key = .{ .path = "src/", .end_at = 0 }, .value = .{ .info = .{ .mode = 0o040755 } } };
@@ -2302,6 +2447,57 @@ test "Build" {
             }),
             .publish = true,
             .want_err = error.SubbuildFailed,
+        },
+        // A build with metadata: the target's BuildCtx carries the "git"
+        // entry, so its do proc picks the input into the derived output.
+        .{
+            .name = "metadata reaches target",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                input_file[0],    input_file[1],
+                metadata_file[0], metadata_file[1],
+            }),
+            .git_info = .{
+                .commit_id = 0x0123456789abcdef,
+                .refs = metadata_refs[0..],
+                .tags = metadata_tags[0..],
+                .initial_ref = "HEAD",
+            },
+            .want_err = null,
+            .check = .{ .files = &.{.{ .path = "meta.txt", .data = "hi from the table\n" }}, .sub_seed = false },
+        },
+        // Without metadata the same target returns an empty directory, so the
+        // derived output is not produced.
+        .{
+            .name = "no metadata",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],     want_file[1],
+                input_file[0],    input_file[1],
+                metadata_file[0], metadata_file[1],
+            }),
+            .want_err = null,
+            .check = .{ .files = &.{}, .absent = &.{"meta.txt"}, .sub_seed = false },
+        },
+        // The live stdlib/git/metadata.want: with git metadata the do proc
+        // unwraps build.GitInfo and resolves the output to initial_ref
+        // through want.file, so the file's content is exactly the ref.
+        .{
+            .name = "git metadata wantfile",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],         want_file[1],
+                git_metadata_file[0], git_metadata_file[1],
+            }),
+            .git_info = .{
+                .commit_id = 0x0123456789abcdef,
+                .refs = metadata_refs[0..],
+                .tags = metadata_tags[0..],
+                .initial_ref = "release/v9",
+            },
+            .want_err = null,
+            .check = .{ .files = &.{.{ .path = "git/metadata", .data = "release/v9" }}, .sub_seed = false },
         },
     };
 

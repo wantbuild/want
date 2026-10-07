@@ -1,0 +1,27 @@
+// Exercises the build metadata path in a real build: under `want build-git`
+// the build context's metadata namespace carries the source revision's
+// GitInfo, and this target resolves its output file to the revision's
+// initial ref. A plain `want build` carries no metadata, so the target
+// produces no output.
+build = (#import "want:build")
+ns    = (#import "core:ns")
+
+.input = []
+
+// mode is 0o100644: a regular file, readable and writable by the owner.
+mode = (B32 33188)
+
+// fileGit resolves the unit output to the initial ref of the git revision
+// the build was sourced from.
+fileGit = \(ctx: build.Ctx) build.FS {
+    git = (#unwrapAnyValue build.GitInfo ((ns.get ctx.metadata "git") 1))
+
+    (build.file ctx.jobs git.initial_ref mode)
+}
+
+.do = \(ctx: build.Ctx) build.FS {
+    (#match (#eq (ns.len ctx.metadata) (B32 0)) {
+        0 => (fileGit ctx),
+        1 => (build.emptyDir ctx.jobs),
+    })
+}

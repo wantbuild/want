@@ -36,13 +36,19 @@ pub const SmallString = packed struct(u256) {
 /// build.job.SmallString.
 pub const MycSmallString = myc.Product(&.{ myc.Array(Byte, 31), u5, u3 });
 
+/// NSEntry maps a symbol in a namespace to its value. It marshals plain (a
+/// Product), never as an annotated Struct: zigcelium's general annotation
+/// rule excludes it (see isNamespaceWire), so every NS has the shape the
+/// spore stdlib's core:ns declares, `(#List (#Product String AnyValue))`.
 pub const NSEntry = struct {
     key: myc.String,
     value: myc.AnyValue,
 };
 pub const MycNSEntry = zmyc.typeOfMarshal(NSEntry);
 
-/// NS is a namespace, it is a mapping from String -> AnyValue
+/// NS is a namespace: a mapping from String -> AnyValue. Its marshalled form
+/// is `(#List (#Product String AnyValue))`, byte-identical to the spore
+/// stdlib's ns.NS and to the runtime context namespaces (mvm.NS).
 pub const NS = myc.List(MycNSEntry);
 
 pub const NSKey = []const u8;

@@ -272,7 +272,7 @@ pub fn main(init: std.process.Init) !void {
         const query = try parseQuery(aalloc, try positionalArgs(aalloc, args[2..]));
         var ws = try openWorkspace(io, &system);
         defer ws.deinit(system.alloc);
-        var out = try runBuild(&system, aalloc, ws.source(), query, publish, tty_opts);
+        var out = try runBuild(&system, aalloc, ws.source(), query, publish, tty_opts, null);
         out.modcfg.deinit(aalloc);
         return;
     }
@@ -516,7 +516,7 @@ fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System, tty_opt
     defer ws.deinit(bys.alloc);
 
     const all_query = [_]want.PathSet{.all};
-    var out = try runBuild(bys, alloc, ws.source(), &all_query, false, tty_opts);
+    var out = try runBuild(bys, alloc, ws.source(), &all_query, false, tty_opts, null);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -538,16 +538,19 @@ const want_exec = exec.want_exec;
 /// runBuild spawns the workspace build for `source` as a root want.build job,
 /// renders the live job tree while it runs, and returns the build's Output.
 /// `query` selects the targets to build (empty selects the whole plan);
-/// `publish` makes the build run the plan's sinks once it is green.
+/// `publish` makes the build run the plan's sinks once it is green;
+/// `metadata` is the build's metadata namespace (null for a workspace build's
+/// empty namespace; `build-git` passes the source revision's GitInfo).
 /// Build failures the builder has already reported exit non-zero with the
 /// frozen tree left on screen; any other error propagates to the caller.
 /// Outputs stay in the store; nothing is materialized on disk.
-fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, tty_opts: TtyOpts) !want.Output {
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, tty_opts: TtyOpts, metadata: ?myccanon.NS) !want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
-    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment, query, publish);
+    const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment, query, publish, md);
     const job = spawned[1];
 
     const rep = startReporter(system, job, started_ms, tty_opts);
@@ -799,7 +802,7 @@ fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
 /// `publish` runs the plan's sinks once the build is green.
 /// Outputs stay in the store; nothing is materialized on disk.
 fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8, query: []const want.PathSet, publish: bool, tty_opts: TtyOpts) !void {
-    const source = gitSource(io, alloc, dir, system, ref) catch |err| switch (err) {
+    const git_src = gitSource(io, alloc, dir, system, ref) catch |err| switch (err) {
         error.NotAGitRepository => {
             std.log.err("build-git: current directory is not a git repository", .{});
             std.process.exit(1);
@@ -810,17 +813,30 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
         },
         else => return err,
     };
-    var out = try runBuild(system, alloc, source, query, publish, tty_opts);
+    // The revision's GitInfo is the build's metadata: a target's do proc
+    // reads it from ctx.metadata under the key "git".
+    const rw = system.fsstore.rw();
+    const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
+    var out = try runBuild(system, alloc, git_src.source, query, publish, tty_opts, metadata);
     out.modcfg.deinit(alloc);
 }
 
+/// GitSource is a Git revision imported as a build source: the source
+/// snapshot and the GitInfo describing the revision it came from.
+const GitSource = struct {
+    source: run_cmd.Source,
+    info: want.GitInfo,
+};
+
 /// gitSource imports the tree of `ref` from the repository rooted at `dir` into
-/// the system store and wraps it as a run source. The ref is resolved with
-/// git, the commit's tree is imported through the system's persistent git blob
-/// cache, and the resulting root is exposed as a segment over the system
-/// store. `error.NotAGitRepository` and `error.UnknownRevision` are returned
-/// to the caller, which reports them.
-fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !run_cmd.Source {
+/// the system store and wraps it as a run source, together with the GitInfo
+/// for the commit (its ID, the refs and tags pointing at it, and the
+/// requested `ref`). The ref is resolved with git, the commit's tree is
+/// imported through the system's persistent git blob cache, and the resulting
+/// root is exposed as a segment over the system store.
+/// `error.NotAGitRepository` and `error.UnknownRevision` are returned to the
+/// caller, which reports them.
+fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8) !GitSource {
     const gitimp = try system.gitImporter(dir);
     const commit_id = try gitimp.repo.resolve(io, alloc, ref);
 
@@ -832,11 +848,26 @@ fn gitSource(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys
     finishImport(io, import_started);
     std.log.info("build-git: imported {d} entries, {d} bytes", .{ root.item_count, root.byte_count });
 
+    const refs = try gitimp.repo.refsPointingAt(io, alloc, commit_id);
+    const tags = try gitimp.repo.tagsPointingAt(io, alloc, commit_id);
+
     const rw = system.fsstore.rw();
     const segment = try root.segment(io, rw.wo());
     return .{
-        .ro = rw.ro(),
-        .segment = segment,
+        .source = .{
+            .ro = rw.ro(),
+            .segment = segment,
+        },
+        .info = .{
+            // A sha1 ID occupies the low 160 bits; the zero-pad is implicit.
+            .commit_id = switch (commit_id) {
+                .sha1 => |v| v,
+                .sha256 => |v| v,
+            },
+            .refs = refs,
+            .tags = tags,
+            .initial_ref = ref,
+        },
     };
 }
 
@@ -954,6 +985,10 @@ test "build-git imports a revision's tree and builds it" {
         "user.name=Test", "commit", "-q",                          "-m",
         "init",
     });
+    // A branch and a tag both point at the commit, so the GitInfo must list
+    // them.
+    try runGit(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "branch", "meta-test" });
+    try runGit(io, std.testing.allocator, repo_tmp.dir, &.{ "git", "tag", "meta-v1" });
 
     // The imported tree, the System, and its jobs live in an arena: the build
     // machinery is still growing its deinit story, so its allocations must not
@@ -967,12 +1002,28 @@ test "build-git imports a revision's tree and builds it" {
     var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(io, alloc));
     defer system.deinit();
 
-    // The git-imported tree is the build source. The build runs as a root
-    // want.build job, driven directly here so failures surface as errors
-    // (rather than runBuild's CLI exit).
-    const source = try gitSource(io, alloc, repo_tmp.dir, &system, "HEAD");
+    // The git-imported tree is the build source, and the resolved GitInfo is
+    // the build's metadata. The build runs as a root want.build job, driven
+    // directly here so failures surface as errors (rather than runBuild's CLI
+    // exit).
+    const git_src = try gitSource(io, alloc, repo_tmp.dir, &system, "HEAD");
     const rw = system.fsstore.rw();
-    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), source.segment, &.{}, false);
+    try std.testing.expect(git_src.info.commit_id != 0);
+    // initial_ref is exactly the requested revision; "HEAD" here because that
+    // is the argument the test passed.
+    try std.testing.expectEqualStrings("HEAD", git_src.info.initial_ref);
+    var found_branch = false;
+    for (git_src.info.refs) |name| {
+        if (std.mem.eql(u8, name, "refs/heads/meta-test")) found_branch = true;
+    }
+    try std.testing.expect(found_branch);
+    var found_tag = false;
+    for (git_src.info.tags) |name| {
+        if (std.mem.eql(u8, name, "meta-v1")) found_tag = true;
+    }
+    try std.testing.expect(found_tag);
+    const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
+    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), git_src.source.segment, &.{}, false, metadata);
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,

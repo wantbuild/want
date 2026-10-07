@@ -3,6 +3,8 @@ const pathset = @import("pathset.zig");
 const myc = @import("mycelium");
 const sys = @import("sys");
 const exec = @import("exec");
+const stores = @import("stores");
+const myccanon = @import("myccanon");
 const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 
@@ -46,13 +48,47 @@ pub const ModuleConfig = struct {
     }
 };
 
+/// GitInfo describes the Git revision a `build-git` build was sourced from.
+/// It is carried in the build's metadata namespace under the key "git", so a
+/// target's do proc can read it from `ctx.metadata`. It mirrors the spore
+/// stdlib's build.GitInfo.
+pub const GitInfo = struct {
+    /// commit_id is the imported commit's object ID as a 256-bit integer: a
+    /// sha1 ID occupies the low 160 bits (the zero-pad), matching the B256
+    /// convention download.git_commit_tree uses.
+    commit_id: u256,
+    /// refs are the full names of the refs that point at the commit (e.g.
+    /// "refs/heads/main"). Tags point at it too; they are listed separately.
+    refs: [][]const u8,
+    /// tags are the names of the tags that point at the commit (e.g. "v1.2.3").
+    tags: [][]const u8,
+    /// initial_ref is exactly the revision argument `build-git` was invoked
+    /// with, after the default is applied: "HEAD" when no ref was given.
+    initial_ref: []const u8,
+};
+
+/// gitMetadata builds the metadata namespace for a build sourced from a Git
+/// revision: one "git" entry carrying `info`. A plain workspace build carries
+/// an empty namespace instead (myccanon.makeNS with no entries).
+pub fn gitMetadata(io: std.Io, wo: stores.WO, info: GitInfo) !myccanon.NS {
+    var entries = [_]myccanon.NSEntry{.{
+        .key = try myc.String.init(io, wo, "git"),
+        .value = try exec.task_marshaller.makeAnyValue(GitInfo, io, wo, info),
+    }};
+    return myccanon.makeNS(io, wo, entries[0..]);
+}
+
 /// BuildCtx is the build context handed to a target's do proc: the build's
-/// job port and the target's filtered input tree. It mirrors the spore
-/// stdlib's build.Ctx (`(#Struct {.jobs = JobCtx .input = FS})`). By
-/// convention the jobs port comes first, matching download.DownloadCtx.
+/// job port, the target's filtered input tree, and the build's metadata
+/// namespace. It mirrors the spore stdlib's build.Ctx (`(#Struct {.jobs =
+/// JobCtx .input = FS .metadata = ns.NS})`). By convention the jobs port
+/// comes first, matching download.DownloadCtx.
 pub const BuildCtx = struct {
     jobs: exec.JobPort,
     input: wantfs.Segment,
+    /// metadata is the build's metadata namespace: empty for a workspace
+    /// build, or carrying a "git" GitInfo entry for `build-git`.
+    metadata: myccanon.NS,
 };
 
 /// MycBuildCtx is BuildCtx mapped into its marshaled (mycelium) form: the
@@ -78,14 +114,17 @@ pub const Work = myc.Proc(MycBuildCtx, myc.AnyValue);
 
 /// SinkCtx is the context handed to a unit wantfile's .sink proc: the build's
 /// job port (so the sink can spawn child ops), the FS the target's do proc
-/// produced (as `input`), and an internet capability port. It mirrors the
-/// spore stdlib's build.SinkCtx (`(#Struct {.jobs = JobCtx .input = FS
-/// .internet = (#Port Unit Unit)})`). By convention the jobs port comes first,
-/// matching build.Ctx and download.DownloadCtx.
+/// produced (as `input`), an internet capability port, and the build's
+/// metadata namespace. It mirrors the spore stdlib's build.SinkCtx
+/// (`(#Struct {.jobs = JobCtx .input = FS .internet = (#Port Unit Unit)
+/// .metadata = ns.NS})`). By convention the jobs port comes first, matching
+/// build.Ctx and download.DownloadCtx.
 pub const SinkCtx = struct {
     jobs: exec.JobPort,
     input: wantfs.Segment,
     internet: myc.Port(void, void),
+    /// metadata is the same namespace the target's BuildCtx carried.
+    metadata: myccanon.NS,
 };
 
 /// MycSinkCtx is SinkCtx mapped into its marshaled (mycelium) form: the

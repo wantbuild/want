@@ -51,6 +51,10 @@ submods: []const []const u8,
 /// marshalled (the Plan's only durable form is its marshalled value). It must
 /// be safe to use from the concurrent parse tasks (a thread-safe arena).
 alloc: std.mem.Allocator,
+/// metadata is the build's metadata namespace; dep procs run during planning
+/// against a BuildCtx carrying it (see spawnDep). Borrowed; the caller owns
+/// it and must keep it alive for the Planner's lifetime.
+metadata: myccanon.NS,
 
 // Begin Derived Setup
 /// compilation is the compiler service behind both sessions: a JobCompilation
@@ -104,9 +108,11 @@ diagnostics: std.array_list.Managed([]u8),
 /// order (the order the build's module scan finds the roots in), since
 /// targets index it; error.SubmodsNotSorted is returned otherwise. `stdlib` is
 /// the compiled-in want stdlib as a filesystem: the WANT preamble's LATEST and
-/// the bootstrap "want:" source. The caller owns `submods` and `stdlib`: the
-/// Planner and the Plan it returns borrow them, and must not outlive them.
-pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8, stdlib: wantfs.Segment) !Self {
+/// the bootstrap "want:" source. `metadata` is the build's metadata namespace,
+/// carried into every dep proc's BuildCtx. The caller owns `submods`,
+/// `stdlib`, and `metadata`: the Planner and the Plan it returns borrow them,
+/// and must not outlive them.
+pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8, stdlib: wantfs.Segment, metadata: myccanon.NS) !Self {
     var i: usize = 1;
     while (i < submods.len) : (i += 1) {
         if (std.mem.order(u8, submods[i - 1], submods[i]) != .lt) return error.SubmodsNotSorted;
@@ -163,6 +169,7 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
         .cfgfs = cfgfs,
         .submods = submods,
         .alloc = alloc,
+        .metadata = metadata,
         .compilation = jobcomp,
         .wf = wf,
         .stdlib_wf = stdlib_wf,
@@ -640,14 +647,16 @@ fn checkDepName(self: *Self, name: []const u8, prior: []const models.Dep) !void 
 }
 
 /// spawnDep schedules one dep's proc as an mvm.apply child job of the plan job:
-/// the proc is applied to a BuildCtx carrying the plan job's sys (jobs) port
-/// and the module's cfgfs as its input. The job's ok value is the dep's FS.
+/// the proc is applied to a BuildCtx carrying the plan job's sys (jobs) port,
+/// the module's cfgfs as its input, and the build's metadata namespace. The
+/// job's ok value is the dep's FS.
 fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
     const io = self.jc.io;
     const sys_port = try self.jc.system().add_port(.sys);
     const ctx = models.BuildCtx{
         .jobs = .{ .token = sys_port.token },
         .input = self.cfgfs,
+        .metadata = self.metadata,
     };
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(exec.mvm.OP_APPLY),

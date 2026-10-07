@@ -12,22 +12,16 @@ const mvm = @import("mvm");
 const MarshaledJobReq = exec_root.task_marshaller.typeOfMarshal(JobReq);
 const MarshaledJobResp = exec_root.task_marshaller.typeOfMarshal(JobResp);
 
-/// NSEntry maps a symbol in a namespace to its value.
-pub const NSEntry = zigcelium.assertType(struct {
-    key: myc.String,
-    value: myc.AnyValue,
-});
-
-/// ns_marshaller keeps the namespace boundary types plain: NSEntry marshals
-/// as a plain Product so it matches the spore stdlib's ns.NS
-/// (`(#List (#Product String AnyValue))`) exactly. The annotate-always
-/// default would wrap entries in a Distinct mark the spore side does not
-/// declare.
-pub const ns_marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{NSEntry} };
+/// NSEntry maps a symbol in a namespace to its value. It is myccanon's
+/// canonical entry type, which marshals plain under every marshaller, so a
+/// namespace built here and one built by the spore compiler are the same
+/// shape.
+pub const NSEntry = myccanon.NSEntry;
 
 /// NS is a marshallable namespace: a list of key/value entries, the same
-/// representation the spore Session produces.
-pub const NS = myc.List(ns_marshaller.typeOfMarshal(NSEntry));
+/// representation the spore Session produces and the spore stdlib's ns.NS
+/// declares (`(#List (#Product String AnyValue))`).
+pub const NS = myccanon.NS;
 
 /// ApplyTask is the input to the mvm.apply op: a Proc (as an AnyValue) to run
 /// and the AnyValue it is applied to. `main` must be a Proc value whose type
@@ -570,7 +564,7 @@ test "mvm.apply Task marshals and unmarshals" {
         .value = try zigcelium.makeAnyValue(u8, std.testing.io, store.wo(), @as(u8, 7)),
     };
     var entries = [_]NSEntry{entry};
-    const ns = try ns_marshaller.marshal([]NSEntry, std.testing.io, store.wo(), entries[0..]);
+    const ns = try myccanon.makeNS(std.testing.io, store.wo(), entries[0..]);
 
     // Build a Proc value referencing an (empty) program.
     var builder = myc.Builder.init(alloc);

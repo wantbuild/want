@@ -16,6 +16,8 @@ pub const inputTree = buildm.inputTree;
 pub const placeResult = buildm.placeResult;
 
 pub const BuildCtx = models.BuildCtx;
+pub const GitInfo = models.GitInfo;
+pub const gitMetadata = models.gitMetadata;
 pub const ModuleConfig = models.ModuleConfig;
 pub const Target = models.Target;
 pub const Work = models.Work;

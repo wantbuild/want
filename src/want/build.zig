@@ -767,6 +767,11 @@ pub const Build = struct {
     /// and every sub-build has succeeded (see run). A plain build ignores
     /// sinks even though the plan carries them.
     publish: bool = false,
+    /// metadata is the build's metadata namespace, carried into every
+    /// BuildCtx and SinkCtx this build (and its sub-builds) hands out. It is
+    /// empty for a workspace build and carries the "git" GitInfo entry for
+    /// `build-git` (see models.gitMetadata).
+    metadata: myccanon.NS,
     // End parameters
 
     // Begin Build state
@@ -804,7 +809,7 @@ pub const Build = struct {
     target_cond: std.Io.Condition = .init,
     // End Build state
 
-    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool) Build {
+    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, metadata: myccanon.NS) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
@@ -812,6 +817,7 @@ pub const Build = struct {
             .srcfs = srcfs,
             .query = query,
             .publish = publish,
+            .metadata = metadata,
             .modules = modules,
             .submodules = std.array_list.Managed(Submodule).init(state),
         };
@@ -973,7 +979,7 @@ pub const Build = struct {
             const raw = self.target_states[i].raw orelse continue;
             const task = sys.Task{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_SINK),
-                .input = try self.jc.system().makeAnyValue(exec.want_exec.SinkTask, io, .{ .sink = work, .input = raw }),
+                .input = try self.jc.system().makeAnyValue(exec.want_exec.SinkTask, io, .{ .sink = work, .input = raw, .metadata = self.metadata }),
             };
             const child = self.jc.spawn(task, self.jc.limits) catch |err| {
                 logErr("build: sink {s}: spawn failed: {s}", .{ t.defined_at.path, @errorName(err) });
@@ -1068,6 +1074,8 @@ pub const Build = struct {
                     .env = exec.want_exec.buildEnvID(io),
                     // A publish build publishes in its submodules too.
                     .publish = @intFromBool(self.publish),
+                    // Sub-builds carry this build's metadata (see BuildTask).
+                    .metadata = self.metadata,
                 }),
             };
             const child = try self.jc.spawn(task, self.jc.limits);
@@ -1145,6 +1153,9 @@ pub const Build = struct {
                 .cfgfs = self.cfgfs,
                 .submods = try zigcelium.marshal([]const []const u8, io, self.jc.store.wo(), submods),
                 .stdlib = stdlib,
+                // Dep procs run against a BuildCtx during planning, so the
+                // plan's task carries the build's metadata too.
+                .metadata = self.metadata,
             }),
         };
         const planJob = try self.jc.spawn(task, self.jc.limits);
@@ -1524,6 +1535,7 @@ pub const Build = struct {
         const ctx = models.BuildCtx{
             .jobs = .{ .token = sys_port.token },
             .input = input,
+            .metadata = self.metadata,
         };
 
         const task = sys.Task{

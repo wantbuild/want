@@ -18,6 +18,7 @@ test "want executor advertises its ops" {
     try std.testing.expectEqualStrings(want_exec.OP_FILTER_PATHS, want_exec.Executor.op_names[5]);
     try std.testing.expectEqualStrings(want_exec.OP_SINK, want_exec.Executor.op_names[6]);
     try std.testing.expectEqualStrings(want_exec.OP_BUILD, want_exec.Executor.op_names[7]);
+    try std.testing.expectEqualStrings(want_exec.OP_FILE, want_exec.Executor.op_names[8]);
 
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -27,7 +28,7 @@ test "want executor advertises its ops" {
     var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
     defer ops.deinit();
     try want_exec.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 8), ops.items.len);
+    try std.testing.expectEqual(@as(usize, 9), ops.items.len);
 }
 
 test "pick task round-trips" {
@@ -343,6 +344,7 @@ fn runPlan(alloc: std.mem.Allocator, system: *sys.System, ro: stores.RO, wo: sto
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(alloc, std.testing.io, wo),
+        .metadata = try myccanon.makeNS(std.testing.io, wo, &.{}),
     };
     const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -635,6 +637,7 @@ test "want.plan rejects an absolute input path" {
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
+        .metadata = try myccanon.makeNS(std.testing.io, wo, &.{}),
     };
     const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -693,6 +696,7 @@ test "want.plan rejects a .. input path" {
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
+        .metadata = try myccanon.makeNS(std.testing.io, wo, &.{}),
     };
     const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -748,6 +752,7 @@ test "want.plan reports a planning file's compile diagnostics" {
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{}),
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
+        .metadata = try myccanon.makeNS(std.testing.io, wo, &.{}),
     };
     const op_list = try myccanon.SmallString.init(want_exec.OP_PLAN);
     const input = try exec_root.task_marshaller.makeAnyValue(want_exec.PlanTask, std.testing.io, wo, task);
@@ -897,6 +902,43 @@ test "want.emptyDir returns a root with no entries" {
     };
     const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
     try std.testing.expectEqual(@as(u64, 0), seg.idx.item_count);
+}
+
+test "want.file makes a single-file FS from bytes and mode" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    defer system.deinit();
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const rw = system.fsstore.rw();
+
+    const task = want_exec.FileTask{ .data = "git metadata\n", .mode = 0o100755 };
+    const op_list = try myccanon.SmallString.init(want_exec.OP_FILE);
+    const input = try exec_root.task_marshaller.makeAnyValue(want_exec.FileTask, io, rw.wo(), task);
+    const stask = sys.Task{ .op_name = op_list, .input = input };
+
+    const spawned = try system.spawn(rw.ro(), stask);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    const seg = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, io, alloc, rw.ro(), got);
+
+    // The result is a flat single-file FS: the bytes read back at the root
+    // path, and the root's info entry carries the mode.
+    const data = try wantfs.readFileAlloc(io, alloc, rw.ro(), seg, "");
+    defer alloc.free(data);
+    try std.testing.expectEqualStrings("git metadata\n", data);
+
+    var it = try wantfs.Iter.init(io, alloc, rw.ro(), seg, .{});
+    defer it.deinit();
+    const first = (try it.next(io)).?;
+    try std.testing.expectEqualStrings("", first.key.path);
+    try std.testing.expectEqual(@as(u32, 0o100755), first.value.info.mode);
 }
 
 // runFilterPaths spawns a want.filterPaths job through the System's combined
@@ -1054,6 +1096,7 @@ test "want.plan rejects unsorted submodule paths" {
         .cfgfs = cfgfs,
         .submods = try zmyc.marshal([]const []const u8, std.testing.io, wo, &.{ "b", "a" }),
         .stdlib = try want.STDLIB_WANTFS(arena.allocator(), std.testing.io, wo),
+        .metadata = try myccanon.makeNS(std.testing.io, wo, &.{}),
     };
     const stask = sys.Task{
         .op_name = try myccanon.SmallString.init(want_exec.OP_PLAN),

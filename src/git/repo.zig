@@ -272,6 +272,62 @@ pub fn resolve(r: Repo, io: std.Io, a: std.mem.Allocator, ref: []const u8) !git.
     return git.ID.parse(std.mem.trim(u8, res.stdout, " \n\r\t"));
 }
 
+/// refsPointingAt returns the full names of the refs that point at `id`, in
+/// git's sort order. Tags point at the commit too, but they are reported
+/// separately (tagsPointingAt), so refs/tags/ names are excluded. The names
+/// and the slice are allocated with `a`; the caller owns them.
+pub fn refsPointingAt(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) ![][]const u8 {
+    var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
+    const hex = id.hex(&hex_buf);
+    const points_at = try std.fmt.allocPrint(a, "--points-at={s}", .{hex});
+    defer a.free(points_at);
+    const res = try runGit(r, io, a, &.{ "git", "for-each-ref", "--format=%(refname)", points_at });
+    defer {
+        a.free(res.stdout);
+        a.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) return error.GitCommandFailed;
+    return splitLines(a, res.stdout, .skip_tags);
+}
+
+/// tagsPointingAt returns the names of the tags that point at `id`, in git's
+/// sort order. Annotated tags are peeled to the commit they tag, so a tag
+/// object whose target is `id` counts. The names and the slice are allocated
+/// with `a`; the caller owns them.
+pub fn tagsPointingAt(r: Repo, io: std.Io, a: std.mem.Allocator, id: git.ID) ![][]const u8 {
+    var hex_buf: [git.MAX_HEX_LEN]u8 = undefined;
+    const hex = id.hex(&hex_buf);
+    const res = try runGit(r, io, a, &.{ "git", "tag", "--points-at", hex });
+    defer {
+        a.free(res.stdout);
+        a.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) return error.GitCommandFailed;
+    return splitLines(a, res.stdout, .keep_all);
+}
+
+/// LineFilter selects which lines splitLines keeps.
+const LineFilter = enum { keep_all, skip_tags };
+
+/// splitLines parses a git command's one-name-per-line output into owned
+/// name slices. skip_tags drops refs/tags/ names, which refsPointingAt
+/// reports through tagsPointingAt instead.
+fn splitLines(a: std.mem.Allocator, stdout: []const u8, filter: LineFilter) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |name| a.free(name);
+        out.deinit(a);
+    }
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
+    while (lines.next()) |line| {
+        const name = std.mem.trim(u8, line, " \r");
+        if (name.len == 0) continue;
+        if (filter == .skip_tags and std.mem.startsWith(u8, name, "refs/tags/")) continue;
+        try out.append(a, try a.dupe(u8, name));
+    }
+    return out.toOwnedSlice(a);
+}
+
 /// runGit runs a git subcommand with the repository directory as its working
 /// directory and returns the raw result.  The caller owns `.stdout`/`.stderr`.
 fn runGit(r: Repo, io: std.Io, alloc: std.mem.Allocator, argv: []const []const u8) !std.process.RunResult {
@@ -365,4 +421,50 @@ fn runGitTest(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, args: []con
         std.debug.print("git {s} failed:\n{s}\n", .{ args[0], res.stderr });
         return error.GitCommandFailed;
     }
+}
+
+test "refsPointingAt and tagsPointingAt report the refs and tags at a commit" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    try runGitTest(alloc, io, tmp.dir, &.{ "init", "-q" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    try runGitTest(alloc, io, tmp.dir, &.{ "add", "." });
+    try runGitTest(alloc, io, tmp.dir, &.{
+        "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "init",
+    });
+    try runGitTest(alloc, io, tmp.dir, &.{ "branch", "feature" });
+    try runGitTest(alloc, io, tmp.dir, &.{ "tag", "light" });
+    try runGitTest(alloc, io, tmp.dir, &.{
+        "-c", "user.email=test@example.com", "-c", "user.name=Test", "tag", "-a", "annotated", "-m", "annotated",
+    });
+
+    const repo = try Repo.open(tmp.dir, io);
+    const head = try repo.resolve(io, alloc, "HEAD");
+
+    // Refs: every ref at the commit except tags, which have their own field.
+    const refs = try repo.refsPointingAt(io, alloc, head);
+    defer {
+        for (refs) |name| alloc.free(name);
+        alloc.free(refs);
+    }
+    var found_feature = false;
+    for (refs) |name| {
+        try std.testing.expect(!std.mem.startsWith(u8, name, "refs/tags/"));
+        if (std.mem.eql(u8, name, "refs/heads/feature")) found_feature = true;
+    }
+    try std.testing.expect(found_feature);
+
+    // Tags: both the lightweight and the annotated tag peel to the commit.
+    const tags = try repo.tagsPointingAt(io, alloc, head);
+    defer {
+        for (tags) |name| alloc.free(name);
+        alloc.free(tags);
+    }
+    try std.testing.expectEqual(@as(usize, 2), tags.len);
+    try std.testing.expectEqualStrings("annotated", tags[0]);
+    try std.testing.expectEqualStrings("light", tags[1]);
 }

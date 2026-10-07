@@ -35,11 +35,11 @@ ns = (#import "core:ns")
 /// the declared width, so it is two bits here.
 .CompressionFormat = (#enum 2 {none, gzip, xz, zstd})
 
-/// FileTask is the input to the download.file operator: a set of URLs to try
-/// in order, the content-address hash the downloaded bytes must match, the
-/// hash algorithm, and the compression the downloaded payload is in. The field
-/// order mirrors download.FileTask.
-.FileTask = (#Struct {
+/// DownloadFileTask is the input to the download.file operator: a set of URLs
+/// to try in order, the content-address hash the downloaded bytes must match,
+/// the hash algorithm, and the compression the downloaded payload is in. The
+/// field order mirrors download.FileTask.
+.DownloadFileTask = (#Struct {
     .urls        = (#List String)
     .hash        = B256
     .algo        = String
@@ -49,7 +49,7 @@ ns = (#import "core:ns")
 /// downloadFile fetches a file from one of `task.urls` (verified against
 /// `task.hash`) and returns it as an FS. The task is sent as an annotated
 /// Struct so the host can address its fields by name.
-.downloadFile = \(jc: JobCtx, task: FileTask) FS {
+.downloadFile = \(jc: JobCtx, task: DownloadFileTask) FS {
     (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.file") (#anyValue task))))
 }
 

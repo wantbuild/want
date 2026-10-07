@@ -18,13 +18,14 @@ pub const OP_PLACE = "want.place";
 pub const OP_LS = "want.ls";
 pub const OP_EMPTY_DIR = "want.emptyDir";
 pub const OP_FILTER_PATHS = "want.filterPaths";
+pub const OP_FILE = "want.file";
 pub const OP_SINK = "want.sink";
 
 /// build_epoch is bumped by hand whenever executor or build semantics change
 /// in a way that could change a build's result without changing the embedded
 /// stdlib. It keys the build cache along with the stdlib sources (see
 /// buildEnvID), so a stale cached build is never returned for a new binary.
-const build_epoch: u32 = 1;
+const build_epoch: u32 = 2;
 
 /// env_id caches buildEnvID's digest for the process: it is constant for a
 /// given binary.
@@ -73,6 +74,11 @@ pub const BuildTask = struct {
     /// publish runs the plan's sinks (see Build.publish). A u1 rather than a
     /// bool so the task stays marshallable stream-free; 0 is a plain build.
     publish: u1 = 0,
+    /// metadata is the build's metadata namespace, carried into every
+    /// BuildCtx and SinkCtx this build hands out (see want.BuildCtx). It is
+    /// empty for a workspace build; `build-git` fills it with the source
+    /// revision (see want.gitMetadata).
+    metadata: myccanon.NS,
 };
 
 /// spawnBuild marshals a want.build task into `wo` and schedules it as a root
@@ -80,13 +86,14 @@ pub const BuildTask = struct {
 /// every selected target) runs inside the job through want.Build, so callers
 /// watch it like any other root job. `srcfs` is the build's source tree;
 /// `query` is the build query (empty selects every target); `publish` makes
-/// the build run its sinks; the compiled-in build environment is filled in
-/// here.
-pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool) !struct { sys.FQJobID, *sys.Job } {
+/// the build run its sinks; `metadata` is the build's metadata namespace
+/// (empty for a workspace build); the compiled-in build environment is filled
+/// in here.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, metadata: myccanon.NS) !struct { sys.FQJobID, *sys.Job } {
     _ = wo;
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_BUILD),
-        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io), .query = query, .publish = @intFromBool(publish) }),
+        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io), .query = query, .publish = @intFromBool(publish), .metadata = metadata }),
     };
     return try bsys.spawn(ro, task);
 }
@@ -105,6 +112,9 @@ pub const PlanTask = struct {
     cfgfs: wantfs.Segment,
     submods: myc.List(myc.String),
     stdlib: wantfs.Segment,
+    /// metadata is the build's metadata namespace, handed to every dep proc
+    /// the planner runs (dep procs take a BuildCtx).
+    metadata: myccanon.NS,
 };
 
 /// PickTask selects a path within a wantfs filesystem and re-roots it: the
@@ -151,6 +161,17 @@ pub const FilterPathsTask = struct {
     paths: want.PathSet,
 };
 
+/// FileTask is the input to the want.file operator: the bytes and mode of a
+/// single-file filesystem. The op yields the flat single-file shape
+/// want.pick produces for a file: an info entry and its extents at the root,
+/// so the result can be a unit target's whole output. It mirrors the wire
+/// FileTask in the build stdlib, whose field order is
+/// `(#Struct {.data = String .mode = B32})`.
+pub const FileTask = struct {
+    data: []const u8,
+    mode: u32,
+};
+
 /// SinkTask is the input to the want.sink operator: a unit wantfile's .sink
 /// proc and the FS its target's do proc produced. The op sets up a SinkCtx
 /// (its own jobs port and a fresh internet capability, plus `input`) and
@@ -163,6 +184,9 @@ pub const SinkTask = struct {
     /// input is the FS the target's do proc produced, handed to the sink as
     /// SinkCtx.input.
     input: wantfs.Segment,
+    /// metadata is the build's metadata namespace, handed to the sink as
+    /// SinkCtx.metadata.
+    metadata: myccanon.NS,
 };
 
 /// JobPort is the typed jobs-system port a build context carries: the
@@ -192,6 +216,7 @@ pub const Executor = struct {
         OP_FILTER_PATHS,
         OP_SINK,
         OP_BUILD,
+        OP_FILE,
     };
 
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -217,6 +242,7 @@ pub const Executor = struct {
                 .{ "filter_paths", OP_FILTER_PATHS, FilterPathsTask },
                 .{ "sink", OP_SINK, SinkTask },
                 .{ "build", OP_BUILD, BuildTask },
+                .{ "file", OP_FILE, FileTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -233,6 +259,7 @@ pub const Executor = struct {
             .filter_paths => |t| try execFilterPaths(jc, alloc, t),
             .sink => |t| try self.execSink(jc, alloc, t),
             .build => |t| try execBuild(jc, alloc, t),
+            .file => |t| try execFile(jc, alloc, t),
         };
     }
 
@@ -255,7 +282,7 @@ pub const Executor = struct {
         // it is produced.
         var state = Arena.init(jc.io, jc.allocator);
         defer state.deinit();
-        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1);
+        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.metadata);
         const out = try b.run();
         const av = try jc.system().makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
@@ -282,6 +309,7 @@ pub const Executor = struct {
             .jobs = .{ .token = sys_port.token },
             .input = task.input,
             .internet = internet,
+            .metadata = task.metadata,
         };
 
         const main = try exec_root.task_marshaller.makeAnyValue(want.SinkWork, io, wo, task.sink);
@@ -328,7 +356,7 @@ pub const Executor = struct {
         defer state.deinit();
         const salloc = state.allocator();
         const submods = try zigcelium.unmarshal([]const []const u8, salloc, jc.io, jc.store.ro(), task.submods);
-        var planner = try want.Planner.init(jc.*, salloc, task.cfgfs, submods, task.stdlib);
+        var planner = try want.Planner.init(jc.*, salloc, task.cfgfs, submods, task.stdlib, task.metadata);
         defer planner.deinit();
         const plan = planner.run() catch |err| {
             // A failure that reported diagnostics is surfaced as the job's
@@ -455,6 +483,19 @@ pub const Executor = struct {
         }
 
         const seg = try w.flush(io);
+        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
+    }
+
+    /// execFile returns a single-file filesystem holding `task.data` with
+    /// `task.mode`: one info entry plus the data's extents at the root, the
+    /// flat single-file shape want.pick yields for a file and the shape a
+    /// .want target's whole result takes. The data is posted as extents, so
+    /// nothing is copied once it is in the store.
+    pub fn execFile(jc: *sys.Ctx, alloc: std.mem.Allocator, task: FileTask) !sys.Result {
+        var w = wantfs.Writer.init(alloc, jc.store.wo());
+        defer w.deinit();
+        try w.putFile(jc.io, "", task.mode, task.data);
+        const seg = try w.flush(jc.io);
         return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 };

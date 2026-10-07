@@ -92,6 +92,7 @@ pub const Marshaller = struct {
     /// EnumValue) are never annotated, which terminates mark construction.
     fn annotates(comptime self: Marshaller, comptime T: type) bool {
         if (comptime isAnnotationMachinery(T)) return false;
+        if (comptime isNamespaceWire(T)) return false;
         if (comptime myc.isValue(T)) return false;
         // An explicit exclusion opts the type back out of the annotate-always
         // default.
@@ -698,6 +699,17 @@ fn isAnnotationMachinery(comptime T: type) bool {
         .@"struct", .@"union", .@"opaque" => @hasDecl(T, "is_enum_machinery"),
         else => false,
     };
+}
+
+/// isNamespaceWire reports whether `T` is a namespace boundary type: the
+/// myccanon.NS entry. Namespaces are wire values, so every marshaller keeps
+/// them plain: NS marshals as `(#List (#Product String AnyValue))`, the shape
+/// the spore stdlib's core:ns declares, and annotating entries as Structs
+/// would give a namespace a descriptor `ns.NS` does not name. NS itself is a
+/// mycelium `List` value, so `myc.isValue` already keeps it plain; its entry
+/// type is the one that needs the explicit exclusion.
+fn isNamespaceWire(comptime T: type) bool {
+    return T == myccanon.NSEntry;
 }
 
 /// typeInfoFor builds the myccanon TypeInfo for a Zig struct/union from its
