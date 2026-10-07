@@ -10,9 +10,8 @@ const lmdb = @import("lmdb");
 pub const linux = @import("linux/linux.zig");
 pub const wasm = @import("wasm/wasm.zig");
 pub const mvm = @import("mvm/mvm.zig");
-pub const download = @import("download/download.zig");
+pub const io_exec = @import("io/io.zig");
 pub const spore = @import("spore/spore.zig");
-pub const upload = @import("upload/root.zig");
 pub const SporeCompilation = @import("spore/compilation.zig").JobCompilation;
 pub const want_exec = @import("want/want.zig");
 pub const Cache = @import("cache.zig").Cache;
@@ -60,20 +59,18 @@ pub fn sysPortAnyValue(io: std.Io, wo: stores.WO, token: myc.Port(void, void)) !
 const Linux = linux;
 const Wasm = wasm;
 const Mvm = mvm;
-const Download = download;
+const Io = io_exec;
 const Spore = spore;
-const Upload = upload;
 
-const ExecutorKind = enum { linux, wasm, mvm, download, spore, want, upload };
+const ExecutorKind = enum { linux, wasm, mvm, io, spore, want };
 
 const sub_executors = .{
     .{ .kind = .linux, .Exec = Linux.Executor },
     .{ .kind = .wasm, .Exec = Wasm.Executor },
     .{ .kind = .mvm, .Exec = Mvm.Executor },
-    .{ .kind = .download, .Exec = Download.Executor },
+    .{ .kind = .io, .Exec = Io.Executor },
     .{ .kind = .spore, .Exec = Spore.Executor },
     .{ .kind = .want, .Exec = want_exec.Executor },
-    .{ .kind = .upload, .Exec = Upload.Executor },
 };
 
 const OpRoute = struct { cid: stores.CID, kind: ExecutorKind };
@@ -231,10 +228,9 @@ pub const Executor = struct {
     linux: Linux.Executor = undefined,
     wasm: Wasm.Executor = undefined,
     mvm: Mvm.Executor = undefined,
-    download: Download.Executor = undefined,
+    io_exec: Io.Executor = undefined,
     spore: Spore.Executor = undefined,
     want: want_exec.Executor = undefined,
-    upload: Upload.Executor = undefined,
 
     // cache is a handle to the persistent task cache opened by the System.
     // It is optional (null when no cache is configured). Ops matched by
@@ -301,18 +297,16 @@ pub const Executor = struct {
         errdefer self.wasm.state_dir.close(io);
         self.mvm = Mvm.Executor.init(try subStateDir(io, state_dir, "mvm"));
         errdefer self.mvm.state_dir.close(io);
-        const download_dir = try subStateDir(io, state_dir, "download");
-        self.download = Download.Executor.init(download_dir, lmdb_env) catch |err| {
-            download_dir.close(io);
+        const io_dir = try subStateDir(io, state_dir, "io");
+        self.io_exec = Io.Executor.init(io_dir, lmdb_env, &self.linux) catch |err| {
+            io_dir.close(io);
             return err;
         };
-        errdefer self.download.state_dir.close(io);
+        errdefer self.io_exec.state_dir.close(io);
         self.spore = Spore.Executor.init(try subStateDir(io, state_dir, "spore"));
         errdefer self.spore.state_dir.close(io);
         self.want = want_exec.Executor.init(try subStateDir(io, state_dir, "want"), &self.mvm);
         errdefer self.want.state_dir.close(io);
-        self.upload = Upload.Executor.init(try subStateDir(io, state_dir, "upload"), &self.linux);
-        errdefer self.upload.state_dir.close(io);
         self.flight = SingleFlight.init(alloc, io);
         self.initialized = true;
     }
@@ -330,11 +324,10 @@ pub const Executor = struct {
         self.wasm.state_dir.close(self.io);
         self.mvm.deinit();
         self.mvm.state_dir.close(self.io);
-        self.download.deinit();
-        self.download.state_dir.close(self.io);
+        self.io_exec.deinit();
+        self.io_exec.state_dir.close(self.io);
         self.spore.state_dir.close(self.io);
         self.want.state_dir.close(self.io);
-        self.upload.state_dir.close(self.io);
         self.state_dir.close(self.io);
     }
 
@@ -396,10 +389,9 @@ pub const Executor = struct {
                 .linux => self.linux.exec(jc, task),
                 .wasm => self.wasm.exec(jc, task),
                 .mvm => self.mvm.exec(jc, task),
-                .download => self.download.exec(jc, task),
+                .io => self.io_exec.exec(jc, task),
                 .spore => self.spore.exec(jc, task),
                 .want => self.want.exec(jc, task),
-                .upload => self.upload.exec(jc, task),
             };
             const handled = catchSystemError(jc, result);
 
@@ -474,12 +466,10 @@ test {
     _ = @import("wasm/wasm.zig");
     _ = @import("linux/linux.zig");
     _ = @import("mvm/mvm.zig");
-    _ = @import("download/download.zig");
-    _ = @import("download/download_test.zig");
+    _ = @import("io/io.zig");
     _ = @import("spore/spore.zig");
     _ = @import("spore/compilation.zig");
     _ = @import("want/want.zig");
-    _ = @import("upload/root.zig");
     _ = @import("cache.zig");
     _ = @import("singleflight.zig");
 }

@@ -1,0 +1,116 @@
+//! io is the network-IO executor package: the download.* ops (http fetches,
+//! archive expansion, OCI image pulls, checked callbacks, git commit trees)
+//! and the upload.* op (pushing a commit to a remote ref). They used to be
+//! separate executors under src/exec/download and src/exec/upload; they share
+//! one op table, one dispatch point, and one state directory here.
+//!
+//! The op names are unchanged: a spore program still asks for download.file,
+//! download.tree, download.oci_image, download.checked,
+//! download.git_commit_tree, and upload.git_set_ref.
+
+const std = @import("std");
+const sys = @import("sys");
+const myccanon = @import("myccanon");
+const stores = @import("stores");
+const wantfs = @import("wantfs");
+const lmdb = @import("lmdb");
+
+const exec_root = @import("../root.zig");
+const linux_exec = @import("../linux/linux.zig");
+
+pub const download = @import("download.zig");
+pub const upload = @import("upload.zig");
+
+/// Executor runs every download.* and upload.* op.
+pub const Executor = struct {
+    /// state_dir is the executor's persistent scratch. upload ops mount it
+    /// into their container at /state; download ops do not use it directly.
+    state_dir: std.Io.Dir,
+    /// git_import_cache is the persistent git object cache (blob extents,
+    /// parsed trees, and imported commit roots) shared by every
+    /// download.git_commit_tree import this executor runs. It lives in the
+    /// runtime LMDB environment, in named tables separate from the executor
+    /// caches; git objects are immutable, so entries never go stale.
+    git_import_cache: wantfs.GitImporter.Cache,
+    /// linux is the shared linux executor, borrowed from the root executor:
+    /// upload ops run git inside a container (linux.cspawn), not on the host.
+    linux: *linux_exec.Executor,
+
+    pub fn init(state_dir: std.Io.Dir, lmdb_env: lmdb.Environment, linux: *linux_exec.Executor) !Executor {
+        return .{
+            .state_dir = state_dir,
+            .git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env),
+            .linux = linux,
+        };
+    }
+
+    /// deinit releases the executor's state. The LMDB environment is
+    /// caller-owned and is not closed here (see GitImporter.Cache.deinit).
+    pub fn deinit(self: *Executor) void {
+        self.git_import_cache.deinit();
+    }
+
+    pub const op_names = download.op_names ++ upload.op_names;
+
+    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
+        _ = io;
+        _ = s;
+        for (op_names) |name| {
+            try out.append(try myccanon.SmallString.init(name));
+        }
+    }
+
+    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
+        var arena = std.heap.ArenaAllocator.init(jc.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        const taskUnion = try sys.unmarshalTask(
+            .{
+                .{ "file", download.OP_FILE, download.FileTask },
+                .{ "tree", download.OP_TREE, download.TreeTask },
+                .{ "oci_image", download.OP_OCI_IMAGE, download.OCIImageTask },
+                .{ "checked", download.OP_CHECKED, download.CheckedTask },
+                .{ "git_commit_tree", download.OP_GIT_COMMIT_TREE, download.GitCommitTreeTask },
+                .{ "git_set_ref", upload.OP_GIT_SET_REF, upload.GitSetRefTask },
+            },
+            exec_root.task_marshaller,
+            alloc,
+            jc.io,
+            jc.store.ro(),
+            task,
+        );
+        return switch (taskUnion) {
+            .file => |t| try download.execFile(jc, t),
+            .tree => |t| try download.execTree(jc, t),
+            .oci_image => |t| try download.execOciImage(jc, t),
+            .checked => |t| try download.execChecked(jc, t),
+            .git_commit_tree => |t| try download.execGitCommitTree(&self.git_import_cache, jc, t),
+            .git_set_ref => |t| try upload.execGitSetBranch(jc, self.linux, self.state_dir, t),
+        };
+    }
+};
+
+test "io executor advertises its ops" {
+    try std.testing.expectEqualStrings("download.file", Executor.op_names[0]);
+    try std.testing.expectEqualStrings("download.tree", Executor.op_names[1]);
+    try std.testing.expectEqualStrings("download.oci_image", Executor.op_names[2]);
+    try std.testing.expectEqualStrings("download.checked", Executor.op_names[3]);
+    try std.testing.expectEqualStrings("download.git_commit_tree", Executor.op_names[4]);
+    try std.testing.expectEqualStrings("upload.git_set_ref", Executor.op_names[5]);
+
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var store = stores.Mem.init(alloc);
+    defer store.deinit();
+
+    var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
+    defer ops.deinit();
+    try Executor.ops(io, store.wo(), &ops);
+    try std.testing.expectEqual(@as(usize, 6), ops.items.len);
+}
+
+test {
+    _ = @import("download_test.zig");
+    _ = @import("upload_test.zig");
+}

@@ -8,7 +8,6 @@ const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 const oci = @import("oci");
 const git = @import("git");
-const lmdb = @import("lmdb");
 
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;
@@ -184,329 +183,273 @@ pub const CheckedTask = struct {
     hash: stores.CID,
 };
 
-pub const Executor = struct {
-    state_dir: std.Io.Dir,
-    /// git_import_cache is the persistent git object cache (blob extents,
-    /// parsed trees, and imported commit roots) shared by every
-    /// download.git_commit_tree import this executor runs. It lives in the
-    /// runtime LMDB environment, in named tables separate from the executor
-    /// caches; git objects are immutable, so entries never go stale.
-    git_import_cache: wantfs.GitImporter.Cache,
+/// The download op names. They are the stable identifiers spore programs ask
+/// for; the move into the io package does not rename them.
+pub const OP_FILE = "download.file";
+pub const OP_TREE = "download.tree";
+pub const OP_OCI_IMAGE = "download.oci_image";
+pub const OP_CHECKED = "download.checked";
+pub const OP_GIT_COMMIT_TREE = "download.git_commit_tree";
 
-    pub fn init(state_dir: std.Io.Dir, lmdb_env: lmdb.Environment) !Executor {
-        return .{
-            .state_dir = state_dir,
-            .git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env),
+// op_names is the download op family, advertised by the io executor.
+pub const op_names = [_][]const u8{ OP_FILE, OP_TREE, OP_OCI_IMAGE, OP_CHECKED, OP_GIT_COMMIT_TREE };
+
+/// execFile downloads from the URLs in order until one of them matches
+/// task.hash. The matching content is streamed into wantfs and its root is
+/// returned marshalled as an AnyValue. If no URL matches, an error is
+/// returned.
+///
+/// task.compression is the compression of the downloaded payload; the
+/// hash covers the bytes as downloaded and the returned file holds the
+/// decompressed bytes. The body streams through the decompressor, so a
+/// compressed payload is never buffered whole (it takes the full-body GET
+/// path even with several URLs).
+pub fn execFile(jc: *sys.Ctx, task: FileTask) !sys.Result {
+    const root = try downloadMatching(jc, task.urls, task.hash, task.algo, task.compression);
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
+}
+
+/// execTree downloads an archive matching task.hash and expands it into a
+/// wantfs filesystem, returning its root marshalled as an AnyValue.
+///
+/// With more than one URL the archive is first attempted as a parallel
+/// chunked download (see parallelBytes); if that is not possible the
+/// archive is fetched whole, trying URLs in a random order until one
+/// matches task.hash. The verified archive is decompressed per
+/// task.compression before task.format is expanded.
+pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
+    const order = try randomOrder(jc, task.urls.len);
+    defer jc.allocator.free(order);
+
+    if (task.urls.len > 1) {
+        const archive: ?[]u8 = if (std.mem.eql(u8, task.algo, "blake3"))
+            try parallelBytes(Blake3, jc, task.urls, order, task.hash, .{ .key = blake3_salt })
+        else if (std.mem.eql(u8, task.algo, "sha256"))
+            try parallelBytes(sha2.Sha256, jc, task.urls, order, task.hash, .{})
+        else
+            return error.UnsupportedAlgorithm;
+        if (archive) |bytes| {
+            defer jc.allocator.free(bytes);
+            return try treeResult(jc, bytes, task.format, task.compression);
+        }
+    }
+
+    var client = std.http.Client{
+        .allocator = jc.allocator,
+        .io = jc.io,
+    };
+    defer client.deinit();
+
+    for (order) |i| {
+        const url = task.urls[i];
+        const uri = std.Uri.parse(url) catch continue;
+
+        const archive = downloadBytes(jc, &client, uri) catch |err| {
+            std.log.warn("download.tree: {s}: {s}", .{ url, @errorName(err) });
+            continue;
         };
+        defer jc.allocator.free(archive);
+
+        if (!try oci.algoMatches(archive, task.hash, task.algo)) {
+            std.log.warn("download.tree: {s}: hash mismatch", .{url});
+            continue;
+        }
+
+        return try treeResult(jc, archive, task.format, task.compression);
+    }
+    return error.NoUrlMatchesHash;
+}
+
+/// execOciImage pulls a container image from `task.url` whose manifest hashes
+/// to `task.hash`, and writes the image into a wantfs filesystem as an OCI
+/// image layout (https://github.com/opencontainers/image-spec) that tools
+/// like umoci can unpack:
+///
+///   blobs/sha256/<hex> - image blobs (manifest, config, layers), each
+///                        content-addressed by the SHA-256 of its bytes
+///   index.json         - an OCI image index referencing the image manifest
+///   oci-layout         - {"imageLayoutVersion":"1.0.0"}
+///
+/// The manifest and every blob are verified against their content-address
+/// digest under `task.algo` before being committed. The resulting Segment is
+/// returned marshalled as an AnyValue.
+pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
+    // The registry repository base URL is the task URL (the registry host
+    // including /v2/) with the repository path resolved into it.
+    const base = try std.fmt.allocPrint(jc.allocator, "{s}{s}", .{ task.url, task.repo });
+    defer jc.allocator.free(base);
+    var reg = try oci.Registry.init(jc.allocator, jc.io, base, task.algo);
+    defer reg.deinit();
+
+    const index_body = try reg.manifest(task.hash);
+    defer jc.allocator.free(index_body);
+    if (index_body.len == 0) return error.DownloadFailed;
+
+    const resolved = try reg.resolveManifest(index_body);
+    defer jc.allocator.free(resolved.manifest);
+    defer jc.allocator.free(resolved.config);
+    defer jc.allocator.free(resolved.layers);
+
+    // The wantfs Writer requires paths in strictly increasing byte order.
+    // blobs/sha256/<hex> sorts before index.json, which sorts before
+    // oci-layout (b < i < o), so blobs are emitted first and then the two
+    // layout metadata files. Blobs are content-addressed, so gather every
+    // blob (manifest, config, layers) and sort their paths by digest hex.
+    var blobs = std.array_list.Managed(Blob).init(jc.allocator);
+    defer blobs.deinit();
+    // blob data stays owned here and is freed once wantfs has committed
+    // it, since the blob list retains pointers into it after appending.
+    var blob_data = std.array_list.Managed([]const u8).init(jc.allocator);
+    defer blob_data.deinit();
+
+    // The resolved image manifest is the target of index.json; its digest
+    // is the SHA-256 of the manifest bytes.
+    try appendBlob(&blobs, resolved.manifest);
+
+    // config blob.
+    const config = try reg.blob(resolved.config);
+    try blob_data.append(config);
+    try appendBlob(&blobs, config);
+
+    // layer blobs, in the application order the manifest lists them. Each
+    // digest is freed at the end of its iteration (after reg.blob has
+    // consumed it), while the fetched layer data lingers until the write.
+    for (resolved.layers) |digest| {
+        defer jc.allocator.free(digest);
+        const layer = try reg.blob(digest);
+        try blob_data.append(layer);
+        try appendBlob(&blobs, layer);
     }
 
-    /// deinit releases the executor's state. The LMDB environment is
-    /// caller-owned and is not closed here (see GitImporter.Cache.deinit).
-    pub fn deinit(self: *Executor) void {
-        self.git_import_cache.deinit();
-    }
+    std.mem.sort(Blob, blobs.items, {}, lessBlob);
 
-    pub const op_names = [_][]const u8{
-        "download.file",
-        "download.tree",
-        "download.oci_image",
-        "download.checked",
-        "download.git_commit_tree",
+    var w = wantfs.Writer.init(jc.allocator, jc.store.wo());
+    defer w.deinit();
+
+    // Emit the layout directory entries first so materialize creates the
+    // parent directories before the blobs below (paths are in strictly
+    // increasing byte order: blobs/ < blobs/sha256/ < blobs/sha256/<hex>).
+    try w.startFile(jc.io, "blobs/", 0o040000 | 0o755);
+    try w.startFile(jc.io, "blobs/sha256/", 0o040000 | 0o755);
+
+    var path_buf: [128]u8 = undefined;
+    for (blobs.items) |blob| {
+        const path = try std.fmt.bufPrint(&path_buf, "blobs/sha256/{s}", .{blob.hex[0..]});
+        try w.putFile(jc.io, path, 0o100644, blob.data);
+    }
+    // wantfs has committed the blob bytes, so their data can be released.
+    for (blob_data.items) |data| jc.allocator.free(data);
+
+    // index.json is an OCI image index naming the image manifest.
+    var manifest_hex_buf: [64]u8 = undefined;
+    const manifest_hex = oci.sha256Hex(resolved.manifest, &manifest_hex_buf);
+    const manifest_digest = try std.fmt.allocPrint(jc.allocator, "sha256:{s}", .{manifest_hex});
+    defer jc.allocator.free(manifest_digest);
+    const index_json = try oci.layoutIndex(jc.allocator, manifest_digest, resolved.manifest.len);
+    defer jc.allocator.free(index_json);
+    try w.putFile(jc.io, "index.json", 0o100644, index_json);
+
+    try w.putFile(jc.io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
+
+    const root = try w.flush(jc.io);
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
+}
+
+/// execChecked applies the callback `task.fs` to
+/// `Product[DownloadCtx, task.input]` with an internet capability port
+/// injected into its context, then verifies that the returned filesystem
+/// fingerprints to `task.hash`.
+///
+/// The callback is run as an mvm.apply child job. Its DownloadCtx carries
+/// only the two capabilities it is granted: the job system (so it can
+/// spawn/await download and container ops) and a freshly interned internet
+/// port. The internet port is dropped as soon as the child job has
+/// returned, so the capability cannot leak past this task. The child's
+/// result is the FS AnyValue itself; a fingerprint mismatch returns a
+/// Failure whose message carries the actual checksum (so the caller can
+/// update the pinned value) rather than a bare error.
+pub fn execChecked(jc: *sys.Ctx, task: CheckedTask) !sys.Result {
+    const io = jc.io;
+    const wo = jc.store.wo();
+    const system = jc.system();
+
+    // Intern the internet capability. Drop it when the job returns (on
+    // every path) so the token is deactivated rather than left in the
+    // system's port table.
+    const internet = try system.add_port(.{ .internet = {} });
+    defer system.drop_port(internet);
+
+    // The context carries the job system and internet, jobs first.
+    const sys_token = try system.add_port(.sys);
+    const ctx = DownloadCtx{
+        .jobs = .{ .token = sys_token.token },
+        .internet = internet,
+    };
+    // The callback input is Product[DownloadCtx, task.input]: pair the
+    // marshaled context with the opaque task input.
+    const ctx_val = try exec_root.task_marshaller.marshal(DownloadCtx, io, wo, ctx);
+    const pin = CheckedInput{ .data = .{ .@"0" = ctx_val, .@"1" = task.input } };
+    const input = try zigcelium.makeAnyValue(CheckedInput, io, wo, pin);
+
+    // Apply the callback as an mvm.apply child job, mirroring spore.run.
+    const main = try zigcelium.makeAnyValue(myc.Proc(CheckedInput, wantfs.MSegment), io, wo, task.fs);
+    const apply = exec_root.mvm.ApplyTask{ .main = main, .input = input };
+    const apply_task = sys.Task{
+        .op_name = try myccanon.SmallString.init(exec_root.mvm.OP_APPLY),
+        .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
+    };
+    const id = try jc.spawn(apply_task, jc.limits);
+    try jc.start(id);
+    const fut = try jc.future(id);
+    const res = try fut.await(io);
+    const got = switch (res) {
+        .ok => |ok| ok.value,
+        .err => return res,
     };
 
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
-        _ = io;
-        _ = s;
-        for (op_names) |name| {
-            try out.append(try myccanon.SmallString.init(name));
-        }
-    }
-
-    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
-        var arena = std.heap.ArenaAllocator.init(jc.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
-        const taskUnion = try sys.unmarshalTask(
-            .{
-                .{ "file", "download.file", FileTask },
-                .{ "tree", "download.tree", TreeTask },
-                .{ "oci_image", "download.oci_image", OCIImageTask },
-                .{ "checked", "download.checked", CheckedTask },
-                .{ "git_commit_tree", "download.git_commit_tree", GitCommitTreeTask },
-            },
-            exec_root.task_marshaller,
-            alloc,
-            jc.io,
-            jc.store.ro(),
-            task,
+    // The apply result is already the callback's FS AnyValue; fingerprint
+    // it in place and refuse to return anything that does not match. On a
+    // mismatch, report the actual checksum in the Failure message so the
+    // user can update the pinned value.
+    const actual = got.fingerprint();
+    if (actual != task.hash) {
+        var expected_buf: [64]u8 = undefined;
+        var actual_buf: [64]u8 = undefined;
+        const expected_hex = oci.cidToHex(task.hash, &expected_buf);
+        const actual_hex = oci.cidToHex(actual, &actual_buf);
+        const message = try std.fmt.allocPrint(
+            jc.allocator,
+            "checksum mismatch: got @{s}, want @{s}; update the pinned checksum to the got value",
+            .{ actual_hex, expected_hex },
         );
-        return switch (taskUnion) {
-            .file => |t| try execFile(jc, t),
-            .tree => |t| try execTree(jc, t),
-            .oci_image => |t| try execOciImage(jc, t),
-            .checked => |t| try execChecked(jc, t),
-            .git_commit_tree => |t| try self.execGitCommitTree(jc, t),
+        defer jc.allocator.free(message);
+        const f = exec_root.Failure{
+            .code = try zigcelium.marshal([]const u8, io, wo, "HashMismatch"),
+            .message = try zigcelium.marshal([]const u8, io, wo, message),
+            .trace = try zigcelium.marshal([]const u8, io, wo, ""),
         };
+        return .{ .err = try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f) };
     }
+    return .{ .ok = .{ .value = got } };
+}
 
-    /// execFile downloads from the URLs in order until one of them matches
-    /// task.hash. The matching content is streamed into wantfs and its root is
-    /// returned marshalled as an AnyValue. If no URL matches, an error is
-    /// returned.
-    ///
-    /// task.compression is the compression of the downloaded payload; the
-    /// hash covers the bytes as downloaded and the returned file holds the
-    /// decompressed bytes. The body streams through the decompressor, so a
-    /// compressed payload is never buffered whole (it takes the full-body GET
-    /// path even with several URLs).
-    pub fn execFile(jc: *sys.Ctx, task: FileTask) !sys.Result {
-        const root = try downloadMatching(jc, task.urls, task.hash, task.algo, task.compression);
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
-    }
+/// execGitCommitTree fetches the commit `task.commit` from the repository
+/// at `task.url` into a bare, shallow repository in the job scratch,
+/// imports the commit's tree through the executor's persistent git cache,
+/// and returns the resulting fs as an AnyValue.
+pub fn execGitCommitTree(cache: *wantfs.GitImporter.Cache, jc: *sys.Ctx, task: GitCommitTreeTask) !sys.Result {
+    const io = jc.io;
+    const alloc = jc.allocator;
 
-    /// execTree downloads an archive matching task.hash and expands it into a
-    /// wantfs filesystem, returning its root marshalled as an AnyValue.
-    ///
-    /// With more than one URL the archive is first attempted as a parallel
-    /// chunked download (see parallelBytes); if that is not possible the
-    /// archive is fetched whole, trying URLs in a random order until one
-    /// matches task.hash. The verified archive is decompressed per
-    /// task.compression before task.format is expanded.
-    pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
-        const order = try randomOrder(jc, task.urls.len);
-        defer jc.allocator.free(order);
+    const id = try gitIdFromCid(task.commit);
+    const repo = try fetchCommit(jc, alloc, task.url, id);
+    defer repo.dir.close(io);
 
-        if (task.urls.len > 1) {
-            const archive: ?[]u8 = if (std.mem.eql(u8, task.algo, "blake3"))
-                try parallelBytes(Blake3, jc, task.urls, order, task.hash, .{ .key = blake3_salt })
-            else if (std.mem.eql(u8, task.algo, "sha256"))
-                try parallelBytes(sha2.Sha256, jc, task.urls, order, task.hash, .{})
-            else
-                return error.UnsupportedAlgorithm;
-            if (archive) |bytes| {
-                defer jc.allocator.free(bytes);
-                return try treeResult(jc, bytes, task.format, task.compression);
-            }
-        }
-
-        var client = std.http.Client{
-            .allocator = jc.allocator,
-            .io = jc.io,
-        };
-        defer client.deinit();
-
-        for (order) |i| {
-            const url = task.urls[i];
-            const uri = std.Uri.parse(url) catch continue;
-
-            const archive = downloadBytes(jc, &client, uri) catch |err| {
-                std.log.warn("download.tree: {s}: {s}", .{ url, @errorName(err) });
-                continue;
-            };
-            defer jc.allocator.free(archive);
-
-            if (!try oci.algoMatches(archive, task.hash, task.algo)) {
-                std.log.warn("download.tree: {s}: hash mismatch", .{url});
-                continue;
-            }
-
-            return try treeResult(jc, archive, task.format, task.compression);
-        }
-        return error.NoUrlMatchesHash;
-    }
-
-    /// execOciImage pulls a container image from `task.url` whose manifest hashes
-    /// to `task.hash`, and writes the image into a wantfs filesystem as an OCI
-    /// image layout (https://github.com/opencontainers/image-spec) that tools
-    /// like umoci can unpack:
-    ///
-    ///   blobs/sha256/<hex> - image blobs (manifest, config, layers), each
-    ///                        content-addressed by the SHA-256 of its bytes
-    ///   index.json         - an OCI image index referencing the image manifest
-    ///   oci-layout         - {"imageLayoutVersion":"1.0.0"}
-    ///
-    /// The manifest and every blob are verified against their content-address
-    /// digest under `task.algo` before being committed. The resulting Segment is
-    /// returned marshalled as an AnyValue.
-    pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
-        // The registry repository base URL is the task URL (the registry host
-        // including /v2/) with the repository path resolved into it.
-        const base = try std.fmt.allocPrint(jc.allocator, "{s}{s}", .{ task.url, task.repo });
-        defer jc.allocator.free(base);
-        var reg = try oci.Registry.init(jc.allocator, jc.io, base, task.algo);
-        defer reg.deinit();
-
-        const index_body = try reg.manifest(task.hash);
-        defer jc.allocator.free(index_body);
-        if (index_body.len == 0) return error.DownloadFailed;
-
-        const resolved = try reg.resolveManifest(index_body);
-        defer jc.allocator.free(resolved.manifest);
-        defer jc.allocator.free(resolved.config);
-        defer jc.allocator.free(resolved.layers);
-
-        // The wantfs Writer requires paths in strictly increasing byte order.
-        // blobs/sha256/<hex> sorts before index.json, which sorts before
-        // oci-layout (b < i < o), so blobs are emitted first and then the two
-        // layout metadata files. Blobs are content-addressed, so gather every
-        // blob (manifest, config, layers) and sort their paths by digest hex.
-        var blobs = std.array_list.Managed(Blob).init(jc.allocator);
-        defer blobs.deinit();
-        // blob data stays owned here and is freed once wantfs has committed
-        // it, since the blob list retains pointers into it after appending.
-        var blob_data = std.array_list.Managed([]const u8).init(jc.allocator);
-        defer blob_data.deinit();
-
-        // The resolved image manifest is the target of index.json; its digest
-        // is the SHA-256 of the manifest bytes.
-        try appendBlob(&blobs, resolved.manifest);
-
-        // config blob.
-        const config = try reg.blob(resolved.config);
-        try blob_data.append(config);
-        try appendBlob(&blobs, config);
-
-        // layer blobs, in the application order the manifest lists them. Each
-        // digest is freed at the end of its iteration (after reg.blob has
-        // consumed it), while the fetched layer data lingers until the write.
-        for (resolved.layers) |digest| {
-            defer jc.allocator.free(digest);
-            const layer = try reg.blob(digest);
-            try blob_data.append(layer);
-            try appendBlob(&blobs, layer);
-        }
-
-        std.mem.sort(Blob, blobs.items, {}, lessBlob);
-
-        var w = wantfs.Writer.init(jc.allocator, jc.store.wo());
-        defer w.deinit();
-
-        // Emit the layout directory entries first so materialize creates the
-        // parent directories before the blobs below (paths are in strictly
-        // increasing byte order: blobs/ < blobs/sha256/ < blobs/sha256/<hex>).
-        try w.startFile(jc.io, "blobs/", 0o040000 | 0o755);
-        try w.startFile(jc.io, "blobs/sha256/", 0o040000 | 0o755);
-
-        var path_buf: [128]u8 = undefined;
-        for (blobs.items) |blob| {
-            const path = try std.fmt.bufPrint(&path_buf, "blobs/sha256/{s}", .{blob.hex[0..]});
-            try w.putFile(jc.io, path, 0o100644, blob.data);
-        }
-        // wantfs has committed the blob bytes, so their data can be released.
-        for (blob_data.items) |data| jc.allocator.free(data);
-
-        // index.json is an OCI image index naming the image manifest.
-        var manifest_hex_buf: [64]u8 = undefined;
-        const manifest_hex = oci.sha256Hex(resolved.manifest, &manifest_hex_buf);
-        const manifest_digest = try std.fmt.allocPrint(jc.allocator, "sha256:{s}", .{manifest_hex});
-        defer jc.allocator.free(manifest_digest);
-        const index_json = try oci.layoutIndex(jc.allocator, manifest_digest, resolved.manifest.len);
-        defer jc.allocator.free(index_json);
-        try w.putFile(jc.io, "index.json", 0o100644, index_json);
-
-        try w.putFile(jc.io, "oci-layout", 0o100644, "{\"imageLayoutVersion\":\"1.0.0\"}");
-
-        const root = try w.flush(jc.io);
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
-    }
-
-    /// execChecked applies the callback `task.fs` to
-    /// `Product[DownloadCtx, task.input]` with an internet capability port
-    /// injected into its context, then verifies that the returned filesystem
-    /// fingerprints to `task.hash`.
-    ///
-    /// The callback is run as an mvm.apply child job. Its DownloadCtx carries
-    /// only the two capabilities it is granted: the job system (so it can
-    /// spawn/await download and container ops) and a freshly interned internet
-    /// port. The internet port is dropped as soon as the child job has
-    /// returned, so the capability cannot leak past this task. The child's
-    /// result is the FS AnyValue itself; a fingerprint mismatch returns a
-    /// Failure whose message carries the actual checksum (so the caller can
-    /// update the pinned value) rather than a bare error.
-    pub fn execChecked(jc: *sys.Ctx, task: CheckedTask) !sys.Result {
-        const io = jc.io;
-        const wo = jc.store.wo();
-        const system = jc.system();
-
-        // Intern the internet capability. Drop it when the job returns (on
-        // every path) so the token is deactivated rather than left in the
-        // system's port table.
-        const internet = try system.add_port(.{ .internet = {} });
-        defer system.drop_port(internet);
-
-        // The context carries the job system and internet, jobs first.
-        const sys_token = try system.add_port(.sys);
-        const ctx = DownloadCtx{
-            .jobs = .{ .token = sys_token.token },
-            .internet = internet,
-        };
-        // The callback input is Product[DownloadCtx, task.input]: pair the
-        // marshaled context with the opaque task input.
-        const ctx_val = try exec_root.task_marshaller.marshal(DownloadCtx, io, wo, ctx);
-        const pin = CheckedInput{ .data = .{ .@"0" = ctx_val, .@"1" = task.input } };
-        const input = try zigcelium.makeAnyValue(CheckedInput, io, wo, pin);
-
-        // Apply the callback as an mvm.apply child job, mirroring spore.run.
-        const main = try zigcelium.makeAnyValue(myc.Proc(CheckedInput, wantfs.MSegment), io, wo, task.fs);
-        const apply = exec_root.mvm.ApplyTask{ .main = main, .input = input };
-        const apply_task = sys.Task{
-            .op_name = try myccanon.SmallString.init(exec_root.mvm.OP_APPLY),
-            .input = try exec_root.task_marshaller.makeAnyValue(exec_root.mvm.ApplyTask, io, wo, apply),
-        };
-        const id = try jc.spawn(apply_task, jc.limits);
-        try jc.start(id);
-        const fut = try jc.future(id);
-        const res = try fut.await(io);
-        const got = switch (res) {
-            .ok => |ok| ok.value,
-            .err => return res,
-        };
-
-        // The apply result is already the callback's FS AnyValue; fingerprint
-        // it in place and refuse to return anything that does not match. On a
-        // mismatch, report the actual checksum in the Failure message so the
-        // user can update the pinned value.
-        const actual = got.fingerprint();
-        if (actual != task.hash) {
-            var expected_buf: [64]u8 = undefined;
-            var actual_buf: [64]u8 = undefined;
-            const expected_hex = oci.cidToHex(task.hash, &expected_buf);
-            const actual_hex = oci.cidToHex(actual, &actual_buf);
-            const message = try std.fmt.allocPrint(
-                jc.allocator,
-                "checksum mismatch: got @{s}, want @{s}; update the pinned checksum to the got value",
-                .{ actual_hex, expected_hex },
-            );
-            defer jc.allocator.free(message);
-            const f = exec_root.Failure{
-                .code = try zigcelium.marshal([]const u8, io, wo, "HashMismatch"),
-                .message = try zigcelium.marshal([]const u8, io, wo, message),
-                .trace = try zigcelium.marshal([]const u8, io, wo, ""),
-            };
-            return .{ .err = try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f) };
-        }
-        return .{ .ok = .{ .value = got } };
-    }
-
-    /// execGitCommitTree fetches the commit `task.commit` from the repository
-    /// at `task.url` into a bare, shallow repository in the job scratch,
-    /// imports the commit's tree through the executor's persistent git cache,
-    /// and returns the resulting fs as an AnyValue.
-    pub fn execGitCommitTree(self: *Executor, jc: *sys.Ctx, task: GitCommitTreeTask) !sys.Result {
-        const io = jc.io;
-        const alloc = jc.allocator;
-
-        const id = try gitIdFromCid(task.commit);
-        const repo = try fetchCommit(jc, alloc, task.url, id);
-        defer repo.dir.close(io);
-
-        const imp = wantfs.GitImporter.init(repo, &self.git_import_cache, jc.store.wo());
-        const root = try imp.importCommit(io, alloc, id);
-        const seg = try root.segment(io, jc.store.wo());
-        return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
-    }
-};
+    const imp = wantfs.GitImporter.init(repo, cache, jc.store.wo());
+    const root = try imp.importCommit(io, alloc, id);
+    const seg = try root.segment(io, jc.store.wo());
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, io, jc.store.wo(), seg) } };
+}
 
 // fetchCommit initializes a bare repository in the job's scratch directory,
 // fetches `id` from `url` into it at depth 1, and returns the open Repo. A
@@ -1488,8 +1431,4 @@ fn finalDigest(comptime H: type, hasher: *H) [32]u8 {
     var out: [32]u8 = undefined;
     hasher.final(&out);
     return out;
-}
-
-test {
-    _ = @import("download_test.zig");
 }

@@ -271,8 +271,8 @@ pub fn build(b: *std.Build) void {
     });
 
     // `exec` is the executor module (src/exec/root.zig): the job executors
-    // System drives (linux, wasm, mvm, download, spore, want, upload) plus the
-    // shared task marshaller and single-flight/cache helpers. It imports `sys`
+    // System drives (linux, wasm, mvm, io, spore, want) plus the shared task
+    // marshaller and single-flight/cache helpers. It imports `sys`
     // for System/Ctx and `want` for the want executor's Build state; `want`
     // imports it back for the task marshaller, so the two modules form a
     // cycle, which Zig's lazy analysis handles.
@@ -336,8 +336,8 @@ pub fn build(b: *std.Build) void {
     wantfs_mod.addImport("git", git_mod);
     // `sys` builds a git.Repo for System.gitImporter; wire it after the fact too.
     sys_mod.addImport("git", git_mod);
-    // The upload executor (src/exec/upload/root.zig) uses the git module; wire
-    // it after the fact since git is declared below the exec module.
+    // The io executor (src/exec/io/download.zig) uses the git module; wire it
+    // after the fact since git is declared below the exec module.
     exec_mod.addImport("git", git_mod);
 
     // `ui` is the interactive UI library. It depends on `sys`, `want`,
@@ -638,14 +638,13 @@ pub fn build(b: *std.Build) void {
     const exec_test_groups = [_]ExecTestFilters{
         .{ .step = "exec-root", .desc = "Build and test the exec Executor", .filters = &.{"root."} },
         .{ .step = "exec-linux", .desc = "Build and test the linux executor", .filters = &.{"linux."} },
-        .{ .step = "exec-download", .desc = "Build and test the download executor", .filters = &.{"download."} },
+        .{ .step = "exec-io", .desc = "Build and test the io executor", .filters = &.{"io."} },
         // "mvm.mvm." (not "mvm."), so the spore tests that mention mvm.apply
         // do not also match this group.
         .{ .step = "exec-mvm", .desc = "Build and test the mvm executor", .filters = &.{"mvm.mvm."} },
         .{ .step = "exec-wasm", .desc = "Build and test the wasm executor", .filters = &.{"wasm."} },
         .{ .step = "exec-spore", .desc = "Build and test the spore executor", .filters = &.{"spore."} },
         .{ .step = "exec-want", .desc = "Build and test the want executor", .filters = &.{"want."} },
-        .{ .step = "exec-upload", .desc = "Build and test the upload executor", .filters = &.{"upload."} },
         .{ .step = "exec-cache", .desc = "Build and test the task cache and single-flight", .filters = &.{ "cache.", "singleflight." } },
     };
     execTestFilterGuard(b, &exec_test_groups);

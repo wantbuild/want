@@ -16,6 +16,7 @@ const mvm = exec.mvm;
 
 const sys = sys_mod;
 const exec = @import("exec");
+const io_exec = exec.io_exec;
 
 test "want stdlib is embedded and every .sp package parses" {
     const alloc = std.testing.allocator;
@@ -181,7 +182,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // download.ArchiveFormat, an Enum Distinct over a 1-bit base.
     const arch_at = try resolveStdlibType(io, alloc, &session, "want:build", "ArchiveFormat");
     const host_arch = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(exec.download.ArchiveFormat),
+        exec.task_marshaller.typeOfMarshal(io_exec.download.ArchiveFormat),
         io,
         stores.Null.wo(),
     );
@@ -190,7 +191,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // download.CompressionFormat, an Enum Distinct over a 2-bit base.
     const compression_at = try resolveStdlibType(io, alloc, &session, "want:build", "CompressionFormat");
     const host_compression = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(exec.download.CompressionFormat),
+        exec.task_marshaller.typeOfMarshal(io_exec.download.CompressionFormat),
         io,
         stores.Null.wo(),
     );
@@ -200,7 +201,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // enums.
     const tree_at = try resolveStdlibType(io, alloc, &session, "want:build", "TreeTask");
     const host_tree = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(exec.download.TreeTask),
+        exec.task_marshaller.typeOfMarshal(io_exec.download.TreeTask),
         io,
         stores.Null.wo(),
     );
@@ -241,7 +242,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // against, carrying the internet capability port and the jobs port.
     const dctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "DownloadCtx");
     const host_dctx = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(exec.download.DownloadCtx),
+        exec.task_marshaller.typeOfMarshal(io_exec.download.DownloadCtx),
         io,
         stores.Null.wo(),
     );
@@ -263,7 +264,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     // the opaque input AnyValue plus the pinned checksum.
     const ctask_at = try resolveStdlibType(io, alloc, &session, "want:build", "CheckedTask");
     const host_ctask = try zigcelium.deriveAnyType(
-        exec.task_marshaller.typeOfMarshal(exec.download.CheckedTask),
+        exec.task_marshaller.typeOfMarshal(io_exec.download.CheckedTask),
         io,
         stores.Null.wo(),
     );

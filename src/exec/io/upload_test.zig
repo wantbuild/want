@@ -6,7 +6,7 @@ const myccanon = @import("myccanon");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
 const exec_root = @import("../root.zig");
-const upload = @import("root.zig");
+const upload = @import("upload.zig");
 
 /// fake_ssh is the credential set's ssh: the executor mounts the credential
 /// set at $HOME/.ssh and puts that directory first on PATH, so git invokes
@@ -78,11 +78,11 @@ test "upload.git_set_ref pushes an ff-only commit over ssh" {
     var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
     defer system.deinit();
 
-    // The fake ssh keeps its bare "remote" in the upload executor's state
-    // dir, which every container gets at /state.
+    // The fake ssh keeps its bare "remote" in the io executor's state dir,
+    // which every upload container gets at /state.
     var tmp_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const tmp_abs_len = try tmp.dir.realPath(io, &tmp_abs_buf);
-    const remote = try std.fmt.allocPrint(arena, "{s}/exec/upload/remote.git", .{tmp_abs_buf[0..tmp_abs_len]});
+    const remote = try std.fmt.allocPrint(arena, "{s}/exec/io/remote.git", .{tmp_abs_buf[0..tmp_abs_len]});
 
     // Run 1: the branch does not exist yet, so the op creates it.
     const wo = system.fsstore.rw().wo();

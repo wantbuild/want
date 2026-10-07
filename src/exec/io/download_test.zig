@@ -17,24 +17,6 @@ const download = @import("download.zig");
 // the suite runs offline and hermetic.
 var remote_download_tests_enabled = false;
 
-test "download executor advertises its ops" {
-    try std.testing.expectEqualStrings("download.file", download.Executor.op_names[0]);
-    try std.testing.expectEqualStrings("download.tree", download.Executor.op_names[1]);
-    try std.testing.expectEqualStrings("download.oci_image", download.Executor.op_names[2]);
-    try std.testing.expectEqualStrings("download.checked", download.Executor.op_names[3]);
-    try std.testing.expectEqualStrings("download.git_commit_tree", download.Executor.op_names[4]);
-
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var store = stores.Mem.init(alloc);
-    defer store.deinit();
-
-    var ops = std.array_list.Managed(myccanon.SmallString).init(alloc);
-    defer ops.deinit();
-    try download.Executor.ops(io, store.wo(), &ops);
-    try std.testing.expectEqual(@as(usize, 5), ops.items.len);
-}
-
 test "looksLikeSHA1 recognizes sha1-shaped CIDs" {
     // A sha1 digest in the leading 20 bytes with a zero tail looks like sha1.
     var sha1_bytes: [32]u8 = @splat(0);

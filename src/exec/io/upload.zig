@@ -2,9 +2,7 @@ const std = @import("std");
 const sys = @import("sys");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
-const stores = @import("stores");
 const zigcelium = @import("zigcelium");
-const git = @import("git");
 const wantfs = @import("wantfs");
 const exec_root = @import("../root.zig");
 const linux_exec = @import("../linux/linux.zig");
@@ -29,124 +27,82 @@ pub const GitSetRefTask = struct {
     creds: myc.Port(void, void),
 };
 
-pub const Executor = struct {
-    state_dir: std.Io.Dir,
-    /// linux is the shared linux executor, borrowed from the root executor: the
-    /// upload ops run git inside a container (cspawn) rather than on the host.
-    linux: *linux_exec.Executor,
+// op_names is the upload op family, advertised by the io executor.
+pub const op_names = [_][]const u8{OP_GIT_SET_REF};
 
-    pub fn init(state_dir: std.Io.Dir, linexec: *linux_exec.Executor) Executor {
-        return .{
-            .state_dir = state_dir,
-            .linux = linexec,
-        };
+/// execGitSetBranch adds a commit with `task.commit_tree` and
+/// `task.commit_msg` on top of `task.ref` at `task.url`, then pushes it
+/// without force. A remote that moved past the fetched tip rejects the
+/// push (ff-only) instead of losing the interposed commits.
+///
+/// Every git command runs in a container. The `creds` capability (the full
+/// contents of `$HOME/.ssh`) is mounted at the container's `$HOME/.ssh` as
+/// a tmpfs the linux executor unpacks from a memfd, so git and ssh use the
+/// credential directly. Nothing secret enters the store or host disk.
+pub fn execGitSetBranch(ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: std.Io.Dir, task: GitSetRefTask) !sys.Result {
+    const io = ctx.io;
+    const system = ctx.system();
+
+    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Validate the capability here so a non-secrets port fails as a clear
+    // InvalidCredsPort rather than as a mount error.
+    const cap = system.get_port(task.creds) orelse return error.UnknownCredsPort;
+    switch (cap) {
+        .secrets => {},
+        else => return error.InvalidCredsPort,
     }
 
-    pub const op_names = [_][]const u8{OP_GIT_SET_REF};
+    const env = try buildGitEnv(arena, task);
 
-    /// ops writes all the supported operations to out.
-    pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
-        _ = io;
-        _ = s;
-        for (op_names) |name| {
-            try out.append(try myccanon.SmallString.init(name));
-        }
-    }
+    // Learn the remote tip before committing: `git ls-remote` exits 0 with
+    // empty output when the ref does not exist yet (the unborn case).
+    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+        .argv = &.{ "ls-remote", task.url, task.ref },
+        .creds = task.creds,
+        .capture = "ls-remote.txt",
+    });
+    const ls_output = try ctx.dir().readFileAlloc(io, "ls-remote.txt", arena, .limited(1 << 20));
+    const unborn = firstToken(ls_output) == null;
 
-    pub fn exec(self: *Executor, ctx: *sys.Ctx, task: sys.Task) !sys.Result {
-        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
+    // A fresh repository per op. `-b upload` points HEAD at the staging
+    // branch, so the fetched tip and the new commit land on it.
+    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+        .argv = &.{ "init", "-b", upload_branch, work_path },
+    });
 
-        const taskUnion = try sys.unmarshalTask(
-            .{
-                .{ "git_set_ref", OP_GIT_SET_REF, GitSetRefTask },
-            },
-            exec_root.task_marshaller,
-            alloc,
-            ctx.io,
-            ctx.store.ro(),
-            task,
-        );
-        return switch (taskUnion) {
-            .git_set_ref => |t| try self.execGitSetBranch(ctx, t),
-        };
-    }
-
-    /// execGitSetBranch adds a commit with `task.commit_tree` and
-    /// `task.commit_msg` on top of `task.ref` at `task.url`, then pushes it
-    /// without force. A remote that moved past the fetched tip rejects the
-    /// push (ff-only) instead of losing the interposed commits.
-    ///
-    /// Every git command runs in a container. The `creds` capability (the full
-    /// contents of `$HOME/.ssh`) is mounted at the container's `$HOME/.ssh` as
-    /// a tmpfs the linux executor unpacks from a memfd, so git and ssh use the
-    /// credential directly. Nothing secret enters the store or host disk.
-    pub fn execGitSetBranch(self: *Executor, ctx: *sys.Ctx, task: GitSetRefTask) !sys.Result {
-        const io = ctx.io;
-        const system = ctx.system();
-
-        var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-
-        // Validate the capability here so a non-secrets port fails as a clear
-        // InvalidCredsPort rather than as a mount error.
-        const cap = system.get_port(task.creds) orelse return error.UnknownCredsPort;
-        switch (cap) {
-            .secrets => {},
-            else => return error.InvalidCredsPort,
-        }
-
-        const env = try buildGitEnv(arena, task);
-
-        // Learn the remote tip before committing: `git ls-remote` exits 0 with
-        // empty output when the ref does not exist yet (the unborn case).
-        _ = try spawnGit(self, ctx, arena, env, .{
-            .argv = &.{ "ls-remote", task.url, task.ref },
-            .creds = task.creds,
-            .capture = "ls-remote.txt",
-        });
-        const ls_output = try ctx.dir().readFileAlloc(io, "ls-remote.txt", arena, .limited(1 << 20));
-        const unborn = firstToken(ls_output) == null;
-
-        // A fresh repository per op. `-b upload` points HEAD at the staging
-        // branch, so the fetched tip and the new commit land on it.
-        _ = try spawnGit(self, ctx, arena, env, .{
-            .argv = &.{ "init", "-b", upload_branch, work_path },
-        });
-
-        // Bring in the remote tip (just the tip: --depth=1) and point the
-        // staging branch at it; the commit below then has it as parent.
-        if (!unborn) {
-            const refspec = try std.fmt.allocPrint(arena, "{s}:{s}", .{ task.ref, local_branch });
-            _ = try spawnGit(self, ctx, arena, env, .{
-                .argv = &.{ git_dir_opt, "fetch", "--depth=1", "--no-tags", "--update-head-ok", task.url, refspec },
-                .creds = task.creds,
-            });
-        }
-
-        // Stage the commit tree and commit it.
-        _ = try spawnGit(self, ctx, arena, env, .{
-            .argv = &.{ git_dir_opt, work_tree_opt, "add", "-A" },
-            .tree = task.commit_tree,
-        });
-        _ = try spawnGit(self, ctx, arena, env, .{
-            .argv = &.{ git_dir_opt, work_tree_opt, "commit", "-m", task.commit_msg },
-            .tree = task.commit_tree,
-        });
-
-        // Push without force: git rejects the update when the remote moved,
-        // which is the ff-only guarantee this op promises.
-        const push_refspec = try std.fmt.allocPrint(arena, "HEAD:{s}", .{task.ref});
-        _ = try spawnGit(self, ctx, arena, env, .{
-            .argv = &.{ git_dir_opt, "push", task.url, push_refspec },
+    // Bring in the remote tip (just the tip: --depth=1) and point the
+    // staging branch at it; the commit below then has it as parent.
+    if (!unborn) {
+        const refspec = try std.fmt.allocPrint(arena, "{s}:{s}", .{ task.ref, local_branch });
+        _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+            .argv = &.{ git_dir_opt, "fetch", "--depth=1", "--no-tags", "--update-head-ok", task.url, refspec },
             .creds = task.creds,
         });
-
-        return .{ .ok = .{ .value = try zigcelium.makeAnyValue(void, io, ctx.store.wo(), {}) } };
     }
-};
+
+    // Stage the commit tree and commit it.
+    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+        .argv = &.{ git_dir_opt, work_tree_opt, "add", "-A" },
+        .tree = task.commit_tree,
+    });
+    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+        .argv = &.{ git_dir_opt, work_tree_opt, "commit", "-m", task.commit_msg },
+        .tree = task.commit_tree,
+    });
+
+    // Push without force: git rejects the update when the remote moved,
+    // which is the ff-only guarantee this op promises.
+    const push_refspec = try std.fmt.allocPrint(arena, "HEAD:{s}", .{task.ref});
+    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+        .argv = &.{ git_dir_opt, "push", task.url, push_refspec },
+        .creds = task.creds,
+    });
+
+    return .{ .ok = .{ .value = try zigcelium.makeAnyValue(void, io, ctx.store.wo(), {}) } };
+}
 
 /// home is the container-side HOME: the creds mount lands at {home}/.ssh and
 /// every git step runs with it.
@@ -221,8 +177,9 @@ const GitStep = struct {
 /// spawnGit runs one git command in a container. It returns the container's
 /// result and fails with error.GitCommandFailed on a nonzero exit.
 fn spawnGit(
-    self: *Executor,
     ctx: *sys.Ctx,
+    linux: *linux_exec.Executor,
+    state_dir: std.Io.Dir,
     alloc: std.mem.Allocator,
     env: []const []const u8,
     step: GitStep,
@@ -260,7 +217,7 @@ fn spawnGit(
 
     // The executor's own scratch, shared across jobs of this executor.
     var state_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const state_abs_len = try std.Io.Dir.realPath(self.state_dir, io, &state_abs_buf);
+    const state_abs_len = try std.Io.Dir.realPath(state_dir, io, &state_abs_buf);
     const state_port = try system.add_port(.{ .host_rw = state_abs_buf[0..state_abs_len] });
     defer system.drop_port(state_port);
 
@@ -331,7 +288,7 @@ fn spawnGit(
         .op_name = try myccanon.SmallString.init("linux.cspawn"),
         .input = try exec_root.task_marshaller.makeAnyValue(linux_exec.CSpawnTask, io, wo, cspawn_task),
     };
-    const res = try self.linux.exec(ctx, linux_task);
+    const res = try linux.exec(ctx, linux_task);
     const ok_result = switch (res) {
         .ok => |ok| ok,
         .err => return error.GitCommandFailed,
@@ -352,8 +309,4 @@ fn firstToken(text: []const u8) ?[]const u8 {
         return trimmed[0..end];
     }
     return null;
-}
-
-test {
-    _ = @import("test.zig");
 }
