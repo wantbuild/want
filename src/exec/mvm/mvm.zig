@@ -88,7 +88,18 @@ pub const JobResp = union(enum) {
     limits: sys.Resources,
 };
 
+/// EvalTask is the input to the mvm.eval op: a type-erased Lazy to evaluate.
+/// `prog` is the program and `output_type` the descriptor of the value it
+/// produces. Encoding the type with the program keeps the task (and so its
+/// cache key) self-contained.
+/// This is equivalent to myc.AnyLazy
+pub const EvalTask = struct {
+    prog: myc.AnyProg,
+    output_type: myc.AnyType,
+};
+
 pub const OP_APPLY = "mvm.apply";
+pub const OP_EVAL = "mvm.eval";
 
 pub const Executor = struct {
     state_dir: std.Io.Dir,
@@ -125,6 +136,7 @@ pub const Executor = struct {
 
     pub const op_names = [_][]const u8{
         OP_APPLY,
+        OP_EVAL,
         "mvm.identity",
     };
 
@@ -150,6 +162,7 @@ pub const Executor = struct {
         const taskUnion = try sys.unmarshalTask(
             .{
                 .{ "apply", OP_APPLY, ApplyTask },
+                .{ "eval", OP_EVAL, EvalTask },
             },
             exec_root.task_marshaller,
             alloc,
@@ -159,6 +172,7 @@ pub const Executor = struct {
         );
         return switch (taskUnion) {
             .apply => |t| apply(self, jc, t),
+            .eval => |t| evalOp(jc, t),
         };
     }
 
@@ -172,6 +186,15 @@ pub const Executor = struct {
         return runProc(self, jc, proc, input, flatten);
     }
 };
+
+/// evalOp runs the VM on a type-erased Lazy and returns the value it produced
+/// as an AnyValue. Ports are not set up, so a lazy that interacts faults like
+/// doEval's IONotSetup.
+fn evalOp(jc: *sys.Ctx, t: EvalTask) !sys.Result {
+    const lazy = myc.AnyLazy{ .prog = t.prog, .out = t.output_type };
+    const value = try mvm.doEvalAny(jc.io, jc.allocator, jc.store.ro(), jc.store.wo(), lazy);
+    return .{ .ok = .{ .value = value } };
+}
 
 /// apply runs the mycelium VM on `t.main` (a Proc given as an AnyValue) with
 /// `t.input` as its argument. Ports resolve through the job's system (see
@@ -572,6 +595,40 @@ test "mvm.apply Task marshals and unmarshals" {
     try std.testing.expectEqual(myc.TypeCode.PROC, got.main._type.type2.code);
     // The input is the NS marshalled into an AnyValue (a List).
     try std.testing.expectEqual(myc.TypeCode.LIST, got.input._type.type2.code);
+}
+
+test "mvm.eval runs a type-erased lazy and boxes the result" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // A tiny lazy program: evaluate to Byte 0x2A.
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    _ = try b.bitArray(8, 0x2A);
+    const prog = try b.flush(io, rw.wo());
+
+    // The lazy's output descriptor, as a caller-compiled Lazy would carry it.
+    const out = (try myc.Lazy(u8).mtype(io, rw.wo())).lazy.out;
+    const task = sys.Task{
+        .op_name = try myccanon.SmallString.init(OP_EVAL),
+        .input = try exec_root.task_marshaller.makeAnyValue(EvalTask, io, rw.wo(), .{ .prog = prog, .output_type = out }),
+    };
+
+    const spawned = try system.spawn(rw.ro(), task);
+    const res = try spawned[1].await();
+    const got = switch (res) {
+        .ok => |v| v.value,
+        .err => return error.Unexpected,
+    };
+    const value = try zigcelium.unwrapAnyValue(u8, io, alloc, rw.ro(), got);
+    try std.testing.expectEqual(@as(u8, 0x2A), value);
 }
 
 /// testParent builds an unstarted parent Job. System.spawn starts root jobs

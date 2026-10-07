@@ -7,6 +7,7 @@ const mvm = @import("mvm");
 const myccanon = @import("myccanon");
 const compiler = @import("compiler/compiler.zig");
 const compilation = @import("compilation.zig");
+const eval = @import("eval.zig");
 const test_runner = @import("test.zig");
 
 // stdLibSource returns the embedded spore standard library as a Source
@@ -486,6 +487,13 @@ pub const Session = struct {
     /// set and deinit frees it; an injected service is owned by its caller.
     compilation: Compilation,
     owns_compilation: bool = false,
+    /// local_eval is the in-process MVM implementation backing a
+    /// self-constructed LocalCompilation. It is heap-allocated so the MVM
+    /// handle the compilation service holds points at a stable address even
+    /// though the Session itself is returned by value. Null when the caller
+    /// supplied the compilation service (the executor's JobCompilation gives
+    /// each compile job its own RemoteEval).
+    local_eval: ?*eval.LocalEval = null,
     /// store is the read-write store every compile and eval works against.
     /// It is borrowed from the caller: the Session never frees it.
     store: stores.RW,
@@ -520,10 +528,19 @@ pub const Session = struct {
     /// standard library is appended automatically.
     pub fn init(allocator: std.mem.Allocator, srcs: []const Source, options: Options) !Self {
         var owns_compilation = false;
+        var local_eval: ?*eval.LocalEval = null;
         const comp = options.compilation orelse blk: {
+            // The compilation service constant-folds through an in-process
+            // LocalEval. Both are heap-allocated: the service holds a pointer
+            // to the eval, so neither may live inline in a Session that is
+            // returned by value.
+            const le = try allocator.create(eval.LocalEval);
+            errdefer allocator.destroy(le);
+            le.* = .{};
+            local_eval = le;
             const lc = try allocator.create(compilation.LocalCompilation);
             errdefer allocator.destroy(lc);
-            lc.* = compilation.LocalCompilation.init(allocator);
+            lc.* = compilation.LocalCompilation.init(allocator, le.mvm());
             owns_compilation = true;
             break :blk lc.compilation();
         };
@@ -535,6 +552,7 @@ pub const Session = struct {
             .sources = std.StringHashMap(Source).init(allocator),
             .compilation = comp,
             .owns_compilation = owns_compilation,
+            .local_eval = local_eval,
             .store = options.store,
             .modules = std.StringHashMap(Module).init(allocator),
             .test_modules = std.StringHashMap(Module).init(allocator),
@@ -549,6 +567,7 @@ pub const Session = struct {
 
     pub fn deinit(self: *Self) void {
         if (self.owns_compilation) self.compilation.deinit(self.allocator);
+        if (self.local_eval) |le| self.allocator.destroy(le);
         self.sources.deinit();
 
         freeModuleMap(self.allocator, &self.modules);

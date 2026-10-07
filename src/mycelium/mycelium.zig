@@ -78,6 +78,16 @@ pub const Distinct = values.Distinct;
 pub const AnyProg = values.AnyProg;
 pub const AnyType = values.AnyType;
 pub const AnyValue = values.AnyValue;
+
+/// AnyLazy is the type-erased form of a Lazy value: the program to run and
+/// the descriptor of the value it produces. It sandwiches together an AnyProg
+/// and an AnyType; it is a Zig helper, not a mycelium value, and is never
+/// marshalled itself. A Lazy(T) maps to it as `.prog = lazy.prog, .out =
+/// <descriptor of T>`.
+pub const AnyLazy = struct {
+    prog: AnyProg,
+    out: AnyType,
+};
 pub const Self = values.Self;
 pub const post = values.post;
 pub const load = values.load;

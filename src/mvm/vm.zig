@@ -4,6 +4,7 @@ const stores = @import("stores");
 
 const Translator = @import("Translator.zig");
 const Pool = @import("Pool.zig");
+const bc = @import("bytecode.zig");
 
 /// Status is the most significant state of the VM
 pub const Status = enum(u2) {
@@ -274,9 +275,28 @@ pub const VM = struct {
         vm.status = .RUNNING;
     }
 
+    /// setEvalAny is setEval for a type-erased Lazy: the output descriptor
+    /// comes from the lazy itself rather than a comptime type.
+    /// the computation will happen during the next call to run.
+    pub fn setEvalAny(vm: *VM, lazy: myc.AnyLazy) !void {
+        if (vm.status != .RESET) return error.NotReset;
+        const compiled = try vm.domain.translator.compileLazyAny(lazy.out, lazy.prog);
+        const handle = try vm.values.addT(Translator.Compiled, compiled);
+        vm.next = .{ .stf = compiled.stf, .userdata = compiled.userdata, .pc = 0, .base = 0, .handle = handle };
+        vm.status = .RUNNING;
+    }
+
     /// output reads the output of the last returned call.
     pub fn output(vm: *VM, comptime Out: type) !Out {
         return vm.popT(Out);
+    }
+
+    /// outputAny reads the output of the last returned call as an AnyValue
+    /// tagged with `out_at`, the descriptor the Lazy was evaluated under. An
+    /// AnyValue output is returned directly (it is already the boxed result);
+    /// every other output is boxed under `out_at`.
+    pub fn outputAny(vm: *VM, io: std.Io, out_at: myc.AnyType) !myc.AnyValue {
+        return bc.popAnyValue(vm, io, out_at);
     }
 
     /// popList pops a List value off the stack. The LIST pool holds packed

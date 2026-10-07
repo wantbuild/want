@@ -14,6 +14,9 @@ pub const FileSlice = compiler.FileSlice;
 pub const Binding = compiler.Binding;
 /// Expected maps an exported symbol name to the type its value must have.
 pub const Expected = compiler.Expected;
+/// MVM is the compiler's VM interface, implemented by LocalEval (in-process)
+/// and the executor's RemoteEval (mvm.eval jobs).
+pub const MVM = compiler.MVM;
 
 const session = @import("session.zig");
 pub const Session = session.Session;
@@ -28,11 +31,13 @@ pub const moduleAsStruct = session.moduleAsStruct;
 pub const moduleMain = session.moduleMain;
 
 pub const LocalCompilation = @import("compilation.zig").LocalCompilation;
+pub const LocalEval = @import("eval.zig").LocalEval;
 
 pub const Module = @import("module.zig");
 
 test {
     _ = @import("compilation.zig");
+    _ = @import("eval.zig");
     _ = @import("compiler/compiler_test.zig");
     _ = @import("compiler/codegen.zig");
     _ = @import("parser_test.zig");

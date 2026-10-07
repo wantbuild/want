@@ -386,9 +386,10 @@ fn buildTestOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: BuildTestTask) !sys.Re
 }
 
 // compileOp compiles one package's files against its already-compiled imports
-// using the in-process LocalCompilation. The spore Session owns the graph, so
-// this op does not recurse; it is the job-backed half of the spore Compilation
-// service.
+// using the in-process LocalCompilation, constant-folding through a
+// RemoteEval so every fold is itself a cacheable mvm.eval child job. The
+// spore Session owns the graph, so this op does not recurse; it is the
+// job-backed half of the spore Compilation service.
 fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
@@ -405,7 +406,8 @@ fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result
     const bindings = try alloc.alloc(spore.Binding, t.bindings.len);
     for (t.bindings, 0..) |b, i| bindings[i] = .{ .name = b.name, .value = b.value };
 
-    var lc = spore.LocalCompilation.init(alloc);
+    var remote = job_compilation.RemoteEval.init(jc.*);
+    var lc = spore.LocalCompilation.init(alloc, remote.mvm());
     const c = lc.compilation();
     const mod = c.compile(io, alloc, jc.store.ro(), wo, files, .{ .entries = entries }, .{ .entries = expected }, bindings, &diags) catch |err| {
         if (diags.count() > 0) return .{ .err = try appFailure(jc, err, &diags) };
@@ -1135,7 +1137,8 @@ test "spore.build compiles a module through a cached spore.compile job" {
     // instead of recompiling it from dep.sp.
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    var lc = spore.LocalCompilation.init(alloc);
+    var le = spore.LocalEval{};
+    var lc = spore.LocalCompilation.init(alloc, le.mvm());
     const sentinel_files = [_]spore.File{.{ .name = "dep.sp", .contents = ".sentinel = 1\n" }};
     const sentinel_mod = try lc.compilation().compile(io, alloc, rw.ro(), rw.wo(), sentinel_files[0..], .{ .entries = &.{} }, .{}, &.{}, &diags);
     try std.testing.expectEqual(@as(usize, 0), diags.count());
@@ -1274,7 +1277,8 @@ test "mvm.apply runs a proc synced from a foreign store" {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(alloc));
     defer diags.deinit();
-    var lc = spore.LocalCompilation.init(alloc);
+    var le = spore.LocalEval{};
+    var lc = spore.LocalCompilation.init(alloc, le.mvm());
     const c = lc.compilation();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = ".m = \\() AnyValue {(#anyValue (#list [\"ab\", \"cd\"]))}\n" }};
     const mod = try c.compile(std.testing.io, alloc, src.ro(), src.wo(), files[0..], .{ .entries = &.{} }, .{}, &.{}, &diags);

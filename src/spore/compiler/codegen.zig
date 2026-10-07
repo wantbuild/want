@@ -1,7 +1,6 @@
 pub const std = @import("std");
 pub const ast_mod = @import("../ast.zig");
 pub const astx = @import("astx.zig");
-pub const vm = @import("mvm");
 pub const myc = @import("mycelium");
 pub const stores = @import("stores");
 pub const zmyc = @import("zigcelium");

@@ -145,11 +145,44 @@ pub const Expected = struct {
     }
 };
 
+/// MVM is the compiler's interface to a Mycelium VM: the one operation
+/// constant folding needs. The compiler never imports mvm; a Session supplies
+/// a LocalEval that drives the VM in-process, and the spore executor a
+/// RemoteEval that routes each eval through a cacheable mvm.eval job.
+pub const MVM = struct {
+    data: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// eval evaluates `lazy`, a compiled program together with the
+        /// descriptor of the value it produces, and returns the result as an
+        /// AnyValue (a lazy whose output is AnyValue yields the boxed value it
+        /// produced; any other output is boxed under `lazy.out`).
+        /// Temporaries come from `alloc`; `ro`/`wo` are the compilation's
+        /// store.
+        eval: *const fn (
+            data: *anyopaque,
+            io: std.Io,
+            alloc: std.mem.Allocator,
+            ro: stores.RO,
+            wo: stores.WO,
+            lazy: myc.AnyLazy,
+        ) anyerror!myc.AnyValue,
+    };
+
+    pub fn eval(self: MVM, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, lazy: myc.AnyLazy) anyerror!myc.AnyValue {
+        return self.vtable.eval(self.data, io, alloc, ro, wo, lazy);
+    }
+};
+
 pub const Compiler = struct {
     const Self = @This();
     allocator: std.mem.Allocator,
     builder: astx.Builder,
     preamble: []const u8,
+    /// mvm is the VM the compiler constant-folds against. It is borrowed from
+    /// the caller and must outlive the Compiler.
+    mvm: MVM,
     /// imports maps raw import paths to the modules already compiled for them.
     /// The map (and its backing storage) is owned by the caller and must
     /// outlive the Compiler.
@@ -170,12 +203,13 @@ pub const Compiler = struct {
     /// (e.g. an imported module) is analyzed only once.
     analyzer: myc.Analyzer,
 
-    pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, imports: ImportMap) Self {
+    pub fn init(allocator: std.mem.Allocator, preamble_text: []const u8, imports: ImportMap, mvm: MVM) Self {
         return .{
             .allocator = allocator,
             .builder = astx.Builder.init(allocator),
             .preamble = preamble_text,
             .imports = imports,
+            .mvm = mvm,
             .analyzer = myc.Analyzer.init(allocator),
         };
     }
@@ -849,12 +883,14 @@ pub const Compiler = struct {
         return zmyc.unwrapAnyValue([]const u8, io, self.allocator, self.ro, value) catch null;
     }
 
-    /// evalLazyAny evaluates a compiled Lazy[AnyValue] program and returns the
-    /// value it produced: an AnyValue carrying the result's own descriptor.
+    /// evalLazyAny evaluates a compiled Lazy program and returns the value it
+    /// produced: an AnyValue carrying the result's own descriptor. The lazy's
+    /// output descriptor rides along in the value's type, so the eval goes
+    /// through the compiler's MVM interface.
     fn evalLazyAny(self: *Self, io: std.Io, wo: stores.WO, lazy_av: myc.AnyValue) anyerror!myc.AnyValue {
         const prog = try myc.load(myc.AnyProg, io, self.ro, lazy_av.ref.cast(myc.AnyProg));
-        const lazy = myc.Lazy(myc.AnyValue){ .prog = prog };
-        return codegen.vm.doEval(myc.AnyValue, io, self.allocator, self.ro, wo, lazy);
+        const desc = try myc.load(myc.LazyType, io, self.ro, lazy_av._type.ref.cast(myc.LazyType));
+        return self.mvm.eval(io, self.allocator, self.ro, wo, .{ .prog = prog, .out = desc.out });
     }
 
     /// compileValue compiles one value node and returns it as a concrete
@@ -1141,9 +1177,7 @@ pub const Compiler = struct {
                     &self.analyzer,
                     true,
                 );
-                const prog = try myc.load(myc.AnyProg, io, self.ro, lazy_av.ref.cast(myc.AnyProg));
-                const lazy = myc.Lazy(myc.AnyValue){ .prog = prog };
-                return codegen.vm.doEval(myc.AnyValue, io, self.allocator, self.ro, wo, lazy);
+                return self.evalLazyAny(io, wo, lazy_av);
             },
             else => return error.UnsupportedConst,
         }

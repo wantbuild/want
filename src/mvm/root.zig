@@ -65,6 +65,34 @@ pub fn doEval(
     return vm.output(Out);
 }
 
+/// doEvalAny is doEval for a type-erased Lazy. The output descriptor travels
+/// with the lazy, and the result is returned as an AnyValue: a Lazy whose
+/// output is AnyValue yields the boxed value it produced, and any other
+/// output is boxed under the lazy's output descriptor.
+pub fn doEvalAny(
+    io: std.Io,
+    alloc: std.mem.Allocator,
+    src: stores.RO,
+    dst: stores.WO,
+    lazy: myc.AnyLazy,
+) anyerror!myc.AnyValue {
+    var s = stores.OverlayROWO{ .src = src, .dst = dst };
+    var d = try Domain.init(io, alloc, s.rw());
+    defer d.deinit();
+
+    var vm = VM.init(d, alloc, s.rw());
+    defer vm.deinit();
+    try vm.setEvalAny(lazy);
+
+    const budget = Cost.max();
+    while (vm.status == .RUNNING) {
+        try vm.run(io, budget);
+    }
+
+    if (vm.status == .IO) return error.IONotSetup;
+    return vm.outputAny(io, lazy.out);
+}
+
 test {
     std.testing.refAllDecls(@This());
     _ = @import("test.zig");

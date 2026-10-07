@@ -213,6 +213,27 @@ test "eval" {
     }
 }
 
+test "doEvalAny evaluates a type-erased lazy" {
+    const cases = .{
+        .{ try buildLazy(bool, buildOne), true },
+        .{ try buildLazy(u8, buildByte), 0xAB },
+        .{ try buildLazy(u16, buildWord), 0xBEEF },
+        .{ try buildLazy(u24, buildWide), 0xABCDEF },
+        .{ try buildLazy(u32, buildIndexConst), 0x12345678 },
+        .{ try buildLazy(u64, buildConcatWord), 0x0222222201111111 },
+        .{ try buildLazy(myc.Ref(u16), buildPostRefLoad), try myc.Ref(u16).init(std.testing.io, test_store.wo(), 0xBEEF) },
+    };
+
+    inline for (cases) |c| {
+        const Out = @TypeOf(c[0]).elem;
+        const out = (try myc.Lazy(Out).mtype(std.testing.io, test_store.wo())).lazy.out;
+        const lazy = myc.AnyLazy{ .prog = c[0].prog, .out = out };
+        const got = try vmmod.doEvalAny(std.testing.io, std.testing.allocator, test_store.ro(), test_store.wo(), lazy);
+        // The result is boxed under the lazy's output descriptor.
+        try std.testing.expectEqual(c[1], try got.unwrap(Out, std.testing.io, test_store.ro()));
+    }
+}
+
 /// emptyAv mints a well-formed empty data AnyValue: an Opaque-typed cell whose
 /// type descriptor and value blob are posted, so no zero CIDs exist.
 fn emptyAv(wo: myc.WO) !myc.AnyValue {

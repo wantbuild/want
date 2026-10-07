@@ -6,6 +6,10 @@
 //!
 //! The Session owns the build graph and passes each package's already-loaded
 //! files and already-compiled imports in the task. The job does not recurse.
+//!
+//! RemoteEval is the companion MVM service: the compiler inside a
+//! `spore.compile` job constant-folds through it, and every fold becomes a
+//! cacheable `mvm.eval` child job.
 const std = @import("std");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
@@ -16,6 +20,7 @@ const zigcelium = @import("zigcelium");
 const wantfs = @import("wantfs");
 const spore = @import("spore");
 const exec_spore = @import("spore.zig");
+const exec_mvm = @import("../mvm/mvm.zig");
 
 /// JobCompilation wraps a Ctx as a spore Compilation service. The handle
 /// owns a copy of the Ctx (a Ctx is a plain handle around its Job); the
@@ -49,10 +54,12 @@ pub const JobCompilation = struct {
 
     // scanImports parses the files in-process. Finding imports is pure parsing
     // (no codegen), so routing it through a job would add overhead without
-    // buying caching or isolation.
+    // buying caching or isolation. It never constant-folds, so an in-process
+    // LocalEval backs the throwaway compiler.
     fn scanImportsImpl(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, files: spore.FileSlice) anyerror![][]const u8 {
         _ = data;
-        var lc = spore.LocalCompilation.init(alloc);
+        var le = spore.LocalEval{};
+        var lc = spore.LocalCompilation.init(alloc, le.mvm());
         return lc.compilation().scanImports(io, alloc, files);
     }
 
@@ -124,6 +131,61 @@ pub const JobCompilation = struct {
                 try decodeFailure(jc, io, alloc, e, diags);
                 return error.CompileFailed;
             },
+        };
+    }
+};
+
+/// RemoteEval implements the spore compiler's MVM by spawning an `mvm.eval`
+/// child job for every constant fold. The task carries the program and its
+/// output descriptor, so each fold is content-addressed and cached like any
+/// other task: identical folds share one result across compiles. It lives
+/// beside JobCompilation because it needs the job system, which spore itself
+/// must not depend on.
+pub const RemoteEval = struct {
+    jc: sys.Ctx,
+
+    pub fn init(jc: sys.Ctx) RemoteEval {
+        return .{ .jc = jc };
+    }
+
+    /// mvm returns the erased handle bound to this instance. The instance
+    /// must outlive the returned handle.
+    pub fn mvm(self: *RemoteEval) spore.MVM {
+        return .{ .data = @ptrCast(self), .vtable = &vtable };
+    }
+
+    const vtable = spore.MVM.VTable{ .eval = evalImpl };
+
+    fn evalImpl(
+        data: *anyopaque,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        ro: stores.RO,
+        wo: stores.WO,
+        lazy: myc.AnyLazy,
+    ) anyerror!myc.AnyValue {
+        _ = alloc;
+        const self: *RemoteEval = @ptrCast(@alignCast(data));
+        const jc = &self.jc;
+
+        // The compile job runs the compiler against the job store, so the
+        // program the compiler posted (`wo`) is already where the child reads
+        // it, as is the read side (`ro`). The task carries the program and
+        // its output descriptor, making the eval content-addressed and
+        // cacheable.
+        _ = .{ ro, wo };
+
+        const task = try exec_spore.makeTask(io, jc.store.wo(), exec_mvm.OP_EVAL, exec_mvm.EvalTask, .{
+            .prog = lazy.prog,
+            .output_type = lazy.out,
+        });
+        const id = try jc.spawn(task, jc.limits);
+        try jc.start(id);
+        const fut = try jc.future(id);
+        const res = try fut.await(io);
+        return switch (res) {
+            .ok => |v| v.value,
+            .err => error.EvalFailed,
         };
     }
 };
@@ -232,6 +294,26 @@ test "JobCompilation compiles a module and a script through jobs" {
     // lib exports one symbol (`.y`); its imported file compiled into the same
     // module, so the module has a populated namespace.
     try std.testing.expect(mod.ns.len > 0);
+
+    // Every constant a compile job folds is a RemoteEval mvm.eval child, and
+    // the fold's task is cacheable, so its result is in the executor cache.
+    var eval_jobs: usize = 0;
+    var eval_task: ?sys.Task = null;
+    for (parent.children.items) |child| {
+        const child_name = child.task.op_name;
+        if (!std.mem.eql(u8, child_name.str(), exec_spore.OP_COMPILE)) continue;
+        for (child.children.items) |grandchild| {
+            const grandchild_name = grandchild.task.op_name;
+            if (std.mem.eql(u8, grandchild_name.str(), exec_mvm.OP_EVAL)) {
+                eval_jobs += 1;
+                if (eval_task == null) eval_task = grandchild.task;
+            }
+        }
+    }
+    try std.testing.expect(eval_jobs > 0);
+    try std.testing.expect(eval_task != null);
+    const cached = try exec_root.Executor.concrete(system.execs).cache.get(io, eval_task.?);
+    try std.testing.expect(cached != null);
 
     // evalScript compiles the single-file package through spore.compile with
     // an expected-type map and evaluates its entry.

@@ -117,12 +117,14 @@ pub const Compilation = struct {
 /// LocalCompilation is the in-process Compilation: it drives the spore
 /// Compiler directly. It holds no compiler state of its own (each operation
 /// builds a fresh Compiler), so it is safe to call from concurrent build
-/// tasks.
+/// tasks. `mvm` is the VM the Compiler constant-folds against; it is borrowed
+/// and must outlive the LocalCompilation.
 pub const LocalCompilation = struct {
     allocator: std.mem.Allocator,
+    mvm: compiler.MVM,
 
-    pub fn init(allocator: std.mem.Allocator) LocalCompilation {
-        return .{ .allocator = allocator };
+    pub fn init(allocator: std.mem.Allocator, mvm: compiler.MVM) LocalCompilation {
+        return .{ .allocator = allocator, .mvm = mvm };
     }
 
     /// compilation returns the erased vtable handle bound to this instance.
@@ -149,11 +151,11 @@ pub const LocalCompilation = struct {
     }
 
     fn scanImportsImpl(data: *anyopaque, io: std.Io, alloc: std.mem.Allocator, files: FileSlice) anyerror![][]const u8 {
-        _ = data;
+        const self: *LocalCompilation = @ptrCast(@alignCast(data));
         _ = io;
         var empty = compiler.ImportMap.init(alloc);
         defer empty.deinit();
-        var comp = compiler.Compiler.init(alloc, compiler.preamble, empty);
+        var comp = compiler.Compiler.init(alloc, compiler.preamble, empty, self.mvm);
         defer comp.deinit();
         return comp.scanImports(alloc, files);
     }
@@ -170,10 +172,10 @@ pub const LocalCompilation = struct {
         bindings: []const Binding,
         diags: *Diagnostics,
     ) anyerror!Module {
-        _ = data;
+        const self: *LocalCompilation = @ptrCast(@alignCast(data));
         var map = try importMap(alloc, imports);
         defer map.deinit();
-        var comp = compiler.Compiler.init(alloc, compiler.preamble, map);
+        var comp = compiler.Compiler.init(alloc, compiler.preamble, map, self.mvm);
         defer comp.deinit();
         comp.bindings = bindings;
         return comp.compile(io, wo, ro, files, expected, diags);

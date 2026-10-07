@@ -378,7 +378,7 @@ pub const IX = packed struct(u72) {
     }
 
     /// nbytesOf rounds a bit width up to whole bytes.
-    fn nbytesOf(bits: u64) usize {
+    pub fn nbytesOf(bits: u64) usize {
         return @intCast((bits + 7) / 8);
     }
 
@@ -418,7 +418,7 @@ pub const IX = packed struct(u72) {
     /// copyValueBytes copies the canonical bytes of the value `raw`, whose
     /// representation is `code`, into buf, returning the number of bytes
     /// written. Inline values copy up to four bytes.
-    fn copyValueBytes(vm: *VM, code: Pool.Code, raw: u32, buf: []u8) !usize {
+    pub fn copyValueBytes(vm: *VM, code: Pool.Code, raw: u32, buf: []u8) !usize {
         switch (code) {
             .NO_POOL => {
                 const w = wordBytes(raw);
@@ -1599,6 +1599,47 @@ pub const TypeMeta = struct {
         return meta;
     }
 };
+
+/// popAnyValue pops the value on top of the stack and returns it boxed as an
+/// AnyValue tagged `out_at`. The descriptor's runtime metadata (pool code, bit
+/// width, store key, and, for a List, the element width and Run key) is
+/// resolved here because a top-level lazy eval has no Func type table to read
+/// it from. An AnyValue output is already the boxed result and is returned
+/// directly; every other kind is copied into its canonical bytes and posted.
+pub fn popAnyValue(vm: *VM, io: std.Io, out_at: myc.AnyType) !myc.AnyValue {
+    var read_chain = [2]stores.RO{ vm.store.ro(), vm.domain.translator.memRO() };
+    const chain: []const stores.RO = &read_chain;
+    const reads = stores.unionRO(&chain);
+    var meta = try TypeMeta.compute(io, vm.alloc, reads, vm.store.wo(), out_at);
+    defer meta.deinit(vm.alloc);
+
+    const raw = try vm.pop();
+    defer dropRaw(vm, meta.code, raw);
+    switch (meta.code) {
+        .ANYVALUE => return vm.values.anyvalues.get(raw),
+        .LIST => {
+            const entry = vm.values.lists.get(raw);
+            const want_bits: u24 = std.math.cast(u24, meta.list_elem_bits) orelse return error.BadInstruction;
+            if (entry.elem_bits != want_bits) return error.BadInstruction;
+            if (entry.elem_bits < 8) return error.NotImplemented;
+            const item_cid = try vm.store.post(io, meta.list_run_key, entry.items.items);
+            var cell: [myc.LIST_BITS / 8]u8 = undefined;
+            @memcpy(cell[0 .. myc.REF_BITS / 8], std.mem.asBytes(&item_cid));
+            std.mem.writeInt(u32, cell[myc.REF_BITS / 8 ..][0..4], entry.count(), .little);
+            const cid = try vm.store.post(io, meta.store_key, &cell);
+            return .{ .ref = .{ .cid = cid }, ._type = out_at };
+        },
+        else => {
+            const nbytes = IX.nbytesOf(meta.bits);
+            const buf = try vm.alloc.alloc(u8, @max(nbytes, 1));
+            defer vm.alloc.free(buf);
+            @memset(buf, 0);
+            _ = try IX.copyValueBytes(vm, meta.code, raw, buf[0..nbytes]);
+            const cid = try vm.store.post(io, meta.store_key, buf[0..nbytes]);
+            return .{ .ref = .{ .cid = cid }, ._type = out_at };
+        },
+    }
+}
 
 // Func is a slice of IX, and a callback to run them all.
 // Func is an implementation of STF

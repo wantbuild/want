@@ -16,6 +16,16 @@ fn emptyImports() compiler_mod.ImportMap {
     return compiler_mod.ImportMap.init(std.testing.allocator);
 }
 
+/// test_eval backs every in-process compiler MVM in this file. It is
+/// stateless and lives for the test process, so the erased handles taken from
+/// it never dangle.
+var test_eval: spore.LocalEval = .{};
+
+/// testMvm returns the compiler MVM the tests constant-fold through.
+fn testMvm() compiler_mod.MVM {
+    return test_eval.mvm();
+}
+
 /// emptyModule is a compiled module with no exported symbols, for import
 /// bindings whose symbols the test never reads.
 fn emptyModule(io: std.Io, wo: stores.WO) !spore.Module {
@@ -28,7 +38,7 @@ fn emptyModule(io: std.Io, wo: stores.WO) !spore.Module {
 /// compileSource compiles a single-file package, writing diagnostics into
 /// `diags` (owned by the caller, which must keep the `store` alive).
 fn compileSource(store: *stores.Mem, diags: *spore.Diagnostics, source: []const u8) !spore.Module {
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports(), testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
     const out = compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], .{}, diags);
@@ -61,7 +71,7 @@ fn evalScript(store: *stores.Mem, diags: *spore.Diagnostics, comptime T: type, s
 /// compileFiles compiles a multi-file package, writing diagnostics into
 /// `diags` (owned by the caller, which must keep the `store` alive).
 fn compileFiles(store: *stores.Mem, diags: *spore.Diagnostics, files: []const spore.File) !spore.Module {
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports(), testMvm());
     defer compiler.deinit();
     return compiler.compile(std.testing.io, store.wo(), store.ro(), files, .{}, diags);
 }
@@ -92,7 +102,7 @@ test "compiler empty package" {
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(allocator));
     defer diags.deinit();
     const files: [0]spore.File = .{};
-    var compiler = compiler_mod.Compiler.init(allocator, compiler_mod.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(allocator, compiler_mod.preamble, emptyImports(), testMvm());
     defer compiler.deinit();
     const output = try compiler.compile(std.testing.io, store.wo(), store.ro(), files[0..], .{}, &diags);
 
@@ -120,7 +130,7 @@ test "compiler import binding" {
     defer imports.deinit();
     try imports.put("foo/path", try emptyModule(std.testing.io, d.store.wo()));
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = "foo = (#import \"foo/path\")\n" }};
     const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &d.diags);
@@ -137,7 +147,7 @@ test "compiler rejects a duplicate import binding" {
     defer imports.deinit();
     try imports.put("foo", try emptyModule(std.testing.io, d.store.wo()));
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = "foo = (#import \"foo\")\nfoo = (#import \"bar\")\n" }};
     _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &d.diags);
@@ -192,7 +202,7 @@ test "stdlib strings compiles" {
     defer d.store.deinit();
     defer d.diags.deinit();
     const files: [0]spore.File = .{};
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports(), testMvm());
     defer compiler.deinit();
     const output = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &d.diags);
 
@@ -248,7 +258,7 @@ test "a constrained export that does not conform records a diag" {
 
     const at = try zmyc.deriveAnyType(u8, std.testing.io, d.store.wo());
     const expected = compiler_mod.Expected{ .entries = &.{.{ .name = "x", .ty = at }} };
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports(), testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = ".x = 300\n" }};
     _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], expected, &d.diags);
@@ -264,7 +274,7 @@ test "a constrained export coerces its literal to the expected type" {
 
     const at = try zmyc.deriveAnyType(u8, std.testing.io, d.store.wo());
     const expected = compiler_mod.Expected{ .entries = &.{.{ .name = "x", .ty = at }} };
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports(), testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "a.sp", .contents = ".x = 7\n" }};
     const mod = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], expected, &d.diags);
@@ -1265,7 +1275,7 @@ const Runner = struct {
     /// compileModule compiles a single-file package, writing diagnostics
     /// into `diags`.
     fn compileModule(self: *Runner, source: []const u8, diags: *spore.Diagnostics) !spore.Module {
-        var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports());
+        var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, emptyImports(), testMvm());
         defer compiler.deinit();
 
         const files = [_]spore.File{.{ .name = "a.sp", .contents = source }};
@@ -2571,7 +2581,7 @@ test "a named type resolves in its declaring file's scope" {
     defer imports.deinit();
     try imports.put("leaf", mod_leaf);
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{
         .{ .name = "a.sp", .contents = "leaf = (#import \"leaf\")\n.Q = (#Struct {.t = leaf.T})\n" },
@@ -3013,7 +3023,7 @@ test "structs and tagged unions resolve from a foreign module" {
     defer imports.deinit();
     try imports.put("a", mod_a);
 
-    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports);
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{.{ .name = "b.sp", .contents = "a = (#import \"a\")\n" ++
         ".getx = \\(p: a.Point) B8 {p.x}\n" ++
