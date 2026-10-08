@@ -57,6 +57,15 @@ pub fn buildEnvID(io: std.Io) stores.CID {
     return id;
 }
 
+/// NamedSecret is one secret supplied on the command line: the name a WANT's
+/// `.secrets` grant refers to, and the port that resolves to its value. Ports
+/// are process-local tokens; they travel only through publish build tasks,
+/// which are never cached, and never through the plan or the content store.
+pub const NamedSecret = struct {
+    name: []const u8,
+    port: myc.Port(void, void),
+};
+
 /// BuildTask builds the module rooted at `srcfs`: the whole tree is the build
 /// input (planning files, module sources, and everything the plan reaches).
 /// `srcfs` is a Segment, not a Root: a submodule's srcfs is picked out of its
@@ -74,6 +83,10 @@ pub const BuildTask = struct {
     /// publish runs the plan's sinks (see Build.publish). A u1 rather than a
     /// bool so the task stays marshallable stream-free; 0 is a plain build.
     publish: u1 = 0,
+    /// secrets are the named secrets supplied for a publish build, in command
+    /// line order. Empty for a plain build, which keeps the task (and so the
+    /// whole-build cache key) deterministic.
+    secrets: []const NamedSecret = &.{},
     /// metadata is the build's metadata namespace, carried into every
     /// BuildCtx and SinkCtx this build hands out (see want.BuildCtx). It is
     /// empty for a workspace build; `build-git` fills it with the source
@@ -86,14 +99,21 @@ pub const BuildTask = struct {
 /// every selected target) runs inside the job through want.Build, so callers
 /// watch it like any other root job. `srcfs` is the build's source tree;
 /// `query` is the build query (empty selects every target); `publish` makes
-/// the build run its sinks; `metadata` is the build's metadata namespace
-/// (empty for a workspace build); the compiled-in build environment is filled
-/// in here.
-pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, metadata: myccanon.NS) !struct { sys.FQJobID, *sys.Job } {
+/// the build run its sinks; `secrets` are the named secrets a publish build
+/// may grant; `metadata` is the build's metadata namespace (empty for a
+/// workspace build); the compiled-in build environment is filled in here.
+pub fn spawnBuild(io: std.Io, bsys: *sys.System, ro: stores.RO, wo: stores.WO, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const NamedSecret, metadata: myccanon.NS) !struct { sys.FQJobID, *sys.Job } {
     _ = wo;
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_BUILD),
-        .input = try bsys.makeAnyValue(BuildTask, io, .{ .srcfs = srcfs, .env = buildEnvID(io), .query = query, .publish = @intFromBool(publish), .metadata = metadata }),
+        .input = try bsys.makeAnyValue(BuildTask, io, .{
+            .srcfs = srcfs,
+            .env = buildEnvID(io),
+            .query = query,
+            .publish = @intFromBool(publish),
+            .secrets = if (publish) secrets else &.{},
+            .metadata = metadata,
+        }),
     };
     return try bsys.spawn(ro, task);
 }
@@ -173,17 +193,20 @@ pub const FileTask = struct {
 };
 
 /// SinkTask is the input to the want.sink operator: a unit wantfile's .sink
-/// proc and the FS its target's do proc produced. The op sets up a SinkCtx
-/// (its own jobs port and a fresh internet capability, plus `input`) and
-/// applies the proc to it on this executor's VM, in-process. Because a sink
-/// has side effects, the op's successful result is marked do_not_cache, so a
-/// task cache never serves it.
+/// proc, the FS its target's do proc produced, and the secrets granted to the
+/// unit file. The op sets up a SinkCtx (its own jobs port, a fresh internet
+/// capability, `input`, and `secrets`) and applies the proc to it on this
+/// executor's VM, in-process. Because a sink has side effects, the op's
+/// successful result is marked do_not_cache, so a task cache never serves it.
 pub const SinkTask = struct {
     /// sink is the unit wantfile's sink proc: `Proc[build.SinkCtx] Unit`.
     sink: want.SinkWork,
     /// input is the FS the target's do proc produced, handed to the sink as
     /// SinkCtx.input.
     input: wantfs.Segment,
+    /// secrets are the named secret ports granted to the unit file, in WANT
+    /// declaration order. Empty for a plain build.
+    secrets: []const myc.Port(void, void) = &.{},
     /// metadata is the build's metadata namespace, handed to the sink as
     /// SinkCtx.metadata.
     metadata: myccanon.NS,
@@ -282,7 +305,7 @@ pub const Executor = struct {
         // it is produced.
         var state = Arena.init(jc.io, jc.allocator);
         defer state.deinit();
-        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.metadata);
+        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.secrets, task.metadata);
         const out = try b.run();
         const av = try jc.system().makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
@@ -291,11 +314,12 @@ pub const Executor = struct {
 
     /// execSink runs one unit wantfile's sink: it interns this job's jobs
     /// port and a fresh internet capability, builds the SinkCtx carrying the
-    /// target's do output as `input`, and applies the sink proc to it on the
-    /// shared mvm executor, in-process (no mvm.apply child). The internet
-    /// port is dropped as soon as the proc returns, so the capability cannot
-    /// leak past this op. The successful result is marked do_not_cache: a
-    /// sink has side effects, so the cache must never serve it.
+    /// target's do output as `input` and the file's secret ports as `secrets`,
+    /// and applies the sink proc to it on the shared mvm executor, in-process
+    /// (no mvm.apply child). The internet port is dropped as soon as the proc
+    /// returns, so the capability cannot leak past this op. The successful
+    /// result is marked do_not_cache: a sink has side effects, so the cache
+    /// must never serve it.
     pub fn execSink(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, task: SinkTask) !sys.Result {
         _ = alloc;
         const io = jc.io;
@@ -309,6 +333,7 @@ pub const Executor = struct {
             .jobs = .{ .token = sys_port.token },
             .input = task.input,
             .internet = internet,
+            .secrets = task.secrets,
             .metadata = task.metadata,
         };
 

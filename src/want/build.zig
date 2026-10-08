@@ -767,6 +767,12 @@ pub const Build = struct {
     /// and every sub-build has succeeded (see run). A plain build ignores
     /// sinks even though the plan carries them.
     publish: bool = false,
+    /// secrets are the named secrets supplied for a publish build, in command
+    /// line order. Only publish builds consult them: the named ports are
+    /// attached to the build/sink contexts of the planning files a WANT
+    /// `.secrets` grant matches, and every name a directly queried target
+    /// needs must be present or the build fails (see checkSecrets).
+    secrets: []const exec.want_exec.NamedSecret = &.{},
     /// metadata is the build's metadata namespace, carried into every
     /// BuildCtx and SinkCtx this build (and its sub-builds) hands out. It is
     /// empty for a workspace build and carries the "git" GitInfo entry for
@@ -799,6 +805,10 @@ pub const Build = struct {
     /// sinks is this module's planned sinks, from the plan job's result, in
     /// planning-file order; each Sink's target indexes `targets`. Set by plan.
     sinks: []const Sink = &.{},
+    /// secret_grants is this module's planned secret grants, from the plan
+    /// job's result: which planning files may access which named secrets. Set
+    /// by plan; consulted only by publish builds.
+    secret_grants: []const models.Secret = &.{},
     /// target_states holds one entry per planned target, in plan order: a
     /// target's progress during run's target phase. makeTarget waits on the
     /// entries of the targets it needs before it starts. Set by run.
@@ -807,9 +817,13 @@ pub const Build = struct {
     /// on its needs when one of them finishes.
     target_lock: std.Io.Mutex = .init,
     target_cond: std.Io.Condition = .init,
+    /// direct is run's direct-selection mask: the targets the build query
+    /// names, before needs propagation. Sinks run only for direct targets,
+    /// and only their planning files receive secret ports. Set by run.
+    direct: []const bool = &.{},
     // End Build state
 
-    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, metadata: myccanon.NS) Build {
+    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: myccanon.NS) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
@@ -817,6 +831,7 @@ pub const Build = struct {
             .srcfs = srcfs,
             .query = query,
             .publish = publish,
+            .secrets = secrets,
             .metadata = metadata,
             .modules = modules,
             .submodules = std.array_list.Managed(Submodule).init(state),
@@ -840,6 +855,19 @@ pub const Build = struct {
         const planned = self.targets orelse &.{};
         const selected = try planner.selectTargets(alloc, planned, self.query);
         defer alloc.free(selected);
+        // direct marks the targets the query names itself. Sinks run only for
+        // direct targets, and only their files receive secret ports: a target
+        // pulled in to satisfy a need is an implementation detail of the
+        // directly queried work, not something the user asked to publish.
+        self.direct = try planner.selectDirect(alloc, planned, self.query);
+        defer {
+            alloc.free(self.direct);
+            self.direct = &.{};
+        }
+        // A publish build must be able to grant every secret its directly
+        // queried files are configured to receive. Fail before any target
+        // runs, so a missing secret never produces a partial publish.
+        if (self.publish) try self.checkSecrets(planned);
 
         // Run every selected target concurrently: each makeTarget call blocks
         // until the targets it needs have finished, then assembles its input
@@ -969,17 +997,26 @@ pub const Build = struct {
         }
 
         // Schedule every eligible sink first, collecting their job ids. A
-        // sink is eligible when its target was selected and produced a result
-        // to hand it.
+        // sink is eligible when its target was selected, was named directly
+        // by the build query (a sink of a transitive need does not publish),
+        // and produced a result to hand it. The target's file also supplies
+        // the secret ports the sink receives.
         var jobs = std.array_list.Managed(sys.Ctx.JobID).init(alloc);
         defer jobs.deinit();
         for (planned, 0..) |t, i| {
-            if (!selected[i]) continue;
+            if (!selected[i] or !self.direct[i]) continue;
             const work = sink_for[i] orelse continue;
             const raw = self.target_states[i].raw orelse continue;
+            const secrets = if (self.publish) try self.secretPorts(alloc, t.defined_at.path) else &.{};
+            defer alloc.free(secrets);
             const task = sys.Task{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_SINK),
-                .input = try self.jc.system().makeAnyValue(exec.want_exec.SinkTask, io, .{ .sink = work, .input = raw, .metadata = self.metadata }),
+                .input = try self.jc.system().makeAnyValue(exec.want_exec.SinkTask, io, .{
+                    .sink = work,
+                    .input = raw,
+                    .secrets = secrets,
+                    .metadata = self.metadata,
+                }),
             };
             const child = self.jc.spawn(task, self.jc.limits) catch |err| {
                 logErr("build: sink {s}: spawn failed: {s}", .{ t.defined_at.path, @errorName(err) });
@@ -1016,6 +1053,63 @@ pub const Build = struct {
                 },
             }
         }
+    }
+
+    /// MissingSecret is one declared secret a directly queried file needs but
+    /// the command line did not supply, for reporting.
+    const MissingSecret = struct { file: []const u8, name: []const u8 };
+
+    /// checkSecrets fails a publish build when a secret name granted to a
+    /// directly queried target's planning file was not supplied on the command
+    /// line. Every missing name is logged with the flag that supplies it;
+    /// error.MissingSecrets is returned so the CLI can exit without a system
+    /// error trace. A target built only to satisfy a need requires nothing:
+    /// it receives no secrets.
+    fn checkSecrets(self: *Build, planned: []const Target) !void {
+        const alloc = self.jc.allocator;
+
+        var missing = std.array_list.Managed(MissingSecret).init(alloc);
+        defer missing.deinit();
+        for (planned, 0..) |t, i| {
+            if (!self.direct[i]) continue;
+            const names = try models.secretNamesFor(self.secret_grants, alloc, t.defined_at.path);
+            defer alloc.free(names);
+            for (names) |name| {
+                if (self.secretPort(name) != null) continue;
+                try missing.append(.{ .file = t.defined_at.path, .name = name });
+            }
+        }
+        if (missing.items.len == 0) return;
+        for (missing.items) |m| {
+            logErr("build: {s}: missing secret \"{s}\"; pass --secret {s}:<path> or --secrets {s}:<path>", .{ m.file, m.name, m.name, m.name });
+        }
+        return error.MissingSecrets;
+    }
+
+    /// secretPort resolves a supplied secret name to its port, or null when
+    /// the name was not supplied.
+    fn secretPort(self: *const Build, name: []const u8) ?myc.Port(void, void) {
+        for (self.secrets) |s| {
+            if (std.mem.eql(u8, s.name, name)) return s.port;
+        }
+        return null;
+    }
+
+    /// secretPorts returns the secret ports granted to the planning file at
+    /// `path`, in WANT declaration order. The result is owned by `alloc`
+    /// (empty when the file has no grants). Every granted name is expected to
+    /// have been supplied; a publish build checks that before targets run (see
+    /// checkSecrets), so a missing name here is an internal error.
+    fn secretPorts(self: *Build, alloc: std.mem.Allocator, path: []const u8) ![]const myc.Port(void, void) {
+        const names = try models.secretNamesFor(self.secret_grants, alloc, path);
+        defer alloc.free(names);
+        if (names.len == 0) return &.{};
+        const ports = try alloc.alloc(myc.Port(void, void), names.len);
+        errdefer alloc.free(ports);
+        for (names, 0..) |name, i| {
+            ports[i] = self.secretPort(name) orelse return error.MissingSecrets;
+        }
+        return ports;
     }
 
     /// scanModules prepares this module and delegates its submodules. The WANT
@@ -1061,6 +1155,9 @@ pub const Build = struct {
 
         // Pass 2: pick each submodule's srcfs and start its build. The whole
         // subtree is picked; its own submodules are that build's business.
+        // Only a whole-module publish publishes submodules (see the task
+        // below); their secrets come along only when it does.
+        const sub_publish = self.publish and planner.queryIsAll(self.query);
         for (roots.items) |root| {
             const sub_srcfs = try self.srcfs.pick(io, alloc, self.jc.store.ro(), self.jc.store.wo(), root);
             // The map owns the key.
@@ -1072,8 +1169,13 @@ pub const Build = struct {
                 .input = try self.jc.system().makeAnyValue(exec.want_exec.BuildTask, io, .{
                     .srcfs = sub_srcfs,
                     .env = exec.want_exec.buildEnvID(io),
-                    // A publish build publishes in its submodules too.
-                    .publish = @intFromBool(self.publish),
+                    // A submodule has no query of its own, so every target in
+                    // it is "direct". Only a whole-module publish (empty query
+                    // or all) publishes there: a submodule built to satisfy a
+                    // named target's needs is an implementation detail, and
+                    // its sinks were not directly queried.
+                    .publish = @intFromBool(sub_publish),
+                    .secrets = if (sub_publish) self.secrets else &.{},
                     // Sub-builds carry this build's metadata (see BuildTask).
                     .metadata = self.metadata,
                 }),
@@ -1171,6 +1273,7 @@ pub const Build = struct {
                 // targets, and sinks for run's target and sink phases.
                 const pl = try self.jc.system().unwrapAnyValue(Plan, io, self.state, ok.value);
                 self.modcfg = pl.modcfg;
+                self.secret_grants = pl.secret_grants;
                 self.targets = pl.targets;
                 self.sinks = pl.sinks;
                 // Validate before any target runs: a plan that writes into a
@@ -1530,11 +1633,19 @@ pub const Build = struct {
 
         // The jobs port is the sys port (token 0): the VM resolves it to the
         // running job's Ctx, so the do proc's build ops become children of
-        // the target's own mvm.apply job.
+        // the target's own mvm.apply job. Only a directly queried target of a
+        // publish build receives secret ports; a target built as a need stays
+        // hermetic.
         const sys_port = try self.jc.system().add_port(.sys);
+        const secrets = if (self.publish and self.direct[index])
+            try self.secretPorts(alloc, target.defined_at.path)
+        else
+            &.{};
+        defer alloc.free(secrets);
         const ctx = models.BuildCtx{
             .jobs = .{ .token = sys_port.token },
             .input = input,
+            .secrets = secrets,
             .metadata = self.metadata,
         };
 

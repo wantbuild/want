@@ -695,10 +695,10 @@ pub fn build(b: *std.Build) void {
         &.{"Struct/TaggedUnion"},
         // Stdlib parse/compile/tool tests plus the planning tests.
         &.{
-            "embedded", "importable",    "packages compile",
-            "ctxPort",  "assembleCtx",   "tool/",
-            "plan",     "module config", "shapeResult",
-            "PathSet",
+            "embedded", "importable",     "packages compile",
+            "ctxPort",  "assembleCtx",    "tool/",
+            "plan",     "module config",  "shapeResult",
+            "PathSet",  "publish checks",
         },
         // The build-integration tests, one artifact each: the Build table
         // internally runs its rows in batches, but the live-wiring plan

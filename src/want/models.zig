@@ -28,6 +28,29 @@ pub const Dep = struct {
     }
 };
 
+/// Secret is one WANT `.secrets` grant: a pattern selecting the planning files
+/// that may access a set of named secrets. The names are supplied on the
+/// command line (`--secret NAME:PATH` or `--secrets NAME:PATH`) when the build
+/// publishes; each matching file's build and sink contexts receive the granted
+/// ports in grant order (see secretNamesFor). On the wire it is the plain
+/// product `(#Product paths.Set (#List String))`.
+pub const Secret = struct {
+    /// paths selects the planning files the grant applies to, matched against
+    /// each target's module-root-relative planning file path. `{.all = {}}`
+    /// grants to the whole module.
+    paths: pathset.PathSet,
+    /// names are the secret names the matched files may access.
+    names: []const []const u8,
+
+    /// deinit frees memory allocated while parsing the grant.
+    pub fn deinit(self: Secret, alloc: std.mem.Allocator) void {
+        var paths = self.paths;
+        paths.destroy(alloc);
+        for (self.names) |name| alloc.free(name);
+        alloc.free(self.names);
+    }
+};
+
 /// ModuleConfig is the parsed form of a module's root WANT file. Path
 /// filtering is configured separately by the root `.wantignore` file.
 pub const ModuleConfig = struct {
@@ -38,8 +61,10 @@ pub const ModuleConfig = struct {
 
     /// marshaller keeps Dep a plain Product on the wire (rather than an
     /// annotated Distinct Struct), matching the spore tuple `{name, proc}`
-    /// users write in a WANT.
-    pub const marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{Dep} };
+    /// users write in a WANT. Secret is excluded too: the WANT's optional
+    /// `.secrets` export is compiled and read through this marshaller even
+    /// though it is not a ModuleConfig field (see planner.parseConfig).
+    pub const marshaller: zigcelium.Marshaller = .{ .do_not_annotate = &.{ Dep, Secret } };
 
     /// deinit frees memory allocated while parsing the config.
     pub fn deinit(self: *ModuleConfig, alloc: std.mem.Allocator) void {
@@ -78,14 +103,43 @@ pub fn gitMetadata(io: std.Io, wo: stores.WO, info: GitInfo) !myccanon.NS {
     return myccanon.makeNS(io, wo, entries[0..]);
 }
 
+/// secretNamesFor returns the secret names granted to the planning file at
+/// `path` (module-root-relative) by `secrets`, in grant order with
+/// first-occurrence deduplication. The result is owned by `alloc`; its names
+/// are borrowed from `secrets`.
+pub fn secretNamesFor(secrets: []const Secret, alloc: std.mem.Allocator, path: []const u8) ![]const []const u8 {
+    var names = std.array_list.Managed([]const u8).init(alloc);
+    errdefer names.deinit();
+    for (secrets) |s| {
+        if (!s.paths.contains(path)) continue;
+        for (s.names) |name| {
+            var seen = false;
+            for (names.items) |existing| {
+                if (std.mem.eql(u8, existing, name)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) try names.append(name);
+        }
+    }
+    return names.toOwnedSlice();
+}
+
 /// BuildCtx is the build context handed to a target's do proc: the build's
-/// job port, the target's filtered input tree, and the build's metadata
-/// namespace. It mirrors the spore stdlib's build.Ctx (`(#Struct {.jobs =
-/// JobCtx .input = FS .metadata = ns.NS})`). By convention the jobs port
-/// comes first, matching download.DownloadCtx.
+/// job port, the target's filtered input tree, the named secrets granted to
+/// the target's planning file, and the build's metadata namespace. It mirrors
+/// the spore stdlib's build.Ctx (`(#Struct {.jobs = JobCtx .input = FS
+/// .secrets = (#List (#Port Unit Unit)) .metadata = ns.NS})`). By convention
+/// the jobs port comes first, matching download.DownloadCtx. secrets is empty
+/// unless the build is publishing and the planning file has grants (see
+/// Build.makeTarget).
 pub const BuildCtx = struct {
     jobs: exec.JobPort,
     input: wantfs.Segment,
+    /// secrets is the list of named secret ports granted to the target's
+    /// planning file, in WANT declaration order.
+    secrets: []const myc.Port(void, void) = &.{},
     /// metadata is the build's metadata namespace: empty for a workspace
     /// build, or carrying a "git" GitInfo entry for `build-git`.
     metadata: myccanon.NS,
@@ -114,15 +168,20 @@ pub const Work = myc.Proc(MycBuildCtx, myc.AnyValue);
 
 /// SinkCtx is the context handed to a unit wantfile's .sink proc: the build's
 /// job port (so the sink can spawn child ops), the FS the target's do proc
-/// produced (as `input`), an internet capability port, and the build's
-/// metadata namespace. It mirrors the spore stdlib's build.SinkCtx
-/// (`(#Struct {.jobs = JobCtx .input = FS .internet = (#Port Unit Unit)
+/// produced (as `input`), an internet capability port, the named secrets
+/// granted to the unit file, and the build's metadata namespace. It mirrors
+/// the spore stdlib's build.SinkCtx (`(#Struct {.jobs = JobCtx .input = FS
+/// .internet = (#Port Unit Unit) .secrets = (#List (#Port Unit Unit))
 /// .metadata = ns.NS})`). By convention the jobs port comes first, matching
-/// build.Ctx and download.DownloadCtx.
+/// build.Ctx and download.DownloadCtx. secrets is empty unless the build is
+/// publishing and the file has grants.
 pub const SinkCtx = struct {
     jobs: exec.JobPort,
     input: wantfs.Segment,
     internet: myc.Port(void, void),
+    /// secrets is the list of named secret ports granted to the unit file,
+    /// in WANT declaration order.
+    secrets: []const myc.Port(void, void) = &.{},
     /// metadata is the same namespace the target's BuildCtx carried.
     metadata: myccanon.NS,
 };
@@ -225,6 +284,12 @@ pub const Plan = struct {
     /// modcfg is the module config the plan was derived from: the parsed root
     /// WANT file.
     modcfg: ModuleConfig,
+    /// secret_grants is the root WANT's optional `.secrets` export: which
+    /// planning files may access which named secrets. Empty when the WANT
+    /// exports no `.secrets`. It lives outside ModuleConfig because the WANT
+    /// is sometimes a struct literal, whose body must name every declared
+    /// field; keeping it a separate export leaves existing WANTs valid.
+    secret_grants: []const Secret = &.{},
     targets: []const Target,
     /// sinks holds the unit wantfiles' .sink procs, one per unit target that
     /// exported one, in planning-file order. Each Sink's `target` indexes

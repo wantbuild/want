@@ -2,22 +2,24 @@ ns = (#import "core:ns")
 
 /// Ctx is the build context: a Struct handed to every build task. A build is
 /// hermetic, so the context carries only the build's job port (`jobs`, used to
-/// spawn sub-jobs), the target's filtered `input` tree, and the build's
-/// `metadata` namespace — no host streams, working directory, or devices. The
-/// metadata namespace is empty for a workspace build and carries a "git"
-/// GitInfo entry for `build-git`. By convention the jobs port comes first,
-/// matching download.DownloadCtx. The jobs port and its operators live in
-/// this package's job module (build/job.sp).
+/// spawn sub-jobs), the target's filtered `input` tree, the `secrets` granted
+/// to the target's planning file (empty unless the build publishes), and the
+/// build's `metadata` namespace — no host streams, working directory, or
+/// devices. The metadata namespace is empty for a workspace build and carries
+/// a "git" GitInfo entry for `build-git`. By convention the jobs port comes
+/// first, matching download.DownloadCtx. The jobs port and its operators live
+/// in this package's job module (build/job.sp).
 .Ctx = (#Struct {
     .jobs     = JobCtx
     .input    = FS
+    .secrets  = (#List (#Port Unit Unit))
     .metadata = ns.NS
 })
 
 /// withInput returns the context with its `input` field rebound to fs: the
 /// build's captured output tree becomes the next build's input tree.
 .withInput = \(ctx: Ctx, fs: FS) Ctx {
-    {.jobs = ctx.jobs .input = fs .metadata = ctx.metadata}
+    {.jobs = ctx.jobs .input = fs .secrets = ctx.secrets .metadata = ctx.metadata}
 }
 
 /// GitInfo describes the Git revision a `build-git` build was sourced from,
@@ -35,11 +37,13 @@ ns = (#import "core:ns")
 
 /// SinkCtx is the context handed to a unit wantfile's .sink proc: the job port
 /// it uses to spawn child jobs, the FS the .do proc produced, the internet
-/// capability port it may grant network-capable child jobs, and the build's
-/// metadata namespace. The field order mirrors build.SinkCtx.
+/// capability port it may grant network-capable child jobs, the `secrets`
+/// granted to the unit file (empty unless the build publishes), and the
+/// build's metadata namespace. The field order mirrors build.SinkCtx.
 .SinkCtx = (#Struct {
     .jobs     = JobCtx
     .input    = FS
     .internet = (#Port Unit Unit)
+    .secrets  = (#List (#Port Unit Unit))
     .metadata = ns.NS
 })

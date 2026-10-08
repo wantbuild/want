@@ -646,6 +646,17 @@ pub const Session = struct {
     // backs everything the compile frees before returning and should be an
     // allocator that really frees (the job allocator), not a scope arena.
     pub fn buildScript(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, script: []const u8) !Module {
+        return self.buildScriptExtra(T, out, io, scratch, script, &.{});
+    }
+
+    // buildScriptExtra is buildScript with additional expected exports seeded
+    // beyond T's fields. Each entry constrains an export T does not name (for
+    // example the WANT's optional `.secrets` export, which lives outside
+    // ModuleConfig so a struct-literal WANT body need not name it). An entry's
+    // wire type must be derived under T's own marshaller, exactly as T's
+    // fields are; extra entries may be absent from the compiled body without
+    // error (they are only constrained when present).
+    pub fn buildScriptExtra(self: *Self, comptime T: type, out: ?*Diagnostics, io: std.Io, scratch: std.mem.Allocator, script: []const u8, extra: []const compiler.Expected.Entry) !Module {
         const store_ro = self.ro();
         const store_wo = self.wo();
 
@@ -681,11 +692,12 @@ pub const Session = struct {
         // plus every field of a config-shaped T (an annotated Distinct
         // Struct), so a body of exports is compiled against its field types.
         // An optional field is an optional export and is constrained to its
-        // payload type (see MLPresentFieldType).
+        // payload type (see MLPresentFieldType). `extra` entries follow.
         const M = comptime zmyc.marshallerOf(T);
         const MT = M.typeOfMarshal(T);
         const n_extra = comptime if (isConfigType(T)) @typeInfo(T).@"struct".field_names.len else 0;
-        var entries: [n_extra + 1]compilation.Expected.Entry = undefined;
+        const entries = try ctx.alloc.alloc(compiler.Expected.Entry, n_extra + 1 + extra.len);
+        defer ctx.alloc.free(entries);
         entries[0] = .{ .name = "", .ty = try zmyc.deriveAnyType(MT, io, store_wo) };
         var n: usize = 1;
         if (comptime isConfigType(T)) {
@@ -695,6 +707,8 @@ pub const Session = struct {
                 n += 1;
             }
         }
+        @memcpy(entries[n..][0..extra.len], extra);
+        n += extra.len;
 
         const mod = try self.compilation.compile(io, ctx.galloc, store_ro, store_wo, files[0..], .{ .entries = table }, .{ .entries = entries[0..n] }, self.prelude, diags);
         if (diags.count() > 0) return error.CompileFailed;

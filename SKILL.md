@@ -24,7 +24,7 @@ Lisp-like language that compiles to Mycelium values.
 | Command | Purpose |
 | --- | --- |
 | `want init` | Initialize the current directory as a module: write the default `WANT` (and a default `.wantignore` when absent). |
-| `want build [path...] [--publish]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables). `--publish` runs the unit files' `.sink` procs once the build is green. |
+| `want build [path...] [--publish] [--secrets NAME:PATH]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables). `--publish` runs the unit files' `.sink` procs once the build is green. `--secret NAME:PATH` supplies one raw secret, `--secrets NAME:PATH` one spore map of named values (see section 3). |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
 | `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
@@ -105,9 +105,9 @@ built. `want build` reports "not a module" without one.
 ### `WANT` (module config)
 
 A Spore body that evaluates to a module config — a struct of exports. The one
-field is `deps`, the module's dependency list; each dep is a tuple of a name
-and a proc that produces the dependency's filesystem from a build context
-(`(#Product String (#Proc build.Ctx build.FS))`):
+required field is `deps`, the module's dependency list; each dep is a tuple of
+a name and a proc that produces the dependency's filesystem from a build
+context (`(#Product String (#Proc build.Ctx build.FS))`):
 
 ```spore
 // WANT
@@ -115,6 +115,10 @@ and a proc that produces the dependency's filesystem from a build context
     {"want", \(_: Ctx) FS LATEST},
 ]
 ```
+
+An optional `.secrets` export grants named secrets to planning files; see the
+unit-file section for its shape and the `--secret`/`--secrets` flags that
+supply them.
 
 The `WANT` file is compiled with a preamble that binds `Ctx`
 (`build.Ctx`), `FS` (`build.FS`, a `wantfs.Segment`) and `LATEST` (the
@@ -219,11 +223,37 @@ paths = (#import "build/paths")
   of a normal build: `want build --publish` runs it after the entire build is
   green, in parallel with the other sinks, applied to its target's `do`
   result. `build.SinkCtx` carries `jobs` (spawn child ops), `input` (the `do`
-  result), and `internet` (a capability port a network-capable child job can
-  be granted, as in `download.DownloadCtx`). Sinks are never cached, so every
-  `--publish` runs them again, and a sink in a submodule runs when the parent
-  build publishes. A sink in a `.wants` (multi) file is not supported and is
-  ignored.
+  result), `internet` (a capability port a network-capable child job can
+  be granted, as in `download.DownloadCtx`), and `secrets` (the ports granted
+  to this file by the WANT's `.secrets`; see below). Sinks are never cached,
+  so every `--publish` runs them again, and a sink in a submodule runs when
+  the parent publishes the whole module. A sink in a `.wants` (multi) file is
+  not supported and is ignored.
+
+**Secrets.** The root WANT optionally exports `.secrets`, a list of
+`{paths, names}` grants mapping a `paths.Set` (matched against planning file
+paths) to the secret names that file may access:
+
+```spore
+paths = (#import "want:build/paths")
+
+.secrets = [
+    {{.all = {}}, ["cloudflare"]},
+    {(paths.prefix "site/"), ["S3_KEY"]},
+    {(paths.unit "build/doc.want"), ["DOCS_TOKEN"]},
+]
+```
+
+Only `want build --publish` uses them. Supply each name on the command line:
+`--secret NAME:PATH` reads the file's bytes as one secret; `--secrets
+NAME:PATH` compiles a spore module whose exports are name → string map
+entries (e.g. `.CLOUDFLARE_API_TOKEN = "..."`). A matching file's build and
+sink contexts get `ctx.secrets`, a `(#List (#Port Unit Unit))` in grant order
+with duplicates removed; read one with `(#listslot ctx.secrets 0)`. Only
+directly queried targets are published, so only their files' granted secrets
+must be supplied: a publish build fails before running if one is missing. If
+`--secret`/`--secrets` is passed without `--publish`, it is ignored with a
+warning (plain builds stay hermetic and cacheable).
 
 **Path rules** (both `.want` and `.wants`):
 
@@ -305,8 +335,9 @@ through the download executor.
 
 ```spore
 .Ctx = (#Struct {
-    .jobs  = JobCtx   // build/job.sp
-    .input = FS       // build/fs.sp
+    .jobs    = JobCtx                     // build/job.sp
+    .input   = FS                         // build/fs.sp
+    .secrets = (#List (#Port Unit Unit))  // empty unless publishing
 })
 ```
 

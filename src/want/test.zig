@@ -105,8 +105,10 @@ test "want stdlib packages compile cleanly" {
     // shape all type-check. protobuf/go also exercises the go library's Ctx
     // from another package; python exercises two pinned toolchain
     // distributions (uv and CPython) from one Ctx; git exercises the
-    // download.git_commit_tree wrapper next to the pinned git tool.
-    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git" }) |pkg| {
+    // download.git_commit_tree wrapper next to the pinned git tool. The
+    // cloudflare package merges two files (cloudflare.sp and pages.sp) into
+    // one namespace, so pages.sp reads `Ctx` without an import.
+    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -237,9 +239,29 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(filetask_at, host_filetask);
 
+    // cloudflare's DeployTask: the task spore builds for the
+    // upload.cloudflare_pages_deploy op and the host unwraps.
+    const deploytask_at = try resolveStdlibType(io, alloc, &session, "want:cloudflare", "DeployTask");
+    const host_deploytask = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.cloudflare.PagesDeployTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(deploytask_at, host_deploytask);
+
+    // cloudflare's Deployment: the op's result, read back by spore.
+    const deployment_at = try resolveStdlibType(io, alloc, &session, "want:cloudflare", "Deployment");
+    const host_deployment = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.cloudflare.PagesDeployment),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(deployment_at, host_deployment);
+
     // build.Ctx: the Struct a target's do proc runs against, carrying the
-    // typed jobs port and the input tree. The host marshals want_exec.BuildCtx
-    // as the mvm.apply input, so the two descriptors must be byte-identical.
+    // typed jobs port, the input tree, and the secrets granted to the
+    // planning file. The host marshals want_exec.BuildCtx as the mvm.apply
+    // input, so the two descriptors must be byte-identical.
     const ctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "Ctx");
     const host_ctx = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(want.BuildCtx),
@@ -259,8 +281,8 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(dctx_at, host_dctx);
 
     // build.SinkCtx: the Struct a unit wantfile's .sink proc runs against,
-    // carrying the jobs port, the target's do output, and an internet
-    // capability port.
+    // carrying the jobs port, the target's do output, an internet capability
+    // port, and the secrets granted to the unit file.
     const sctx_at = try resolveStdlibType(io, alloc, &session, "want:build", "SinkCtx");
     const host_sctx = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(want.SinkCtx),
@@ -724,6 +746,67 @@ test "plan reports a bad module config's diagnostics" {
 
     const msg = try f.planFailure(alloc);
     try std.testing.expect(std.mem.indexOf(u8, msg, "WANT:1:") != null);
+}
+
+test "plan parses the WANT's secret grants" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Export form: `.secrets` is an extra export alongside `.deps`. Its
+    // PathSet patterns and name lists assemble into Plan.secret_grants, and
+    // the WANT can import want:build/paths because the bootstrap session
+    // registers the compiled-in stdlib under "want:".
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data =
+        \\paths = (#import "want:build/paths")
+        \\.deps = []
+        \\.secrets = [
+        \\  {{.all = {}}, ["cloudflare"]},
+        \\  {(paths.prefix "site/"), ["S3_KEY", "cloudflare"]},
+        \\  {(paths.unit "build/doc.want"), ["DOCS_TOKEN"]},
+        \\]
+        \\
+        },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    try std.testing.expectEqual(@as(usize, 3), plan.secret_grants.len);
+    try std.testing.expectEqual(@as(usize, 1), plan.secret_grants[0].names.len);
+    try std.testing.expectEqualStrings("cloudflare", plan.secret_grants[0].names[0]);
+    try std.testing.expectEqual(@as(usize, 2), plan.secret_grants[1].names.len);
+    try std.testing.expectEqualStrings("DOCS_TOKEN", plan.secret_grants[2].names[0]);
+
+    // A grant applies to a file its pattern matches, in grant order with
+    // first-occurrence deduplication: site/x.want matches both the all grant
+    // and the prefix grant, and "cloudflare" appears only once.
+    const site_names = try want.secretNamesFor(plan.secret_grants, alloc, "site/x.want");
+    try std.testing.expectEqual(@as(usize, 2), site_names.len);
+    try std.testing.expectEqualStrings("cloudflare", site_names[0]);
+    try std.testing.expectEqualStrings("S3_KEY", site_names[1]);
+
+    // The unit grant matches only its exact file.
+    const doc_names = try want.secretNamesFor(plan.secret_grants, alloc, "build/doc.want");
+    try std.testing.expectEqual(@as(usize, 2), doc_names.len);
+    try std.testing.expectEqualStrings("cloudflare", doc_names[0]);
+    try std.testing.expectEqualStrings("DOCS_TOKEN", doc_names[1]);
+}
+
+test "plan parses a struct-literal WANT without secrets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // `.secrets` is not a ModuleConfig field, so a struct-literal WANT that
+    // predates it still compiles and grants nothing.
+    var f = try PlanFixture.init(alloc, &.{
+        .{ .path = "WANT", .data = "{.deps = [{\"want\", \\(_: Ctx) FS LATEST}]}\n" },
+    });
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    try std.testing.expectEqual(@as(usize, 0), plan.secret_grants.len);
 }
 
 /// FixtureFile is one file written into a PlanFixture's module tree.
@@ -1708,6 +1791,7 @@ const build_errors = [_]anyerror{
     error.BuildFailed,
     error.SubbuildFailed,
     error.DuplicateOutput,
+    error.MissingSecrets,
 };
 
 /// buildError maps a build job's err payload back to an error value: a
@@ -1731,16 +1815,47 @@ fn buildError(system: *sys.System, val: myc.AnyValue) anyerror {
 /// given build query and returns the build's Output, or its error. It is a
 /// workspace build: no metadata.
 fn runBuildOutput(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool) anyerror!want.Output {
-    return runBuildOutputMeta(system, srcfs, query, publish, null);
+    return runBuildOutputFull(system, srcfs, query, publish, &.{}, null);
+}
+
+/// findJobByOp returns the first job in `root`'s subtree (root excluded)
+/// whose op name is `op`, or error.JobNotFound. The caller allocates the
+/// child snapshots from `alloc`.
+fn findJobByOp(io: std.Io, alloc: std.mem.Allocator, root: *sys.Job, op: []const u8) !*sys.Job {
+    root.children_lock.lockUncancelable(io);
+    const n = root.children.items.len;
+    const kids = try alloc.alloc(*sys.Job, n);
+    @memcpy(kids, root.children.items);
+    root.children_lock.unlock(io);
+    defer alloc.free(kids);
+
+    for (kids) |kid| {
+        if (std.mem.eql(u8, kid.info().opName(), op)) return kid;
+        if (findJobByOp(io, alloc, kid, op) catch null) |found| return found;
+    }
+    return error.JobNotFound;
 }
 
 /// runBuildOutputMeta is runBuildOutput with an optional metadata namespace:
 /// null is the empty namespace, a value is what `build-git` would pass.
 fn runBuildOutputMeta(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, metadata: ?myccanon.NS) anyerror!want.Output {
+    return runBuildOutputFull(system, srcfs, query, publish, &.{}, metadata);
+}
+
+/// runBuildOutputSecrets is runBuildOutput with named secrets for a publish
+/// build.
+fn runBuildOutputSecrets(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret) anyerror!want.Output {
+    return runBuildOutputFull(system, srcfs, query, publish, secrets, null);
+}
+
+/// runBuildOutputFull runs `srcfs` as a root want.build job in `system` with
+/// the given build query, secrets, and metadata namespace (null means the
+/// empty namespace) and returns the build's Output, or its error.
+fn runBuildOutputFull(system: *sys.System, srcfs: wantfs.Segment, query: []const want.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: ?myccanon.NS) anyerror!want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish, md);
+    const spawned = try exec.want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), srcfs, query, publish, secrets, md);
     const res = spawned[1].await() catch |err| return err;
     const val = switch (res) {
         .ok => |v| v.value,
@@ -1996,6 +2111,29 @@ const sinkFaultSnippet =
     \\
 ;
 
+// sinkProducerSnippet copies its input to its derived output path (so a
+// consumer can read it) and exports a faulting sink: publishing it fails.
+const sinkProducerSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./input.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "input.txt") }
+    \\.sink = \(ctx: build.SinkCtx) Unit {
+    \\  jc = ctx.jobs
+    \\  (build.pick jc ctx.input "missing.txt")
+    \\}
+    \\
+;
+
+// sinkConsumerSnippet reads the producer's derived output and has no sink.
+const sinkConsumerSnippet =
+    \\ns = (#import "core:ns")
+    \\build = (#import "want:build")
+    \\.input = [{.unit = "./prod.txt"}]
+    \\.do = \(ctx: build.Ctx) build.FS { jc = ctx.jobs (build.pick jc ctx.input "prod.txt") }
+    \\
+;
+
 /// OutputCheck is one file a case expects in a successful build's outfs.
 const OutputCheck = struct {
     path: []const u8,
@@ -2117,6 +2255,8 @@ test "Build" {
     const other_file = try file(io, fw.wo(), "other.txt.want", 0o100644, buildOtherSnippet);
     const sink_file = try file(io, fw.wo(), "sink.txt.want", 0o100644, sinkUnitSnippet);
     const sink_fault_file = try file(io, fw.wo(), "sink-fault.txt.want", 0o100644, sinkFaultSnippet);
+    const sink_producer_file = try file(io, fw.wo(), "prod.txt.want", 0o100644, sinkProducerSnippet);
+    const sink_consumer_file = try file(io, fw.wo(), "cons.txt.want", 0o100644, sinkConsumerSnippet);
     const sub_sink_file = try file(io, fw.wo(), "sub/sink.txt.want", 0o100644, sinkUnitSnippet);
     const sub_sink_fault_file = try file(io, fw.wo(), "sub/sink-fault.txt.want", 0o100644, sinkFaultSnippet);
     const overwrite_file = try file(io, fw.wo(), "overwrite.wants", 0o100644, buildOverwriteSnippet);
@@ -2424,6 +2564,22 @@ test "Build" {
             .publish = true,
             .want_err = null,
         },
+        // Sinks run only for targets the query names directly: the consumer
+        // is queried, the producer is pulled in as a need, and the producer's
+        // faulting sink must not run.
+        .{
+            .name = "sink of needed target is not published",
+            .fixtures = fro,
+            .srcfs = try segment(io, alloc, fw.wo(), &.{
+                want_file[0],          want_file[1],
+                sink_consumer_file[0], sink_consumer_file[1],
+                input_file[0],         input_file[1],
+                sink_producer_file[0], sink_producer_file[1],
+            }),
+            .query = &.{.{ .unit = "cons.txt" }},
+            .publish = true,
+            .want_err = null,
+        },
         // Publish propagates into submodules: their sinks run too.
         .{
             .name = "submodule sink publish",
@@ -2505,4 +2661,61 @@ test "Build" {
     // few at a time: a batch of six keeps the suite's memory bounded while
     // still filling the machine with the builds' internal parallelism.
     try test_table.run(io, alloc, &cases, runBuildCase, 6);
+}
+
+test "publish checks and attaches secret grants" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+
+    // The WANT grants the "cloudflare" secret to the whole module; the unit
+    // file has a sink and imports the want stdlib through the want dep.
+    // `.deps` and `.secrets` are export-form, so the grant rides alongside
+    // the config rather than inside a struct literal.
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n.secrets = [{{.all = {}}, [\"cloudflare\"]}]\n");
+    const sink_file = try file(io, fw.wo(), "sink.txt.want", 0o100644, sinkUnitSnippet);
+    const srcfs = try segment(io, alloc, fw.wo(), &.{
+        want_file[0], want_file[1],
+        sink_file[0], sink_file[1],
+    });
+
+    const rw = system.fsstore.rw();
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
+
+    // Publishing without the granted secret fails before any target runs.
+    try std.testing.expectError(error.MissingSecrets, runBuildOutputSecrets(&system, srcfs, &.{}, true, &.{}));
+
+    // Supplying it lets the publish run; the sink's task must carry exactly
+    // the granted port.
+    var map = std.StringHashMap([]const u8).init(alloc);
+    defer map.deinit();
+    const port = try system.add_port(.{ .secrets = map });
+    defer system.drop_port(port);
+    const named = [_]exec.want_exec.NamedSecret{.{ .name = "cloudflare", .port = port }};
+
+    const md = try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, true, &named, md);
+    const res = try spawned[1].await();
+    const val = switch (res) {
+        .ok => |v| v.value,
+        .err => |v| return buildError(&system, v),
+    };
+    const out = try system.unwrapAnyValue(want.Output, io, aalloc, val);
+    try std.testing.expect(out.all_ok);
+
+    const sink_job = try findJobByOp(io, aalloc, spawned[1], "want.sink");
+    const task = try exec.task_marshaller.unwrapAnyValue(exec.want_exec.SinkTask, io, aalloc, rw.ro(), sink_job.info().task.input);
+    try std.testing.expectEqual(@as(usize, 1), task.secrets.len);
+    try std.testing.expectEqual(port.token, task.secrets[0].token);
 }

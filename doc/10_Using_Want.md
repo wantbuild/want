@@ -72,3 +72,26 @@ This filesystem only exists virtually, within Want, but it can be inspected usin
 This simple translation of inputs to outputs is what makes Want so easy to use and reason about.  You will never find yourself in a situation where you don't know when/how/where a Target is being computed.
 
 Armed with just `want ls`, `want cat`, and `want build`, you can get pretty far.  To learn more about what you can build with Want, read the [Build Configuration](./30_Build_Configuration.md) section.
+
+## Publishing and Secrets
+A unit file may export an optional `.sink` proc: the side effect to run after
+the build is green.  Sinks do not run in a normal build; `want build
+--publish` runs them.  A sink belongs to its target, consumes the target's
+output as `ctx.input`, and reaches the outside world through the job port and
+the capabilities in `build.SinkCtx`.
+
+Secrets reach a sink through `ctx.secrets`, a list of ports in the order the
+WANT's `.secrets` grants name them.  Supply them on the command line:
+
+```shell
+# one raw secret
+want build --publish --secret CLOUDFLARE_API_TOKEN:~/.cf/token
+# or one spore map carrying several named values
+want build --publish --secrets cloudflare:~/.config/want/cloudflare.sp
+```
+
+Only the targets the build query names directly are published; a target pulled
+in to satisfy a dependency is built but its sink does not run.  A publish build
+fails if a directly queried target (or the sink that will run for it) is
+granted a secret that was not supplied.  See
+[Module Files](./31_Module_Files.md) for the `.secrets` grant syntax.

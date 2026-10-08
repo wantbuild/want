@@ -37,3 +37,7 @@ zig   = (#import "want:zig")
 
     ((res 1) 1)
 }
+
+.sink = \(ctx: SinkCtx) Unit {
+    {}
+}

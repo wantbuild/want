@@ -94,6 +94,9 @@ session: ?*spore.Session = null,
 /// modcfg is the module config parsed from the root WANT file; null until
 /// run parses it.
 modcfg: ?models.ModuleConfig = null,
+/// secret_grants is the root WANT's optional `.secrets` export: which files
+/// may access which named secrets. Empty when the WANT exports no `.secrets`.
+secret_grants: []const models.Secret = &.{},
 /// diagnostics is the pass's diagnostics: one rendered line per compile
 /// error and per rejected path spec, in the order they were found. run
 /// collects them and fails once the sweep is done; callers read them when it
@@ -225,6 +228,8 @@ pub fn deinit(self: *Self) void {
     alloc.destroy(self.wf);
     alloc.destroy(self.compilation);
     if (self.modcfg) |*cfg| cfg.deinit(alloc);
+    for (self.secret_grants) |s| s.deinit(alloc);
+    alloc.free(self.secret_grants);
     for (self.diagnostics.items) |diag| alloc.free(diag);
     self.diagnostics.deinit();
 }
@@ -278,11 +283,18 @@ fn isPlanningFile(path: []const u8) bool {
         std.mem.endsWith(u8, path, models.WANTS_EXT);
 }
 
+/// Config is parseConfig's result: the parsed module config and the root
+/// WANT's optional `.secrets` grants.
+const Config = struct {
+    modcfg: models.ModuleConfig,
+    secrets: []const models.Secret,
+};
+
 /// parseConfig compiles the root WANT file alone, through the bootstrap
 /// session seeded with the WANT preamble. A compile failure collects the
 /// rendered diagnostics and returns error.CompileFailed; a missing WANT is
 /// error.NotAModule (the tree is not a module).
-fn parseConfig(self: *Self) anyerror!models.ModuleConfig {
+fn parseConfig(self: *Self) anyerror!Config {
     const io = self.jc.io;
     const alloc = self.alloc;
     // Per-parse scratch: freed for real as the compile unwinds (see
@@ -298,7 +310,7 @@ fn parseConfig(self: *Self) anyerror!models.ModuleConfig {
 
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(scratch));
     defer diags.deinit();
-    return parseScript(self.cfg_session, models.ModuleConfig, src, io, scratch, alloc, &diags) catch |err| switch (err) {
+    return self.evalConfig(io, scratch, alloc, src, &diags) catch |err| switch (err) {
         error.CompileFailed => {
             // The rendered diagnostics are the plan's failure message; run
             // owns the string once appended.
@@ -308,6 +320,41 @@ fn parseConfig(self: *Self) anyerror!models.ModuleConfig {
         },
         else => return err,
     };
+}
+
+/// evalConfig compiles and assembles the root WANT into its config and secret
+/// grants. The `.secrets` export is seeded with an expected type and read back
+/// from the module namespace even though it is not a ModuleConfig field: the
+/// WANT may be a struct literal, whose body must name every declared field, so
+/// keeping secrets a separate export leaves existing WANTs valid. `result_alloc`
+/// (the plan arena) owns the assembled config and grants; the module lives in
+/// the session's store.
+fn evalConfig(self: *Self, io: std.Io, scratch: std.mem.Allocator, result_alloc: std.mem.Allocator, src: []const u8, diags: *spore.Diagnostics) !Config {
+    const session = self.cfg_session;
+    const ro = session.ro();
+    const M = comptime zigcelium.marshallerOf(models.ModuleConfig);
+    const SecretsWire = M.typeOfMarshal([]const models.Secret);
+    const extra = [_]spore.Expected.Entry{.{
+        .name = "secrets",
+        .ty = try zigcelium.deriveAnyType(SecretsWire, io, session.wo()),
+    }};
+
+    const mod = try session.buildScriptExtra(models.ModuleConfig, diags, io, scratch, src, &extra);
+    const modcfg = if (try mod.hasMain(io, scratch, ro))
+        try spore.moduleMain(models.ModuleConfig, diags, io, scratch, result_alloc, ro, session.wo(), mod)
+    else
+        try spore.moduleAsStruct(models.ModuleConfig, diags, io, scratch, result_alloc, ro, mod);
+
+    var secrets: []const models.Secret = &.{};
+    if (try myccanon.nsGet(io, scratch, ro, mod.ns, "secrets")) |av| {
+        secrets = M.unwrapAnyValue([]const models.Secret, io, result_alloc, ro, av) catch |err| {
+            const msg = try std.fmt.allocPrint(scratch, "invalid .secrets: {s}", .{@errorName(err)});
+            defer scratch.free(msg);
+            try diags.append(msg, 0, 0);
+            return error.CompileFailed;
+        };
+    }
+    return .{ .modcfg = modcfg, .secrets = secrets };
 }
 
 /// parseScript is the plan-time evaluation of one planning input: the file's
@@ -418,7 +465,7 @@ pub fn run(self: *Self) !models.Plan {
 
     // Phase 1: the root WANT alone. Its compile failure is already in the
     // diagnostics; a missing WANT is not a module.
-    self.modcfg = self.parseConfig() catch |err| switch (err) {
+    const cfg = self.parseConfig() catch |err| switch (err) {
         error.NotAModule => return error.NotAModule,
         error.CompileFailed => return err,
         else => {
@@ -426,6 +473,8 @@ pub fn run(self: *Self) !models.Plan {
             return error.InvalidPlan;
         },
     };
+    self.modcfg = cfg.modcfg;
+    self.secret_grants = cfg.secrets;
 
     // Phase 2: run the deps and create the planning session over their
     // sources. Nothing else can compile until they have resolved.
@@ -552,6 +601,7 @@ pub fn run(self: *Self) !models.Plan {
     const modcfg = self.modcfg orelse return error.NotAModule;
     const plan = models.Plan{
         .modcfg = modcfg,
+        .secret_grants = self.secret_grants,
         .targets = owned,
         .sinks = owned_sinks,
         .submods = self.submods,
@@ -970,15 +1020,12 @@ pub fn targetOutputMeets(alloc: std.mem.Allocator, t: models.Target, spec: paths
     return false;
 }
 
-/// selectTargets marks the targets a build with `query` should run: every
-/// target whose outputs could produce a path one of the query's specs
-/// contains, plus every target those targets need, transitively. An empty
-/// query selects every target (the default whole-module build), as does a
-/// query containing `all`. Targets are topologically sorted (a target always
-/// follows the targets it needs), so one reverse pass propagates selection
-/// through the needs graph: a need selected from a later dependent is
-/// processed when the scan reaches it. The result is owned by `alloc`.
-pub fn selectTargets(alloc: std.mem.Allocator, targets: []const models.Target, query: []const pathset.PathSet) ![]bool {
+/// selectDirect marks the targets a build query names directly: every target
+/// whose outputs could produce a path one of the query's specs contains. An
+/// empty query selects every target (the default whole-module build), as does
+/// a query containing `all`. Needs are not propagated here; see selectTargets
+/// for the full selection the build runs. The result is owned by `alloc`.
+pub fn selectDirect(alloc: std.mem.Allocator, targets: []const models.Target, query: []const pathset.PathSet) ![]bool {
     const selected = try alloc.alloc(bool, targets.len);
     errdefer alloc.free(selected);
     @memset(selected, false);
@@ -1003,6 +1050,31 @@ pub fn selectTargets(alloc: std.mem.Allocator, targets: []const models.Target, q
             }
         }
     }
+    return selected;
+}
+
+/// queryIsAll reports whether `query` selects every target: an empty query, or
+/// one containing `all`.
+pub fn queryIsAll(query: []const pathset.PathSet) bool {
+    if (query.len == 0) return true;
+    for (query) |q| switch (q) {
+        .all => return true,
+        else => {},
+    };
+    return false;
+}
+
+/// selectTargets marks the targets a build with `query` should run: every
+/// target whose outputs could produce a path one of the query's specs
+/// contains, plus every target those targets need, transitively. An empty
+/// query selects every target (the default whole-module build), as does a
+/// query containing `all`. Targets are topologically sorted (a target always
+/// follows the targets it needs), so one reverse pass propagates selection
+/// through the needs graph: a need selected from a later dependent is
+/// processed when the scan reaches it. The result is owned by `alloc`.
+pub fn selectTargets(alloc: std.mem.Allocator, targets: []const models.Target, query: []const pathset.PathSet) ![]bool {
+    const selected = try selectDirect(alloc, targets, query);
+    errdefer alloc.free(selected);
 
     var i = targets.len;
     while (i > 0) {

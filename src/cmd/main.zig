@@ -6,6 +6,7 @@ const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
 const init_cmd = @import("init.zig");
 const run_cmd = @import("run.zig");
+const secrets_cmd = @import("secrets.zig");
 const want = @import("want");
 const pipeline = @import("pipeline");
 const wantfs = @import("wantfs");
@@ -257,22 +258,32 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, command, "build-git")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
-        const publish = hasFlag(args[2..], "--publish");
-        const positionals = try positionalArgs(aalloc, args[2..]);
+        const bargs = parseBuildArgs(aalloc, args[2..]) catch |err| {
+            try printBuildUsage(io, program_name, err);
+            std.process.exit(2);
+        };
+        const positionals = bargs.positionals;
         const ref: []const u8 = if (positionals.len > 0) positionals[0] else "HEAD";
         const rest: []const []const u8 = if (positionals.len > 0) positionals[1..] else positionals;
         const query = try parseQuery(aalloc, rest);
-        try buildGit(io, aalloc, dir, &system, ref, query, publish, tty_opts);
+        const named = loadSecrets(&system, aalloc, bargs.publish, bargs.secret_specs);
+        defer secrets_cmd.unload(&system, named);
+        try buildGit(io, aalloc, dir, &system, ref, query, bargs.publish, named, tty_opts);
         return;
     }
 
     if (std.mem.eql(u8, command, "build")) {
         const tty_opts = ttyOptions(io, init.environ_map, args[2..]);
-        const publish = hasFlag(args[2..], "--publish");
-        const query = try parseQuery(aalloc, try positionalArgs(aalloc, args[2..]));
+        const bargs = parseBuildArgs(aalloc, args[2..]) catch |err| {
+            try printBuildUsage(io, program_name, err);
+            std.process.exit(2);
+        };
+        const query = try parseQuery(aalloc, bargs.positionals);
         var ws = try openWorkspace(io, &system);
         defer ws.deinit(system.alloc);
-        var out = try runBuild(&system, aalloc, ws.source(), query, publish, tty_opts, null);
+        const named = loadSecrets(&system, aalloc, bargs.publish, bargs.secret_specs);
+        defer secrets_cmd.unload(&system, named);
+        var out = try runBuild(&system, aalloc, ws.source(), query, bargs.publish, named, tty_opts, null);
         out.modcfg.deinit(aalloc);
         return;
     }
@@ -445,18 +456,97 @@ fn commandArg(args: []const [:0]const u8) ?[]const u8 {
     return null;
 }
 
-/// positionalArgs returns every command argument that is not a recognized
-/// flag (`--no-tty`, `--publish`), in order. `build` reads them as build-query
-/// patterns; `build-git` reads the first as its ref and the rest as the query.
-fn positionalArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) ![]const []const u8 {
-    var list = std.array_list.Managed([]const u8).init(alloc);
-    errdefer list.deinit();
-    for (args) |arg| {
+/// BuildArgs is parseBuildArgs's result: `build` and `build-git`'s flags and
+/// their positional arguments (build-query patterns; for `build-git`, the
+/// first positional is the ref). The slices are owned by the allocator passed
+/// to parseBuildArgs.
+const BuildArgs = struct {
+    publish: bool = false,
+    secret_specs: []const secrets_cmd.Spec = &.{},
+    positionals: []const []const u8 = &.{},
+};
+
+/// parseBuildArgs parses `build`/`build-git`'s arguments: the flags
+/// (`--publish`, `--no-tty`, `--secret NAME:PATH`, `--secrets NAME:PATH`) and
+/// every other argument as a positional, in order. `--flag=value` is accepted
+/// too. Secret flags may be repeated and mixed; a name supplied twice is
+/// error.DuplicateSecretName.
+fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildArgs {
+    var out = BuildArgs{};
+    var specs = std.array_list.Managed(secrets_cmd.Spec).init(alloc);
+    errdefer specs.deinit();
+    var positionals = std.array_list.Managed([]const u8).init(alloc);
+    errdefer positionals.deinit();
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--publish")) {
+            out.publish = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--no-tty")) continue;
-        if (std.mem.eql(u8, arg, "--publish")) continue;
-        try list.append(arg);
+        if (std.mem.eql(u8, arg, "--secret") or std.mem.eql(u8, arg, "--secrets")) {
+            const map = std.mem.eql(u8, arg, "--secrets");
+            i += 1;
+            if (i >= args.len) return error.MissingSecretValue;
+            try specs.append(try secrets_cmd.parseSpec(args[i], map));
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--secrets=")) {
+            try specs.append(try secrets_cmd.parseSpec(arg["--secrets=".len..], true));
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--secret=")) {
+            try specs.append(try secrets_cmd.parseSpec(arg["--secret=".len..], false));
+            continue;
+        }
+        try positionals.append(arg);
     }
-    return list.toOwnedSlice();
+    // A name may be supplied once: a WANT grant resolves to one port, so a
+    // duplicate would make the attachment ambiguous.
+    for (specs.items, 0..) |spec, si| {
+        for (specs.items[0..si]) |prior| {
+            if (std.mem.eql(u8, prior.name, spec.name)) return error.DuplicateSecretName;
+        }
+    }
+    out.secret_specs = try specs.toOwnedSlice();
+    out.positionals = try positionals.toOwnedSlice();
+    return out;
+}
+
+/// loadSecrets loads the specs for a build: only a publish build consumes
+/// secrets, so a plain build warns and ignores them (keeping its build task,
+/// and so the whole-build cache key, free of port tokens). A load failure has
+/// already been reported by secrets.load; the CLI exits non-zero.
+fn loadSecrets(system: *sys.System, alloc: std.mem.Allocator, publish: bool, specs: []const secrets_cmd.Spec) []const secrets_cmd.NamedSecret {
+    if (specs.len == 0) return &.{};
+    if (!publish) {
+        std.log.warn("build: --secret/--secrets are only used with --publish; ignoring", .{});
+        return &.{};
+    }
+    return secrets_cmd.load(system, alloc, specs) catch {
+        std.process.exit(1);
+    };
+}
+
+/// printBuildUsage reports a build/build-git argument error with usage.
+fn printBuildUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
+    var buf: [4096]u8 = undefined;
+    var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
+    const w = &fw.interface;
+    const reason = switch (err) {
+        error.MissingSecretValue => "--secret/--secrets need a value: NAME:PATH",
+        error.SecretSpecMissingColon => "secret flags take NAME:PATH",
+        error.SecretNameEmpty => "the secret name before ':' must not be empty",
+        error.SecretPathEmpty => "the secret path after ':' must not be empty",
+        error.DuplicateSecretName => "a secret name was supplied twice",
+        else => "invalid arguments",
+    };
+    try w.print("error: {s}\n\n", .{reason});
+    try w.print("usage: {s} build [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
+    try w.print("       {s} build-git [ref] [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]\n", .{program_name});
+    try fw.interface.flush();
 }
 
 /// parseQuery interprets each positional argument as a PathSet pattern (see
@@ -516,7 +606,7 @@ fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System, tty_opt
     defer ws.deinit(bys.alloc);
 
     const all_query = [_]want.PathSet{.all};
-    var out = try runBuild(bys, alloc, ws.source(), &all_query, false, tty_opts, null);
+    var out = try runBuild(bys, alloc, ws.source(), &all_query, false, &.{}, tty_opts, null);
     defer out.modcfg.deinit(alloc);
     // A query sees the whole built module: the original files overlaid with
     // the files the build produced (the two are disjoint).
@@ -525,12 +615,14 @@ fn buildForQuery(io: std.Io, alloc: std.mem.Allocator, bys: *sys.System, tty_opt
 
 /// isBuildFailure reports whether `err` is one of the build failures the
 /// builder has already reported (a "not a module" error with compile
-/// diagnostics, the plan op's Failure value, per-violation plan errors, or a
-/// failed/ambiguous build). The CLI exits non-zero without printing again.
+/// diagnostics, the plan op's Failure value, per-violation plan errors, a
+/// failed/ambiguous build, or a publish build missing a declared secret). The
+/// CLI exits non-zero without printing again.
 fn isBuildFailure(err: anyerror) bool {
     return err == error.NotAModule or err == error.InvalidModuleConfig or
         err == error.PlanFailed or err == error.InvalidPlan or
-        err == error.BuildFailed or err == error.DuplicateOutput;
+        err == error.BuildFailed or err == error.DuplicateOutput or
+        err == error.MissingSecrets;
 }
 
 const want_exec = exec.want_exec;
@@ -538,19 +630,21 @@ const want_exec = exec.want_exec;
 /// runBuild spawns the workspace build for `source` as a root want.build job,
 /// renders the live job tree while it runs, and returns the build's Output.
 /// `query` selects the targets to build (empty selects the whole plan);
-/// `publish` makes the build run the plan's sinks once it is green;
-/// `metadata` is the build's metadata namespace (null for a workspace build's
-/// empty namespace; `build-git` passes the source revision's GitInfo).
-/// Build failures the builder has already reported exit non-zero with the
-/// frozen tree left on screen; any other error propagates to the caller.
-/// Outputs stay in the store; nothing is materialized on disk.
-fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, tty_opts: TtyOpts, metadata: ?myccanon.NS) !want.Output {
+/// `publish` makes the build run the plan's sinks once it is green; `secrets`
+/// are the named secret ports a publish build may grant to the files a WANT
+/// `.secrets` grant matches; `metadata` is the build's metadata namespace
+/// (null for a workspace build's empty namespace; `build-git` passes the
+/// source revision's GitInfo). Build failures the builder has already reported
+/// exit non-zero with the frozen tree left on screen; any other error
+/// propagates to the caller. Outputs stay in the store; nothing is
+/// materialized on disk.
+fn runBuild(system: *sys.System, alloc: std.mem.Allocator, source: run_cmd.Source, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, tty_opts: TtyOpts, metadata: ?myccanon.NS) !want.Output {
     const io = system.io;
     const rw = system.fsstore.rw();
     const started_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
 
     const md = metadata orelse try myccanon.makeNS(io, rw.wo(), &.{});
-    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment, query, publish, md);
+    const spawned = try want_exec.spawnBuild(io, system, rw.ro(), rw.wo(), source.segment, query, publish, secrets, md);
     const job = spawned[1];
 
     const rep = startReporter(system, job, started_ms, tty_opts);
@@ -799,9 +893,10 @@ fn printRunUsage(io: std.Io, program_name: []const u8, err: anyerror) !void {
 /// optional argument, defaulting to HEAD) from the current repository into the
 /// system store, then builds it exactly as `want build` builds the workspace.
 /// `query` selects the targets to build (empty selects the whole plan);
-/// `publish` runs the plan's sinks once the build is green.
+/// `publish` runs the plan's sinks once the build is green; `secrets` are the
+/// named secret ports a publish build may grant.
 /// Outputs stay in the store; nothing is materialized on disk.
-fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8, query: []const want.PathSet, publish: bool, tty_opts: TtyOpts) !void {
+fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.System, ref: []const u8, query: []const want.PathSet, publish: bool, secrets: []const secrets_cmd.NamedSecret, tty_opts: TtyOpts) !void {
     const git_src = gitSource(io, alloc, dir, system, ref) catch |err| switch (err) {
         error.NotAGitRepository => {
             std.log.err("build-git: current directory is not a git repository", .{});
@@ -817,7 +912,7 @@ fn buildGit(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, system: *sys.
     // reads it from ctx.metadata under the key "git".
     const rw = system.fsstore.rw();
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    var out = try runBuild(system, alloc, git_src.source, query, publish, tty_opts, metadata);
+    var out = try runBuild(system, alloc, git_src.source, query, publish, secrets, tty_opts, metadata);
     out.modcfg.deinit(alloc);
 }
 
@@ -898,17 +993,19 @@ fn printHelp(io: std.Io, program_name: []const u8) !void {
     try stdout_writer.print("Usage: {s} <command>\n\n", .{program_name});
     try stdout_writer.writeAll("Commands:\n");
     try stdout_writer.writeAll("  init    Initialize the current directory as a want module (writes WANT and .wantignore)\n");
-    try stdout_writer.writeAll("  build   Import and build the workspace (build [path...] [--publish]; default all, --no-tty disables the job tree)\n");
+    try stdout_writer.writeAll("  build   Import and build the workspace (build [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]; default all, --no-tty disables the job tree)\n");
     try stdout_writer.writeAll("  ls      Build, then list the output filesystem (ls [path])\n");
     try stdout_writer.writeAll("  cat     Build, then write an output file to stdout (cat <path>)\n");
     try stdout_writer.writeAll("  run     Compile and run a spore program with a build context (--net <name>:<internet|private|stdout>)\n");
     try stdout_writer.writeAll("  sp      Compile and run a spore module (sp build | sp run | sp test | sp fmt)\n");
     try stdout_writer.writeAll("  fmt     Check formatting of spore and config files; -w rewrites them\n");
-    try stdout_writer.writeAll("  build-git [ref] [path...] [--publish]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
+    try stdout_writer.writeAll("  build-git [ref] [path...] [--publish] [--secret NAME:PATH] [--secrets NAME:PATH]  Build a WANT module loaded from Git (default ref: HEAD, all targets)\n");
     try stdout_writer.writeAll("  config  Print the resolved state directory (WANT_STATE_DIR)\n");
     try stdout_writer.writeAll("  help    Show this help message\n");
     try stdout_writer.writeAll("\nOn a tty, build/ls/cat/build-git render a live job tree on stdout.\n");
     try stdout_writer.writeAll("--publish runs the unit wantfiles' .sink procs once the build is green.\n");
+    try stdout_writer.writeAll("--secret NAME:PATH supplies a raw secret; --secrets NAME:PATH a spore map of named values.\n");
+    try stdout_writer.writeAll("Secrets are matched against the WANT's .secrets grants and used by --publish builds.\n");
     try stdout_writer.flush();
 }
 
@@ -1023,7 +1120,7 @@ test "build-git imports a revision's tree and builds it" {
     }
     try std.testing.expect(found_tag);
     const metadata = try want.gitMetadata(io, rw.wo(), git_src.info);
-    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), git_src.source.segment, &.{}, false, metadata);
+    const spawned = try want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), git_src.source.segment, &.{}, false, &.{}, metadata);
     const res = try spawned[1].await();
     const val = switch (res) {
         .ok => |v| v.value,
@@ -1304,4 +1401,111 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     defer out.deinit();
     try dumpFailedLogs(io, alloc, job, &out.writer);
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "parseBuildArgs parses flags, secrets, and positionals" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{
+        "build/*",
+        "--publish",
+        "--no-tty",
+        "--secret",
+        "CLOUDFLARE_API_TOKEN:~/.cf/token",
+        "--secrets=cloudflare:/secrets/cloudflare.sp",
+        "*.pb.go",
+    };
+    const parsed = try parseBuildArgs(alloc, &args);
+    defer alloc.free(parsed.secret_specs);
+    defer alloc.free(parsed.positionals);
+
+    try std.testing.expect(parsed.publish);
+    try std.testing.expectEqual(@as(usize, 2), parsed.positionals.len);
+    try std.testing.expectEqualStrings("build/*", parsed.positionals[0]);
+    try std.testing.expectEqualStrings("*.pb.go", parsed.positionals[1]);
+
+    try std.testing.expectEqual(@as(usize, 2), parsed.secret_specs.len);
+    try std.testing.expectEqualStrings("CLOUDFLARE_API_TOKEN", parsed.secret_specs[0].name);
+    try std.testing.expectEqualStrings("~/.cf/token", parsed.secret_specs[0].path);
+    try std.testing.expect(!parsed.secret_specs[0].map);
+    try std.testing.expectEqualStrings("cloudflare", parsed.secret_specs[1].name);
+    try std.testing.expectEqualStrings("/secrets/cloudflare.sp", parsed.secret_specs[1].path);
+    try std.testing.expect(parsed.secret_specs[1].map);
+}
+
+test "parseBuildArgs rejects a secret flag without a value" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{"--secret"};
+    try std.testing.expectError(error.MissingSecretValue, parseBuildArgs(alloc, &args));
+}
+
+test "secrets.parseSpec splits name and path at the first colon" {
+    const spec = try secrets_cmd.parseSpec("cloudflare:/a:b/c.sp", true);
+    try std.testing.expectEqualStrings("cloudflare", spec.name);
+    try std.testing.expectEqualStrings("/a:b/c.sp", spec.path);
+    try std.testing.expect(spec.map);
+
+    try std.testing.expectError(error.SecretSpecMissingColon, secrets_cmd.parseSpec("nocolon", false));
+    try std.testing.expectError(error.SecretNameEmpty, secrets_cmd.parseSpec(":path", false));
+    try std.testing.expectError(error.SecretPathEmpty, secrets_cmd.parseSpec("name:", false));
+}
+
+test "secrets.load reads a raw secret and rejects duplicate names" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "token.txt", .data = "hunter2" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const token_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, "token.txt", &path_buf)];
+
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    defer system.deinit();
+
+    const specs = [_]secrets_cmd.Spec{.{ .name = "TOKEN", .path = token_path, .map = false }};
+    const named = try secrets_cmd.load(&system, alloc, &specs);
+    defer secrets_cmd.unload(&system, named);
+    defer alloc.free(named);
+
+    try std.testing.expectEqual(@as(usize, 1), named.len);
+    const cap = system.get_port(named[0].port).?;
+    try std.testing.expectEqualStrings("hunter2", cap.secret);
+}
+
+test "parseBuildArgs rejects a duplicate secret name" {
+    const alloc = std.testing.allocator;
+    const args = [_][:0]const u8{
+        "--secret", "TOKEN:/a", "--secrets", "TOKEN:/b",
+    };
+    try std.testing.expectError(error.DuplicateSecretName, parseBuildArgs(alloc, &args));
+}
+
+test "secrets.load compiles a spore map" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "cloudflare.sp", .data =
+        \\.CLOUDFLARE_API_TOKEN = "token-value"
+        \\.CLOUDFLARE_ACCOUNT_ID = "acct-value"
+        \\
+    });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const map_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, "cloudflare.sp", &path_buf)];
+
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    defer system.deinit();
+
+    const specs = [_]secrets_cmd.Spec{.{ .name = "cloudflare", .path = map_path, .map = true }};
+    const named = try secrets_cmd.load(&system, alloc, &specs);
+    defer secrets_cmd.unload(&system, named);
+    defer alloc.free(named);
+
+    try std.testing.expectEqual(@as(usize, 1), named.len);
+    const cap = system.get_port(named[0].port).?;
+    try std.testing.expectEqualStrings("token-value", cap.secrets.get("CLOUDFLARE_API_TOKEN").?);
+    try std.testing.expectEqualStrings("acct-value", cap.secrets.get("CLOUDFLARE_ACCOUNT_ID").?);
 }
