@@ -1334,7 +1334,7 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .String => |s| compileStringLiteral(io, wo, gen, scope, diags, node, s, expected),
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
-        .Table => |table| compileTableLiteral(io, wo, gen, scope, diags, node, table, expected),
+        .ColonPair => |pair| compileColonPair(io, wo, gen, scope, diags, node, pair, expected),
         // A LUT is a `#match` case list, not a value: there is no runtime
         // representation of a lookup table itself.
         .LUT => error.LUTUnsupported,
@@ -1480,7 +1480,7 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         // by dumpModule is a mycelium value; reference it directly, carrying
         // its static type when it has one.
         if (gen.file_scope.get(s)) |v| {
-            const ty = typeFromAnyType(gen.alloc, io, gen.ro, v._type) catch null;
+            const ty = typeFromAnyType(std.heap.page_allocator, io, gen.ro, v._type) catch null;
             if (expected) |exp| {
                 if (ty) |got| {
                     if (!typesMatch(got, exp)) {
@@ -1498,15 +1498,8 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
         // file, or a preamble constant): reference it directly, carrying its
         // static type so the position's expected type is checked against it.
         if (gen.values.get(s) orelse gen.builtins.get(s)) |v| {
-            const ty = typeFromAnyType(gen.alloc, io, gen.ro, v._type) catch null;
+            const ty = typeFromAnyType(std.heap.page_allocator, io, gen.ro, v._type) catch null;
             return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty };
-        }
-        // An unresolved symbol in an Enum-typed position names one of the
-        // enum's allowed values.
-        if (expected) |exp| {
-            if (exp == .distinct and try myccanon.isEnum(io, gen.alloc, gen.ro, exp.distinct)) {
-                return compileEnumValue(io, wo, gen, scope, diags, node, exp.distinct, s, expected);
-            }
         }
         diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
         return error.UndefinedSymbol;
@@ -1800,15 +1793,15 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
 }
 
 /// compileArgSoft compiles an AST node with a *preferred* expected type:
-/// literal nodes (Number, String, Product, Table, Array, Body) are compiled
-/// against that type so they get widened to match; non-literal expressions
-/// (symbol references, SExpr calls) keep their natural behavior by
-/// compiling with null expected. This lets call sites nudge literal widths
+/// literal nodes (Number, String, Product, ColonPair, Array, Body) are
+/// compiled against that type so they get widened to match; non-literal
+/// expressions (symbol references, SExpr calls) keep their natural behavior
+/// by compiling with null expected. This lets call sites nudge literal widths
 /// without breaking dynamic argument passing.
 pub fn compileArgSoft(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, arg: ast_mod.Node, preferred: ?myc.DynType) anyerror!Code {
     if (preferred == null) return compileAST(io, wo, gen, scope, diags, arg, null);
     return switch (arg.tag) {
-        .Number, .String, .Array, .Tuple, .Table, .CID, .Spore => compileAST(io, wo, gen, scope, diags, arg, preferred),
+        .Number, .String, .Array, .Tuple, .ColonPair, .CID, .Spore => compileAST(io, wo, gen, scope, diags, arg, preferred),
         else => compileAST(io, wo, gen, scope, diags, arg, null),
     };
 }
@@ -1882,28 +1875,6 @@ fn literalItems(alloc: std.mem.Allocator, items: []const ast_mod.Node) !LiteralI
             n += 1;
         },
     };
-    return .{ .all = buf, .kept = buf[0..n] };
-}
-
-/// literalPairs filters a Table's rows to those whose key and value are both
-/// value-bearing (Newline and Comment nodes are layout). `all` is the
-/// filter's owned buffer — free it — and `kept` the surviving rows.
-const LiteralPairs = struct {
-    all: [][2]ast_mod.Node,
-    kept: []const [2]ast_mod.Node,
-};
-
-fn literalPairs(alloc: std.mem.Allocator, rows: []const [2]ast_mod.Node) !LiteralPairs {
-    const buf = try alloc.alloc([2]ast_mod.Node, rows.len);
-    errdefer alloc.free(buf);
-    var n: usize = 0;
-    for (rows) |pair| {
-        const key_layout = pair[0].tag == .Newline or pair[0].tag == .Comment;
-        const val_layout = pair[1].tag == .Newline or pair[1].tag == .Comment;
-        if (key_layout or val_layout) continue;
-        buf[n] = pair;
-        n += 1;
-    }
     return .{ .all = buf, .kept = buf[0..n] };
 }
 
@@ -2148,7 +2119,7 @@ fn compileNaturalProduct(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
         field_at[i] = try anyTypeFor(io, wo, ty);
         codes[i] = c;
     }
-    const fields = try dupAnyTypeSlice(gen.alloc, field_at[0..items.len]);
+    const fields = try dupAnyTypeSlice(std.heap.page_allocator, field_at[0..items.len]);
     var bits: ?myc.Builder.Node = null;
     for (codes[0..items.len], fields) |c, at| {
         const ft = try gen.loadDynType(io, wo, at);
@@ -2161,39 +2132,20 @@ fn compileNaturalProduct(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     return .{ .node = crafted, .ty = .{ .product = fields } };
 }
 
-/// compileTableLiteral compiles a `{k: v, ...}` literal against its
-/// expected type. The key kind selects the form: a numeric-keyed table is a
-/// positional literal, valid for a Sum (a single case index selects the
-/// active case). Products are made with tuples `{a, b, c}`, and Structs and
-/// TaggedUnions hold their fields in bodies, so a table against those types
-/// is rejected with the form's error. With no expected type the literal
-/// cannot be compiled: a table's type can only come from context.
-pub fn compileTableLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, pairs: []const [2]ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
-    // The keys no longer select a lowering: products are tuples and
-    // structs/unions hold their fields in bodies, so `pairs` only rides
-    // along to compileSumLiteral, which re-reads the node's table.
-    _ = pairs;
-    const exp = expected orelse return error.CannotInfer;
-    switch (exp) {
-        // A product value is a tuple: `{a, b, c}`.
-        .product => return error.ProductTupleOnly,
-        .sum => |cases| {
-            return compileSumLiteral(io, wo, gen, scope, diags, node, cases, expected);
-        },
-        .distinct => |d| {
-            // A Distinct is a Struct (Product base) or a TaggedUnion (Sum
-            // base): both hold their fields in bodies, never tables.
-            const base = try gen.loadDynType(io, wo, d.base);
-            return switch (base) {
-                .product => error.StructExpectedBody,
-                .sum => error.UnionExpectedBody,
-                else => error.CannotInfer,
-            };
-        },
-        // No shape to match the keys against: the literal's type can only
-        // come from context.
+/// compileColonPair compiles a `left: right` pair. Its natural type is the
+/// two-field Product of the sides. Against an expected Product of arity 2
+/// the sides are compiled against its fields; against an expected Sum the
+/// pair is a sum literal (`index: payload`) when the left side is a plain
+/// numeral. Structs and TaggedUnions hold their fields in bodies, so a pair
+/// against those types is a CannotInfer.
+pub fn compileColonPair(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, pair: ast_mod.ColonPair, expected: ?myc.DynType) anyerror!Code {
+    const pair_nodes = [2]ast_mod.Node{ pair[0], pair[1] };
+    if (expected) |exp| switch (exp) {
+        .sum => |fields| return compileSumLiteral(io, wo, gen, scope, diags, node, pair, fields, expected),
+        .product => |fields| return compileProductVals(io, wo, gen, scope, diags, node, fields, &pair_nodes, expected),
         else => return error.CannotInfer,
-    }
+    };
+    return compileNaturalProduct(io, wo, gen, scope, diags, node, &pair_nodes);
 }
 
 /// structLayoutFromMark rebuilds a Struct/Union layout from a Distinct's
@@ -2463,27 +2415,15 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
 }
 
-/// compileSumLiteral compiles a bare Sum typed literal: `((#Sum
-/// T0 T1 ...) {k: value})`. The single pair's key is a numeral case index
-/// (`{0: value}`, `{1: value}`) selecting the active case. It lowers to a
-/// single MAKE_SUM: the sum's descriptor is the (statically known) type
-/// operand, the index is the case's B32 value, and the payload is compiled
-/// against the case's declared type. A zero-width case (Unit) contributes
-/// no payload.
-pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, value: ast_mod.Node, fields: []align(1) const myc.AnyType, expected: ?myc.DynType) anyerror!Code {
-    const raw_pairs = switch (gen.ab.tree().asUnion(value)) {
-        .Table => |t| t,
-        // A sum value names its case by index, never by export.
-        .Spore => return error.SumKeyNumeral,
-        else => return error.SumExpectedTable,
-    };
-    // Newline and Comment nodes are layout between rows.
-    const lp = try literalPairs(gen.alloc, raw_pairs);
-    defer gen.alloc.free(lp.all);
-    const pairs = lp.kept;
-    if (pairs.len != 1) return error.SumNotSingleCase;
+/// compileSumLiteral compiles a bare Sum typed value written as a ColonPair
+/// whose left side is the numeral case index: `((#Sum T0 T1 ...) 0: value)`.
+/// It lowers to a single MAKE_SUM: the sum's descriptor is the (statically
+/// known) type operand, the index is the case's B32 value, and the payload
+/// is compiled against the case's declared type. A zero-width case (Unit)
+/// contributes no payload.
+pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, pair: ast_mod.ColonPair, fields: []align(1) const myc.AnyType, expected: ?myc.DynType) anyerror!Code {
     // The key is a plain numeral: digits only, no signs, hex, or decimals.
-    const sel: usize = switch (gen.ab.tree().asUnion(pairs[0][0])) {
+    const sel: usize = switch (gen.ab.tree().asUnion(pair[0])) {
         .Number => |s| blk: {
             if (!sc.isAllDigits(s)) return error.SumKeyNumeral;
             break :blk std.fmt.parseInt(usize, s, 10) catch return error.SumKeyNumeral;
@@ -2497,22 +2437,23 @@ pub fn compileSumLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     const ct = try gen.loadDynType(io, wo, fields[sel]);
     const w = try gen.atSize(io, fields[sel]);
     const payload = if (w > 0)
-        (try compileAST(io, wo, gen, scope, diags, pairs[0][1], ct)).node
+        (try compileAST(io, wo, gen, scope, diags, pair[1], ct)).node
     else
         try gen.imm(io, wo, 0, 0);
 
     const sum_at = try structAnyType(io, wo, .sum, fields);
     const type_node = try gen.typeNode(io, wo, sum_at);
     const built = try gen.pb.makeSum(type_node, try gen.pb.indexConst(@intCast(sel)), payload);
-    return conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, value);
+    return conform(io, wo, gen, scope, diags, .{ .node = built, .ty = .{ .sum = fields } }, expected, node);
 }
 
 /// compileTypeApp recognizes and lowers a type application `(T expr)`: a type
 /// expression T in head position applied to a single argument. T resolves to
 /// a mycelium type and `expr` is compiled against it; a Struct or TaggedUnion
 /// T compiles its argument as a name-keyed body literal (its fields), and a
-/// bare Sum T as an index-keyed table literal. Returns null when the head is
-/// not a type (so the caller falls back to call/container handling).
+/// bare Sum T as an index-keyed ColonPair (`0: payload`). Returns null when
+/// the head is not a type (so the caller falls back to call/container
+/// handling).
 fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!?Code {
     if (children.len != 2) return null;
     // A bare `#Product`/`#Sum` head is a zero-argument type constructor, not a
@@ -2551,10 +2492,6 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         error.InvalidTypeExpr => return null,
         else => return e,
     };
-    // A bare Sum compiles its value as a single-case, index-keyed table.
-    if (ty == .sum) {
-        return try compileSumLiteral(io, wo, gen, scope, diags, children[1], ty.sum, expected);
-    }
     // A SmallString product applied to a String literal packs the bytes inline
     // at compile time: `(SmallString "want.pick")`.
     if (ty.eql(try myccanon.MycSmallString.mtype(io, wo))) {
@@ -2951,7 +2888,6 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const input = try compileAST(io, wo, gen, scope, diags, children[1], null);
     const raw_cases = switch (gen.ab.tree().asUnion(children[2])) {
         .LUT => |t| t,
-        .Table => return error.MatchTableRemoved,
         else => return error.ExpectedMatchCases,
     };
     if (raw_cases.len == 0) return error.EmptyMatch;
@@ -4432,13 +4368,91 @@ fn resolveMemberIndex(io: std.Io, gen: *Gen, dt: myc.DistinctType, name: []const
     return info.fieldIndex(name) orelse unknown;
 }
 
+/// joinSegs writes the dotted form of `segs` into `buf`, returning the slice
+/// or null when a segment is not a symbol or the buffer is too small.
+fn joinSegs(tree: astx.Tree, segs: []const ast_mod.Node, buf: []u8) ?[]const u8 {
+    var len: usize = 0;
+    for (segs, 0..) |seg, i| {
+        const text = tree.symbolText(seg) orelse return null;
+        if (i != 0) {
+            if (len == buf.len) return null;
+            buf[len] = '.';
+            len += 1;
+        }
+        if (text.len > buf.len - len) return null;
+        @memcpy(buf[len..][0..text.len], text);
+        len += text.len;
+    }
+    return buf[0..len];
+}
+
+/// compileTypeMemberAccess treats a dotted name as member access on a type
+/// value: the longest prefix that resolves to a Struct, TaggedUnion, or Enum
+/// type selects the type, and the remaining segments project through it.
+/// A Struct or TaggedUnion member evaluates to an AnyType value of the
+/// member's type (the same shape `#anyType` emits); an Enum member is the
+/// named value of the enum. Returns null when no prefix names a type.
+fn compileTypeMemberAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, segs: []const ast_mod.Node, expected: ?myc.DynType) anyerror!?Code {
+    const tree = gen.ab.tree();
+    var prefix_end: usize = segs.len - 1;
+    while (prefix_end >= 1) : (prefix_end -= 1) {
+        var buf: [astx.symbol_name_buf_len]u8 = undefined;
+        const name = joinSegs(tree, segs[0..prefix_end], &buf) orelse continue;
+        const ty = sc.resolveTypeSym(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, tree, name) catch |e| switch (e) {
+            error.InvalidTypeExpr => continue,
+            else => return e,
+        };
+        return try projectTypeValue(io, wo, gen, scope, diags, node, ty, segs[prefix_end..], expected);
+    }
+    return null;
+}
+
+/// projectTypeValue walks `segs` as member names on the type `ty` and
+/// returns the last member's value: an AnyType constant for a Struct or
+/// TaggedUnion member, an enum value for an Enum member.
+fn projectTypeValue(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, ty: myc.DynType, segs: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    var cur = ty;
+    for (segs, 0..) |seg, i| {
+        const last = i + 1 == segs.len;
+        if (cur != .distinct) return error.NoFieldNames;
+        const d = cur.distinct;
+        if (try myccanon.isEnum(io, gen.alloc, gen.ro, d)) {
+            if (!last) return error.NoFieldNames;
+            const name = gen.ab.tree().symbolText(seg) orelse return error.NoFieldNames;
+            return compileEnumValue(io, wo, gen, scope, diags, node, d, name, expected);
+        }
+        const base_ty = try gen.loadDynType(io, wo, d.base);
+        const fields: []align(1) const myc.AnyType = switch (base_ty) {
+            .product => |fs| fs,
+            .sum => |cs| cs,
+            else => return error.NoFieldNames,
+        };
+        const unknown: anyerror = if (base_ty == .sum) error.UnionUnknownCase else error.StructUnknownField;
+        const name = gen.ab.tree().symbolText(seg) orelse return error.NoFieldNames;
+        const si = try resolveMemberIndex(io, gen, d, name, unknown);
+        if (si >= fields.len) return unknown;
+        if (last) {
+            // The member's type, boxed as an AnyType value (like #anyType).
+            const box_ty: myc.DynType = .{ .any_type = .{} };
+            var member_at = fields[si];
+            const box = try gen.addConst(tightBytes(myc.AnyType, &member_at), try anyTypeFor(io, wo, box_ty));
+            const code: Code = .{ .node = box, .bits = null, .ty = box_ty };
+            return conform(io, wo, gen, scope, diags, code, expected, node);
+        }
+        cur = try gen.loadDynType(io, wo, fields[si]);
+    }
+    return error.NoFieldNames;
+}
+
 /// compileDotAccess lowers a dotted value expression `base.field.field...`
 /// where `base` is a value and each following segment symbolically names a
 /// field of a Struct or a case of a TaggedUnion. Each access resolves the
 /// name to a static index against the Distinct's TypeInfo mark and lowers to
 /// a plain FIELD, so the result carries the member's static type. The base
 /// resolves under its plain symbol name (a local, def, imported value, or
-/// builtin); the joined name was already tried by the caller.
+/// builtin); the joined name was already tried by the caller. A base that
+/// names a *type* instead of a value takes the type-member path
+/// (compileTypeMemberAccess).
 pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, parts: ast_mod.DotPair, expected: ?myc.DynType) anyerror!Code {
     // The nested DotPair folds left (`a.b.c` is `((a.b).c)`); flatten it to
     // its segments in order so each one can be resolved as a field/case name.
@@ -4446,6 +4460,12 @@ pub fn compileDotAccess(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     defer segs.deinit(gen.alloc);
     try dotSegments(gen.alloc, gen.ab.tree(), node, &segs);
     if (segs.items.len < 2) return error.NoFieldNames;
+    // A local binding shadows any module-level type of the same name, so it
+    // always takes the value path.
+    const first_name = gen.ab.tree().symbolText(segs.items[0]) orelse return error.NoFieldNames;
+    if (scope.get(first_name) == null) {
+        if (try compileTypeMemberAccess(io, wo, gen, scope, diags, node, segs.items, expected)) |code| return code;
+    }
     const base_name = gen.ab.tree().symbolText(segs.items[0]) orelse return error.NoFieldNames;
     // The base resolves first. When it does not, the whole dotted name is
     // the useful context (the base alone is often just an import alias, not

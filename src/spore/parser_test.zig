@@ -45,7 +45,7 @@ fn parse(gpa: Allocator, source: []const u8) !Parsed {
     return parsed;
 }
 
-test "parser table" {
+test "parser values" {
     const allocator = std.testing.allocator;
 
     const ASTTag = ast.Tag;
@@ -64,6 +64,7 @@ test "parser table" {
         .{ .source = "#eval", .expected = .{ .root_count = 1 } },
         .{ .source = "#Struct", .expected = .{ .root_count = 1 } },
         .{ .source = "#TaggedUnion", .expected = .{ .root_count = 1 } },
+        .{ .source = "#Enum", .expected = .{ .root_count = 1 } },
         .{ .source = "#macro", .expected = .{ .root_count = 1 } },
         .{ .source = "#add", .expected = .{ .root_count = 1 } },
         .{ .source = "#bogus", .expected = .{ .root_count = 1 } },
@@ -84,7 +85,9 @@ test "parser table" {
         .{ .source = "{a, b}", .expected = .{ .tag = .Tuple } },
         .{ .source = "{a b}", .expected = .{ .tag = .Spore } },
         .{ .source = "{x = 1 x}", .expected = .{ .tag = .Spore } },
-        .{ .source = "{key: value}", .expected = .{ .tag = .Table } },
+        .{ .source = "{key: value}", .expected = .{ .tag = .Spore } },
+        .{ .source = "a: b", .expected = .{ .tag = .ColonPair } },
+        .{ .source = "a: b: c", .expected = .{ .tag = .ColonPair } },
         .{ .source = "{key => value}", .expected = .{ .tag = .LUT } },
         .{ .source = "{a => b, c => d}", .expected = .{ .tag = .LUT } },
         .{ .source = "{a => b,}", .expected = .{ .tag = .LUT } },
@@ -93,7 +96,7 @@ test "parser table" {
         .{ .source = "{a // =>\nb}", .expected = .{ .tag = .Spore } },
         .{ .source = "{\"a=>b\"}", .expected = .{ .tag = .Spore } },
         .{ .source = "{a => }", .expected = .{ .err = error.ExpectedSymbol } },
-        // A `:` or `,` inside a comment is not table/tuple syntax, and a
+        // A `:` or `,` inside a comment is not pair/tuple syntax, and a
         // string's contents are opaque to the kind scan.
         .{ .source = "{a // x: y\nb}", .expected = .{ .tag = .Spore } },
         .{ .source = "{a // x, y\nb}", .expected = .{ .tag = .Spore } },
@@ -208,7 +211,7 @@ test "parser records a diagnostic for an unterminated string" {
     try std.testing.expect(parsed.diags.items[0].beg < parsed.diags.items[0].end);
 }
 
-test "parser keeps comments in nested bodies and tables" {
+test "parser keeps comments in nested bodies and pairs" {
     const allocator = std.testing.allocator;
 
     // A lambda body keeps its comment as a loose (layout) element, so the
@@ -231,22 +234,42 @@ test "parser keeps comments in nested bodies and tables" {
     try std.testing.expectEqual(ast.Tag.SExpr, second.loose.tag);
     try std.testing.expect(it.next() == null);
 
-    // A Table keeps a comment as a layout row whose members are both the
-    // Comment node, so value-only consumers can filter the row out.
-    var parsed_table = try parse(allocator, "x = {\n    // note\n    a: 1,\n}");
-    defer parsed_table.deinit(allocator);
-    const table_elems = try parsed_table.elements(allocator);
-    defer allocator.free(table_elems);
-    const table_value = switch (table_elems[0]) {
+    // A colon pair decodes to a ColonPair node with its two value sides in
+    // order.
+    var parsed_pair = try parse(allocator, "x = a: 1");
+    defer parsed_pair.deinit(allocator);
+    const pair_elems = try parsed_pair.elements(allocator);
+    defer allocator.free(pair_elems);
+    const pair_value = switch (pair_elems[0]) {
         .bind => |b| b.value,
         .loose => return error.ExpectedBind,
     };
-    const rows = table_value.asUnion(parsed_table.buf, parsed_table.nodes.items).Table;
-    try std.testing.expectEqual(@as(usize, 2), rows.len);
-    try std.testing.expectEqual(ast.Tag.Comment, rows[0][0].tag);
-    try std.testing.expectEqual(ast.Tag.Comment, rows[0][1].tag);
-    try std.testing.expectEqual(ast.Tag.Symbol, rows[1][0].tag);
-    try std.testing.expectEqual(ast.Tag.Number, rows[1][1].tag);
+    const pair = pair_value.asUnion(parsed_pair.buf, parsed_pair.nodes.items).ColonPair;
+    try std.testing.expectEqual(ast.Tag.Symbol, pair[0].tag);
+    try std.testing.expectEqual(ast.Tag.Number, pair[1].tag);
+}
+
+test "colon pairs fold right and stay on one line" {
+    const allocator = std.testing.allocator;
+    var parsed = try parse(allocator, "a: b: c");
+    defer parsed.deinit(allocator);
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+    const root = switch (elems[0]) {
+        .loose => |n| n,
+        .bind => return error.ExpectedLoose,
+    };
+    const outer = root.asUnion(parsed.buf, parsed.nodes.items).ColonPair;
+    try std.testing.expectEqual(ast.Tag.Symbol, outer[0].tag);
+    const inner = outer[1].asUnion(parsed.buf, parsed.nodes.items).ColonPair;
+    try std.testing.expectEqual(ast.Tag.Symbol, inner[0].tag);
+    try std.testing.expectEqual(ast.Tag.Symbol, inner[1].tag);
+
+    // A `:` starting the next line is not a pair separator; it is a stray
+    // token and the parser records a diagnostic.
+    var bad = try parse(allocator, "a\n: b");
+    defer bad.deinit(allocator);
+    try std.testing.expect(bad.diags.items.len >= 1);
 }
 
 test "parser decodes LUT cases" {

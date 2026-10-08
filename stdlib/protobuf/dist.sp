@@ -97,7 +97,7 @@ url = \(platform: Platform, ver: Version) String {
         .urls        = [(url ctx.platform ctx.version)]
         .hash        = ctx.version.hash
         .algo        = "sha256"
-        .format      = zip
-        .compression = none
+        .format      = b.ArchiveFormat.zip
+        .compression = b.CompressionFormat.none
     })
 }

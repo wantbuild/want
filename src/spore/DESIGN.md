@@ -120,15 +120,22 @@ Unlike an Array, they do not need to be the same type.
 }
 ```
 
-### Tables
-Tables are comma separated lists of pairs, where a pair is expressed with a joining ':'
+### Colon Pairs
+A colon pair joins two values with `:`. Its natural type is the two-field
+Product of the sides' types, so `a: b` is equivalent to the tuple `{a, b}`.
+Pairs fold right: `a: b: c` is `a: (b: c)`; the `:` must follow its left
+value on the same line. Against an expected Sum, a pair whose left side is a
+plain numeral is that Sum's value: `0: payload` selects case 0.
+
 ```
-{
-  "a": 123,
-  "b": 456,
-  "c": 789,
-}
+1: "one"        // Product[Array[Bit,1], String]
+0: "zero"       // case 0 of an expected Sum
 ```
+
+On a type, `.` accesses members: `S.field` for a `#Struct` and `U.case` for
+a `#TaggedUnion` evaluate to an AnyType of the member's type, usable in type
+expressions; `E.name` for a `#Enum` is that variant's value. This also works
+through imports (`pkg.Type.member`).
 
 ### LUT
 A LUT (look-up table) is a comma separated list of Cases, where a Case joins
@@ -189,10 +196,11 @@ becomes a `List[T]`.
 \String { "hello world" }
 ```
 
-### Body
-Body is a sequence of statements enclosed in `{}`, without commas.
-They are used to create scopes, and to delimit Lambda and Lazy nodes.
-A whole file is also parsed as a Body.
+### Spore
+A Spore is a sequence of statements enclosed in `{}`, without commas.
+They are the unit of modularization in Spore, and are used to hide complexity.
+A whole file is also parsed as a Spore.
+Directories are parsed the same as concatenating the files and then parsing that.
 A statement is either a binding or a single expression:
 ```
 {
@@ -202,13 +210,14 @@ A statement is either a binding or a single expression:
 }
 ```
 A binding is written `label = expr`; its value may refer to bindings
-earlier in the same Body. The value of a Body is its last single
-expression. A Body with no single expression has no value unless its
-exports name a struct/union value (see Natural Types and the compiler's
-expected types).
-At file scope a binding (`x = expr`) defines `x` in the module namespace.
+earlier in the same Spore. The value of a Spore is its last single
+expression.
 
-Each statement in a body can either be:
+A Spore viewed from the outside, is equivalent to a namespace `(#List (#Product String AnyValue))`.
+If there is a naked expression (at most one is allowed), then that will be assigned to the empty string in the resulting namespace.
+At file scope a binding (`x = expr`) defines `x` in the Spore namespace.
+
+Each statement in a Spore can either be:
 1. an assignment to a local variable
 ```
 localVariable = 42
@@ -235,10 +244,10 @@ _ = (someproc 1 2 3)
 ```
 
 Writing to any other qualified symbol (`q.a = v`) is an error: imports bind
-read-only aliases, and only a body's own exports are writable. Reading `.a`
+read-only aliases, and only a Spore's own exports are writable. Reading `.a`
 has no form either — exports are reachable as plain names.
 
-Spore views each Body as having:
+Spore (the language) views each Spore (the AST type) as having:
 1. A set of exports (which may be empty)
 2. A set of locals (a superset of the exports)
 3. A set of unassigned expressions
@@ -249,11 +258,11 @@ meaning beyond the local binding.
 
 At file scope a plain assignment (`x = expr`) is a local of the module's
 body: resolvable while compiling, but only `.x = expr` writes to the
-module's exported namespace — and only exported symbols (plus `test/`
+Spore's exported namespace — and only exported symbols (plus `test/`
 entries and the main) appear in the final module namespace.
 
-Body's are used by some of the # primitives to specify data.
-Struct and TaggedUnion types are declared with bodies whose exports name
+Spore's are used by some of the # primitives to specify data.
+Struct and TaggedUnion types are declared with Spores whose exports name
 the fields, and their values are bodies whose exports fill them:
 ```spore
 MyStructTheType  = (#Struct {.fieldA = B32})
@@ -269,9 +278,10 @@ no extra exports). A TaggedUnion value body exports exactly one name: the
 active case. Bare expressions are not allowed in these bodies.
 `myStructTheValue.fieldA` reads a field back out.
 
-Products are constructed from tuples `{a, b, c}` — table literals are not
-product values. A bare Sum value is a single-entry table with a numeral
-key naming the active case: `{0: "abc"}` or `{1: "abc"}`.
+Products are constructed from tuples `{a, b, c}` and colon pairs `a: b`. A
+bare Sum value is a colon pair with a numeral key naming the active case:
+`0: "abc"` or `1: "abc"`. Enum values are named through their type:
+`E.variant`.
 
 ## Natural Types
 Every expression has a *natural type*: the type it is given when no expected
@@ -290,6 +300,7 @@ Without an expected type, the compiler assigns literals their natural types:
 | `ast.Number` `0`, `1` | `Bit` |
 | `ast.Number` other | the smallest `(#Array Bit n)` that fits the value |
 | `ast.Tuple` | a `(#Product ...)` of the elements' natural types |
+| `ast.ColonPair` | the two-field `(#Product A B)` of the sides' natural types |
 | `ast.Array` | a `(#List T)` where T is the common natural type of the elements |
 | `ast.String` | `String` |
 | `ast.Lambda` | `(#Proc In Out)` from its annotations |

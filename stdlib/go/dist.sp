@@ -77,8 +77,8 @@ mkurl = \(mirror: String, file: String) String {
         .urls        = (mkurls (tarballName ctx.platform ctx.version))
         .hash        = ctx.version.hash
         .algo        = "sha256"
-        .format      = tar
-        .compression = gzip
+        .format      = b.ArchiveFormat.tar
+        .compression = b.CompressionFormat.gzip
     })
 
     (b.pickRoot ctx.jc archive topDir)

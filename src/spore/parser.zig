@@ -26,6 +26,9 @@ pub const ParseError = std.mem.Allocator.Error || error{
     /// AssignmentNotInBody is raised when an assignment appears inside a
     /// product, array, or s-expr, where only values are allowed.
     AssignmentNotInBody,
+    /// ExpectedColonPairValue is raised when a `:` is not followed by the
+    /// right-hand value of a colon pair on the same line.
+    ExpectedColonPairValue,
     InvalidCidLength,
     InvalidCid,
     ExpectedCid,
@@ -160,7 +163,7 @@ fn parseSpore(c: *Ctx, index: *usize) ParseError!ast.Node {
 /// DotPair label with an empty first segment (`.sym`) writes to the Spore's
 /// exports; the compiler validates qualifiers and the `_` label.
 fn parseStatement(c: *Ctx, index: *usize) ParseError!Statement {
-    const value = try parseValue(c, index);
+    const value = try parseExpr(c, index);
     const label: ?ast.Node = switch (value.tag) {
         .Symbol, .DotPair => value,
         else => null,
@@ -170,7 +173,7 @@ fn parseStatement(c: *Ctx, index: *usize) ParseError!Statement {
         skipWhitespace(c.buf, index);
         if (consumeIf(c.buf, index, '=')) {
             skipWhitespace(c.buf, index);
-            const bound = try parseValue(c, index);
+            const bound = try parseExpr(c, index);
             return .{ .bind = .{ .label = label.?, .value = bound } };
         }
         index.* = save;
@@ -232,12 +235,11 @@ fn parseValue(c: *Ctx, index: *usize) ParseError!ast.Node {
     const start = index.*;
     const ch = c.buf[index.*];
     if (ch == '{') {
-        // The four brace-delimited types are distinguished by their
-        // top-level content: a `=>` makes a LUT, a `:` makes a Table, a `,`
-        // makes a Tuple, and none makes a Spore.
+        // The three brace-delimited literal forms are distinguished by their
+        // top-level content: a `=>` makes a LUT, a `,` makes a Tuple, and
+        // none makes a Spore.
         return switch (braceKind(c.buf, index.*)) {
             .lut => parseLut(c, index),
-            .table => parseTable(c, index),
             .product => parseTuple(c, index),
             .body => parseSpore(c, index),
         };
@@ -266,6 +268,31 @@ fn parseValue(c: *Ctx, index: *usize) ParseError!ast.Node {
         return parseDotPair(c, start, index.*, false);
     }
     return mkNode(.Symbol, start, index.*, false);
+}
+
+/// parseExpr parses one value followed, on the same line, by `: value`
+/// pairs. Pairs fold right (`a: b: c` is `a: (b: c)`), like a cons list; only
+/// horizontal whitespace may separate a value from its `:`, and a `:` not
+/// followed by a value on the same line is an error. Lambda input lists do
+/// not use parseExpr, so their `name: Type` separator keeps its meaning.
+fn parseExpr(c: *Ctx, index: *usize) ParseError!ast.Node {
+    const left = try parseValue(c, index);
+    const after_left = index.*;
+    skipHorizontalWhitespace(c.buf, index);
+    if (index.* >= c.buf.len or c.buf[index.*] != ':') {
+        index.* = after_left;
+        return left;
+    }
+    index.* += 1;
+    skipHorizontalWhitespace(c.buf, index);
+    if (index.* >= c.buf.len or c.buf[index.*] == '\n' or c.buf[index.*] == '\r') {
+        return error.ExpectedColonPairValue;
+    }
+    const right = try parseExpr(c, index);
+    const beg = c.nodes.items.len;
+    try c.append(left);
+    try c.append(right);
+    return mkNode(.ColonPair, beg, c.nodes.items.len, false);
 }
 
 /// parseDotPair folds a dotted symbol into binary DotPairs: `a.b.c` becomes
@@ -326,7 +353,7 @@ fn parseSExpr(c: *Ctx, index: *usize) ParseError!ast.Node {
             continue;
         }
 
-        const value = parseValue(c, index);
+        const value = parseExpr(c, index);
         if (value) |node| {
             try children.append(c.gpa, node);
         } else |err| {
@@ -376,7 +403,7 @@ fn parseTuple(c: *Ctx, index: *usize) ParseError!ast.Node {
             continue;
         }
 
-        const value = parseValue(c, index);
+        const value = parseExpr(c, index);
         if (value) |node| {
             try children.append(c.gpa, node);
         } else |err| {
@@ -428,7 +455,7 @@ fn parseArray(c: *Ctx, index: *usize) ParseError!ast.Node {
             continue;
         }
 
-        const value = parseValue(c, index);
+        const value = parseExpr(c, index);
         if (value) |node| {
             try children.append(c.gpa, node);
         } else |err| {
@@ -453,63 +480,6 @@ fn parseArray(c: *Ctx, index: *usize) ParseError!ast.Node {
     return finishList(c, .Array, children.items, trailing_comma);
 }
 
-/// parseTable parses a `{key: value, ...}` Table. Rows are stored as
-/// adjacent Node pairs; a comment is layout between rows and is stored as a
-/// row whose two members are the same Comment node, so the printer can put
-/// it back. Consumers that want values skip rows with a layout member.
-fn parseTable(c: *Ctx, index: *usize) ParseError!ast.Node {
-    try expectChar(c.buf, index, '{');
-
-    var entries = std.ArrayList(ast.Row).empty;
-    defer entries.deinit(c.gpa);
-
-    var trailing_comma = false;
-    while (true) {
-        skipWhitespace(c.buf, index);
-        if (parseCommentNode(c.buf, index)) |n| {
-            try entries.append(c.gpa, .{ n, n });
-            continue;
-        }
-        if (consumeIf(c.buf, index, '}')) break;
-
-        const key_beg = index.*;
-        const key = parseValue(c, index);
-        if (key) |k| {
-            skipWhitespace(c.buf, index);
-            try expectChar(c.buf, index, ':');
-
-            skipWhitespace(c.buf, index);
-            const val_beg = index.*;
-            const value = parseValue(c, index);
-            if (value) |v| {
-                try entries.append(c.gpa, .{ k, v });
-            } else |err| {
-                try record(c, err, val_beg, index.*);
-                resync(c.buf, index);
-                if (index.* <= val_beg) break;
-            }
-            skipWhitespace(c.buf, index);
-        } else |err| {
-            try record(c, err, key_beg, index.*);
-            resync(c.buf, index);
-            if (index.* <= key_beg) break;
-        }
-
-        if (consumeIf(c.buf, index, ',')) {
-            trailing_comma = true;
-            continue;
-        }
-        trailing_comma = false;
-    }
-
-    const beg = c.nodes.items.len;
-    for (entries.items) |row| {
-        try c.append(row[0]);
-        try c.append(row[1]);
-    }
-    return mkNode(.Table, beg, c.nodes.items.len, trailing_comma);
-}
-
 /// parseLut parses a `{key => value, ...}` LUT. Cases are stored as
 /// adjacent Node pairs; a comment is layout between cases and is stored as a
 /// case whose two members are the same Comment node, so the printer can put
@@ -530,14 +500,14 @@ fn parseLut(c: *Ctx, index: *usize) ParseError!ast.Node {
         if (consumeIf(c.buf, index, '}')) break;
 
         const key_beg = index.*;
-        const key = parseValue(c, index);
+        const key = parseExpr(c, index);
         if (key) |k| {
             skipWhitespace(c.buf, index);
             try expectFatArrow(c.buf, index);
 
             skipWhitespace(c.buf, index);
             const val_beg = index.*;
-            const value = parseValue(c, index);
+            const value = parseExpr(c, index);
             if (value) |v| {
                 try entries.append(c.gpa, .{ k, v });
             } else |err| {
@@ -577,7 +547,7 @@ fn parseLambda(c: *Ctx, index: *usize) ParseError!ast.Node {
     const input = try parseLambdaInputs(c, index);
 
     skipWhitespace(c.buf, index);
-    const out_type = try parseValue(c, index);
+    const out_type = try parseExpr(c, index);
 
     skipWhitespace(c.buf, index);
     // A `{`-delimited body is a Spore block; any other value is a bare
@@ -585,7 +555,7 @@ fn parseLambda(c: *Ctx, index: *usize) ParseError!ast.Node {
     const body = if (index.* < c.buf.len and c.buf[index.*] == '{')
         try parseSpore(c, index)
     else
-        try parseValue(c, index);
+        try parseExpr(c, index);
 
     const beg = c.nodes.items.len;
     try c.append(input);
@@ -877,10 +847,10 @@ fn mkNode(tag: ast.Tag, beg: usize, end: usize, trailing_comma: bool) ast.Node {
 }
 
 /// braceKind classifies a `{`-delimited literal by its top-level content: a
-/// `=>` at depth 0 makes a LUT, a `:` at depth 0 makes a Table, a `,` at
-/// depth 0 makes a Tuple, an immediately-closed `{}` makes an empty Tuple,
-/// and any other content makes a Spore.
-const BraceKind = enum { lut, table, product, body };
+/// `=>` at depth 0 makes a LUT, a `,` at depth 0 makes a Tuple, an
+/// immediately-closed `{}` makes an empty Tuple, and any other content makes
+/// a Spore.
+const BraceKind = enum { lut, product, body };
 
 fn braceKind(source: []const u8, brace_index: usize) BraceKind {
     var i = brace_index + 1;
@@ -930,12 +900,7 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
                 }
                 depth -= 1;
             },
-            ':' => {
-                if (depth == 0) {
-                    return .table;
-                }
-                saw_content = true;
-            },
+            ':' => saw_content = true,
             '=' => {
                 // A `=>` at depth 0 is a LUT case separator; a plain `=` is
                 // an assignment inside a Spore.

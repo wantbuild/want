@@ -17,7 +17,7 @@ umoci = \(jc: build.JobCtx) build.FS {
         .urls        = ["https://github.com/opencontainers/umoci/releases/download/v0.6.0/umoci.linux.amd64"]
         .hash        = @b51c267ec394499e42c6fde47f240b7b7dba57ea49df0b5acd304378b82a3b71
         .algo        = "sha256"
-        .compression = none
+        .compression = build.CompressionFormat.none
     })
 }
 

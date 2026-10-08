@@ -1310,20 +1310,10 @@ pub const Compiler = struct {
             .SExpr => |children| return self.encodeList(zctx, io, wo, children),
             .Array => |children| return self.encodeList(zctx, io, wo, children),
             .Tuple => |children| return self.encodeList(zctx, io, wo, children),
-            // A Table appears inside type expressions (e.g. `(Struct {x: B8})`);
-            // as a value it has no runtime meaning, so it is encoded flat: the
-            // pairs' keys and values as one list.
-            .Table => |table| {
-                var items: std.ArrayList(myc.AnyValue) = .empty;
-                defer items.deinit(self.allocator);
-                for (table) |pair| {
-                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair[0]));
-                    try items.append(self.allocator, try self.encodeLiteral(zctx, io, wo, pair[1]));
-                }
-                return zmyc.makeAnyValueCtx(zctx, []myc.AnyValue, io, items.items);
-            },
-            // A LUT encodes flat like a Table: the cases' keys and values as
-            // one list. It has no runtime meaning of its own.
+            // A ColonPair encodes as the list of its two sides, like a tuple.
+            .ColonPair => |pair| return self.encodeList(zctx, io, wo, &.{ pair[0], pair[1] }),
+            // A LUT encodes flat like a ColonPair list: the cases' keys and
+            // values as one list. It has no runtime meaning of its own.
             .LUT => |cases| {
                 var items: std.ArrayList(myc.AnyValue) = .empty;
                 defer items.deinit(self.allocator);
@@ -1392,7 +1382,7 @@ fn collectUsedNames(alloc: std.mem.Allocator, tree: astx.Tree, roots: []const as
                 .SExpr => |children| for (children) |ch| try c.walk(ch),
                 .Tuple => |children| for (children) |ch| try c.walk(ch),
                 .Array => |children| for (children) |ch| try c.walk(ch),
-                .Table => |rows| for (rows) |pair| {
+                .ColonPair => |pair| {
                     try c.walk(pair[0]);
                     try c.walk(pair[1]);
                 },
@@ -1467,7 +1457,7 @@ fn collectDefRefNames(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.N
                 .SExpr => |children| for (children) |ch| try c.walk(ch),
                 .Tuple => |children| for (children) |ch| try c.walk(ch),
                 .Array => |children| for (children) |ch| try c.walk(ch),
-                .Table => |rows| for (rows) |pair| {
+                .ColonPair => |pair| {
                     try c.walk(pair[0]);
                     try c.walk(pair[1]);
                 },
@@ -1530,12 +1520,11 @@ fn checkLUTDuplicates(diags: *Diagnostics, tree: astx.Tree, root: ast_mod.Node) 
                 .SExpr => |children| for (children) |child| try c.walk(child),
                 .Tuple => |children| for (children) |child| try c.walk(child),
                 .Array => |children| for (children) |child| try c.walk(child),
-                .Table, .Inputs => {
-                    const rows = switch (c.tree.asUnion(node)) {
-                        .Table => |r| r,
-                        .Inputs => |r| r,
-                        else => unreachable,
-                    };
+                .ColonPair => |pair| {
+                    try c.walk(pair[0]);
+                    try c.walk(pair[1]);
+                },
+                .Inputs => |rows| {
                     for (rows) |pair| {
                         for (pair) |member| {
                             if (!ast_mod.isLayout(member)) try c.walk(member);

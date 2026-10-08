@@ -27,7 +27,7 @@ url = "https://github.com/darkvertex/static-git/releases/download/2.55.0/git-bin
         .urls        = [url]
         .hash        = hash
         .algo        = "sha256"
-        .format      = tar
-        .compression = gzip
+        .format      = b.ArchiveFormat.tar
+        .compression = b.CompressionFormat.gzip
     })
 }

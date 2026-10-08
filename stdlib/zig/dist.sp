@@ -92,8 +92,8 @@ mkurls = \(filename: String) (#List String) {
         .urls        = (mkurls (tarballName ctx.platform ctx.version))
         .hash        = ctx.version.hash
         .algo        = "sha256"
-        .format      = tar
-        .compression = xz
+        .format      = b.ArchiveFormat.tar
+        .compression = b.CompressionFormat.xz
     })
 
     (b.pickRoot ctx.jc archive (topDir ctx.platform ctx.version))

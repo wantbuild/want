@@ -190,7 +190,6 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "Struct", Prim.Struct },
         .{ "TaggedUnion", Prim.TaggedUnion },
         .{ "Enum", Prim.Enum },
-        .{ "enum", Prim.Enum },
         .{ "Bit", Prim.Bit },
         .{ "Lazy", Prim.Lazy },
         .{ "Proc", Prim.Proc },
@@ -334,7 +333,10 @@ pub const CaptureWalker = struct {
                     _ = self.bound.remove(nm);
                 }
             },
-            .Table => |table| for (table) |pair| try self.walkNode(pair[1]),
+            .ColonPair => |pair| {
+                try self.walkNode(pair[0]);
+                try self.walkNode(pair[1]);
+            },
             .LUT => |cases| for (cases) |case| try self.walkNode(case[1]),
             .Inputs => |rows| for (rows) |pair| try self.walkNode(pair[1]),
             // A nested lambda compiles to its own Proc value; its own body is
@@ -392,7 +394,7 @@ pub const InvalidTypeExpr = error.InvalidTypeExpr;
 /// TypeName is the head of a type application SExpr: `(Product ...)`,
 /// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`,
 /// `(Struct {name: T, ...})`, `(TaggedUnion {name: T, ...})`,
-/// `(#enum <nbits> {variants})`.
+/// `(#Enum <nbits> {variants})`.
 pub const TypeName = union(enum) {
     product,
     sum,
@@ -439,8 +441,14 @@ fn resolveTypeDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro:
         .Symbol => |s| try resolveTypeSymDepth(allocator, io, wo, ro, file_scope, ast_index, tree, s, depth),
         .DotPair => blk: {
             var buf: [astx.symbol_name_buf_len]u8 = undefined;
-            const name = tree.symbolName(node, &buf) orelse return error.InvalidTypeExpr;
-            break :blk try resolveTypeSymDepth(allocator, io, wo, ro, file_scope, ast_index, tree, name, depth);
+            if (tree.symbolName(node, &buf)) |name| {
+                const resolved = resolveTypeSymDepth(allocator, io, wo, ro, file_scope, ast_index, tree, name, depth) catch |e| switch (e) {
+                    error.InvalidTypeExpr => null,
+                    else => return e,
+                };
+                if (resolved) |t| break :blk t;
+            }
+            break :blk try resolveTypeMemberDepth(allocator, io, wo, ro, file_scope, ast_index, tree, node, depth);
         },
         // A bare `#Bit` (or the zero-argument `#Product`/`#Sum`) in a type
         // position.
@@ -496,6 +504,108 @@ fn resolveTypeSymDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, 
     return error.InvalidTypeExpr;
 }
 
+/// appendEnumPair appends one explicit `name: value` Enum variant, as read
+/// from a ColonPair inside the variant list.
+fn appendEnumPair(allocator: std.mem.Allocator, tree: Tree, pair: ast_mod.ColonPair, values: *std.ArrayList(EnumValueLayout)) !void {
+    const nm = switch (pair[0].asUnion(tree.buf, tree.nodes)) {
+        .Symbol => |s| s,
+        else => return error.InvalidTypeExpr,
+    };
+    const value: u32 = switch (pair[1].asUnion(tree.buf, tree.nodes)) {
+        .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
+        else => return error.InvalidTypeExpr,
+    };
+    try values.append(allocator, .{ .name = nm, .value = value });
+}
+
+/// resolveTypeMemberDepth resolves a dotted type member access such as
+/// `S.field` or `pkg.Type.case`: the longest prefix of the dotted name that
+/// resolves to a Struct or TaggedUnion type selects the type, and the
+/// remaining segments project through its fields/cases in order. Enum
+/// members are values, not types, so they are rejected here.
+fn resolveTypeMemberDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, node: ast_mod.Node, depth: usize) anyerror!myc.DynType {
+    if (depth > max_type_alias_depth) return error.InvalidTypeExpr;
+    var segs: std.ArrayList(ast_mod.Node) = .empty;
+    defer segs.deinit(allocator);
+    try collectDotSegs(allocator, tree, node, &segs);
+    if (segs.items.len < 2) return error.InvalidTypeExpr;
+
+    var prefix_end: usize = segs.items.len - 1;
+    while (prefix_end >= 1) : (prefix_end -= 1) {
+        var name_buf: [astx.symbol_name_buf_len]u8 = undefined;
+        var len: usize = 0;
+        var ok = true;
+        for (segs.items[0..prefix_end], 0..) |seg, i| {
+            const text = tree.symbolText(seg) orelse {
+                ok = false;
+                break;
+            };
+            if (i != 0) {
+                if (len == name_buf.len) {
+                    ok = false;
+                    break;
+                }
+                name_buf[len] = '.';
+                len += 1;
+            }
+            if (text.len > name_buf.len - len) {
+                ok = false;
+                break;
+            }
+            @memcpy(name_buf[len..][0..text.len], text);
+            len += text.len;
+        }
+        if (!ok) continue;
+        const prefix = resolveTypeSymDepth(allocator, io, wo, ro, file_scope, ast_index, tree, name_buf[0..len], depth) catch |e| switch (e) {
+            error.InvalidTypeExpr => continue,
+            else => return e,
+        };
+        return projectTypeMembers(allocator, io, ro, prefix, segs.items[prefix_end..], tree);
+    }
+    return error.InvalidTypeExpr;
+}
+
+/// projectTypeMembers walks `segs` as field/case names on the Struct or
+/// TaggedUnion type `ty`, returning the last member's type.
+fn projectTypeMembers(allocator: std.mem.Allocator, io: std.Io, ro: stores.RO, ty: myc.DynType, segs: []const ast_mod.Node, tree: Tree) anyerror!myc.DynType {
+    var cur = ty;
+    for (segs) |seg| {
+        if (cur != .distinct) return error.InvalidTypeExpr;
+        const d = cur.distinct;
+        if (try myccanon.isEnum(io, allocator, ro, d)) return error.InvalidTypeExpr;
+        const name = tree.symbolText(seg) orelse return error.InvalidTypeExpr;
+        const base = try typeFromAnyType(allocator, io, ro, d.base);
+        const fields: []align(1) const myc.AnyType = switch (base) {
+            .product => |fs| fs,
+            .sum => |cs| cs,
+            else => return error.InvalidTypeExpr,
+        };
+        const info = myccanon.getTypeInfo(io, allocator, ro, d) catch return error.InvalidTypeExpr;
+        defer myccanon.freeTypeInfo(allocator, info);
+        var idx: ?usize = null;
+        for (info.fields) |f| {
+            if (std.mem.eql(u8, f.name, name)) idx = f.index;
+        }
+        const i = idx orelse return error.InvalidTypeExpr;
+        if (i >= fields.len) return error.InvalidTypeExpr;
+        cur = try typeFromAnyType(allocator, io, ro, fields[i]);
+    }
+    return cur;
+}
+
+/// collectDotSegs flattens a (left-folded) DotPair into its symbol segments
+/// in source order: `a.b.c` becomes [a, b, c].
+fn collectDotSegs(allocator: std.mem.Allocator, tree: Tree, node: ast_mod.Node, out: *std.ArrayList(ast_mod.Node)) !void {
+    switch (tree.asUnion(node)) {
+        .DotPair => |pair| {
+            try collectDotSegs(allocator, tree, pair[0], out);
+            try collectDotSegs(allocator, tree, pair[1], out);
+        },
+        .Symbol => try out.append(allocator, node),
+        else => return error.InvalidTypeExpr,
+    }
+}
+
 /// StructLayoutField is one field of a Struct: its name (borrowed from the
 /// defining source) and its resolved static type.
 pub const StructLayoutField = struct {
@@ -522,8 +632,8 @@ pub fn resolveStructLayout(allocator: std.mem.Allocator, io: std.Io, wo: stores.
 /// typeFieldsFromBody extracts a Struct or TaggedUnion declaration's fields
 /// from its value: a Spore whose exported symbols name the fields in order
 /// (`(#Struct {.a = String .b = String})`). Locals and bare statements have
-/// no meaning in a type declaration, and the removed `{name: Type}` table
-/// form is rejected, both with InvalidTypeExpr.
+/// no meaning in a type declaration, and the removed `{name = Type}` form is
+/// rejected, both with InvalidTypeExpr.
 fn typeFieldsFromBody(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, body: ast_mod.Spore, depth: usize) anyerror![]StructLayoutField {
     var fields: std.ArrayList(StructLayoutField) = .empty;
     errdefer fields.deinit(allocator);
@@ -556,8 +666,15 @@ pub fn resolveStructLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: st
         },
         .DotPair => {
             var buf: [astx.symbol_name_buf_len]u8 = undefined;
-            const s = tree.symbolName(node, &buf) orelse return null;
-            return structLayoutFromScope(allocator, io, ro, file_scope, s);
+            if (tree.symbolName(node, &buf)) |s| {
+                if (try structLayoutFromScope(allocator, io, ro, file_scope, s)) |layout| return layout;
+            }
+            // A member access on a type (`S.inner`): resolve the projected
+            // type and rebuild its layout when it is a Struct.
+            const ty = resolveTypeMemberDepth(allocator, io, wo, ro, file_scope, ast_index, tree, node, depth) catch return null;
+            if (ty != .distinct) return null;
+            if (!try myccanon.isStruct(ty.distinct)) return null;
+            return layoutFromDistinct(StructLayout, .product, allocator, io, ro, ty.distinct);
         },
         .SExpr => |children| {
             if (children.len != 2) return null;
@@ -620,8 +737,15 @@ pub fn resolveUnionLayoutDepth(allocator: std.mem.Allocator, io: std.Io, wo: sto
         },
         .DotPair => {
             var buf: [astx.symbol_name_buf_len]u8 = undefined;
-            const s = tree.symbolName(node, &buf) orelse return null;
-            return unionLayoutFromScope(allocator, io, ro, file_scope, s);
+            if (tree.symbolName(node, &buf)) |s| {
+                if (try unionLayoutFromScope(allocator, io, ro, file_scope, s)) |layout| return layout;
+            }
+            // A member access on a type (`U.nested`): resolve the projected
+            // type and rebuild its layout when it is a TaggedUnion.
+            const ty = resolveTypeMemberDepth(allocator, io, wo, ro, file_scope, ast_index, tree, node, depth) catch return null;
+            if (ty != .distinct) return null;
+            if (!try myccanon.isTaggedUnion(ty.distinct)) return null;
+            return layoutFromDistinct(UnionLayout, .sum, allocator, io, ro, ty.distinct);
         },
         .SExpr => |children| {
             if (children.len != 2) return null;
@@ -914,11 +1038,11 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             return .{ .distinct = built.d };
         },
         .@"enum" => {
-            // An Enum's type expression is `(#enum <nbits> {variants})`. The
-            // variants are a tuple of symbols (values are their positional
-            // indices) or a table of `symbol: number` (every value provided
-            // explicitly). The resolved type is a Distinct whose base is
-            // Array[Bit, nbits] and whose mark is the EnumInfo.
+            // An Enum's type expression is `(#Enum <nbits> {variants})`. The
+            // variants are symbols (values are their positional indices) or
+            // `name: value` ColonPairs (the value is explicit). The resolved
+            // type is a Distinct whose base is Array[Bit, nbits] and whose
+            // mark is the EnumInfo.
             if (children.len != 3) return error.InvalidTypeExpr;
             const nbits: u32 = switch (children[1].asUnion(tree.buf, tree.nodes)) {
                 .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
@@ -929,30 +1053,17 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             var values: std.ArrayList(EnumValueLayout) = .empty;
             defer values.deinit(allocator);
             switch (children[2].asUnion(tree.buf, tree.nodes)) {
-                .Table => |t| {
-                    for (t) |pair| {
-                        const nm = switch (pair[0].asUnion(tree.buf, tree.nodes)) {
-                            .Symbol => |s| s,
-                            else => return error.InvalidTypeExpr,
-                        };
-                        const value: u32 = switch (pair[1].asUnion(tree.buf, tree.nodes)) {
-                            .Number => |s| std.fmt.parseInt(u32, s, 0) catch return error.InvalidTypeExpr,
-                            else => return error.InvalidTypeExpr,
-                        };
-                        try values.append(allocator, .{ .name = nm, .value = value });
-                    }
-                },
                 .Tuple => |items| {
                     // Comments are layout between the variants; they do not
                     // take an index.
                     var i: u32 = 0;
                     for (items) |item| {
-                        const nm = switch (item.asUnion(tree.buf, tree.nodes)) {
+                        switch (item.asUnion(tree.buf, tree.nodes)) {
                             .Newline, .Comment => continue,
-                            .Symbol => |s| s,
+                            .Symbol => |s| try values.append(allocator, .{ .name = s, .value = i }),
+                            .ColonPair => |pair| try appendEnumPair(allocator, tree, pair, &values),
                             else => return error.InvalidTypeExpr,
-                        };
-                        try values.append(allocator, .{ .name = nm, .value = i });
+                        }
                         i += 1;
                     }
                 },
@@ -962,18 +1073,15 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
                     var i: u32 = 0;
                     var it = ElementIterator{ .tree = tree, .spore = body };
                     while (it.next()) |elem| {
-                        const item = switch (elem) {
-                            .loose => |n| switch (n.asUnion(tree.buf, tree.nodes)) {
+                        switch (elem) {
+                            .loose => |item| switch (item.asUnion(tree.buf, tree.nodes)) {
                                 .Newline, .Comment => continue,
-                                else => n,
+                                .Symbol => |s| try values.append(allocator, .{ .name = s, .value = i }),
+                                .ColonPair => |pair| try appendEnumPair(allocator, tree, pair, &values),
+                                else => return error.InvalidTypeExpr,
                             },
                             .bind => return error.InvalidTypeExpr,
-                        };
-                        const nm = switch (item.asUnion(tree.buf, tree.nodes)) {
-                            .Symbol => |s| s,
-                            else => return error.InvalidTypeExpr,
-                        };
-                        try values.append(allocator, .{ .name = nm, .value = i });
+                        }
                         i += 1;
                     }
                 },
@@ -1011,7 +1119,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
 
 /// collectFields resolves each positional field type in a `(Product T ...)` or
 /// `(Sum T ...)` and appends its serialized AnyType. Products and Sums are
-/// structural: their type expressions are positional, never name-keyed tables
+/// structural: their type expressions are positional, never name-keyed
 /// (named fields belong to `#Struct`/`#TaggedUnion`).
 pub fn collectFields(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const FileScope, ast_index: *const AstIndex, tree: Tree, children: []const ast_mod.Node, out: *std.ArrayList(myc.AnyType)) anyerror!void {
     return collectFieldsDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children, out, 0);

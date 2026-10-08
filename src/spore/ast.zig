@@ -17,10 +17,10 @@ pub const Tag = enum(u5) {
     Tuple,
     Array,
 
-    Table,
     LUT,
     Inputs,
     DotPair,
+    ColonPair,
     Bind,
 
     Lambda,
@@ -42,8 +42,8 @@ pub const Node = packed struct(u72) {
     /// tags, or one past the last child Node for node based tags.
     end: u32,
     tag: Tag,
-    /// trailing_comma records whether a comma separated literal (Table,
-    /// Tuple, Array, Inputs) had a comma after its last element.
+    /// trailing_comma records whether a comma separated literal (Tuple,
+    /// Array, LUT) had a comma after its last element.
     trailing_comma: bool,
     _: u2 = 0, // padding
 
@@ -57,8 +57,8 @@ pub const Node = packed struct(u72) {
         /// quotes, "#") its tag implies.
         MissingDecoration,
         /// The Union cannot be represented as a Node: CIDs hold raw bytes,
-        /// and Bind, DotPair, Lambda, and Lazy hold their child Nodes by
-        /// value, so no offset can be derived for them.
+        /// and Bind, DotPair, ColonPair, Lambda, and Lazy hold their child
+        /// Nodes by value, so no offset can be derived for them.
         Unrepresentable,
     };
 
@@ -81,7 +81,6 @@ pub const Node = packed struct(u72) {
             .Tuple => |s| fromNodes(.Tuple, nodes, s),
             .Array => |s| fromNodes(.Array, nodes, s),
             .Spore => |s| fromNodes(.Spore, nodes, s.nodes),
-            .Table => |pairs| fromPairNodes(.Table, nodes, pairs),
             .LUT => |cases| fromPairNodes(.LUT, nodes, cases),
             .Inputs => |pairs| fromPairNodes(.Inputs, nodes, pairs),
 
@@ -126,8 +125,8 @@ pub const Node = packed struct(u72) {
 
             // node pair based
             .DotPair => .{ .DotPair = .{ nodes[self.beg], nodes[self.beg + 1] } },
-            // since Row is just a pair, reinterpret nodes from beg..end as []const Row
-            .Table => .{ .Table = pairSlice(Row, nodes[self.beg..self.end]) },
+            // ColonPair children are at beg and beg + 1, like DotPair.
+            .ColonPair => .{ .ColonPair = .{ nodes[self.beg], nodes[self.beg + 1] } },
             // since Case is just a pair, reinterpret nodes from beg..end as []const Case
             .LUT => .{ .LUT = pairSlice(Case, nodes[self.beg..self.end]) },
             // since Input is just a pair, reinterpret nodes from beg..end as []const Input
@@ -191,7 +190,7 @@ pub const Node = packed struct(u72) {
         return make(tag, try castU32(beg), try castU32(beg + s.len));
     }
 
-    /// fromPairNodes handles the pair valued composites (Table and Inputs),
+    /// fromPairNodes handles the pair valued composites (LUT and Inputs),
     /// whose elements are [2]Node pairs rather than single Nodes.
     fn fromPairNodes(tag: Tag, nodes: []const Node, pairs: []const [2]Node) InitError!Node {
         if (pairs.len == 0) return make(tag, 0, 0);
@@ -211,7 +210,7 @@ pub const Node = packed struct(u72) {
 
 /// isLayout reports whether a Node is source layout rather than a value: a
 /// comment or a run of blank lines. The parser keeps layout nodes in Spore
-/// bodies and Table rows so the source round-trips through the printer;
+/// bodies and LUT cases so the source round-trips through the printer;
 /// consumers that only want values skip them.
 pub fn isLayout(node: Node) bool {
     return node.tag == .Newline or node.tag == .Comment;
@@ -245,11 +244,9 @@ pub const SExpr = []const Node;
 pub const Tuple = []const Node;
 /// [a, b, c, ..., x, y, z]
 pub const Array = []const Node;
-/// Row is two nodes separated by a : contiained in a Table
-/// It is not an proper Node
+/// Row is a two-node pair as stored by the pair-valued composites (LUT and
+/// Inputs). It is not a proper Node.
 pub const Row = [2]Node;
-/// { ak: av, bk : bv, ... yk: yv, zk: zv}
-pub const Table = []const Row;
 
 /// Case is two nodes separated by a `=>` contained in a LUT.
 /// It is not a proper Node.
@@ -290,6 +287,13 @@ pub const Lazy = struct {
 /// (`.sym`) writes to the body's exported symbols; any other qualified
 /// label is a compile error.
 pub const DotPair = [2]Node;
+
+/// ColonPair is two value Nodes separated by a `:`. The first is nodes[beg]
+/// and the second is nodes[beg + 1]. Its natural type is the two-field
+/// Product of the sides' types, and it compiles as a sum literal
+/// (`index: payload`) when the expected type is a Sum and the left side is a
+/// Number.
+pub const ColonPair = [2]Node;
 
 /// Bind is a pair of Nodes separated by an `=` sign: a Node for the label
 /// and a Node for the value. A Bind is only found inside a Spore, tagged
@@ -346,10 +350,10 @@ pub const Union = union(Tag) {
     Tuple: Tuple,
     Array: Array,
 
-    Table: Table,
     LUT: LUT,
     Inputs: Inputs,
     DotPair: DotPair,
+    ColonPair: ColonPair,
     Bind: Bind,
 
     Lambda: Lambda,

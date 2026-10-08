@@ -932,9 +932,9 @@ test "enum tuple values name variants by index" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#enum 2 {a, b, c})\n" ++
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 2 {a, b, c})\n" ++
         ".S = (#Struct {.f = F})\n" ++
-        ".g = \\() S {{.f = c}}\n");
+        ".g = \\() S {{.f = F.c}}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }
@@ -943,8 +943,8 @@ test "enum table values are explicit" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#enum 3 {a: 0, b: 5})\n" ++
-        ".g = \\() F {((#enum 3 {a: 0, b: 5}) b)}\n");
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 3 {a: 0, b: 5})\n" ++
+        ".g = \\() F {F.b}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
@@ -953,8 +953,8 @@ test "enum single-symbol tuple names a variant" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#enum 1 {only})\n" ++
-        ".g = \\() F {only}\n");
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {only})\n" ++
+        ".g = \\() F {F.only}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
@@ -963,8 +963,8 @@ test "enum literal with an unknown name records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#enum 1 {a, b})\n" ++
-        ".g = \\() F {c}\n");
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {a, b})\n" ++
+        ".g = \\() F {F.c}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("not an allowed enum value", d.diags.items.items[0].msg);
     _ = output;
@@ -974,7 +974,7 @@ test "enum value out of range records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {((#enum 2 {a: 4, b: 0}) a)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum 2 {a: 4, b: 0})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -982,7 +982,7 @@ test "enum with more variants than the width allows records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {((#enum 1 {a, b, c}) a)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {a, b, c})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -990,7 +990,15 @@ test "enum width must be a number" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".g = \\() AnyValue {((#enum x {a}) a)}\n");
+    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum x {a})\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}
+
+test "the lowercase #enum spelling is rejected" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".F = (#enum 2 {a, b})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -998,7 +1006,7 @@ test "enum value compiles to its base bits" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".f = \\() (#enum 2 {a, b, c}) {c}\n", "f");
+    const proc_value = try r.compileSymbol(".F = (#Enum 2 {a, b, c})\n.f = \\() F {F.c}\n", "f");
     const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
     const result = try r.runProcSync(proc_value, args);
 
@@ -1672,13 +1680,13 @@ test "match arms of differing widths erase to a common AnyValue" {
     try std.testing.expectEqual(@as(usize, 1), mod.ns.len);
 }
 
-test "match rejects the removed table case syntax" {
+test "match rejects a colon-pair case list" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
     _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B8) B8 {(#match x { 0: 10, 1: 20 })}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("match cases use `key => value`; the `key: value` form was removed", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("match requires a `{key => value, ...}` case list", d.diags.items.items[0].msg);
 }
 
 test "match requires a LUT case list" {
@@ -2599,6 +2607,37 @@ test "a named type resolves in its declaring file's scope" {
     try std.testing.expectEqual(@as(usize, 0), diags.count());
 }
 
+test "a type member access resolves through an import" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    // Module "leaf" exports an enum; a.sp imports it and names a variant
+    // through the imported type.
+    const mod_leaf = try compileSource(&d.store, &d.diags, ".E = (#Enum 2 {red, green, blue})\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports.deinit();
+    try imports.put("leaf", mod_leaf);
+
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
+    defer compiler.deinit();
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "leaf = (#import \"leaf\")\n.f = \\() leaf.E {leaf.E.green}\n" },
+    };
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    _ = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
+
+    if (diags.count() > 0) {
+        const rendered = try diags.render(std.testing.allocator);
+        defer std.testing.allocator.free(rendered);
+        std.debug.print("DIAGS:\n{s}\n", .{rendered});
+    }
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+}
+
 test "a def may reference a def declared later" {
     const allocator = std.testing.allocator;
     var store = stores.Mem.init(allocator);
@@ -2736,24 +2775,30 @@ test "an inline main closure runs through the vm" {
     try expectValue(&r, result, u8, @as(u8, 9));
 }
 
-test "a table against a product records a diag" {
+test "a colon pair compiles as a two-field product" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // Products are made with tuples; a table literal is not a product value.
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {0: 7, 1: 300})}\n");
-
-    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("products are made with tuples {a, b, c}; table literals are not product values", d.diags.items.items[0].msg);
-    _ = output;
+    // The natural type of a pair is a two-field Product, and a type
+    // application compiles the pair against the expected Product.
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) 0: 300)}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
-test "a numeric-keyed table against a product compiles positionally" {
+test "a bare colon pair takes its natural product type" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // Numeric keys are the ascending field indices 0..n-1: the values pack
-    // in declaration order.
+    // `1: 2` has the natural type Product[Bit, Array[Bit, 2]].
+    _ = try compileSource(&d.store, &d.diags, ".p = 1: 2\n.f = \\() (#Product Bit (#Array Bit 2)) {p}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "a tuple against a product compiles positionally" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // Tuples pack in declaration order.
     _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Product B8 B16) {((#Product B8 B16) {7, 300})}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
@@ -2773,14 +2818,41 @@ test "a symbol-keyed value against a sum records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Sum B8 Unit) {((#Sum B8 Unit) {.x = 7})}\n");
+    const output = try compileSource(&d.store, &d.diags, ".f = \\() (#Sum B8 Unit) {((#Sum B8 Unit) x: 7)}\n");
 
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("a sum literal's key is the active case's index: {0: value}", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("a sum literal's key is the active case's index: 0: value", d.diags.items.items[0].msg);
     _ = output;
 }
 
-test "a numeric-keyed table against a struct records a diag" {
+test "a sum value written as a body pair compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // `{0: 5}` is a body whose single expression is the pair; against the
+    // expected sum it lowers as a sum literal.
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() (#Sum B8 Unit) {{0: 5}}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "a struct type member access evaluates to the field's AnyType" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // S.x is the field's type, usable in a type application.
+    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.x = B8 .y = B16})\n.f = \\() B8 {(S.x 7)}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "a tagged union type member access evaluates to the case's AnyType" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".U = (#TaggedUnion {.n = B8})\n.f = \\() B8 {(U.n 7)}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "a tuple against a struct records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
@@ -2791,7 +2863,7 @@ test "a numeric-keyed table against a struct records a diag" {
     _ = output;
 }
 
-test "an untyped table records a diag" {
+test "an untyped pair records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();

@@ -148,8 +148,8 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
         .urls        = [(uvUrl ctx.platform ctx.uv)]
         .hash        = ctx.uv.hash
         .algo        = "sha256"
-        .format      = tar
-        .compression = gzip
+        .format      = b.ArchiveFormat.tar
+        .compression = b.CompressionFormat.gzip
     })
 
     (b.pickRoot ctx.jc archive (uvTopDir ctx.platform))
@@ -167,8 +167,8 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
         .urls        = [(pythonUrl ctx.platform ctx.python)]
         .hash        = ctx.python.hash
         .algo        = "sha256"
-        .format      = tar
-        .compression = gzip
+        .format      = b.ArchiveFormat.tar
+        .compression = b.CompressionFormat.gzip
     })
 
     (b.pickRoot ctx.jc archive pythonTopDir)

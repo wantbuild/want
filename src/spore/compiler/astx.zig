@@ -175,12 +175,13 @@ pub const Tree = struct {
             .CID => |c| std.mem.eql(u8, &c.cid, &ub.CID.cid),
             .DotPair => |p| self.nodesEqual(p[0], ub.DotPair[0]) and
                 self.nodesEqual(p[1], ub.DotPair[1]),
+            .ColonPair => |p| self.nodesEqual(p[0], ub.ColonPair[0]) and
+                self.nodesEqual(p[1], ub.ColonPair[1]),
             .Bind => |bind| self.nodesEqual(bind.label, ub.Bind.label) and
                 self.nodesEqual(bind.value, ub.Bind.value),
             .SExpr => |cs| self.nodeListEqual(cs, ub.SExpr),
             .Tuple => |cs| self.nodeListEqual(cs, ub.Tuple),
             .Array => |cs| self.nodeListEqual(cs, ub.Array),
-            .Table => |cs| self.pairListEqual(cs, ub.Table),
             .LUT => |cs| self.pairListEqual(cs, ub.LUT),
             .Inputs => |cs| self.pairListEqual(cs, ub.Inputs),
             .Lambda => |l| self.nodesEqual(l.input, ub.Lambda.input) and
@@ -250,6 +251,14 @@ pub const Tree = struct {
                 }
                 return result;
             },
+            .ColonPair => {
+                const pair = node.asUnion(self.buf, self.nodes).ColonPair;
+                var result = self.childSpan(pair[0], hint);
+                if (self.childSpan(pair[1], if (result) |s| s.end else hint)) |s| {
+                    result = unionSpan(result, s);
+                }
+                return result;
+            },
             .SExpr => {
                 return self.delimitedSpan(self.listSpan(node.asUnion(self.buf, self.nodes).SExpr, hint), '(', ')');
             },
@@ -258,9 +267,6 @@ pub const Tree = struct {
             },
             .Array => {
                 return self.delimitedSpan(self.listSpan(node.asUnion(self.buf, self.nodes).Array, hint), '[', ']');
-            },
-            .Table => {
-                return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).Table, hint), '{', '}');
             },
             .LUT => {
                 return self.delimitedSpan(self.rowsSpan(node.asUnion(self.buf, self.nodes).LUT, hint), '{', '}');
@@ -306,7 +312,7 @@ pub const Tree = struct {
     fn locateEmpty(self: Tree, node: ast.Node, hint: usize) ?Span {
         const open: u8 = switch (node.tag) {
             .SExpr, .Inputs => '(',
-            .Tuple, .Table, .LUT, .Spore => '{',
+            .Tuple, .LUT, .Spore => '{',
             .Array => '[',
             else => return null,
         };
@@ -543,6 +549,12 @@ fn substituteStable(b: *Builder, params: []const ast.Node, args: []const ast.Nod
             const right = try substituteStable(b, params, args, pair[1]);
             return finishPair(b, .DotPair, left, right);
         },
+        .ColonPair => {
+            const pair = tree.asUnion(node).ColonPair;
+            const left = try substituteStable(b, params, args, pair[0]);
+            const right = try substituteStable(b, params, args, pair[1]);
+            return finishPair(b, .ColonPair, left, right);
+        },
         .SExpr, .Tuple, .Array => {
             const children = switch (node.asUnion(tree.buf, tree.nodes)) {
                 .SExpr => |c| c,
@@ -585,9 +597,8 @@ fn substituteStable(b: *Builder, params: []const ast.Node, args: []const ast.Nod
             }
             return finishList(b, .Spore, elems.items);
         },
-        .Table, .LUT, .Inputs => {
+        .LUT, .Inputs => {
             const rows = switch (node.asUnion(tree.buf, tree.nodes)) {
-                .Table => |r| r,
                 .LUT => |r| r,
                 .Inputs => |r| r,
                 else => unreachable,

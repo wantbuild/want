@@ -33,7 +33,7 @@ ns = (#import "core:ns")
 /// gzip = 1, xz = 2, zstd = 3); values are their positional indices, and
 /// `none` is an uncompressed payload. An Enum serializes as its base value in
 /// the declared width, so it is two bits here.
-.CompressionFormat = (#enum 2 {none, gzip, xz, zstd})
+.CompressionFormat = (#Enum 2 {none, gzip, xz, zstd})
 
 /// DownloadFileTask is the input to the download.file operator: a set of URLs
 /// to try in order, the content-address hash the downloaded bytes must match,
@@ -58,7 +58,7 @@ ns = (#import "core:ns")
 /// values are their positional indices. A deb is a Debian binary package (an
 /// ar archive around data.tar.*). An Enum serializes as its base value in the
 /// declared width, so it is two bits here.
-.ArchiveFormat = (#enum 2 {zip, tar, deb})
+.ArchiveFormat = (#Enum 2 {zip, tar, deb})
 
 /// TreeTask is the input to the download.tree operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, the

@@ -32,8 +32,8 @@ url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-miniro
         .urls        = [url]
         .hash        = hash
         .algo        = "sha256"
-        .format      = tar
-        .compression = gzip
+        .format      = build.ArchiveFormat.tar
+        .compression = build.CompressionFormat.gzip
     })
 }
 

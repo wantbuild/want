@@ -392,8 +392,8 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `build.downloadTree` | Fetch + unpack a `.tar`/`.tar.xz`/`.tar.gz`/`.zip` into an FS. |
 | `build.downloadOciImage` | Pull an OCI image into an OCI-layout FS. |
 | `build.FileTask`, `build.TreeTask`, `build.OCIImageTask` | Task structs (`urls`, `hash`, `algo`; `compression` for files and trees, `format` for trees). |
-| `build.ArchiveFormat` | `#enum 2 {zip, tar, deb}`. |
-| `build.CompressionFormat` | `#enum 2 {none, gzip, xz, zstd}`. |
+| `build.ArchiveFormat` | `#Enum 2 {zip, tar, deb}`. |
+| `build.CompressionFormat` | `#Enum 2 {none, gzip, xz, zstd}`. |
 
 ### Pathsets — `#import "want:build/paths"`
 
@@ -456,9 +456,15 @@ shape.circle         // active case of a tagged union
 // Tuples: heterogeneous, comma separated -> product values
 {1, "two", 3}
 
-// Tables: key: value pairs
-{0: "zero", 1: "one"}        // sum value (numeral key = case index)
-{.name = "x"}                // struct / tagged-union value (body form)
+// Colon pairs: two values joined by ':'; natural type is the 2-field product
+0: "zero"                     // sum value (numeral key = case index)
+{a: 1, b: 2}                  // body of pairs / tuple of pairs
+{.name = "x"}                 // struct / tagged-union value (body form)
+
+// Type member access (`.` on a type, not a value)
+S.field                       // AnyType of the struct field
+U.case                        // AnyType of the tagged-union case
+E.variant                     // the enum value named variant
 
 // LUTs: key => value cases; #match's case list
 {0 => "zero", 1 => "one"}    // match (keys are constant values)
@@ -508,12 +514,12 @@ Built-in / prelude:
 | `Unit` | Empty product. |
 | `Empty` | Empty sum. |
 | `(#Product T1 T2 ...)` | Product (tuple) type. |
-| `(#Sum T1 ...)` | Sum type; values are `{index: value}`. |
+| `(#Sum T1 ...)` | Sum type; values are `index: payload` colon pairs or bodies containing one. |
 | `(#Array T n)` | Fixed-length array. |
 | `(#List T)` | List (immutable, ref-backed). |
 | `(#Struct {.f = T ...})` | Named-field struct. Values are bodies of `.f = v`. |
 | `(#TaggedUnion {.c = T ...})` | Named union; a value exports exactly one case. |
-| `(#Enum nbits {a, b: 3, ...})` | Enum; value is a bare variant symbol. |
+| `(#Enum nbits {a, b: 3, ...})` | Enum; a variant value is accessed as `E.name` on the enum type. |
 | `(#Distinct T)` | Newtype over a representation. |
 | `(#Port Req Resp)` | Capability port (used with `#interact`). |
 | `(#Proc In Out)`, `(#Closure In Out Ctx)`, `(#Lazy T)`, `(#Ref T)` | Procedures, closures, delayed values, references. |
@@ -546,7 +552,7 @@ All intrinsics start with `#`. Common ones:
 | `(#import "path")` | Import a package; assign it to a symbol. `want:`/`core:` select a standard library; no prefix means the importing file's own source. |
 | `(#macro (params) body)` | Compile-time macro. |
 | `(#test "desc" proc)` | Register a test; the runner runs every `test/…`. |
-| `(#match input {v => expr, ...})` | Compare `input` against each case's value with `#eq`; first match wins. All arms share a type. The removed `{v: expr}` table form is a compile error. |
+| `(#match input {v => expr, ...})` | Compare `input` against each case's value with `#eq`; first match wins. All arms share a type. A colon-pair case list (`{v: expr}`) is a compile error. |
 | `(#which value)` | Case index (B32) of a sum / tagged union. |
 | `(#apply proc arg)` | Apply a proc. |
 | `(#eval lazy)` | Force a lazy. |
@@ -606,8 +612,10 @@ Run them with `want sp test <path>` or `want sp test ./...`.
   `stdlib/zig/dist.sp`, `stdlib/go/dist.sp`, and
   `stdlib/linux/dist/debian/debian.sp` by editing `version`, `hash`, `topDir`,
   and the tarball/image names together.
-- **Struct values are bodies of exports**, not tables: `{.jobs = ... .input = ...}`.
+- **Struct values are bodies of exports**, not colon pairs: `{.jobs = ... .input = ...}`.
   Tagged-union values export exactly one case: `{.just = v}`.
+- **Enum values come from the enum type**: `E.variant` (imported: `pkg.E.variant`).
+  A bare variant name is an undefined symbol.
 - **Lists vs arrays.** Arrays are fixed-size and same-typed (`[1,2,3]`); lists
   are `(#list [...])` or `((#List T) [...])`. `#concat` concatenates lists of
   the same element type.
