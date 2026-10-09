@@ -1033,6 +1033,19 @@ fn vtableNetLookup(userdata: ?*anyopaque, host_name: std.Io.net.HostName, queue:
     return error.UnknownHostName;
 }
 
+fn vtableInheritParentDir(userdata: ?*anyopaque, handle: std.Io.Dir.Handle) std.Io.InheritParentHandleError!std.Io.Dir {
+    _ = userdata;
+    _ = handle;
+    return error.UnsupportedOperation;
+}
+
+fn vtableInheritParentFile(userdata: ?*anyopaque, handle: std.Io.File.Handle, flags: std.Io.File.Flags) std.Io.InheritParentHandleError!std.Io.File {
+    _ = userdata;
+    _ = handle;
+    _ = flags;
+    return error.UnsupportedOperation;
+}
+
 const io_vtable: std.Io.VTable = .{
     .crashHandler = vtableCrashHandler,
 
@@ -1125,9 +1138,9 @@ const io_vtable: std.Io.VTable = .{
     .processSetCurrentDir = vtableProcessSetCurrentDir,
     .processSetCurrentPath = vtableProcessSetCurrentPath,
     .processReplace = vtableProcessReplace,
-    .processReplacePath = vtableProcessReplacePath,
+    .inheritParentDir = vtableInheritParentDir,
+    .inheritParentFile = vtableInheritParentFile,
     .processSpawn = vtableProcessSpawn,
-    .processSpawnPath = vtableProcessSpawnPath,
     .childWait = vtableChildWait,
     .childKill = vtableChildKill,
 

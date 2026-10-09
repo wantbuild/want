@@ -1,24 +1,15 @@
 b = (#import "build")
 
+/// LATEST is the latest version of zig
+.LATEST = v0_17_0
+
+/// STABLE is the latest stable version of zig
+.STABLE = v0_17_0
+
 /// Version is a tagged version of zig and it's checksum
 .Version = (#Struct {
     .tag  = String
     .hash = B256
-})
-
-/// LATEST is the latest version of zig
-.LATEST = (Version {
-    .tag  = "0.17.0-dev.2307+392b17125"
-    .hash = @a0e55986b6db42f6f81b70bc2c0e3bd88e6d804ffaa4ecc496e661ed05e6908d
-})
-
-/// STABLE is the latest stable version of zig
-.STABLE = v0_16_0
-
-/// v0_16_0 pins the 0.16.0 release. TODO: find the real hash.
-.v0_16_0 = (Version {
-    .tag  = "0.16.0"
-    .hash = @a0e55986b6db42f6f81b70bc2c0e3bd88e6d804ffaa4ecc496e661ed05e6908d
 })
 
 /// Platform is an instruction set architecture and operating system pair
@@ -81,7 +72,7 @@ mkurls = \(filename: String) (#List String) {
 /// dist downloads the Zig distribution pinned by `ctx` (ctx.platform and
 /// ctx.version) through the download executor, expands it into a wantfs tree,
 /// then re-roots it so its top-level directory (e.g.
-/// "zig-x86_64-linux-0.17.0-dev.2307+392b17125") becomes the container root.
+/// "zig-x86_64-linux-0.17.0") becomes the container root.
 /// The archive is xz-compressed, so `download.tree` is told to decompress it
 /// before unpacking the tar. Each mirror is tried in order until the
 /// tarball's sha256 matches the pinned hash. The zig toolchain is fully

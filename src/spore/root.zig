@@ -23,6 +23,7 @@ pub const Session = session.Session;
 pub const Source = session.Source;
 pub const WantFSSource = session.WantFSSource;
 pub const JSONSource = session.JSONSource;
+pub const DirSource = session.DirSource;
 pub const Compilation = session.Session.Compilation;
 /// moduleAsStruct assembles a config-shaped struct from a compiled module's
 /// exported fields; moduleMain evaluates its main entry. Session.buildScript

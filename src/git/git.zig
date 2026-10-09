@@ -193,3 +193,22 @@ pub const WorkTree = @import("worktree.zig");
 test {
     _ = @import("repo.zig");
 }
+
+/// runCmd runs `args` with `dir` as the working directory and fails the test
+/// if the process exits non-zero.
+pub fn runCmd(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, args: []const []const u8) !void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try std.Io.Dir.realPath(dir, io, &path_buf);
+    const res = try std.process.run(alloc, io, .{
+        .argv = args,
+        .cwd = .{ .path = path_buf[0..path_len] },
+    });
+    defer {
+        alloc.free(res.stdout);
+        alloc.free(res.stderr);
+    }
+    if (res.term != .exited or res.term.exited != 0) {
+        std.debug.print("git command failed:\n{s}\n", .{res.stderr});
+        return error.GitCommandFailed;
+    }
+}

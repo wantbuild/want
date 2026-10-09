@@ -73,6 +73,41 @@ test "JSONSource selects a package directory's immediate children" {
     try std.testing.expectEqualStrings("a.sp", files[0].name);
 }
 
+test "DirSource resolves packages from a host directory" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.sp", .data = ".Symbol1 = \"a\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.sp", .data = ".Symbol2 = \"b\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "ignored\n" });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/c.sp", .data = ".Symbol3 = \"c\"\n" });
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var ds = spore.DirSource.init(tmp.dir, null);
+    var session = try spore.Session.init(allocator, &.{ds.source()}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    // The root package is the directory's immediate .sp files; non-spore
+    // entries are invisible.
+    const root = try buildExpectClean(&session, "");
+    try std.testing.expectEqual(@as(usize, 2), root.ns.len);
+
+    // A subdirectory is a package of its own.
+    const sub = try buildExpectClean(&session, "sub");
+    try std.testing.expectEqual(@as(usize, 1), sub.ns.len);
+
+    // A path naming a single .sp file is a one-file package.
+    const one = try buildExpectClean(&session, "b.sp");
+    try std.testing.expectEqual(@as(usize, 1), one.ns.len);
+}
+
 test "session resolves imports and references alias definitions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
