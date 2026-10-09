@@ -793,6 +793,19 @@ const Lowerer = struct {
             // MAP_EXIT closes the scope its operand is in and drives the
             // whole loop: the scope's body is lowered once inside the loop.
             .MAP_EXIT => try self.lowerMapExit(abs, ix),
+            // PANIC(x: AnyValue) => Sum[]: ends the computation, carrying x
+            // as the fault value the host reports (see VM.fault). Spore
+            // erases every non-AnyValue payload at the panic site, so the
+            // operand is always an AnyValue cell.
+            .PANIC => {
+                const x_abs = rel(abs, ix.arg0);
+                switch (self.info.nodes[x_abs].type_) {
+                    .any_value => {},
+                    else => return error.PanicPayloadNotAnyValue,
+                }
+                try self.node(x_abs);
+                try self.emit(.{ .opcode = .panic, .data = 0 });
+            },
             else => return error.NotImplemented,
         }
     }

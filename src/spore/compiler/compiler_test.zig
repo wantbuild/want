@@ -3032,6 +3032,18 @@ test "panic compiles as a bottom-typed body under AnyValue" {
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
 
+test "panic with a concrete payload faults the application" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The payload is not an AnyValue, so the panic site erases it into one
+    // before the PANIC reaches the VM; the application then faults instead of
+    // failing to lower (the operand must lower as an AnyValue cell).
+    const proc_value = try r.compileSymbol(".f = \\() AnyValue {(#anyValue (#panic 42))}\n", "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    try std.testing.expectError(error.Faulted, r.applyWrapped(proc_value, args));
+}
+
 /// any_type_bytes is the tight byte length of an AnyType value.
 const any_type_bytes = (@bitSizeOf(myc.AnyType) + 7) / 8;
 

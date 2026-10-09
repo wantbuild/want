@@ -569,7 +569,7 @@ All intrinsics start with `#`. Common ones:
 | `(#cond gate x)` / `(#condNot gate x)` | Select `x` on a 1-bit gate. |
 | `(#unite a b)` / `(#xor a b)` | Bitwise union / xor. |
 | `(#interact port message)` | Send a message to a capability port (used by `build.spawn`/`await`). |
-| `(#panic av)` | Fault the machine with an `AnyValue`. |
+| `(#panic x)` | Fault the machine, carrying `x` (boxed as an `AnyValue`) as the job's error. |
 | `(#anyValue x)` / `(#unwrapAnyValue T av)` | Explicitly box/unbox a value. |
 | `(#anyType T)` / `(#unwrapAnyType)` | Box/unbox a type descriptor. |
 | `(#uncraft x)` | Drop a `Distinct`'s mark / deconstruct a list to `Product[Ref,B32]`. |

@@ -2719,15 +2719,22 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
-            // panic(x) faults the machine, wrapping the value of x in an
-            // AnyValue. Its static type is the empty Sum (bottom): it never
+            // panic(x) faults the machine, carrying x as the fault value the
+            // job reports. Its static type is the empty Sum (bottom): it never
             // produces a value. A body that is only a panic therefore cannot
             // satisfy a concrete declared out; under AnyValue it is erased
-            // into a real cell like any other concrete result.
+            // into a real cell like any other concrete result. An AnyValue
+            // payload passes through (a job's error already is one); every
+            // other payload is erased into an AnyValue cell, since that is
+            // what crosses the job boundary.
             .panic => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 const x = try compileAST(io, wo, gen, scope, diags, kids[1], null);
-                const result: Code = .{ .node = try gen.pb.panicOp(x.node), .ty = .{ .sum = &.{} } };
+                const payload = switch (x.ty orelse return error.CannotInfer) {
+                    .any_value => x.node,
+                    else => try anyValueCell(io, wo, gen, x),
+                };
+                const result: Code = .{ .node = try gen.pb.panicOp(payload), .ty = .{ .sum = &.{} } };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // post(x) => Ref[T]

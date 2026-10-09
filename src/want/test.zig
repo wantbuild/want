@@ -2719,3 +2719,69 @@ test "publish checks and attaches secret grants" {
     try std.testing.expectEqual(@as(usize, 1), task.secrets.len);
     try std.testing.expectEqual(port.token, task.secrets[0].token);
 }
+
+// sinkMismatchSnippet is a unit wantfile whose sink runs download.checked
+// against a callback producing an empty dir: the checksum cannot match, so
+// the op job fails with a Failure payload (not a Zig error). A sink must
+// report that Failure rather than the VM's panic mechanism.
+const sinkMismatchSnippet =
+    \\build = (#import "want:build")
+    \\.input = []
+    \\.do = \(ctx: build.Ctx) build.FS { (build.emptyDir ctx.jobs) }
+    \\cb = \(dc: build.DownloadCtx, _: AnyValue) build.FS { (build.emptyDir dc.jobs) }
+    \\.sink = \(ctx: build.SinkCtx) Unit {
+    \\  (build.downloadChecked ctx.jobs (build.CheckedTask {
+    \\    .fs = cb
+    \\    .input = (#anyValue 0)
+    \\    .hash = (B256 @0000000000000000000000000000000000000000000000000000000000000000)
+    \\  }))
+    \\}
+    \\
+;
+
+test "a failing sink reports its child's failure, not the panic mechanism" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
+    defer system.deinit();
+
+    var fixtures = stores.Mem.init(alloc);
+    defer fixtures.deinit();
+    const fw = fixtures.rw();
+
+    // The sink's child job fails with a HashMismatch Failure; the sink job's
+    // own error must carry that Failure. Before the VM had a fault state, the
+    // panic that hands the child's error up lowered to NotImplemented and
+    // hid the real failure.
+    const want_file = try file(io, fw.wo(), "WANT", 0o100644, ".deps = [{\"want\", \\(_: Ctx) FS LATEST}]\n");
+    const sink_file = try file(io, fw.wo(), "sink.txt.want", 0o100644, sinkMismatchSnippet);
+    const srcfs = try segment(io, alloc, fw.wo(), &.{
+        want_file[0], want_file[1],
+        sink_file[0], sink_file[1],
+    });
+
+    const rw = system.fsstore.rw();
+    try exec.task_marshaller.sync(wantfs.Segment, io, aalloc, fw.ro(), rw.wo(), srcfs);
+
+    const md = try myccanon.makeNS(io, rw.wo(), &.{});
+    const spawned = try exec.want_exec.spawnBuild(io, &system, rw.ro(), rw.wo(), srcfs, &.{}, true, &.{}, md);
+    const res = try spawned[1].await();
+    try std.testing.expect(res == .err);
+
+    const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+    const sink_job = try findJobByOp(io, aalloc, spawned[1], "want.sink");
+    const sink_res = try sink_job.await();
+    const sink_err = switch (sink_res) {
+        .ok => return error.UnexpectedSuccess,
+        .err => |v| v,
+    };
+    const sink_fail = try exec.task_marshaller.unwrapAnyValue(PlainFailure, io, aalloc, rw.ro(), sink_err);
+    try std.testing.expect(!std.mem.eql(u8, sink_fail.code, "NotImplemented"));
+    try std.testing.expectEqualStrings("HashMismatch", sink_fail.code);
+}

@@ -709,6 +709,10 @@ pub fn build(b: *std.Build) void {
         &.{"build/execs.want"},
         &.{"build/test.want"},
         &.{"build/zig-pkg"},
+        // A failing sink's error propagation: quick, but it spawns a whole
+        // build, so it gets its own artifact rather than queueing behind the
+        // Build table.
+        &.{"failing sink"},
     };
     wantTestFilterGuard(b, "src/want/test.zig", &want_test_filters);
     const want_test_runs = blk: {

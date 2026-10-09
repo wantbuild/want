@@ -328,3 +328,45 @@ test "reset while a frame is suspended drops its handle" {
     try std.testing.expectEqual(vmmod.Status.RESET, machine.status);
     try std.testing.expectEqual(@as(usize, 0), machine.frames.items.len);
 }
+
+/// panicProc builds a Proc[AnyValue, Sum[]] whose body panics with its own
+/// input. The declared out is the panic's bottom type, matching the body.
+fn panicProc(wo: myc.WO) !myc.Proc(myc.AnyValue, myc.Sum(&.{})) {
+    var b = myc.Builder.init(std.testing.allocator);
+    defer b.deinit();
+    _ = try b.panicOp(try b.input());
+    return b.flushProc(myc.AnyValue, myc.Sum(&.{}), std.testing.io, wo);
+}
+
+test "panic faults the VM with its payload" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(
+        std.testing.io,
+        alloc,
+        mem.rw(),
+    );
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try panicProc(mem.wo());
+
+    // The payload is the input AnyValue itself: the fault carries it whole.
+    const payload = try myc.AnyValue.init(u32, std.testing.io, mem.wo(), 42);
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.AnyValue, myc.Sum(&.{}), entry, payload);
+    try machine.run(std.testing.io, .{ .steps = 1000 });
+
+    // A panic stops the VM without producing an output; the host reads the
+    // payload from `fault` instead.
+    try std.testing.expectEqual(vmmod.Status.FAULT, machine.status);
+    const fault = machine.fault orelse return error.NoFault;
+    try std.testing.expectEqual(payload._type.type2, fault._type.type2);
+    try std.testing.expectEqual(
+        @as(u32, 42),
+        try myc.load(u32, std.testing.io, mem.ro(), .{ .cid = fault.ref.cid }),
+    );
+}

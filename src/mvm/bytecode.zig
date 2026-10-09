@@ -181,6 +181,10 @@ pub const OpCode = enum(u8) {
     /// pops the scope body's result, accumulates it, and jumps back to the
     /// loop head by `back` (a negative delta).
     map_collect,
+    /// (payload: AnyValue) => (faults)
+    /// ends the computation, moving the payload to VM.fault and setting the
+    /// status to FAULT. Nothing is pushed.
+    panic,
 };
 
 /// IX is the instruction format: a u64 payload plus the opcode, packed into
@@ -330,6 +334,15 @@ pub const IX = packed struct(u72) {
             .map_next => return try doMapNext(vm, delta(ix)),
             .map_current => try doMapCurrent(vm, @bitCast(ix.data)),
             .map_collect => return try doMapCollect(vm, @bitCast(ix.data)),
+            .panic => {
+                // The payload is an AnyValue cell; copy it out before
+                // dropping the popped reference. The pool entry may be freed,
+                // but the copied cell only references store blobs.
+                const raw = try vm.pop();
+                vm.fault = vm.values.anyvalues.get(raw);
+                vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = raw }, -1);
+                vm.status = .FAULT;
+            },
             .ask => {
                 const a: Ask = @bitCast(ix.data);
                 if (vm.stack.items.len < 2) return error.StackUnderflow;

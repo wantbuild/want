@@ -7,7 +7,7 @@ const Pool = @import("Pool.zig");
 const bc = @import("bytecode.zig");
 
 /// Status is the most significant state of the VM
-pub const Status = enum(u2) {
+pub const Status = enum(u3) {
     /// The VM has been reset
     RESET = 0,
     /// The VM is performing computation
@@ -17,6 +17,9 @@ pub const Status = enum(u2) {
     /// The VM has halted, unless action is taken it will
     /// not advance its state when run.
     HALT = 3,
+    /// A PANIC stopped the computation. `fault` holds the panic's payload,
+    /// which the host reports as the job's error.
+    FAULT = 4,
 };
 
 pub const Cost = struct {
@@ -98,7 +101,12 @@ pub const VM = struct {
     store: stores.RW,
     alloc: std.mem.Allocator,
 
+    /// status is the most significant state
     status: Status = .RESET,
+    /// fault carries a PANIC's payload while status is FAULT. The AnyValue
+    /// references store blobs, not VM pool entries, so it stays readable
+    /// after the VM is deinitialized.
+    fault: ?myc.AnyValue = null,
     /// meter records the cummulative cost of this VM since the last
     /// call to reset
     meter: Cost = .{},
@@ -205,6 +213,7 @@ pub const VM = struct {
         vm.stack.clearRetainingCapacity();
         vm.values.clear(vm.alloc);
         vm.status = .RESET;
+        vm.fault = null;
         vm.meter = .{};
     }
 
@@ -231,9 +240,10 @@ pub const VM = struct {
 
     /// dropContinuations releases every live continuation's compiled handle.
     /// A HALTed VM already dropped them while unwinding, and a RESET VM has
-    /// none, so only the RUNNING and IO states have anything to release.
+    /// none, so only the RUNNING, IO, and FAULT states have anything to
+    /// release.
     fn dropContinuations(vm: *VM) void {
-        if (vm.status == .RUNNING or vm.status == .IO) {
+        if (vm.status == .RUNNING or vm.status == .IO or vm.status == .FAULT) {
             if (vm.next.handle) |h| vm.values.incrRC(Pool.Index(.COMPILED_PROC){ .data = h }, -1);
             vm.next.handle = null;
         }
@@ -288,7 +298,14 @@ pub const VM = struct {
 
     /// output reads the output of the last returned call.
     pub fn output(vm: *VM, comptime Out: type) !Out {
-        return vm.popT(Out);
+        switch (vm.status) {
+            .RESET => return error.NoOutput,
+            .IO => return error.NoOutput,
+            .RUNNING => return error.NoOutput,
+
+            .FAULT => return error.Faulted,
+            .HALT => return vm.popT(Out),
+        }
     }
 
     /// outputAny reads the output of the last returned call as an AnyValue
@@ -325,7 +342,10 @@ pub const VM = struct {
 
         while (vm.status == .RUNNING and vm.meter.steps < budget.steps) {
             try vm.next.stf(vm, vm.next.userdata);
-            if (vm.status == .IO) return;
+            // IO leaves the continuation in place for serveIOTyped to resume;
+            // FAULT abandons it (deinit releases its handle) carrying the
+            // panic's payload in `fault`.
+            if (vm.status != .RUNNING) return;
             // The continuation finished. Release its compiled reference and
             // resume its caller if there is one; otherwise the whole
             // computation is complete.

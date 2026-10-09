@@ -401,8 +401,11 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
         if (vm.status != .IO) break;
         try serveIO(&vm, jc);
     }
-    // PANIC has no VM fault state yet; once the lowering lands, the faulting
-    // value should be returned as the job's .err here.
+    // A PANIC stops the VM with its payload as the fault value; that payload
+    // becomes the job's error (a failing sink hands its child's Failure up
+    // instead of surfacing the panic mechanism itself).
+    if (vm.status == .FAULT) return .{ .err = vm.fault orelse return error.PanicWithoutPayload };
+
     var result = try vm.output(myc.AnyValue);
 
     // flatten (set by the caller for a Proc with an AnyValue output): an
