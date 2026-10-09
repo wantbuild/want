@@ -1,16 +1,16 @@
 //! cloudflare.zig is a client for Cloudflare's Pages Direct Upload API and
 //! the `upload.cloudflare_pages_deploy` operator that uses it.
 //!
-//! The operator deploys a wantfs asset tree to a Pages project as a *preview*
-//! deployment: it fetches the project's production branch, refuses to deploy
-//! on it, uploads the assets the account does not already hold (keyed by the
-//! hash Pages computes), and creates the deployment from a manifest. Making
-//! the deployment live is the user's step in the Cloudflare dashboard.
+//! The operator deploys a wantfs asset tree to a Pages project through the
+//! Direct Upload API: it uploads the assets the account does not already hold
+//! (keyed by the hash Pages computes) and creates the deployment from a
+//! manifest. An empty branch deploys to the project's production branch (a
+//! production deployment); any other branch creates a preview.
 //!
 //! `Client` owns every API call; `execPagesDeploy` is the executor entry
-//! point that walks the asset tree, resolves the credential port, and drives
+//! point that walks the asset tree, resolves the credentials port, and drives
 //! the client. Secrets stay out of the store: only the port token travels in
-//! the task.
+//! the task, and the account id and API token never leave this op.
 const std = @import("std");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
@@ -27,8 +27,13 @@ pub const op_names = [_][]const u8{OP_PAGES_DEPLOY};
 /// default_api_base is the public Cloudflare API v4 base URL.
 pub const default_api_base = "https://api.cloudflare.com/client/v4";
 
-/// token_key is the secrets-map key holding an API token.
+/// token_key is the secrets-map key holding an API token with Pages write
+/// access.
 pub const token_key = "CLOUDFLARE_API_TOKEN";
+
+/// account_key is the secrets-map key holding the ID of the account that owns
+/// the Pages project.
+pub const account_key = "CLOUDFLARE_ACCOUNT_ID";
 
 /// max_file_size is Pages' per-file limit (25 MiB).
 const max_file_size = 25 * 1024 * 1024;
@@ -42,38 +47,34 @@ const max_bucket_files = 2_000;
 const max_commit_message_bytes = 384;
 
 /// PagesDeployTask is the input to the upload.cloudflare_pages_deploy
-/// operator: the project to deploy to, the preview branch to deploy as, and
-/// the asset tree to upload. `account` and `branch` are required (an empty
-/// branch could otherwise deploy to production); `secrets` is the credential
-/// port supplied with --secret/--secrets.
+/// operator: the project to deploy to, the branch to deploy as, and the asset
+/// tree to upload. `project` is required; `secrets` is the credentials port
+/// supplied with --secrets and must resolve to a map carrying account_key and
+/// token_key.
 pub const PagesDeployTask = struct {
-    account: []const u8,
     project: []const u8,
-    /// branch names the preview branch. It must not be the project's
-    /// production branch; the op refuses to create a production deployment.
+    /// branch names the deployment's branch. An empty branch deploys to the
+    /// project's production branch (a production deployment); a non-empty
+    /// branch selects that branch, a preview unless it is the project's
+    /// production branch.
     branch: []const u8,
     commit_message: []const u8 = "",
     /// assets is the tree to deploy: every file below it becomes an asset.
     assets: wantfs.Segment,
-    /// secrets resolves to a `.secret` (the raw API token) or a `.secrets`
-    /// map with a token_key entry.
+    /// secrets resolves to a `.secrets` map with account_key and token_key
+    /// entries.
     secrets: myc.Port(void, void),
 };
 
 /// PagesDeployment is the operator's result: the deployment Cloudflare
-/// created. environment is "preview" (a production deployment is refused).
+/// created. environment is "production" for a deployment on the project's
+/// production branch, "preview" otherwise.
 pub const PagesDeployment = struct {
     id: []const u8,
     url: []const u8,
     environment: []const u8,
     short_id: []const u8,
     project_name: []const u8,
-};
-
-/// Project is the subset of a Pages project the deployment needs.
-pub const Project = struct {
-    name: []const u8,
-    production_branch: []const u8,
 };
 
 /// Asset is one file to deploy: its path (relative to the asset tree root,
@@ -116,22 +117,9 @@ pub const Client = struct {
         return .{ .alloc = alloc, .io = io, .base = base, .token = token };
     }
 
-    /// project fetches the project's name and production branch. A missing
-    /// project is an API failure (its message names the project).
-    pub fn project(self: *Client, account: []const u8, name: []const u8) !Project {
-        const path = try std.fmt.allocPrint(self.alloc, "/accounts/{s}/pages/projects/{s}", .{ account, name });
-        defer self.alloc.free(path);
-        var parsed = try self.requestResult(.GET, path, self.token, null, null);
-        defer parsed.deinit();
-        const result = jsonField(parsed.value, "result") orelse return self.malformed("project");
-        return .{
-            .name = (try self.dupeString(result, "name")) orelse return self.malformed("project"),
-            .production_branch = (try self.dupeString(result, "production_branch")) orelse "",
-        };
-    }
-
     /// uploadToken fetches a short-lived JWT for the project's asset
-    /// operations.
+    /// operations. A missing project or a token without Pages access is an
+    /// API failure (its message names the reason).
     pub fn uploadToken(self: *Client, account: []const u8, name: []const u8) ![]const u8 {
         const path = try std.fmt.allocPrint(self.alloc, "/accounts/{s}/pages/projects/{s}/upload-token", .{ account, name });
         defer self.alloc.free(path);
@@ -232,8 +220,13 @@ pub const Client = struct {
         const w = &body.writer;
         try w.print("--{s}\r\nContent-Disposition: form-data; name=\"manifest\"\r\n\r\n", .{boundary});
         try w.writeAll(manifest);
-        try w.print("\r\n--{s}\r\nContent-Disposition: form-data; name=\"branch\"\r\n\r\n", .{boundary});
-        try w.writeAll(branch);
+        // An empty branch omits the part: Cloudflare then deploys to the
+        // project's production branch, which is how a production deployment is
+        // requested (wrangler does the same).
+        if (branch.len > 0) {
+            try w.print("\r\n--{s}\r\nContent-Disposition: form-data; name=\"branch\"\r\n\r\n", .{boundary});
+            try w.writeAll(branch);
+        }
         if (message.len > 0) {
             const text = message[0..@min(message.len, max_commit_message_bytes)];
             try w.print("\r\n--{s}\r\nContent-Disposition: form-data; name=\"commit_message\"\r\n\r\n", .{boundary});
@@ -349,7 +342,13 @@ pub const Client = struct {
         var sink = std.Io.Writer.Allocating.init(self.alloc);
         defer sink.deinit();
 
+        // Ask for identity encoding through the client's overridable header
+        // (an extra_headers entry would coexist with the client's default
+        // accept-encoding and the server could still compress): API failures
+        // embed the response body in `detail`, and a compressed body would be
+        // unreadable there.
         var req = try client.request(method, uri, .{
+            .headers = .{ .accept_encoding = .{ .override = "identity" } },
             .extra_headers = headers_buf[0..n],
             .redirect_behavior = .not_allowed,
         });
@@ -436,21 +435,19 @@ pub const Client = struct {
     }
 };
 
-/// execPagesDeploy is the upload.cloudflare_pages_deploy operator: it checks
-/// the target project and branch, hashes and uploads the asset tree, and
-/// creates a preview deployment. Success is never cached (the op has side
-/// effects).
+/// execPagesDeploy is the upload.cloudflare_pages_deploy operator: it resolves
+/// the credentials map, hashes and uploads the asset tree, and creates the
+/// deployment on the requested branch. Success is never cached (the op has
+/// side effects).
 pub fn execPagesDeploy(jc: *sys.Ctx, base: []const u8, task: PagesDeployTask) !sys.Result {
     var arena = std.heap.ArenaAllocator.init(jc.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    if (task.account.len == 0) return error.AccountMissing;
     if (task.project.len == 0) return error.ProjectMissing;
-    if (task.branch.len == 0) return error.BranchMissing;
 
-    const token = try resolveToken(jc, task.secrets);
-    var client = Client.init(alloc, jc.io, base, token);
+    const creds = try resolveCredentials(jc, task.secrets);
+    var client = Client.init(alloc, jc.io, base, creds.token);
 
     // Local checks first: the asset tree's shape is validated before any
     // network call, so a bad tree fails without touching Cloudflare.
@@ -461,15 +458,10 @@ pub fn execPagesDeploy(jc: *sys.Ctx, base: []const u8, task: PagesDeployTask) !s
     // deterministic (size descending, then path).
     std.mem.sort(Asset, assets, {}, assetLess);
 
-    const project = client.project(task.account, task.project) catch |err| return apiError(jc, &client, err);
-    if (project.production_branch.len > 0 and std.mem.eql(u8, project.production_branch, task.branch)) {
-        return error.ProductionBranch;
-    }
-
     const manifest = try client.manifestJson(assets);
     defer alloc.free(manifest);
 
-    const jwt = client.uploadToken(task.account, task.project) catch |err| return apiError(jc, &client, err);
+    const jwt = client.uploadToken(creds.account, task.project) catch |err| return apiError(jc, &client, err);
     const missing = client.checkMissing(jwt, assets) catch |err| return apiError(jc, &client, err);
     uploadMissing(jc, &client, alloc, task.assets, assets, missing, jwt) catch |err| return apiError(jc, &client, err);
 
@@ -478,8 +470,7 @@ pub fn execPagesDeploy(jc: *sys.Ctx, base: []const u8, task: PagesDeployTask) !s
         std.log.warn("cloudflare: upsert-hashes failed: {s}", .{if (err == error.CloudflareApi) client.detail orelse "" else @errorName(err)});
     };
 
-    const deployment = client.createDeployment(task.account, task.project, manifest, task.branch, task.commit_message) catch |err| return apiError(jc, &client, err);
-    if (!std.mem.eql(u8, deployment.environment, "preview")) return error.ProductionDeployment;
+    const deployment = client.createDeployment(creds.account, task.project, manifest, task.branch, task.commit_message) catch |err| return apiError(jc, &client, err);
 
     std.log.info("cloudflare: pages: deployed {s} to {s} ({s})", .{ task.project, deployment.url, deployment.environment });
     return .{ .ok = .{
@@ -488,13 +479,27 @@ pub fn execPagesDeploy(jc: *sys.Ctx, base: []const u8, task: PagesDeployTask) !s
     } };
 }
 
-// resolveToken resolves the credential port to an API token: a .secret port
-// is the token itself; a .secrets map is looked up by token_key.
-fn resolveToken(jc: *sys.Ctx, port: myc.Port(void, void)) ![]const u8 {
+/// Credentials is the pair of secrets-map values the Pages op runs with: the
+/// account that owns the project and the API token to act with.
+const Credentials = struct {
+    token: []const u8,
+    account: []const u8,
+};
+
+// resolveCredentials resolves the credentials port to an account id and API
+// token: the port must be a `.secrets` map (a --secrets spore module) carrying
+// both keys. A raw `.secret` port is bytes with nowhere to carry an account,
+// so it is rejected.
+fn resolveCredentials(jc: *sys.Ctx, port: myc.Port(void, void)) !Credentials {
     const cap = jc.system().get_port(port) orelse return error.UnknownSecretsPort;
     return switch (cap) {
-        .secret => |bytes| bytes,
-        .secrets => |map| map.get(token_key) orelse error.MissingCloudflareToken,
+        .secrets => |map| blk: {
+            const account = map.get(account_key) orelse return error.MissingCloudflareAccount;
+            const token = map.get(token_key) orelse return error.MissingCloudflareToken;
+            if (account.len == 0) return error.MissingCloudflareAccount;
+            if (token.len == 0) return error.MissingCloudflareToken;
+            break :blk .{ .token = token, .account = account };
+        },
         else => error.InvalidSecretsPort,
     };
 }

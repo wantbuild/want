@@ -8,8 +8,8 @@ const wantfs = @import("wantfs");
 const cloudflare = @import("cloudflare.zig");
 const mock_mod = @import("cloudflare_mock.zig");
 
-const project_ok = "{\"success\":true,\"result\":{\"name\":\"site\",\"production_branch\":\"main\"}}";
 const deployment_ok = "{\"success\":true,\"result\":{\"id\":\"dep-1\",\"url\":\"https://abc123.site.pages.dev\",\"environment\":\"preview\",\"short_id\":\"abc12345\",\"project_name\":\"site\"}}";
+const production_ok = "{\"success\":true,\"result\":{\"id\":\"dep-2\",\"url\":\"https://def456.site.pages.dev\",\"environment\":\"production\",\"short_id\":\"def45678\",\"project_name\":\"site\"}}";
 
 /// File is one file for segment().
 const File = struct { path: []const u8, data: []const u8 };
@@ -23,11 +23,12 @@ fn segment(io: std.Io, alloc: std.mem.Allocator, wo: stores.WO, files: []const F
     return w.flush(io);
 }
 
-/// tokenPort interns a `.secrets` map carrying `token` under the Pages token
-/// key.
-fn tokenPort(system: *sys.System, alloc: std.mem.Allocator, token: []const u8) !sys.System.MycPort {
+/// credsPort interns a `.secrets` map carrying `account` under the account
+/// key and `token` under the Pages token key.
+fn credsPort(system: *sys.System, alloc: std.mem.Allocator, account: []const u8, token: []const u8) !sys.System.MycPort {
     var map = std.StringHashMap([]const u8).init(alloc);
     defer map.deinit();
+    try map.put(cloudflare.account_key, account);
     try map.put(cloudflare.token_key, token);
     return system.add_port(.{ .secrets = map });
 }
@@ -82,7 +83,7 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var mock = try mock_mod.MockServer.init(alloc, io, "127.0.0.1", project_ok, deployment_ok);
+    var mock = try mock_mod.MockServer.init(alloc, io, "127.0.0.1", deployment_ok);
     defer mock.deinit();
     try mock.start();
 
@@ -100,11 +101,10 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
         .{ .path = "index.html", .data = "hello <b>world</b>" },
     };
     const assets = try segment(io, aalloc, rw.wo(), &files);
-    const port = try tokenPort(&system, aalloc, "test-token");
+    const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
 
     const job = try spawnDeploy(&system, .{
-        .account = "acct",
         .project = "site",
         .branch = "want-preview",
         .commit_message = "docs",
@@ -129,12 +129,12 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
     try std.testing.expectEqualStrings("site", dep.project_name);
 
     // Every API token call carries the account token; asset calls carry the
-    // short-lived upload JWT.
+    // short-lived upload JWT. The account comes from the secrets map, so
+    // every API path names "acct".
     const requests = mock.requests.items;
-    const project_req = mock_mod.Request.find(requests, .GET, "/pages/projects/site") orelse return error.MissingRequest;
-    try std.testing.expectEqualStrings("Bearer test-token", project_req.authorization);
     const token_req = mock_mod.Request.find(requests, .GET, "/upload-token") orelse return error.MissingRequest;
     try std.testing.expectEqualStrings("Bearer test-token", token_req.authorization);
+    try std.testing.expect(std.mem.indexOf(u8, token_req.target, "/accounts/acct/pages/projects/site/") != null);
     const missing_req = mock_mod.Request.find(requests, .POST, "/assets/check-missing") orelse return error.MissingRequest;
     try std.testing.expectEqualStrings("Bearer test-upload-jwt", missing_req.authorization);
 
@@ -157,6 +157,7 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
     // preview branch, and the commit message.
     const deploy_req = mock_mod.Request.find(requests, .POST, "/deployments") orelse return error.MissingRequest;
     try std.testing.expectEqualStrings("Bearer test-token", deploy_req.authorization);
+    try std.testing.expect(std.mem.indexOf(u8, deploy_req.target, "/accounts/acct/pages/projects/site/deployments") != null);
     try std.testing.expect(std.mem.indexOf(u8, deploy_req.body, "name=\"manifest\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, deploy_req.body, "name=\"branch\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, deploy_req.body, "want-preview") != null);
@@ -169,14 +170,14 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
     try std.testing.expect(std.mem.indexOf(u8, deploy_req.body, want_manifest) != null);
 }
 
-test "cloudflare pages deploy refuses the production branch" {
+test "cloudflare pages deploy with an empty branch deploys production" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var mock = try mock_mod.MockServer.init(alloc, io, "127.0.0.1", project_ok, deployment_ok);
+    var mock = try mock_mod.MockServer.init(alloc, io, "127.0.0.1", production_ok);
     defer mock.deinit();
     try mock.start();
 
@@ -188,25 +189,38 @@ test "cloudflare pages deploy refuses the production branch" {
 
     const rw = system.fsstore.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
-    const port = try tokenPort(&system, aalloc, "test-token");
+    const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
 
     const job = try spawnDeploy(&system, .{
-        .account = "acct",
         .project = "site",
-        .branch = "main", // the project's production branch
+        .branch = "", // the project's production branch
         .assets = assets,
         .secrets = port,
     });
     const res = try job.await();
     const val = switch (res) {
-        .ok => return error.UnexpectedSuccess,
-        .err => |e| e,
+        .ok => |v| v.value,
+        .err => |e| {
+            const fail = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, io, aalloc, rw.ro(), e);
+            std.debug.print("unexpected failure: {s}: {s}\n", .{ fail.code, fail.message });
+            return error.UnexpectedFailure;
+        },
     };
-    _ = try expectFailure(&system, aalloc, val, "ProductionBranch");
+
+    const dep = try system.unwrapAnyValue(cloudflare.PagesDeployment, io, aalloc, val);
+    try std.testing.expectEqualStrings("dep-2", dep.id);
+    try std.testing.expectEqualStrings("production", dep.environment);
+
+    // An empty branch sends no branch part: Cloudflare then deploys to the
+    // project's production branch, which is how a production deployment is
+    // requested.
+    const deploy_req = mock_mod.Request.find(mock.requests.items, .POST, "/deployments") orelse return error.MissingRequest;
+    try std.testing.expect(std.mem.indexOf(u8, deploy_req.body, "name=\"manifest\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, deploy_req.body, "name=\"branch\"") == null);
 }
 
-test "cloudflare pages deploy requires a token and rejects function files" {
+test "cloudflare pages deploy requires the account and token map" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -221,39 +235,89 @@ test "cloudflare pages deploy requires a token and rejects function files" {
     const rw = system.fsstore.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
 
-    // An empty secrets map has no token: the op fails before any request.
-    var empty = std.StringHashMap([]const u8).init(aalloc);
-    defer empty.deinit();
-    const no_token = try system.add_port(.{ .secrets = empty });
+    // A map with only the token has no account id.
+    var token_only = std.StringHashMap([]const u8).init(aalloc);
+    defer token_only.deinit();
+    try token_only.put(cloudflare.token_key, "test-token");
+    const no_account = try system.add_port(.{ .secrets = token_only });
+    defer system.drop_port(no_account);
+
+    const account_job = try spawnDeploy(&system, .{
+        .project = "site",
+        .branch = "want-preview",
+        .assets = assets,
+        .secrets = no_account,
+    });
+    const account_res = try account_job.await();
+    const account_val = switch (account_res) {
+        .ok => return error.UnexpectedSuccess,
+        .err => |e| e,
+    };
+    _ = try expectFailure(&system, aalloc, account_val, "MissingCloudflareAccount");
+
+    // A map with only the account has no token.
+    var account_only = std.StringHashMap([]const u8).init(aalloc);
+    defer account_only.deinit();
+    try account_only.put(cloudflare.account_key, "acct");
+    const no_token = try system.add_port(.{ .secrets = account_only });
     defer system.drop_port(no_token);
 
-    const job = try spawnDeploy(&system, .{
-        .account = "acct",
+    const token_job = try spawnDeploy(&system, .{
         .project = "site",
         .branch = "want-preview",
         .assets = assets,
         .secrets = no_token,
     });
-    const res = try job.await();
-    const val = switch (res) {
+    const token_res = try token_job.await();
+    const token_val = switch (token_res) {
         .ok => return error.UnexpectedSuccess,
         .err => |e| e,
     };
-    _ = try expectFailure(&system, aalloc, val, "MissingCloudflareToken");
+    _ = try expectFailure(&system, aalloc, token_val, "MissingCloudflareToken");
+
+    // A raw .secret port is bytes with nowhere to carry an account: the op
+    // requires the map.
+    const raw = try system.add_port(.{ .secret = "test-token" });
+    defer system.drop_port(raw);
+    const raw_job = try spawnDeploy(&system, .{
+        .project = "site",
+        .branch = "want-preview",
+        .assets = assets,
+        .secrets = raw,
+    });
+    const raw_res = try raw_job.await();
+    const raw_val = switch (raw_res) {
+        .ok => return error.UnexpectedSuccess,
+        .err => |e| e,
+    };
+    _ = try expectFailure(&system, aalloc, raw_val, "InvalidSecretsPort");
+}
+
+test "cloudflare pages deploy rejects function files" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    defer system.deinit();
 
     // Pages Functions files are out of scope for this static-only op.
+    const rw = system.fsstore.rw();
     const fn_assets = try segment(io, aalloc, rw.wo(), &.{
         .{ .path = "404.html", .data = "not found" },
         .{ .path = "_worker.js", .data = "export default {}" },
     });
-    const token = try tokenPort(&system, aalloc, "test-token");
-    defer system.drop_port(token);
+    const port = try credsPort(&system, aalloc, "acct", "test-token");
+    defer system.drop_port(port);
     const fn_job = try spawnDeploy(&system, .{
-        .account = "acct",
         .project = "site",
         .branch = "want-preview",
         .assets = fn_assets,
-        .secrets = token,
+        .secrets = port,
     });
     const fn_res = try fn_job.await();
     const fn_val = switch (fn_res) {
@@ -270,8 +334,9 @@ test "cloudflare pages deploy surfaces API errors" {
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    const project_err = "{\"success\":false,\"errors\":[{\"code\":8000007,\"message\":\"project not found\"}],\"result\":null}";
-    var mock = try mock_mod.MockServer.init(alloc, io, "127.0.0.1", project_err, deployment_ok);
+    const token_err = "{\"success\":false,\"errors\":[{\"code\":8000007,\"message\":\"project not found\"}],\"result\":null}";
+    var mock = try mock_mod.MockServer.init(alloc, io, "127.0.0.1", deployment_ok);
+    mock.upload_token_json = token_err;
     defer mock.deinit();
     try mock.start();
 
@@ -283,11 +348,10 @@ test "cloudflare pages deploy surfaces API errors" {
 
     const rw = system.fsstore.rw();
     const assets = try segment(io, aalloc, rw.wo(), &.{.{ .path = "index.html", .data = "hi" }});
-    const port = try tokenPort(&system, aalloc, "test-token");
+    const port = try credsPort(&system, aalloc, "acct", "test-token");
     defer system.drop_port(port);
 
     const job = try spawnDeploy(&system, .{
-        .account = "acct",
         .project = "missing",
         .branch = "want-preview",
         .assets = assets,

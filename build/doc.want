@@ -1,6 +1,7 @@
-build  = (#import "want:build")
-mdbook = (#import "want:mdbook")
-paths  = (#import "want:build/paths")
+build      = (#import "want:build")
+cloudflare = (#import "want:cloudflare")
+mdbook     = (#import "want:mdbook")
+paths      = (#import "want:build/paths")
 
 // The doc site: every markdown file under doc/ is the book source, and the
 // unit target's output lands at build/doc/ (index.html and friends), which is
@@ -31,6 +32,14 @@ summary = (String "# Summary
     - [Standard Library](34_Standard_Library.md)
 ")
 
+// The Cloudflare Pages project serving doc.wantbuild.io and the branch to
+// deploy to. An empty branch deploys to the project's production branch, so
+// the built site goes live on doc.wantbuild.io; a non-empty branch would
+// create a preview instead. The account id and API token come from the
+// "cloudflare" secrets map the WANT grants to this file.
+pages_project = "doc-wantbuild"
+pages_branch  = ""
+
 .do = \(ctx: build.Ctx) build.FS {
     jc  = ctx.jobs
     src = (build.pick jc ctx.input "doc")
@@ -38,7 +47,16 @@ summary = (String "# Summary
     (mdbook.build jc src book_toml summary)
 }
 
+// The sink publishes the built site through the Pages Direct Upload API, so
+// every `want build --publish` deploys the current docs. The deploy call is
+// the body's final expression: an effecting call in a non-final position is a
+// binding that never gets forced, so it would not run.
 .sink = \(ctx: build.SinkCtx) Unit {
-    // TODO: deploy to cloudflare
-    {}
+    cf = (cloudflare.new ctx.jobs (#listslot ctx.secrets 0))
+
+    (cloudflare.deployPreview cf (cloudflare.DeployOpts {
+        .project        = pages_project
+        .branch         = pages_branch
+        .commit_message = "want build --publish"
+    }) ctx.input)
 }

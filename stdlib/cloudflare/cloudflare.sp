@@ -18,7 +18,8 @@ b = (#import "build")
 
 /// new binds the file's granted secrets port and job port into a Ctx.
 /// `secrets` is the capability granted to the file by the WANT's .secrets: a
-/// --secret port whose bytes are the credential, or a --secrets map.
+/// --secrets map carrying the credentials. A --secret port holds raw bytes
+/// with nowhere to carry an account id, so Pages operations reject it.
 .new = \(jc: b.JobCtx, secrets: (#Port Unit Unit)) Ctx {
     {.jobs = jc .secrets = secrets}
 }
@@ -28,10 +29,19 @@ b = (#import "build")
 /// executor at a mock.
 .apiBase = "https://api.cloudflare.com/client/v4"
 
+/// accountKey is the secrets-map key holding the ID of the account that owns
+/// the Pages project. A --secrets map supplies it as an export:
+///
+///   .CLOUDFLARE_ACCOUNT_ID = "..."
+///
+/// The Pages deploy op reads it from the credentials port; it never appears in
+/// a task or a build context.
+.accountKey = "CLOUDFLARE_ACCOUNT_ID"
+
 /// tokenKey is the secrets-map key holding a Cloudflare API token with Pages
 /// write access. A --secrets map supplies it as an export:
 ///
 ///   .CLOUDFLARE_API_TOKEN = "..."
 ///
-/// A --secret port, whose bytes are the token itself, needs no key.
+/// The Pages deploy op reads it from the credentials port alongside accountKey.
 .tokenKey = "CLOUDFLARE_API_TOKEN"

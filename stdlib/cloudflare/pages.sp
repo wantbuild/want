@@ -2,26 +2,27 @@ b = (#import "build")
 
 /// pages.sp deploys a static site to a Cloudflare Pages project through the
 /// Pages Direct Upload API. It is part of the cloudflare package: `Ctx` and
-/// `new` live in cloudflare.sp. A deploy from here is always a *preview*
-/// deployment: the op refuses the project's production branch, so making a
-/// deployment live stays an explicit step in the Cloudflare dashboard.
+/// `new` live in cloudflare.sp. The deployment's account id and API token come
+/// from the credentials map behind the context's secrets port
+/// (cloudflare.accountKey and cloudflare.tokenKey); they never appear in a
+/// task. An empty branch deploys to the project's production branch, so the
+/// site goes live on the project's custom domains; any other branch creates a
+/// preview deployment.
 
 /// DeployOpts groups the Pages deployment information: the existing project
-/// to deploy to, its account, the preview branch, and a commit message ("" for
-/// none).
+/// to deploy to, the branch to deploy as ("" for the project's production
+/// branch), and a commit message ("" for none).
 .DeployOpts = (#Struct {
-    .account        = String
     .project        = String
     .branch         = String
     .commit_message = String
 })
 
-/// DeployTask is the upload.cloudflare_pages_deploy op's input: the account
-/// and project, the preview branch, the commit message, the asset tree, and
-/// the credential port. The field order mirrors the host's
-/// cloudflare.PagesDeployTask, which unwraps it.
+/// DeployTask is the upload.cloudflare_pages_deploy op's input: the project,
+/// the branch, the commit message, the asset tree, and the credential port.
+/// The field order mirrors the host's cloudflare.PagesDeployTask, which
+/// unwraps it.
 .DeployTask = (#Struct {
-    .account        = String
     .project        = String
     .branch         = String
     .commit_message = String
@@ -32,12 +33,13 @@ b = (#import "build")
 /// mkDeployTask builds an op task from the Cloudflare context and the
 /// deployment options.
 mkDeployTask = \(ctx: Ctx, opts: DeployOpts, assets: b.FS) DeployTask {
-    {.account = opts.account .project = opts.project .branch = opts.branch .commit_message = opts.commit_message .assets = assets .secrets = ctx.secrets}
+    {.project = opts.project .branch = opts.branch .commit_message = opts.commit_message .assets = assets .secrets = ctx.secrets}
 }
 
-/// Deployment is a created deployment. `environment` is always "preview", and
-/// `url` is the deployment-specific URL to review before promoting it in the
-/// Cloudflare dashboard.
+/// Deployment is a created deployment. `environment` is "production" when the
+/// branch was the project's production branch (or empty), "preview"
+/// otherwise; `url` is the deployment-specific URL to review before promoting
+/// a preview in the Cloudflare dashboard.
 .Deployment = (#Struct {
     .id           = String
     .url          = String
@@ -47,10 +49,9 @@ mkDeployTask = \(ctx: Ctx, opts: DeployOpts, assets: b.FS) DeployTask {
 })
 
 /// deployPreview uploads `assets` to the existing project in `opts` and
-/// creates a preview deployment on `opts.branch`. The branch is required and
-/// must not be the project's production branch. The deployment becomes
-/// visible at its own URL and as the branch alias, and is promoted to
-/// production from the dashboard.
+/// creates a deployment on `opts.branch`: empty deploys to the project's
+/// production branch, any other branch creates a preview. The deployment
+/// becomes visible at its own URL and, for a preview, as the branch alias.
 .deployPreview = \(ctx: Ctx, opts: DeployOpts, assets: b.FS) Deployment {
     task = (mkDeployTask ctx opts assets)
 

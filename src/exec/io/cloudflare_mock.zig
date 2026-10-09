@@ -1,6 +1,6 @@
 //! cloudflare_mock.zig is a test-only in-memory Cloudflare Pages API server
 //! for the cloudflare op tests. It serves the handful of endpoints the Pages
-//! deploy op uses: the project and upload-token GETs, the asset
+//! deploy op uses: the upload-token GET, the asset
 //! check-missing/upload/upsert-hashes POSTs, and deployment creation.
 //! check-missing echoes the request's hashes back as missing, so the upload
 //! path runs regardless of hash values. Every request (method, target,
@@ -40,9 +40,9 @@ pub const MockServer = struct {
     /// api_base is the API base URL, matching cloudflare.default_api_base's
     /// shape (base_host + "/client/v4").
     api_base: []const u8,
-    /// project_json is the response body of the project GET. A failure
-    /// envelope here makes the op's project fetch fail.
-    project_json: []const u8,
+    /// upload_token_json overrides the upload-token GET's response body. Set
+    /// it to a failure envelope to make the op's first API call fail.
+    upload_token_json: ?[]const u8 = null,
     /// deployment_json is the response body of the deployment POST.
     deployment_json: []const u8,
     /// jwt is the token the upload-token endpoint returns.
@@ -53,7 +53,7 @@ pub const MockServer = struct {
 
     /// init binds an ephemeral listener on `host`. The listener does not
     /// accept until start() is called.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, host: []const u8, project_json: []const u8, deployment_json: []const u8) !MockServer {
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, host: []const u8, deployment_json: []const u8) !MockServer {
         var addr = try net.IpAddress.parse(host, 0);
         const server = try addr.listen(io, .{ .reuse_address = true });
         errdefer server.socket.close(io);
@@ -70,7 +70,6 @@ pub const MockServer = struct {
             .server = server,
             .base_host = base_host,
             .api_base = api_base,
-            .project_json = project_json,
             .deployment_json = deployment_json,
             .requests = std.array_list.Managed(Request).init(allocator),
         };
@@ -182,12 +181,10 @@ pub const MockServer = struct {
     fn respond(self: *MockServer, request: *std.http.Server.Request, method: std.http.Method, target: []const u8, body: []const u8) !void {
         if (method == .GET) {
             if (std.mem.endsWith(u8, target, "/upload-token")) {
+                if (self.upload_token_json) |failure| return request.respond(failure, .{ .keep_alive = false });
                 const out = try std.fmt.allocPrint(self.allocator, "{{\"success\":true,\"result\":{{\"jwt\":\"{s}\"}}}}", .{self.jwt});
                 defer self.allocator.free(out);
                 return request.respond(out, .{ .keep_alive = false });
-            }
-            if (std.mem.indexOf(u8, target, "/pages/projects/") != null) {
-                return request.respond(self.project_json, .{ .keep_alive = false });
             }
             return request.respond("{\"success\":false,\"errors\":[{\"code\":1,\"message\":\"not found\"}],\"result\":null}", .{ .keep_alive = false });
         }
