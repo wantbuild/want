@@ -35,7 +35,7 @@ The build fails during planning if the derived output path already exists in
 the source tree, so a target can never silently overwrite a source file.
 
 ## Path rules
-Paths in `.input` are module-root relative, with two exceptions:
+Paths in `.input` are module-root-relative, with two exceptions:
 
 - A path beginning with `./` is relative to the directory of the unit file.
   In `a/build_my_output.want`, the input `./input.txt` names `a/input.txt`,
@@ -45,7 +45,7 @@ Paths in `.input` are module-root relative, with two exceptions:
 
 Inputs implicitly exclude the target's own output path.
 
-## Example: download a file
+## Example: download a rootfs
 `fetch.want` downloads a pinned Alpine minirootfs and returns it:
 
 ```spore

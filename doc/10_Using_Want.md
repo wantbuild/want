@@ -5,7 +5,7 @@ This section will get you up and running with Want.
 > Most of the time you should run `want build`.
 This command is suitable to use as a pre-merge check.
 It will build all the targets in the current module.
-It does not and can not perform publishing or other side effects.
+It does not and cannot perform publishing or other side effects.
 
 ## Creating a Want Module
 Want operates on Modules.  A Module is just a filesystem tree with a file named
@@ -26,7 +26,7 @@ See [Module Files](./31_Module_Files.md) for what the `WANT` file can contain,
 and how the sibling `.wantignore` file controls which paths are imported.
 
 ## Creating a Build Target
-Want calls the things that you, the user *want*, but don't yet have, and need to build, *Targets*.
+Want calls the things that you, the user, *want*, but don't yet have, and need to build, *Targets*.
 
 A target is declared by a file ending in `.want`.  Create a file named
 `hello.txt.want` at the root of your module, and fill it with the following:
@@ -65,7 +65,7 @@ the build *output*, while the regular `cat` reads from the regular filesystem,
 which is the build *input*.
 
 Want organizes build targets into an output filesystem.
-This filesystem only exists virtually, within Want, but it can be inspected using similar tools to UNIX (`ls` and `cat`).
+This filesystem only exists virtually, within Want, but it can be inspected using UNIX-like tools (`ls` and `cat`).
 
 `want ls <path>` will list the contents of a tree in the build output.  Compare this to the output of regular `ls`.
 

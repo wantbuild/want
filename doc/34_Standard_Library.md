@@ -1,22 +1,21 @@
 # Standard Library
 
-Want ships a standard library of Spore packages that a planning file can
-import.  An import names a package (a directory of `.sp` files) or a single
-file.  Standard-library packages are namespaced: the want standard library is
-`want:` and the spore standard library is `core:`.  An import with no colon
-resolves in the same source as the importing file — a module-relative path in
-your module, or a sibling package within a standard library:
+Want ships a standard library of Spore packages.
+Planning files can import these packages.
+An import names a package (a directory of `.sp` files) or a single
+file.
+Standard-library packages are namespaced: the want standard library is `want:` and the spore standard library is `core:`.
+An import with no colon resolves in the same source as the importing file — a module-relative path in your module, or a sibling package within a standard library:
 
 ```spore
+ns    = (#import "core:ns")
 build = (#import "want:build")
 linux = (#import "want:linux")
 paths = (#import "want:build/paths")
-ns    = (#import "core:ns")
 ```
 
-Callers are responsible for spawning and awaiting Jobs through their job port;
-the standard library functions take that port (`build.JobCtx`) as their first
-argument, by convention.  A tool package may set up a package-specific context
+Callers are responsible for spawning and awaiting Jobs through their job port; the standard library functions take that port (`build.JobCtx`) as their first argument, by convention.
+A tool package may set up a package-specific context
 instead and take it first: the `zig` and `go` commands take a `zig.Ctx` or
 `go.Ctx` (built with `new` from the job port, limits, platform, and version).
 
@@ -153,7 +152,7 @@ The pinned Go toolchain (`stdlib/go`).
   distribution to fetch; `jc` and `limits` are the job resources commands run
   under.  The module cache starts empty.
 - `withModcache ctx modcache -> Ctx`: rebind the module cache to the tree
-  `pkg` returned.
+  returned by `pkg`.
 - `withEnv ctx env -> Ctx`: rebind the command-wide environment.  Entries are
   prepended to the fixed environment and the first entry for a variable wins,
   so they override it (for example `GOFLAGS`, `GOPROXY`, `CGO_ENABLED`).
@@ -174,7 +173,7 @@ The pinned Go toolchain (`stdlib/go`).
 - `test ctx modfs -> CSpawnResult`: run `go test ./...`; its stdout and stderr
   are captured as `/stdout` and `/stderr` in the output tree.
 - `testBinaries ctx modfs -> CSpawnResult`: compile every package's test
-  binary into the output tree without running them.
+  binaries into the output tree without running them.
 - `checkExit code -> Unit`: fault the build unless `code` is zero.
 
 ## `go/dist`
@@ -194,8 +193,8 @@ own release artifacts (`stdlib/python`).
   hand it to every command.  `platform` selects both distributions; `uv` and
   `python` pin the versions to fetch (see below).  `jc` and `limits` are the
   job resources commands run under.  The project environment starts empty.
-- `withVenv ctx venv -> Ctx`: rebind the project environment to the tree `pkg`
-  returned; commands mount it at /venv and prefer its `bin/` on PATH.
+- `withVenv ctx venv -> Ctx`: rebind the project environment to the tree
+  returned by `pkg`; commands mount it at /venv and prefer its `bin/` on PATH.
 - `withEnv ctx env -> Ctx`: rebind the command-wide environment.  Entries are
   prepended to the fixed environment and the first entry for a variable wins,
   so they override it (for example `UV_NO_DEV`).
@@ -212,7 +211,7 @@ own release artifacts (`stdlib/python`).
 - `cmd ctx cwd argv -> CSpawnResult`: run any command over the tree `cwd` in
   the hermetic command container; `argv` is resolved on PATH through the venv,
   the pinned interpreter, and uv, and each element is passed verbatim.
-- `python ctx cwd args`, `uv ctx cwd args`, `sh ctx cwd script`: cmd with the
+- `python ctx cwd args`, `uv ctx cwd args`, `sh ctx cwd script`: `cmd` with the
   pinned interpreter, uv, or the Debian shell (for pipelines and redirects)
   as the program.
 - `checkExit code -> Unit`: fault the build unless `code` is zero.
@@ -234,7 +233,7 @@ The pinned Zig toolchain.
   and `limits` are the job resources commands run under.  The package
   directory starts empty.
 - `withPkgfs ctx pkgfs -> Ctx`: rebind the package directory to the tree
-  `pkg` returned; commands mount it at /src/zig-pkg.
+  returned by `pkg`; commands mount it at /src/zig-pkg.
 - `withEnv ctx env -> Ctx`: rebind the command-wide environment.  Entries are
   prepended to the fixed environment and the first entry for a variable wins,
   so they override it.
@@ -255,7 +254,7 @@ The pinned Zig toolchain.
   triple `target` and return its output tree.
 - `checkExit code -> Unit`: fault the build unless `code` is zero.
 - `run ctx args -> AnyValue`: run the compiler with stdio wired to the host.
-- `watch ctx stdin stdout stderr -> B8`.
+- `watch ctx stdin stdout stderr -> B8`: run `zig build --watch` on the build context's working directory, with stdio wired to the given ports; returns the container's exit code.
 
 ## `zig/dist`
 The Zig release pins and the mirror URLs used to fetch them (`stdlib/zig/dist.sp`,

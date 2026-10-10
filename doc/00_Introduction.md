@@ -1,13 +1,10 @@
 # Introduction
 
 ## What is Want?
-Want is a build system.
+Want is a build system (WBS).
 
-Build systems are programs that run other programs to compute outputs from inputs, often more efficiently than rerunning the whole computation for every change in the input.
-
-Want is sometimes called a "hermetic" build system, which means that the build computation is cut off from external resources.
-Want knows about all the bits going into every computation, and there is no way to sneak different or extra bits into a computation without Want knowing about it.
-This allows Want to cache every computation in the build, and avoid repeated work.
+Software projects use build systems to reliably and reproducibly derive artifacts from source code.
+WBS manages setting up and tearing down isolated environments to build artifacts like static sites, assets, and executables for release or testing.
 
 ## Why would I use Want?
 If you've ever tried to get up and running with a new software project, you will have dealt with the problem of downloading all the tools that the project uses.
@@ -16,7 +13,7 @@ Even for simple tasks like building the docs, or producing shippable executables
 
 If you or someone else put in the time to get something to work, it should also just work for you going forward.  You shouldn't have to replay previous steps like: picking the right version, learning command line arguments, order of operations, etc.
 
-With Want, every build target you add will be computed in exactly the same way on your laptop tomorrow, on your co-workers development machine, and in CI.  Want forces build steps to be fully and exactly specified, so they can be reproduced by anyone at anytime, in any environment.
+With Want, every build target you add will be computed in exactly the same way on your laptop tomorrow, on your co-worker's development machine, and in CI.  Want forces build steps to be fully and exactly specified, so they can be reproduced by anyone at anytime, in any environment.
 
 ## Why is it called Want?
 You write down what you want, and Want builds it.

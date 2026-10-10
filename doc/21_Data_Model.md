@@ -1,45 +1,22 @@
 # Data Model
 
-Want stores all data in two layers: the *Mycelium* data model, and the *Want
-Filesystem* (`wantfs`) built on top of it.
-
 ## Mycelium
-Mycelium is a set of formats for hash-linked data structures.  It supports:
+Want stores all data in the [Mycelium](./600_Mycelium.md) format.
+Mycelium is a serialization format like JSON or Protocol Buffers.
+In addition to the functionality of those two technologies, Mycelium allows functions to be sent over the wire and stored.
 
-- **Bits**: fixed-width sequences of bits (`Bit`, `B8`, `B16`, `B32`, `B64`, `B256` in Spore).
-- **Arrays**: a fixed-length run of a single element type.
-- **Products**: a fixed-length tuple of heterogeneous types, e.g. `(Product String String)`.
-- **Sums**: a tag plus one of several cases (`#TaggedUnion`).
-- **Lists**: a dynamically sized sequence of a single element type.
-- **Procs**: procedures that compute an output from an input.
-- **Lazys**: delayed computations that produce a value when forced.
+Mycelium uses cryptographic hashes as references.
+So all data-structures stored in Mycelium are cryptographic commitments to the full transitive closure of any node in the data structure.
 
-Mycelium is a binary format, not human readable.  Spore is the human-readable
-syntax used to write Mycelium values and types.
+Mycelium allows Want to cache anything in a meaningful representation.
+This covers Bits, Bytes, Strings, Programs, and Procedures, as well as Lists, Products, and Sums of all of those.
+Instead of converting those to another less accurate format like JSON, which also throws away any concept of reference, Mycelium allows a faithful representation.
 
-Values are **content-addressed**: every value can be reduced to a *CID* (a
-cryptographic content identifier).  Passing a CID around is equivalent to
-passing the value it names, and equal values always produce the same CID.
+## The Want Filesystem (WantFS)
+WBS stores all file data in the WantFS format.
+WantFS is built on top of Mycelium, and inherits the property of being content-addressed, and copy-on-write.
 
-**AnyValue** is a value that can represent any other Mycelium value along with
-its type.  AnyValues are how most data moves between executors and through the
-job system, and boxes are made and opened explicitly in Spore with `#anyValue`
-and `#unwrapAnyValue`.
+WantFS is used to represent file data whenever it has to be cached, or presented as the input to a build step.
+The output of want files is also stored in WantFS.
 
-## The Want Filesystem (`wantfs`)
-The Want Filesystem is a content-addressed filesystem: the thing that
-builds read from and write to.
-
-The first step in a build is to import the module from the local filesystem
-into wantfs.
-
-A file is a sequence of bytes plus a mode (the UNIX permission and type bits).
-Files support random access and are immutable: changing the bytes produces a
-different file.
-
-In the wire format a file is represented as an *info* entry (its mode) followed
-by one or more *extent* entries (its bytes).  Splitting long files into extents
-lets large files be referenced without copying their contents, and allows large files to be synced incrementally.  Symbolic links are stored as files too: the mode carries the symlink type bits and the contents are the link target.
-
-Throughout Want, filesystem data is passed around as CIDs.  The `FS` type used
-by the build standard library is a tree.
+The first step in a build is to import the module from the local filesystem into WantFS.

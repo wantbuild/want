@@ -2,7 +2,7 @@
 
 ## Tasks
 A *Task* is a well-defined unit of work.
-Well defined means that all the information that could be required to complete the Task is explicitly contained in the Task.
+Well-defined means that all the information that could be required to complete the Task is explicitly contained in the Task.
 
 A Task has 2 parts: an *operation name* and an *input* (an `AnyValue`):
 

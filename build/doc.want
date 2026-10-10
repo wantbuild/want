@@ -25,11 +25,15 @@ summary = (String "# Summary
 - [Concepts](20_Concepts.md)
     - [Data Model](21_Data_Model.md)
     - [Tasks & Jobs](22_Tasks_Jobs.md)
+    - [Executors](23_Executors.md)
 - [Build Configuration](30_Build_Configuration.md)
     - [Module Files](31_Module_Files.md)
     - [Unit Files](32_Unit_Files.md)
     - [Multi Files](33_Multi_Files.md)
     - [Standard Library](34_Standard_Library.md)
+- [Spore](50_Spore.md)
+    - [Core Library](51_Core_Library.md)
+- [Mycelium](600_Mycelium.md)
 ")
 
 // The Cloudflare Pages project serving doc.wantbuild.io and the branch to

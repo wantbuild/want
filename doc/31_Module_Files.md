@@ -1,11 +1,9 @@
 # Module Files
 
-Want operates on units called Modules.  A Module is a filesystem tree with a
-file named `WANT` at its root.
+Want operates on units called Modules.  A Module is a filesystem tree with a file named `WANT` at its root.
 
-The `WANT` file provides module level configuration and doubles as a sanity
-check that a directory is supposed to be built by Want.  It is a Spore body
-that evaluates to a module config:
+The `WANT` file provides module-level configuration and doubles as a sanity
+check that a directory is supposed to be built by Want.  It is a Spore body that evaluates to a module config:
 
 ```spore
 .deps = [
@@ -83,4 +81,4 @@ zig-cache/
 `.*` ignores every dotfile (including `.git`), which keeps the import fast; the
 other entries ignore build output directories.
 
-`.want` is always ignored, and files starting with .want cannot be imported.
+`.want` is always ignored, and files starting with `.want` cannot be imported.
