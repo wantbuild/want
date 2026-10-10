@@ -176,7 +176,11 @@ fn printTestResults(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores
             try w.print("{s}: ok\n", .{name});
         } else {
             failed += 1;
-            try w.print("{s}: FAILED\n", .{name});
+            // The failure payload: a #check names its source location, a
+            // #panic carries its value.
+            try w.print("{s}: FAILED: ", .{name});
+            try myc.print.AnyValue(w, io, alloc, ro, entry.outcome.field(1));
+            try w.writeAll("\n");
         }
     }
     try w.print("passed {d}, failed {d}\n", .{ passed, failed });
@@ -206,7 +210,9 @@ fn printTestAll(w: *std.Io.Writer, io: std.Io, bsys: *sys.System, ro: stores.RO,
                 try w.print("    {s}: ok\n", .{name});
             } else {
                 total_failed += 1;
-                try w.print("    {s}: FAILED\n", .{name});
+                try w.print("    {s}: FAILED: ", .{name});
+                try myc.print.AnyValue(w, io, alloc, ro, entry.outcome.field(1));
+                try w.writeAll("\n");
             }
         }
     }

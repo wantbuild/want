@@ -90,6 +90,9 @@ pub fn doEvalAny(
     }
 
     if (vm.status == .IO) return error.IONotSetup;
+    // outputAny would pop the abandoned (faulting) program's stack; report
+    // the fault itself, matching doApply/doEval.
+    if (vm.status == .FAULT) return error.Faulted;
     return vm.outputAny(io, lazy.out);
 }
 

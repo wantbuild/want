@@ -280,3 +280,21 @@ planning files): `Ctx`, `ctxPort`, and the `NetBackend` choices.
 ## `ns`
 Helpers for building namespaces (`NS`, `get`, `mkEntry`), used when a Spore
 entrypoint is handed its context as a namespace.
+
+## `bits`
+Bit-width aliases (`B8`…`B256`) and the bitwise primitives: `AND`, `OR`, and
+`XOR` on `Bit`, plus `b32AND` and `b32OR` on `B32`.
+
+## `strings`
+Byte-level string helpers mirroring a subset of Go's `strings` (a `String` is
+a `List` of bytes):
+
+- `len s -> B32`.
+- `hasPrefix s p -> Bit`, `hasSuffix s p -> Bit`, `contains s p -> Bit`.
+- `index s p -> (Maybe B32)`: the first index of `p` in `s`, or Nothing.
+- `count s p -> B32`: non-overlapping instances of `p`; an empty `p` counts
+  `len(s) + 1` insertion points.
+- `split s sep -> (#List String)`: an empty `sep` splits into single bytes.
+- `join parts sep -> String`, `repeat s count -> String`.
+- `trimPrefix s p -> String`, `trimSuffix s p -> String`, `trimSpace s ->
+  String` (ASCII whitespace).

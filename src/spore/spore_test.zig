@@ -235,6 +235,20 @@ test "session compiles the bits stdlib package" {
     _ = try buildExpectClean(&session, "core:bits");
 }
 
+test "session compiles the strings stdlib package" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    _ = try buildExpectClean(&session, "core:strings");
+}
+
 test "the bits stdlib source is canonically formatted" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

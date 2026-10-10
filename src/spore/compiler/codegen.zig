@@ -252,6 +252,35 @@ pub fn typesMatch(got: myc.DynType, want: myc.DynType) bool {
     }
 }
 
+/// isOneBit reports whether a statically-known type holds a single bit: the
+/// leaf Bit or a width-1 Array[Bit, 1] (a B1 unsigned integer). The two are
+/// bit-identical, and the analyzer accepts either as a COND gate.
+fn isOneBit(t: myc.DynType) bool {
+    return switch (t) {
+        .bit => true,
+        .array => |a| a.len == 1 and a.elem.type2.code == .BIT,
+        else => false,
+    };
+}
+
+/// sameStaticType reports whether two statically-known types are the same
+/// for comparison purposes: exact descriptor equality, with the Bit ↔
+/// Array[Bit, 1] equivalence. It is stricter than typesMatch (which treats
+/// any two Products or Distincts as equal), so `#eq` rejects operands whose
+/// runtime layouts are known to differ.
+fn sameStaticType(a: myc.DynType, b: myc.DynType) bool {
+    if (a.eql(b)) return true;
+    return isOneBit(a) and isOneBit(b);
+}
+
+/// pipeCompatible reports whether a pipeline's value of type `from` may feed
+/// the next step's declared input type `to`: the compiler's usual coarse
+/// compatibility, plus the Bit ↔ Array[Bit, 1] equivalence (the two hold the
+/// same bit, so a literal compiled into a Bit slot comes back as B1).
+fn pipeCompatible(from: myc.DynType, to: myc.DynType) bool {
+    return typesMatch(from, to) or (isOneBit(from) and isOneBit(to));
+}
+
 /// listCatType returns the common static type of two List-typed operands
 /// (their element types must match), or null when either operand is not a
 /// statically-known List. It drives the `concat` lowering: two Strings
@@ -538,7 +567,9 @@ pub fn boundParam(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const F
     // page allocator so per-test leak checking does not flag it.
     const ty = resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, tree, annot) catch return .{ .node = node, .bits = null, .ty = null };
     return switch (ty) {
-        .array, .list, .product, .sum, .distinct => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
+        // A Bit annotation carries the leaf Bit (its width is 1), so
+        // `#check`, `#eq` and call sites can see the parameter's type.
+        .bit, .array, .list, .product, .sum, .distinct => .{ .node = node, .bits = dynTypeBits(ty), .ty = ty },
         // Ports, Proc, Ref and Lazy have no static bit width, but the type is
         // known, so the binding checks against typed slots instead of being
         // rejected as untyped. A Proc binding in particular lets `#loop`/`#map`
@@ -939,7 +970,7 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
             try recordNodeErr(diags, gen, e, body);
             return error.CompileFailed;
         };
-        return finishBodyProgram(io, wo, gen, diags, code, false, ctx, diag_beg, diag_end);
+        return finishBodyProgram(io, wo, gen, diags, &.{}, code, false, ctx, diag_beg, diag_end);
     }
 
     // The body's elements are decoded to Node values up front: compiling a
@@ -959,13 +990,13 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
                         .product => |fs| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, fs, StructLayout)) |layout| {
                                 defer std.heap.page_allocator.free(layout.fields);
-                                return finishBodyProgram(io, wo, gen, diags, try compileStructLiteral(io, wo, gen, scope, diags, body, layout, null, top), false, ctx, diag_beg, diag_end);
+                                return finishBodyProgram(io, wo, gen, diags, &.{}, try compileStructLiteral(io, wo, gen, scope, diags, body, layout, null, top), false, ctx, diag_beg, diag_end);
                             }
                         },
                         .sum => |cases| {
                             if (try structLayoutFromMark(io, wo, gen, exp.distinct, cases, UnionLayout)) |layout| {
                                 defer std.heap.page_allocator.free(layout.fields);
-                                return finishBodyProgram(io, wo, gen, diags, try compileUnionLiteral(io, wo, gen, scope, diags, body, layout, null, top), false, ctx, diag_beg, diag_end);
+                                return finishBodyProgram(io, wo, gen, diags, &.{}, try compileUnionLiteral(io, wo, gen, scope, diags, body, layout, null, top), false, ctx, diag_beg, diag_end);
                             }
                         },
                         else => {},
@@ -980,6 +1011,11 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
     defer body_scope.deinit();
 
     var last: ?Code = null;
+    // The body's non-final loose expressions, in source order: sequencing
+    // them with the result keeps their effects (a mid-body `#check`, for
+    // example) from being dropped as dead code.
+    var stmts: std.ArrayList(Code) = .empty;
+    defer stmts.deinit(gen.alloc);
     var had_error = false;
     for (elems.items, 0..) |elem, i| {
         switch (elem) {
@@ -999,7 +1035,11 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
                 const expr_expected: ?myc.DynType = if (i == result_idx) expected else null;
                 const res = compileAST(io, wo, gen, &body_scope, diags, node, expr_expected);
                 if (res) |code| {
-                    if (i == result_idx) last = code;
+                    if (i == result_idx) {
+                        last = code;
+                    } else {
+                        try stmts.append(gen.alloc, code);
+                    }
                 } else |e| {
                     had_error = true;
                     try recordNodeErr(diags, gen, e, node);
@@ -1009,14 +1049,20 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
     }
     // A body's locals must each be read at least once.
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
-    return finishBodyProgram(io, wo, gen, diags, last, had_error, ctx, diag_beg, diag_end);
+    return finishBodyProgram(io, wo, gen, diags, stmts.items, last, had_error, ctx, diag_beg, diag_end);
 }
 
 /// finishBodyProgram re-emits `last` as the program's final node when
 /// needed, builds the constants product, walks the program through mvm's
 /// static analyzer, and flushes the program.
-fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, last: ?Code, had_error: bool, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
+fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, stmts: []const Code, last: ?Code, had_error: bool, ctx: myc.ProgCtx, diag_beg: u32, diag_end: u32) anyerror!myc.AnyProg {
     var out = last;
+    // A statement that nothing reads would be dead code (the VM lowers only
+    // the program's last node), so sequence the body's non-final statements
+    // before the result; see sequenceStatements.
+    if (out) |code| {
+        if (stmts.len > 0 and code.ty != null) out = try sequenceStatements(io, wo, gen, stmts, code);
+    }
     // A body compiled with erase_out returns an AnyValue: box its concrete
     // result before it becomes the program's final node.
     if (gen.erase_out) {
@@ -1409,17 +1455,23 @@ fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     defer body_scope.deinit();
 
     var code: Code = undefined;
+    var stmts: std.ArrayList(Code) = .empty;
+    defer stmts.deinit(gen.alloc);
     for (elems.items, 0..) |elem, i| {
         switch (elem) {
             .bind => |b| try compileBinding(io, wo, gen, &body_scope, diags, b, null),
             .loose => |node| {
                 if (ast_mod.isLayout(node)) continue;
                 const exp: ?myc.DynType = if (i == result_idx) expected else null;
-                code = try compileAST(io, wo, gen, &body_scope, diags, node, exp);
+                const res = try compileAST(io, wo, gen, &body_scope, diags, node, exp);
+                if (i == result_idx) code = res else try stmts.append(gen.alloc, res);
             },
         }
     }
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
+    // Sequence non-final statements with the result so their effects are not
+    // dropped as dead code (see sequenceStatements).
+    if (stmts.items.len > 0 and code.ty != null) return sequenceStatements(io, wo, gen, stmts.items, code);
     return code;
 }
 
@@ -1439,6 +1491,16 @@ pub fn compileNumber(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
                     return error.CannotInfer;
                 }
                 const n = try gen.imm(io, wo, @intCast(w), v);
+                // A `#Bit` expected type is the leaf Bit: emit the immediate
+                // as the 1-bit constant it is, then CRAFT it to Bit (the bits
+                // are identical, and codeFor gives both the same pool). The
+                // node's analyzed type is what UNITE and typed call sites see,
+                // so it must be the declared leaf, not Array[Bit, 1].
+                if (std.meta.activeTag(exp) == .bit) {
+                    const bit_at = try anyTypeFor(io, wo, .{ .bit = .{} });
+                    const ex = try gen.typeNode(io, wo, bit_at);
+                    return .{ .node = try gen.pb.craft(ex, n), .bits = 1, .ty = .{ .bit = .{} } };
+                }
                 return .{ .node = n, .bits = w, .ty = try bitWidthTy(io, wo, w) };
             },
             .other => {
@@ -2023,6 +2085,31 @@ pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.No
     const unit_at = try anyTypeFor(io, wo, .{ .product = &.{try anyTypeFor(io, wo, declared)} });
     const exemplar = try gen.typeNode(io, wo, unit_at);
     return gen.pb.craft(exemplar, node);
+}
+
+/// sequenceStatements makes `result` depend on every statement in `stmts`,
+/// so the program evaluates the statements in source order before producing
+/// the result. The VM lowers only the nodes reachable from the program's
+/// last node, so a statement nothing reads would otherwise be dead code
+/// (dropping the effects of a mid-body `#check`, for example). Each
+/// statement and the result are wrapped as unit products, concatenated left
+/// to right, and the result is field-extracted from the end: the whole chain
+/// evaluates in order and yields exactly the result. Statements whose type
+/// is not statically known are skipped; the result's type must be known.
+fn sequenceStatements(io: std.Io, wo: stores.WO, gen: *Gen, stmts: []const Code, result: Code) anyerror!Code {
+    const result_ty = result.ty orelse return result;
+    var acc: ?myc.Builder.Node = null;
+    var result_index: usize = 0;
+    for (stmts) |s| {
+        const ty = s.ty orelse continue;
+        const unit = try wrapCellAsUnit(io, wo, gen, s.node, ty);
+        acc = if (acc) |a| try gen.pb.concat(a, unit) else unit;
+        result_index += 1;
+    }
+    const runit = try wrapCellAsUnit(io, wo, gen, result.node, result_ty);
+    acc = if (acc) |a| try gen.pb.concat(a, runit) else runit;
+    const root = try gen.pb.field(acc.?, try gen.pb.indexConst(@intCast(result_index)));
+    return .{ .node = root, .bits = result.bits, .ty = result_ty };
 }
 
 /// anyValueCell lowers a concrete value into a real AnyValue cell: POST the
@@ -2616,14 +2703,19 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 if (kids.len != 3) return error.UnsupportedBody;
                 return compileXor(io, wo, gen, scope, diags, node, kids, expected);
             },
-            // eq(a, b) => Bit: content equality of two runtime values.
+            // eq(a, b) => Bit: content equality of two runtime values. The
+            // operands must have the same statically-known type.
             .eq => {
                 if (kids.len != 3) return error.UnsupportedBody;
-                const a = try compileAST(io, wo, gen, scope, diags, kids[1], null);
-                const b = try compileArgSoft(io, wo, gen, scope, diags, kids[2], a.ty);
-                const code = Code{ .node = try gen.pb.eq(a.node, b.node), .bits = @as(?u16, 1), .ty = try bitWidthTy(io, wo, 1) };
+                const code = try compileComparison(io, wo, gen, scope, diags, kids[1], kids[2]);
                 return conform(io, wo, gen, scope, diags, code, expected, node);
             },
+            // check(expr) faults unless expr is a Bit equal to 1;
+            // check(a, b) is check(eq(a, b)). The fault payload is a
+            // compile-time String naming the check's location.
+            .check => return compileCheck(io, wo, gen, scope, diags, node, kids, expected),
+            // =>(data, f1, f2, ...) threads data through the procs.
+            .pipe => return compilePipe(io, wo, gen, scope, diags, node, kids, expected),
             // add(a, b) => Array[Bit, 32]: modular 32-bit addition. Both
             // operands must be statically Array[Bit, 32]; an unknown or
             // differing width is a type error, and any other equal width is
@@ -2905,6 +2997,93 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     return compileApply(io, wo, gen, scope, diags, node, kids, expected);
 }
 
+/// compileComparison lowers the shared operand handling of `#eq` and the
+/// two-expression `#check`: the left operand takes its natural type, the
+/// right is compiled against it (so literals widen), and both must agree on
+/// a statically-known type. Returns the Bit-valued comparison.
+pub fn compileComparison(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, left: ast_mod.Node, right: ast_mod.Node) anyerror!Code {
+    const a = try compileAST(io, wo, gen, scope, diags, left, null);
+    const b = try compileArgSoft(io, wo, gen, scope, diags, right, a.ty);
+    if (a.ty) |at| {
+        if (b.ty) |bt| {
+            if (!sameStaticType(at, bt)) return error.CompareTypeMismatch;
+        }
+    }
+    return Code{ .node = try gen.pb.eq(a.node, b.node), .bits = @as(?u16, 1), .ty = try bitWidthTy(io, wo, 1) };
+}
+
+/// compileCheck lowers `#check`: `(check expr)` faults unless the Bit `expr`
+/// is 1, and `(check a b)` is `(check (eq a b))`. A passing check evaluates
+/// to Unit. The fault carries a compile-time String holding the check's
+/// source location (`file:line:col`) as its AnyValue payload, so a failing
+/// check reports where it failed. The lowering is a conditional panic:
+/// unite(cond(gate, unit), condNot(gate, panic)); the VM only runs the arm
+/// the gate selects.
+pub fn compileCheck(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 2 and children.len != 3) return error.CheckArity;
+    const gate = if (children.len == 3)
+        try compileComparison(io, wo, gen, scope, diags, children[1], children[2])
+    else blk: {
+        const expr = try compileAST(io, wo, gen, scope, diags, children[1], null);
+        const ty = expr.ty orelse return error.CheckNotBit;
+        if (!isOneBit(ty)) return error.CheckNotBit;
+        break :blk expr;
+    };
+
+    // The panic payload: a String constant holding the check's location,
+    // erased into the AnyValue cell PANIC carries.
+    const tree = gen.ab.tree();
+    const at = if (tree.span(children[0])) |s| s.beg else 0;
+    const loc = try gen.ab.location(gen.alloc, @intCast(at));
+    defer gen.alloc.free(loc);
+    const str_val = try myc.String.init(io, wo, loc);
+    const byte_ty = try anyTypeFor(io, wo, try byteType(io, wo));
+    const string_ty: myc.DynType = .{ .list = .{ .elem = byte_ty } };
+    const loc_code: Code = .{
+        .node = try gen.addConst(tightBytes(myc.String, &str_val), try anyTypeFor(io, wo, string_ty)),
+        .ty = string_ty,
+    };
+    const payload = try anyValueCell(io, wo, gen, loc_code);
+    const panic_node = try gen.pb.panicOp(payload);
+
+    // The passing value is Unit. The panic arm is crafted to the same Unit
+    // shape so the UNITE operands agree.
+    const unit_at = try anyTypeFor(io, wo, .{ .product = &.{} });
+    const unit_ex = try gen.typeNode(io, wo, unit_at);
+    const unit_node = try gen.pb.craft(unit_ex, try gen.imm(io, wo, 0, 0));
+    const panic_unit = try gen.pb.craft(unit_ex, panic_node);
+    const on_true = try gen.pb.cond(gate.node, unit_node);
+    const on_false = try gen.pb.condNot(gate.node, panic_unit);
+    const result: Code = .{ .node = try gen.pb.unite(on_true, on_false), .bits = 0, .ty = .{ .product = &.{} } };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+/// compilePipe lowers `#=>`: `(=> data f1 f2 ...)` applies each proc (or
+/// closure) to the previous result in turn. `data` is compiled against the
+/// first step's declared input type (so literals widen), and every step's
+/// input type must be compatible with the value it receives; the result is
+/// the last step's output.
+pub fn compilePipe(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    if (children.len < 3) return error.PipeArity;
+    var step = try compileProcOperand(io, wo, gen, scope, diags, children[2]);
+    var parts = try procParts(io, wo, gen, step);
+    const current = try compileArgSoft(io, wo, gen, scope, diags, children[1], parts.in_ty);
+    if (current.ty) |t| {
+        if (!pipeCompatible(t, parts.in_ty)) return error.ApplyArgTypeMismatch;
+    }
+    var result_node = try applyOperand(gen, io, wo, step.node, step.at, current.node);
+    var out_ty = parts.out_ty;
+    for (children[3..]) |fn_node| {
+        step = try compileProcOperand(io, wo, gen, scope, diags, fn_node);
+        parts = try procParts(io, wo, gen, step);
+        if (!pipeCompatible(out_ty, parts.in_ty)) return error.ApplyArgTypeMismatch;
+        result_node = try applyOperand(gen, io, wo, step.node, step.at, result_node);
+        out_ty = parts.out_ty;
+    }
+    const result: Code = .{ .node = result_node, .bits = dynTypeBits(out_ty), .ty = out_ty };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
 /// isCatchAll reports whether a lookup table case key is the `_` catch-all.
 fn isCatchAll(tree: astx.Tree, node: ast_mod.Node) bool {
     return switch (tree.asUnion(node)) {
@@ -3069,6 +3248,17 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         break :blk if (mismatch) null else common;
     };
     var arm_nodes: [MaxParams]myc.Builder.Node = undefined;
+    // UNITE requires its operands to share one analyzed type. A one-bit
+    // result can be represented as the leaf Bit or Array[Bit, 1] depending
+    // on how each arm compiled (a literal is an array, an EQ or self-apply
+    // is the leaf), so craft every arm to the result's one-bit descriptor.
+    if (result_ty) |rty| {
+        if (isOneBit(rty)) {
+            const ex = try gen.typeNode(io, wo, try anyTypeFor(io, wo, rty));
+            for (arms[0..n_arms]) |*a| a.node = try gen.pb.craft(ex, a.node);
+            if (default_arm) |*d| d.node = try gen.pb.craft(ex, d.node);
+        }
+    }
     for (0..n_arms) |i| arm_nodes[i] = arms[i].node;
     const result = try lowerMatchArms(gen, gates[0..n_arms], arm_nodes[0..n_arms], if (default_arm) |d| d.node else null);
     return .{ .node = result, .bits = ref_bits, .ty = result_ty };
@@ -3172,6 +3362,14 @@ pub fn compileLut(
 
     const input = try pb.input();
     var gates: [MaxParams]myc.Builder.Node = undefined;
+    // UNITE requires its operands to share one analyzed type; a one-bit
+    // result can be the leaf Bit or Array[Bit, 1] per arm, so craft every
+    // arm to the output's one-bit descriptor before lowering.
+    if (isOneBit(out_ty.?)) {
+        const out_ex = try gen.typeNode(io, wo, out_final);
+        for (arm_codes[0..n_cases]) |*c| c.node = try pb.craft(out_ex, c.node);
+        if (default_code) |*d| d.node = try pb.craft(out_ex, d.node);
+    }
     var arm_nodes: [MaxParams]myc.Builder.Node = undefined;
     for (0..n_cases) |i| {
         gates[i] = try pb.eq(input, key_codes[i].node);

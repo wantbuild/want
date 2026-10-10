@@ -14,6 +14,8 @@ Below are some examples
 ```spore
 #import
 #test
+#check
+#=>
 #list
 #match
 #loop
@@ -219,6 +221,18 @@ becomes a `List[T]`.
 `(#zip a b fn)` walks two Arrays of equal, statically-known length in
 lockstep: `fn` must be a `Proc[Product[A, B], R]` (where `A` and `B` are the
 element types) and the result is an `Array[R, n]`.
+
+### Checks and Pipelines
+`(#check expr)` requires `expr` to be a `Bit` and faults the machine when it
+is not `1`, evaluating to `Unit` otherwise. `(#check a b)` is
+`(#check (#eq a b))`: the two values must have the same type. A failing
+check's fault value is a compile-time `String` naming the check's location
+(`file:line:col`), so a failure reports where it happened.
+`(#=> data f1 f2 ...)` threads `data` through the procs (or closures): `f1`
+must be a `Proc[Data, Out1]`, `f2` a `Proc[Out1, Out2]`, and so on; the
+result is the last step's output. `data` is compiled against the first
+step's input type, so literals widen to it. The intrinsic is spelled `#=>`,
+one token.
 
 ### Lazy
 ```

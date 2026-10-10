@@ -176,7 +176,10 @@ pub fn Sum(comptime _fields: []const type) type {
 
         pub fn field(self: @This(), comptime i: comptime_int) fields[i] {
             const ty = fields[i];
-            return @as(ty, self.data);
+            if (comptime @bitSizeOf(ty) == 0) return @bitCast(@as(u0, 0));
+            const Raw = @Int(.unsigned, @bitSizeOf(ty));
+            const bits: Raw = @truncate(self.data);
+            return @bitCast(bits);
         }
 
         pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {

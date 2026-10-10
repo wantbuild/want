@@ -570,7 +570,9 @@ All intrinsics start with `#`. Common ones:
 | `(#listslot list i)` | Element `i` of a list. |
 | `(#concat a b)` | Concatenate bits, or list cells of the same element type (e.g. Strings). |
 | `(#add a b)` | Addition; **only** `B32` is supported today. |
-| `(#eq a b)` | Equality → Bit (`0`/`1`). |
+| `(#eq a b)` | Equality → Bit (`0`/`1`). Both values must have the same type. |
+| `(#check expr)` / `(#check a b)` | Fault unless `expr` is `1`, or unless `a` equals `b` (both must have the same type). Evaluates to `Unit`; the fault's payload is a compile-time `String` with the check's `file:line:col`. |
+| `(#=> value f1 f2 ...)` | Pipeline: thread `value` through procs (or closures). Each step's input type must match the previous step's output; the result is the last step's output. |
 | `(#cond gate x)` / `(#condNot gate x)` | Select `x` on a 1-bit gate. |
 | `(#unite a b)` / `(#xor a b)` | Bitwise union / xor. |
 | `(#interact port message)` | Send a message to a capability port (used by `build.spawn`/`await`). |

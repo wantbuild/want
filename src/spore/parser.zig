@@ -669,6 +669,15 @@ fn parsePrim(c: *Ctx, index: *usize) ParseError!ast.Node {
     if (index.* >= c.buf.len or c.buf[index.*] != '#') return error.ExpectedPrim;
     index.* += 1;
 
+    // `#=>` is the pipeline primitive: a primitive whose name starts with a
+    // non-symbol character. The token is consumed whole so the `=` and `>`
+    // cannot be mistaken for an assignment or a LUT's fat arrow.
+    if (index.* + 1 < c.buf.len and c.buf[index.*] == '=' and c.buf[index.* + 1] == '>') {
+        index.* += 2;
+        if (index.* < c.buf.len and !isDelimiter(c.buf[index.*])) return error.InvalidSymbol;
+        return mkNode(.Prim, start, index.*, false);
+    }
+
     if (index.* >= c.buf.len or !isSymbolStart(c.buf[index.*])) return error.ExpectedSymbol;
     index.* += 1;
     while (index.* < c.buf.len and isSymbolContinue(c.buf[index.*])) {

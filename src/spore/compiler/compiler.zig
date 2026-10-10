@@ -223,12 +223,12 @@ pub const Compiler = struct {
         return self.builder.tree();
     }
 
-    /// parseInto parses `source` into the Builder's unified tree and moves the
-    /// parser's diagnostics into the caller's Diagnostics.
-    fn parseInto(self: *Self, source: []const u8, diags: *Diagnostics) !ast_mod.Node {
+    /// parseInto parses `name`'s `source` into the Builder's unified tree and
+    /// moves the parser's diagnostics into the caller's Diagnostics.
+    fn parseInto(self: *Self, name: []const u8, source: []const u8, diags: *Diagnostics) !ast_mod.Node {
         var list: std.ArrayList(Diagnostic) = .empty;
         defer list.deinit(self.allocator);
-        const root = try self.builder.addSource(source, &list);
+        const root = try self.builder.addSource(name, source, &list);
         for (list.items) |d| try diags.append(d.msg, d.beg, d.end);
         return root;
     }
@@ -293,7 +293,7 @@ pub const Compiler = struct {
         // preamble's nodes directly) stay valid.
         var preamble_diags = Diagnostics.init(std.heap.ArenaAllocator.init(self.allocator));
         defer preamble_diags.deinit();
-        const preamble_root = try self.parseInto(self.preamble, &preamble_diags);
+        const preamble_root = try self.parseInto("<preamble>", self.preamble, &preamble_diags);
         try ctx._asts.append(self.allocator, preamble_root);
 
         // macro_index resolves Symbols to compile-time macros. It is seeded
@@ -324,7 +324,7 @@ pub const Compiler = struct {
         for (package) |file| {
             // Parse errors are recovered and collected into `diags`; the
             // (partial) tree is still compiled so later definitions survive.
-            const root = try self.parseInto(file.contents, diags);
+            const root = try self.parseInto(file.name, file.contents, diags);
             try ctx._asts.append(self.allocator, root);
 
             // Each file has its own scope holding the aliases dumped into it
@@ -702,7 +702,7 @@ pub const Compiler = struct {
         defer parse_diags.deinit(alloc);
 
         for (package) |file| {
-            const root = try builder.addSource(file.contents, &parse_diags);
+            const root = try builder.addSource(file.name, file.contents, &parse_diags);
             const tree = builder.tree();
             const elems = try collectElements(alloc, tree, root);
             defer alloc.free(elems);

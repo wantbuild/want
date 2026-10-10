@@ -72,6 +72,19 @@ pub const CompileError = ParseError || error{
     /// it requires two leaf Bits, or two Array[Bit, n] values of the same
     /// width. The operation broadcasts over the elements of a bit string.
     XorTypeMismatch,
+    /// CompareTypeMismatch is raised by `#eq` (and therefore the
+    /// two-expression `#check` form) when the operands' statically-known
+    /// types differ.
+    CompareTypeMismatch,
+    /// CheckArity is raised when `#check` does not take one expression, or
+    /// two expressions of the same type.
+    CheckArity,
+    /// CheckNotBit is raised when the single-expression `#check` form's
+    /// expression is not a statically-known Bit.
+    CheckNotBit,
+    /// PipeArity is raised when `#=>` does not take a value followed by at
+    /// least one proc.
+    PipeArity,
     /// CannotInfer is raised by compileAST when an expected mycelium type is
     /// supplied but the compiler cannot figure out how to compile an AST node
     /// into that type.
@@ -279,6 +292,10 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.AddTypeMismatch => "add requires two equally-sized #Array[#Bit, n] arguments",
         error.AddWidthUnsupported => "add currently supports only #Array[#Bit, 32]",
         error.XorTypeMismatch => "xor requires two matching operands: two Bits, or two #Array[#Bit, n] values of the same width",
+        error.CompareTypeMismatch => "compared values must have the same type",
+        error.CheckArity => "#check takes a value, or two values of the same type",
+        error.CheckNotBit => "#check's value must be a Bit",
+        error.PipeArity => "#=> takes a value and at least one proc",
         error.MacroArity => "macro called with the wrong number of arguments",
         error.ExpectedMacroParams => "macro parameters must be a list of symbols",
         error.CannotCloseOver => "variable cannot be closed over at compile time",
@@ -330,6 +347,10 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.SumKeyNumeral => "a sum literal's key is the active case's index: 0: value",
         error.ImportNotExportable => "an import binds a local qualifier symbol; it cannot write to the exports",
         error.SmallStringTooLong => "a SmallString literal must be at most 31 bytes",
+        // A panic (e.g. a failed #check) that ran during compile-time
+        // constant folding has no location detail left to report; the
+        // runtime fault value carries it.
+        error.Faulted => "the program faulted",
         else => @errorName(e),
     };
 }

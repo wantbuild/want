@@ -449,6 +449,14 @@ fn numberEqual(a: []const u8, b: []const u8) bool {
     return va == vb;
 }
 
+/// Source records one parsed source's position in the Builder's unified
+/// buffer: the byte offset it starts at and the name used for location
+/// strings. Names are borrowed from the caller.
+const Source = struct {
+    base: u32,
+    name: []const u8,
+};
+
 /// Builder owns the unified buffer and node array for a compile. Sources are
 /// concatenated into `buf` and parsed into `nodes`, so leaf spans and node
 /// indexes stay valid across files; macro expansion appends to the same node
@@ -457,6 +465,10 @@ pub const Builder = struct {
     gpa: std.mem.Allocator,
     buf: std.ArrayList(u8),
     nodes: std.ArrayList(ast.Node),
+    /// sources records each parsed source's base offset in `buf` and its
+    /// name, in append order (bases increase). It lets a byte offset be
+    /// turned back into a `name:line:col` location.
+    sources: std.ArrayListUnmanaged(Source) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Builder {
         return .{
@@ -469,17 +481,19 @@ pub const Builder = struct {
     pub fn deinit(self: *Builder) void {
         self.buf.deinit(self.gpa);
         self.nodes.deinit(self.gpa);
+        self.sources.deinit(self.gpa);
     }
 
     pub fn tree(self: *const Builder) Tree {
         return .{ .buf = self.buf.items, .nodes = self.nodes.items };
     }
 
-    /// addSource parses `source` and appends its nodes to the tree, shifting
-    /// the new leaf spans and diagnostics by the source's offset in the
-    /// unified buffer. The root node is returned.
-    pub fn addSource(self: *Builder, source: []const u8, diags: *std.ArrayList(Diagnostic)) !ast.Node {
+    /// addSource parses `name`'s `source` and appends its nodes to the tree,
+    /// shifting the new leaf spans and diagnostics by the source's offset in
+    /// the unified buffer. The root node is returned.
+    pub fn addSource(self: *Builder, name: []const u8, source: []const u8, diags: *std.ArrayList(Diagnostic)) !ast.Node {
         const base = self.buf.items.len;
+        try self.sources.append(self.gpa, .{ .base = @intCast(base), .name = name });
         try self.buf.appendSlice(self.gpa, source);
         const node_base = self.nodes.items.len;
         const diag_base = diags.items.len;
@@ -494,6 +508,32 @@ pub const Builder = struct {
             d.end = @intCast(@as(usize, d.end) + base);
         }
         return self.nodes.items[self.nodes.items.len - 1];
+    }
+
+    /// location formats the source location of the byte `offset` in the
+    /// unified buffer as `name:line:col` (1-based line and column). The
+    /// name is the last source starting at or before the offset; a script
+    /// compiled under the empty file name yields `:line:col`. The returned
+    /// string is owned by `alloc`.
+    pub fn location(self: *const Builder, alloc: std.mem.Allocator, offset: u32) ![]u8 {
+        var base: usize = 0;
+        var name: []const u8 = "";
+        for (self.sources.items) |s| {
+            if (s.base > offset) break;
+            base = s.base;
+            name = s.name;
+        }
+        const end = @min(@as(usize, offset), self.buf.items.len);
+        var line: usize = 1;
+        var line_start: usize = base;
+        var i: usize = base;
+        while (i < end) : (i += 1) {
+            if (self.buf.items[i] == '\n') {
+                line += 1;
+                line_start = i + 1;
+            }
+        }
+        return std.fmt.allocPrint(alloc, "{s}:{d}:{d}", .{ name, line, end - line_start + 1 });
     }
 };
 

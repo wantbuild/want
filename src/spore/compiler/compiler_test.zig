@@ -1382,6 +1382,30 @@ const Runner = struct {
         }
         return vm.output(myc.AnyValue);
     }
+
+    /// applyWrappedFault applies the compiled Proc value like applyWrapped,
+    /// but returns the VM's fault payload (the AnyValue a `#panic`/`#check`
+    /// faulted with) instead of the output. Null means the program halted
+    /// normally. The program is expected not to ask the host anything.
+    fn applyWrappedFault(self: *Runner, proc_value: myc.AnyValue, args: myc.AnyValue) !?myc.AnyValue {
+        const wrapper = try codegen_mod.wrapAnyValue(self.ro(), self.io(), self.wo(), std.testing.allocator, proc_value, args._type);
+        const proc = myc.Proc(myc.AnyValue, myc.AnyValue){ .prog = wrapper };
+
+        var s = stores.OverlayROWO{ .src = self.ro(), .dst = self.wo() };
+        var d = try mvm.Domain.init(self.io(), std.testing.allocator, s.rw());
+        defer d.deinit();
+        var vm = mvm.VM.init(d, std.testing.allocator, s.rw());
+        defer vm.deinit();
+        try vm.setApply(myc.AnyValue, myc.AnyValue, proc, args);
+
+        const budget = mvm.Cost{ .steps = std.math.maxInt(u64) };
+        while (true) {
+            try vm.run(self.io(), budget);
+            if (vm.status != .IO) break;
+            return error.UnexpectedIO;
+        }
+        return vm.fault;
+    }
 };
 
 /// expectValue asserts that a VM result is content-identical to the value
@@ -1882,6 +1906,69 @@ test "a #Bit proc type application coerces a lookup table" {
         const args = try myc.AnyValue.init(bool, r.io(), r.wo(), false);
         const result = try r.runProc(proc_value, args);
         try expectValue(&r, result, bool, true);
+    }
+}
+
+test "a #Bit proc call accepts literal arguments" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The literal 1 is emitted as the leaf Bit the #Bit parameter declares,
+    // not as Array[Bit, 1]; the call's declared-input packing types it too.
+    const source =
+        \\.and = \(a: #Bit, b: #Bit) #Bit {
+        \\    {0, 0} => 0,
+        \\    {1, 0} => 0,
+        \\    {0, 1} => 0,
+        \\    {1, 1} => 1,
+        \\}
+        \\.f = \(a: #Bit, b: #Bit) #Bit {(and a 1)}
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "f");
+    const P = myc.Product(&.{ u1, u1 });
+    {
+        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u1, 0), .@"1" = @as(u1, 0) } });
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, false);
+    }
+    {
+        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 0) } });
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, true);
+    }
+}
+
+test "a recursive #Bit match types its literal and self arms" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The arms mix Bit literals with a self-apply; every arm must analyze as
+    // the leaf Bit or the match's UNITE rejects mismatched arms.
+    const source =
+        \\.lte = \(a: B32, b: B32, i: B32) Bit {
+        \\    (#match (#eq i a) {
+        \\        1 => 1,
+        \\        0 => (#match (#eq i b) {
+        \\            1 => 0,
+        \\            0 => (#apply self ((#Product B32 B32 B32) {a, b, (#add i 1)})),
+        \\        }),
+        \\    })
+        \\}
+        \\.f = \(a: B32, b: B32) Bit {(lte a b 0)}
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "f");
+    const P = myc.Product(&.{ u32, u32 });
+    {
+        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u32, 3), .@"1" = @as(u32, 5) } });
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, true);
+    }
+    {
+        const args = try myc.AnyValue.init(P, r.io(), r.wo(), P{ .data = .{ .@"0" = @as(u32, 5), .@"1" = @as(u32, 3) } });
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, false);
     }
 }
 
@@ -3250,6 +3337,178 @@ test "panic with a concrete payload faults the application" {
     const proc_value = try r.compileSymbol(".f = \\() AnyValue {(#anyValue (#panic 42))}\n", "f");
     const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
     try std.testing.expectError(error.Faulted, r.applyWrapped(proc_value, args));
+}
+
+test "#check passes and leaves the result alone" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // A passing check is a Unit-valued statement, so the body's later
+    // expression is still the result.
+    const proc_value = try r.compileSymbol(".f = \\(x: B32) B32 { (#check (#eq x x)) x }\n", "f");
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0x1234));
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 0x1234));
+}
+
+test "#check faults when its value is not true" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(".f = \\(x: B32) B32 { (#check (#eq x 0)) x }\n", "f");
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 5));
+    try std.testing.expectError(error.Faulted, r.runProc(proc_value, args));
+}
+
+test "#check's fault payload is its source location" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The check sits on line 2, column 4 (two spaces, the paren, then #).
+    const proc_value = try r.compileSymbol(".f = \\() Unit {\n  (#check 0)\n}\n", "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const fault = (try r.applyWrappedFault(proc_value, args)).?;
+    const want = try myc.String.init(r.io(), r.wo(), "a.sp:2:4");
+    try expectValue(&r, fault, myc.String, want);
+}
+
+test "#check with two values compares them" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(".f = \\(x: B32) Unit { (#check x 0) }\n", "f");
+    const zero = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 0));
+    _ = try r.runProc(proc_value, zero);
+    const one = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 1));
+    try std.testing.expectError(error.Faulted, r.runProc(proc_value, one));
+}
+
+test "#check with a Bit parameter compiles" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The Bit annotation gives the parameter a statically-known one-bit
+    // type, which the single-expression form requires.
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(ok: Bit) Unit {(#check ok)}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "#check on two different types records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) Unit {(#check x (B16 1))}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("compared values must have the same type", d.diags.items.items[0].msg);
+}
+
+test "#check on a non-Bit value records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) Unit {(#check x)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("#check's value must be a Bit", d.diags.items.items[0].msg);
+}
+
+test "#check with the wrong arity records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) Unit {(#check)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("#check takes a value, or two values of the same type", d.diags.items.items[0].msg);
+}
+
+test "#eq on two different types records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) Bit {(#eq x (B16 1))}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("compared values must have the same type", d.diags.items.items[0].msg);
+}
+
+test "#=> threads a value through procs" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(".inc = \\(x: B32) B32 {(#add x 1)}\n.f = \\(x: B32) B32 {(#=> x inc inc)}\n", "f");
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 5));
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 7));
+}
+
+test "#=> widens literal data to the first proc's input" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(".inc = \\(x: B32) B32 {(#add x 1)}\n.f = \\() B32 {(#=> 5 inc)}\n", "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 6));
+}
+
+test "#=> accepts a closure step" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // inc captures k, so it is a closure; the pipeline must supply its
+    // context at the application.
+    const proc_value = try r.compileSymbol(".f = \\() B32 { k = (B32 40) inc = \\(x: B32) B32 {(#add x k)} (#=> 2 inc) }\n", "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 42));
+}
+
+test "#=> with a mismatched step records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {(#=> x \\(y: B16) B16 {y})}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("argument type does not match the proc's declared parameter type", d.diags.items.items[0].msg);
+}
+
+test "#=> with a non-proc step records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {(#=> x 1)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("expected a proc with a statically-known type", d.diags.items.items[0].msg);
+}
+
+test "#=> with no procs records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B32) B32 {(#=> x)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("#=> takes a value and at least one proc", d.diags.items.items[0].msg);
+}
+
+test "#=> propagates each step's output type" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // inc: B32 -> B32, w64: B32 -> B64; the chain's result is B64.
+    const proc_value = try r.compileSymbol(".inc = \\(x: B32) B32 {(#add x 1)}\n.w64 = \\(x: B32) B64 {(#concat x x)}\n.f = \\(x: B32) B64 {(#=> x inc w64)}\n", "f");
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 5));
+    const result = try r.runProc(proc_value, args);
+    // concat(6, 6) puts the left operand in the low 32 bits.
+    try expectValue(&r, result, u64, @as(u64, 6) | (@as(u64, 6) << 32));
+}
+
+test "#check that fails during constant folding records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // A def's value is evaluated at compile time, so a failing check there
+    // is a compile error rather than a runtime fault.
+    _ = try compileSource(&d.store, &d.diags, ".x = (#check 0)\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("the program faulted", d.diags.items.items[0].msg);
 }
 
 /// any_type_bytes is the tight byte length of an AnyType value.

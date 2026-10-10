@@ -1109,3 +1109,16 @@ test "analyzer rejects a value-exemplar type operand" {
     const data = try bitData(rw);
     try std.testing.expectError(error.TypeNotStatic, analyze.analyze(std.testing.io, a, rw, ctx, data, prog, infos));
 }
+
+test "Sum.field returns each case's payload" {
+    const S = mycelium.Sum(&.{ u8, u32, mycelium.List(u8) });
+    try std.testing.expectEqual(@as(u8, 7), S.init(u8, 0, 7).field(0));
+    try std.testing.expectEqual(@as(u32, 0x12345678), S.init(u32, 1, 0x12345678).field(1));
+    const l = S.init(mycelium.List(u8), 2, mycelium.List(u8){ .ref = .{ .cid = 0 }, .len = 3 });
+    try std.testing.expectEqual(@as(u32, 3), l.field(2).len);
+
+    // A zero-width case has no payload bits to recover.
+    const U = mycelium.Sum(&.{ mycelium.Unit, u32 });
+    try std.testing.expectEqual(@as(u32, 9), U.init(u32, 1, 9).field(1));
+    _ = U.init(mycelium.Unit, 0, mycelium.Unit{ .data = .{} }).field(0);
+}

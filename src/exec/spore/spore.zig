@@ -1433,7 +1433,7 @@ test "spore.run_all_tests walks modules and runs every module's tests" {
     try std.testing.expect(found_b);
 }
 
-test "spore.run_all_tests runs stdlib module no-op tests" {
+test "spore.run_all_tests runs the stdlib modules' tests" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
@@ -1446,7 +1446,9 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
 
     // Materialize the spore standard library (including each package's
     // _test.sp) into a root and treat it as the sole source, so
-    // spore.run_all_tests walks the stdlib's modules.
+    // spore.run_all_tests walks the stdlib's modules. Every stdlib test must
+    // pass: a failure here is a broken primitive, not a broken test (the
+    // stdlib tests check primitives with #check).
     const stdlib_seg = try materializeStdlibSegment(alloc, io, rw.wo(), spore.Session.StdLib.data);
     const task = RunAllTestsTask{ .srcs = &.{.{ .prefix = "", .root = stdlib_seg }}, .path = "" };
     const stask = sys.Task{
@@ -1463,7 +1465,7 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
 
     const groups = try zigcelium.unwrapAnyValue([]spore.Session.ModuleResults, io, alloc, rw.ro(), got);
     defer alloc.free(groups);
-    // bits, ns, strings, and testing each carry a no-op test.
+    // bits, ns, strings, and testing each carry tests.
     try std.testing.expectEqual(@as(usize, 4), groups.len);
 
     var saw = [_]bool{ false, false, false, false };
@@ -1473,8 +1475,10 @@ test "spore.run_all_tests runs stdlib module no-op tests" {
         defer alloc.free(module);
         const results = try zigcelium.unmarshal([]spore.Session.TestEntry, alloc, io, rw.ro(), g.results);
         defer alloc.free(results);
-        try std.testing.expectEqual(@as(usize, 1), results.len);
-        try std.testing.expectEqual(@as(u32, 0), results[0].outcome.tag);
+        try std.testing.expect(results.len >= 1);
+        for (results) |r| {
+            try std.testing.expectEqual(@as(u32, 0), r.outcome.tag);
+        }
         for (names, 0..) |n, k| {
             if (std.mem.eql(u8, module, n)) saw[k] = true;
         }
