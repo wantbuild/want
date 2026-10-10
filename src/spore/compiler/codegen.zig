@@ -1174,6 +1174,21 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
     const params = ab.tree().inputs(lam.input);
     const n = params.len;
     if (n > MaxParams) return error.TooManyParameters;
+    // A lambda whose body is a lookup table is a table-defined proc: the
+    // declared parameter list is its input, the declared return type is its
+    // output, and the table's keys are matched against that input. The
+    // parameters name the input fields but are not otherwise referenced.
+    if (lam.body.tag == .LUT) {
+        const in_at = try declaredInputAt(io, wo, ro, file_scope, asts, ab.tree(), params, false, &.{});
+        // The return annotation is mandatory. `resolveRetType` handles named
+        // types, B<n>, and macros; the fallback resolves a bare type Prim
+        // (`#Bit`) and the AnyValue/Unit special symbols.
+        const out_ty = (try resolveRetType(io, wo, ro, file_scope, asts, ab, macros, lam.out_type)) orelse
+            (resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, ab.tree(), lam.out_type) catch null) orelse
+            return error.CannotInfer;
+        const out_at = try anyTypeFor(io, wo, out_ty);
+        return compileLut(ro, zctx, io, wo, alloc, diags, ab, lam.body, values, builtins, file_scope, macros, asts, analyzer, in_at, out_at);
+    }
     // Copy the parameter pairs: resolveRetType below can expand a macro and
     // reallocate the Builder's node array, invalidating the slice.
     var param_buf: [MaxParams][2]ast_mod.Node = undefined;
@@ -1335,9 +1350,9 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
         .ColonPair => |pair| compileColonPair(io, wo, gen, scope, diags, node, pair, expected),
-        // A LUT is a `#match` case list, not a value: there is no runtime
-        // representation of a lookup table itself.
-        .LUT => error.LUTUnsupported,
+        // A LUT compiles to a Proc value: an expected Proc type supplies its
+        // input/output types, otherwise they are inferred from the cases.
+        .LUT => compileLutExpr(io, wo, gen, scope, diags, node, expected),
         // A `{stmt...}` block evaluates to its last single expression
         // (assignments and earlier expressions are statements with no
         // expected type). Against an expected Struct or TaggedUnion the
@@ -1668,9 +1683,13 @@ pub fn buildClosureValue(io: std.Io, wo: stores.WO, gen: *Gen, proc_value: myc.A
 }
 
 pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, expected: ?myc.DynType, kind: LambdaKind) anyerror!Code {
+    // A lookup-table body compiles to a closed proc: it has no capture
+    // context, so an expected closure type cannot be satisfied.
+    const is_lut = gen.ab.tree().lambda(node).body.tag == .LUT;
     // An expected closure type forces the closure shape even with no captures
     // (the context is then the empty product).
     const want_closure = isClosureType(io, gen, expected);
+    if (is_lut and want_closure) return error.CannotInfer;
     if (expected) |exp| {
         switch (classifyExpected(exp)) {
             .any => {},
@@ -1694,9 +1713,9 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     // resolves without a capture, and the proc value conforms to the plain
     // Proc field type instead of tripping over a closure wrapper.
     const want_proc = if (expected) |exp| (std.meta.activeTag(exp) == .proc and !want_closure) else false;
-    const captures = if (want_proc) try gen.alloc.alloc(Capture, 0) else try collectCaptures(gen.alloc, gen.ab.tree(), node, scope);
+    const captures = if (want_proc or is_lut) try gen.alloc.alloc(Capture, 0) else try collectCaptures(gen.alloc, gen.ab.tree(), node, scope);
     defer gen.alloc.free(captures);
-    const actual_kind: LambdaKind = if (kind == .closure or want_closure) .closure else kind;
+    const actual_kind: LambdaKind = if (is_lut) .proc else if (kind == .closure or want_closure) .closure else kind;
     const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, node, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, actual_kind, if (want_proc) null else scope, gen.analyzer);
     if (captures.len > 0 or actual_kind == .closure) {
         return buildClosureValue(io, wo, gen, proc_value, captures);
@@ -1793,7 +1812,7 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
 }
 
 /// compileArgSoft compiles an AST node with a *preferred* expected type:
-/// literal nodes (Number, String, Product, ColonPair, Array, Body) are
+/// literal nodes (Number, String, Product, ColonPair, Array, Body, LUT) are
 /// compiled against that type so they get widened to match; non-literal
 /// expressions (symbol references, SExpr calls) keep their natural behavior
 /// by compiling with null expected. This lets call sites nudge literal widths
@@ -1801,7 +1820,7 @@ pub fn craftUnitWrap(io: std.Io, wo: stores.WO, gen: *Gen, result: Code, got: my
 pub fn compileArgSoft(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, arg: ast_mod.Node, preferred: ?myc.DynType) anyerror!Code {
     if (preferred == null) return compileAST(io, wo, gen, scope, diags, arg, null);
     return switch (arg.tag) {
-        .Number, .String, .Array, .Tuple, .ColonPair, .CID, .Spore => compileAST(io, wo, gen, scope, diags, arg, preferred),
+        .Number, .String, .Array, .Tuple, .ColonPair, .CID, .Spore, .LUT => compileAST(io, wo, gen, scope, diags, arg, preferred),
         else => compileAST(io, wo, gen, scope, diags, arg, null),
     };
 }
@@ -2626,6 +2645,9 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // flatten(container) concatenates an Array[Array[T, m], n] into an
             // Array[T, n*m] or a List[List[T]] into a List[T].
             .flatten => return compileFlatten(io, wo, gen, scope, diags, node, kids, expected),
+            // zip(a, b, fn) applies fn to the element pairs of two
+            // equal-length Arrays and collects the results into an Array.
+            .zip => return compileZip(io, wo, gen, scope, diags, node, kids, expected),
             // listslot(list, idx) evaluates to the idx-th element of a List.
             .listslot => {
                 if (kids.len != 3) return error.UnsupportedBody;
@@ -2883,13 +2905,66 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     return compileApply(io, wo, gen, scope, diags, node, kids, expected);
 }
 
+/// isCatchAll reports whether a lookup table case key is the `_` catch-all.
+fn isCatchAll(tree: astx.Tree, node: ast_mod.Node) bool {
+    return switch (tree.asUnion(node)) {
+        .Symbol => |s| std.mem.eql(u8, s, "_"),
+        else => false,
+    };
+}
+
+/// lowerMatchArms lowers a compiled case list to the select chain shared by
+/// `#match` and lookup-table procs. `gates[i]` is the condition under which
+/// `arms[i]` is the result; `default` (if any) is the result when no gate
+/// holds. Without a default, the last arm is the base of the fold so the
+/// lowering is unchanged from the inline `#match` form.
+fn lowerMatchArms(gen: *Gen, gates: []const myc.Builder.Node, arms: []const myc.Builder.Node, default: ?myc.Builder.Node) anyerror!myc.Builder.Node {
+    const n = arms.len;
+    if (n == 0) return default orelse error.EmptyMatch;
+    const d = default orelse {
+        // For two arms unite(a0, rest) selects a0 when gate 0 holds, else
+        // rest (defined iff gate 1 holds).
+        if (n == 2) {
+            const a0 = try gen.pb.cond(gates[0], arms[0]);
+            const a1 = try gen.pb.cond(gates[1], arms[1]);
+            const rest = try gen.pb.condNot(gates[0], a1);
+            return gen.pb.unite(a0, rest);
+        }
+        // More than two arms: fold them into a condNot chain. Each arm
+        // cell_i is defined iff its gate g_i holds, so at each unite exactly
+        // one operand is defined and earlier arms win in order.
+        var cells: [MaxParams]myc.Builder.Node = undefined;
+        for (0..n) |i| {
+            cells[i] = try gen.pb.cond(gates[i], arms[i]);
+        }
+        var acc = cells[n - 1];
+        var k: usize = n - 1;
+        while (k > 0) {
+            k -= 1;
+            acc = try gen.pb.unite(cells[k], try gen.pb.condNot(gates[k], acc));
+        }
+        return acc;
+    };
+    // A catch-all base: fold each gated arm over the default, so the first
+    // matching arm wins and the default holds otherwise.
+    var acc = d;
+    var k: usize = n;
+    while (k > 0) {
+        k -= 1;
+        const cell = try gen.pb.cond(gates[k], arms[k]);
+        acc = try gen.pb.unite(cell, try gen.pb.condNot(gates[k], acc));
+    }
+    return acc;
+}
+
 /// compileMatch lowers `(match <input> { value => <expr>, ... })` to
 /// cond/condNot/concat/unite. The input is compared against each case's
 /// value in order; the first case whose value equals the input is
-/// selected. Each arm lowers to `cond(eq(input, v_i), e_i)` with the
-/// "not already matched" condition folded in via `condNot`, and the arms
-/// are united. All arm expressions must be the same type. The case list
-/// must be a LUT; the removed `value: expr` table form is rejected.
+/// selected; a `_` case is a catch-all matching anything. Each arm lowers to
+/// `cond(eq(input, v_i), e_i)` with the "not already matched" condition
+/// folded in via `condNot`, and the arms are united. All arm expressions
+/// must be the same type. The case list must be a LUT; the removed
+/// `value: expr` table form is rejected.
 pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
     _ = node;
     const input = try compileAST(io, wo, gen, scope, diags, children[1], null);
@@ -2901,9 +2976,12 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 
     // Compile each arm, recording its node, its constant value, and its
     // static bit width so we can enforce that all arms have the same type.
+    // A `_` key is the catch-all default arm; the pre-lowering check has
+    // already validated that it is last.
     var arms: [MaxParams]Code = undefined;
     var values: [MaxParams]u16 = undefined;
     var ref_bits: ?u16 = null;
+    var default_arm: ?Code = null;
     // Comment cases are layout; only key/value cases are match arms. Arms
     // must fit the fixed buffer, so the count is checked as they are copied.
     var cases_buf: [MaxParams][2]ast_mod.Node = undefined;
@@ -2916,11 +2994,8 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     }
     const cases = cases_buf[0..n_cases];
     if (cases.len == 0) return error.EmptyMatch;
-    for (cases, 0..) |case, i| {
-        const v = switch (gen.ab.tree().asUnion(case[0])) {
-            .Number => |s| try std.fmt.parseInt(u16, s, 0),
-            else => return error.MatchValueNotConstant,
-        };
+    var n_arms: usize = 0;
+    for (cases) |case| {
         const arm = try compileAST(io, wo, gen, scope, diags, case[1], expected);
         // If the arm's width is statically known, it must agree with the
         // first statically-known arm.
@@ -2931,8 +3006,17 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 ref_bits = b;
             }
         }
-        arms[i] = arm;
-        values[i] = v;
+        if (isCatchAll(gen.ab.tree(), case[0])) {
+            default_arm = arm;
+            continue;
+        }
+        const v = switch (gen.ab.tree().asUnion(case[0])) {
+            .Number => |s| try std.fmt.parseInt(u16, s, 0),
+            else => return error.MatchValueNotConstant,
+        };
+        arms[n_arms] = arm;
+        values[n_arms] = v;
+        n_arms += 1;
     }
 
     // Build gates: g_i = eq(input, const_i). The constant is emitted at
@@ -2940,7 +3024,7 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // equal-length values, e.g. a B32 WHICH result), else at its own
     // natural width.
     var gates: [MaxParams]myc.Builder.Node = undefined;
-    for (0..cases.len) |i| {
+    for (0..n_arms) |i| {
         const v = values[i];
         const cwidth: u8 = if (input.bits) |ib|
             if (ib <= 24) @intCast(ib) else 32
@@ -2950,47 +3034,204 @@ pub fn compileMatch(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         gates[i] = try gen.pb.eq(input.node, c);
     }
 
-    const n = cases.len;
     // The match's static type: the expected type the arms were conformed
     // to, else the arms' common static type when they agree.
     const result_ty: ?myc.DynType = expected orelse blk: {
         var common: ?myc.DynType = null;
-        for (arms[0..n]) |a| {
-            const at = a.ty orelse break :blk null;
+        var mismatch = false;
+        for (arms[0..n_arms]) |a| {
+            const at = a.ty orelse {
+                mismatch = true;
+                break;
+            };
             if (common) |c| {
-                if (!typesMatch(c, at)) break :blk null;
+                if (!typesMatch(c, at)) {
+                    mismatch = true;
+                    break;
+                }
             } else {
                 common = at;
             }
         }
-        break :blk common;
+        if (!mismatch) {
+            if (default_arm) |d| {
+                if (d.ty) |dt| {
+                    if (common) |c| {
+                        if (!typesMatch(c, dt)) mismatch = true;
+                    } else {
+                        common = dt;
+                    }
+                } else {
+                    mismatch = true;
+                }
+            }
+        }
+        break :blk if (mismatch) null else common;
     };
-    // For two arms unite(a0, rest) selects a0 when gate 0 holds, else
-    // rest (defined iff gate 1 holds).
-    if (n == 2) {
-        const a0 = try gen.pb.cond(gates[0], arms[0].node);
-        const a1 = try gen.pb.cond(gates[1], arms[1].node);
-        const rest = try gen.pb.condNot(gates[0], a1);
-        const result = try gen.pb.unite(a0, rest);
-        return .{ .node = result, .bits = ref_bits, .ty = result_ty };
+    var arm_nodes: [MaxParams]myc.Builder.Node = undefined;
+    for (0..n_arms) |i| arm_nodes[i] = arms[i].node;
+    const result = try lowerMatchArms(gen, gates[0..n_arms], arm_nodes[0..n_arms], if (default_arm) |d| d.node else null);
+    return .{ .node = result, .bits = ref_bits, .ty = result_ty };
+}
+
+/// compileLut compiles a lookup table to a Proc value: keys are matched
+/// against the proc's input in order, a `_` key is the catch-all, and the
+/// matching case's value is the result. `in_at`/`out_at` are the declared
+/// types (a lambda's parameter product and return annotation, or an expected
+/// Proc type); a null side is inferred from the cases' common natural type.
+/// The table compiles in its own scope: it can reference compile-time values
+/// but not an enclosing runtime scope.
+pub fn compileLut(
+    ro: stores.RO,
+    zctx: *zmyc.Ctx,
+    io: std.Io,
+    wo: stores.WO,
+    alloc: std.mem.Allocator,
+    diags: *Diagnostics,
+    ab: *astx.Builder,
+    lut_node: ast_mod.Node,
+    values: *const ValueIndex,
+    builtins: *const ValueIndex,
+    file_scope: *const FileScope,
+    macros: *const MacroIndex,
+    asts: *const AstIndex,
+    analyzer: *myc.Analyzer,
+    in_at: ?myc.AnyType,
+    out_at: ?myc.AnyType,
+) anyerror!myc.AnyValue {
+    const pb = try alloc.create(myc.Builder);
+    defer alloc.destroy(pb);
+    pb.* = myc.Builder.init(alloc);
+    defer pb.deinit();
+    var gen = Gen.init(alloc, pb, ab, values, builtins, file_scope, macros, zctx, asts, ro, analyzer);
+    defer gen.deinit();
+
+    var scope = Scope.init(alloc, null);
+    defer scope.deinit();
+
+    const tree = ab.tree();
+    const raw_cases = switch (tree.asUnion(lut_node)) {
+        .LUT => |t| t,
+        else => return error.ExpectedMatchCases,
+    };
+
+    // Split the cases into gated arms and the `_` catch-all; layout cases
+    // (comments) are dropped. The pre-lowering check has already validated
+    // that keys are unique and the catch-all is last.
+    var keys_buf: [MaxParams]ast_mod.Node = undefined;
+    var arms_buf: [MaxParams]ast_mod.Node = undefined;
+    var default_raw: ?ast_mod.Node = null;
+    var n_cases: usize = 0;
+    for (raw_cases) |case| {
+        if (ast_mod.isLayout(case[0]) or ast_mod.isLayout(case[1])) continue;
+        if (isCatchAll(tree, case[0])) {
+            default_raw = case[1];
+            continue;
+        }
+        if (n_cases == MaxParams) return error.TooManyParameters;
+        keys_buf[n_cases] = case[0];
+        arms_buf[n_cases] = case[1];
+        n_cases += 1;
     }
-    // More than two arms: fold them into a condNot chain. Each arm
-    // cell_i is defined iff its gate g_i holds,no earlier gate holds;
-    // at each unite exactly one operand is defined, so earlier arms
-    // win in order.
-    var cells: [MaxParams]myc.Builder.Node = undefined;
-    for (0..n) |i| {
-        // cell_i is defined iff g_i holds. The gates are mutually exclusive
-        // when the constants are distinct, so at most one cell is defined.
-        cells[i] = try gen.pb.cond(gates[i], arms[i].node);
+    if (n_cases == 0 and default_raw == null) return error.EmptyLut;
+
+    var in_ty: ?myc.DynType = if (in_at) |at| try typeFromAnyType(std.heap.page_allocator, io, ro, at) else null;
+    var out_ty: ?myc.DynType = if (out_at) |at| try typeFromAnyType(std.heap.page_allocator, io, ro, at) else null;
+
+    // Keys compile against the input type once it is known; the first key
+    // (when inferring) fixes the common input type, and a later key that
+    // does not match it is a compile error.
+    var key_codes: [MaxParams]Code = undefined;
+    for (0..n_cases) |i| {
+        const code = try compileAST(io, wo, &gen, &scope, diags, keys_buf[i], in_ty);
+        if (in_ty == null) in_ty = code.ty orelse return error.CannotInfer;
+        key_codes[i] = code;
     }
-    var acc = cells[n - 1];
-    var k: usize = n - 1;
-    while (k > 0) {
-        k -= 1;
-        acc = try gen.pb.unite(cells[k], try gen.pb.condNot(gates[k], acc));
+    // A catch-all-only table has no key to type its input.
+    if (in_ty == null) return error.CannotInfer;
+
+    // Values (and the catch-all arm) compile against the output type once it
+    // is known; the first value (when inferring) fixes the common output
+    // type.
+    var arm_codes: [MaxParams]Code = undefined;
+    for (0..n_cases) |i| {
+        const code = try compileAST(io, wo, &gen, &scope, diags, arms_buf[i], out_ty);
+        if (out_ty == null) out_ty = code.ty orelse return error.CannotInfer;
+        arm_codes[i] = code;
     }
-    return .{ .node = acc, .bits = ref_bits, .ty = result_ty };
+    var default_code: ?Code = null;
+    if (default_raw) |d| {
+        const code = try compileAST(io, wo, &gen, &scope, diags, d, out_ty);
+        if (out_ty == null) out_ty = code.ty orelse return error.CannotInfer;
+        default_code = code;
+    }
+    if (out_ty == null) return error.CannotInfer;
+
+    const in_final = in_at orelse try anyTypeFor(io, wo, in_ty.?);
+    const out_final = out_at orelse try anyTypeFor(io, wo, out_ty.?);
+
+    const input = try pb.input();
+    var gates: [MaxParams]myc.Builder.Node = undefined;
+    var arm_nodes: [MaxParams]myc.Builder.Node = undefined;
+    for (0..n_cases) |i| {
+        gates[i] = try pb.eq(input, key_codes[i].node);
+        arm_nodes[i] = arm_codes[i].node;
+    }
+    var result = try lowerMatchArms(&gen, gates[0..n_cases], arm_nodes[0..n_cases], if (default_code) |d| d.node else null);
+    // Normalize the result to the declared output descriptor. A one-bit
+    // literal's analyzer type is Array[Bit, 1], which must be retyped to the
+    // leaf Bit when the output is Bit; for an array output the craft pins the
+    // exact element descriptor.
+    switch (out_ty.?) {
+        .bit, .array => {
+            const out_ex = try gen.typeNode(io, wo, out_final);
+            result = try pb.craft(out_ex, result);
+        },
+        else => {},
+    }
+    if (result != pb.n - 1) {
+        _ = try pb.identity(result);
+    }
+
+    const data = try gen.finalData(zctx, io, wo);
+    pb.setData(data);
+    const anyprog = try pb.flush(io, wo);
+
+    // Static analysis: the table program is validated like any other proc
+    // program, against the input/output descriptors it was compiled with.
+    const ctx: myc.ProgCtx = .{ .proc = .{ .in = in_final, .out = out_final } };
+    var analysis_store = AnalysisStore{ .ro = ro, .wo = zctx.wo };
+    const rw = analysis_store.rw();
+    var fail: myc.CheckFail = undefined;
+    _ = analyzer.checkReport(io, rw, ctx, anyprog, &fail) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
+        return e;
+    };
+
+    return try makeProcValue(io, wo, in_final, out_final, anyprog, proc_input_flag);
+}
+
+/// compileLutExpr compiles a LUT in a value position. An expected Proc type
+/// supplies the table's input and output types; with no expected type both
+/// sides are inferred from the cases.
+fn compileLutExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    _ = scope;
+    var in_at: ?myc.AnyType = null;
+    var out_at: ?myc.AnyType = null;
+    if (expected) |exp| {
+        switch (classifyExpected(exp)) {
+            .any => {},
+            .bitwidth => return error.CannotInfer,
+            .other => {
+                if (std.meta.activeTag(exp) != .proc) return error.CannotInfer;
+                in_at = exp.proc.in;
+                out_at = exp.proc.out;
+            },
+        }
+    }
+    const proc_value = try compileLut(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, node, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, gen.analyzer, in_at, out_at);
+    const ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, proc_value._type);
+    return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = ty };
 }
 
 /// compileAdd lowers `(add a b)` to an apply of the add32 accelerator
@@ -3758,6 +3999,66 @@ fn compileFlattenList(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
         .node = try gen.pb.apply(try gen.refConst(io, engine), engine_in),
         .ty = out_ty,
     };
+    return conform(io, wo, gen, scope, diags, result, expected, node);
+}
+
+/// compileZip lowers `(#zip a b fn)`: two Arrays of equal, statically-known
+/// length are walked in lockstep, `fn` is applied to each element pair
+/// (packed as the Product of the element types), and the results are
+/// collected into an Array of the proc's declared output type. The walk is
+/// unrolled because the VM's array loop visits one container at a time.
+pub fn compileZip(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    if (children.len != 4) return error.ZipArity;
+    const a_raw = try compileAST(io, wo, gen, scope, diags, children[1], null);
+    const b_raw = try compileAST(io, wo, gen, scope, diags, children[2], null);
+    const a_ty = a_raw.ty orelse return error.ZipUnsupportedContainer;
+    const b_ty = b_raw.ty orelse return error.ZipUnsupportedContainer;
+    if (std.meta.activeTag(a_ty) != .array or std.meta.activeTag(b_ty) != .array) return error.ZipUnsupportedContainer;
+    if (a_ty.array.len != b_ty.array.len) return error.ZipLengthMismatch;
+    const n = a_ty.array.len;
+
+    // Materialize both containers through identity procs so their nodes
+    // carry the Array type the slots read from.
+    const a = try materialize(io, wo, gen, a_raw);
+    const b = try materialize(io, wo, gen, b_raw);
+
+    const zip_fn = try compileProcOperand(io, wo, gen, scope, diags, children[3]);
+    const fp = try procParts(io, wo, gen, zip_fn);
+    // The proc's declared input must be the product of the two element
+    // types. typesMatch is the compiler's coarse model, so a same-shape but
+    // different-typed product is caught later by the analyzer's APPLY check.
+    const pair_fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    defer std.heap.page_allocator.free(pair_fields);
+    pair_fields[0] = a_ty.array.elem;
+    pair_fields[1] = b_ty.array.elem;
+    if (!typesMatch(fp.in_ty, myc.DynType{ .product = pair_fields })) return error.ZipElemMismatch;
+
+    const pair_ex = try gen.typeNode(io, wo, fp.in_at);
+    var bits: myc.Builder.Node = undefined;
+    if (n == 0) {
+        bits = try gen.imm(io, wo, 0, 0);
+    } else {
+        const nodes = try std.heap.page_allocator.alloc(myc.Builder.Node, @intCast(n));
+        defer std.heap.page_allocator.free(nodes);
+        for (0..n) |i| {
+            const sa = try gen.pb.slot(a.node, try gen.pb.indexConst(@intCast(i)));
+            const sb = try gen.pb.slot(b.node, try gen.pb.indexConst(@intCast(i)));
+            const pair = try gen.pb.concat(
+                try wrapUnitAt(io, wo, gen, sa, a_ty.array.elem),
+                try wrapUnitAt(io, wo, gen, sb, b_ty.array.elem),
+            );
+            const pair_node = try gen.pb.craft(pair_ex, pair);
+            const mapped = try applyOperand(gen, io, wo, zip_fn.node, zip_fn.at, pair_node);
+            // CONCAT joins Products or same-element Arrays, so each result is
+            // packed as a unit Product[R] (flattened away by the array craft).
+            nodes[i] = try wrapUnitAt(io, wo, gen, mapped, fp.out_at);
+        }
+        bits = try concatTree(gen, nodes);
+    }
+
+    const out_ty: myc.DynType = .{ .array = .{ .elem = fp.out_at, .len = n } };
+    const out_arr_ex = try gen.typeNode(io, wo, try anyTypeFor(io, wo, out_ty));
+    const result: Code = .{ .node = try gen.pb.craft(out_arr_ex, bits), .ty = out_ty };
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 

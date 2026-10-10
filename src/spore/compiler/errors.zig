@@ -28,9 +28,12 @@ pub const CompileError = ParseError || error{
     UnsortedFileSlice,
     UnsupportedBody,
     UnsupportedExpr,
-    /// LUTUnsupported is raised when a lookup table is used where a value is
-    /// required: only a `#match` case list consumes one.
-    LUTUnsupported,
+    /// EmptyLut is raised when a lookup table has no cases (or only layout),
+    /// so there is no entry to match and no value to return.
+    EmptyLut,
+    /// LutCatchAllNotLast is raised when a lookup table's `_` catch-all key is
+    /// not the last case: the cases after it could never match.
+    LutCatchAllNotLast,
     /// UnknownPrim is raised when an AST `#name` token (at the head of an
     /// SExpr or in a value position) names something that is not one of the
     /// compiler's primitives. It is a semantic error, unlike a syntax error:
@@ -186,6 +189,18 @@ pub const CompileError = ParseError || error{
     /// FlattenUnsupported is raised when `#flatten` is applied to something
     /// other than an Array of Arrays or a List of Lists.
     FlattenUnsupported,
+    /// ZipArity is raised when `#zip` does not take exactly three arguments:
+    /// two arrays and a proc.
+    ZipArity,
+    /// ZipUnsupportedContainer is raised when `#zip` is applied to something
+    /// other than two known-size Arrays.
+    ZipUnsupportedContainer,
+    /// ZipLengthMismatch is raised when `#zip`'s two arrays have different
+    /// lengths.
+    ZipLengthMismatch,
+    /// ZipElemMismatch is raised when a `#zip` proc's declared input type is
+    /// not the product of the two arrays' element types.
+    ZipElemMismatch,
     /// ExportQualifier is raised when an assignment label writes to a
     /// qualified namespace (`q.a = v`): only a body's own exports
     /// (`.a = v`) are writable; imports bind read-only aliases.
@@ -238,7 +253,8 @@ fn friendlyMsg(e: anyerror) []const u8 {
     return switch (e) {
         error.CannotInfer => "could not figure out how to compile into the desired type",
         error.UnsupportedExpr => "unsupported expression",
-        error.LUTUnsupported => "a lookup table is only valid as a #match case list",
+        error.EmptyLut => "a lookup table must have at least one case",
+        error.LutCatchAllNotLast => "a `_` catch-all must be the last case",
         error.UnsupportedBody => "unsupported expression form",
         error.EmptyBody => "a body must contain a final expression",
         error.UndefinedSymbol => "undefined symbol",
@@ -299,6 +315,10 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.FilterPredicateMismatch => "filter proc must return Bit",
         error.FlattenArity => "flatten takes a nested container",
         error.FlattenUnsupported => "flatten supports only arrays of arrays and lists of lists",
+        error.ZipArity => "zip takes two arrays and a proc",
+        error.ZipUnsupportedContainer => "zip supports only known-size arrays",
+        error.ZipLengthMismatch => "zip arrays must have the same length",
+        error.ZipElemMismatch => "zip proc's input type must be the product of the element types",
         error.WhichNonSum => "which requires a statically-known Sum or tagged union; unwrap an erased value first",
         error.ExportQualifier => "cannot write to a qualified namespace; assign to plain names or to the exports with .name = value",
         error.ReadUnderscore => "_ discards a value and cannot be read",

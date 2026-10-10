@@ -295,3 +295,38 @@ test "parser decodes LUT cases" {
     // The trailing comma after the last case is recorded for the printer.
     try std.testing.expect(value.trailing_comma);
 }
+
+test "parser decodes a lookup table as a lambda body" {
+    const allocator = std.testing.allocator;
+    // A `{...}` after the return type is a LUT body when its top-level
+    // separator is `=>` (a table-defined proc), not a Spore block.
+    var parsed = try parse(allocator, ".and = \\(a: #Bit, b: #Bit) #Bit {\n    {0, 0} => 0,\n    _ => 1,\n}");
+    defer parsed.deinit(allocator);
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+
+    const value = switch (elems[0]) {
+        .bind => |b| b.value,
+        .loose => return error.ExpectedBind,
+    };
+    const lambda = value.asUnion(parsed.buf, parsed.nodes.items).Lambda;
+    try std.testing.expectEqual(ast.Tag.LUT, lambda.body.tag);
+    const cases = lambda.body.asUnion(parsed.buf, parsed.nodes.items).LUT;
+    const kept = for (cases) |case| {
+        if (case[0].tag != .Comment and case[0].tag != .Newline) break case;
+    } else null;
+    try std.testing.expect(kept != null);
+    try std.testing.expectEqual(ast.Tag.Tuple, kept.?[0].tag);
+
+    // A brace body with no `=>` stays a Spore block.
+    var spore_body = try parse(allocator, ".f = \\(x: B8) B8 { x }");
+    defer spore_body.deinit(allocator);
+    const spore_elems = try spore_body.elements(allocator);
+    defer allocator.free(spore_elems);
+    const spore_value = switch (spore_elems[0]) {
+        .bind => |b| b.value,
+        .loose => return error.ExpectedBind,
+    };
+    const spore_lambda = spore_value.asUnion(spore_body.buf, spore_body.nodes.items).Lambda;
+    try std.testing.expectEqual(ast.Tag.Spore, spore_lambda.body.tag);
+}

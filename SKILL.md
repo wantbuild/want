@@ -466,8 +466,12 @@ S.field                       // AnyType of the struct field
 U.case                        // AnyType of the tagged-union case
 E.variant                     // the enum value named variant
 
-// LUTs: key => value cases; #match's case list
-{0 => "zero", 1 => "one"}    // match (keys are constant values)
+// LUTs: key => value cases; a table compiles to a proc
+{0 => "zero", 1 => "one"}    // match / lookup (keys are constant values)
+\(a: #Bit, b: #Bit) #Bit {   // table-defined proc: keys match {a, b}
+  {0, 0} => 0,
+  _ => 1,                    // `_` is the catch-all; it must be last
+}
 
 // Bodies: statements in braces; value is the last single expression
 {
@@ -552,7 +556,7 @@ All intrinsics start with `#`. Common ones:
 | `(#import "path")` | Import a package; assign it to a symbol. `want:`/`core:` select a standard library; no prefix means the importing file's own source. |
 | `(#macro (params) body)` | Compile-time macro. |
 | `(#test "desc" proc)` | Register a test; the runner runs every `test/…`. |
-| `(#match input {v => expr, ...})` | Compare `input` against each case's value with `#eq`; first match wins. All arms share a type. A colon-pair case list (`{v: expr}`) is a compile error. |
+| `(#match input {v => expr, ...})` | Compare `input` against each case's value with `#eq`; first match wins. All arms share a type; a `_` key is the default arm (last). A colon-pair case list (`{v: expr}`) is a compile error. |
 | `(#which value)` | Case index (B32) of a sum / tagged union. |
 | `(#apply proc arg)` | Apply a proc. |
 | `(#eval lazy)` | Force a lazy. |
@@ -560,6 +564,7 @@ All intrinsics start with `#`. Common ones:
 | `(#map container proc)` | Map over a known-size array or a list. |
 | `(#filter list pred)` | Keep list elements for which `pred` returns `1` (Bit). |
 | `(#flatten nested)` | One level: `Array[Array[T,m],n]`→`Array[T,n*m]`, `List[List[T]]`→`List[T]`. |
+| `(#zip a b proc)` | Zip two equal-length arrays: apply `proc: Proc[Product[A,B],R]` pairwise → `Array[R,n]`. |
 | `(#loop init shouldRun transition)` | Iterate; `shouldRun: Proc[T,Bit]`, `transition: Proc[T,T]`. |
 | `(#list [a, b, c])` | Build a `List` from an array literal. |
 | `(#listslot list i)` | Element `i` of a list. |

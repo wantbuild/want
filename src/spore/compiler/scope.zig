@@ -125,6 +125,7 @@ pub const Prim = enum {
     map,
     filter,
     flatten,
+    zip,
 
     uncraft,
     which,
@@ -180,6 +181,7 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "map", Prim.map },
         .{ "filter", Prim.filter },
         .{ "flatten", Prim.flatten },
+        .{ "zip", Prim.zip },
         .{ "uncraft", Prim.uncraft },
         .{ "which", Prim.which },
         .{ "Array", Prim.Array },

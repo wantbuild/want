@@ -1749,13 +1749,221 @@ test "match case list rejects a repeated key" {
     try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
 }
 
-test "lookup table used as a value is rejected" {
+test "a lookup table compiles to a proc with an inferred in and out" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // With no expected type, a table's natural type is Proc[In, Out]: the
+    // keys' and values' common natural types. Here In is Product[Bit, Bit]
+    // (the tuple keys) and Out is Bit.
+    const source =
+        \\.and = {
+        \\  {0, 0} => 0,
+        \\  {1, 0} => 0,
+        \\  {0, 1} => 0,
+        \\  {1, 1} => 1,
+        \\}
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "and");
+    try std.testing.expectEqual(.PROC, proc_value._type.type2.code);
+
+    var ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), proc_value._type);
+    defer ht.deinit();
+    const p = ht.x.proc;
+    var in_ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), p.in);
+    defer in_ht.deinit();
+    try std.testing.expect(in_ht.x == .product);
+    try std.testing.expectEqual(@as(usize, 2), in_ht.x.product.len);
+    var out_ht = try myc.ManagedType.init(r.io(), std.testing.allocator, r.ro(), p.out);
+    defer out_ht.deinit();
+    try std.testing.expect(out_ht.x == .bit);
+
+    const Inner = myc.Product(&.{ u1, u1 });
+    const args = try myc.AnyValue.init(Inner, r.io(), r.wo(), Inner{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 1) } });
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, bool, true);
+}
+
+test "a lambda with a lookup table body matches its parameters" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The declared parameter list types the table's input and the return
+    // annotation types its output; the tuple keys are matched against the
+    // input product `{a, b}`.
+    const source =
+        \\.xor = \(a: #Bit, b: #Bit) #Bit {
+        \\  {0, 0} => 0,
+        \\  {1, 0} => 1,
+        \\  {0, 1} => 1,
+        \\  {1, 1} => 0,
+        \\}
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "xor");
+
+    const InputT = myc.Product(&.{ u1, u1 });
+    // {1, 0} => 1
+    {
+        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 0) } });
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, true);
+    }
+    // {1, 1} => 0
+    {
+        const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{ .@"0" = @as(u1, 1), .@"1" = @as(u1, 1) } });
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, false);
+    }
+}
+
+test "a lookup table catch-all matches the remaining input" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // `_` is the default arm: any input that does not match an earlier key.
+    const source = ".f = \\(x: B8) B8 { 0 => 10, _ => 20 }\n";
+    const proc_value = try r.compileSymbol(source, "f");
+    {
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 0);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 10);
+    }
+    {
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 7);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 20);
+    }
+}
+
+test "a lookup table coerces to an expected proc type" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The type application sets the table's in/out to B8, widening the case
+    // literals; passing the table where a Proc[B8, B8] parameter is expected
+    // coerces it the same way. The coerced proc takes a B8 cell directly.
+    const source =
+        \\.f = ((#Proc B8 B8) { 0 => 10, 1 => 20 })
+        \\.pick = \(p: (#Proc B8 B8)) (#Proc B8 B8) {p}
+        \\.g = (pick { 0 => 10, 1 => 20 })
+        \\
+    ;
+    {
+        const proc_value = try r.compileSymbol(source, "f");
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 1);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 20);
+    }
+    {
+        const proc_value = try r.compileSymbol(source, "g");
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 0);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 10);
+    }
+}
+
+test "a #Bit proc type application coerces a lookup table" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The expected (#Proc #Bit #Bit) supplies both sides through the
+    // ordinary type-expression and LUT-coercion paths; nothing here is
+    // special-cased for Bit or Proc.
+    const source = ".f = ((#Proc #Bit #Bit) { 0 => 1, 1 => 0 })\n";
+    const proc_value = try r.compileSymbol(source, "f");
+    {
+        const args = try myc.AnyValue.init(bool, r.io(), r.wo(), true);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, false);
+    }
+    {
+        const args = try myc.AnyValue.init(bool, r.io(), r.wo(), false);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, bool, true);
+    }
+}
+
+test "match accepts a catch-all case" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const source = ".f = \\(x: B8) B8 { (#match x { 0 => 10, _ => 20 }) }\n";
+    const proc_value = try r.compileSymbol(source, "f");
+    {
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 0);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 10);
+    }
+    {
+        const args = try myc.AnyValue.init(u8, r.io(), r.wo(), 3);
+        const result = try r.runProc(proc_value, args);
+        try expectValue(&r, result, u8, 20);
+    }
+}
+
+test "a lookup table must infer one exact type per side" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B8) B8 {{1 => 2}}\n");
+    // The values 1 and 256 have different natural widths, so there is no
+    // common output type to infer; an explicit return type widens both.
+    _ = try compileSource(&d.store, &d.diags, ".f = { 0 => 1, 1 => 256 }\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("a lookup table is only valid as a #match case list", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("could not figure out how to compile into the desired type", d.diags.items.items[0].msg);
+}
+
+test "a `_` catch-all must be the last case" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B8) B8 { _ => 1, 0 => 2 }\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a `_` catch-all must be the last case", d.diags.items.items[0].msg);
+}
+
+test "zip applies a proc pairwise over two arrays" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The table's inferred type is Proc[Product[Bit, Bit], Bit], matching
+    // the element product of the two B32 arrays; the result is an
+    // Array[Bit, 32] (a B32).
+    const source =
+        \\.and = {
+        \\  {0, 0} => 0,
+        \\  {1, 0} => 0,
+        \\  {0, 1} => 0,
+        \\  {1, 1} => 1,
+        \\}
+        \\.f = \(a: B32, b: B32) B32 { (#zip a b and) }
+        \\
+    ;
+    const proc_value = try r.compileSymbol(source, "f");
+
+    const InputT = myc.Product(&.{ u32, u32 });
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), InputT{ .data = .{ .@"0" = @as(u32, 0b1100), .@"1" = @as(u32, 0b1010) } });
+    const result = try r.runProc(proc_value, args);
+    try expectValue(&r, result, u32, @as(u32, 0b1000));
+}
+
+test "zip rejects arrays of different lengths" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(a: B8, b: B16) B8 { (#zip a b a) }\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("zip arrays must have the same length", d.diags.items.items[0].msg);
+}
+
+test "zip requires arrays" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\(x: B8) B8 { (#zip {1, 2} {3, 4} x) }\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("zip supports only known-size arrays", d.diags.items.items[0].msg);
 }
 
 test "macro expands in expression position" {

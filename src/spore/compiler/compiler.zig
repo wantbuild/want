@@ -336,10 +336,10 @@ pub const Compiler = struct {
         }
 
         // Every parsed LUT is validated before lowering, so duplicate keys
-        // are diagnosed even in unused defs, macro templates, and nested
-        // case lists.
+        // and misplaced catch-alls are diagnosed even in unused defs, macro
+        // templates, and nested case lists.
         for (ctx._asts.items) |root| {
-            try checkLUTDuplicates(diags, self.treeView(), root);
+            try checkLUTs(diags, self.treeView(), root);
         }
 
         // Pass 1 (collect): gather every def's name/AST and resolve import
@@ -899,13 +899,13 @@ pub const Compiler = struct {
     /// descriptor; without one the value takes its natural (inferred) type.
     /// The value is evaluated now, so the result is a constant in the store.
     fn compileValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex, expected_at: ?myc.AnyType) anyerror!myc.AnyValue {
-        // A lambda or a value reference is already a concrete value: compile
-        // it directly so its exact descriptor survives (notably a Proc's
-        // type2.data calling-convention flag, which a rebuilt descriptor
-        // would drop).
+        // A lambda, a lookup table compiled to a proc, or a value reference
+        // is already a concrete value: compile it directly so its exact
+        // descriptor survives (notably a Proc's type2.data calling-convention
+        // flag, which a rebuilt descriptor would drop).
         if (expected_at == null) {
             switch (self.treeView().asUnion(node)) {
-                .Lambda, .Symbol, .DotPair => return self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, node, asts),
+                .Lambda, .Symbol, .DotPair, .LUT => return self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, node, asts),
                 else => {},
             }
         }
@@ -1007,8 +1007,9 @@ pub const Compiler = struct {
     // toAnyValue converts a definition's value node into a mycelium value. A
     // bare symbol is resolved as a reference (imported alias, a locally
     // defined value, or a builtin); a Lambda compiles to a Proc (a top-level
-    // lambda has no enclosing scope, so it never captures); any other node is
-    // treated as a structural literal.
+    // lambda has no enclosing scope, so it never captures); a LUT compiles to
+    // a Proc with both sides inferred; any other node is treated as a
+    // structural literal.
     fn toAnyValue(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex) anyerror!myc.AnyValue {
         const tree = self.treeView();
         // A bare or qualified symbol is a reference: an imported alias, a
@@ -1039,6 +1040,7 @@ pub const Compiler = struct {
                 return error.UndefinedSymbol;
             },
             .Lambda => try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer),
+            .LUT => try codegen.compileLut(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, &self.analyzer, null, null),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`
@@ -1492,14 +1494,15 @@ fn collectDefRefNames(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.N
     return refs;
 }
 
-/// checkLUTDuplicates walks a parsed root and diagnoses every lookup table
+/// checkLUTs walks a parsed root and diagnoses every lookup table
 /// that names the same key twice. Keys compare structurally
 /// (Tree.nodesEqual: literal contents are normalized, composites compare
 /// child-wise); layout cases are skipped, and each duplicate is reported at
-/// the later key's span. The walk continues after a duplicate so every
-/// occurrence in a source is reported, matching the compiler's multi-error
-/// recovery.
-fn checkLUTDuplicates(diags: *Diagnostics, tree: astx.Tree, root: ast_mod.Node) anyerror!void {
+/// the later key's span. A `_` catch-all key must be the last case, so cases
+/// after it can never match and are diagnosed. The walk continues after a
+/// bad case so every occurrence in a source is reported, matching the
+/// compiler's multi-error recovery.
+fn checkLUTs(diags: *Diagnostics, tree: astx.Tree, root: ast_mod.Node) anyerror!void {
     const Ctx = struct {
         tree: astx.Tree,
         diags: *Diagnostics,
@@ -1556,8 +1559,19 @@ fn checkLUTDuplicates(diags: *Diagnostics, tree: astx.Tree, root: ast_mod.Node) 
         }
 
         fn check(c: *@This(), cases: []const ast_mod.Case) anyerror!void {
+            // The last non-layout case; a `_` catch-all elsewhere leaves the
+            // cases after it unreachable.
+            var last: ?usize = null;
             for (cases, 0..) |case, i| {
                 if (ast_mod.isLayout(case[0]) or ast_mod.isLayout(case[1])) continue;
+                last = i;
+            }
+            for (cases, 0..) |case, i| {
+                if (ast_mod.isLayout(case[0]) or ast_mod.isLayout(case[1])) continue;
+                if (c.isCatchAll(case[0]) and last != i) {
+                    const s = c.tree.diagSpan(case[0]);
+                    try errors.recordErr(c.diags, error.LutCatchAllNotLast, s[0], s[1]);
+                }
                 for (cases[0..i]) |prev| {
                     if (ast_mod.isLayout(prev[0]) or ast_mod.isLayout(prev[1])) continue;
                     if (!c.tree.nodesEqual(prev[0], case[0])) continue;
@@ -1566,6 +1580,13 @@ fn checkLUTDuplicates(diags: *Diagnostics, tree: astx.Tree, root: ast_mod.Node) 
                     break;
                 }
             }
+        }
+
+        fn isCatchAll(c: *@This(), node: ast_mod.Node) bool {
+            return switch (c.tree.asUnion(node)) {
+                .Symbol => |s| std.mem.eql(u8, s, "_"),
+                else => false,
+            };
         }
     };
     var ctx = Ctx{ .tree = tree, .diags = diags };

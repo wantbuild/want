@@ -139,8 +139,11 @@ through imports (`pkg.Type.member`).
 
 ### LUT
 A LUT (look-up table) is a comma separated list of Cases, where a Case joins
-a key and a value with `=>`. The `#match` directive's case list is a LUT; a
-case matches when the input equals the case's key.
+a key and a value with `=>`. A LUT compiles to a Proc: the input is compared
+against each case's key in order, and the matching case's value is the
+result. A `_` key is a catch-all that matches anything and must be the last
+case. The `#match` directive's case list is a LUT; a case matches when the
+input equals the case's key.
 ```
 {
   "a" => 123,
@@ -148,9 +151,32 @@ case matches when the input equals the case's key.
   "c" => 789,
 }
 ```
-The compiler rejects a LUT that names the same key more than once. Keys
-compare structurally: composites compare child-wise, and literal contents are
-normalized (e.g. `1` and `01` are the same key).
+The natural type of a LUT is `(#Proc In Out)`, where `In` is the keys'
+common natural type and `Out` is the values' common natural type (all keys
+must share one type and all values one type). An expected Proc type instead
+types the keys and values directly, so a table can be coerced to a wider
+input/output. A lambda whose body is a LUT is a table-defined proc: its
+declared parameter list is the input and its declared return type the
+output, and the keys are matched against that input (for two or more
+parameters, the input is the parameter product, so keys are tuples):
+```
+.AND = \(a: #Bit, b: #Bit) #Bit {
+  {0, 0} => 0,
+  {1, 0} => 0,
+  {0, 1} => 0,
+  {1, 1} => 1,
+}
+
+// A `_` catch-all is the default arm.
+.sign = \(x: B8) B8 {
+  0 => 0,
+  _ => 1,
+}
+```
+The compiler rejects a LUT that names the same key more than once, and a
+`_` catch-all that is not the last case. Keys compare structurally:
+composites compare child-wise, and literal contents are normalized (e.g. `1`
+and `01` are the same key).
 
 ### Lambda
 Lambdas are used to build procedures and closures.
@@ -163,7 +189,8 @@ Lambdas are used to build procedures and closures.
 
 Lambda inputs are written `(name: Type, ...)` — a comma-separated list,
 surrounded by parens. An empty input list is `()`. The removed brace form
-`\{name: Type}` is a parse error.
+`\{name: Type}` is a parse error. The return type is mandatory; a lambda
+whose body is a LUT is a table-defined proc (see LUT).
 
 A lambda that references no enclosing-scope variable compiles to a plain
 `Proc` (its input is `In`). A lambda that captures enclosing-scope variables
@@ -189,6 +216,9 @@ every application.
 `(#flatten container)` concatenates one level of nesting: an
 `Array[Array[T, m], n]` becomes an `Array[T, n*m]`, and a `List[List[T]]`
 becomes a `List[T]`.
+`(#zip a b fn)` walks two Arrays of equal, statically-known length in
+lockstep: `fn` must be a `Proc[Product[A, B], R]` (where `A` and `B` are the
+element types) and the result is an `Array[R, n]`.
 
 ### Lazy
 ```
@@ -284,14 +314,10 @@ bare Sum value is a colon pair with a numeral key naming the active case:
 `E.variant`.
 
 ## Natural Types
-Every expression has a *natural type*: the type it is given when no expected
-type constrains it. An expected type — a lambda parameter or return
+Every expression has a *natural type*: the type it is given when no expected type constrains it.
+An expected type — a lambda parameter or return
 annotation, a struct/union field, an explicit `(T ...)` application, or the
-expected-type map passed to the compiler — supplies context, and under it much
-more coercion is allowed: number widening, a `String` into any string-typed
-position, a tuple into a `#Product`, an array into a `#List`/`#Array`, a
-lambda into a `#Proc`/`#Closure`, a body into a struct/union value, and Bit ↔
-`Array[Bit, 1]`.
+expected-type map passed to the compiler — supplies context, and under it much more coercion is allowed: number widening, a `String` into any string-typed position, a tuple into a `#Product`, an array into a `#List`/`#Array`, a lambda into a `#Proc`/`#Closure`, a LUT into a `#Proc`, a body into a struct/union value, and Bit ↔ `Array[Bit, 1]`.
 
 Without an expected type, the compiler assigns literals their natural types:
 
@@ -304,6 +330,7 @@ Without an expected type, the compiler assigns literals their natural types:
 | `ast.Array` | a `(#List T)` where T is the common natural type of the elements |
 | `ast.String` | `String` |
 | `ast.Lambda` | `(#Proc In Out)` from its annotations |
+| `ast.LUT` | `(#Proc In Out)` where In/Out are the keys'/values' common natural types |
 | `ast.Lazy` | `(#Lazy T)` from its annotation |
 
 Symbols and dotted references take the type of the value they resolve to.
@@ -313,9 +340,8 @@ compile error. Spore code that needs a wider literal than its natural width
 writes it with an explicit type application, e.g. `(B32 42)`.
 
 ## Compiler
-The compiler always produces a Module, from a set of files or from a single
-file (a script). A script is a one-file package: its unassigned top-level
-expression is its result.
+The compiler always produces a Module, from a set of files or from a single file (a script).
+A script is a one-file package: its single unassigned top-level expression is its result.
 
 ### Expected Types
 The compiler takes an expected-type map alongside the package: it maps an
@@ -358,10 +384,10 @@ is stored in the module namespace under the empty name:
   every other namespace entry;
 * an SExpr is compiled to a Lazy, so the consumer decides when to run it.
 ```spore
-\{ctx : Ctx} String { "hello world" }
+\(ctx : Ctx) String { "hello world" }
 ```
 
 Register a test. The runner runs every `test/` symbol in the namespace.
 ```spore
-(#test "name" \{} Unit {0})
+(#test "name" \() Unit {0})
 ```

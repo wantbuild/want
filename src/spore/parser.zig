@@ -550,10 +550,14 @@ fn parseLambda(c: *Ctx, index: *usize) ParseError!ast.Node {
     const out_type = try parseExpr(c, index);
 
     skipWhitespace(c.buf, index);
-    // A `{`-delimited body is a Spore block; any other value is a bare
-    // single-expression body, e.g. `\(x: B8) B8 x`.
+    // A `{`-delimited body is a Spore block, except that a table with
+    // top-level `=>` cases is a LUT body (a table-defined proc). Any other
+    // value is a bare single-expression body, e.g. `\(x: B8) B8 x`.
     const body = if (index.* < c.buf.len and c.buf[index.*] == '{')
-        try parseSpore(c, index)
+        switch (braceKind(c.buf, index.*)) {
+            .lut => try parseLut(c, index),
+            else => try parseSpore(c, index),
+        }
     else
         try parseExpr(c, index);
 

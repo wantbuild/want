@@ -56,7 +56,48 @@ test "JSONSource resolves stdlib packages" {
     try std.testing.expectEqual(@as(usize, 2), bits.len);
     try std.testing.expectEqualStrings("bits.sp", bits[0].name);
     try std.testing.expectEqualStrings(
-        ".B8  = (#Array #Bit 8)\n.B16 = (#Array #Bit 16)\n.B32 = (#Array #Bit 32)\n.B64 = (#Array #Bit 64)\n",
+        \\.B8   = (#Array #Bit 8)
+        \\.B16  = (#Array #Bit 16)
+        \\.B32  = (#Array #Bit 32)
+        \\.B64  = (#Array #Bit 64)
+        \\.B128 = (#Array #Bit 128)
+        \\.B256 = (#Array #Bit 256)
+        \\
+        \\/// AND performs bitwise AND
+        \\.AND = \(a: #Bit, b: #Bit) #Bit {
+        \\    {0, 0} => 0,
+        \\    {1, 0} => 0,
+        \\    {0, 1} => 0,
+        \\    {1, 1} => 1,
+        \\}
+        \\
+        \\/// OR performs OR on two bits
+        \\.OR = \(a: #Bit, b: #Bit) #Bit {
+        \\    {0, 0} => 0,
+        \\    {1, 0} => 1,
+        \\    {0, 1} => 1,
+        \\    {1, 1} => 1,
+        \\}
+        \\
+        \\/// XOR performs XOR on two bits
+        \\.XOR = \(a: #Bit, b: #Bit) #Bit {
+        \\    {0, 0} => 0,
+        \\    {1, 0} => 1,
+        \\    {0, 1} => 1,
+        \\    {1, 1} => 0,
+        \\}
+        \\
+        \\/// b32AND ANDs two B32s bitwise
+        \\.b32AND = \(a: B32, b: B32) B32 {
+        \\    (#zip a b AND)
+        \\}
+        \\
+        \\/// b32OR ORs two B32s bitwise
+        \\.b32OR = \(a: B32, b: B32) B32 {
+        \\    (#zip a b OR)
+        \\}
+        \\
+    ,
         bits[0].contents,
     );
     try std.testing.expectEqualStrings("bits_test.sp", bits[1].name);
@@ -136,9 +177,10 @@ test "session resolves imports and references alias definitions" {
     const module = try buildExpectClean(&session, "pkg");
     try std.testing.expectEqual(@as(usize, 2), module.ns.len);
 
-    // The imported bits package was compiled and cached too.
+    // The imported bits package was compiled and cached too: six bit-width
+    // aliases plus the five exported bit procs.
     const bits_mod = session.modules.get("core:bits").?;
-    try std.testing.expectEqual(@as(usize, 4), bits_mod.ns.len);
+    try std.testing.expectEqual(@as(usize, 11), bits_mod.ns.len);
 }
 
 test "session import binding symbol is user-chosen" {
@@ -177,6 +219,48 @@ test "session compiles the ns stdlib package" {
     defer session.deinit();
 
     _ = try buildExpectClean(&session, "core:ns");
+}
+
+test "session compiles the bits stdlib package" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    _ = try buildExpectClean(&session, "core:bits");
+}
+
+test "the bits stdlib source is canonically formatted" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const files = try spore.Session.StdLib.source().import(std.testing.io, allocator, "bits");
+    var diags: std.ArrayList(spore.Diagnostic) = .empty;
+    defer diags.deinit(allocator);
+    const canonical = try spore.format.formatSource(allocator, files[0].contents, &diags);
+    try std.testing.expectEqualStrings(files[0].contents, canonical);
+}
+
+test "the bits stdlib B32 zip helpers run" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    // b32AND zips the AND table over two B32s: 0b1100 & 0b1010 = 0b1000.
+    const v = try evalScript(&session, u32, std.testing.io, allocator, "bits = (#import \"core:bits\")\n(bits.b32AND (B32 12) (B32 10))\n");
+    try std.testing.expectEqual(@as(u32, 0b1000), v);
 }
 
 test "evalScript optional config fields are optional exports" {
