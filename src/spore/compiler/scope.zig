@@ -6,6 +6,7 @@ pub const stores = @import("stores");
 pub const zmyc = @import("zigcelium");
 pub const myccanon = @import("myccanon");
 pub const cg = @import("codegen.zig");
+pub const astvalue = @import("astvalue.zig");
 
 pub const Code = cg.Code;
 pub const MaxParams = cg.MaxParams;
@@ -49,16 +50,37 @@ pub const ValueIndex = std.HashMapUnmanaged(
     std.hash_map.default_max_load_percentage,
 );
 
-/// MacroDef is a compile-time macro: a tuple of parameter symbols whose
-/// occurrences in `body` are replaced by the call's arguments. Macros have
-/// no runtime representation, so they are dropped from module output.
-pub const MacroDef = astx.MacroDef;
+/// FnrDef is a find-and-replace macro: a tuple of parameter symbols whose
+/// occurrences in `body` are replaced by the call's argument forms.
+pub const FnrDef = struct {
+    params: []const ast_mod.Node,
+    body: ast_mod.Node,
+};
+
+/// FuncDef is a function macro: a function whose parameters are all #AST and
+/// whose result is #AST. A call evaluates the function at compile time (each
+/// argument form is passed as its AST) and compiles the AST it returns.
+pub const FuncDef = struct {
+    /// fn_node is the function expression: a `\...` lambda node, or a symbol
+    /// (or dotted name) naming a lambda def.
+    fn_node: ast_mod.Node,
+    /// scope is the file scope the definition appeared in, so the function
+    /// body resolves that file's import aliases.
+    scope: *const FileScope,
+};
+
+/// MacroDef is one compile-time macro. Macros have no runtime
+/// representation, so their definitions are dropped from module output.
+pub const MacroDef = union(enum) {
+    fnr: FnrDef,
+    func: FuncDef,
+};
 
 /// MacroIndex maps a macro name to its definition. The keys are copied and
 /// owned by the index: a macro name taken from source text is a slice into
 /// the Builder's buffer, which later parses grow (reallocating it), yet a
-/// macro is expanded long after it is collected. A `MacroDef`'s parameters
-/// are likewise copied (see macroDefn).
+/// macro is expanded long after it is collected. A `FnrDef`'s parameters are
+/// likewise copied (see fnrDefn).
 pub const MacroIndex = struct {
     allocator: std.mem.Allocator,
     map: std.StringHashMap(MacroDef),
@@ -137,6 +159,15 @@ pub const Prim = enum {
     Base,
     which,
 
+    /// compileAST takes a compile-time AST value and compiles the AST it
+    /// holds at the call site.
+    compileAST,
+    /// TypeOf returns an AnyType holding the static type of its operand.
+    TypeOf,
+    /// TypeOfEval returns an AnyType holding the type a compile-time AST
+    /// would evaluate to.
+    TypeOfEval,
+
     Array,
     Sum,
     Product,
@@ -146,6 +177,7 @@ pub const Prim = enum {
     TaggedUnion,
     Enum,
     Bit,
+    AST,
     Lazy,
     Proc,
     Port,
@@ -153,6 +185,10 @@ pub const Prim = enum {
     Closure,
 
     lazy,
+    /// fnr is the find-and-replace macro definition: `(#fnr (params) body)`.
+    fnr,
+    /// macro is the function macro definition: `(#macro fn)` where fn is a
+    /// function of #AST values returning #AST.
     macro,
 };
 
@@ -196,6 +232,9 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "base", Prim.base },
         .{ "Base", Prim.Base },
         .{ "which", Prim.which },
+        .{ "compileAST", Prim.compileAST },
+        .{ "TypeOf", Prim.TypeOf },
+        .{ "TypeOfEval", Prim.TypeOfEval },
         .{ "Array", Prim.Array },
         .{ "Sum", Prim.Sum },
         .{ "Product", Prim.Product },
@@ -205,12 +244,14 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "TaggedUnion", Prim.TaggedUnion },
         .{ "Enum", Prim.Enum },
         .{ "Bit", Prim.Bit },
+        .{ "AST", Prim.AST },
         .{ "Lazy", Prim.Lazy },
         .{ "Proc", Prim.Proc },
         .{ "Port", Prim.Port },
         .{ "Ref", Prim.Ref },
         .{ "Closure", Prim.Closure },
         .{ "lazy", Prim.lazy },
+        .{ "fnr", Prim.fnr },
         .{ "macro", Prim.macro },
     };
     inline for (prims) |p| {
@@ -471,6 +512,9 @@ fn resolveTypeDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, ro:
             .Bit => .{ .bit = .{} },
             .Product => .{ .product = &.{} },
             .Sum => .{ .sum = &.{} },
+            // `#AST` is the type of a quoted node: the value a quote
+            // evaluates to.
+            .AST => try typeFromAnyType(allocator, io, ro, try astvalue.anyType(io, wo)),
             else => error.InvalidTypeExpr,
         },
         .SExpr => |children| try resolveTypeSExprDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children, depth),
@@ -1180,8 +1224,13 @@ pub fn resolveRetType(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *con
         // resolveTypeSym expands it to Bit (n == 1) or Array[Bit, n].
         return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
     }
+    // A bare type primitive (`#Bit`, `#AST`, `#Product`, ...) resolves like a
+    // named type.
+    if (ret.tag == .Prim) {
+        return resolveType(std.heap.page_allocator, io, wo, ro, file_scope, ast_index, tree, ret) catch null;
+    }
     if (ret.tag != .SExpr) return null;
-    const expanded: ?ast_mod.Node = try expandMacro(ab, macros, ret);
+    const expanded: ?ast_mod.Node = try expandMacroSyntax(ab, macros, ret);
     const ty_node = expanded orelse ret;
     const ty_tree = ab.tree();
     const tag = ty_node.tag;
@@ -1385,13 +1434,36 @@ pub fn importPath(alloc: std.mem.Allocator, tree: Tree, children: []const ast_mo
     return tree.stringValue(alloc, path.?);
 }
 
-/// macroDefn validates a `(#macro (params) body)` value and returns the
-/// extracted definition. The head must already resolve to the macro
-/// primitive. `#macro` requires exactly two arguments; the first must be an
-/// SExpr list of symbols, the second is the (unexpanded) template body.
-pub fn macroDefn(tree: Tree, value: ast_mod.Node) anyerror!MacroDef {
+/// MacroCall is a detected macro call: the definition its head resolves to
+/// and the argument forms.
+pub const MacroCall = struct {
+    def: MacroDef,
+    args: []const ast_mod.Node,
+};
+
+/// macroCall reports the macro `node` calls, or null when it is not a macro
+/// call. A macro call is an SExpr whose head is a Symbol naming a macro.
+pub fn macroCall(tree: Tree, macros: *const MacroIndex, node: ast_mod.Node) ?MacroCall {
+    const children = switch (tree.asUnion(node)) {
+        .SExpr => |c| c,
+        else => return null,
+    };
+    if (children.len == 0) return null;
+    const head = switch (children[0].asUnion(tree.buf, tree.nodes)) {
+        .Symbol => |s| s,
+        else => return null,
+    };
+    const def = macros.get(head) orelse return null;
+    return .{ .def = def, .args = children[1..] };
+}
+
+/// fnrDefn validates a `(#fnr (params) body)` value and returns the extracted
+/// definition. The head must already resolve to the `#fnr` primitive. `#fnr`
+/// requires exactly two arguments; the first must be an SExpr list of
+/// symbols, the second is the (unexpanded) template body.
+pub fn fnrDefn(tree: Tree, value: ast_mod.Node) anyerror!FnrDef {
     const children = tree.asUnion(value).SExpr;
-    if (children.len != 3) return error.MacroArity;
+    if (children.len != 3) return error.FnrArity;
     const params = switch (children[1].asUnion(tree.buf, tree.nodes)) {
         .SExpr => |p| p,
         else => return error.ExpectedMacroParams,
@@ -1409,22 +1481,98 @@ pub fn macroDefn(tree: Tree, value: ast_mod.Node) anyerror!MacroDef {
     return .{ .params = stable, .body = children[2] };
 }
 
-/// expandMacro substitutes a macro call's arguments into its body, returning
-/// the expanded Node in the builder's tree when `node` is an SExpr whose head
-/// is a defined macro, or null when it is not a macro call.
-pub fn expandMacro(ab: *astx.Builder, macros: *const MacroIndex, node: ast_mod.Node) !?ast_mod.Node {
-    const tree = ab.tree();
-    const children = switch (tree.asUnion(node)) {
-        .SExpr => |c| c,
-        else => return null,
-    };
-    if (children.len == 0) return null;
-    const head = switch (children[0].asUnion(tree.buf, tree.nodes)) {
-        .Symbol => |s| s,
-        else => return null,
-    };
-    const def = macros.get(head) orelse return null;
-    const args = children[1..];
+/// expandFnr substitutes a find-and-replace macro call's arguments into its
+/// template body and returns the expanded node.
+pub fn expandFnr(ab: *astx.Builder, def: FnrDef, args: []const ast_mod.Node) !ast_mod.Node {
     if (args.len != def.params.len) return error.MacroArity;
-    return @as(?ast_mod.Node, try astx.substitute(ab, def.params, args, def.body));
+    return astx.substitute(ab, def.params, args, def.body);
+}
+
+/// expandMacroSyntax expands a macro call with only the syntactic form
+/// available: a `#fnr` template is substituted, while a function macro is
+/// rejected with MacroNotSupportedHere (its evaluation needs the compiler's
+/// MVM, which return-type annotations do not carry yet). null means `node`
+/// is not a macro call.
+pub fn expandMacroSyntax(ab: *astx.Builder, macros: *const MacroIndex, node: ast_mod.Node) !?ast_mod.Node {
+    const call = macroCall(ab.tree(), macros, node) orelse return null;
+    return switch (call.def) {
+        .fnr => |d| @as(?ast_mod.Node, try expandFnr(ab, d, call.args)),
+        .func => error.MacroNotSupportedHere,
+    };
+}
+
+/// macroLambda resolves a function macro's function expression to its lambda
+/// node: a lambda literal resolves to itself, and a symbol or dotted name
+/// resolves through the AstIndex when it names a def'd lambda. Returns null
+/// when the expression is neither (e.g. a forward reference to a def that has
+/// not been collected, or something that is not a function at all).
+pub fn macroLambda(ast_index: *const AstIndex, tree: Tree, fn_node: ast_mod.Node) ?ast_mod.Node {
+    switch (tree.asUnion(fn_node)) {
+        .Lambda => return fn_node,
+        .Symbol => |s| {
+            const def = ast_index.get(s) orelse return null;
+            return if (def.node.tag == .Lambda) def.node else null;
+        },
+        .DotPair => {
+            var buf: [astx.symbol_name_buf_len]u8 = undefined;
+            const s = tree.symbolName(fn_node, &buf) orelse return null;
+            const def = ast_index.get(s) orelse return null;
+            return if (def.node.tag == .Lambda) def.node else null;
+        },
+        else => return null,
+    }
+}
+
+/// validateMacroFn checks that a function macro's lambda takes only #AST
+/// parameters and returns #AST, returning the parameter count. A lambda that
+/// cannot be resolved, or an annotation that is not #AST, is an error.
+pub fn validateMacroFn(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    wo: stores.WO,
+    ro: stores.RO,
+    file_scope: *const FileScope,
+    ast_index: *const AstIndex,
+    tree: Tree,
+    lambda: ast_mod.Node,
+) anyerror!usize {
+    const lam = tree.lambda(lambda);
+    const inputs = tree.inputs(lam.input);
+    const ast_ty = try astvalue.anyType(io, wo);
+    for (inputs) |pair| {
+        const t = resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, pair[1]) catch return error.MacroParamNotAST;
+        const at = anyTypeFor(io, wo, t) catch return error.MacroParamNotAST;
+        if (at.type2 != ast_ty.type2 or at.ref.cid != ast_ty.ref.cid) return error.MacroParamNotAST;
+    }
+    const ret = resolveType(allocator, io, wo, ro, file_scope, ast_index, tree, lam.out_type) catch return error.MacroReturnNotAST;
+    const ret_at = anyTypeFor(io, wo, ret) catch return error.MacroReturnNotAST;
+    if (ret_at.type2 != ast_ty.type2 or ret_at.ref.cid != ast_ty.ref.cid) return error.MacroReturnNotAST;
+    return inputs.len;
+}
+
+/// macroFnDefn validates a `(#macro fn)` value: the head must resolve to the
+/// new `#macro` primitive, and exactly one function expression must follow.
+/// A lambda literal (or a resolvable named lambda) is checked immediately;
+/// a forward reference to a def'd lambda is checked at its first expansion,
+/// when the AstIndex is complete.
+pub fn macroFnDefn(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    wo: stores.WO,
+    ro: stores.RO,
+    tree: Tree,
+    file_scope: *const FileScope,
+    ast_index: *const AstIndex,
+    value: ast_mod.Node,
+) anyerror!FuncDef {
+    const children = tree.asUnion(value).SExpr;
+    if (children.len != 2) return error.MacroFnArity;
+    const fn_node = children[1];
+    if (macroLambda(ast_index, tree, fn_node)) |lambda| {
+        _ = try validateMacroFn(allocator, io, wo, ro, file_scope, ast_index, tree, lambda);
+    } else switch (tree.asUnion(fn_node)) {
+        .Lambda, .Symbol, .DotPair => {},
+        else => return error.ExpectedMacroFn,
+    }
+    return .{ .fn_node = fn_node, .scope = file_scope };
 }

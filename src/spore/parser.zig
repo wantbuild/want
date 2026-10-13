@@ -240,6 +240,16 @@ fn parseValue(c: *Ctx, index: *usize) ParseError!ast.Node {
 
     const start = index.*;
     const ch = c.buf[index.*];
+    // A leading `'` quotes the next value: the parser wraps it in a Quote
+    // node, and the compiler turns the quoted AST into a #AST value without
+    // compiling it.
+    if (ch == '\'') {
+        index.* += 1;
+        const body = try parseValue(c, index);
+        const beg = c.nodes.items.len;
+        try c.append(body);
+        return mkNode(.Quote, beg, c.nodes.items.len, false);
+    }
     if (ch == '{') {
         // The three brace-delimited literal forms are distinguished by their
         // top-level content: a `=>` makes a LUT, a `,` makes a Tuple, and
@@ -972,7 +982,7 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
 
 fn isDelimiter(ch: u8) bool {
     return switch (ch) {
-        ' ', '\t', '\n', '\r', ',', '{', '}', '[', ']', '(', ')', ':', '=' => true,
+        ' ', '\t', '\n', '\r', ',', '{', '}', '[', ']', '(', ')', ':', '=', '\'' => true,
         else => false,
     };
 }

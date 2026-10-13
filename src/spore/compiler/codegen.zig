@@ -9,6 +9,7 @@ pub const diag = @import("../diag.zig");
 pub const Diagnostics = diag.Diagnostics;
 pub const errors = @import("errors.zig");
 pub const sc = @import("scope.zig");
+pub const astvalue = @import("astvalue.zig");
 const full_adder = @import("full_adder.zig");
 
 pub const Scope = sc.Scope;
@@ -31,13 +32,46 @@ pub const buildUnionType = sc.buildUnionType;
 pub const retExpected = sc.retExpected;
 pub const resolveRetType = sc.resolveRetType;
 pub const paramWidth = sc.paramWidth;
-pub const expandMacro = sc.expandMacro;
+pub const expandMacroSyntax = sc.expandMacroSyntax;
 pub const resolveHeadPrim = sc.resolveHeadPrim;
 pub const classifyLabel = sc.classifyLabel;
 
 /// symbol_name_buf_len is the size of the buffer symbolName/joinDotPair join
 /// a dotted name into.
 pub const symbol_name_buf_len = astx.symbol_name_buf_len;
+
+/// MVM is the interface to a Mycelium VM: the one operation constant folding
+/// and compile-time macro expansion need. codegen owns the type so a Gen can
+/// hold a handle (macro expansion evaluates the macro function mid-compile);
+/// the Compiler re-exports it as `compiler.MVM`. The compiler never imports
+/// mvm; a Session supplies a LocalEval that drives the VM in-process, and the
+/// spore executor a RemoteEval that routes each eval through a cacheable
+/// mvm.eval job.
+pub const MVM = struct {
+    data: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        /// eval evaluates `lazy`, a compiled program together with the
+        /// descriptor of the value it produces, and returns the result as an
+        /// AnyValue (a lazy whose output is AnyValue yields the boxed value it
+        /// produced; any other output is boxed under `lazy.out`).
+        /// Temporaries come from `alloc`; `ro`/`wo` are the compilation's
+        /// store.
+        eval: *const fn (
+            data: *anyopaque,
+            io: std.Io,
+            alloc: std.mem.Allocator,
+            ro: stores.RO,
+            wo: stores.WO,
+            lazy: myc.AnyLazy,
+        ) anyerror!myc.AnyValue,
+    };
+
+    pub fn eval(self: MVM, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, lazy: myc.AnyLazy) anyerror!myc.AnyValue {
+        return self.vtable.eval(self.data, io, alloc, ro, wo, lazy);
+    }
+};
 
 /// NodeSpan is a [beg, end] source range.
 const NodeSpan = struct { beg: u32, end: u32 };
@@ -207,6 +241,11 @@ pub const Code = struct {
     /// null when the type is dynamic (an untyped parameter, a call) or not
     /// tracked by the (width-based) type model.
     ty: ?myc.DynType = null,
+    /// ast is the compile-time AST a code value carries, when it has one: a
+    /// quote's quoted node, or an AST-valued constant decoded from the store.
+    /// `#compileAST` and `#TypeOfEval` consume it; every other lowering
+    /// leaves it null.
+    ast: ?ast_mod.Node = null,
 };
 
 /// ApplyKind selects the instruction a call lowers to: APPLY, or the
@@ -675,6 +714,10 @@ pub const Gen = struct {
     /// compiled Lazy's output is AnyValue regardless of the body's type. The
     /// body still compiles against its declared expected type.
     erase_out: bool = false,
+    /// mvm evaluates compile-time macro expansions. It is borrowed from the
+    /// caller (the Compiler's MVM, or the enclosing Gen for a nested
+    /// program); null means function macros cannot be expanded here.
+    mvm: ?MVM = null,
     /// consts holds the raw value bytes and types of the compile-time
     /// constants a body references (referenced Proc values, string literals,
     /// type descriptors). They are packed into the program's data product so a
@@ -1141,7 +1184,7 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
 /// descriptor is exactly `expected_at` (or AnyValue when `erase` is set or no
 /// expected type is given), so it matches `unwrapAnyValue(myc.Lazy(MT))` for
 /// the caller's `MT`.
-pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, expected_at: ?myc.AnyType, analyzer: *myc.Analyzer, erase: bool) anyerror!myc.AnyValue {
+pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, expected_at: ?myc.AnyType, analyzer: *myc.Analyzer, erase: bool, mvm: ?MVM) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
@@ -1149,6 +1192,7 @@ pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: st
     var gen = Gen.init(alloc, pb, ab, values, builtins, file_scope, macros, zctx, asts, ro, analyzer);
     defer gen.deinit();
     gen.erase_out = erase;
+    gen.mvm = mvm;
 
     var scope = Scope.init(alloc, null);
     defer scope.deinit();
@@ -1185,9 +1229,9 @@ pub fn compileScriptProgramAt(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: st
 /// compileScriptProgram is compileScriptProgramAt with the expected result
 /// type named as a comptime Zig type `T`: its marshaled descriptor is derived
 /// and used as the expected output.
-pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
+pub fn compileScriptProgram(comptime T: type, ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, body: ast_mod.Node, diag_beg: u32, diag_end: u32, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, analyzer: *myc.Analyzer, mvm: ?MVM) anyerror!myc.AnyValue {
     const expected_at = try zmyc.deriveAnyType(scriptMarshaledType(T), io, wo);
-    return compileScriptProgramAt(ro, zctx, io, wo, alloc, diags, ab, body, diag_beg, diag_end, values, builtins, file_scope, macros, asts, expected_at, analyzer, false);
+    return compileScriptProgramAt(ro, zctx, io, wo, alloc, diags, ab, body, diag_beg, diag_end, values, builtins, file_scope, macros, asts, expected_at, analyzer, false, mvm);
 }
 
 /// scriptMarshaledType is the mycelium (marshaled) type a script result of Zig
@@ -1219,7 +1263,7 @@ pub fn makeLazyValue(comptime T: type, zctx: *zmyc.Ctx, io: std.Io, anyprog: myc
 /// selects the closure/proc shape (see LambdaKind); `parent` is the scope
 /// at the lambda's position, used to determine which enclosing-scope
 /// variables the lambda closes over.
-pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, lambda_node: ast_mod.Node, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*Scope, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
+pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, lambda_node: ast_mod.Node, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, kind: LambdaKind, parent: ?*Scope, analyzer: *myc.Analyzer, mvm: ?MVM) anyerror!myc.AnyValue {
     const lam = ab.tree().lambda(lambda_node);
     const params = ab.tree().inputs(lam.input);
     const n = params.len;
@@ -1237,7 +1281,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
             (resolveType(std.heap.page_allocator, io, wo, ro, file_scope, asts, ab.tree(), lam.out_type) catch null) orelse
             return error.CannotInfer;
         const out_at = try anyTypeFor(io, wo, out_ty);
-        return compileLut(ro, zctx, io, wo, alloc, diags, ab, lam.body, values, builtins, file_scope, macros, asts, analyzer, in_at, out_at);
+        return compileLut(ro, zctx, io, wo, alloc, diags, ab, lam.body, values, builtins, file_scope, macros, asts, analyzer, in_at, out_at, mvm);
     }
     // Copy the parameter pairs: resolveRetType below can expand a macro and
     // reallocate the Builder's node array, invalidating the slice.
@@ -1258,7 +1302,7 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
         .auto => captures.len > 0,
     };
     inline for (0..MaxParams + 1) |k| {
-        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, ab, k, param_buf[0..n], expected orelse ret_ty, ret_ty, lam.body, values, builtins, file_scope, macros, asts, closure, captures, analyzer);
+        if (n == k) return try compileLambdaN(ro, zctx, io, wo, alloc, diags, ab, k, param_buf[0..n], expected orelse ret_ty, ret_ty, lam.body, values, builtins, file_scope, macros, asts, closure, captures, analyzer, mvm);
     }
     return error.TooManyParameters;
 }
@@ -1274,12 +1318,13 @@ pub fn compileLambda(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, 
 /// program's result. Each top-level body expression is compiled
 /// independently: a failed one is recorded in `diags` and skipped so
 /// later expressions still compile.
-pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, comptime n: usize, params: []const [2]ast_mod.Node, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.Node, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture, analyzer: *myc.Analyzer) anyerror!myc.AnyValue {
+pub fn compileLambdaN(ro: stores.RO, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, alloc: std.mem.Allocator, diags: *Diagnostics, ab: *astx.Builder, comptime n: usize, params: []const [2]ast_mod.Node, expected: ?myc.DynType, ret_ty: ?myc.DynType, body: ast_mod.Node, values: *const ValueIndex, builtins: *const ValueIndex, file_scope: *const FileScope, macros: *const MacroIndex, asts: *const AstIndex, closure: bool, captures: []const Capture, analyzer: *myc.Analyzer, mvm: ?MVM) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
     defer pb.deinit();
     var gen = Gen.init(alloc, pb, ab, values, builtins, file_scope, macros, zctx, asts, ro, analyzer);
+    gen.mvm = mvm;
     gen.ret_ty = ret_ty;
     if (!closure and n >= 2) {
         gen.input_flat = flatParamType(io, wo, gen.ro, gen.file_scope, asts, ab.tree(), params);
@@ -1432,11 +1477,20 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
             break :blk compileBodyExpr(io, wo, gen, scope, diags, node, expected);
         },
         .CID => |cid| compileCidLiteral(io, wo, gen, scope, diags, node, cid.cid, expected),
+        // A quote stops compilation: the quoted node is translated into a
+        // #AST value (recorded as a constant) instead of being compiled, and
+        // its node rides along on the Code for #compileAST/#TypeOfEval.
+        .Quote => |quote| compileQuote(io, wo, gen, quote),
         // A bare `#name` in value position has no lowering of its own
-        // (primitives are only meaningful at the head of an SExpr). It is
-        // an unknown primitive unless it resolved at the head of an SExpr,
-        // which compileSExpr handles.
-        .Prim => error.UnknownPrim,
+        // (primitives are only meaningful at the head of an SExpr). `#AST`
+        // is the exception: it evaluates to the type of an AST node, boxed
+        // as an AnyType (the same value `(#anyType #AST)` produces). Every
+        // other primitive resolved at the head of an SExpr is handled by
+        // compileSExpr.
+        .Prim => |p| switch (sc.primFromName(p) orelse return error.UnknownPrim) {
+            .AST => anyTypeBox(io, wo, gen, try astDynType(gen, io, wo)),
+            else => error.UnknownPrim,
+        },
         else => error.UnsupportedExpr,
     };
     // Enforce the expected type at the single point every expression flows
@@ -1444,6 +1498,141 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // AnyValue cell, and a concrete mismatch is reported. Lowering functions
     // that already conform are unaffected (conform is idempotent).
     return conform(io, wo, gen, scope, diags, code, expected, node);
+}
+
+/// astAnyType returns the #AST AnyType descriptor for this compilation,
+/// cached in the compilation's zctx.
+pub fn astAnyType(gen: *Gen, io: std.Io) anyerror!myc.AnyType {
+    return gen.zctx.anyTypeOf(astvalue.marshaledType, io);
+}
+
+/// astDynType loads the #AST type as a DynType.
+pub fn astDynType(gen: *Gen, io: std.Io, wo: stores.WO) anyerror!myc.DynType {
+    return gen.loadDynType(io, wo, try astAnyType(gen, io));
+}
+
+/// astConst decodes a constant value that carries #AST (a quote recorded as
+/// a constant, a def, or an imported symbol) back into a node, or returns
+/// null when the value is not of the #AST type. The decoded nodes are
+/// appended to the compilation's builder under a synthetic source, so a
+/// reference to an AST constant can carry its AST for #compileAST and
+/// #TypeOfEval without a value round trip.
+pub fn astConst(io: std.Io, gen: *Gen, v: myc.AnyValue) anyerror!?ast_mod.Node {
+    const at = try astAnyType(gen, io);
+    if (v._type.type2 != at.type2 or v._type.ref.cid != at.ref.cid) return null;
+    return try astvalue.decodeAnyValue(gen.ab, gen.zctx, io, gen.ro, gen.alloc, v);
+}
+
+/// anyTypeBox records `ty` as an AnyType constant: the value `#anyType T`,
+/// `#TypeOf`, and `#TypeOfEval` produce.
+pub fn anyTypeBox(io: std.Io, wo: stores.WO, gen: *Gen, ty: myc.DynType) anyerror!Code {
+    const at = try anyTypeFor(io, wo, ty);
+    const box_ty: myc.DynType = .{ .any_type = .{} };
+    const box = try gen.addConst(tightBytes(myc.AnyType, &at), try anyTypeFor(io, wo, box_ty));
+    return .{ .node = box, .ty = box_ty };
+}
+
+/// compileQuote lowers a `'node` expression: the quoted node becomes a #AST
+/// value constant, and the node rides on the Code so #compileAST and
+/// #TypeOfEval can compile it directly, keeping its source spans.
+pub fn compileQuote(io: std.Io, wo: stores.WO, gen: *Gen, quote: ast_mod.Quote) anyerror!Code {
+    const av = try astvalue.makeAnyValue(gen.zctx, io, wo, gen.ab.tree(), quote.body);
+    return .{
+        .node = try gen.refConst(io, av),
+        .ty = try gen.loadDynType(io, wo, av._type),
+        .ast = quote.body,
+    };
+}
+
+/// resolveCompileTimeAst compiles `node` as a compile-time #AST expression
+/// and returns the AST it denotes: a quote's node, or an AST constant from a
+/// binding/def/import. It is the operand resolution shared by #compileAST
+/// and #TypeOfEval; the runtime value itself is discarded.
+pub fn resolveCompileTimeAst(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node) anyerror!ast_mod.Node {
+    const opt = try compileAST(io, wo, gen, scope, diags, node, try astDynType(gen, io, wo));
+    return opt.ast orelse return error.CompileTimeASTRequired;
+}
+
+/// evalLazyAny evaluates a compiled Lazy program through `mvm` and returns
+/// the value it produced: an AnyValue carrying the result's own descriptor.
+pub fn evalLazyAny(mvm: MVM, ro: stores.RO, alloc: std.mem.Allocator, io: std.Io, wo: stores.WO, lazy_av: myc.AnyValue) anyerror!myc.AnyValue {
+    const prog = try myc.load(myc.AnyProg, io, ro, lazy_av.ref.cast(myc.AnyProg));
+    const desc = try myc.load(myc.LazyType, io, ro, lazy_av._type.ref.cast(myc.LazyType));
+    return mvm.eval(io, alloc, ro, wo, .{ .prog = prog, .out = desc.out });
+}
+
+/// expandMacroCall expands a macro call: a `#fnr` template is substituted,
+/// and a `#macro` function is evaluated at compile time (with each argument's
+/// form as its AST) and the AST it returns is compiled at the call site.
+/// Returns null when `node` is not a macro call.
+pub fn expandMacroCall(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, node: ast_mod.Node) anyerror!?ast_mod.Node {
+    const call = sc.macroCall(gen.ab.tree(), gen.macros, node) orelse return null;
+    return switch (call.def) {
+        .fnr => |d| @as(?ast_mod.Node, try sc.expandFnr(gen.ab, d, call.args)),
+        .func => |d| @as(?ast_mod.Node, try expandFuncMacro(gen.ro, gen.zctx, gen.mvm, io, wo, gen.alloc, diags, gen.ab, gen.values, gen.builtins, gen.macros, gen.asts, gen.analyzer, d, call.args)),
+    };
+}
+
+/// expandFuncMacro expands a function macro call. The macro's function is
+/// resolved and validated (parameters must be #AST, result #AST), each
+/// argument form is wrapped in a Quote, and `(#apply fn <forms>)` is compiled
+/// as a zero-input program whose output is #AST. That program is evaluated at
+/// compile time through the compiler's MVM, and the AST it produces is
+/// returned as a node for the caller to compile at the call site.
+pub fn expandFuncMacro(
+    ro: stores.RO,
+    zctx: *zmyc.Ctx,
+    mvm: ?MVM,
+    io: std.Io,
+    wo: stores.WO,
+    alloc: std.mem.Allocator,
+    diags: *Diagnostics,
+    ab: *astx.Builder,
+    values: *const ValueIndex,
+    builtins: *const ValueIndex,
+    macros: *const MacroIndex,
+    asts: *const AstIndex,
+    analyzer: *myc.Analyzer,
+    def: sc.FuncDef,
+    args: []const ast_mod.Node,
+) anyerror!ast_mod.Node {
+    const vm = mvm orelse return error.MacroNotSupportedHere;
+    const lambda = sc.macroLambda(asts, ab.tree(), def.fn_node) orelse return error.ExpectedMacroFn;
+    const nparams = try sc.validateMacroFn(alloc, io, wo, ro, def.scope, asts, ab.tree(), lambda);
+
+    // Layout nodes between arguments are formatting, not arguments.
+    var call_args: std.ArrayList(ast_mod.Node) = .empty;
+    defer call_args.deinit(alloc);
+    for (args) |a| {
+        if (ast_mod.isLayout(a)) continue;
+        try call_args.append(alloc, a);
+    }
+    if (call_args.items.len != nparams) return error.MacroArity;
+
+    // Auto-quote every argument form: the function receives the AST of each
+    // argument, not a compiled value of it.
+    const quotes = try alloc.alloc(ast_mod.Node, call_args.items.len);
+    defer alloc.free(quotes);
+    for (call_args.items, 0..) |a, i| quotes[i] = try astx.finishList(ab, .Quote, &.{a});
+    const arg_expr: ast_mod.Node = switch (call_args.items.len) {
+        0 => try astx.finishList(ab, .Tuple, &.{}),
+        1 => quotes[0],
+        else => try astx.finishList(ab, .Tuple, quotes),
+    };
+
+    // Synthesize `(#apply lambda arg-expr)` and compile it as a zero-input
+    // program with output #AST. `#apply` packs a multi-argument call into the
+    // lambda's declared Product[#AST, ...] input.
+    const apply_beg = try ab.addText("<macro>", "#apply");
+    const apply_prim = astx.makeNode(.Prim, apply_beg, apply_beg + 6, false);
+    const call = try astx.finishList(ab, .SExpr, &.{ apply_prim, lambda, arg_expr });
+    const ast_at = try zctx.anyTypeOf(astvalue.marshaledType, io);
+    const lazy_av = try compileScriptProgramAt(ro, zctx, io, wo, alloc, diags, ab, call, 0, 0, values, builtins, def.scope, macros, asts, ast_at, analyzer, false, vm);
+    const result = try evalLazyAny(vm, ro, alloc, io, wo, lazy_av);
+    if (result._type.type2 != ast_at.type2 or result._type.ref.cid != ast_at.ref.cid) {
+        return error.MacroResultNotAST;
+    }
+    return astvalue.decodeAnyValue(ab, zctx, io, ro, alloc, result);
 }
 
 /// compileBodyExpr lowers a nested Body value: assignments and earlier single
@@ -1573,14 +1762,14 @@ pub fn compileSymbolRef(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
                     else => return error.CannotInfer,
                 }
             }
-            return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty };
+            return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty, .ast = try astConst(io, gen, v) };
         }
         // A def'd value of this package (e.g. a constant defined in another
         // file, or a preamble constant): reference it directly, carrying its
         // static type so the position's expected type is checked against it.
         if (gen.values.get(s) orelse gen.builtins.get(s)) |v| {
             const ty = typeFromAnyType(std.heap.page_allocator, io, gen.ro, v._type) catch null;
-            return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty };
+            return .{ .node = try gen.refConst(io, v), .bits = if (ty) |t| dynTypeBits(t) else null, .ty = ty, .ast = try astConst(io, gen, v) };
         }
         diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
         return error.UndefinedSymbol;
@@ -1782,7 +1971,7 @@ pub fn compileLambdaExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, di
     const captures = if (want_proc or is_lut) try gen.alloc.alloc(Capture, 0) else try collectCaptures(gen.alloc, gen.ab.tree(), node, scope);
     defer gen.alloc.free(captures);
     const actual_kind: LambdaKind = if (is_lut) .proc else if (kind == .closure or want_closure) .closure else kind;
-    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, node, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, actual_kind, if (want_proc) null else scope, gen.analyzer);
+    const proc_value = try compileLambda(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, node, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, actual_kind, if (want_proc) null else scope, gen.analyzer, gen.mvm);
     if (captures.len > 0 or actual_kind == .closure) {
         return buildClosureValue(io, wo, gen, proc_value, captures);
     }
@@ -1805,7 +1994,7 @@ pub fn compileLazyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
     }
     const out_at = try anyTypeFor(io, wo, out_ty);
     const sp = nodeSpan(gen, node);
-    const lazy_av = try compileScriptProgramAt(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, lazy.body, sp.beg, sp.end, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, out_at, gen.analyzer, false);
+    const lazy_av = try compileScriptProgramAt(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, lazy.body, sp.beg, sp.end, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, out_at, gen.analyzer, false, gen.mvm);
     const ty = try typeFromAnyType(gen.alloc, io, gen.ro, lazy_av._type);
     return .{ .node = try gen.refConst(io, lazy_av), .bits = null, .ty = ty };
 }
@@ -2587,7 +2776,7 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // A macro-headed type expression (e.g. `(Maybe AnyValue)`, where Maybe is
     // the preamble `(TaggedUnion {nothing: Unit, just: elem})` macro) expands
     // before layout/type resolution.
-    const expanded: ?ast_mod.Node = try expandMacro(gen.ab, gen.macros, children[0]);
+    const expanded: ?ast_mod.Node = try expandMacroCall(io, wo, gen, diags, children[0]);
     const type_expr = expanded orelse children[0];
     // The expansion above may have reallocated the Builder's node array, so
     // take the tree only after it.
@@ -2835,7 +3024,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             // runtime value.
             .Base => {
                 if (kids.len != 2) return error.UnsupportedBody;
-                const expanded: ?ast_mod.Node = try expandMacro(gen.ab, gen.macros, kids[1]);
+                const expanded: ?ast_mod.Node = try expandMacroSyntax(gen.ab, gen.macros, kids[1]);
                 const ty_node = expanded orelse kids[1];
                 const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
                 if (ty != .distinct) return error.InvalidTypeExpr;
@@ -2902,14 +3091,28 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             .post => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 const x = try compileAST(io, wo, gen, scope, diags, kids[1], null);
-                const result: Code = .{ .node = try gen.pb.postRef(x.node) };
+                var result: Code = .{ .node = try gen.pb.postRef(x.node) };
+                // A statically-known operand gives the reference its pointee
+                // type, so a later #load recovers T.
+                if (x.ty) |t| {
+                    result.ty = .{ .ref = .{ .elem = try anyTypeFor(io, wo, t) } };
+                    result.bits = myc.REF_BITS;
+                }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // load(ref) => T
             .load => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 const ref = try compileAST(io, wo, gen, scope, diags, kids[1], null);
-                const result: Code = .{ .node = try gen.pb.loadRef(ref.node) };
+                var result: Code = .{ .node = try gen.pb.loadRef(ref.node) };
+                // A Ref[T]-typed operand loads to T.
+                if (ref.ty) |rt| {
+                    if (rt == .ref) {
+                        const t = try gen.loadDynType(io, wo, rt.ref.elem);
+                        result.ty = t;
+                        result.bits = dynTypeBits(t);
+                    }
+                }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
             // unwrapAnyValue(T, av) => T: checks an AnyValue cell's runtime
@@ -2984,6 +3187,17 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const proc = try compileAST(io, wo, gen, scope, diags, kids[1], null);
                 const input = try compileAST(io, wo, gen, scope, diags, kids[2], null);
                 var input_node = input.node;
+                if (!is_self and input.bits == 0) {
+                    // A zero-width input (the empty tuple) is an Array[Bit,0]
+                    // cell at the analysis level; craft it into the callee's
+                    // declared empty Product so APPLY's shape check passes.
+                    if (proc.ty) |pt| {
+                        if (pt == .proc) {
+                            const exemplar = try gen.typeNode(io, wo, pt.proc.in);
+                            input_node = try gen.pb.craft(exemplar, input_node);
+                        }
+                    }
+                }
                 if (is_self) {
                     if (gen.input_flat) |flat| {
                         // A 3+ parameter recursion's concat-built input is
@@ -2994,6 +3208,18 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                     }
                 }
                 var result: Code = .{ .node = try gen.pb.apply(proc.node, input_node) };
+                if (!is_self) {
+                    // A callee whose static type is a Proc gives the apply a
+                    // statically-known result type: the descriptor's out.
+                    // Any other callee keeps a dynamic result.
+                    if (proc.ty) |pt| {
+                        if (pt == .proc) {
+                            const out = try gen.loadDynType(io, wo, pt.proc.out);
+                            result.ty = out;
+                            result.bits = dynTypeBits(out);
+                        }
+                    }
+                }
                 if (is_self) {
                     // The recursion returns the lambda's own type: the
                     // resolved return type (e.g. (Maybe AnyValue)), or the
@@ -3031,6 +3257,34 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
             ._const => {
                 if (kids.len != 2) return error.UnsupportedBody;
                 return compileAST(io, wo, gen, scope, diags, kids[1], expected);
+            },
+            // compileAST(ast) => T: the operand must be a compile-time AST
+            // (a quote or an AST constant); the node it denotes is compiled
+            // here, so it resolves names in the call site's scope and takes
+            // the call's expected type, like a macro expansion.
+            .compileAST => {
+                if (kids.len != 2) return error.UnsupportedBody;
+                const ast_node = try resolveCompileTimeAst(io, wo, gen, scope, diags, kids[1]);
+                return compileAST(io, wo, gen, scope, diags, ast_node, expected);
+            },
+            // TypeOf(x) => AnyType: the static type of `x`, boxed. The
+            // operand is type-checked but never evaluated: its compiled node
+            // is dead (the VM lowers only the program's final node).
+            .TypeOf => {
+                if (kids.len != 2) return error.UnsupportedBody;
+                const x = try compileAST(io, wo, gen, scope, diags, kids[1], null);
+                const ty = x.ty orelse return error.TypeUnknown;
+                return conform(io, wo, gen, scope, diags, try anyTypeBox(io, wo, gen, ty), expected, node);
+            },
+            // TypeOfEval(ast) => AnyType: the type a compile-time AST would
+            // evaluate to. The AST is compiled for its type only; its node is
+            // dead. It is the static companion of #compileAST.
+            .TypeOfEval => {
+                if (kids.len != 2) return error.UnsupportedBody;
+                const ast_node = try resolveCompileTimeAst(io, wo, gen, scope, diags, kids[1]);
+                const x = try compileAST(io, wo, gen, scope, diags, ast_node, null);
+                const ty = x.ty orelse return error.TypeUnknown;
+                return conform(io, wo, gen, scope, diags, try anyTypeBox(io, wo, gen, ty), expected, node);
             },
             else => return error.UnsupportedBody,
         }
@@ -3335,12 +3589,14 @@ pub fn compileLut(
     analyzer: *myc.Analyzer,
     in_at: ?myc.AnyType,
     out_at: ?myc.AnyType,
+    mvm: ?MVM,
 ) anyerror!myc.AnyValue {
     const pb = try alloc.create(myc.Builder);
     defer alloc.destroy(pb);
     pb.* = myc.Builder.init(alloc);
     defer pb.deinit();
     var gen = Gen.init(alloc, pb, ab, values, builtins, file_scope, macros, zctx, asts, ro, analyzer);
+    gen.mvm = mvm;
     defer gen.deinit();
 
     var scope = Scope.init(alloc, null);
@@ -3474,7 +3730,7 @@ fn compileLutExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
             },
         }
     }
-    const proc_value = try compileLut(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, node, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, gen.analyzer, in_at, out_at);
+    const proc_value = try compileLut(gen.ro, gen.zctx, io, wo, gen.alloc, diags, gen.ab, node, gen.values, gen.builtins, gen.file_scope, gen.macros, gen.asts, gen.analyzer, in_at, out_at, gen.mvm);
     const ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, proc_value._type);
     return .{ .node = try gen.refConst(io, proc_value), .bits = null, .ty = ty };
 }
@@ -3677,12 +3933,12 @@ const ProcOperand = struct {
 fn resolveProcOut(io: std.Io, wo: stores.WO, gen: *Gen, ret: ast_mod.Node) anyerror!?myc.DynType {
     var ast = ret;
     if (ret.tag == .SExpr) {
-        if (try expandMacro(gen.ab, gen.macros, ret)) |e| {
+        if (try expandMacroSyntax(gen.ab, gen.macros, ret)) |e| {
             ast = e;
         }
     }
     switch (ast.tag) {
-        .SExpr, .Symbol, .DotPair => {},
+        .SExpr, .Symbol, .DotPair, .Prim => {},
         else => return null,
     }
     return resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ast) catch null;
@@ -3897,6 +4153,7 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, ou
     pb.* = myc.Builder.init(outer.alloc);
     defer pb.deinit();
     var ng = Gen.init(outer.alloc, pb, outer.ab, outer.values, outer.builtins, outer.file_scope, outer.macros, outer.zctx, outer.asts, outer.ro, outer.analyzer);
+    ng.mvm = outer.mvm;
     ng.ret_ty = out_ty;
     defer ng.deinit();
 
@@ -4542,7 +4799,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     // A `#brace` callee is not expanded: BRACE_APPLY needs the proc value,
     // not its body.
     if (kind == .apply) {
-        if (try expandMacro(gen.ab, gen.macros, node)) |expanded| {
+        if (try expandMacroCall(io, wo, gen, diags, node)) |expanded| {
             return compileAST(io, wo, gen, scope, diags, expanded, expected);
         }
     }

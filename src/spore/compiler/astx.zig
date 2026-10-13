@@ -202,6 +202,7 @@ pub const Tree = struct {
             .Lazy => |l| self.nodesEqual(l.out_type, ub.Lazy.out_type) and
                 self.nodesEqual(l.body, ub.Lazy.body),
             .Spore => |s| self.sporeEqual(s, ub.Spore),
+            .Quote => |q| self.nodesEqual(q.body, ub.Quote.body),
         };
     }
 
@@ -312,6 +313,16 @@ pub const Tree = struct {
                     }
                 }
                 return result;
+            },
+            .Quote => {
+                const q = node.asUnion(self.buf, self.nodes).Quote;
+                const s = self.childSpan(q.body, hint) orelse return null;
+                // Include the leading `'` when the child's span is anchored
+                // in real source; a synthesized quote has none.
+                if (s.beg > 0 and self.buf[s.beg - 1] == '\'') {
+                    return .{ .beg = s.beg - 1, .end = s.end };
+                }
+                return s;
             },
             else => return null,
         }
@@ -522,6 +533,18 @@ pub const Builder = struct {
         return self.nodes.items[self.nodes.items.len - 1];
     }
 
+    /// addText appends raw `bytes` to the unified buffer and records them as
+    /// a synthetic source named `name`, returning the byte offset they start
+    /// at. It is how decoded ASTs (see astvalue.zig) and synthesized nodes
+    /// (macro expansion, #apply wrapping) get leaf text into the tree: the
+    /// text is not parsed, so no nodes are appended.
+    pub fn addText(self: *Builder, name: []const u8, bytes: []const u8) !u32 {
+        const base: u32 = @intCast(self.buf.items.len);
+        try self.sources.append(self.gpa, .{ .base = base, .name = name });
+        try self.buf.appendSlice(self.gpa, bytes);
+        return base;
+    }
+
     /// location formats the source location of the byte `offset` in the
     /// unified buffer as `name:line:col` (1-based line and column). The
     /// name is the last source starting at or before the offset; a script
@@ -555,13 +578,6 @@ fn isBufBased(tag: ast.Tag) bool {
         else => false,
     };
 }
-
-/// MacroDef is a compile-time macro: a tuple of parameter symbols whose
-/// occurrences in `body` are replaced by the call's arguments.
-pub const MacroDef = struct {
-    params: []const ast.Node,
-    body: ast.Node,
-};
 
 /// substitute deep-copies `node`, replacing every Symbol that names one of
 /// `params` with the corresponding `args` node. Leaf nodes are reused (their
@@ -681,6 +697,10 @@ fn substituteStable(b: *Builder, params: []const ast.Node, args: []const ast.Nod
             const body = try substituteStable(b, params, args, lazy.body);
             return finishList(b, .Lazy, &.{ out_type, body });
         },
+        // A quote is data, not code: macro parameters do not substitute into
+        // it. Replacing a parameter inside a quote needs an explicit splice
+        // (not implemented yet), so the node is shared unchanged.
+        .Quote => return node,
         else => return node,
     }
 }

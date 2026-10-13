@@ -26,6 +26,7 @@ pub const Tag = enum(u5) {
     Lambda,
     Lazy,
     Spore,
+    Quote,
 
     _,
 };
@@ -62,8 +63,8 @@ pub const Node = packed struct(u72) {
         /// quotes, "#") its tag implies.
         MissingDecoration,
         /// The Union cannot be represented as a Node: CIDs hold raw bytes,
-        /// and Bind, DotPair, ColonPair, Lambda, and Lazy hold their child
-        /// Nodes by value, so no offset can be derived for them.
+        /// and Bind, DotPair, ColonPair, Lambda, Lazy, and Quote hold their
+        /// child Nodes by value, so no offset can be derived for them.
         Unrepresentable,
     };
 
@@ -156,6 +157,7 @@ pub const Node = packed struct(u72) {
                 .out_type = nodes[self.beg],
                 .body = nodes[self.beg + 1],
             } },
+            .Quote => .{ .Quote = .{ .body = nodes[self.beg] } },
         };
     }
 
@@ -290,6 +292,13 @@ pub const Lazy = struct {
     body: Node,
 };
 
+/// Quote is a `'node` node: the single child is the quoted expression. It
+/// has no compilation of its own: the compiler translates the child into a
+/// mycelium value of the #AST type (see DESIGN.md).
+pub const Quote = struct {
+    body: Node,
+};
+
 /// DotPair is two Nodes separated by a `.`: the first is nodes[beg] and the
 /// second is nodes[beg + 1]. Each of the two Nodes is a Symbol, or another
 /// DotPair when the name has more than two segments. In expression position
@@ -371,6 +380,7 @@ pub const Union = union(Tag) {
     Lambda: Lambda,
     Lazy: Lazy,
     Spore: Spore,
+    Quote: Quote,
 };
 
 /// cidFromHex decodes the 64 hex digits of a CID literal. The parser has

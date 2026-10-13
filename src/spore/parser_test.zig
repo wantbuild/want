@@ -65,6 +65,7 @@ test "parser values" {
         .{ .source = "#Struct", .expected = .{ .root_count = 1 } },
         .{ .source = "#TaggedUnion", .expected = .{ .root_count = 1 } },
         .{ .source = "#Enum", .expected = .{ .root_count = 1 } },
+        .{ .source = "#fnr", .expected = .{ .root_count = 1 } },
         .{ .source = "#macro", .expected = .{ .root_count = 1 } },
         .{ .source = "#add", .expected = .{ .root_count = 1 } },
         .{ .source = "#bogus", .expected = .{ .root_count = 1 } },
@@ -131,6 +132,14 @@ test "parser values" {
         .{ .source = "alpha.beta.gamma", .expected = .{ .tag = .DotPair } },
         .{ .source = "alpha..beta", .expected = .{ .err = error.InvalidQSymbol } },
         .{ .source = "alpha_1", .expected = .{ .tag = .Symbol } },
+
+        .{ .source = "'alpha", .expected = .{ .tag = .Quote } },
+        .{ .source = "'(a b)", .expected = .{ .tag = .Quote } },
+        .{ .source = "''x", .expected = .{ .tag = .Quote } },
+        .{ .source = "'{x = 1 x}", .expected = .{ .tag = .Quote } },
+        // `'` delimits tokens: `a'b` is the symbol `a` then the quote of `b`.
+        .{ .source = "a'b", .expected = .{ .root_count = 2 } },
+        .{ .source = "'", .expected = .{ .err = error.UnexpectedEnd } },
     };
 
     for (cases) |case| {
@@ -198,6 +207,30 @@ test "backtick strings take their contents literally and are flagged" {
         try std.testing.expectEqual(want.backticks, node.backticks);
         try std.testing.expectEqualStrings(want.want, node.asUnion(parsed.buf, parsed.nodes.items).String);
     }
+}
+
+test "quotes nest and wrap the following value" {
+    const allocator = std.testing.allocator;
+    var parsed = try parse(allocator, "''x '(a b) '42");
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.diags.items.len);
+
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+    try std.testing.expectEqual(@as(usize, 3), elems.len);
+
+    // ''x is Quote(Quote(Symbol x)).
+    const outer = elems[0].loose.asUnion(parsed.buf, parsed.nodes.items).Quote;
+    const inner = outer.body.asUnion(parsed.buf, parsed.nodes.items).Quote;
+    try std.testing.expectEqual(ast.Tag.Symbol, inner.body.tag);
+
+    // '(a b) is Quote(SExpr).
+    const quoted = elems[1].loose.asUnion(parsed.buf, parsed.nodes.items).Quote;
+    try std.testing.expectEqual(ast.Tag.SExpr, quoted.body.tag);
+
+    // '42 is Quote(Number).
+    const num = elems[2].loose.asUnion(parsed.buf, parsed.nodes.items).Quote;
+    try std.testing.expectEqual(ast.Tag.Number, num.body.tag);
 }
 
 test "an invalid escape is diagnosed and leaves the string contents intact" {

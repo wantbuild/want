@@ -95,9 +95,30 @@ pub const CompileError = ParseError || error{
     /// MacroArity is raised when a macro is called with a number of arguments
     /// that does not match the number of parameters it declares.
     MacroArity,
-    /// ExpectedMacroParams is raised when a `#macro` definition's first
-    /// argument is not a tuple of symbols.
+    /// FnrArity is raised when a `#fnr` definition does not take a parameter
+    /// list and a template body.
+    FnrArity,
+    /// ExpectedMacroParams is raised when a `#fnr` definition's first
+    /// argument is not a list of symbols.
     ExpectedMacroParams,
+    /// MacroFnArity is raised when a `#macro` definition does not take
+    /// exactly one function expression.
+    MacroFnArity,
+    /// ExpectedMacroFn is raised when `#macro`'s argument is neither a lambda
+    /// nor a symbol naming one.
+    ExpectedMacroFn,
+    /// MacroParamNotAST is raised when a function macro's parameter is not
+    /// annotated #AST.
+    MacroParamNotAST,
+    /// MacroReturnNotAST is raised when a function macro does not return
+    /// #AST.
+    MacroReturnNotAST,
+    /// MacroResultNotAST is raised when a function macro's evaluation does
+    /// not produce an #AST value.
+    MacroResultNotAST,
+    /// MacroNotSupportedHere is raised when a function macro is used where
+    /// only a syntactic expansion is possible (a return-type annotation).
+    MacroNotSupportedHere,
     /// CannotCloseOver is raised when a `#proc` lambda references a variable
     /// from the enclosing scope that would have to be captured at runtime:
     /// a proc has no closure-context parameter, so the variable cannot be
@@ -249,6 +270,17 @@ pub const CompileError = ParseError || error{
     /// SmallStringTooLong is raised when a string literal is packed into a
     /// SmallString but exceeds its 31-byte capacity.
     SmallStringTooLong,
+    /// CompileTimeASTRequired is raised when an operand that must be a
+    /// compile-time #AST (the argument of #compileAST or #TypeOfEval) is not
+    /// one: it is not a quote and does not resolve to an AST constant.
+    CompileTimeASTRequired,
+    /// InvalidASTValue is raised when a value claiming to be #AST is
+    /// malformed: a child is not #AST, a case has the wrong number of
+    /// children, or a bind appears outside a Spore.
+    InvalidASTValue,
+    /// TypeUnknown is raised when an expression's static type is not known,
+    /// so #TypeOf/#TypeOfEval has nothing to report.
+    TypeUnknown,
 };
 
 /// recordErr appends a Diagnostic describing a CompileError to `diags`,
@@ -300,7 +332,14 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.CheckNotBit => "#check's value must be a Bit",
         error.PipeArity => "#=> takes a value and at least one proc",
         error.MacroArity => "macro called with the wrong number of arguments",
-        error.ExpectedMacroParams => "macro parameters must be a list of symbols",
+        error.FnrArity => "#fnr takes a parameter list and a template body",
+        error.ExpectedMacroParams => "fnr parameters must be a list of symbols",
+        error.MacroFnArity => "#macro takes one function",
+        error.ExpectedMacroFn => "#macro takes a function: a lambda or a symbol naming one",
+        error.MacroParamNotAST => "a macro's parameters must be #AST",
+        error.MacroReturnNotAST => "a macro function must return #AST",
+        error.MacroResultNotAST => "a macro function did not produce an #AST value",
+        error.MacroNotSupportedHere => "a #macro function cannot be used in a return-type annotation yet",
         error.CannotCloseOver => "variable cannot be closed over at compile time",
         error.ExpectedLambdaValue => "expected a lambda",
         error.StructArityMismatch => "struct literal must name every field exactly once",
@@ -351,6 +390,9 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.SumKeyNumeral => "a sum literal's key is the active case's index: 0: value",
         error.ImportNotExportable => "an import binds a local qualifier symbol; it cannot write to the exports",
         error.SmallStringTooLong => "a SmallString literal must be at most 31 bytes",
+        error.CompileTimeASTRequired => "#compileAST and #TypeOfEval need a compile-time AST: a quoted expression or a reference to one",
+        error.InvalidASTValue => "invalid AST value",
+        error.TypeUnknown => "the expression's type is not statically known",
         error.InvalidStringEscape => "invalid escape sequence in a string; use \\n, \\t, \\r, \\0, \\\\, \\\", \\xHH, or a backtick string for literal bytes",
         // A panic (e.g. a failed #check) that ran during compile-time
         // constant folding has no location detail left to report; the

@@ -1,6 +1,7 @@
 const std = @import("std");
 const ast_mod = @import("../ast.zig");
 const astx = @import("astx.zig");
+const astvalue = @import("astvalue.zig");
 const myc = @import("mycelium");
 const stores = @import("stores");
 const zmyc = @import("zigcelium");
@@ -21,13 +22,14 @@ const AstIndex = sc.AstIndex;
 const ValueIndex = sc.ValueIndex;
 const FileScope = sc.FileScope;
 const MacroIndex = sc.MacroIndex;
+const MacroDef = sc.MacroDef;
 const Prim = sc.Prim;
 const primFromName = sc.primFromName;
 const resolveHeadPrim = sc.resolveHeadPrim;
 const isImport = sc.isImport;
 const importPath = sc.importPath;
-const macroDefn = sc.macroDefn;
-const expandMacro = sc.expandMacro;
+const fnrDefn = sc.fnrDefn;
+const macroFnDefn = sc.macroFnDefn;
 const resolveType = sc.resolveType;
 
 const anyTypeFor = codegen.anyTypeFor;
@@ -146,34 +148,13 @@ pub const Expected = struct {
 };
 
 /// MVM is the compiler's interface to a Mycelium VM: the one operation
-/// constant folding needs. The compiler never imports mvm; a Session supplies
-/// a LocalEval that drives the VM in-process, and the spore executor a
-/// RemoteEval that routes each eval through a cacheable mvm.eval job.
-pub const MVM = struct {
-    data: *anyopaque,
-    vtable: *const VTable,
-
-    pub const VTable = struct {
-        /// eval evaluates `lazy`, a compiled program together with the
-        /// descriptor of the value it produces, and returns the result as an
-        /// AnyValue (a lazy whose output is AnyValue yields the boxed value it
-        /// produced; any other output is boxed under `lazy.out`).
-        /// Temporaries come from `alloc`; `ro`/`wo` are the compilation's
-        /// store.
-        eval: *const fn (
-            data: *anyopaque,
-            io: std.Io,
-            alloc: std.mem.Allocator,
-            ro: stores.RO,
-            wo: stores.WO,
-            lazy: myc.AnyLazy,
-        ) anyerror!myc.AnyValue,
-    };
-
-    pub fn eval(self: MVM, io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, wo: stores.WO, lazy: myc.AnyLazy) anyerror!myc.AnyValue {
-        return self.vtable.eval(self.data, io, alloc, ro, wo, lazy);
-    }
-};
+/// constant folding and macro expansion need. The type lives in codegen (a
+/// Gen holds one so macro expansion can evaluate a macro function mid
+/// compile); this alias keeps the compiler's public name. The compiler never
+/// imports mvm; a Session supplies a LocalEval that drives the VM in-process,
+/// and the spore executor a RemoteEval that routes each eval through a
+/// cacheable mvm.eval job.
+pub const MVM = codegen.MVM;
 
 pub const Compiler = struct {
     const Self = @This();
@@ -195,6 +176,10 @@ pub const Compiler = struct {
     /// name) to the given types. Borrowed from the caller for the compile's
     /// duration.
     expected: Expected = .{},
+    /// preamble_scope is the (empty) file scope a function macro declared in
+    /// the preamble resolves against: the preamble has no imports, and its
+    /// defs resolve as builtins.
+    preamble_scope: FileScope,
     /// ro is the current compilation's read side of the store; Gen uses it
     /// to size craft exemplars. Set at the start of compile/compileSnippet.
     ro: stores.RO = undefined,
@@ -211,12 +196,14 @@ pub const Compiler = struct {
             .imports = imports,
             .mvm = mvm,
             .analyzer = myc.Analyzer.init(allocator),
+            .preamble_scope = FileScope.init(allocator),
         };
     }
 
     pub fn deinit(self: *Self) void {
         self.builder.deinit();
         self.analyzer.deinit();
+        self.preamble_scope.deinit();
     }
 
     fn treeView(self: *const Self) astx.Tree {
@@ -297,11 +284,11 @@ pub const Compiler = struct {
         try ctx._asts.append(self.allocator, preamble_root);
 
         // macro_index resolves Symbols to compile-time macros. It is seeded
-        // from the preamble's `(def X (#macro ...))` declarations, so preamble
+        // from the preamble's `X = (#fnr ...)` / `X = (#macro ...)` declarations, so preamble
         // macros are available globally, then extended by package files. Keys
         // are slices into the embedded preamble or package source, so they are
         // not owned.
-        var macro_index = try self.collectPreambleMacros(self.allocator, preamble_root);
+        var macro_index = try self.collectPreambleMacros(io, wo, ro, self.allocator, preamble_root);
         defer macro_index.deinit();
 
         // zctx caches runtime-derived mycelium type descriptors for this
@@ -622,7 +609,7 @@ pub const Compiler = struct {
                         // source order.
                         if (scope.hasModule(name)) return error.DuplicateSymbol;
                         const spans = tree.diagBindSpan(b.label, b.value);
-                        try self.collectDefName(self.allocator, ast_index, macro_index, def_order.?, scope, name, b.value, spans[0], spans[1]);
+                        try self.collectDefName(io, wo, ro, self.allocator, ast_index, macro_index, def_order.?, scope, name, b.value, spans[0], spans[1]);
                     },
                     .compile => try self.compileDefName(zctx, io, wo, self.allocator, diags, ast_index, values_index, builtins, macro_index, scope, name, b.value),
                 }
@@ -759,32 +746,36 @@ pub const Compiler = struct {
         }
     }
 
-    /// collectPreambleMacros records every `X = (#macro ...)` assignment of
+    /// collectPreambleMacros records every `X = (#fnr ...)` or `X = (#macro ...)` assignment of
     /// the preamble as X -> define, so preamble macros (e.g. the `Maybe` type
     /// constructor) are available globally before any package file is
     /// compiled. The returned definitions reference the preamble's nodes
     /// directly, and the Builder keeps them alive.
-    fn collectPreambleMacros(self: *Self, alloc: std.mem.Allocator, root: ast_mod.Node) !MacroIndex {
+    fn collectPreambleMacros(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, alloc: std.mem.Allocator, root: ast_mod.Node) !MacroIndex {
         var table: MacroIndex = .init(alloc);
 
         const tree = self.treeView();
         const elems = try collectElements(alloc, tree, root);
         defer alloc.free(elems);
+        // The preamble's defs are not in the package AstIndex (they resolve as
+        // builtins), so a function macro there can only use a lambda literal.
+        var empty_index: AstIndex = .{};
         for (elems) |elem| {
             const b = switch (elem) {
                 .bind => |b| b,
                 .loose => continue,
             };
-            // Only `(#macro ...)` values are macro definitions.
-            const is_macro = switch (tree.asUnion(b.value)) {
-                .SExpr => |c| c.len > 0 and switch (c[0].asUnion(tree.buf, tree.nodes)) {
-                    .Prim => |p| primFromName(p) == .macro,
-                    else => false,
-                },
-                else => false,
+            // Only `#fnr`/`#macro` values are macro definitions.
+            const prim: Prim = switch (tree.asUnion(b.value)) {
+                .SExpr => |c| if (c.len > 0) (resolveHeadPrim(tree, c) orelse continue) else continue,
+                else => continue,
             };
-            if (!is_macro) continue;
-            try table.put(tree.labelName(b.label), try macroDefn(tree, b.value));
+            const md: MacroDef = switch (prim) {
+                .fnr => .{ .fnr = try fnrDefn(tree, b.value) },
+                .macro => .{ .func = try macroFnDefn(alloc, io, wo, ro, tree, &self.preamble_scope, &empty_index, b.value) },
+                else => continue,
+            };
+            try table.put(tree.labelName(b.label), md);
         }
         return table;
     }
@@ -794,29 +785,28 @@ pub const Compiler = struct {
     /// `def_order` for the unused-local check, and `scope` — the declaring
     /// file's scope — rides along so the definition's AST resolves against
     /// the imports its own file bound.
-    fn collectDefName(self: *Self, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, def_order: *std.ArrayList(DefName), scope: *const FileScope, name: []const u8, value: ast_mod.Node, beg: u32, end: u32) anyerror!void {
+    fn collectDefName(self: *Self, io: std.Io, wo: stores.WO, ro: stores.RO, alloc: std.mem.Allocator, ast_index: *AstIndex, macro_index: *MacroIndex, def_order: *std.ArrayList(DefName), scope: *const FileScope, name: []const u8, value: ast_mod.Node, beg: u32, end: u32) anyerror!void {
         if (ast_index.contains(name)) {
             return error.DuplicateSymbol;
         }
         try ast_index.put(alloc, name, .{ .node = value, .scope = scope });
         try def_order.append(alloc, .{ .name = name, .beg = beg, .end = end });
 
-        // A value whose SExpr head resolves to `#macro` defines a compile-time
-        // macro: it is validated, stored in the macro table, and dropped from
-        // the runtime namespace (a macro has no runtime representation).
+        // A value whose SExpr head resolves to `#fnr` or `#macro` defines a
+        // compile-time macro: it is validated, stored in the macro table, and
+        // dropped from the runtime namespace (a macro has no runtime
+        // representation).
         const tree = self.treeView();
-        const is_macro = switch (tree.asUnion(value)) {
-            .SExpr => |c| blk: {
-                const p = resolveHeadPrim(tree, c) orelse break :blk false;
-                break :blk p == .macro;
-            },
-            else => false,
+        const prim: ?Prim = switch (tree.asUnion(value)) {
+            .SExpr => |c| resolveHeadPrim(tree, c),
+            else => null,
         };
-        if (is_macro) {
-            const md = try macroDefn(tree, value);
-            try macro_index.put(name, md);
-            return;
-        }
+        const md: MacroDef = switch (prim orelse return) {
+            .fnr => .{ .fnr = try fnrDefn(tree, value) },
+            .macro => .{ .func = try macroFnDefn(alloc, io, wo, ro, tree, scope, ast_index, value) },
+            else => return,
+        };
+        try macro_index.put(name, md);
     }
 
     /// compileDefName lowers one definition (from a top-level assignment) into
@@ -828,7 +818,7 @@ pub const Compiler = struct {
         const is_macro = switch (tree.asUnion(value)) {
             .SExpr => |c| blk: {
                 const p = resolveHeadPrim(tree, c) orelse break :blk false;
-                break :blk p == .macro;
+                break :blk p == .fnr or p == .macro;
             },
             else => false,
         };
@@ -913,7 +903,7 @@ pub const Compiler = struct {
             }
         }
         const spans = self.treeView().diagSpan(node);
-        const lazy_av = try codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, true);
+        const lazy_av = try codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, true, self.mvm);
         const got = try self.evalLazyAny(io, wo, lazy_av);
         const at = expected_at orelse return got;
         if (got._type.type2 == at.type2 and got._type.ref.cid == at.ref.cid) return got;
@@ -931,7 +921,7 @@ pub const Compiler = struct {
     /// (an un-inferable expression is an error).
     fn compileLazy(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, diags: *Diagnostics, values_index: *const ValueIndex, builtins: *const ValueIndex, macro_index: *const MacroIndex, scope: *const FileScope, node: ast_mod.Node, asts: *const AstIndex, expected_at: ?myc.AnyType) anyerror!myc.AnyValue {
         const spans = self.treeView().diagSpan(node);
-        return codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, expected_at == null);
+        return codegen.compileScriptProgramAt(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, spans[0], spans[1], values_index, builtins, scope, macro_index, asts, expected_at, &self.analyzer, expected_at == null, self.mvm);
     }
 
     /// resolveMain finds the package's single unassigned top-level
@@ -1042,14 +1032,18 @@ pub const Compiler = struct {
                 diags.setDetail(error.UndefinedSymbol, "undefined symbol '{s}'", .{s});
                 return error.UndefinedSymbol;
             },
-            .Lambda => try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer),
-            .LUT => try codegen.compileLut(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, &self.analyzer, null, null),
+            .Lambda => try codegen.compileLambda(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, .auto, null, &self.analyzer, self.mvm),
+            .LUT => try codegen.compileLut(self.ro, zctx, io, wo, self.allocator, diags, &self.builder, node, values_index, builtins, scope, macro_index, asts, &self.analyzer, null, null, self.mvm),
             else => blk: {
                 // An SExpr whose head is a defined macro is expanded one level
                 // and the result encoded (recursing), so `(def X (Maybe B8))`
                 // resolves the macro at compile time and drops it from output.
                 if (node.tag == .SExpr) {
-                    if (try expandMacro(&self.builder, macro_index, node)) |expanded| {
+                    if (sc.macroCall(tree, macro_index, node)) |call| {
+                        const expanded: ast_mod.Node = switch (call.def) {
+                            .fnr => |d| try sc.expandFnr(&self.builder, d, call.args),
+                            .func => |d| try codegen.expandFuncMacro(self.ro, zctx, self.mvm, io, wo, self.allocator, diags, &self.builder, values_index, builtins, macro_index, asts, &self.analyzer, d, call.args),
+                        };
                         break :blk try self.toAnyValue(zctx, io, wo, diags, values_index, builtins, macro_index, scope, expanded, asts);
                     }
                     // A `(T v)` value materializes the constant `v` carrying T's
@@ -1100,6 +1094,15 @@ pub const Compiler = struct {
         v_node: ast_mod.Node,
     ) anyerror!myc.AnyValue {
         switch (self.treeView().asUnion(v_node)) {
+            // A quoted node materializes as its #AST value when the expected
+            // type is #AST. (The usual `x = 'foo` path goes through codegen;
+            // this covers a macro-expanded typed constant.)
+            .Quote => |quote| {
+                const want = try astvalue.anyType(io, wo);
+                const got = try anyTypeFor(io, wo, ty);
+                if (want.type2 != got.type2 or want.ref.cid != got.ref.cid) return error.UnsupportedConst;
+                return astvalue.makeAnyValue(zctx, io, wo, self.treeView(), quote.body);
+            },
             .String => {
                 // `(SmallString "lit")` packs the bytes into the inline
                 // small-string Product (31 bytes, 5-bit length, 3 pad bits).
@@ -1183,6 +1186,7 @@ pub const Compiler = struct {
                     expected_at,
                     &self.analyzer,
                     true,
+                    self.mvm,
                 );
                 return self.evalLazyAny(io, wo, lazy_av);
             },
@@ -1356,6 +1360,10 @@ pub const Compiler = struct {
                 const c = std.mem.bytesToValue(stores.CID, cid.cid[0..]);
                 return zmyc.makeAnyValueCtx(zctx, myc.Ref(myc.Opaque), io, myc.Ref(myc.Opaque){ .cid = c });
             },
+            // A quote encodes as its #AST value: macro templates and
+            // macro-generated values that reach here keep the quoted node as
+            // data.
+            .Quote => |quote| return astvalue.makeAnyValue(zctx, io, wo, self.treeView(), quote.body),
             else => return error.UnsupportedExpr,
         }
     }
@@ -1416,6 +1424,10 @@ fn collectUsedNames(alloc: std.mem.Allocator, tree: astx.Tree, roots: []const as
                     try c.walk(lazy.out_type);
                     try c.walk(lazy.body);
                 },
+                // A quote is data, but a name inside it may reach the
+                // compiler through #compileAST; walking it keeps the
+                // unused-local check lenient and orders such defs.
+                .Quote => |quote| try c.walk(quote.body),
                 .Spore => |body| {
                     var it = astx.ElementIterator{ .tree = c.tree, .spore = body };
                     while (it.next()) |elem| switch (elem) {
@@ -1489,6 +1501,10 @@ fn collectDefRefNames(alloc: std.mem.Allocator, tree: astx.Tree, root: ast_mod.N
                     try c.walk(lazy.out_type);
                     try c.walk(lazy.body);
                 },
+                // A quoted name can be compiled by #compileAST, so it orders
+                // the def it names (a purely unused quoted name only adds a
+                // harmless edge).
+                .Quote => |quote| try c.walk(quote.body),
                 .Spore => |body| {
                     var it = astx.ElementIterator{ .tree = c.tree, .spore = body };
                     while (it.next()) |elem| switch (elem) {

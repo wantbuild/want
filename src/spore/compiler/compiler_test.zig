@@ -732,9 +732,9 @@ test "macro definition is dropped from module output" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // A `#macro` definition has no runtime representation, so it must not
+    // A `#fnr` definition has no runtime representation, so it must not
     // appear in the module's namespace.
-    const output = try compileSource(&d.store, &d.diags, ".Maybe = (#macro (elem) (#Sum elem Unit))\n");
+    const output = try compileSource(&d.store, &d.diags, ".Maybe = (#fnr (elem) (#Sum elem Unit))\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
@@ -746,7 +746,7 @@ test "def value expands a macro" {
     // A def value that is a macro call expands the Box macro to the
     // `((#Product B8 B16) {3, 4})` type application.
     // The macro itself stays out of the namespace; only the alias remains.
-    const output = try compileSource(&d.store, &d.diags, ".Box = (#macro (a b) (#Product a b))\n.MyBox = ((Box B8 B16) {3, 4})\n");
+    const output = try compileSource(&d.store, &d.diags, ".Box = (#fnr (a b) (#Product a b))\n.MyBox = ((Box B8 B16) {3, 4})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 1), output.ns.len);
 }
@@ -788,29 +788,29 @@ test "macro called with wrong arity records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".Maybe = (#macro (elem) (#Sum elem Unit))\n.Bad = (Maybe B8 B16)\n");
+    const output = try compileSource(&d.store, &d.diags, ".Maybe = (#fnr (elem) (#Sum elem Unit))\n.Bad = (Maybe B8 B16)\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("macro called with the wrong number of arguments", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
-test "macro with non-symbol parameter records a diag" {
+test "#fnr with a non-symbol parameter records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".Bad = (#macro (42) 1)\n");
+    const output = try compileSource(&d.store, &d.diags, ".Bad = (#fnr (42) 1)\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("macro parameters must be a list of symbols", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("fnr parameters must be a list of symbols", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
-test "macro definition must take exactly two arguments" {
+test "#fnr definition must take exactly two arguments" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".Bad = (#macro (a))\n");
+    const output = try compileSource(&d.store, &d.diags, ".Bad = (#fnr (a))\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
-    try std.testing.expectEqualStrings("macro called with the wrong number of arguments", d.diags.items.items[0].msg);
+    try std.testing.expectEqualStrings("#fnr takes a parameter list and a template body", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
 
@@ -1726,9 +1726,9 @@ test "lookup table rejects a repeated key" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    // A macro body is dropped from the runtime namespace, so the duplicate is
+    // An fnr body is dropped from the runtime namespace, so the duplicate is
     // the only diagnostic the compile reports.
-    const output = try compileSource(&d.store, &d.diags, ".m = (#macro () {\"a\" => 1, \"a\" => 2})\n");
+    const output = try compileSource(&d.store, &d.diags, ".m = (#fnr () {\"a\" => 1, \"a\" => 2})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
@@ -1739,7 +1739,7 @@ test "lookup table key equality normalizes number literals" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // 1 and 01 parse to the same key value.
-    _ = try compileSource(&d.store, &d.diags, ".m = (#macro () {1 => 2, 01 => 3})\n");
+    _ = try compileSource(&d.store, &d.diags, ".m = (#fnr () {1 => 2, 01 => 3})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
 }
@@ -1749,7 +1749,7 @@ test "lookup table key equality is structural" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // Structurally identical tuple keys collide...
-    _ = try compileSource(&d.store, &d.diags, ".m = (#macro () {{a, b} => 1, {a, b} => 2})\n");
+    _ = try compileSource(&d.store, &d.diags, ".m = (#fnr () {{a, b} => 1, {a, b} => 2})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("lookup table repeats a case key", d.diags.items.items[0].msg);
 }
@@ -1759,7 +1759,7 @@ test "lookup table key equality distinguishes structures" {
     defer d.store.deinit();
     defer d.diags.deinit();
     // ...but keys that differ in any leaf do not.
-    const output = try compileSource(&d.store, &d.diags, ".m = (#macro () {{a, b} => 1, {a, c} => 2})\n");
+    const output = try compileSource(&d.store, &d.diags, ".m = (#fnr () {{a, b} => 1, {a, c} => 2})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 0), output.ns.len);
 }
@@ -2060,7 +2060,7 @@ test "macro expands in expression position" {
     // `(Id v)` expands to `v`, so the argument 42 is substituted into the
     // lambda's body. The macro itself is dropped from the namespace.
     const source =
-        \\.Id = (#macro (v) v)
+        \\.Id = (#fnr (v) v)
         \\.f = \() B8 {(Id 42)}
         \\
     ;
@@ -2082,8 +2082,8 @@ test "macro expansion nests so a macro can feed another" {
     // Ibx (identity box) expands to its argument; the Inc macro's call then
     // expands around it, so an inner macro feeds an outer one.
     const source =
-        \\.Ibx = (#macro (x) x)
-        \\.Inc = (#macro (x) (#add x 1))
+        \\.Ibx = (#fnr (x) x)
+        \\.Inc = (#fnr (x) (#add x 1))
         \\.v = (Inc (Ibx (B32 41)))
         \\
     ;
@@ -4586,4 +4586,302 @@ test "product literal rejects a same-width value of the wrong type" {
     // The same guard applies to positional product literals.
     _ = compileSource(&d.store, &d.diags, ".script = \\() String {\"echo hi\"}\n.f = \\() (#Product String) {((#Product String) {script})}\n") catch {};
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+}
+
+// ---------------------------------------------------------------------------
+// Quote / #AST / #compileAST / #TypeOf / #TypeOfEval
+// ---------------------------------------------------------------------------
+
+const astvalue_mod = @import("astvalue.zig");
+
+/// expectAst asserts that a compiled value's descriptor is exactly #AST.
+fn expectAst(r: *Runner, av: myc.AnyValue) !void {
+    const want = try astvalue_mod.anyType(r.io(), r.wo());
+    try std.testing.expectEqual(want.type2, av._type.type2);
+    try std.testing.expectEqual(want.ref.cid, av._type.ref.cid);
+}
+
+test "a quote evaluates to a value of the #AST type" {
+    var r = Runner.init();
+    defer r.deinit();
+    const q = try r.compileSymbol(".q = 'foo\n", "q");
+    try expectAst(&r, q);
+}
+
+test "quoting stops compilation: the quoted code is not compiled" {
+    var r = Runner.init();
+    defer r.deinit();
+    // `missing` is undefined and `#panic` would fault if either were
+    // compiled; the quote keeps them as data.
+    const q = try r.compileSymbol(".q = '(#panic missing)\n", "q");
+    try expectAst(&r, q);
+    const q2 = try r.compileSymbol(".q = ''x\n", "q");
+    try expectAst(&r, q2);
+}
+
+test "compileAST compiles a quoted SExpr at the call site" {
+    var r = Runner.init();
+    defer r.deinit();
+    const x = try r.compileSymbol(".x = (#compileAST '(#add 1 2))\n", "x");
+    try expectValue(&r, x, u32, 3);
+}
+
+test "compileAST splices a quoted body that reads call-site locals" {
+    var r = Runner.init();
+    defer r.deinit();
+    const f = try r.compileSymbol(
+        \\.f = \() B32 {
+        \\  a = (B32 41)
+        \\  q = '(#add a 1)
+        \\  (#compileAST q)
+        \\}
+        \\
+    , "f");
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    const result = try r.runProc(f, args);
+    try expectValue(&r, result, u32, 42);
+}
+
+test "compileAST resolves an AST constant through a top-level def" {
+    var r = Runner.init();
+    defer r.deinit();
+    const x = try r.compileSymbol(".q = '(B32 7)\n.x = (#compileAST q)\n", "x");
+    try expectValue(&r, x, u32, 7);
+}
+
+test "compileAST of a runtime AST records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags, ".f = \\(q: #AST) #AST { (#compileAST q) }\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings(
+        "#compileAST and #TypeOfEval need a compile-time AST: a quoted expression or a reference to one",
+        d.diags.items.items[0].msg,
+    );
+}
+
+test "#TypeOf returns the static type as an AnyType" {
+    var r = Runner.init();
+    defer r.deinit();
+    const same = try r.compileSymbol(".same = (#eq (#TypeOf 1) (#anyType #Bit))\n", "same");
+    try expectValue(&r, same, u1, 1);
+}
+
+test "#TypeOf uses the operand's natural width" {
+    var r = Runner.init();
+    defer r.deinit();
+    const same = try r.compileSymbol(".same = (#eq (#TypeOf 123) (#anyType (#Array Bit 7)))\n", "same");
+    try expectValue(&r, same, u1, 1);
+}
+
+test "#TypeOf of an #AST value is #AST, and bare #AST is the boxed type" {
+    var r = Runner.init();
+    defer r.deinit();
+    const same = try r.compileSymbol(".same = (#eq (#TypeOf 'x) (#anyType #AST))\n", "same");
+    try expectValue(&r, same, u1, 1);
+
+    var r2 = Runner.init();
+    defer r2.deinit();
+    const bare = try r2.compileSymbol(".same = (#eq #AST (#anyType #AST))\n", "same");
+    try expectValue(&r2, bare, u1, 1);
+}
+
+test "#TypeOfEval reports the type a quoted AST would compile to" {
+    var r = Runner.init();
+    defer r.deinit();
+    const same = try r.compileSymbol(".same = (#eq (#TypeOfEval '(#add 1 2)) (#anyType B32))\n", "same");
+    try expectValue(&r, same, u1, 1);
+
+    var r2 = Runner.init();
+    defer r2.deinit();
+    const via_def = try r2.compileSymbol(".q = '(B32 9)\n.same = (#eq (#TypeOfEval q) (#anyType B32))\n", "same");
+    try expectValue(&r2, via_def, u1, 1);
+}
+
+test "compileAST round trips a quoted string literal" {
+    var r = Runner.init();
+    defer r.deinit();
+    // The quoted double-quoted literal keeps its escapes in the #AST value
+    // and decodes them when compiled at the call site.
+    const escaped = try r.compileSymbol(".same = (#eq (#compileAST '\"a\\nb\") \"a\\nb\")\n", "same");
+    try expectValue(&r, escaped, u1, 1);
+
+    var r2 = Runner.init();
+    defer r2.deinit();
+    // A backtick literal stays raw through the round trip.
+    const raw = try r2.compileSymbol(".same = (#eq (#compileAST '`a\\nb`) `a\\nb`)\n", "same");
+    try expectValue(&r2, raw, u1, 1);
+}
+
+// ---------------------------------------------------------------------------
+// #macro: function macros over #AST
+// ---------------------------------------------------------------------------
+
+test "#macro splices its function's result at the call site" {
+    var r = Runner.init();
+    defer r.deinit();
+    // The identity macro returns the form it was given; compiling that form
+    // at the call site is what makes the call evaluate to 3.
+    const x = try r.compileSymbol(".Id = (#macro \\(x: #AST) #AST { x })\n.x = (Id (#add 1 2))\n", "x");
+    try expectValue(&r, x, u32, 3);
+}
+
+test "#macro receives the AST of a call-site local" {
+    var r = Runner.init();
+    defer r.deinit();
+    const f = try r.compileSymbol(
+        \\.Id = (#macro \(x: #AST) #AST { x })
+        \\.f = \() B32 {
+        \\  a = (B32 9)
+        \\  (Id a)
+        \\}
+        \\
+    , "f");
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    const result = try r.runProc(f, args);
+    try expectValue(&r, result, u32, 9);
+}
+
+test "a zero-argument #macro can return a constant AST" {
+    var r = Runner.init();
+    defer r.deinit();
+    const x = try r.compileSymbol(".Answer = (#macro \\() #AST { '(B32 42) })\n.x = (Answer)\n", "x");
+    try expectValue(&r, x, u32, 42);
+}
+
+test "#macro can branch on the form it was given" {
+    var r = Runner.init();
+    defer r.deinit();
+    // 5 is a Number (case 7) and foo is a Symbol (case 3), so the macro
+    // returns 1 for the numeral and 0 otherwise.
+    const src =
+        \\.Kind = (#macro \(x: #AST) #AST {
+        \\  (#match (#which x) {
+        \\    7 => '(B32 1),
+        \\    _ => '(B32 0),
+        \\  })
+        \\})
+        \\.a = (Kind 5)
+        \\.b = (Kind foo)
+        \\
+    ;
+    const a = try r.compileSymbol(src, "a");
+    try expectValue(&r, a, u32, 1);
+    const b = try r.compileSymbol(src, "b");
+    try expectValue(&r, b, u32, 0);
+}
+
+test "#macro takes a symbol naming a lambda def" {
+    var r = Runner.init();
+    defer r.deinit();
+    const x = try r.compileSymbol(".F = \\(x: #AST) #AST { x }\n.Id = (#macro F)\n.x = (Id (#add 2 3))\n", "x");
+    try expectValue(&r, x, u32, 5);
+}
+
+test "#macro argument arity is checked" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags, ".Id = (#macro \\(x: #AST) #AST { x })\n.x = (Id 1 2)\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("macro called with the wrong number of arguments", d.diags.items.items[0].msg);
+}
+
+test "#macro validation rejects a non-function" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags, ".Bad = (#macro 5)\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("#macro takes a function: a lambda or a symbol naming one", d.diags.items.items[0].msg);
+}
+
+test "#macro validation requires #AST parameters and return" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags, ".Bad = (#macro \\(x: AnyValue) #AST { x })\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a macro's parameters must be #AST", d.diags.items.items[0].msg);
+
+    var d2 = fresh();
+    defer d2.store.deinit();
+    defer d2.diags.deinit();
+    _ = compileSource(&d2.store, &d2.diags, ".Bad = (#macro \\(x: #AST) AnyValue { x })\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d2.diags.count());
+    try std.testing.expectEqualStrings("a macro function must return #AST", d2.diags.items.items[0].msg);
+}
+
+test "#TypeOf sees through #post and #load" {
+    var r = Runner.init();
+    defer r.deinit();
+    const post = try r.compileSymbol(".same = (#eq (#TypeOf (#post 1)) (#anyType (#Ref Bit)))\n", "same");
+    try expectValue(&r, post, u1, 1);
+
+    var r2 = Runner.init();
+    defer r2.deinit();
+    const load = try r2.compileSymbol(".same = (#eq (#TypeOf (#load (#post 1))) (#anyType Bit))\n", "same");
+    try expectValue(&r2, load, u1, 1);
+}
+
+test "a function macro in a return annotation records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = compileSource(&d.store, &d.diags, ".Id = (#macro \\(x: #AST) #AST { x })\n.Bad = \\() (Id B8) { 1 }\n") catch {};
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("a #macro function cannot be used in a return-type annotation yet", d.diags.items.items[0].msg);
+}
+
+test "an imported AST constant compiles at the importer's call site" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+
+    // Module "leaf" exports a quote whose form references `a`; the importer
+    // defines its own `a`, and #compileAST resolves the form there.
+    const mod_leaf = try compileSource(&d.store, &d.diags, ".q = '(#add a 37)\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+
+    var imports = compiler_mod.ImportMap.init(std.testing.allocator);
+    defer imports.deinit();
+    try imports.put("leaf", mod_leaf);
+
+    var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
+    defer compiler.deinit();
+    const files = [_]spore.File{
+        .{ .name = "a.sp", .contents = "leaf = (#import \"leaf\")\n.a = (B32 37)\n.x = (#compileAST leaf.q)\n" },
+    };
+    var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
+    defer diags.deinit();
+    const mod = try compiler.compile(std.testing.io, d.store.wo(), d.store.ro(), files[0..], .{}, &diags);
+    try std.testing.expectEqual(@as(usize, 0), diags.count());
+
+    const entries = try zmyc.unmarshal([]myccanon.NSEntry, std.testing.allocator, std.testing.io, d.store.ro(), mod.ns);
+    defer std.testing.allocator.free(entries);
+    var found = false;
+    for (entries) |e| {
+        const key = try zmyc.unmarshal([]u8, std.testing.allocator, std.testing.io, d.store.ro(), e.key);
+        defer std.testing.allocator.free(key);
+        if (!std.mem.eql(u8, key, "x")) continue;
+        found = true;
+        try std.testing.expectEqual(@as(u32, 74), try zmyc.unwrapAnyValue(u32, std.testing.io, std.testing.allocator, d.store.ro(), e.value));
+    }
+    try std.testing.expect(found);
+}
+
+test "a script main can compile quoted ASTs through a Session" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const v = try evalScript(&d.store, &d.diags, u32, "(#add (#compileAST '(B32 1)) (#compileAST '(B32 41)))\n");
+    try std.testing.expectEqual(@as(u32, 42), v);
+}
+
+test "a #AST return annotation carries through calls" {
+    var r = Runner.init();
+    defer r.deinit();
+    const same = try r.compileSymbol(".f = \\() #AST { '(B32 1) }\n.same = (#eq (#TypeOf (f)) (#anyType #AST))\n", "same");
+    try expectValue(&r, same, u1, 1);
 }

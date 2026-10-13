@@ -324,6 +324,10 @@ const Printer = struct {
                 try self.w.writeByte(' ');
                 try self.writeBodyNode(lazy.body, .lambda);
             },
+            .Quote => |quote| {
+                try self.w.writeByte('\'');
+                try self.writeNode(quote.body);
+            },
             .DotPair => |pair| {
                 try self.writeNode(pair[0]);
                 try self.w.writeByte('.');
@@ -763,6 +767,14 @@ const Printer = struct {
                 }
                 return span;
             },
+            .Quote => {
+                const quote = node.asUnion(self.buf, self.nodes).Quote;
+                const s = self.childSpan(quote.body, hint) orelse return null;
+                if (s.beg > 0 and self.buf[s.beg - 1] == '\'') {
+                    return .{ .beg = s.beg - 1, .end = s.end };
+                }
+                return s;
+            },
             else => return null,
         }
     }
@@ -953,6 +965,7 @@ const Printer = struct {
                 if (lazy.body.tag == .Spore) return self.bodyIsVertical(lazy.body.asUnion(self.buf, self.nodes).Spore, .lambda);
                 return self.nodeForces(lazy.body);
             },
+            .Quote => |quote| return self.nodeForces(quote.body),
             else => return false,
         }
     }
@@ -1143,6 +1156,21 @@ test "lambda bodies and literals" {
     for (cases) |case| {
         try expectFormat(allocator, case[0], case[1]);
     }
+}
+
+test "quotes format and round trip" {
+    const allocator = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "'foo", "'foo\n" },
+        .{ "'(a b)", "'(a b)\n" },
+        .{ "''x", "''x\n" },
+        .{ "x = 'foo", "x = 'foo\n" },
+        .{ "x = '(#add 1 2)", "x = '(#add 1 2)\n" },
+        .{ "x = '[1, 2]", "x = '[1, 2]\n" },
+        // A quoted spore body keeps its block layout.
+        .{ "x = '{a = 1\na}", "x = '{\n    a = 1\n\n    a\n}\n" },
+    };
+    for (cases) |case| try expectFormat(allocator, case[0], case[1]);
 }
 
 test "collections and comments" {

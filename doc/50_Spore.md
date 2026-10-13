@@ -283,12 +283,20 @@ A Primitive always starts with `#`, followed by alphanumerics and symbols.
 
 ### Miscellaneous
 - `(#=> data proc)` is the same as `(proc data)`
-- `(#TypeOf 123)` returns the type of `123`, which is `B7`. 
+- `'expr` quotes the next value: it evaluates to an `#AST` value instead of compiling the expression.
+- `#AST` is the type of a quoted AST node.
+- `(#compileAST ast)` compiles a compile-time `#AST` at the call site, so it resolves names in the call site's scope.
+- `(#TypeOfEval ast)` returns the `AnyType` that `(#compileAST ast)` would produce.
+- `(#TypeOf 123)` returns the type of `123`, which is `B7`, without evaluating the expression.
 - `(#TypeOf (#post "abc"))` => `(#Ref String)` and does not evaluate the expression.  `"abc"` will not be posted to the store.
 - `(#anyValue "a string")` creates an AnyValue wrapper containing "a string"
 - `(#anyType #Bit)` creates an AnyType wrapper containing `(#Bit)`
 - `(#unwrapAnyValue Type anyValue)` panics if anyValue does not contain a value of Type and evaluates to an AnyValue
 - `(#unwrapAnyType Type2 anyType)` panics if anyType does not contain a value (it will also be a Type) of Type2
+
+### Macros
+- `X = (#fnr (params) body)` defines a find-and-replace macro: `(X a b)` substitutes the argument forms into `body`.
+- `X = (#macro fn)` defines a function macro: `fn` takes `#AST` arguments and returns `#AST`, and `(X a b)` evaluates it at compile time and compiles the AST it returns.
 
 ## Namespaces
 Symbols in Spore are used to identify values in a namespace.

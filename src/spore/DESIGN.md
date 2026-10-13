@@ -22,6 +22,12 @@ Below are some examples
 #map
 #filter
 #flatten
+#AST
+#compileAST
+#TypeOf
+#TypeOfEval
+#fnr
+#macro
 ```
 
 Whenever the user sees an intrinsic, they know they can't reason about the behavior using only their knowledge of the spore userspace, they have to look at the documentation for the intrinsic.
@@ -251,6 +257,54 @@ result is the last step's output. `data` is compiled against the first
 step's input type, so literals widen to it. The intrinsic is spelled `#=>`,
 one token.
 
+### Quoting and #AST
+A quote is written `'expr` and wraps the next value in a Quote node. The
+compiler does not compile a quote: it translates the quoted AST into a value
+of the `#AST` type, a TaggedUnion with one case per AST node kind (`symbol`,
+`number`, `sexpr`, `tuple`, `lambda`, ...; a Spore statement is the `bind`
+case). Quoted code is data, so `'(#panic missing)` compiles fine even though
+neither the panic nor `missing` is resolved.
+
+`#AST` names the quoted node's type. AST values are ordinary values: they can
+be stored in a body, passed to procs, compared with `#eq`, and inspected
+(`(#which ast)` is the node kind's case index, and `ast.case` reads a case's
+payload).
+
+`(#compileAST ast)` compiles the AST an `#AST` value holds at the call site.
+Its operand must be a compile-time AST — a quote, or a symbol/def/import bound
+to one — and the AST is compiled there, so it resolves names in the call
+site's scope and takes the call's expected type. `(#TypeOfEval ast)` is its
+static companion: it compiles the AST for its type only and evaluates to an
+`AnyType` (the type `(#compileAST ast)` would produce).
+
+`(#TypeOf expr)` evaluates to an `AnyType` holding `expr`'s static type
+without evaluating it: `(#TypeOf 123)` is `B7`, and `(#TypeOf q)` for an
+`#AST` value `q` is `#AST`. A bare `#AST` in expression position evaluates to
+the boxed AST type (the same value `(#anyType #AST)` produces).
+
+### Macros
+A **find-and-replace macro** is `X = (#fnr (params) body)`: a call
+`(X a b ...)` substitutes the argument forms into the template body and
+compiles the result at the call site.
+
+A **function macro** is `X = (#macro fn)`, where `fn` is a lambda (or a
+symbol naming one) whose parameters are all annotated `#AST` and which
+returns `#AST`. A call `(X a b)` passes each argument's form to the function:
+the caller writes ordinary code and the compiler quotes it. The compiler
+compiles and evaluates the function at compile time through the compilation's
+MVM, then compiles the AST it returns at the call site, exactly as if it had
+been written `(#compileAST ...)`. For example:
+
+```
+.Id   = (#macro \(x: #AST) #AST { x })          // (Id (#add 1 2)) is 3
+.Answer = (#macro \() #AST { '(B32 42) })       // (Answer) is 42
+```
+
+Function macros expand in expression and type positions. A return-type
+annotation cannot expand one yet (`#fnr` still can). Macros have no runtime
+representation: their definitions are dropped from the module namespace, and
+macros are package-local.
+
 ### Lazy
 ```
 \B32 { 1234 }
@@ -363,6 +417,7 @@ Without an expected type, the compiler assigns literals their natural types:
 | `ast.Lambda` | `(#Proc In Out)` from its annotations |
 | `ast.LUT` | `(#Proc In Out)` where In/Out are the keys'/values' common natural types |
 | `ast.Lazy` | `(#Lazy T)` from its annotation |
+| `ast.Quote` | `#AST` |
 
 Symbols and dotted references take the type of the value they resolve to.
 An SExpr has no natural type: its type must be inferred from its callee (or

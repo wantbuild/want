@@ -529,13 +529,41 @@ Built-in / prelude:
 | `(#Port Req Resp)` | Capability port (used with `#interact`). |
 | `(#Proc In Out)`, `(#Closure In Out Ctx)`, `(#Lazy T)`, `(#Ref T)` | Procedures, closures, delayed values, references. |
 | `AnyValue`, `AnyType` | Boxed value / boxed type descriptor. |
+| `#AST` | The type of a quoted AST node (`'expr`). |
 
-`Maybe` and `Result` are prelude macros:
+`Maybe` and `Result` are prelude `#fnr` macros:
 
 ```spore
-.Maybe  = (#macro (elem) (#TaggedUnion {.nothing = Unit .just = elem}))
-.Result = (#macro (elem) (#TaggedUnion {.ok = elem .error = AnyValue}))
+.Maybe  = (#fnr (elem) (#TaggedUnion {.nothing = Unit .just = elem}))
+.Result = (#fnr (elem) (#TaggedUnion {.ok = elem .error = AnyValue}))
 ```
+
+### Quoting and macros
+
+`'expr` quotes the next value: it evaluates to an `#AST` value instead of
+compiling the expression. AST values can be stored, compared, passed around,
+and inspected (`(#which ast)` is the node kind's case index). `'(#panic x)`
+is data, so neither the panic nor `x` needs to exist.
+
+- `(#compileAST ast)` compiles a compile-time AST at the call site, so it
+  resolves names in the call site's scope. The operand must be a quote or a
+  symbol/def/import bound to a compile-time AST.
+- `(#TypeOfEval ast)` is the static companion: the type `(#compileAST ast)`
+  would produce, as an `AnyType`.
+- `(#TypeOf expr)` is an `AnyType` holding `expr`'s static type, without
+  evaluating it (`(#TypeOf 123)` is `B7`; of an `#AST` value, `#AST`).
+- `X = (#fnr (params) body)` is a find-and-replace macro: a call substitutes
+  the argument forms into `body` and compiles the result at the call site.
+- `X = (#macro fn)` is a function macro: `fn` must be a function of `#AST`
+  arguments returning `#AST`. A call `(X arg)` passes each argument's form as
+  its AST, evaluates `fn` at compile time, and compiles the AST it returns.
+
+```spore
+.Id     = (#macro \(x: #AST) #AST { x })     // (Id (#add 1 2)) is 3
+.Answer = (#macro \() #AST { '(B32 42) })    // (Answer) is 42
+```
+
+Macros are package-local and have no runtime representation.
 
 Type application sets an expected type explicitly:
 
@@ -555,7 +583,11 @@ All intrinsics start with `#`. Common ones:
 | Intrinsic | Description |
 | --- | --- |
 | `(#import "path")` | Import a package; assign it to a symbol. `want:`/`core:` select a standard library; no prefix means the importing file's own source. |
-| `(#macro (params) body)` | Compile-time macro. |
+| `(#fnr (params) body)` | Find-and-replace macro: a call substitutes argument forms into the template. |
+| `(#macro fn)` | Function macro: `fn` takes `#AST` and returns `#AST`; calls evaluate it at compile time. |
+| `'expr` / `#AST` | Quote a value / the type of a quoted node. |
+| `(#compileAST ast)` | Compile a compile-time AST at the call site. |
+| `(#TypeOf expr)` / `(#TypeOfEval ast)` | Static type of `expr` / the type a compile-time AST would compile to, as `AnyType`. |
 | `(#test "desc" proc)` | Register a test; the runner runs every `test/…`. |
 | `(#match input {v => expr, ...})` | Compare `input` against each case's value with `#eq`; first match wins. All arms share a type; a `_` key is the default arm (last). A colon-pair case list (`{v: expr}`) is a compile error. |
 | `(#which value)` | Case index (B32) of a sum / tagged union. |
