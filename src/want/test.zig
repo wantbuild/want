@@ -109,8 +109,9 @@ test "want stdlib packages compile cleanly" {
     // cloudflare package merges two files (cloudflare.sp and pages.sp) into
     // one namespace, so pages.sp reads `Ctx` without an import; likewise
     // linux/dist/arch merges arch.sp and package.sp, so package.sp reads
-    // `rootfs` without an import.
-    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:linux/dist/arch" }) |pkg| {
+    // `rootfs` without an import. github merges github.sp and release.sp the
+    // same way, exercising the release upload wrapper.
+    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:github", "want:linux/dist/arch" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -259,6 +260,25 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
         stores.Null.wo(),
     );
     try expectSameAnyType(deployment_at, host_deployment);
+
+    // github's UploadTask: the task spore builds for the
+    // io.push_github_release op and the host unwraps.
+    const uploadtask_at = try resolveStdlibType(io, alloc, &session, "want:github", "UploadTask");
+    const host_uploadtask = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.github.ReleaseUploadTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(uploadtask_at, host_uploadtask);
+
+    // github's ReleaseUpload: the op's result, read back by spore.
+    const releaseupload_at = try resolveStdlibType(io, alloc, &session, "want:github", "ReleaseUpload");
+    const host_releaseupload = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.github.ReleaseUpload),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(releaseupload_at, host_releaseupload);
 
     // build.Ctx: the Struct a target's do proc runs against, carrying the
     // typed jobs port, the input tree, and the secrets granted to the

@@ -56,7 +56,9 @@ line:
   ```
 
 `--secrets cloudflare:~/.config/want/cloudflare.sp` supplies the map under the
-name `cloudflare`, matching the grant above.  A name supplied twice is an
+name `cloudflare`, matching the grant above.  A GitHub release upload takes a
+file exporting `.GITHUB_TOKEN` in the same way:
+`--secrets github:~/.config/want/github.sp`.  A name supplied twice is an
 error; names supplied but unused are ignored.  A publish build fails before
 running any target if a file it will publish is granted a name that was not
 supplied.  Secret values are loaded into memory (never the content store), and

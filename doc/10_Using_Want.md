@@ -85,9 +85,10 @@ WANT's `.secrets` grants name them.  Supply them on the command line:
 
 ```shell
 # one raw secret
-want build --publish --secret CLOUDFLARE_API_TOKEN:~/.cf/token
+want build --publish --secret mySecret:/path/to/my_secret.txt
 # or one spore map carrying several named values
 want build --publish --secrets cloudflare:~/.config/want/cloudflare.sp
+want build --publish --secrets github:~/.config/want/github.sp
 ```
 
 Only the targets the build query names directly are published; a target pulled

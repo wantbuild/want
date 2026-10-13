@@ -181,6 +181,33 @@ git binary with no package manager or network.
 - `tool jc -> FS`: the expanded static git tree (`git` at its root). Mount it on
   `PATH` (e.g. at `/git`) and set `GIT_TEMPLATE_DIR` to an existing directory.
 
+## `github`
+Upload release assets to an existing GitHub release (`stdlib/github`).
+Credentials come from a `--secrets` map whose only required export is
+`.GITHUB_TOKEN`, a token with write access to the repository's releases
+(contents: write).  The preferred setup is a spore file:
+
+```spore
+.GITHUB_TOKEN = "..."
+```
+
+```shell
+want build --publish --secrets github:~/.config/want/github.sp
+```
+
+- `Ctx`: the GitHub context (`(#Struct {.jobs = JobCtx .secrets = (#Port Unit
+  Unit)})`); build it once with `new`.
+- `new jc secrets -> Ctx`: bind the job port and the secrets port granted by
+  the WANT's `.secrets`.
+- `UploadOpts`: `(#Struct {.owner = String .repo = String .tag = String})`,
+  naming the existing release to attach assets to.
+- `Asset`: one uploaded asset (`.id`, `.name`, `.size`, `.content_type`,
+  `.browser_download_url`).
+- `ReleaseUpload`: the op's result: the release and the assets it now carries.
+- `uploadRelease ctx opts assets -> ReleaseUpload`: upload every top-level
+  file in `assets` as an asset of the named release; an existing asset with
+  the same name is replaced.
+
 ## `go`
 The pinned Go toolchain (`stdlib/go`).
 
