@@ -12,13 +12,13 @@ paths      = (#import "want:build/paths")
 
 // book.toml is passed to mdbook.build as the book's configuration.  The
 // backtick string is raw, so its newlines are literal.
-book_toml = (String `[book]
+book_toml = `[book]
 title = 'Want Build System'
-`)
+`
 
 // summary is passed to mdbook.build as src/SUMMARY.md: it names the chapters,
 // in order, and where they sit in the tree.
-summary = (String `# Summary
+summary = `# Summary
 
 [Introduction](00_Introduction.md)
 
@@ -35,7 +35,7 @@ summary = (String `# Summary
 - [Spore](50_Spore.md)
     - [Core Library](51_Core_Library.md)
 - [Mycelium](600_Mycelium.md)
-`)
+`
 
 // The Cloudflare Pages project serving doc.wantbuild.io and the branch to
 // deploy to. An empty branch deploys to the project's production branch, so
