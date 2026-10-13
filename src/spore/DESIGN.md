@@ -208,6 +208,11 @@ AnyValue and AnyType conversions are explicit: `#anyValue` boxes a value in
 the AnyValue format, `#anyType` boxes a type descriptor, and
 `#unwrapAnyValue`/`#unwrapAnyType` recover the boxed value or descriptor.
 
+A Distinct's base is the type it marks: `(#Base D)` resolves a Distinct type
+`D` to that base (the Product of a `#Struct`, the Sum of a `#TaggedUnion`,
+and so on), and `(#base x)` evaluates a Distinct value `x` to its base value.
+`#Base` changes a type; `#base` strips the mark from a value.
+
 ### Lists
 `(#map container fn)` applies `fn` to every element of a known-size Array
 (a concat tree) or a List (a loop) and collects the results.

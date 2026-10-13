@@ -581,6 +581,8 @@ All intrinsics start with `#`. Common ones:
 | `(#anyValue x)` / `(#unwrapAnyValue T av)` | Explicitly box/unbox a value. |
 | `(#anyType T)` / `(#unwrapAnyType)` | Box/unbox a type descriptor. |
 | `(#uncraft x)` | Drop a `Distinct`'s mark / deconstruct a list to `Product[Ref,B32]`. |
+| `(#base x)` | Base value of a `Distinct` value: a `#Struct` value becomes its base `#Product`, a `#TaggedUnion` value its base `#Sum`. |
+| `(#Base T)` | Base type of a `Distinct` type: `(#Base (#Struct {...}))` is its `#Product`, `(#Base (#TaggedUnion {...}))` its `#Sum`. |
 | `(#post x)` / `(#load ref)` | Create a `Ref` / load through one. |
 
 There is **no implicit conversion to `AnyValue`**: wrap concrete values with

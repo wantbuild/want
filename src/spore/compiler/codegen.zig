@@ -2806,6 +2806,37 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 }
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
+            // base(x) => B: the base value of a Distinct x. The result
+            // carries the base's static type, so a #Struct value becomes its
+            // base Product and a #TaggedUnion value its base Sum. A value
+            // whose type is not statically known to be a Distinct has no base
+            // (unlike #uncraft, which also deconstructs lists and is the
+            // identity elsewhere).
+            .base => {
+                if (kids.len != 2) return error.UnsupportedBody;
+                const x = try compileAST(io, wo, gen, scope, diags, kids[1], null);
+                const t = x.ty orelse return error.ExpectedDistinct;
+                if (t != .distinct) return error.ExpectedDistinct;
+                const base = try gen.loadDynType(io, wo, t.distinct.base);
+                const result: Code = .{ .node = try gen.pb.uncraft(x.node), .bits = dynTypeBits(base), .ty = base };
+                return conform(io, wo, gen, scope, diags, result, expected, node);
+            },
+            // Base(D) => AnyType: the base type of the Distinct type D, boxed
+            // as an AnyType value (the same shape #anyType and a Struct
+            // member access produce). The operand is a type expression, not a
+            // runtime value.
+            .Base => {
+                if (kids.len != 2) return error.UnsupportedBody;
+                const expanded: ?ast_mod.Node = try expandMacro(gen.ab, gen.macros, kids[1]);
+                const ty_node = expanded orelse kids[1];
+                const ty = try resolveType(std.heap.page_allocator, io, wo, gen.ro, gen.file_scope, gen.asts, gen.ab.tree(), ty_node);
+                if (ty != .distinct) return error.InvalidTypeExpr;
+                const box_ty: myc.DynType = .{ .any_type = .{} };
+                var base_at = ty.distinct.base;
+                const box = try gen.addConst(tightBytes(myc.AnyType, &base_at), try anyTypeFor(io, wo, box_ty));
+                const result: Code = .{ .node = box, .bits = null, .ty = box_ty };
+                return conform(io, wo, gen, scope, diags, result, expected, node);
+            },
             // which(x) evaluates to the active Sum case index as a B32.
             .which => {
                 if (kids.len != 2) return error.UnsupportedBody;

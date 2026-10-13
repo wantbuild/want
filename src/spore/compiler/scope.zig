@@ -130,6 +130,10 @@ pub const Prim = enum {
     pipe,
 
     uncraft,
+    /// base returns the base value of a Distinct value.
+    base,
+    /// Base returns the base type of a Distinct type.
+    Base,
     which,
 
     Array,
@@ -187,6 +191,8 @@ pub fn primFromName(name: []const u8) ?Prim {
         .{ "zip", Prim.zip },
         .{ "=>", Prim.pipe },
         .{ "uncraft", Prim.uncraft },
+        .{ "base", Prim.base },
+        .{ "Base", Prim.Base },
         .{ "which", Prim.which },
         .{ "Array", Prim.Array },
         .{ "Sum", Prim.Sum },
@@ -400,7 +406,7 @@ pub const InvalidTypeExpr = error.InvalidTypeExpr;
 /// TypeName is the head of a type application SExpr: `(Product ...)`,
 /// `(Sum ...)`, `(List T)`, `(Array T n)`, `(Port M S)`, `(Proc I O)`,
 /// `(Struct {name: T, ...})`, `(TaggedUnion {name: T, ...})`,
-/// `(#Enum <nbits> {variants})`.
+/// `(#Enum <nbits> {variants})`, `(#Base D)`.
 pub const TypeName = union(enum) {
     product,
     sum,
@@ -413,6 +419,7 @@ pub const TypeName = union(enum) {
     @"union",
     @"enum",
     closure,
+    base,
 };
 
 /// buildTypeInfo marshals a layout's field names (in declaration order,
@@ -961,6 +968,7 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             .TaggedUnion => .@"union",
             .Enum => .@"enum",
             .Closure => .closure,
+            .Base => .base,
             else => null,
         },
         else => null,
@@ -1119,6 +1127,15 @@ fn resolveTypeSExprDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO
             const ctx_ty = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[3], depth);
             const built = try buildClosureType(io, wo, try anyTypeFor(io, wo, in_ty), try anyTypeFor(io, wo, out_ty), try anyTypeFor(io, wo, ctx_ty));
             return .{ .distinct = built.d };
+        },
+        .base => {
+            // A base type: `(#Base D)` resolves D to a Distinct and returns
+            // the type the Distinct marks (the Product of a #Struct, the Sum
+            // of a #TaggedUnion, and so on). Other types have no base.
+            if (children.len != 2) return error.InvalidTypeExpr;
+            const t = try resolveTypeDepth(allocator, io, wo, ro, file_scope, ast_index, tree, children[1], depth);
+            if (t != .distinct) return error.InvalidTypeExpr;
+            return typeFromAnyType(allocator, io, ro, t.distinct.base);
         },
     }
 }

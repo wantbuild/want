@@ -169,6 +169,9 @@ pub const CompileError = ParseError || error{
     /// variable whose type is not statically known. Spore is statically
     /// typed, so every captured value must have a known type.
     CaptureTypeUnknown,
+    /// ExpectedDistinct is raised by `#base` when its operand's type is not
+    /// statically known to be a Distinct, so there is no base to return.
+    ExpectedDistinct,
     /// LoopArity is raised when `#loop` does not take exactly three arguments:
     /// an initial state, a should-run Proc and a transition Proc.
     LoopArity,
@@ -321,6 +324,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.ExpectedProcType => "expected a proc with a statically-known type",
         error.AnyValueRequired => "expected AnyValue; wrap the value with #anyValue",
         error.CaptureTypeUnknown => "cannot capture a variable whose type is not statically known",
+        error.ExpectedDistinct => "base requires a statically-known Distinct value",
         error.LoopArity => "loop takes an initial state, a shouldRun proc and a transition proc",
         error.LoopProcMismatch => "loop expects shouldRun: Proc[T, Bit] and transition: Proc[T, T]",
         error.MapArity => "map takes a container and a proc",

@@ -3226,6 +3226,109 @@ test "uncraft of a struct yields the base product" {
     try expectValue(&r, result, P, want_val);
 }
 
+test "#Base of a #Struct resolves to its base product" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The base of a Struct Distinct is the Product of its fields (in
+    // declaration order), so (#Base S) is a usable type expression: both a
+    // def alias and a direct annotation resolve it, and a tuple compiles
+    // against it positionally.
+    _ = try compileSource(&d.store, &d.diags, ".S = (#Struct {.a = B8 .b = B16})\n" ++
+        ".P = (#Base S)\n" ++
+        ".f = \\() P {(P {7, 300})}\n" ++
+        ".g = \\() (#Base S) {((#Base S) {7, 300})}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "#Base of a #TaggedUnion resolves to its base sum" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    // The base of a TaggedUnion Distinct is the Sum of its cases, so a
+    // numeral-keyed value compiles against (#Base U).
+    _ = try compileSource(&d.store, &d.diags, ".U = (#TaggedUnion {.n = B8 .u = Unit})\n" ++
+        ".B = (#Base U)\n" ++
+        ".f = \\() B {(B {0: 7})}\n" ++
+        ".g = \\() (#Base U) {((#Base U) {0: 7})}\n");
+    try std.testing.expectEqual(@as(usize, 0), d.diags.count());
+}
+
+test "#Base of a #Struct boxes the base descriptor as an AnyType" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // In value position (#Base S) is an AnyType value carrying the base
+    // descriptor: unwrapping it against the base Product yields the same
+    // descriptor Ref as #anyType of that Product.
+    const proc_value = try r.compileSymbol(
+        \\.S = (#Struct {.a = B8 .b = B16})
+        \\.f = \() Bit { (#eq (#unwrapAnyType (#Product B8 B16) (#Base S)) (#unwrapAnyType (#Product B8 B16) (#anyType (#Product B8 B16)))) }
+        \\
+    , "f");
+
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, bool, true);
+}
+
+test "#Base of a non-Distinct type records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".B = (#Base B8)\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("invalid type expression", d.diags.items.items[0].msg);
+}
+
+test "base of a struct yields the base product" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // #base drops a Distinct's mark: a Struct value becomes its base
+    // Product, carrying the base's static type.
+    const proc_value = try r.compileSymbol(".S = (#Struct {.a = B8 .b = B16})\n" ++
+        ".mk = \\() S { {.a = 7 .b = 300} }\n" ++
+        ".f = \\() (#Product B8 B16) {(#base (mk))}\n", "f");
+
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+
+    const P = myc.Product(&.{ u8, u16 });
+    const want_val: P = .{ .data = .{ .@"0" = @as(u8, 7), .@"1" = @as(u16, 300) } };
+    try expectValue(&r, result, P, want_val);
+}
+
+test "base of a tagged union yields the base sum" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // A #TaggedUnion's base is its Sum: the active case reads positionally
+    // and #which returns its index.
+    const src = ".U = (#TaggedUnion {.n = B8 .u = Unit})\n" ++
+        ".mk = \\() U { {.n = 42} }\n" ++
+        ".f = \\() B8 {((#base (mk)) 0)}\n" ++
+        ".g = \\() B32 {(#which (#base (mk)))}\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const which_value = try r.compileSymbol(src, "g");
+
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    const result = try r.runProcSync(proc_value, args);
+    try expectValue(&r, result, u8, 42);
+
+    const which = try r.runProcSync(which_value, args);
+    try expectValue(&r, which, u32, 0);
+}
+
+test "base of a non-Distinct value records a diag" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    _ = try compileSource(&d.store, &d.diags, ".f = \\() B8 {(#base 7)}\n");
+    try std.testing.expectEqual(@as(usize, 1), d.diags.count());
+    try std.testing.expectEqualStrings("base requires a statically-known Distinct value", d.diags.items.items[0].msg);
+}
+
 test "a typed task wrapper uncraffts its struct task" {
     var r = Runner.init();
     defer r.deinit();
