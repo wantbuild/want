@@ -348,7 +348,9 @@ localVariable = 42
 ```
 
 3. An assignment to `_`, which discards the value: `_` is not a valid
-   symbol, can never be read, and may be assigned more than once.
+   symbol, can never be read, and may be assigned more than once. The
+   discarded expression is still evaluated for its effects (a call that
+   faults, a `#check`, ...); only its result is dropped.
 ```
 _ = (someproc 1 2 3)
 ```

@@ -498,7 +498,8 @@ E.variant                     // the enum value named variant
   order-independent as well; a dependency cycle is diagnosed at the forward
   reference instead of looping.
 - `.name = value` is an **export** (visible to importers as `pkg.name`).
-- `_ = expr` discards a value.
+- `_ = expr` runs `expr` for its effects and discards the value (a call
+  that faults or a `#check` still faults).
 - Every local must be read at least once; `_` and exports are exempt.
 - A bare (unassigned) top-level expression is the module's `main`; there may
   be at most one.

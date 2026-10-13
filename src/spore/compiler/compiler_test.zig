@@ -3605,6 +3605,63 @@ test "#check with a Bit parameter compiles" {
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 }
 
+test "#check in a discarded binding still faults" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // `_ = expr` discards the value but must still run the expression's
+    // effects: the check runs and faults even though nothing reads the
+    // binding.
+    const proc_value = try r.compileSymbol(".f = \\(x: B32) B32 { _ = (#check (#eq x 0)) x }\n", "f");
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 5));
+    try std.testing.expectError(error.Faulted, r.runProc(proc_value, args));
+}
+
+test "a discarded call still runs the callee's effects" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The callee faults through a #check; discarding the call's Unit result
+    // must not drop the call.
+    const proc_value = try r.compileSymbol(
+        \\.g = \(x: B32) Unit { (#check (#eq x 0)) }
+        \\.f = \(x: B32) B32 { _ = (g x) x }
+        \\
+    , "f");
+    const args = try myc.AnyValue.init(u32, r.io(), r.wo(), @as(u32, 5));
+    try std.testing.expectError(error.Faulted, r.runProc(proc_value, args));
+}
+
+test "a discarded #check in a struct value body still faults" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // Struct value bodies allow no bare expressions, so `_ = expr` is the
+    // statement form; its effects must run when the value is built.
+    const proc_value = try r.compileSymbol(
+        \\.S = (#Struct {.a = B8})
+        \\.mk = \() S { _ = (#check 0) .a = 7 }
+        \\.f = \() S { (mk) }
+        \\
+    , "f");
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    try std.testing.expectError(error.Faulted, r.runProcSync(proc_value, args));
+}
+
+test "a discarded #check in a tagged-union value body still faults" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const proc_value = try r.compileSymbol(
+        \\.U = (#TaggedUnion {.n = B8 .u = Unit})
+        \\.mk = \() U { _ = (#check 0) .n = 7 }
+        \\.f = \() U { (mk) }
+        \\
+    , "f");
+    const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
+    try std.testing.expectError(error.Faulted, r.runProcSync(proc_value, args));
+}
+
 test "#check on two different types records a diag" {
     var d = fresh();
     defer d.store.deinit();

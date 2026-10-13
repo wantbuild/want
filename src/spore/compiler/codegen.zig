@@ -935,15 +935,21 @@ pub fn writeBitsConcat(out: []u8, bit_off: myc.Size, count: myc.Size, src: []con
 /// rejected: only the export namespace is writable. `exp` is the expected
 /// type the value is compiled against (a struct/union field's declared type
 /// in those bodies; null elsewhere).
-fn compileBinding(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, bind: ast_mod.Bind, exp: ?myc.DynType) anyerror!void {
+///
+/// A discarded (`_`) value returns its Code instead of dropping it: the
+/// value is unread, so the caller must sequence it into the program's result
+/// (see sequenceStatements) or the VM would drop its effects — a `#check` or
+/// a call that faults — as dead code. Every other label returns null.
+fn compileBinding(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, bind: ast_mod.Bind, exp: ?myc.DynType) anyerror!?Code {
     switch (classifyLabel(gen.ab.tree(), bind.label)) {
-        .discard => _ = try compileAST(io, wo, gen, scope, diags, bind.value, null),
+        .discard => return try compileAST(io, wo, gen, scope, diags, bind.value, null),
         .qualifier_error => return error.ExportQualifier,
         .local => {
             const res = try compileAST(io, wo, gen, scope, diags, bind.value, exp);
             const tree = gen.ab.tree();
             const sp = tree.diagBindSpan(bind.label, bind.value);
             try scope.put(tree.labelName(bind.label), res, true, sp[0], sp[1]);
+            return null;
         },
         .@"export" => {
             // A `.sym` export binds the local `sym` (checked=false: exports
@@ -954,6 +960,7 @@ fn compileBinding(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
             const tree = gen.ab.tree();
             const sp = tree.diagBindSpan(bind.label, bind.value);
             try scope.put(nm, res, false, sp[0], sp[1]);
+            return null;
         },
     }
 }
@@ -1068,11 +1075,15 @@ pub fn emitBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diag
         switch (elem) {
             .bind => |b| {
                 // A binding value sees the bindings earlier in the body, so
-                // it compiles against the body scope and only then binds.
-                compileBinding(io, wo, gen, &body_scope, diags, b, null) catch |e| {
+                // it compiles against the body scope and only then binds. A
+                // discarded (`_`) value is unread by construction: keep its
+                // Code in `stmts` so sequencing preserves its effects.
+                if (compileBinding(io, wo, gen, &body_scope, diags, b, null)) |maybe| {
+                    if (maybe) |code| try stmts.append(gen.alloc, code);
+                } else |e| {
                     had_error = true;
                     try recordBindErr(diags, gen, e, b);
-                };
+                }
             },
             .loose => |node| {
                 if (ast_mod.isLayout(node)) continue;
@@ -1652,7 +1663,13 @@ fn compileBodyExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *
     defer stmts.deinit(gen.alloc);
     for (elems.items, 0..) |elem, i| {
         switch (elem) {
-            .bind => |b| try compileBinding(io, wo, gen, &body_scope, diags, b, null),
+            .bind => |b| {
+                // A discarded (`_`) binding returns its Code; sequence it
+                // with the rest so its effects are not dropped as dead code.
+                if (try compileBinding(io, wo, gen, &body_scope, diags, b, null)) |discarded| {
+                    try stmts.append(gen.alloc, discarded);
+                }
+            },
             .loose => |node| {
                 if (ast_mod.isLayout(node)) continue;
                 const exp: ?myc.DynType = if (i == result_idx) expected else null;
@@ -2288,11 +2305,12 @@ pub fn wrapCellAsUnit(io: std.Io, wo: stores.WO, gen: *Gen, node: myc.Builder.No
 /// so the program evaluates the statements in source order before producing
 /// the result. The VM lowers only the nodes reachable from the program's
 /// last node, so a statement nothing reads would otherwise be dead code
-/// (dropping the effects of a mid-body `#check`, for example). Each
-/// statement and the result are wrapped as unit products, concatenated left
-/// to right, and the result is field-extracted from the end: the whole chain
-/// evaluates in order and yields exactly the result. Statements whose type
-/// is not statically known are skipped; the result's type must be known.
+/// (dropping the effects of a mid-body `#check` or of a discarded `_ =`
+/// binding, for example). Each statement and the result are wrapped as unit
+/// products, concatenated left to right, and the result is field-extracted
+/// from the end: the whole chain evaluates in order and yields exactly the
+/// result. Statements whose type is not statically known are skipped; the
+/// result's type must be known.
 fn sequenceStatements(io: std.Io, wo: stores.WO, gen: *Gen, stmts: []const Code, result: Code) anyerror!Code {
     const result_ty = result.ty orelse return result;
     var acc: ?myc.Builder.Node = null;
@@ -2561,13 +2579,18 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
 
     // The body's locals are ordinary temporaries: exported field values may
     // read them. A failed local is recorded and skips the literal (its
-    // export slots may depend on it).
+    // export slots may depend on it). A discarded (`_`) local is unread, so
+    // its Code is kept in `stmts` and sequenced with the literal result;
+    // otherwise the VM would drop its effects as dead code.
+    var stmts: std.ArrayList(Code) = .empty;
+    defer stmts.deinit(gen.alloc);
     for (locals.items) |b| switch (classifyLabel(gen.ab.tree(), b.label)) {
         .discard => {
-            _ = compileAST(io, wo, gen, &body_scope, diags, b.value, null) catch |e| {
+            const res = compileAST(io, wo, gen, &body_scope, diags, b.value, null) catch |e| {
                 try recordNodeErr(diags, gen, e, b.value);
                 return error.CompileFailed;
             };
+            try stmts.append(gen.alloc, res);
         },
         else => {
             // At the top of a script program, a local already lowered into
@@ -2602,7 +2625,9 @@ pub fn compileStructLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope,
     const type_node = try gen.typeNode(io, wo, built.at);
     const crafted = try gen.pb.craft(type_node, bits.?);
     try reportUnusedLocals(&body_scope, diags, gen.alloc);
-    return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
+    var result: Code = .{ .node = crafted, .ty = .{ .distinct = built.d } };
+    if (stmts.items.len > 0) result = try sequenceStatements(io, wo, gen, stmts.items, result);
+    return conform(io, wo, gen, scope, diags, result, expected, value);
 }
 
 /// compileUnionLiteral compiles a TaggedUnion typed value: `((#TaggedUnion
@@ -2671,13 +2696,18 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     defer body_scope.deinit();
 
     // The body's locals are ordinary temporaries the case export may read.
-    // A failed local is recorded and fails the literal.
+    // A failed local is recorded and fails the literal. A discarded (`_`)
+    // local is unread: its Code is kept in `stmts` and sequenced with the
+    // literal result so its effects survive.
+    var stmts: std.ArrayList(Code) = .empty;
+    defer stmts.deinit(gen.alloc);
     for (locals.items) |b| switch (classifyLabel(gen.ab.tree(), b.label)) {
         .discard => {
-            _ = compileAST(io, wo, gen, &body_scope, diags, b.value, null) catch |e| {
+            const res = compileAST(io, wo, gen, &body_scope, diags, b.value, null) catch |e| {
                 try recordNodeErr(diags, gen, e, b.value);
                 return error.CompileFailed;
             };
+            try stmts.append(gen.alloc, res);
         },
         else => {
             // At the top of a script program, a local already lowered into
@@ -2715,7 +2745,9 @@ pub fn compileUnionLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     const sum_node = try gen.pb.makeSum(sum_exemplar, try gen.pb.indexConst(@intCast(sel_u)), payload);
     const type_node = try gen.typeNode(io, wo, built.at);
     const crafted = try gen.pb.craft(type_node, sum_node);
-    return conform(io, wo, gen, scope, diags, .{ .node = crafted, .ty = .{ .distinct = built.d } }, expected, value);
+    var result: Code = .{ .node = crafted, .ty = .{ .distinct = built.d } };
+    if (stmts.items.len > 0) result = try sequenceStatements(io, wo, gen, stmts.items, result);
+    return conform(io, wo, gen, scope, diags, result, expected, value);
 }
 
 /// compileSumLiteral compiles a bare Sum typed value written as a ColonPair
