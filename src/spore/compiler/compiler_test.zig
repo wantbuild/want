@@ -3442,6 +3442,73 @@ test "panic with a concrete payload faults the application" {
     try std.testing.expectError(error.Faulted, r.applyWrapped(proc_value, args));
 }
 
+test "#brace catches a panic as case 1 of the Sum" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // boom panics with a String; #brace turns the fault into case 1 of the
+    // result Sum, so the application halts normally with the panic payload.
+    const src =
+        "boom = \\() Empty {(#panic \"boom\")}\n" ++
+        ".f = \\() (#Sum Empty AnyValue) {(#brace boom)}\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const result = try r.runProc(proc_value, args);
+
+    const Out = myc.Sum(&.{ myc.Sum(&.{}), myc.AnyValue });
+    const payload = try myc.AnyValue.init(myc.String, r.io(), r.wo(), try myc.String.init(r.io(), r.wo(), "boom"));
+    try expectValue(&r, result, Out, Out.init(myc.AnyValue, 1, payload));
+}
+
+test "#brace returns case 0 on a normal return" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    const src =
+        "ok = \\() B32 {48879}\n" ++
+        ".f = \\() (#Sum B32 AnyValue) {(#brace ok)}\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const result = try r.runProc(proc_value, args);
+
+    const Out = myc.Sum(&.{ u32, myc.AnyValue });
+    try expectValue(&r, result, Out, Out.init(u32, 0, 0xBEEF));
+}
+
+test "#brace passes arguments through to the callee" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // add1 doubles its input; the brace result's case 0 holds 42.
+    const src =
+        "add1 = \\(x: B32) B32 {(#add x x)}\n" ++
+        ".f = \\() (#Sum B32 AnyValue) {(#brace add1 21)}\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const result = try r.runProc(proc_value, args);
+
+    const Out = myc.Sum(&.{ u32, myc.AnyValue });
+    try expectValue(&r, result, Out, Out.init(u32, 0, 42));
+}
+
+test "#brace returns a List result as case 0" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // A String output is List-typed; the brace packs the callee's list as
+    // its canonical {ref, len} cell in case 0.
+    const src =
+        "hi = \\() String {\"hi\"}\n" ++
+        ".f = \\() (#Sum String AnyValue) {(#brace hi)}\n";
+    const proc_value = try r.compileSymbol(src, "f");
+    const args = try myc.AnyValue.init(myc.Unit, r.io(), r.wo(), myc.Unit{ .data = .{} });
+    const result = try r.runProc(proc_value, args);
+
+    const Out = myc.Sum(&.{ myc.String, myc.AnyValue });
+    const hi = try myc.String.init(r.io(), r.wo(), "hi");
+    try expectValue(&r, result, Out, Out.init(myc.String, 0, hi));
+}
+
 test "#check passes and leaves the result alone" {
     var r = Runner.init();
     defer r.deinit();

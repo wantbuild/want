@@ -139,6 +139,10 @@ pub const VM = struct {
     /// so nested (and recursive) maps each track their own progress; reset and
     /// deinit release whatever a suspension left behind.
     maps: std.ArrayListUnmanaged(*MapState) = .empty,
+    /// catches is the stack of live BRACE_APPLY fault boundaries, innermost
+    /// last. A catch records where to resume and how to build the Sum result
+    /// when its callee faults or completes.
+    catches: std.ArrayListUnmanaged(bc.Catch) = .empty,
 
     /// DataRef names a memoized data value: its pool and slot.
     pub const DataRef = struct {
@@ -198,6 +202,7 @@ pub const VM = struct {
         vm.dropContinuations();
         vm.dropDataCache();
         vm.dropMaps();
+        vm.catches.deinit(vm.alloc);
         vm.maps.deinit(vm.alloc);
         vm.frames.deinit(vm.alloc);
         vm.stack.deinit(vm.alloc);
@@ -210,6 +215,7 @@ pub const VM = struct {
         vm.dropContinuations();
         vm.dropDataCache();
         vm.dropMaps();
+        vm.catches.clearRetainingCapacity();
         vm.stack.clearRetainingCapacity();
         vm.values.clear(vm.alloc);
         vm.status = .RESET;
@@ -220,12 +226,20 @@ pub const VM = struct {
     /// dropMaps releases every live map state: the input array reference it
     /// owns, plus its output buffer and allocation.
     fn dropMaps(vm: *VM) void {
-        for (vm.maps.items) |m| {
+        vm.dropMapsFrom(0);
+        vm.maps.clearRetainingCapacity();
+    }
+
+    /// dropMapsFrom releases every live map state above depth `len`, in
+    /// reverse order. An unwind drops the loops its abandoned frames left
+    /// behind so they cannot be mistaken for running scopes.
+    pub fn dropMapsFrom(vm: *VM, len: u32) void {
+        while (vm.maps.items.len > @as(usize, len)) {
+            const m = vm.maps.pop().?;
             if (m.array_code == .MISC) vm.values.incrCode(m.array_code, m.array_raw, -1);
             vm.alloc.free(m.out);
             vm.alloc.destroy(m);
         }
-        vm.maps.clearRetainingCapacity();
     }
 
     /// dropDataCache releases the reference the VM holds on every memoized data
@@ -342,6 +356,13 @@ pub const VM = struct {
 
         while (vm.status == .RUNNING and vm.meter.steps < budget.steps) {
             try vm.next.stf(vm, vm.next.userdata);
+            // A FAULT with a live catch is a brace's callee faulting after it
+            // resumed from IO: resolve the catch and keep running from after
+            // the brace.
+            if (vm.status == .FAULT and vm.catches.items.len > 0) {
+                try bc.IX.catchFault(vm);
+                continue;
+            }
             // IO leaves the continuation in place for serveIOTyped to resume;
             // FAULT abandons it (deinit releases its handle) carrying the
             // panic's payload in `fault`.
@@ -355,6 +376,18 @@ pub const VM = struct {
                 vm.status = .HALT;
                 return;
             };
+            // A brace's callee that completed normally after resuming from
+            // IO: the frame just popped is the brace's caller, so consume the
+            // catch and replace the result with the Sum's case 0.
+            if (vm.catches.items.len > 0) {
+                const c = vm.catches.items[vm.catches.items.len - 1];
+                if (c.frames_len == vm.frames.items.len) {
+                    vm.next = caller;
+                    _ = vm.catches.pop();
+                    try bc.IX.finishBraceOkay(vm, c);
+                    continue;
+                }
+            }
             vm.next = caller;
         }
     }

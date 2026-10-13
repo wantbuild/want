@@ -146,9 +146,9 @@ pub const I2 = packed struct(u30) {
         /// completed.
         DO,
 
-        /// cond(gate, x) => x | gate
+        /// COND(gate, x) => x | gate
         COND,
-        /// condtNot(gate, x) evaluates to x | !gate
+        /// COND_NOT(gate, x) evaluates to x | !gate
         COND_NOT,
 
         /// LIST_SLOT (l: List[T], slot: u32) => T
@@ -173,6 +173,12 @@ pub const I2 = packed struct(u30) {
         /// assembles the AnyType format from its parts: a Ref to the type
         /// descriptor and the Type2 code. No store access.
         MAKE_ANYTYPE,
+        /// BRACE_APPLY (proc: Proc[In, Out], input: In) => Sum[Out, AnyValue]
+        /// BRACE_APPLY is APPLY with a panic boundary: a PANIC raised while
+        /// the callee runs (at any depth, including after suspending on IO)
+        /// evaluates to case 1 of the Sum, carrying the panic payload; a
+        /// normal return evaluates to case 0 with the callee's result.
+        BRACE_APPLY,
 
         // TODO: Add Lazy
         // LAZY (Out: Type, prog: AnyProg) -> Lazy[Out]

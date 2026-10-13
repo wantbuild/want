@@ -209,6 +209,10 @@ pub const Code = struct {
     ty: ?myc.DynType = null,
 };
 
+/// ApplyKind selects the instruction a call lowers to: APPLY, or the
+/// fault-catching BRACE_APPLY a `#brace` form compiles to.
+pub const ApplyKind = enum { apply, brace };
+
 /// Expect classifies a mycelium expected type into what the spore compiler
 /// can statically check against. spore's type model tracks bit widths, so an
 /// expected `bit` or `Array[Bit, n]` becomes a concrete width; `any_value`,
@@ -2882,6 +2886,14 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const result: Code = .{ .node = try gen.pb.panicOp(payload), .ty = .{ .sum = &.{} } };
                 return conform(io, wo, gen, scope, diags, result, expected, node);
             },
+            // brace(f, args...) applies `f` under a panic boundary: the result
+            // is Sum[Out, AnyValue], case 0 the normal result and case 1 the
+            // AnyValue a #panic faulted with. The callee and arguments pack
+            // exactly like a plain call of `f`.
+            .brace => {
+                if (kids.len < 2) return error.UnsupportedBody;
+                return compileApply(io, wo, gen, scope, diags, node, kids[1..], expected, .brace);
+            },
             // post(x) => Ref[T]
             .post => {
                 if (kids.len != 2) return error.UnsupportedBody;
@@ -3025,7 +3037,7 @@ pub fn compileSExpr(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
         // compiler's job.
         return error.UnknownPrim;
     }
-    return compileApply(io, wo, gen, scope, diags, node, kids, expected);
+    return compileApply(io, wo, gen, scope, diags, node, kids, expected, .apply);
 }
 
 /// compileComparison lowers the shared operand handling of `#eq` and the
@@ -4448,7 +4460,7 @@ fn erasureParam(ty: myc.DynType) bool {
 /// packs the user arguments as `In`, and applies the proc to
 /// `Product[Ctx, In]`. The context bound at closure creation is used, so a
 /// closure may be called anywhere it is passed or returned.
-pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, closure_node: myc.Builder.Node, parts: ClosurePartsAt, expected: ?myc.DynType) anyerror!Code {
+pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, closure_node: myc.Builder.Node, parts: ClosurePartsAt, expected: ?myc.DynType, kind: ApplyKind) anyerror!Code {
     const nargs = children.len - 1;
     if (nargs > MaxParams) return error.TooManyParameters;
 
@@ -4510,23 +4522,25 @@ pub fn compileClosureApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, 
     const exemplar = try gen.typeNode(io, wo, parts.proc_in_at);
     const input = try gen.pb.craft(exemplar, joined);
 
-    const result: Code = .{
-        .node = try gen.pb.apply(proc_cell, input),
-        .bits = dynTypeBits(parts.out_ty),
-        .ty = parts.out_ty,
-    };
+    const result = try emitApply(io, wo, gen, kind, proc_cell, input, dynTypeBits(parts.out_ty), parts.out_ty);
     return conform(io, wo, gen, scope, diags, result, expected, node);
 }
 
 /// compileApply lowers `(f a b)` into an APPLY of the referenced Proc or
-/// closure. When the head resolves to an Array or List binding, the call is a
-/// container access/assignment instead (see compileContainerCall). The result
-/// of a Proc apply is dynamic, so only an `any` expected type is provable.
-pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+/// closure; `kind == .brace` (the `#brace` form) lowers to BRACE_APPLY
+/// instead, producing Sum[Out, AnyValue]. When the head resolves to an Array
+/// or List binding, the call is a container access/assignment instead (see
+/// compileContainerCall). The result of a Proc apply is dynamic, so only an
+/// `any` expected type is provable.
+pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, children: []const ast_mod.Node, expected: ?myc.DynType, kind: ApplyKind) anyerror!Code {
     // A macro call in expression position expands to its body, which is
     // then compiled normally (so nested macro calls and prim forms expand).
-    if (try expandMacro(gen.ab, gen.macros, node)) |expanded| {
-        return compileAST(io, wo, gen, scope, diags, expanded, expected);
+    // A `#brace` callee is not expanded: BRACE_APPLY needs the proc value,
+    // not its body.
+    if (kind == .apply) {
+        if (try expandMacro(gen.ab, gen.macros, node)) |expanded| {
+            return compileAST(io, wo, gen, scope, diags, expanded, expected);
+        }
     }
     if (children.len < 1) return error.UnsupportedBody;
     // A head that is not a plain/qualified symbol is an arbitrary expression
@@ -4539,7 +4553,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
                 const head_code = try compileAST(io, wo, gen, scope, diags, children[0], null);
                 if (isClosureType(io, gen, head_code.ty)) {
                     const parts = (try closurePartsAt(io, wo, gen, head_code.ty.?.distinct)) orelse return error.NotAProc;
-                    return compileClosureApply(io, wo, gen, scope, diags, node, children, head_code.node, parts, expected);
+                    return compileClosureApply(io, wo, gen, scope, diags, node, children, head_code.node, parts, expected, kind);
                 }
                 if (try compileContainerCall(io, wo, gen, scope, diags, node, children, head_code, expected)) |code| return code;
             }
@@ -4556,7 +4570,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     if (scope.get(head)) |callee_code| {
         if (isClosureType(io, gen, callee_code.ty)) {
             const parts = (try closurePartsAt(io, wo, gen, callee_code.ty.?.distinct)) orelse return error.NotAProc;
-            return compileClosureApply(io, wo, gen, scope, diags, node, children, callee_code.node, parts, expected);
+            return compileClosureApply(io, wo, gen, scope, diags, node, children, callee_code.node, parts, expected, kind);
         }
         if (try compileContainerCall(io, wo, gen, scope, diags, node, children, callee_code, expected)) |code| return code;
     }
@@ -4584,7 +4598,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     const callee_dyn = try gen.loadDynType(io, wo, callee_v._type);
     if (std.meta.activeTag(callee_dyn) == .distinct and try myccanon.isClosure(callee_dyn.distinct)) {
         const parts = (try closurePartsAt(io, wo, gen, callee_dyn.distinct)) orelse return error.NotAProc;
-        return compileClosureApply(io, wo, gen, scope, diags, node, children, try gen.refConst(io, callee_v), parts, expected);
+        return compileClosureApply(io, wo, gen, scope, diags, node, children, try gen.refConst(io, callee_v), parts, expected, kind);
     }
     if (callee_dyn != .proc) return error.NotAProc;
     const pd = callee_dyn.proc;
@@ -4599,7 +4613,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     if (nargs > MaxParams) return error.TooManyParameters;
 
     if (isProcInput(callee_v)) {
-        return conform(io, wo, gen, scope, diags, try compileProcApply(io, wo, gen, scope, diags, head, callee_v, pd.in, nargs, args_ast, out_bits, out_ty), expected, node);
+        return conform(io, wo, gen, scope, diags, try compileProcApply(io, wo, gen, scope, diags, head, callee_v, pd.in, nargs, args_ast, out_bits, out_ty, kind), expected, node);
     }
 
     // A closure-shaped callee: the input is Product[Ctx, In] with Ctx the
@@ -4664,19 +4678,49 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
     if (nargs >= 3) {
         if (calleeFlatInput(io, wo, gen, head)) |flat| {
             const exemplar = try gen.typeNode(io, wo, flat);
-            return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty }, expected, node);
+            return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node), out_bits, out_ty), expected, node);
         }
         // The callee's declaration (an imported closure: no parameter table
         // in this file) is unavailable, so shape the flat product from the
         // compiled arguments' static types.
         if (argsFlatType(io, wo, arg_codes[0..nargs])) |flat| {
             const exemplar = try gen.typeNode(io, wo, flat);
-            return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node)), .bits = out_bits, .ty = out_ty }, expected, node);
+            return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), try gen.pb.craft(exemplar, input_node), out_bits, out_ty), expected, node);
         }
     }
 
     const callee_node = try gen.refConst(io, callee_v);
-    return conform(io, wo, gen, scope, diags, .{ .node = try gen.pb.apply(callee_node, input_node), .bits = out_bits, .ty = out_ty }, expected, node);
+    return conform(io, wo, gen, scope, diags, try emitApply(io, wo, gen, kind, callee_node, input_node, out_bits, out_ty), expected, node);
+}
+
+/// emitApply emits the call of `callee_node` to `input_node` for `kind` and
+/// types the result. APPLY yields the callee's declared out; BRACE_APPLY
+/// yields Sum[Out, AnyValue], whose case 0 is the out and case 1 the panic
+/// payload (so its static bit width is not tracked).
+fn emitApply(io: std.Io, wo: stores.WO, gen: *Gen, kind: ApplyKind, callee_node: myc.Builder.Node, input_node: myc.Builder.Node, out_bits: ?u16, out_ty: ?myc.DynType) !Code {
+    if (kind == .brace) {
+        return .{
+            .node = try gen.pb.braceApply(callee_node, input_node),
+            .bits = null,
+            .ty = try braceResultType(io, wo, out_ty),
+        };
+    }
+    return .{
+        .node = try gen.pb.apply(callee_node, input_node),
+        .bits = out_bits,
+        .ty = out_ty,
+    };
+}
+
+/// braceResultType builds the static result of a #brace call over a callee
+/// with output `out_ty`: Sum[Out, AnyValue], case 0 the callee's result and
+/// case 1 the panic payload. Null when the output is not statically known.
+fn braceResultType(io: std.Io, wo: stores.WO, out_ty: ?myc.DynType) !?myc.DynType {
+    const out = out_ty orelse return null;
+    const fields = try std.heap.page_allocator.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+    fields[0] = try anyTypeFor(io, wo, out);
+    fields[1] = try anyTypeFor(io, wo, .{ .any_value = .{} });
+    return .{ .sum = fields };
 }
 
 /// compileProcApply compiles the descriptor-driven apply of a proc-shaped
@@ -4694,7 +4738,7 @@ pub fn compileApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: 
 /// Product from a multi-parameter proc: for one declared parameter the
 /// whole `in` descriptor is that parameter's type. Without the declaration
 /// (an imported callee) the descriptor's product fields stand in.
-pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, args: []const ast_mod.Node, out_bits: ?u16, out_ty: ?myc.DynType) anyerror!Code {
+pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, head: []const u8, callee_v: myc.AnyValue, in_descriptor: myc.AnyType, nargs: usize, args: []const ast_mod.Node, out_bits: ?u16, out_ty: ?myc.DynType, kind: ApplyKind) anyerror!Code {
     const in_ty = try typeFromAnyType(std.heap.page_allocator, io, gen.ro, in_descriptor);
     // The per-argument types: the callee's declared lambda (a def in this
     // file) is authoritative for its parameter count; a one-parameter
@@ -4772,9 +4816,9 @@ pub fn compileProcApply(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, dia
     if (nargs >= 3) {
         const exemplar = try gen.typeNode(io, wo, in_descriptor);
         const input_node = try gen.pb.craft(exemplar, in_node);
-        return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), input_node), .bits = out_bits, .ty = out_ty };
+        return emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), input_node, out_bits, out_ty);
     }
-    return .{ .node = try gen.pb.apply(try gen.refConst(io, callee_v), in_node), .bits = out_bits, .ty = out_ty };
+    return emitApply(io, wo, gen, kind, try gen.refConst(io, callee_v), in_node, out_bits, out_ty);
 }
 
 /// calleeFlatInput resolves a def'd callee's parameter table to the flat

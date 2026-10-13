@@ -370,3 +370,220 @@ test "panic faults the VM with its payload" {
         try myc.load(u32, std.testing.io, mem.ro(), .{ .cid = fault.ref.cid }),
     );
 }
+
+/// BraceOut is the result of a BRACE_APPLY over a Proc[..., Out]: case 0
+/// holds the callee's result, case 1 the AnyValue a panic faulted with.
+fn BraceOut(comptime Out: type) type {
+    return myc.Sum(&.{ Out, myc.AnyValue });
+}
+
+/// braceOkProc builds Proc[u32, Sum[u32, AnyValue]] whose DATA holds a
+/// Proc[u32, u32] returning its input; the body brace-applies it.
+fn braceOkProc(wo: myc.WO) !myc.Proc(u32, BraceOut(u32)) {
+    const alloc = std.testing.allocator;
+    var ib = myc.Builder.init(alloc);
+    defer ib.deinit();
+    _ = try ib.input();
+    const inner = try ib.flushProc(u32, u32, std.testing.io, wo);
+
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    const P = myc.Product(&.{myc.Proc(u32, u32)});
+    const v: P = .{ .data = .{ .@"0" = inner } };
+    b.setData(try myc.AnyValue.init(P, std.testing.io, wo, v));
+    const proc_node = try b.field(try b.data(), try b.sizeConst(0));
+    _ = try b.braceApply(proc_node, try b.input());
+    return b.flushProc(u32, BraceOut(u32), std.testing.io, wo);
+}
+
+test "brace_apply returns the callee's result as case 0" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(std.testing.io, alloc, mem.rw());
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try braceOkProc(mem.wo());
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(u32, BraceOut(u32), entry, 0xBEEF);
+    try machine.run(std.testing.io, .{ .steps = 1000 });
+
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    const got = try machine.output(BraceOut(u32));
+    try std.testing.expectEqual(@as(u1, 0), got.tag);
+    try std.testing.expectEqual(@as(u32, 0xBEEF), got.data);
+}
+
+/// bracePanicProc builds Proc[AnyValue, Sum[Sum[], AnyValue]] whose DATA
+/// holds a Proc[AnyValue, Sum[]] panicking with its input; the body
+/// brace-applies it, so the panic becomes case 1 with that input.
+fn bracePanicProc(wo: myc.WO) !myc.Proc(myc.AnyValue, BraceOut(myc.Sum(&.{}))) {
+    const alloc = std.testing.allocator;
+    var ib = myc.Builder.init(alloc);
+    defer ib.deinit();
+    _ = try ib.panicOp(try ib.input());
+    const inner = try ib.flushProc(myc.AnyValue, myc.Sum(&.{}), std.testing.io, wo);
+
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    const P = myc.Product(&.{myc.Proc(myc.AnyValue, myc.Sum(&.{}))});
+    const v: P = .{ .data = .{ .@"0" = inner } };
+    b.setData(try myc.AnyValue.init(P, std.testing.io, wo, v));
+    const proc_node = try b.field(try b.data(), try b.sizeConst(0));
+    _ = try b.braceApply(proc_node, try b.input());
+    return b.flushProc(myc.AnyValue, BraceOut(myc.Sum(&.{})), std.testing.io, wo);
+}
+
+test "brace_apply catches a panic as case 1" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(std.testing.io, alloc, mem.rw());
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try bracePanicProc(mem.wo());
+    const payload = try myc.AnyValue.init(u32, std.testing.io, mem.wo(), 42);
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.AnyValue, BraceOut(myc.Sum(&.{})), entry, payload);
+    try machine.run(std.testing.io, .{ .steps = 1000 });
+
+    // The panic was caught: the VM halted normally and the output's case 1
+    // carries the panic payload.
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    const got = try machine.output(BraceOut(myc.Sum(&.{})));
+    try std.testing.expectEqual(@as(u1, 1), got.tag);
+    const fault = got.field(1);
+    try std.testing.expectEqual(payload._type.type2, fault._type.type2);
+    try std.testing.expectEqual(payload.ref.cid, fault.ref.cid);
+}
+
+/// braceAskOkProc builds Proc[Port(u8,u8), Sum[u8, AnyValue]] whose DATA
+/// holds a Proc[Port(u8,u8), u8] asking on its port; the body brace-applies
+/// it, so a callee that suspends on IO and then completes normally returns
+/// case 0.
+fn braceAskOkProc(wo: myc.WO) !myc.Proc(myc.Port(u8, u8), BraceOut(u8)) {
+    const alloc = std.testing.allocator;
+    var ib = myc.Builder.init(alloc);
+    defer ib.deinit();
+    _ = try ib.ask(try ib.input(), try ib.bitArray(8, 7));
+    const inner = try ib.flushProc(myc.Port(u8, u8), u8, std.testing.io, wo);
+
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    const P = myc.Product(&.{myc.Proc(myc.Port(u8, u8), u8)});
+    const v: P = .{ .data = .{ .@"0" = inner } };
+    b.setData(try myc.AnyValue.init(P, std.testing.io, wo, v));
+    const proc_node = try b.field(try b.data(), try b.sizeConst(0));
+    _ = try b.braceApply(proc_node, try b.input());
+    return b.flushProc(myc.Port(u8, u8), BraceOut(u8), std.testing.io, wo);
+}
+
+test "brace_apply returns case 0 after an IO suspension" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(std.testing.io, alloc, mem.rw());
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try braceAskOkProc(mem.wo());
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.Port(u8, u8), BraceOut(u8), entry, .{ .token = 0x1234 });
+
+    const Handler = struct {
+        fn ask(_: *anyopaque, x: u8) anyerror!u8 {
+            return x + 1;
+        }
+    };
+    const ioh = VM.IO(u8, u8){ .userdata = undefined, .ask = Handler.ask };
+
+    const budget = vmmod.Cost{ .steps = std.math.maxInt(u64) };
+    var nio: usize = 0;
+    while (true) {
+        try machine.run(std.testing.io, budget);
+        if (machine.status != .IO) break;
+        nio += 1;
+        try machine.serveIOTyped(u8, u8, ioh);
+    }
+
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    try std.testing.expectEqual(@as(usize, 1), nio);
+    const got = try machine.output(BraceOut(u8));
+    try std.testing.expectEqual(@as(u1, 0), got.tag);
+    try std.testing.expectEqual(@as(u8, 8), got.data);
+}
+
+/// braceAskPanicProc builds Proc[Port(u8, AnyValue), Sum[Sum[], AnyValue]]
+/// whose DATA holds a Proc[Port(u8, AnyValue), Sum[]] that asks on its port
+/// and panics with the response; the body brace-applies it, so a panic after
+/// an IO suspension becomes case 1 with the response as the payload.
+fn braceAskPanicProc(wo: myc.WO) !myc.Proc(myc.Port(u8, myc.AnyValue), BraceOut(myc.Sum(&.{}))) {
+    const alloc = std.testing.allocator;
+    var ib = myc.Builder.init(alloc);
+    defer ib.deinit();
+    _ = try ib.panicOp(try ib.ask(try ib.input(), try ib.bitArray(8, 7)));
+    const inner = try ib.flushProc(myc.Port(u8, myc.AnyValue), myc.Sum(&.{}), std.testing.io, wo);
+
+    var b = myc.Builder.init(alloc);
+    defer b.deinit();
+    const P = myc.Product(&.{myc.Proc(myc.Port(u8, myc.AnyValue), myc.Sum(&.{}))});
+    const v: P = .{ .data = .{ .@"0" = inner } };
+    b.setData(try myc.AnyValue.init(P, std.testing.io, wo, v));
+    const proc_node = try b.field(try b.data(), try b.sizeConst(0));
+    _ = try b.braceApply(proc_node, try b.input());
+    return b.flushProc(myc.Port(u8, myc.AnyValue), BraceOut(myc.Sum(&.{})), std.testing.io, wo);
+}
+
+test "brace_apply catches a panic after an IO suspension" {
+    const alloc = std.testing.allocator;
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    var tr = try Translator.init(std.testing.io, alloc, mem.rw());
+    defer tr.deinit();
+    const domain = vmmod.Domain{ .translator = &tr };
+
+    const entry = try braceAskPanicProc(mem.wo());
+    var machine = VM.init(domain, alloc, mem.rw());
+    defer machine.deinit();
+    try machine.setApply(myc.Port(u8, myc.AnyValue), BraceOut(myc.Sum(&.{})), entry, .{ .token = 0x1234 });
+
+    const AskCtx = struct {
+        sensor: myc.AnyValue,
+
+        fn ask(ctx: *anyopaque, x: u8) anyerror!myc.AnyValue {
+            _ = x;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.sensor;
+        }
+    };
+    var ctx = AskCtx{ .sensor = try myc.AnyValue.init(u32, std.testing.io, mem.wo(), 7) };
+    const ioh = VM.IO(u8, myc.AnyValue){ .userdata = &ctx, .ask = AskCtx.ask };
+
+    const budget = vmmod.Cost{ .steps = std.math.maxInt(u64) };
+    var nio: usize = 0;
+    while (true) {
+        try machine.run(std.testing.io, budget);
+        if (machine.status != .IO) break;
+        nio += 1;
+        try machine.serveIOTyped(u8, myc.AnyValue, ioh);
+    }
+
+    // The resumed callee panicked; the brace caught it and the VM halted.
+    try std.testing.expectEqual(vmmod.Status.HALT, machine.status);
+    try std.testing.expectEqual(@as(usize, 1), nio);
+    const got = try machine.output(BraceOut(myc.Sum(&.{})));
+    try std.testing.expectEqual(@as(u1, 1), got.tag);
+    try std.testing.expectEqual(
+        @as(u32, 7),
+        try myc.load(u32, std.testing.io, mem.ro(), .{ .cid = got.field(1).ref.cid }),
+    );
+}

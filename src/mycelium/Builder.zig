@@ -191,6 +191,19 @@ pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
     return self.n - 1;
 }
 
+/// braceApply(proc, input) is apply with a panic boundary: a PANIC raised
+/// while the callee runs (at any depth) evaluates to case 1 of the result
+/// Sum[Out, AnyValue], carrying the panic payload; a normal return is case 0
+/// with the callee's result.
+pub fn braceApply(self: *@This(), proc: Node, input_arg: Node) !Node {
+    const e_proc = try self.ensureNear(proc);
+    const e_input = try self.ensureNear(input_arg);
+    const r_proc = try self.rel8(e_proc);
+    const r_input = try self.rel8(e_input);
+    try self.emit(I{ .i2 = I2{ .op = .BRACE_APPLY, .arg0 = r_proc, .arg1 = r_input } });
+    return self.n - 1;
+}
+
 /// mapEnter(arr) begins a map scope over the Array `arr`: it evaluates to the
 /// current element of the array, and the nodes that consume it form the
 /// scope's body. A matching mapExit closes the scope. MAP is not defined for

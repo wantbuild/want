@@ -185,6 +185,15 @@ pub const OpCode = enum(u8) {
     /// ends the computation, moving the payload to VM.fault and setting the
     /// status to FAULT. Nothing is pushed.
     panic,
+    /// (proc: CompProc, input: In) => Sum[Out, AnyValue]
+    /// params: out_code, out_bits, out_typeidx
+    /// BRACE_APPLY is APPLY with a panic boundary: PANIC during the callee's
+    /// run (at any depth, including after an IO suspension) is caught at the
+    /// brace and evaluates to case 1 of the result Sum carrying the panic
+    /// payload; a normal return is case 0 with the callee's result. out_*
+    /// name the callee's declared output (case 0's type); out_typeidx indexes
+    /// the Func's type table, for flushing a List result.
+    brace_apply,
 };
 
 /// IX is the instruction format: a u64 payload plus the opcode, packed into
@@ -241,6 +250,10 @@ pub const IX = packed struct(u72) {
     pub const ListType = packed struct(u64) { typeidx: u32, _reserved: u32 = 0 };
     /// mkproc: the in/out type indices for the compiled Proc.
     pub const MkProc = packed struct(u64) { in_typeidx: u32, out_typeidx: u32 };
+    /// brace_apply: out_code/out_bits describe the callee's declared output
+    /// (the Sum's case-0 payload); out_typeidx indexes the Func's type table
+    /// and names that output type, for flushing a List result.
+    pub const BraceApply = packed struct(u64) { out_code: Pool.Code, out_bits: u32, out_typeidx: u24 };
     /// map_init: array_typeidx names the Array[T, n] operand (n and T's width
     /// and representation come from its metadata), out_typeidx names U.
     pub const Map = packed struct(u64) { array_typeidx: u32, out_typeidx: u32 };
@@ -343,6 +356,7 @@ pub const IX = packed struct(u72) {
                 vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = raw }, -1);
                 vm.status = .FAULT;
             },
+            .brace_apply => try doBraceApply(vm, func, pc, base, @bitCast(ix.data)),
             .ask => {
                 const a: Ask = @bitCast(ix.data);
                 if (vm.stack.items.len < 2) return error.StackUnderflow;
@@ -871,6 +885,140 @@ pub const IX = packed struct(u72) {
         );
         const slot = try vm.values.compiledprocs.create(vm.alloc, compiled);
         errdefer vm.values.incrRC(Pool.Index(.COMPILED_PROC){ .data = slot }, -1);
+        try vm.push(slot);
+    }
+
+    /// doBraceApply is the runtime of BRACE_APPLY: it records the fault
+    /// boundary, applies the proc, and leaves Sum[Out, AnyValue] where the
+    /// input was — case 0 with the callee's result, or case 1 with the panic
+    /// payload when the callee (or anything it calls) faults.
+    fn doBraceApply(vm: *VM, func: *const Func, pc: usize, base: usize, data: BraceApply) !void {
+        if (data.out_typeidx >= func.metas.len) return error.BadInstruction;
+        // The stack holds [..., input, proc]; the callee consumes the input
+        // and leaves its result in that slot, one below the handle.
+        if (vm.stack.items.len == 0) return error.StackUnderflow;
+        const c: Catch = .{
+            .frames_len = @intCast(vm.frames.items.len),
+            .maps_len = @intCast(vm.maps.items.len),
+            .stack_len = @intCast(vm.stack.items.len - 1),
+            .field_bits = @max(data.out_bits, @as(u32, myc.ANY_VALUE_BITS)),
+            .out_code = data.out_code,
+            .out_bits = data.out_bits,
+            .out_typeidx = data.out_typeidx,
+            .func = func,
+        };
+        try vm.catches.append(vm.alloc, c);
+
+        // Push the caller's continuation first, exactly like the apply
+        // instruction: a callee that suspends on IO resumes through it, and
+        // the catch stays live until the callee finishes.
+        var caller = vm.next;
+        caller.pc = @intCast(pc + 1);
+        caller.base = @intCast(base);
+        try vm.frames.append(vm.alloc, caller);
+
+        try vm.apply();
+
+        switch (vm.status) {
+            .RUNNING => {
+                // The callee completed inline: release its handle, restore
+                // the caller, and replace the result with the Sum's case 0.
+                if (vm.next.handle) |h| vm.values.incrRC(Pool.Index(.COMPILED_PROC){ .data = h }, -1);
+                vm.next = vm.frames.pop().?;
+                std.debug.assert(vm.catches.items.len > 0);
+                _ = vm.catches.pop();
+                try finishBraceOkay(vm, c);
+            },
+            // The callee faulted: take this brace's catch and continue from
+            // after the brace.
+            .FAULT => try catchFault(vm),
+            // IO: the callee is suspended; the catch and the caller frame
+            // stay live until run resumes the callee.
+            else => {},
+        }
+    }
+
+    /// finishBraceOkay replaces the callee's completed result on top of the
+    /// data stack with the Sum's case 0: the result payload at bit 0, tag 0.
+    pub fn finishBraceOkay(vm: *VM, c: Catch) !void {
+        if (vm.stack.items.len == 0) return error.StackUnderflow;
+        const top = vm.stack.items.len - 1;
+        const raw = vm.stack.items[top];
+        const buf = try vm.alloc.alloc(u8, nbytesOf(@as(u64, c.field_bits) + 1));
+        errdefer vm.alloc.free(buf);
+        @memset(buf, 0);
+        try copyBracePayload(vm, c, raw, buf);
+        dropRaw(vm, c.out_code, raw);
+        const slot = try vm.values.misc.create(vm.alloc, buf);
+        vm.stack.items[top] = slot;
+    }
+
+    /// copyBracePayload copies the callee's output value `raw` into the Sum
+    /// payload area of `buf`. A List output is flushed to its canonical
+    /// {ref, len} cell first: the Sum's field holds that cell, not the
+    /// in-memory list entry.
+    fn copyBracePayload(vm: *VM, c: Catch, raw: u32, buf: []u8) !void {
+        const payload_nbytes = nbytesOf(c.out_bits);
+        if (c.out_code == .LIST) {
+            const meta = c.func.metas[c.out_typeidx];
+            const entry = vm.values.lists.get(raw);
+            if (entry.elem_bits < 8) return error.NotImplemented;
+            const item_cid = try vm.store.post(vm.run_io, meta.list_run_key, entry.items.items);
+            var cell: [myc.LIST_BITS / 8]u8 = undefined;
+            @memcpy(cell[0 .. myc.REF_BITS / 8], std.mem.asBytes(&item_cid));
+            std.mem.writeInt(u32, cell[myc.REF_BITS / 8 ..][0..4], entry.count(), .little);
+            @memcpy(buf[0..cell.len], &cell);
+            return;
+        }
+        _ = try copyValueBytes(vm, c.out_code, raw, buf[0..payload_nbytes]);
+        maskTail(buf, c.out_bits);
+    }
+
+    /// catchFault resolves a FAULT against the innermost brace catch: it
+    /// releases the abandoned continuations, drops any map loops the unwound
+    /// frames left behind, replaces the callee's input slot with the Sum's
+    /// case 1 (the panic payload), and resumes the brace's caller at the
+    /// instruction after the brace.
+    pub fn catchFault(vm: *VM) !void {
+        const c = vm.catches.pop() orelse return error.NoCatch;
+
+        // Release the abandoned continuations. Ownership of a frame's handle
+        // sits with the frame entry, so each popped frame releases its own;
+        // the panicking continuation (vm.next) releases its handle too.
+        if (vm.next.handle) |h| vm.values.incrRC(Pool.Index(.COMPILED_PROC){ .data = h }, -1);
+        vm.next.handle = null;
+        while (vm.frames.items.len > c.frames_len + 1) {
+            const f = vm.frames.pop().?;
+            if (f.handle) |h| vm.values.incrRC(Pool.Index(.COMPILED_PROC){ .data = h }, -1);
+        }
+        // The brace's caller resumes after the brace and keeps owning its
+        // handle, so it is popped, not released.
+        std.debug.assert(vm.frames.items.len == c.frames_len + 1);
+        vm.next = vm.frames.pop().?;
+
+        vm.dropMapsFrom(c.maps_len);
+
+        // The stack below the brace is intact; the callee's input and any
+        // evaluation temporaries above it are abandoned.
+        vm.stack.items.len = c.stack_len - 1;
+        const fault = vm.fault orelse return error.PanicWithoutPayload;
+        try pushBraceError(vm, c, fault);
+        vm.fault = null;
+        vm.status = .RUNNING;
+    }
+
+    /// pushBraceError pushes the Sum's case 1: the panic payload's AnyValue
+    /// bits at bit 0 and tag 1 above them.
+    fn pushBraceError(vm: *VM, c: Catch, fault: myc.AnyValue) !void {
+        const buf = try vm.alloc.alloc(u8, nbytesOf(@as(u64, c.field_bits) + 1));
+        errdefer vm.alloc.free(buf);
+        @memset(buf, 0);
+        var f = fault;
+        const src = myc.asBytes(myc.AnyValue, &f);
+        @memcpy(buf[0..src.len], src);
+        const tag_bit = @as(u64, c.field_bits);
+        buf[@intCast(tag_bit / 8)] |= @as(u8, 1) << @intCast(tag_bit % 8);
+        const slot = try vm.values.misc.create(vm.alloc, buf);
         try vm.push(slot);
     }
 
@@ -1653,6 +1801,29 @@ pub fn popAnyValue(vm: *VM, io: std.Io, out_at: myc.AnyType) !myc.AnyValue {
         },
     }
 }
+
+/// Catch is one live BRACE_APPLY fault boundary: where to resume and how to
+/// build the Sum result when the callee faults or completes.
+pub const Catch = struct {
+    /// frames_len is vm.frames.items.len when the brace was entered.
+    frames_len: u32,
+    /// maps_len is vm.maps.items.len when the brace was entered; map loops
+    /// abandoned by an unwind are dropped down to it.
+    maps_len: u32,
+    /// stack_len is the data-stack depth a completed call leaves: the result
+    /// slot is stack_len - 1 (the callee's input slot).
+    stack_len: u32,
+    /// field_bits is the Sum's payload width: max(out_bits, ANY_VALUE_BITS).
+    field_bits: u32,
+    /// out_code/out_bits describe the callee's declared output (case 0).
+    out_code: Pool.Code,
+    out_bits: u32,
+    /// out_typeidx indexes func's type table and names the output type (used
+    /// to flush a List result).
+    out_typeidx: u32,
+    /// func is the function containing the BRACE_APPLY instruction.
+    func: *const Func,
+};
 
 // Func is a slice of IX, and a callback to run them all.
 // Func is an implementation of STF

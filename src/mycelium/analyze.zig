@@ -841,10 +841,10 @@ fn checkOne(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyValue
             else => {},
         },
         .i2 => |inst| switch (inst.op) {
-            // APPLY and ASK: the input operand must match the
-            // callee's expected input type (the proc's `in`,
+            // APPLY, BRACE_APPLY, and ASK: the input operand must match
+            // the callee's expected input type (the proc's `in`,
             // respectively the port's `motor`).
-            .APPLY => {
+            .APPLY, .BRACE_APPLY => {
                 const pt = try argType(infos, i, inst.arg0);
                 if (pt != .proc) return error.ApplyNonProc;
                 const in_ty = try loadType(io, a, rw, pt.proc.in);
@@ -1310,6 +1310,18 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
                 if (pt != .proc) return error.ApplyNonProc;
                 break :blk try loadType(io, a, rw, pt.proc.out);
             },
+            // BRACE_APPLY(proc, input) => Sum[Out, AnyValue]: case 0 is the
+            // callee's result, case 1 the panic payload.
+            .BRACE_APPLY => blk: {
+                const pt = try argType(infos, i, inst.arg0);
+                _ = try argType(infos, i, inst.arg1);
+                if (pt != .proc) return error.ApplyNonProc;
+                const out = try loadType(io, a, rw, pt.proc.out);
+                const fields = try a.allocWithOptions(myc.AnyType, 2, std.mem.Alignment.@"1", null);
+                fields[0] = try anyTypeOf(io, rw, out);
+                fields[1] = try anyTypeOf(io, rw, .{ .any_value = .{} });
+                break :blk myc.DynType{ .sum = fields };
+            },
             // ask(port, x) is apply for ports: the sent value's type is the
             // port's motor, the response's type is its sensor.
             .ASK => blk: {
@@ -1453,7 +1465,7 @@ fn analyzeKnownAt(infos: []const NodeInfo, nodes: []const myc.I, i: u32) KnownAt
     // TODO: we should be able to scan the input, and data section for Ports or AnyValues(which could contain Ports)
     // if there is no way to get a port in then, fallthrough to the rules below.
     // if there could be Port, then it is always after_io.
-    if (ix == .i2 and ix.i2.op == .APPLY) return .after_io;
+    if (ix == .i2 and (ix.i2.op == .APPLY or ix.i2.op == .BRACE_APPLY)) return .after_io;
     // General rule: constant iff all inputs are constant.
     return switch (ix) {
         // i0 specials and literals are compile-time known.

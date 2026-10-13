@@ -880,33 +880,7 @@ const Lowerer = struct {
             },
             .LIST_SLOT => try self.lowerListSlot(rel(abs, ix.arg0), rel(abs, ix.arg1)),
             .LIST_APPEND => try self.lowerListAppend(rel(abs, ix.arg0), rel(abs, ix.arg1)),
-            .APPLY => {
-                // (input, proc -- result): lower the input first so it sits
-                // beneath the proc handle, which apply pops. The input may
-                // only be read by the operand evaluated first.
-                const arg1 = rel(abs, ix.arg1);
-                const arg0 = rel(abs, ix.arg0);
-                // A self-apply runs the running function: its handle is the
-                // frame's own, already compiled, so no mkproc is needed.
-                if (self.isSelf(arg0)) {
-                    try self.node(arg1);
-                    try self.emit(.{ .opcode = .self, .data = 0 });
-                    try self.emit(.{ .opcode = .apply, .data = 0 });
-                    return;
-                }
-                // The proc operand is a Proc value; mkproc compiles it under
-                // its declared in/out, leaving the apply-able handle.
-                const pt = switch (self.info.nodes[arg0].type_) {
-                    .proc => |p| p,
-                    else => return error.NotImplemented,
-                };
-                const in_idx = try self.internAny(pt.in);
-                const out_idx = try self.internAny(pt.out);
-                try self.node(arg1);
-                try self.node(arg0);
-                try self.emit(.{ .opcode = .mkproc, .data = @bitCast(bc.IX.MkProc{ .in_typeidx = in_idx, .out_typeidx = out_idx }) });
-                try self.emit(.{ .opcode = .apply, .data = 0 });
-            },
+            .APPLY, .BRACE_APPLY => try self.lowerApply(abs, ix, ix.op == .BRACE_APPLY),
 
             // ASK(port: Port[In, Out], x: In) => Out: lower the port first so
             // it is consumed beneath the request; ask moves the port token to
@@ -935,6 +909,49 @@ const Lowerer = struct {
             // on its gate.
             .UNITE => try self.lowerUnite(abs, ix),
             else => return error.NotImplemented,
+        }
+    }
+
+    /// lowerApply lowers APPLY and BRACE_APPLY (proc, input). The input is
+    /// lowered first so it sits beneath the proc handle, which apply pops.
+    /// BRACE_APPLY additionally names the callee's declared output in its
+    /// payload so the brace can build the result Sum[Out, AnyValue].
+    fn lowerApply(self: *Lowerer, abs: usize, ix: myc.I2, brace: bool) !void {
+        const arg1 = rel(abs, ix.arg1);
+        const arg0 = rel(abs, ix.arg0);
+        const pt = switch (self.info.nodes[arg0].type_) {
+            .proc => |p| p,
+            else => return error.NotImplemented,
+        };
+        var out_code: Pool.Code = .NO_POOL;
+        var out_bits: u32 = 0;
+        if (brace) {
+            out_bits = std.math.cast(u32, try self.sizeOfAny(pt.out)) orelse return error.NotImplemented;
+            out_code = try self.codeOfAny(pt.out, out_bits);
+        }
+        try self.node(arg1);
+        var out_idx: u32 = 0;
+        // A self-apply runs the running function: its handle is the frame's
+        // own, already compiled, so no mkproc is needed.
+        if (self.isSelf(arg0)) {
+            try self.emit(.{ .opcode = .self, .data = 0 });
+            if (brace) out_idx = try self.internAny(pt.out);
+        } else {
+            // The proc operand is a Proc value; mkproc compiles it under its
+            // declared in/out, leaving the apply-able handle.
+            const in_idx = try self.internAny(pt.in);
+            out_idx = try self.internAny(pt.out);
+            try self.node(arg0);
+            try self.emit(.{ .opcode = .mkproc, .data = @bitCast(bc.IX.MkProc{ .in_typeidx = in_idx, .out_typeidx = out_idx }) });
+        }
+        if (brace) {
+            try self.emit(.{ .opcode = .brace_apply, .data = @bitCast(bc.IX.BraceApply{
+                .out_code = out_code,
+                .out_bits = out_bits,
+                .out_typeidx = std.math.cast(u24, out_idx) orelse return error.NotImplemented,
+            }) });
+        } else {
+            try self.emit(.{ .opcode = .apply, .data = 0 });
         }
     }
 
