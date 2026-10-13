@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
@@ -30,6 +31,15 @@ const chunk_stack_size = 1 << 20;
 /// max_chunk_workers caps how many range requests a parallel download keeps
 /// in flight, bounding peak memory at roughly (max_chunk_workers + 1) chunks.
 const max_chunk_workers = 8;
+
+/// warn logs a recoverable download diagnostic (a URL that will be retried or
+/// dropped, a fallback attempt). Suppressed in test builds: the tests drive
+/// these fallbacks on purpose, and stderr written by a passing test is
+/// captured by the build runner and reported as a phantom failure (DEV.md).
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    if (comptime builtin.is_test) return;
+    std.log.warn(fmt, args);
+}
 
 pub const FileTask = struct {
     /// each URL must have one of the following schemas
@@ -245,13 +255,13 @@ pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
         const uri = std.Uri.parse(url) catch continue;
 
         const archive = downloadBytes(jc, &client, uri) catch |err| {
-            std.log.warn("download.tree: {s}: {s}", .{ url, @errorName(err) });
+            warn("download.tree: {s}: {s}", .{ url, @errorName(err) });
             continue;
         };
         defer jc.allocator.free(archive);
 
         if (!try oci.algoMatches(archive, task.hash, task.algo)) {
-            std.log.warn("download.tree: {s}: hash mismatch", .{url});
+            warn("download.tree: {s}: hash mismatch", .{url});
             continue;
         }
 
@@ -475,7 +485,7 @@ fn fetchCommit(jc: *sys.Ctx, alloc: std.mem.Allocator, url: []const u8, id: git.
     const hex = id.hex(&hex_buf);
     runGit(io, alloc, repo_dir, &.{ "fetch", "--depth=1", "--no-tags", "--", url, hex }) catch |err| switch (err) {
         error.GitCommandFailed => {
-            std.log.warn("download.git_commit_tree: fetching {s} directly failed; fetching refs", .{hex});
+            warn("download.git_commit_tree: fetching {s} directly failed; fetching refs", .{hex});
             try runGit(io, alloc, repo_dir, &.{ "fetch", "--depth=1", "--no-tags", "--", url, "+refs/heads/*:refs/heads/*" });
         },
         else => return err,
@@ -503,7 +513,7 @@ fn runGit(io: std.Io, alloc: std.mem.Allocator, cwd: std.Io.Dir, args: []const [
         alloc.free(res.stderr);
     }
     if (res.term != .exited or res.term.exited != 0) {
-        std.log.warn("git {s}: {s}", .{ args[0], std.mem.trim(u8, res.stderr, " \n\r\t") });
+        warn("git {s}: {s}", .{ args[0], std.mem.trim(u8, res.stderr, " \n\r\t") });
         return error.GitCommandFailed;
     }
 }
@@ -953,7 +963,7 @@ fn downloadMatching(
         const root = attempt catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => return err,
             else => |e| {
-                std.log.warn("download: {s}: {s}", .{ url, @errorName(e) });
+                warn("download: {s}: {s}", .{ url, @errorName(e) });
                 last_err = e;
                 continue;
             },
@@ -1077,7 +1087,7 @@ fn probeContentLength(
             break;
         }
         if (outcome.err) |err| {
-            std.log.warn("download: HEAD {s}: {s}", .{ outcome.url, @errorName(err) });
+            warn("download: HEAD {s}: {s}", .{ outcome.url, @errorName(err) });
         }
     }
     return found;
@@ -1124,7 +1134,7 @@ fn fetchChunk(req: ChunkReq) anyerror![]u8 {
             error.Canceled, error.OutOfMemory => return err,
             else => |e| {
                 req.live[url_index].store(false, .release);
-                std.log.warn("download: range {s}: {s}; dropping URL", .{ req.urls[url_index], @errorName(e) });
+                warn("download: range {s}: {s}; dropping URL", .{ req.urls[url_index], @errorName(e) });
                 last_err = e;
                 continue;
             },
@@ -1274,7 +1284,7 @@ fn runChunks(
         // is freed as soon as the sink has consumed it.
         const data = futures[consumed % workers].await(io) catch |err| {
             const chunk = chunks[consumed];
-            std.log.warn("download: chunk bytes {d}..{d}: {s}", .{
+            warn("download: chunk bytes {d}..{d}: {s}", .{
                 chunk.start, chunk.start + chunk.len, @errorName(err),
             });
             return err;
@@ -1318,11 +1328,11 @@ fn parallelAttempt(
     const total = probeContentLength(jc, tio, &client, urls, order) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => |e| {
-            std.log.warn("download: parallel probe: {s}; falling back", .{@errorName(e)});
+            warn("download: parallel probe: {s}; falling back", .{@errorName(e)});
             return false;
         },
     } orelse {
-        std.log.warn("download: no URL supports HEAD; falling back", .{});
+        warn("download: no URL supports HEAD; falling back", .{});
         return false;
     };
 
@@ -1361,7 +1371,7 @@ fn parallelAttempt(
     }) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => |e| {
-            std.log.warn("download: parallel fetch: {s}; falling back", .{@errorName(e)});
+            warn("download: parallel fetch: {s}; falling back", .{@errorName(e)});
             return false;
         },
     };

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const exec = @import("exec");
 const stores = @import("stores");
@@ -167,7 +168,11 @@ pub const Pipeline = struct {
 
     fn runAsync(self: *Pipeline) void {
         self.run() catch |err| {
-            std.log.err("pipeline run failed: {any}", .{err});
+            // Tests may drive a failing run on purpose; an error log from a
+            // passing test fails the step (see DEV.md).
+            if (comptime !builtin.is_test) {
+                std.log.err("pipeline run failed: {any}", .{err});
+            }
         };
     }
 };

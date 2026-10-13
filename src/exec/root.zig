@@ -458,7 +458,10 @@ fn logCacheHit(op: []const u8, fqid: sys.FQJobID) void {
     std.log.info("cache hit: op={s} produced_by={s}", .{ op, hex[0..] });
 }
 
+// logCacheError logs a cache failure at warn level. A recoverable diagnostic
+// like logCacheHit, so it is skipped in test builds for the same reason.
 fn logCacheError(kind: []const u8, err: anyerror) void {
+    if (comptime builtin.is_test) return;
     std.log.warn("cache {s} failed: {s}", .{ kind, @errorName(err) });
 }
 

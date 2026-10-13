@@ -7,3 +7,20 @@
 - The environment variable `WANT_LOG_LEVEL` sets CLI log verbosity: `error` (default), `warn`, `info`, or `debug`. Use `info` to see the per-job log lines again while developing.
 - `std.Io` before `std.mem.Allocator` in argument lists.
 - New public APIs (`pub const`, `pub fn`) should be avoided unless a human who knows what's going on has asked for them.
+
+## Test output
+
+`zig build test` runs each test artifact under Zig's build-runner protocol over stdin/stdout (`--listen=-`). A passing test that writes to stderr is printed by the build runner as a `run test w` step followed by a phantom `failed command: .../test ... --listen=-` line; a write to stdout corrupts the protocol outright.
+
+Do:
+
+- Gate test-reachable diagnostics with `if (comptime !builtin.is_test) return;` (see `src/sys/job.zig`'s `logStart`/`logEnd`, `src/exec/linux/linux.zig`'s `warn`, `src/exec/io/download.zig`'s `warn`) or route them to a job log (`openLog` writes into the job scratch).
+- Spawn children with captured stdio: `std.process.run` (pipes by default), or `std.process.spawn` with `.pipe`, `.ignore`, or a log file.
+- Back stdio ports in tests with a tmp file or `/dev/null`, and assert on what was captured.
+
+Don't:
+
+- Don't use `std.debug.print` or `std.log.warn/err` from code a test can reach. `std.log.err` fails the step (error logs count against the suite); `std.log.info` is hidden only at the default test log level.
+- Don't spawn with `.inherit` from test-reachable code: an inherited stdin can steal the runner's test commands, an inherited stdout interleaves with the protocol, and an inherited stderr becomes the step's stderr.
+- Don't bind `std.Io.File.stdout()`/`stderr()` as ports in tests.
+- Don't reach for `--error-style minimal`: it hides the `failed command:` line but not the `w` warning or the stderr behind it.

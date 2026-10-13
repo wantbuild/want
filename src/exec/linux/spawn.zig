@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const config = @import("config.zig");
 
@@ -268,7 +269,10 @@ pub fn cleanup(io: std.Io, alloc: std.mem.Allocator, paths: []const []const u8) 
         .argv = argv[0..],
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .inherit,
+        // Tests call cleanup directly; the shim's error output must not land
+        // on the test process's stderr (see DEV.md). Production keeps stderr
+        // so a failed cleanup is still visible.
+        .stderr = if (comptime builtin.is_test) .ignore else .inherit,
     });
     const term = try child.wait(io);
     switch (term) {

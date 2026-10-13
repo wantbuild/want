@@ -10,6 +10,7 @@
 //! serves exactly one request per connection, and runs its accept loop as an
 //! io task so it can be canceled cleanly on deinit.
 const std = @import("std");
+const builtin = @import("builtin");
 const net = std.Io.net;
 
 /// Request is one recorded API call. The strings are owned by the mock's
@@ -174,7 +175,11 @@ pub const MockServer = struct {
             .body = body,
         });
         self.respond(request, method, target, body) catch |err| {
-            std.log.warn("cloudflare mock: {s} {s}: {s}", .{ @tagName(method), target, @errorName(err) });
+            // A client that hung up mid-response is expected in the API-error
+            // tests; don't write it to the passing test's stderr (see DEV.md).
+            if (comptime !builtin.is_test) {
+                std.log.warn("cloudflare mock: {s} {s}: {s}", .{ @tagName(method), target, @errorName(err) });
+            }
         };
     }
 

@@ -911,11 +911,18 @@ test "linux.cspawn binds port-backed stdin/stdout" {
 
     const init_seg = try importTmpFile(std.testing.io, std.testing.allocator, wo, tmp.dir, "payload");
 
-    // The ports borrow these interfaces; the test frame keeps them alive.
+    // The ports borrow these interfaces; the test frame keeps them alive. They
+    // back onto /dev/null and the test's tmp dir, never the real process stdio:
+    // a port that borrowed fd 0/1 would let container I/O land in the test
+    // runner's protocol stream (see DEV.md).
+    var stdin_file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{});
+    defer stdin_file.close(std.testing.io);
     var stdin_buf: [4096]u8 = undefined;
-    var stdin_reader = std.Io.File.Reader.init(std.Io.File.stdin(), std.testing.io, &stdin_buf);
+    var stdin_reader = std.Io.File.Reader.init(stdin_file, std.testing.io, &stdin_buf);
+    var stdout_file = try tmp.dir.createFile(std.testing.io, "port-stdout.txt", .{});
+    defer stdout_file.close(std.testing.io);
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.Writer.init(std.Io.File.stdout(), std.testing.io, &stdout_buf);
+    var stdout_writer = std.Io.File.Writer.init(stdout_file, std.testing.io, &stdout_buf);
     const stdin_port = try system.add_port(.{ .stdin = &stdin_reader.interface });
     const stdout_port = try system.add_port(.{ .stdout = &stdout_writer.interface });
 

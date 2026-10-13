@@ -6,6 +6,7 @@
 //! arena, which holds the host copies of the build's outputs and query trees;
 //! the build's own state is store-backed or job-scoped.
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const exec = @import("exec");
 const git = @import("git");
@@ -185,6 +186,10 @@ fn formatImportMs(buf: []u8, ms: u64) []const u8 {
 /// eraseImportLines). The writer streams (rather than positional writes at
 /// offset 0) so each line appends when stderr is a regular file.
 fn importLine(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    // Import progress is CLI output. Tests drive this path (gitSource takes
+    // the same code), and stderr written by a passing test is captured by the
+    // build runner and reported as a phantom failure (see DEV.md).
+    if (comptime builtin.is_test) return;
     var buf: [64]u8 = undefined;
     var fw = std.Io.File.Writer.initStreaming(.stderr(), io, &buf);
     fw.interface.print(fmt, args) catch {};

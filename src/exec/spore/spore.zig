@@ -775,9 +775,13 @@ test "spore.run passes the task namespace through to mvm.apply" {
     const root = try w.flush(io);
 
     // A populated namespace: one well-known key bound to a non-sys port token.
-    // The port borrows this writer, which the test frame keeps alive.
+    // The port borrows this writer, which the test frame keeps alive. It backs
+    // onto the test's tmp dir, never the real stdout: a guest write there
+    // would land in the test runner's protocol stream (see DEV.md).
+    var stdout_file = try tmp.dir.createFile(io, "port-stdout.txt", .{});
+    defer stdout_file.close(io);
     var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.Writer.init(std.Io.File.stdout(), io, &stdout_buf);
+    var stdout_writer = std.Io.File.Writer.init(stdout_file, io, &stdout_buf);
     const port = try system.add_port(.{ .stdout = &stdout_writer.interface });
     const entry = myccanon.NSEntry{
         .key = try myc.String.init(io, rw.wo(), "stdout"),

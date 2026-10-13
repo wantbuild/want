@@ -453,12 +453,22 @@ test "assembleCtx interns the well-known run-context ports" {
     defer system.deinit();
 
     const rw = system.fsstore.rw();
+    // The assembled ports borrow these interfaces; the test frame keeps them
+    // alive. They back onto /dev/null and the test's tmp dir, never the real
+    // process stdio: a port that borrowed fd 0/1/2 would let a write land in
+    // the test runner's protocol stream (see DEV.md).
+    var stdin_file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{});
+    defer stdin_file.close(std.testing.io);
     var stdin_buf: [64]u8 = undefined;
-    var stdin_reader = std.Io.File.Reader.init(std.Io.File.stdin(), std.testing.io, &stdin_buf);
+    var stdin_reader = std.Io.File.Reader.init(stdin_file, std.testing.io, &stdin_buf);
+    var stdout_file = try tmp.dir.createFile(std.testing.io, "port-stdout.txt", .{});
+    defer stdout_file.close(std.testing.io);
     var stdout_buf: [64]u8 = undefined;
-    var stdout_writer = std.Io.File.Writer.init(std.Io.File.stdout(), std.testing.io, &stdout_buf);
+    var stdout_writer = std.Io.File.Writer.init(stdout_file, std.testing.io, &stdout_buf);
+    var stderr_file = try tmp.dir.createFile(std.testing.io, "port-stderr.txt", .{});
+    defer stderr_file.close(std.testing.io);
     var stderr_buf: [64]u8 = undefined;
-    var stderr_writer = std.Io.File.Writer.init(std.Io.File.stderr(), std.testing.io, &stderr_buf);
+    var stderr_writer = std.Io.File.Writer.init(stderr_file, std.testing.io, &stderr_buf);
     const ns = try run_cmd.assembleCtx(std.testing.io, &system, rw.wo(), null, .{
         .stdin = &stdin_reader.interface,
         .stdout = &stdout_writer.interface,

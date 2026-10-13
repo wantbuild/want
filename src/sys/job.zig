@@ -580,7 +580,11 @@ pub const Job = struct {
             .timeout => true,
         };
         if (timed_out) {
-            std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.max_duration, self.fqid.created_at });
+            // Routine diagnostic; skipped in test builds like logStart/logEnd,
+            // so tests that exercise the timeout path stay silent.
+            if (comptime !builtin.is_test) {
+                std.log.warn("job timed out after {d}s: created_at={d}", .{ self.limit.max_duration, self.fqid.created_at });
+            }
             self.killContainer();
         }
         select.cancelDiscard();

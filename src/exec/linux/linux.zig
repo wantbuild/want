@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const linux = std.os.linux;
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
@@ -20,6 +21,16 @@ const net = @import("net.zig");
 /// container when the user interrupts the process: the handler must stay
 /// async-signal-safe, so it cannot walk the job tree.
 pub var active_container_pgid = std.atomic.Value(i32).init(0);
+
+/// warn prints a best-effort container diagnostic the caller recovers from
+/// (limits not applied, scratch not removed). Suppressed in test builds: the
+/// container tests drive these recovery paths on purpose, and stderr written
+/// by a passing test is captured by the build runner and reported as a
+/// phantom failure (see DEV.md).
+fn warn(comptime fmt: []const u8, args: anytype) void {
+    if (comptime builtin.is_test) return;
+    std.debug.print(fmt, args);
+}
 
 /// CacheMode selects how `cache` mounts are backed. `.empty` gives each cache
 /// mount a fresh, empty directory, so a run is hermetic with respect to
@@ -392,7 +403,7 @@ pub const Executor = struct {
         var pipe_fds: [2]std.posix.fd_t = undefined;
         switch (std.posix.errno(linux.pipe(&pipe_fds))) {
             .SUCCESS => gate = pipe_fds,
-            else => |e| std.debug.print(
+            else => |e| warn(
                 "warning: container limits (memory {d} bytes, cpu {d} us/s) not enforced: cannot create fork gate: {s}\n",
                 .{ limits.memory, limits.cpu, @tagName(e) },
             ),
@@ -498,7 +509,7 @@ pub const Executor = struct {
 /// obvious warning and returns; the container then runs uncapped.
 fn applyLimitsScope(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Resources) void {
     applyLimitsScopeInner(io, jc, pid, limits) catch |err| {
-        std.debug.print(
+        warn(
             "warning: container {d} limits (memory {d} bytes, cpu {d} us/s) not enforced: {s}\n",
             .{ pid, limits.memory, limits.cpu, @errorName(err) },
         );
@@ -594,7 +605,11 @@ fn applyLimitsScopeInner(io: std.Io, jc: *sys.Ctx, pid: i32, limits: sys.Resourc
         .argv = argv[0..n],
         .stdin = .ignore,
         .stdout = .ignore,
-        .stderr = .inherit,
+        // The container tests run this on hosts where the scope may fail;
+        // busctl's error output must not land on the test process's stderr
+        // (see DEV.md). Production keeps stderr, and applyLimitsScope's own
+        // warning covers the failure.
+        .stderr = if (comptime builtin.is_test) .ignore else .inherit,
     });
     const term = try child.wait(io);
     switch (term) {
@@ -791,7 +806,7 @@ fn cleanupScratch(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, dri
     // The cleanup shim resolves the paths itself, after entering the user
     // namespace, so build absolute paths rather than passing dir handles.
     const job_path = realDirPath(io, alloc, job_dir) catch |err| {
-        std.debug.print("warning: container scratch not cleaned: cannot resolve job dir: {s}\n", .{@errorName(err)});
+        warn("warning: container scratch not cleaned: cannot resolve job dir: {s}\n", .{@errorName(err)});
         return;
     };
 
@@ -822,8 +837,8 @@ fn cleanupScratch(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, dri
     // the container's id mapping and removes them as mapped root. If this
     // still fails, name what is left so it can be removed by hand.
     spawn_mod.cleanup(io, alloc, stuck.items) catch |err| {
-        std.debug.print("warning: container scratch not fully removed: {s}\n", .{@errorName(err)});
-        for (stuck.items) |path| std.debug.print("  left behind: {s}\n", .{path});
+        warn("warning: container scratch not fully removed: {s}\n", .{@errorName(err)});
+        for (stuck.items) |path| warn("  left behind: {s}\n", .{path});
     };
 }
 

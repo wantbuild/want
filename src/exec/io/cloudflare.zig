@@ -12,6 +12,7 @@
 //! the client. Secrets stay out of the store: only the port token travels in
 //! the task, and the account id and API token never leave this op.
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const myc = @import("mycelium");
@@ -467,7 +468,11 @@ pub fn execPagesDeploy(jc: *sys.Ctx, base: []const u8, task: PagesDeployTask) !s
 
     // Best effort: a failure here only costs re-uploads next time.
     client.upsertHashes(jwt, assets) catch |err| {
-        std.log.warn("cloudflare: upsert-hashes failed: {s}", .{if (err == error.CloudflareApi) client.detail orelse "" else @errorName(err)});
+        // Routine diagnostic; skipped in test builds, where the API-error
+        // tests exercise this path on purpose (see DEV.md).
+        if (comptime !builtin.is_test) {
+            std.log.warn("cloudflare: upsert-hashes failed: {s}", .{if (err == error.CloudflareApi) client.detail orelse "" else @errorName(err)});
+        }
     };
 
     const deployment = client.createDeployment(creds.account, task.project, manifest, task.branch, task.commit_message) catch |err| return apiError(jc, &client, err);
