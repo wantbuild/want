@@ -7,6 +7,7 @@
 ; ---- comments & literals ----
 (comment) @comment
 (string) @string
+(raw_string) @string
 (number) @number
 
 ; ---- a @... content ID reference ----

@@ -173,3 +173,19 @@ comment
 ---
 
 (source_file (comment) (sexpr (symbol)))
+
+==================
+strings
+==================
+
+"a\nb" "a\"b" `c\d` `multi
+line` "plain"
+
+---
+
+(source_file
+  (string)
+  (string)
+  (raw_string)
+  (raw_string)
+  (string))

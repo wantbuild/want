@@ -1368,20 +1368,21 @@ pub fn isImport(tree: Tree, children: []const ast_mod.Node) bool {
 /// importPath extracts the module path from an import SExpr's arguments
 /// (`(#import "path")`). Comments and newlines are ignored. It requires
 /// exactly one String argument, returning ImportArity when the count is wrong
-/// and ImportPath when the argument is not a String.
-pub fn importPath(tree: Tree, children: []const ast_mod.Node) anyerror![]const u8 {
-    var path: ?[]const u8 = null;
+/// and ImportPath when the argument is not a String. The returned path is the
+/// literal's decoded value, owned by `alloc`.
+pub fn importPath(alloc: std.mem.Allocator, tree: Tree, children: []const ast_mod.Node) anyerror![]u8 {
+    var path: ?ast_mod.Node = null;
     var count: usize = 0;
     for (children[1..]) |c| switch (c.asUnion(tree.buf, tree.nodes)) {
         .Comment, .Newline => {},
-        .String => |s| {
+        .String => {
             count += 1;
-            path = s;
+            path = c;
         },
         else => return error.ImportPath,
     };
     if (count != 1) return error.ImportArity;
-    return path.?;
+    return tree.stringValue(alloc, path.?);
 }
 
 /// macroDefn validates a `(#macro (params) body)` value and returns the

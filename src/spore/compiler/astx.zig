@@ -44,6 +44,15 @@ pub const Tree = struct {
         return node.asUnion(self.buf, self.nodes).Lambda;
     }
 
+    /// stringValue returns the bytes a String node evaluates to: the raw
+    /// contents for a backtick-delimited literal, or the escape-decoded
+    /// contents of a double-quoted one. The result is owned by `alloc`.
+    pub fn stringValue(self: Tree, alloc: std.mem.Allocator, node: ast.Node) ast.DecodeError![]u8 {
+        const raw = node.asUnion(self.buf, self.nodes).String;
+        if (node.backticks) return alloc.dupe(u8, raw);
+        return ast.decodeStringEscapes(alloc, raw);
+    }
+
     /// symbolText returns the text of a Symbol node.
     pub fn symbolText(self: Tree, node: ast.Node) ?[]const u8 {
         const u = node.asUnion(self.buf, self.nodes);
@@ -158,8 +167,11 @@ pub const Tree = struct {
     /// nodesEqual reports whether two Nodes are structurally equal: every
     /// composite is equal when its children are, and leaves compare by their
     /// decoded payload. Number contents are normalized to their integer value
-    /// when both parse (`1` and `01` are equal); layout nodes compare by
-    /// text, so callers that want to ignore layout skip them first.
+    /// when both parse (`1` and `01` are equal); string contents compare as
+    /// raw text, so two literals that decode equal but are spelled with
+    /// different escapes (or quote styles) are not equal here. Layout nodes
+    /// compare by text, so callers that want to ignore layout skip them
+    /// first.
     pub fn nodesEqual(self: Tree, a: ast.Node, b: ast.Node) bool {
         if (a.tag != b.tag) return false;
         const ua = a.asUnion(self.buf, self.nodes);
@@ -690,7 +702,7 @@ fn finishPair(self: *Builder, tag: ast.Tag, left: ast.Node, right: ast.Node) any
 /// child range.
 pub fn appendBind(elems: *std.ArrayList(ast.Node), gpa: std.mem.Allocator, label: ast.Node, value: ast.Node) anyerror!void {
     const rel: u32 = @intCast(elems.items.len);
-    try elems.append(gpa, .{ .beg = rel + 1, .end = rel + 3, .tag = .Bind, .trailing_comma = false });
+    try elems.append(gpa, .{ .beg = rel + 1, .end = rel + 3, .tag = .Bind, .trailing_comma = false, .backticks = false });
     try elems.append(gpa, label);
     try elems.append(gpa, value);
 }
@@ -701,5 +713,6 @@ pub fn makeNode(tag: ast.Tag, beg: usize, end: usize, trailing_comma: bool) ast.
         .end = @intCast(end),
         .tag = tag,
         .trailing_comma = trailing_comma,
+        .backticks = false,
     };
 }

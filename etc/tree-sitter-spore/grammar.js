@@ -47,6 +47,7 @@ module.exports = grammar({
             $.array,
             $.comment,
             $.string,
+            $.raw_string,
             $.number,
             $.symbol,
             $.export,
@@ -99,8 +100,15 @@ module.exports = grammar({
         // // to end of line
         comment: ($) => token(seq('//', /[^\n]*/)),
 
-        // "..." with \\ \" \n \r \t etc. escapes
+        // "..." with escapes from the parser's set: \n \t \r \0 \\ \" \xHH.
+        // The rule is permissive about which escape follows the backslash;
+        // the compiler diagnoses unknown ones.
         string: ($) => token(seq('"', repeat(choice(/[^"\\]/, seq('\\', /./))), '"')),
+
+        // `...` -- a raw string. Everything up to the next backtick is
+        // contents, newlines and backslashes included; a backtick cannot
+        // appear inside.
+        raw_string: ($) => token(seq('`', repeat(/[^`]/), '`')),
 
         // [+-]?d+(.d+)?([eE][+-]?d+)?
         number: ($) => token(seq(

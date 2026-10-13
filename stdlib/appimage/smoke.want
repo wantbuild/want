@@ -10,18 +10,18 @@ debian   = (#import "want:linux/dist/debian")
 appimage = (#import "want:appimage")
 
 // apprunScript is the AppRun the smoke AppDir carries: a shell script, so the
-// target needs no compiler or toolchain, only the pinned Debian rootfs. Spore
-// strings carry no escape sequences, so the newlines are literal.
-apprunScript = (String "#!/bin/sh
+// target needs no compiler or toolchain, only the pinned Debian rootfs. The
+// backtick string is raw, so the newlines are literal.
+apprunScript = (String `#!/bin/sh
 echo appimage-smoke-ok
-")
+`)
 
 // runScript runs the built AppImage and asserts AppRun's marker. The runtime
 // extracts into $TMPDIR and execs AppRun from there, so /tmp must be writable.
-runScript = (String "set -e
+runScript = (String `set -e
 /tools/smoke.AppImage --appimage-extract-and-run > /tmp/report.txt
 grep -qx appimage-smoke-ok /tmp/report.txt
-")
+`)
 
 .input = []
 

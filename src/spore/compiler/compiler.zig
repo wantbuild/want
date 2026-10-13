@@ -639,7 +639,8 @@ pub const Compiler = struct {
         // only formed when a Symbol is followed by `=`.
         if (scope.hasModule(sym) or ast_index.contains(sym)) return error.DuplicateSymbol;
         _ = wo;
-        const pkgpath = try importPath(self.treeView(), children);
+        const pkgpath = try importPath(self.allocator, self.treeView(), children);
+        defer self.allocator.free(pkgpath);
         const mod = self.imports.get(pkgpath) orelse return error.ImportNotFound;
         try scope.addModule(sym);
         try self.dumpModule(io, ro, scope, sym, mod);
@@ -714,12 +715,14 @@ pub const Compiler = struct {
                 const children = importChildren(tree, value) orelse continue;
                 // A malformed import is reported by the compile pass; skip it
                 // here so the dependency scan does not fail spuriously.
-                const pkgpath = importPath(tree, children) catch continue;
-                if (seen.contains(pkgpath)) continue;
-                const dup = try alloc.dupe(u8, pkgpath);
-                errdefer alloc.free(dup);
-                try seen.put(dup, {});
-                try out.append(alloc, dup);
+                const pkgpath = importPath(alloc, tree, children) catch continue;
+                if (seen.contains(pkgpath)) {
+                    alloc.free(pkgpath);
+                    continue;
+                }
+                errdefer alloc.free(pkgpath);
+                try seen.put(pkgpath, {});
+                try out.append(alloc, pkgpath);
             }
         }
         return out.toOwnedSlice(alloc);
@@ -1097,12 +1100,14 @@ pub const Compiler = struct {
         v_node: ast_mod.Node,
     ) anyerror!myc.AnyValue {
         switch (self.treeView().asUnion(v_node)) {
-            .String => |s| {
+            .String => {
                 // `(SmallString "lit")` packs the bytes into the inline
                 // small-string Product (31 bytes, 5-bit length, 3 pad bits).
                 // Any other string-typed target keeps the natural String
                 // encoding: its descriptor is carried by the value itself.
                 if (ty.eql(try myccanon.MycSmallString.mtype(io, wo))) {
+                    const s = try self.treeView().stringValue(self.allocator, v_node);
+                    defer self.allocator.free(s);
                     const small = myccanon.SmallString.init(s) catch return error.SmallStringTooLong;
                     const at = try anyTypeFor(io, wo, ty);
                     const blob_cid = try wo.post(io, 0, std.mem.asBytes(&small));
@@ -1248,10 +1253,12 @@ pub const Compiler = struct {
                 };
                 if (!is_bytes) return error.UnsupportedConst;
                 if (item.tag != .String) return error.UnsupportedConst;
-                const s = try myc.String.init(io, wo, self.treeView().asUnion(item).String);
+                const s = try self.treeView().stringValue(self.allocator, item);
+                defer self.allocator.free(s);
+                const str = try myc.String.init(io, wo, s);
                 const out = try page.alloc(u8, (myc.LIST_BITS + 7) / 8);
                 errdefer page.free(out);
-                @memcpy(out, std.mem.asBytes(&s)[0..out.len]);
+                @memcpy(out, std.mem.asBytes(&str)[0..out.len]);
                 return out;
             },
             .product => |fields| {
@@ -1298,7 +1305,11 @@ pub const Compiler = struct {
     // explicit error set is needed because encodeList is mutually recursive.
     fn encodeLiteral(self: *Self, zctx: *zmyc.Ctx, io: std.Io, wo: stores.WO, node: ast_mod.Node) anyerror!myc.AnyValue {
         switch (self.treeView().asUnion(node)) {
-            .String => |s| return zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
+            .String => {
+                const s = try self.treeView().stringValue(self.allocator, node);
+                defer self.allocator.free(s);
+                return zmyc.makeAnyValueCtx(zctx, []const u8, io, s);
+            },
             .Number => |s| return zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             .Symbol => |s| return zmyc.makeAnyValueCtx(zctx, []const u8, io, s),
             // A qualified symbol encodes as its joined `qual.sym` name.

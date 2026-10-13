@@ -33,6 +33,11 @@ pub const ParseError = std.mem.Allocator.Error || error{
     InvalidCid,
     ExpectedCid,
     UnterminatedString,
+    /// InvalidStringEscape is raised when a double-quoted string contains an
+    /// escape sequence outside the language's set (`\n`, `\t`, `\r`, `\0`,
+    /// `\\`, `\"`, `\xHH`). It is recorded as a diagnostic and the scan
+    /// continues; a backtick string takes the bytes literally.
+    InvalidStringEscape,
     ExpectedNumber,
     UnexpectedCommaInBody,
     /// ExpectedFatArrow is raised when a lookup table case's key is not
@@ -196,6 +201,7 @@ fn appendStatement(c: *Ctx, elems: *std.ArrayList(ast.Node), stmt: Statement) Pa
                 .end = rel + 3,
                 .tag = .Bind,
                 .trailing_comma = false,
+                .backticks = false,
             });
             try elems.append(c.gpa, b.label);
             try elems.append(c.gpa, b.value);
@@ -248,6 +254,7 @@ fn parseValue(c: *Ctx, index: *usize) ParseError!ast.Node {
     if (ch == '(') return parseSExpr(c, index);
     if (ch == '[') return parseArray(c, index);
     if (ch == '"') return parseString(c, index);
+    if (ch == '`') return parseBacktickString(c, index);
     if (ch == '@') return parseCid(c, index);
     if (ch == '#') return parsePrim(c, index);
     if (ch == '\\') return parseLambda(c, index);
@@ -637,8 +644,17 @@ fn finishInputs(c: *Ctx, pairs: []const ast.Input) ParseError!ast.Node {
 
 fn parseString(c: *Ctx, index: *usize) ParseError!ast.Node {
     const start = index.*;
-    try expectQuotedString(c.buf, index);
-    return mkNode(.String, start, index.*, false);
+    try expectQuotedString(c, index);
+    return mkStringNode(start, index.*, false);
+}
+
+/// parseBacktickString parses a `` `...` `` raw string: every byte between
+/// the backticks is the value, newlines and backslashes included. There is no
+/// escape sequence, so a backtick cannot appear in the contents.
+fn parseBacktickString(c: *Ctx, index: *usize) ParseError!ast.Node {
+    const start = index.*;
+    try expectBacktickString(c.buf, index);
+    return mkStringNode(start, index.*, true);
 }
 
 fn parseCid(c: *Ctx, index: *usize) ParseError!ast.Node {
@@ -808,6 +824,7 @@ fn record(c: *Ctx, err: anyerror, beg: usize, end: usize) ParseError!void {
         error.ExpectedCid => "expected a cid",
         error.ExpectedString => "expected a string",
         error.UnterminatedString => "unterminated string",
+        error.InvalidStringEscape => "invalid escape sequence in a string; use \\n, \\t, \\r, \\0, \\\\, \\\", \\xHH, or a backtick string for literal bytes",
         error.ExpectedNumber => "expected a number",
         error.UnexpectedCommaInBody => "unexpected comma in a body",
         error.ExpectedFatArrow => "expected '=>' between a lookup table's key and value",
@@ -856,6 +873,19 @@ fn mkNode(tag: ast.Tag, beg: usize, end: usize, trailing_comma: bool) ast.Node {
         .end = @intCast(end),
         .tag = tag,
         .trailing_comma = trailing_comma,
+        .backticks = false,
+    };
+}
+
+/// mkStringNode builds a String node; backticks marks the raw (backtick
+/// delimited) form.
+fn mkStringNode(beg: usize, end: usize, backticks: bool) ast.Node {
+    return .{
+        .beg = @intCast(beg),
+        .end = @intCast(end),
+        .tag = .String,
+        .trailing_comma = false,
+        .backticks = backticks,
     };
 }
 
@@ -868,21 +898,25 @@ const BraceKind = enum { lut, product, body };
 fn braceKind(source: []const u8, brace_index: usize) BraceKind {
     var i = brace_index + 1;
     var depth: usize = 0;
-    var in_string = false;
+    // quote is the delimiter of the string currently being scanned (0 when
+    // outside one): both `"` and backtick strings hide their contents from
+    // the kind scan. Only `"` strings have escapes; in a backtick string a
+    // backslash is ordinary content.
+    var quote: u8 = 0;
     var saw_content = false;
 
     while (i < source.len) : (i += 1) {
         const ch = source[i];
 
-        if (in_string) {
-            if (ch == '\\') {
+        if (quote != 0) {
+            if (quote == '"' and ch == '\\') {
                 if (i + 1 < source.len) {
                     i += 1;
                 }
                 continue;
             }
-            if (ch == '"') {
-                in_string = false;
+            if (ch == quote) {
+                quote = 0;
             }
             continue;
         }
@@ -897,8 +931,8 @@ fn braceKind(source: []const u8, brace_index: usize) BraceKind {
         }
 
         switch (ch) {
-            '"' => {
-                in_string = true;
+            '"', '`' => {
+                quote = ch;
                 saw_content = true;
             },
             '{', '[', '(' => {
@@ -977,16 +1011,31 @@ fn isSymbolContinue(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_' or ch == '.';
 }
 
-fn expectQuotedString(source: []const u8, index: *usize) ParseError!void {
+/// expectQuotedString consumes a `"..."` string literal. A backslash escapes
+/// the next byte (so `\"` does not terminate the string) and must begin one
+/// of the language's escape sequences (see ast.escapeSeq). An unknown escape
+/// is recorded as a diagnostic but does not stop the scan, so the string's
+/// contents and the rest of the file still parse; the compiler fails the
+/// file on the diagnostic before any string is decoded.
+fn expectQuotedString(c: *Ctx, index: *usize) ParseError!void {
+    const source = c.buf;
     if (index.* >= source.len or source[index.*] != '"') return error.ExpectedString;
     index.* += 1;
 
     while (index.* < source.len) {
         const ch = source[index.*];
         if (ch == '\\') {
+            const esc_beg = index.*;
+            if (index.* + 1 >= source.len) return error.UnterminatedString;
             index.* += 1;
-            if (index.* >= source.len) return error.UnterminatedString;
-            index.* += 1;
+            if (ast.escapeSeq(source[index.*..])) |e| {
+                index.* += e.len;
+            } else {
+                try record(c, error.InvalidStringEscape, esc_beg, index.* + 1);
+                // The escaped byte is ordinary content from here; `continue`
+                // leaves it to the next iteration.
+                continue;
+            }
             continue;
         }
 
@@ -995,6 +1044,23 @@ fn expectQuotedString(source: []const u8, index: *usize) ParseError!void {
             return;
         }
 
+        index.* += 1;
+    }
+
+    return error.UnterminatedString;
+}
+
+/// expectBacktickString consumes a `` `...` `` raw string literal: the scan
+/// ends at the first backtick, and a newline is ordinary content.
+fn expectBacktickString(source: []const u8, index: *usize) ParseError!void {
+    if (index.* >= source.len or source[index.*] != '`') return error.ExpectedString;
+    index.* += 1;
+
+    while (index.* < source.len) {
+        if (source[index.*] == '`') {
+            index.* += 1;
+            return;
+        }
         index.* += 1;
     }
 

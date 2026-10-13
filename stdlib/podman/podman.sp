@@ -50,20 +50,20 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 /// buildScript is the static build script; it reads $IMAGE, $BASE and
 /// $DOCKERFILE from the environment.
 buildScript = \() String {
-    "P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
+    `P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      r=$(tar -C $IMAGE -cf - . | $P load 2>&1 | sed -n 's/^Loaded image: //p' | tail -1); \
      $P tag $r localhost/$BASE:latest; \
      $P build --isolation=oci --network=host -t localhost/out:latest -f /context/$DOCKERFILE /context && $P save --format oci-dir -o /out localhost/out:latest; \
-     echo PODMAN-BUILD-DONE"
+     echo PODMAN-BUILD-DONE`
 }
 
 /// runScript is the static run script; it reads $IMAGE, $BASE and $CMD from
 /// the environment.
 runScript = \() String {
-    "P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
+    `P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      r=$(tar -C $IMAGE -cf - . | $P load 2>&1 | sed -n 's/^Loaded image: //p' | tail -1); \
      $P tag $r localhost/$BASE:latest; \
-     $P run --rm --network=none --cgroups=disabled --tmpfs /dev/pts localhost/$BASE:latest $CMD"
+     $P run --rm --network=none --cgroups=disabled --tmpfs /dev/pts localhost/$BASE:latest $CMD`
 }
 
 /// BuildSpec is a Dockerfile build: `context` is mounted read-only at

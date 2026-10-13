@@ -88,7 +88,7 @@
     (#check (trimSpace "hi") "hi")
     (#check (trimSpace "") "")
     (#check (trimSpace "   ") "")
-    (#check (trimSpace "
+    (#check (trimSpace `
  hi
-") "hi")
+`) "hi")
 })

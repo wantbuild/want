@@ -40,9 +40,9 @@ url = "https://github.com/rust-lang/mdBook/releases/download/v0.4.43/mdbook-v0.4
 /// script assembles the book and renders it. IFS= (empty) disables field
 /// splitting so the multi-line $BOOK_TOML and $BOOK_SUMMARY are written
 /// verbatim; set -f disables globbing for those expansions too (it is applied
-/// only after the /src/*.md copy needs globbing). Double quotes cannot appear
-/// in a spore string literal, hence the unquoted expansions.
-script = (String "set -e
+/// only after the /src/*.md copy needs globbing). The script is a raw
+/// backtick string, so the newlines and backslashes are literal.
+script = (String `set -e
 IFS=
 mkdir -p /tmp/book/src
 cp /src/*.md /tmp/book/src/
@@ -50,7 +50,7 @@ set -f
 printf '%s' $BOOK_TOML > /tmp/book/book.toml
 printf '%s' $BOOK_SUMMARY > /tmp/book/src/SUMMARY.md
 /opt/mdbook/mdbook build /tmp/book -d /output
-")
+`)
 
 /// mdbookFailed faults with `av`. It is only reached through an APPLY on a
 /// taken #match arm, so an unselected arm cannot panic.

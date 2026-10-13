@@ -45,7 +45,12 @@ pub const Node = packed struct(u72) {
     /// trailing_comma records whether a comma separated literal (Tuple,
     /// Array, LUT) had a comma after its last element.
     trailing_comma: bool,
-    _: u2 = 0, // padding
+    /// backticks records whether a String literal was delimited with
+    /// backticks rather than with `"`. It is only meaningful for .String
+    /// nodes: a backtick string's contents are the value verbatim, while a
+    /// double-quoted string's contents hold escape sequences.
+    backticks: bool,
+    _: u1 = 0, // padding
 
     /// InitError is returned by init when a Union cannot be turned into a
     /// Node over the given buffer and node array.
@@ -72,6 +77,8 @@ pub const Node = packed struct(u72) {
             .Symbol => |s| fromBuf(.Symbol, buf, s, "", ""),
             .Number => |s| fromBuf(.Number, buf, s, "", ""),
             .Comment => |s| fromBuf(.Comment, buf, s, "//", "\n"),
+            // A Union cannot say which delimiter a String had; init always
+            // builds the `"` form. The parser sets backticks directly.
             .String => |s| fromBuf(.String, buf, s, "\"", "\""),
             .Prim => |s| fromBuf(.Prim, buf, s, "#", ""),
             .Newline => |n| make(.Newline, 0, n),
@@ -109,7 +116,10 @@ pub const Node = packed struct(u72) {
                 break :blk .{ .Comment = buf[self.beg + 2 .. end] };
             },
             .Number => .{ .Number = buf[self.beg..self.end] },
-            // need to remove leading/trailing "
+            // need to remove the leading and trailing delimiter, either
+            // `"` or a backtick (both one byte). The contents stay raw:
+            // for a double-quoted string the caller must decode the escapes
+            // (see decodeStringEscapes); a backtick string is the value.
             .String => .{ .String = buf[self.beg + 1 .. self.end - 1] },
             // need to remove leading #
             .Prim => .{ .Prim = buf[self.beg + 1 .. self.end] },
@@ -150,7 +160,7 @@ pub const Node = packed struct(u72) {
     }
 
     fn make(tag: Tag, beg: u32, end: u32) Node {
-        return .{ .beg = beg, .end = end, .tag = tag, .trailing_comma = false };
+        return .{ .beg = beg, .end = end, .tag = tag, .trailing_comma = false, .backticks = false };
     }
 
     /// fromBuf locates `before ++ s ++ after` in `buf` at the position of
@@ -220,8 +230,10 @@ pub fn isLayout(node: Node) bool {
 pub const Fail = []const u8;
 
 pub const Symbol = []const u8;
-/// String is just the contents of the string excluding ""
-/// "abc"
+/// String is the raw contents of a string literal, excluding its delimiters.
+/// For a double-quoted literal (`"abc"`) the contents hold escape sequences;
+/// decodeStringEscapes turns them into the value. A backtick-delimited
+/// literal (Node.backticks) holds the value itself, verbatim.
 pub const String = []const u8;
 /// Number is a run of numerals, including hex characters, . and _.
 pub const Number = []const u8;
@@ -367,4 +379,56 @@ fn cidFromHex(hex: []const u8) CID {
     var cid: CID = undefined;
     _ = std.fmt.hexToBytes(&cid.cid, hex) catch unreachable;
     return cid;
+}
+
+/// escapeSeq decodes one escape sequence of a double-quoted string: `rest`
+/// starts at the byte after the backslash. It returns the decoded byte and
+/// how many bytes of `rest` the sequence consumed (3 for `\xHH`, 1 for the
+/// single-character escapes), or null when `rest` does not start a valid
+/// escape. The single table keeps the parser's validation and the decoder in
+/// agreement.
+pub fn escapeSeq(rest: []const u8) ?struct { byte: u8, len: usize } {
+    if (rest.len == 0) return null;
+    switch (rest[0]) {
+        'n' => return .{ .byte = '\n', .len = 1 },
+        't' => return .{ .byte = '\t', .len = 1 },
+        'r' => return .{ .byte = '\r', .len = 1 },
+        '0' => return .{ .byte = 0, .len = 1 },
+        '\\' => return .{ .byte = '\\', .len = 1 },
+        '"' => return .{ .byte = '"', .len = 1 },
+        'x' => {
+            if (rest.len < 3) return null;
+            const hi = std.fmt.charToDigit(rest[1], 16) catch return null;
+            const lo = std.fmt.charToDigit(rest[2], 16) catch return null;
+            return .{ .byte = @as(u8, hi) * 16 + lo, .len = 3 };
+        },
+        else => return null,
+    }
+}
+
+/// DecodeError is returned by decodeStringEscapes: an allocation failure, or
+/// an escape sequence the parser would have diagnosed.
+pub const DecodeError = std.mem.Allocator.Error || error{InvalidStringEscape};
+
+/// decodeStringEscapes returns the value a double-quoted string's raw
+/// contents denote: every `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, and `\xHH`
+/// sequence becomes its byte. The parser diagnoses invalid escapes as it
+/// scans, so this only fails for a caller that ignored its diagnostics; the
+/// result is owned by `alloc`.
+pub fn decodeStringEscapes(alloc: std.mem.Allocator, raw: []const u8) DecodeError![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] != '\\') {
+            out.appendAssumeCapacity(raw[i]);
+            i += 1;
+            continue;
+        }
+        const e = escapeSeq(raw[i + 1 ..]) orelse return error.InvalidStringEscape;
+        out.appendAssumeCapacity(e.byte);
+        i += 1 + e.len;
+    }
+    return out.toOwnedSlice(alloc);
 }

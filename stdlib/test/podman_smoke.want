@@ -18,7 +18,7 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 debianDigest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2b867}
 
 script = \() String {
-    "P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
+    `P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      echo MARK-version; $P --version; \
      echo MARK-load; tar -C /images/debian -cf - . | $P load 2>&1; \
      IMG=$($P images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | head -1); echo IMG=$IMG; \
@@ -26,7 +26,7 @@ script = \() String {
      echo MARK-build; mkdir -p /ctx; printf 'FROM %s\nRUN echo build-ok > /marker\n' $IMG > /ctx/Dockerfile; $P build --isolation=oci --network=host -t localhost/built:latest /ctx 2>&1 | tail -10; \
      echo MARK-run-built; $P run --rm --network=none --cgroups=disabled --tmpfs /dev/pts localhost/built:latest /bin/cat /marker 2>&1; \
      echo MARK-save; $P save --format oci-dir -o /out localhost/built:latest 2>&1 | tail -2; \
-     echo DONE"
+     echo DONE`
 }
 
 .input = []

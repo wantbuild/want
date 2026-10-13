@@ -90,6 +90,18 @@ There are no multi-line comments in spore.
 /// As a convention, doc comments have ///, but the compiler doesn't care past the first //
 ```
 
+### Strings
+Strings are literal values of type `String` (`(#List Byte)`). A double-quoted
+string (`"..."`) interprets escape sequences: `\n`, `\t`, `\r`, `\0`, `\\`,
+`\"`, and `\xHH` (two hex digits); an unknown escape is a parse error. A
+backtick string (`` `...` ``) takes every byte between its delimiters
+literally, newlines and backslashes included; a backtick cannot appear in its
+contents. Multi-line text (e.g. shell scripts) is written with backticks.
+
+In the AST a String node holds the raw text between the delimiters and the
+`backticks` flag records which form it was; consumers decode a double-quoted
+literal with `ast.decodeStringEscapes` (or `astx.Tree.stringValue`).
+
 ### Array
 Arrays are comma separated lists of nodes, enclosed in '[]'.
 Arrays are used to construct Mycelium Arrays and Lists.

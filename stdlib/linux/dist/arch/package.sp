@@ -101,10 +101,8 @@ linux = (#import "linux")
     {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = install .files = m.files}
 }
 
-/// nl is a newline. Spore string literals have no escape sequences, so the
-/// only way to write one is a multi-line literal.
-nl = (String "
-")
+/// nl is a newline.
+nl = (String "\n")
 
 /// kv renders one "key = value" line.
 kv = \(key: String, val: String) String {
@@ -157,13 +155,13 @@ relations = \(m: Meta) String {
 
 /// script assembles the package inside the container.  IFS= (empty) disables
 /// field splitting and set -f disables globbing, so the unquoted $WANT_*
-/// expansions are written verbatim; double quotes cannot appear in a spore
-/// string literal, hence the unquoted expansions.  The steps mirror
-/// makepkg's create_package: stage the payload, compute the installed size,
-/// write .PKGINFO and .INSTALL, fix every mtime to the build date, generate
-/// the gzipped .MTREE with bsdtar, then pack everything with bsdtar and its
-/// zstd writer.
-script = (String "set -euo pipefail
+/// expansions are written verbatim.  The literal is a raw backtick string, so
+/// the backslashes in the find/printf formats reach the shell untouched.  The
+/// steps mirror makepkg's create_package: stage the payload, compute the
+/// installed size, write .PKGINFO and .INSTALL, fix every mtime to the build
+/// date, generate the gzipped .MTREE with bsdtar, then pack everything with
+/// bsdtar and its zstd writer.
+script = (String `set -euo pipefail
 umask 022
 IFS=
 set -f
@@ -178,7 +176,7 @@ find . -exec touch -h -d @$WANT_PKG_BUILDDATE {} +
 find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | LANG=C bsdtar -cnf - --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' --null --files-from - --exclude .MTREE | gzip -c -f -n > .MTREE
 touch -d @$WANT_PKG_BUILDDATE .MTREE
 find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | LANG=C bsdtar --no-fflags --no-read-sparse -cn --zstd -f /out/$WANT_PKG_FILE --null --files-from -
-")
+`)
 
 /// envFor is the packager container's environment: the metadata as WANT_PKG_*
 /// variables, so the script never re-encodes it.

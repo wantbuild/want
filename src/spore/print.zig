@@ -352,9 +352,13 @@ const Printer = struct {
             },
             .Symbol => |symbol| try self.w.writeAll(symbol),
             .String => |string| {
-                try self.w.writeByte('"');
+                // The contents are the raw source text, so the original
+                // delimiter is reproduced: a backtick string stays raw, a
+                // double-quoted string keeps its escape sequences.
+                const delim: u8 = if (node.backticks) '`' else '"';
+                try self.w.writeByte(delim);
                 try self.w.writeAll(string);
-                try self.w.writeByte('"');
+                try self.w.writeByte(delim);
             },
             .Number => |number| try self.w.writeAll(number),
             .Comment => |comment| {
@@ -1190,6 +1194,12 @@ test "lookup tables format with fat arrows" {
 test "strings are emitted verbatim" {
     const allocator = std.testing.allocator;
     try expectFormat(allocator, "x = \"a\\nb\"", "x = \"a\\nb\"\n");
+    // Both delimiters and their contents round-trip: escape sequences are
+    // not normalized, and a backtick string's newlines are contents.
+    try expectFormat(allocator, "x = `a\\nb`", "x = `a\\nb`\n");
+    try expectFormat(allocator, "x = `a\nb`", "x = `a\nb`\n");
+    try expectFormat(allocator, "[\"a\", `b\nc`, \"d\"]", "[\n    \"a\",\n    `b\nc`,\n    \"d\",\n]\n");
+    try expectFormat(allocator, "[\n    \"a\",\n    `b\nc`,\n    \"d\",\n]\n", "[\n    \"a\",\n    `b\nc`,\n    \"d\",\n]\n");
 }
 
 test "comments force vertical layouts and are preserved" {

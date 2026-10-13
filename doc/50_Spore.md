@@ -72,10 +72,32 @@ For example `31` would have type `(#Array #Bit 5)`
 
 ### Strings
 Strings are literal values of type `List[Byte]`.
-They are delimited with `"`.
+
+Double-quoted strings interpret escape sequences:
+
+| Escape | Byte |
+| --- | --- |
+| `\n` | newline |
+| `\t` | tab |
+| `\r` | carriage return |
+| `\0` | zero byte |
+| `\\` | backslash |
+| `\"` | double quote |
+| `\xHH` | the byte with hex value `HH` |
 
 ```spore
 aString = "this is a string"
+aTabbed = "col1\tcol2"
+```
+
+Backtick strings take everything between the backticks literally, newlines,
+backslashes, and double quotes included. They cannot contain a backtick.
+
+```spore
+aRawString = `C:\path\to\file`
+aMultiline = `set -e
+echo hello
+`
 ```
 
 ### Arrays

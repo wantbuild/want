@@ -351,6 +351,7 @@ fn friendlyMsg(e: anyerror) []const u8 {
         error.SumKeyNumeral => "a sum literal's key is the active case's index: 0: value",
         error.ImportNotExportable => "an import binds a local qualifier symbol; it cannot write to the exports",
         error.SmallStringTooLong => "a SmallString literal must be at most 31 bytes",
+        error.InvalidStringEscape => "invalid escape sequence in a string; use \\n, \\t, \\r, \\0, \\\\, \\\", \\xHH, or a backtick string for literal bytes",
         // A panic (e.g. a failed #check) that ran during compile-time
         // constant folding has no location detail left to report; the
         // runtime fault value carries it.

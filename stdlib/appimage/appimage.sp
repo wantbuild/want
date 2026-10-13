@@ -28,12 +28,12 @@ appimagetoolHash = (B256 @ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abf
 /// mount. --appimage-extract needs no FUSE: the runtime reads the squashfs
 /// itself and reads /proc/self/exe to find its own ELF size, so /proc must be
 /// mounted.
-extractionScript = (String "set -e
+extractionScript = (String `set -e
 cp /src/appimagetool.AppImage /tmp/appimagetool.AppImage
 chmod 755 /tmp/appimagetool.AppImage
 cd /out
 /tmp/appimagetool.AppImage --appimage-extract > /dev/null
-")
+`)
 
 /// mksquashfs returns the static mksquashfs bundled in the pinned appimagetool
 /// AppImage as a flat single-file FS (the shape a placed tree mount wants; see
@@ -95,13 +95,13 @@ cd /out
 /// the runtime over the head, and marks the result executable. -all-time and
 /// -mkfs-time pin every stored timestamp, and -root-owned pins ownership, so
 /// the output does not depend on when or by whom the build ran.
-packageScript = (String "set -e
+packageScript = (String `set -e
 test -e /appdir/AppRun
 R=$(stat -c%s /tools/runtime)
 /tools/mksquashfs /appdir /out/$FILE -offset $R -comp zstd -root-owned -noappend -mkfs-time 0 -all-time 0 > /dev/null
 dd if=/tools/runtime of=/out/$FILE conv=notrunc status=none
 chmod 755 /out/$FILE
-")
+`)
 
 /// package turns spec.appdir into an AppImage for spec.arch and returns it as
 /// a flat single-file FS, so the result can be a unit target's whole output
@@ -156,28 +156,28 @@ chmod 755 /out/$FILE
 })
 
 /// desktopEntry renders e as a .desktop file's bytes, for use as an
-/// AppDirSpec.desktop. Spore strings carry no escape sequences, so the
-/// newlines that separate the keys are literal.
+/// AppDirSpec.desktop. The backtick strings are raw, so the newlines that
+/// separate the keys are literal.
 .desktopEntry = \(e: DesktopEntry) String {
     (#flatten (#list [
-        "[Desktop Entry]
+        `[Desktop Entry]
 Type=Application
-Name=",
+Name=`,
         e.name,
-        "
-Exec=",
+        `
+Exec=`,
         e.exec,
-        "
-Icon=",
+        `
+Icon=`,
         e.icon,
-        "
-Categories=",
+        `
+Categories=`,
         e.categories,
-        "
-Comment=",
+        `
+Comment=`,
         e.comment,
-        "
-",
+        `
+`,
     ]))
 }
 

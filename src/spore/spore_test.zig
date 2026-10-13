@@ -566,6 +566,24 @@ test "session evalScript unmarshals a trailing list literal" {
     try std.testing.expectEqualStrings("c", strs[2]);
 }
 
+test "session evalScript decodes double-quoted escapes and keeps backticks raw" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var store = stores.Mem.init(allocator);
+    defer store.deinit();
+
+    var session = try spore.Session.init(allocator, &.{}, .{ .store = store.rw() });
+    defer session.deinit();
+
+    const strs = try evalScript(&session, []const []const u8, std.testing.io, allocator, "[\"a\\nb\", `c\\nd`, \"\\x41\"]\n");
+    try std.testing.expectEqual(@as(usize, 3), strs.len);
+    try std.testing.expectEqualStrings("a\nb", strs[0]);
+    try std.testing.expectEqualStrings("c\\nd", strs[1]);
+    try std.testing.expectEqualStrings("A", strs[2]);
+}
+
 test "sync a proc whose body boxes a zero-width value" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

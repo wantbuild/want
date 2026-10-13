@@ -2193,6 +2193,48 @@ test "string literal compiles to a String value" {
     try expectValue(&r, result, myc.String, want);
 }
 
+test "double-quoted string literal decodes its escapes" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The source literal is "a\nb\t\\\"\x41": newline, tab, a backslash, a
+    // quote, and `A` all come from escape sequences.
+    const proc_value = try r.compileSymbol(".f = \\() String {\"a\\nb\\t\\\\\\\"\\x41\"}\n", "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    const want = try myc.String.init(r.io(), r.wo(), "a\nb\t\\\"A");
+    try expectValue(&r, result, myc.String, want);
+}
+
+test "backtick string literal is taken verbatim" {
+    var r = Runner.init();
+    defer r.deinit();
+
+    // The source literal is `a\nb`: the backslash and `n` are two bytes of
+    // the value, not a newline.
+    const proc_value = try r.compileSymbol(".f = \\() String {`a\\nb`}\n", "f");
+
+    const InputT = myc.Product(&.{});
+    const arg_val: InputT = .{ .data = .{} };
+    const args = try myc.AnyValue.init(InputT, r.io(), r.wo(), arg_val);
+    const result = try r.runProcSync(proc_value, args);
+    const want = try myc.String.init(r.io(), r.wo(), "a\\nb");
+    try expectValue(&r, result, myc.String, want);
+}
+
+test "SmallString decodes a double-quoted literal's escapes" {
+    var d = fresh();
+    defer d.store.deinit();
+    defer d.diags.deinit();
+    const v = try evalScript(&d.store, &d.diags, myccanon.MycSmallString, ".SS = (#Product (#Array Byte 31) (#Array Bit 5) (#Array Bit 3))\n(SS \"a\\x62c\")\n");
+    const bytes = std.mem.asBytes(&v);
+    try std.testing.expectEqualStrings("abc", bytes[0..3]);
+    try std.testing.expectEqual(@as(u8, 3), bytes[31]);
+}
+
 test "concat of two Strings builds one flat String" {
     var r = Runner.init();
     defer r.deinit();

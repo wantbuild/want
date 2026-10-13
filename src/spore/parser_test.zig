@@ -76,6 +76,19 @@ test "parser values" {
 
         .{ .source = "\"hello\"", .expected = .{ .string = "hello" } },
         .{ .source = "\"space ok\"", .expected = .{ .string = "space ok" } },
+        // Escape sequences stay raw in the AST; consumers decode them.
+        .{ .source = "\"a\\nb\"", .expected = .{ .string = "a\\nb" } },
+        .{ .source = "\"a\\\"b\"", .expected = .{ .string = "a\\\"b" } },
+        .{ .source = "\"\\x41\"", .expected = .{ .string = "\\x41" } },
+        // Backtick strings are raw: backslashes, quotes and newlines are
+        // contents, not syntax.
+        .{ .source = "`a\\nb`", .expected = .{ .string = "a\\nb" } },
+        .{ .source = "`a\"b`", .expected = .{ .string = "a\"b" } },
+        .{ .source = "`a\nb`", .expected = .{ .string = "a\nb" } },
+        // An unknown escape is diagnosed, not a hard parse stop.
+        .{ .source = "\"\\q\"", .expected = .{ .err = error.InvalidStringEscape } },
+        .{ .source = "\"\\x1\"", .expected = .{ .err = error.InvalidStringEscape } },
+        .{ .source = "`unterminated", .expected = .{ .err = error.UnterminatedString } },
         .{ .source = "#", .expected = .{ .err = error.ExpectedSymbol } },
         .{ .source = "@00", .expected = .{ .err = error.InvalidCidLength } },
         .{ .source = "alpha.", .expected = .{ .err = error.InvalidSymbol } },
@@ -97,12 +110,14 @@ test "parser values" {
         // kind scan, and a bare `=` is still an assignment.
         .{ .source = "{a // =>\nb}", .expected = .{ .tag = .Spore } },
         .{ .source = "{\"a=>b\"}", .expected = .{ .tag = .Spore } },
+        .{ .source = "{`a=>b`}", .expected = .{ .tag = .Spore } },
         .{ .source = "{a => }", .expected = .{ .err = error.ExpectedSymbol } },
         // A `:` or `,` inside a comment is not pair/tuple syntax, and a
         // string's contents are opaque to the kind scan.
         .{ .source = "{a // x: y\nb}", .expected = .{ .tag = .Spore } },
         .{ .source = "{a // x, y\nb}", .expected = .{ .tag = .Spore } },
         .{ .source = "{\"a:b\"}", .expected = .{ .tag = .Spore } },
+        .{ .source = "{`a, b`}", .expected = .{ .tag = .Spore } },
         .{ .source = "[]", .expected = .{ .tag = .Array } },
         .{ .source = "\\(a: B32, b: B32) B32 {(bits.addB32 a b)}", .expected = .{ .tag = .Lambda } },
         .{ .source = "\\() Unit {}", .expected = .{ .tag = .Lambda } },
@@ -160,6 +175,48 @@ fn parseCheckingErrors(allocator: Allocator, source: []const u8, want_errors: us
     var parsed = try parse(allocator, source);
     defer parsed.deinit(allocator);
     try std.testing.expectEqual(want_errors, parsed.diags.items.len);
+}
+
+test "backtick strings take their contents literally and are flagged" {
+    const allocator = std.testing.allocator;
+    var parsed = try parse(allocator, "`a\\nb` `a\nb` \"a\\nb\"");
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), parsed.diags.items.len);
+
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+    try std.testing.expectEqual(@as(usize, 3), elems.len);
+
+    const expected = [_]struct { want: []const u8, backticks: bool }{
+        .{ .want = "a\\nb", .backticks = true },
+        .{ .want = "a\nb", .backticks = true },
+        .{ .want = "a\\nb", .backticks = false },
+    };
+    for (elems, expected) |elem, want| {
+        const node = elem.loose;
+        try std.testing.expectEqual(ast.Tag.String, node.tag);
+        try std.testing.expectEqual(want.backticks, node.backticks);
+        try std.testing.expectEqualStrings(want.want, node.asUnion(parsed.buf, parsed.nodes.items).String);
+    }
+}
+
+test "an invalid escape is diagnosed and leaves the string contents intact" {
+    const allocator = std.testing.allocator;
+    var parsed = try parse(allocator, "\"a\\qb\"");
+    defer parsed.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), parsed.diags.items.len);
+    try std.testing.expectEqualStrings(
+        "invalid escape sequence in a string; use \\n, \\t, \\r, \\0, \\\\, \\\", \\xHH, or a backtick string for literal bytes",
+        parsed.diags.items[0].msg,
+    );
+
+    const elems = try parsed.elements(allocator);
+    defer allocator.free(elems);
+    try std.testing.expectEqual(@as(usize, 1), elems.len);
+    const node = elems[0].loose;
+    try std.testing.expectEqual(ast.Tag.String, node.tag);
+    try std.testing.expect(!node.backticks);
+    try std.testing.expectEqualStrings("a\\qb", node.asUnion(parsed.buf, parsed.nodes.items).String);
 }
 
 test "parser recovers multiple independent errors in one file" {

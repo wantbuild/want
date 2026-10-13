@@ -122,7 +122,8 @@ tree-sitter parse path/to/file.sp   # look for ERROR nodes
 | Binding | `x = e`, `.x = e`, `_ = e` | `assign` (`symbol` / `export`) |
 | Array | `[ a, b ]` | `array` |
 | Comment | `// to end of line` | `comment` |
-| String | `"..."` (escapes) | `string` |
+| String | `"..."` (escapes: `\n \t \r \0 \\ \" \xHH`) | `string` |
+| Raw string | `` `...` `` (verbatim, multi-line) | `raw_string` |
 | Number | `[+-]?\d+(\.\d+)?([eE][+-]?\d+)?` | `number` |
 | Symbol | `[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)*` (e.g. `bits.b8Add`) | `symbol` |
 | Export label | `.name` | `export` |

@@ -9,19 +9,18 @@ build = (#import "want:build")
 linux = (#import "want:linux")
 arch  = (#import "want:linux/dist/arch")
 
-// helloScript is the installed executable's body.  Strings keep literal
-// newlines (spore has no escape sequences), so the script is a multi-line
-// literal.
-helloScript = (String "#!/bin/sh
+// helloScript is the installed executable's body.  The backtick string is
+// raw, so the newlines are literal.
+helloScript = (String `#!/bin/sh
 echo arch-smoke
-")
+`)
 
 // installScript is packaged as .INSTALL.  The smoke installs with
 // --noscriptlet, so it is never executed here; pacman -Qip reports it.
-installScript = (String "post_install() {
+installScript = (String `post_install() {
   echo installed
 }
-")
+`)
 
 // smokeScript drives pacman over the package produced by arch.package:
 // inspect it, install it into a scratch root, check the file modes and the
@@ -29,7 +28,7 @@ installScript = (String "post_install() {
 // .MTREE with -Qkk.  The install runs against a minimal generated pacman.conf
 // (the image's default NoExtract list skips usr/share/doc), and skips
 // dependency checks with -dd because the scratch root has no databases.
-smokeScript = (String "set -euo pipefail
+smokeScript = (String `set -euo pipefail
 out=/out/report.txt
 printf '[options]
 SigLevel = Never
@@ -42,7 +41,7 @@ test -x /it/usr/bin/hello
 test -L /it/usr/bin/hi
 pacman -Qkk --root /it --dbpath /it/var/lib/pacman --config /tmp/pacman.conf arch-smoke >> $out 2>&1
 echo smoke ok >> $out
-")
+`)
 
 .input = []
 

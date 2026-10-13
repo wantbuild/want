@@ -1396,7 +1396,7 @@ pub fn compileAST(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         // whose output type comes from the annotation (or the expected Lazy
         // type when one is given).
         .Lazy => compileLazyExpr(io, wo, gen, scope, diags, node, expected),
-        .String => |s| compileStringLiteral(io, wo, gen, scope, diags, node, s, expected),
+        .String => compileStringLiteral(io, wo, gen, scope, diags, node, expected),
         .Array => |items| compileListLiteral(io, wo, gen, scope, diags, node, items, expected),
         .Tuple => |items| compileProductLiteral(io, wo, gen, scope, diags, node, items, expected),
         .ColonPair => |pair| compileColonPair(io, wo, gen, scope, diags, node, pair, expected),
@@ -1892,8 +1892,12 @@ pub fn compileArgSoft(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags
 }
 
 /// compileStringLiteral compiles a string literal to a String value, recorded
-/// as a compile-time constant in the program data.
-pub fn compileStringLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, s: []const u8, expected: ?myc.DynType) anyerror!Code {
+/// as a compile-time constant in the program data. The literal's bytes are
+/// its decoded value: escape sequences are processed for a double-quoted
+/// string, while a backtick string is taken verbatim.
+pub fn compileStringLiteral(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *Diagnostics, node: ast_mod.Node, expected: ?myc.DynType) anyerror!Code {
+    const s = try gen.ab.tree().stringValue(gen.alloc, node);
+    defer gen.alloc.free(s);
     const str_val = try myc.String.init(io, wo, s);
     const byte_ty = try anyTypeFor(io, wo, try byteType(io, wo));
     const string_ty = try anyTypeFor(io, wo, .{ .list = .{ .elem = byte_ty } });
@@ -2603,12 +2607,12 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
         else => return e,
     };
     // A SmallString product applied to a String literal packs the bytes inline
-    // at compile time: `(SmallString "want.pick")`.
+    // at compile time: `(SmallString "want.pick")`. The literal's escapes are
+    // decoded first, so the packed bytes are the string's value.
     if (ty.eql(try myccanon.MycSmallString.mtype(io, wo))) {
-        const s = switch (tree.asUnion(children[1])) {
-            .String => |x| x,
-            else => return error.UnsupportedExpr,
-        };
+        if (children[1].tag != .String) return error.UnsupportedExpr;
+        const s = try tree.stringValue(gen.alloc, children[1]);
+        defer gen.alloc.free(s);
         const small = myccanon.SmallString.init(s) catch return error.SmallStringTooLong;
         const result: Code = .{ .node = try gen.addConst(std.mem.asBytes(&small), try anyTypeFor(io, wo, ty)), .bits = 256, .ty = ty };
         return try conform(io, wo, gen, scope, diags, result, expected, node);
