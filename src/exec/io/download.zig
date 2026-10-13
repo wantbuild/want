@@ -555,6 +555,64 @@ fn treeResult(jc: *sys.Ctx, archive: []const u8, format: ArchiveFormat, compress
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
 
+/// zstd_max_window caps the window the Inflater will buffer for a zstd
+/// payload. It is the zstd CLI's default decoder limit (128 MiB): a frame
+/// declaring a larger window fails with WindowOversize instead of asking for
+/// unbounded memory.
+const zstd_max_window: u32 = 128 * 1024 * 1024;
+
+/// zstdWindowLen returns the sliding window the zstd frame at the head of
+/// `input` requires, without consuming any of it. The decompressor must be
+/// given a buffer at least that large, and its library default (8 MiB)
+/// rejects frames compressed with a bigger window (e.g. the Arch bootstrap
+/// tarball, whose window is 128 MiB). The default is returned when the header
+/// is not a zstd frame or describes one the decompressor rejects anyway (a
+/// dictionary, a truncated header), and when the frame declares a window
+/// above `zstd_max_window`, so an oversized frame fails with WindowOversize
+/// rather than allocating its window.
+pub fn zstdWindowLen(input: *std.Io.Reader) u32 {
+    const fallback = std.compress.zstd.default_window_len;
+    // Every zstd frame header has at least the magic, the frame header
+    // descriptor, and (unless single-segment) a window descriptor.
+    const head = input.peek(6) catch return fallback;
+    if (std.mem.readInt(u32, head[0..4], .little) != 0xFD2FB528) return fallback;
+    const descriptor = head[4];
+    // Bits 1-0 are the dictionary id flag: the decompressor rejects
+    // dictionaries, so their frames need no sizing.
+    if (descriptor & 0b11 != 0) return fallback;
+    if (descriptor & 0b100000 == 0) {
+        // A window descriptor byte follows: 5 exponent bits and 3 mantissa
+        // bits give the window size, per RFC 8878.
+        const exponent = head[5] >> 3;
+        const mantissa = head[5] & 0b111;
+        const base = @as(u64, 1) << @intCast(10 + exponent);
+        return zstdWindowOrFallback(base + (base / 8) * mantissa, fallback);
+    }
+    // A single-segment frame's window is its content size, whose field is 1,
+    // 2, 4, or 8 bytes wide, chosen by bits 7-6 of the descriptor. (A
+    // dictionary id would sit between the descriptor and this field, but
+    // dictionary frames returned above.)
+    const width: usize = @as(usize, 1) << @intCast(descriptor >> 6);
+    const hdr = input.peek(5 + width) catch return fallback;
+    const raw: u64 = switch (width) {
+        1 => hdr[5],
+        2 => std.mem.readInt(u16, hdr[5..7], .little),
+        4 => std.mem.readInt(u32, hdr[5..9], .little),
+        else => std.mem.readInt(u64, hdr[5..13], .little),
+    };
+    // A 2-byte field encodes values 256..65791: the offset 256 is added.
+    const size = if (width == 2) raw + 256 else raw;
+    return zstdWindowOrFallback(size, fallback);
+}
+
+/// zstdWindowOrFallback casts a decoded window size to the buffer size to
+/// allocate: the window itself when it is within `zstd_max_window`, the
+/// library default otherwise.
+fn zstdWindowOrFallback(size: u64, fallback: u32) u32 {
+    if (size > zstd_max_window) return fallback;
+    return @intCast(size);
+}
+
 // Inflater decompresses the payload of one of the supported formats from a
 // reader. It is initialized in place with `start`, because the decompressors
 // hold pointers into its own state; an Inflater must not be moved after start.
@@ -587,9 +645,12 @@ const Inflater = struct {
             },
             .zstd => {
                 // Reader-based zstd decompression needs the sliding window
-                // buffered between the input and the decompressed reader.
-                const buf = try alloc.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max);
-                self.zstd = std.compress.zstd.Decompress.init(input, buf, .{});
+                // buffered between the input and the decompressed reader; the
+                // frame header is probed first so a frame with a window
+                // larger than the library default gets a big enough buffer.
+                const window_len = zstdWindowLen(input);
+                const buf = try alloc.alloc(u8, window_len + std.compress.zstd.block_size_max);
+                self.zstd = std.compress.zstd.Decompress.init(input, buf, .{ .window_len = window_len });
                 self.zstd_buf = buf;
             },
         }

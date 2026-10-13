@@ -107,8 +107,10 @@ test "want stdlib packages compile cleanly" {
     // distributions (uv and CPython) from one Ctx; git exercises the
     // download.git_commit_tree wrapper next to the pinned git tool. The
     // cloudflare package merges two files (cloudflare.sp and pages.sp) into
-    // one namespace, so pages.sp reads `Ctx` without an import.
-    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare" }) |pkg| {
+    // one namespace, so pages.sp reads `Ctx` without an import; likewise
+    // linux/dist/arch merges arch.sp and package.sp, so package.sp reads
+    // `rootfs` without an import.
+    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:linux/dist/arch" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);

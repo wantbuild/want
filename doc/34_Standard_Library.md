@@ -129,6 +129,46 @@ official image).  Like Alpine, but a full glibc userland.
 - `rootfs jc -> FS`: unpack the image's root filesystem.
 - `fileAt jc path -> FS`: pull a single file out of it.
 
+## `linux/dist/arch`
+Arch Linux packaging on top of a pinned official Arch container image (with
+the bash, pacman, and bsdtar makepkg itself uses).  `package` takes
+already-built artifacts as a `build.FS` tree and produces the
+`.pkg.tar.zst` pacman installs; nothing is compiled.
+
+- `rootfs jc -> FS`: the pinned image's root filesystem.
+- `fileAt jc path -> FS`: pull a single file out of it.
+- `version`: the pinned image build.
+- `Spec`: the required metadata (`.name`, `.version`, `.arch`, `.desc`,
+  `.builddate`, `.files`).  `version` is the full pkgver including the pkgrel
+  (and optional epoch), and `builddate` is a decimal Unix timestamp that
+  fixes every file's mtime, so equal inputs produce equal packages.
+- `Meta`: the full metadata record; `meta spec -> Meta` fills the optional
+  fields with defaults.
+- `withUrl`, `withPackager`, `withLicense`, `withDepends`, `withOptdepends`,
+  `withProvides`, `withConflicts`, `withReplaces`, `withGroups`, `withBackup`,
+  `withInstall`: rebind one optional field.
+- `filename meta -> String`: the output file's name,
+  `name-version-arch.pkg.tar.zst`.
+- `pkginfo meta -> String`: the rendered `.PKGINFO`.
+- `package jc meta -> FS`: assemble the package and return the tree captured
+  from the output mount (one file, `filename meta`); use `build.fileAt` for
+  the package as a flat single-file tree.  The target faults if the packager
+  fails.
+- `checkExit code -> Unit`: fault unless a container exited zero.
+
+The payload is a tree rooted at `/`, built with `build.place` or picked from
+a build output:
+
+```spore
+files = (build.place jc [
+    (build.ent "usr/bin/hello" exe),
+])
+m = (arch.meta {.name = "hello" .version = "1.0-1" .arch = "x86_64"
+                .desc = "..." .builddate = "1700000000" .files = files})
+m = (arch.withLicense m ["MIT"])
+pkg = (arch.package jc m)
+```
+
 ## `docker`
 - `pull jc task -> FS`: pull an OCI image.
 - `umoci jc -> FS`: the pinned umoci binary.

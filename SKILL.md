@@ -413,6 +413,7 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `podman` | `podman.buildImage`, `podman.run` — build/run images inside a `linux.cspawn` container (images come from `docker.pull` or a pinned package like `postgres.image`). |
 | `postgres` | `postgres.image` — the pinned `rblaine95/postgres:16` OCI image (a GHCR mirror of Docker Hub's official image); `postgres.rootfs`, `postgres.fileAt`. |
 | `linux/dist/debian` | `debian.rootfs` — the pinned Debian base image. |
+| `linux/dist/arch` | `arch.rootfs` — the pinned official Arch image (bash, pacman, bsdtar); `arch.package jc meta` — assemble a `.pkg.tar.zst` from a `build.FS` payload, with `arch.meta` + `arch.with*` for metadata, `arch.filename`, `arch.pkginfo`, and `arch.checkExit`. |
 | `sys` | System context for `want run`: `sys.Ctx`, `sys.ctxPort`, `sys.net`, `sys.NetBackend`. |
 
 Key `linux` helpers:

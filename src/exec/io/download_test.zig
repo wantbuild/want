@@ -32,6 +32,51 @@ test "looksLikeSHA1 recognizes sha1-shaped CIDs" {
     try std.testing.expect(download.looksLikeSHA1(@as(stores.CID, 0)));
 }
 
+test "zstdWindowLen sizes the window from the frame header" {
+    // Not a zstd frame: the library default.
+    const other = [_]u8{ 'n', 'o', 't', 'z', 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    var other_in: std.Io.Reader = .fixed(&other);
+    try std.testing.expectEqual(std.compress.zstd.default_window_len, download.zstdWindowLen(&other_in));
+
+    // A window descriptor: 128 MiB is exponent 17, mantissa 0.
+    const big = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, (17 << 3) };
+    var big_in: std.Io.Reader = .fixed(&big);
+    try std.testing.expectEqual(@as(u32, 128 * 1024 * 1024), download.zstdWindowLen(&big_in));
+    // The probe leaves the header in place for the decompressor.
+    try std.testing.expectEqual(@as(u8, 0x28), try big_in.peekByte());
+
+    // Exponent 0, mantissa 1: 1024 + 1024/8 bytes.
+    const small = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0b001 };
+    var small_in: std.Io.Reader = .fixed(&small);
+    try std.testing.expectEqual(@as(u32, 1152), download.zstdWindowLen(&small_in));
+
+    // Above the decoder cap: reported as the default so the frame fails
+    // with WindowOversize instead of sizing a buffer for it.
+    const too_big = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, (18 << 3) };
+    var too_big_in: std.Io.Reader = .fixed(&too_big);
+    try std.testing.expectEqual(std.compress.zstd.default_window_len, download.zstdWindowLen(&too_big_in));
+
+    // A single-segment frame's window is its content size (4 bytes here).
+    const single = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0b10100000, 0x00, 0x10, 0x00, 0x00 };
+    var single_in: std.Io.Reader = .fixed(&single);
+    try std.testing.expectEqual(@as(u32, 4096), download.zstdWindowLen(&single_in));
+
+    // A 2-byte content size encodes values 256..65791 (RFC 8878).
+    const single2 = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0b01100000, 0x00, 0x01 };
+    var single2_in: std.Io.Reader = .fixed(&single2);
+    try std.testing.expectEqual(@as(u32, 512), download.zstdWindowLen(&single2_in));
+
+    // Dictionary frames are rejected by the decompressor; no sizing.
+    const dict = [_]u8{ 0x28, 0xb5, 0x2f, 0xfd, 0b00000001, 0x00 };
+    var dict_in: std.Io.Reader = .fixed(&dict);
+    try std.testing.expectEqual(std.compress.zstd.default_window_len, download.zstdWindowLen(&dict_in));
+
+    // A truncated header cannot be sized.
+    const truncated = [_]u8{ 0x28, 0xb5, 0x2f };
+    var truncated_in: std.Io.Reader = .fixed(&truncated);
+    try std.testing.expectEqual(std.compress.zstd.default_window_len, download.zstdWindowLen(&truncated_in));
+}
+
 test "git commit tree task round-trips" {
     const alloc = std.testing.allocator;
     var store = stores.Mem.init(alloc);
