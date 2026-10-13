@@ -35,7 +35,7 @@ var import_lines: usize = 0;
 /// build implements `want build`: parse the flags, mount `dir` as a worktree,
 /// and run the root build job over the positional query. Outputs stay in the
 /// store; nothing is materialized on disk.
-pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype, program_name: []const u8) !void {
+pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype, program_name: []const u8, config_path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
@@ -48,7 +48,7 @@ pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Al
     const query = try parseQuery(aalloc, bargs.positionals);
     var ws = try openWorkspace(io, dir, system);
     defer ws.deinit(system.alloc);
-    const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs);
+    const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
     defer secrets_cmd.unload(system, named);
     var out = try runBuild(system, aalloc, ws.source(), query, bargs.publish, named, tty_opts, null);
     out.modcfg.deinit(aalloc);
@@ -59,7 +59,7 @@ pub fn build(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Al
 /// the system store, then builds it exactly as `build` builds the workspace.
 /// The revision's GitInfo is the build's metadata. Outputs stay in the store;
 /// nothing is materialized on disk.
-pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype, program_name: []const u8) !void {
+pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype, program_name: []const u8, config_path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
@@ -73,7 +73,7 @@ pub fn buildGit(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem
     const ref: []const u8 = if (positionals.len > 0) positionals[0] else "HEAD";
     const rest: []const []const u8 = if (positionals.len > 0) positionals[1..] else positionals;
     const query = try parseQuery(aalloc, rest);
-    const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs);
+    const named = loadSecrets(system, aalloc, bargs.publish, bargs.secret_specs, config_path);
     defer secrets_cmd.unload(system, named);
 
     const git_src = gitSource(io, aalloc, dir, system, ref) catch |err| switch (err) {
@@ -302,15 +302,16 @@ fn parseBuildArgs(alloc: std.mem.Allocator, args: []const [:0]const u8) !BuildAr
 
 /// loadSecrets loads the specs for a build: only a publish build consumes
 /// secrets, so a plain build warns and ignores them (keeping its build task,
-/// and so the whole-build cache key, free of port tokens). A load failure has
-/// already been reported by secrets.load; the CLI exits non-zero.
-fn loadSecrets(system: *sys.System, alloc: std.mem.Allocator, publish: bool, specs: []const secrets_cmd.Spec) []const secrets_cmd.NamedSecret {
+/// and so the whole-build cache key, free of port tokens). `config_path` is
+/// the config directory `@` specs resolve against (see secrets.load). A load
+/// failure has already been reported by secrets.load; the CLI exits non-zero.
+fn loadSecrets(system: *sys.System, alloc: std.mem.Allocator, publish: bool, specs: []const secrets_cmd.Spec, config_path: []const u8) []const secrets_cmd.NamedSecret {
     if (specs.len == 0) return &.{};
     if (!publish) {
         std.log.warn("build: --secret/--secrets are only used with --publish; ignoring", .{});
         return &.{};
     }
-    return secrets_cmd.load(system, alloc, specs) catch {
+    return secrets_cmd.load(system, alloc, specs, config_path) catch {
         std.process.exit(1);
     };
 }

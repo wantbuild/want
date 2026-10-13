@@ -247,12 +247,12 @@ pub fn main(init: std.process.Init) !void {
     std.posix.sigaction(std.posix.SIG.TERM, &sig_act, null);
 
     if (std.mem.eql(u8, command, "build-git")) {
-        try build_cmd.buildGit(io, dir, &system, alloc, args[2..], init.environ_map, program_name);
+        try build_cmd.buildGit(io, dir, &system, alloc, args[2..], init.environ_map, program_name, config_path);
         return;
     }
 
     if (std.mem.eql(u8, command, "build")) {
-        try build_cmd.build(io, dir, &system, alloc, args[2..], init.environ_map, program_name);
+        try build_cmd.build(io, dir, &system, alloc, args[2..], init.environ_map, program_name, config_path);
         return;
     }
 
@@ -523,6 +523,17 @@ test "secrets.parseSpec splits name and path at the first colon" {
     try std.testing.expectEqualStrings("cloudflare", spec.name);
     try std.testing.expectEqualStrings("/a:b/c.sp", spec.path);
     try std.testing.expect(spec.map);
+    try std.testing.expect(!spec.config);
+
+    // A leading '@' makes the path a config secret, not a host path.
+    const at = try secrets_cmd.parseSpec("cloudflare:@map.sp", true);
+    try std.testing.expectEqualStrings("cloudflare", at.name);
+    try std.testing.expectEqualStrings("map.sp", at.path);
+    try std.testing.expect(at.config);
+    const raw = try secrets_cmd.parseSpec("TOKEN:@token", false);
+    try std.testing.expect(raw.config);
+    try std.testing.expect(!raw.map);
+    try std.testing.expectError(error.SecretPathEmpty, secrets_cmd.parseSpec("name:@", false));
 
     try std.testing.expectError(error.SecretSpecMissingColon, secrets_cmd.parseSpec("nocolon", false));
     try std.testing.expectError(error.SecretNameEmpty, secrets_cmd.parseSpec(":path", false));
@@ -544,7 +555,7 @@ test "secrets.load reads a raw secret and rejects duplicate names" {
     defer system.deinit();
 
     const specs = [_]secrets_cmd.Spec{.{ .name = "TOKEN", .path = token_path, .map = false }};
-    const named = try secrets_cmd.load(&system, alloc, &specs);
+    const named = try secrets_cmd.load(&system, alloc, &specs, "");
     defer secrets_cmd.unload(&system, named);
     defer alloc.free(named);
 
@@ -572,7 +583,7 @@ test "secrets.load compiles a spore map" {
     defer system.deinit();
 
     const specs = [_]secrets_cmd.Spec{.{ .name = "cloudflare", .path = map_path, .map = true }};
-    const named = try secrets_cmd.load(&system, alloc, &specs);
+    const named = try secrets_cmd.load(&system, alloc, &specs, "");
     defer secrets_cmd.unload(&system, named);
     defer alloc.free(named);
 
@@ -580,6 +591,40 @@ test "secrets.load compiles a spore map" {
     const cap = system.get_port(named[0].port).?;
     try std.testing.expectEqualStrings("token-value", cap.secrets.get("CLOUDFLARE_API_TOKEN").?);
     try std.testing.expectEqualStrings("acct-value", cap.secrets.get("CLOUDFLARE_ACCOUNT_ID").?);
+}
+
+test "secrets.load resolves @ paths in the config secret directory" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    // The config directory holds the secrets `@` paths name.
+    var cfg = std.testing.tmpDir(.{ .iterate = true });
+    defer cfg.cleanup();
+    try cfg.dir.createDirPath(io, "secret");
+    try cfg.dir.writeFile(io, .{ .sub_path = "secret/token", .data = "hunter2" });
+    try cfg.dir.writeFile(io, .{ .sub_path = "secret/map.sp", .data =
+        \\.CLOUDFLARE_API_TOKEN = "token-value"
+        \\
+    });
+    var config_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = config_buf[0..try std.Io.Dir.realPath(cfg.dir, io, &config_buf)];
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    defer system.deinit();
+
+    const specs = [_]secrets_cmd.Spec{
+        .{ .name = "TOKEN", .path = "token", .map = false, .config = true },
+        .{ .name = "cloudflare", .path = "map.sp", .map = true, .config = true },
+    };
+    const named = try secrets_cmd.load(&system, alloc, &specs, config_path);
+    defer secrets_cmd.unload(&system, named);
+    defer alloc.free(named);
+
+    try std.testing.expectEqual(@as(usize, 2), named.len);
+    try std.testing.expectEqualStrings("hunter2", system.get_port(named[0].port).?.secret);
+    try std.testing.expectEqualStrings("token-value", system.get_port(named[1].port).?.secrets.get("CLOUDFLARE_API_TOKEN").?);
 }
 
 // A test artifact only covers its root file plus the files its tests reach, so

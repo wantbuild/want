@@ -145,6 +145,46 @@ pub const Config = struct {
         const final_len = out.items.len;
         std.sort.block([]const u8, out.items[init_len..final_len], {}, lessThanName);
     }
+
+    /// getSecret allocates and returns the secret at name if it exists
+    pub fn getSecret(self: Config, io: std.Io, a: std.mem.Allocator, name: []const u8) ![]const u8 {
+        const sdir = try self.secretsDir(io);
+        defer sdir.close(io);
+        return sdir.readFileAlloc(io, name, a, .unlimited);
+    }
+
+    /// getSecrets compiles the file at `name` in the secret directory as a
+    /// spore module and returns its exported named values as a namespace. The
+    /// name is looked up as written, so the file does not have to end in `.sp`
+    /// (getSecret reads raw secret files the same way). The compiled namespace
+    /// lives in `store`, which must outlive it; callers keeping secret values
+    /// out of the content store should pass a scratch store. A file that fails
+    /// to compile is reported to the log and fails with the compiler's error.
+    pub fn getSecrets(self: Config, io: std.Io, a: std.mem.Allocator, name: []const u8, store: stores.RW) !myccanon.NS {
+        const sdir = try self.secretsDir(io);
+        defer sdir.close(io);
+
+        const src = try sdir.readFileAlloc(io, name, a, .unlimited);
+        defer a.free(src);
+
+        // No sources: a secret map is self-contained (its values are
+        // literals), like a `--secrets` module (see cmd/secrets.zig loadMap);
+        // the spore stdlib is appended by the session.
+        var session = try spore.Session.init(a, &.{}, .{ .store = store });
+        defer session.deinit();
+
+        var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(a));
+        defer diags.deinit();
+        const mod = session.buildScript(void, &diags, io, a, src) catch |err| {
+            if (diags.count() > 0) reportSecretDiags(io, a, sdir, name, &diags);
+            return err;
+        };
+        if (try mod.hasMain(io, a, session.ro())) {
+            std.log.err("config: secret {s}: must export named values (`.NAME = \"value\"`), not end with an expression", .{name});
+            return error.SecretFileInvalid;
+        }
+        return mod.ns;
+    }
 };
 
 /// lessThanName orders secret names lexicographically.
@@ -161,6 +201,18 @@ fn reportDiags(io: std.Io, alloc: std.mem.Allocator, dir: std.Io.Dir, diags: *co
     const rendered = diags.render(alloc) catch return;
     defer alloc.free(rendered);
     std.log.err("config: {s}: module failed to compile:\n{s}", .{ path, rendered });
+}
+
+/// reportSecretDiags logs a failed secret compile's diagnostics, prefixed with
+/// the secret file's path. Diagnostics carry messages and source offsets only
+/// (never the source text), so secret values do not reach the log.
+fn reportSecretDiags(io: std.Io, alloc: std.mem.Allocator, sdir: std.Io.Dir, name: []const u8, diags: *const spore.Diagnostics) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = std.Io.Dir.realPath(sdir, io, &path_buf) catch null;
+    const dir_path: []const u8 = if (path_len) |n| path_buf[0..n] else "config/secret";
+    const rendered = diags.render(alloc) catch return;
+    defer alloc.free(rendered);
+    std.log.err("config: {s}/{s}: secret failed to compile:\n{s}", .{ dir_path, name, rendered });
 }
 
 test "loadModule compiles the whole config directory as one spore module" {
@@ -243,4 +295,73 @@ test "listSecrets is empty without a secret directory" {
     defer names.deinit(alloc);
     try config.listSecrets(io, alloc, &names);
     try std.testing.expectEqual(@as(usize, 0), names.items.len);
+}
+
+test "getSecret returns the named file's bytes" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "secret");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret/cloudflare", .data = "token\n" });
+
+    const config = Config.init(tmp.dir);
+    const bytes = try config.getSecret(io, alloc, "cloudflare");
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("token\n", bytes);
+}
+
+test "getSecrets compiles a secret file into its exported map" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "secret");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret/cloudflare.sp", .data =
+        \\.CLOUDFLARE_API_TOKEN = "token"
+        \\.CLOUDFLARE_ACCOUNT_ID = "acct"
+        \\
+    });
+    // A secret map is compiled whatever its name is: the `.sp` suffix is
+    // optional.
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret/github", .data =
+        \\.GITHUB_TOKEN = "gh"
+        \\
+    });
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const config = Config.init(tmp.dir);
+    const ns = try config.getSecrets(io, alloc, "cloudflare.sp", mem.rw());
+    const token = (try myccanon.nsGet(io, alloc, mem.ro(), ns, "CLOUDFLARE_API_TOKEN")) orelse return error.MissingExport;
+    const token_text = try zigcelium.unwrapAnyValue([]u8, io, alloc, mem.ro(), token);
+    defer alloc.free(token_text);
+    try std.testing.expectEqualStrings("token", token_text);
+    const acct = (try myccanon.nsGet(io, alloc, mem.ro(), ns, "CLOUDFLARE_ACCOUNT_ID")) orelse return error.MissingExport;
+    const acct_text = try zigcelium.unwrapAnyValue([]u8, io, alloc, mem.ro(), acct);
+    defer alloc.free(acct_text);
+    try std.testing.expectEqualStrings("acct", acct_text);
+
+    const gh_ns = try config.getSecrets(io, alloc, "github", mem.rw());
+    const gh = (try myccanon.nsGet(io, alloc, mem.ro(), gh_ns, "GITHUB_TOKEN")) orelse return error.MissingExport;
+    const gh_text = try zigcelium.unwrapAnyValue([]u8, io, alloc, mem.ro(), gh);
+    defer alloc.free(gh_text);
+    try std.testing.expectEqualStrings("gh", gh_text);
+}
+
+test "getSecrets fails for a missing secret" {
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var mem = stores.Mem.init(alloc);
+    defer mem.deinit();
+
+    const config = Config.init(tmp.dir);
+    try std.testing.expectError(error.FileNotFound, config.getSecrets(io, alloc, "nope", mem.rw()));
 }
