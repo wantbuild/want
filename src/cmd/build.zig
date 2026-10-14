@@ -20,6 +20,7 @@ const tui = @import("tui");
 
 const run_cmd = @import("run.zig");
 const secrets_cmd = @import("secrets.zig");
+const serve_http_cmd = @import("serve_http.zig");
 
 const want_exec = exec.want_exec;
 
@@ -122,6 +123,50 @@ pub fn cat(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allo
         std.log.err("cat: no output file '{s}' ({s})", .{ path, @errorName(err) });
         std.process.exit(1);
     };
+}
+
+/// serveHttp implements `want serve-http <listen-addr>`: build the whole
+/// workspace, then serve the built output filesystem over HTTP on the parsed
+/// address until the process is interrupted. The build runs exactly as ls/cat's
+/// does (on a tty the live job tree renders first and is erased when the build
+/// is green), and the server serves a snapshot: later working-tree edits are
+/// not picked up. The listen address is parsed before the build so a typo
+/// fails fast.
+pub fn serveHttp(io: std.Io, dir: std.Io.Dir, system: *sys.System, alloc: std.mem.Allocator, args: []const [:0]const u8, environ_map: anytype, program_name: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const aalloc = arena.allocator();
+
+    const tty_opts = ttyOptions(io, environ_map, args);
+    const listen_addr = commandArg(args) orelse {
+        try printServeHttpUsage(io, program_name);
+        std.process.exit(2);
+    };
+    const address = serve_http_cmd.parseListenAddress(listen_addr) catch |err| {
+        const reason = switch (err) {
+            error.MissingPort => "the listen address needs a port (e.g. 127.0.0.1:8080)",
+            error.InvalidAddress => "the listen host is not an IP literal",
+            error.InvalidPort => "the listen address has an invalid port",
+        };
+        std.log.err("serve-http: {s}: '{s}'", .{ reason, listen_addr });
+        std.process.exit(2);
+    };
+
+    const out = try buildForQuery(io, dir, aalloc, system, tty_opts);
+    // Serving allocations use the system allocator (and are freed per
+    // request), not the build arena, which only grows.
+    return serve_http_cmd.serve(io, system.alloc, address, out, system.fsstore.rw().ro());
+}
+
+/// printServeHttpUsage reports the missing listen address for `serve-http`.
+fn printServeHttpUsage(io: std.Io, program_name: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    var fw = std.Io.File.Writer.init(.stderr(), io, &buf);
+    const w = &fw.interface;
+    try w.print("error: serve-http needs a listen address\n\n", .{});
+    try w.print("usage: {s} serve-http <listen-addr>\n", .{program_name});
+    try w.print("example: {s} serve-http 127.0.0.1:8080\n", .{program_name});
+    try fw.interface.flush();
 }
 
 /// Workspace owns a mounted worktree for one CLI invocation (the CLI is

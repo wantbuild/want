@@ -69,6 +69,11 @@ This filesystem only exists virtually, within Want, but it can be inspected usin
 
 `want ls <path>` will list the contents of a tree in the build output.  Compare this to the output of regular `ls`.
 
+`want serve-http <addr>` builds the output and serves it as a read-only HTTP
+file tree (for example `want serve-http 127.0.0.1:8080`): directories render
+as an index of links, and files are written with a content type guessed from
+their extension.  Stop it with Ctrl-C.
+
 This simple translation of inputs to outputs is what makes Want so easy to use and reason about.  You will never find yourself in a situation where you don't know when/how/where a Target is being computed.
 
 Armed with just `want ls`, `want cat`, and `want build`, you can get pretty far.  To learn more about what you can build with Want, read the [Build Configuration](./30_Build_Configuration.md) section.

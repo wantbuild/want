@@ -27,6 +27,7 @@ Lisp-like language that compiles to Mycelium values.
 | `want build [path...] [--publish] [--secrets NAME:PATH]` | Load the module in the current directory, plan, and build the targets matching `path...` (default: all). On a tty, renders the live job tree (`--no-tty` disables). `--publish` runs the unit files' `.sink` procs once the build is green. `--secret NAME:PATH` supplies one raw secret, `--secrets NAME:PATH` one spore map of named values (see section 3). |
 | `want ls [path]` | Build, then list the output filesystem's immediate children (`path` defaults to root). Directories get a trailing `/`. |
 | `want cat <path>` | Build, then write one output file to stdout (redirect to materialize it). |
+| `want serve-http <addr>` | Build, then serve the output filesystem over HTTP on `<addr>` (an IP literal with a port, e.g. `127.0.0.1:8080`; `:8080` binds all interfaces). Directories render an HTML index of links, files get a content type from their extension. Ctrl-C stops the server. |
 | `want run [--net [<name>:]<backend>] <path>` | Compile and run a Spore program's `main` with a **system context**. |
 | `want sp build <path>` | Compile a Spore module and print its AST (debugging). |
 | `want sp run <path>` | Run a Spore module's `main` with an empty context. |
@@ -58,10 +59,11 @@ Environment:
 - `NO_COLOR` — disables color in the tty job tree (the tree still renders).
 - `TERM=dumb` — disables the tty job tree, as does a non-tty stdout.
 
-**Live job tree.** On a tty, `build`, `build-git`, `ls`, and `cat` render a
-live job tree on stdout while they run. Every line — starting with the build's
-own root line — follows the same pattern: a state glyph, a marker column, and
-the elapsed time in the left margin, then the rest. The root line reads
+**Live job tree.** On a tty, `build`, `build-git`, `ls`, `cat`, and
+`serve-http` render a live job tree on stdout while they run. Every line —
+starting with the build's own root line — follows the same pattern: a state
+glyph, a marker column, and the elapsed time in the left margin, then the
+rest. The root line reads
 `⠋[2.600s] want build · started <UTC> · OK: <n> · run: <n> · fail: <n>`, and
 each job spawned by this invocation (the `want.plan` root, one `mvm.apply` root
 per target, and their descendants) follows with its op, planning file, job ID,
@@ -84,16 +86,18 @@ container stderr — is visible without digging through the state directory.
 std.log lines keep streaming on stderr, scrolling above the tree. Pass
 `--no-tty` to force plain log output.
 
-**Import progress.** Importing the host tree (for `build`, `ls`, `cat`, and
-`run`) or the git revision's tree (for `build-git`) happens before the job tree
-exists, so it reports itself on stderr: `starting import...` before it starts
+**Import progress.** Importing the host tree (for `build`, `ls`, `cat`,
+`serve-http`, and `run`) or the git revision's tree (for `build-git`) happens
+before the job tree exists, so it reports itself on stderr: `starting
+import...` before it starts
 and `imported in 1.234s` when it finishes, whether or not the build renders a
 tree. On a tty, a successful build erases the import lines along with the job
 tree.
 
 **Outputs are not written to your working tree.** `want build` computes the
-output tree into the content store; `want ls`/`want cat` read it back. To put a
-file on disk, `want cat <path> > <file>`.
+output tree into the content store; `want ls`/`want cat` read it back, and
+`want serve-http` serves it over HTTP. To put a file on disk,
+`want cat <path> > <file>`.
 
 ---
 
