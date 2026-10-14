@@ -9,5 +9,5 @@ repository = "ssh://git@git.brendoncarroll.net/want/want2.git"
 # `path`. See README.md for local development.
 [grammars.spore]
 repository = "ssh://git@git.brendoncarroll.net/want/want2.git"
-rev = "e43782d8ca9b441c0765c843cc19476c4cfb7afb"
+rev = "1d47ae2f20f54f885b4a3cd0256f817d27820f6e"
 path = "etc/tree-sitter-spore"
