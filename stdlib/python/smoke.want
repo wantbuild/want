@@ -22,27 +22,27 @@ pkgHash = (B256 @67e1084ac1b0495791e1cbaa494c6f45e9ce3e9e4103fc529d19596d609cd3e
 smokeScript = (String "set -e; python3 hello.py > /out/report.txt; python3 -m unittest test_hello >> /out/report.txt 2>&1; uv --version >> /out/report.txt; uv pip list --format=freeze >> /out/report.txt; grep -qx 'six==1.17.0' /out/report.txt")
 
 .input = [
-    (paths.unit "./testdata/hello/pyproject.toml"),
-    (paths.unit "./testdata/hello/uv.lock"),
-    (paths.unit "./testdata/hello/hello.py"),
-    (paths.unit "./testdata/hello/test_hello.py"),
+	(paths.unit "./testdata/hello/pyproject.toml"),
+	(paths.unit "./testdata/hello/uv.lock"),
+	(paths.unit "./testdata/hello/hello.py"),
+	(paths.unit "./testdata/hello/test_hello.py"),
 ]
 
 .do = \(ctx: build.Ctx) build.FS {
-    jc = ctx.jobs
-    // ctx.input keeps module-root-relative paths (this file lives in the
-    // stdlib submodule, so that is python/testdata/hello), so re-root the
-    // fixture before handing it to the python commands (it becomes /src in the
-    // container).
-    src = (build.pickRoot jc ctx.input "python/testdata/hello")
-    // One Ctx for the whole pipeline: new selects both toolchains and starts
-    // with an empty environment; pkg replaces it with the fetched venv.
-    pctx = (python.new jc (build.limits jc) python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
-    venv = (python.pkg pctx src pkgHash)
-    pctx = (python.withVenv pctx venv)
-    // Run the fixture; a failure faults the target.
-    res = (python.sh pctx src smokeScript)
-    _ = (python.checkExit (res 0))
+	jc = ctx.jobs
+	// ctx.input keeps module-root-relative paths (this file lives in the
+	// stdlib submodule, so that is python/testdata/hello), so re-root the
+	// fixture before handing it to the python commands (it becomes /src in the
+	// container).
+	src = (build.pickRoot jc ctx.input "python/testdata/hello")
+	// One Ctx for the whole pipeline: new selects both toolchains and starts
+	// with an empty environment; pkg replaces it with the fetched venv.
+	pctx = (python.new jc (build.limits jc) python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)
+	venv = (python.pkg pctx src pkgHash)
+	pctx = (python.withVenv pctx venv)
+	// Run the fixture; a failure faults the target.
+	res = (python.sh pctx src smokeScript)
+	_ = (python.checkExit (res 0))
 
-    (build.fileAt jc ((res 1) 1) "report.txt")
+	(build.fileAt jc ((res 1) 1) "report.txt")
 }

@@ -14,27 +14,27 @@ go    = (#import "want:go")
 pkgHash = (B256 @319864d4c174d1d72a919ae6a2737793de6f9f6fc20ab0470e280ffebf3285a2)
 
 .input = [
-    (paths.unit "./testdata/hello/go.mod"),
-    (paths.unit "./testdata/hello/go.sum"),
-    (paths.unit "./testdata/hello/main.go"),
-    (paths.unit "./testdata/hello/main_test.go"),
+	(paths.unit "./testdata/hello/go.mod"),
+	(paths.unit "./testdata/hello/go.sum"),
+	(paths.unit "./testdata/hello/main.go"),
+	(paths.unit "./testdata/hello/main_test.go"),
 ]
 
 .do = \(ctx: build.Ctx) build.FS {
-    jc = ctx.jobs
-    // ctx.input keeps module-root-relative paths (this file lives in the
-    // stdlib submodule, so that is go/testdata/hello), so re-root the fixture
-    // before handing it to the go commands (it becomes /src in the container).
-    src = (build.pickRoot jc ctx.input "go/testdata/hello")
-    // One Ctx for the whole pipeline: new selects the toolchain and starts
-    // with an empty module cache; pkg replaces it with the fetched one.
-    gctx = (go.new jc (build.limits jc) go.linux_amd64 go.LATEST)
-    mods = (go.pkg gctx src pkgHash)
-    gctx = (go.withModcache gctx mods)
-    // Run the fixture's tests; a failure faults the target.
-    res = (go.test gctx src)
-    _ = (go.checkExit (res 0))
-    exe = (go.build gctx src "./.")
+	jc = ctx.jobs
+	// ctx.input keeps module-root-relative paths (this file lives in the
+	// stdlib submodule, so that is go/testdata/hello), so re-root the fixture
+	// before handing it to the go commands (it becomes /src in the container).
+	src = (build.pickRoot jc ctx.input "go/testdata/hello")
+	// One Ctx for the whole pipeline: new selects the toolchain and starts
+	// with an empty module cache; pkg replaces it with the fetched one.
+	gctx = (go.new jc (build.limits jc) go.linux_amd64 go.LATEST)
+	mods = (go.pkg gctx src pkgHash)
+	gctx = (go.withModcache gctx mods)
+	// Run the fixture's tests; a failure faults the target.
+	res = (go.test gctx src)
+	_ = (go.checkExit (res 0))
+	exe = (go.build gctx src "./.")
 
-    (build.fileAt jc exe "app")
+	(build.fileAt jc exe "app")
 }

@@ -11,8 +11,8 @@ b = (#import "build")
 /// uv publishes a .sha256 sidecar next to every release asset, so the hash is
 /// upstream's, not one this module computed.
 .UvVersion = (#Struct {
-    .tag  = String
-    .hash = B256
+	.tag  = String
+	.hash = B256
 })
 
 /// PythonVersion is a tagged CPython release built by
@@ -26,9 +26,9 @@ b = (#import "build")
 /// (platform, tag, release) triple; pinning a different platform or release
 /// means pinning that asset's hash.
 .PythonVersion = (#Struct {
-    .tag     = String
-    .release = String
-    .hash    = B256
+	.tag     = String
+	.release = String
+	.hash    = B256
 })
 
 /// UV_LATEST is the latest uv release tracked by this module.
@@ -37,8 +37,8 @@ b = (#import "build")
 /// v0_12_21 pins uv 0.12.21. The hash is for the linux-gnu tarball, the
 /// platform x86_64_linux names.
 .v0_12_21 = (UvVersion {
-    .tag  = "0.12.21"
-    .hash = @23f02075b652bb1df64178cfae41b5caf160822e720e2663568f3f5d63bc52c0
+	.tag  = "0.12.21"
+	.hash = @23f02075b652bb1df64178cfae41b5caf160822e720e2663568f3f5d63bc52c0
 })
 
 /// PYTHON_LATEST is the latest CPython release tracked by this module.
@@ -48,9 +48,9 @@ b = (#import "build")
 /// The hash is for the linux-gnu install_only tarball, the platform
 /// x86_64_linux names.
 .v3_14_7 = (PythonVersion {
-    .tag     = "3.14.7"
-    .release = "20260929"
-    .hash    = @0056208b5fdfcec939bc5b3908f5e7c89d11c6e2f1fdf02c9cc6aa98d10c5d05
+	.tag     = "3.14.7"
+	.release = "20260929"
+	.hash    = @0056208b5fdfcec939bc5b3908f5e7c89d11c6e2f1fdf02c9cc6aa98d10c5d05
 })
 
 /// PYTHON_3_13 is the previous CPython release line, for projects whose
@@ -60,9 +60,9 @@ b = (#import "build")
 /// v3_13_15 pins CPython 3.13.15 from python-build-standalone release 20260929
 /// (the linux-gnu install_only tarball, as above).
 .v3_13_15 = (PythonVersion {
-    .tag     = "3.13.15"
-    .release = "20260929"
-    .hash    = @d6b4e09474dfc219befabeae16264466f09615a991dcd080ae698833bdb3ed44
+	.tag     = "3.13.15"
+	.release = "20260929"
+	.hash    = @d6b4e09474dfc219befabeae16264466f09615a991dcd080ae698833bdb3ed44
 })
 
 /// Platform is an instruction set architecture and operating system pair. It
@@ -70,42 +70,42 @@ b = (#import "build")
 /// pythonDist). The toolchain containers are Debian, so the libc half of the
 /// release triple is always gnu.
 .Platform = (#Struct {
-    .arch = String
-    .os   = String
+	.arch = String
+	.os   = String
 })
 
 /// x86_64_linux is the platform the pinned distributions target.
 .x86_64_linux = (Platform {
-    .arch = "x86_64"
-    .os   = "linux"
+	.arch = "x86_64"
+	.os   = "linux"
 })
 
 /// linuxTriple spells a Platform the way both projects name their linux-gnu
 /// release assets, e.g. "x86_64-unknown-linux-gnu".
 linuxTriple = \(platform: Platform) String {
-    (#flatten (#list [platform.arch, "-unknown-", platform.os, "-gnu"]))
+	(#flatten (#list [platform.arch, "-unknown-", platform.os, "-gnu"]))
 }
 
 /// uvTopDir is the directory a uv tarball unpacks into, e.g.
 /// "uv-x86_64-unknown-linux-gnu".
 uvTopDir = \(platform: Platform) String {
-    (#flatten (#list ["uv-", (linuxTriple platform)]))
+	(#flatten (#list ["uv-", (linuxTriple platform)]))
 }
 
 /// uvTarballName is uv's distribution archive's file name for `platform`,
 /// e.g. "uv-x86_64-unknown-linux-gnu.tar.gz".
 uvTarballName = \(platform: Platform) String {
-    (#flatten (#list [(uvTopDir platform), ".tar.gz"]))
+	(#flatten (#list [(uvTopDir platform), ".tar.gz"]))
 }
 
 /// uvUrl is the pinned uv release tarball's download URL.
 uvUrl = \(platform: Platform, ver: UvVersion) String {
-    (#flatten (#list [
-        "https://github.com/astral-sh/uv/releases/download/",
-        ver.tag,
-        "/",
-        (uvTarballName platform),
-    ]))
+	(#flatten (#list [
+		"https://github.com/astral-sh/uv/releases/download/",
+		ver.tag,
+		"/",
+		(uvTarballName platform),
+	]))
 }
 
 /// pythonTopDir is the directory a python-build-standalone install_only
@@ -116,26 +116,26 @@ pythonTopDir = (String "python")
 /// `ver`, e.g.
 /// "cpython-3.14.7+20260929-x86_64-unknown-linux-gnu-install_only.tar.gz".
 pythonTarballName = \(platform: Platform, ver: PythonVersion) String {
-    (#flatten (#list [
-        "cpython-",
-        ver.tag,
-        "+",
-        ver.release,
-        "-",
-        (linuxTriple platform),
-        "-install_only.tar.gz",
-    ]))
+	(#flatten (#list [
+		"cpython-",
+		ver.tag,
+		"+",
+		ver.release,
+		"-",
+		(linuxTriple platform),
+		"-install_only.tar.gz",
+	]))
 }
 
 /// pythonUrl is the pinned python-build-standalone release tarball's download
 /// URL.
 pythonUrl = \(platform: Platform, ver: PythonVersion) String {
-    (#flatten (#list [
-        "https://github.com/astral-sh/python-build-standalone/releases/download/",
-        ver.release,
-        "/",
-        (pythonTarballName platform ver),
-    ]))
+	(#flatten (#list [
+		"https://github.com/astral-sh/python-build-standalone/releases/download/",
+		ver.release,
+		"/",
+		(pythonTarballName platform ver),
+	]))
 }
 
 /// uvDist downloads the uv distribution pinned by `ctx` (ctx.platform and
@@ -144,15 +144,15 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
 /// "uv-x86_64-unknown-linux-gnu") becomes the container root. The result is
 /// the static `uv` and `uvx` binaries; mount it at /uv.
 .uvDist = \(ctx: Ctx) b.FS {
-    archive = (b.downloadTree ctx.jc {
-        .urls        = [(uvUrl ctx.platform ctx.uv)]
-        .hash        = ctx.uv.hash
-        .algo        = "sha256"
-        .format      = b.ArchiveFormat.tar
-        .compression = b.CompressionFormat.gzip
-    })
+	archive = (b.downloadTree ctx.jc {
+		.urls        = [(uvUrl ctx.platform ctx.uv)]
+		.hash        = ctx.uv.hash
+		.algo        = "sha256"
+		.format      = b.ArchiveFormat.tar
+		.compression = b.CompressionFormat.gzip
+	})
 
-    (b.pickRoot ctx.jc archive (uvTopDir ctx.platform))
+	(b.pickRoot ctx.jc archive (uvTopDir ctx.platform))
 }
 
 /// pythonDist downloads the CPython distribution pinned by `ctx` (ctx.platform
@@ -163,13 +163,13 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
 /// /python. It is relocatable as long as it is always mounted at the same
 /// path, because a venv records the interpreter path it was created with.
 .pythonDist = \(ctx: Ctx) b.FS {
-    archive = (b.downloadTree ctx.jc {
-        .urls        = [(pythonUrl ctx.platform ctx.python)]
-        .hash        = ctx.python.hash
-        .algo        = "sha256"
-        .format      = b.ArchiveFormat.tar
-        .compression = b.CompressionFormat.gzip
-    })
+	archive = (b.downloadTree ctx.jc {
+		.urls        = [(pythonUrl ctx.platform ctx.python)]
+		.hash        = ctx.python.hash
+		.algo        = "sha256"
+		.format      = b.ArchiveFormat.tar
+		.compression = b.CompressionFormat.gzip
+	})
 
-    (b.pickRoot ctx.jc archive pythonTopDir)
+	(b.pickRoot ctx.jc archive pythonTopDir)
 }

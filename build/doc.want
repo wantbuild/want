@@ -7,7 +7,7 @@ paths      = (#import "want:build/paths")
 // unit target's output lands at build/doc/ (index.html and friends), which is
 // what gets published to doc.wantbuild.io.
 .input = [
-    (paths.prefix "doc/"),
+	(paths.prefix "doc/"),
 ]
 
 // book.toml is passed to mdbook.build as the book's configuration.  The
@@ -46,10 +46,10 @@ pages_project = "doc-wantbuild"
 pages_branch  = ""
 
 .do = \(ctx: build.Ctx) build.FS {
-    jc  = ctx.jobs
-    src = (build.pick jc ctx.input "doc")
+	jc  = ctx.jobs
+	src = (build.pick jc ctx.input "doc")
 
-    (mdbook.build jc src book_toml summary)
+	(mdbook.build jc src book_toml summary)
 }
 
 // The sink publishes the built site through the Pages Direct Upload API, so
@@ -57,11 +57,11 @@ pages_branch  = ""
 // the body's final expression: an effecting call in a non-final position is a
 // binding that never gets forced, so it would not run.
 .sink = \(ctx: build.SinkCtx) Unit {
-    cf = (cloudflare.new ctx.jobs (#listslot ctx.secrets 0))
+	cf = (cloudflare.new ctx.jobs (#listslot ctx.secrets 0))
 
-    (cloudflare.deployPreview cf (cloudflare.DeployOpts {
-        .project        = pages_project
-        .branch         = pages_branch
-        .commit_message = "want build --publish"
-    }) ctx.input)
+	(cloudflare.deployPreview cf (cloudflare.DeployOpts {
+		.project        = pages_project
+		.branch         = pages_branch
+		.commit_message = "want build --publish"
+	}) ctx.input)
 }

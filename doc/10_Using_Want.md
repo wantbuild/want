@@ -18,7 +18,7 @@ dependency — and a default `.wantignore`:
 
 ```spore
 .deps = [
-    {"want", \(_: Ctx) FS LATEST},
+	{"want", \(_: Ctx) FS LATEST},
 ]
 ```
 

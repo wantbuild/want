@@ -51,22 +51,28 @@ const Printer = struct {
     /// lists must not re-measure (or they would recurse), so they inline.
     measuring: bool = false,
 
-    const indent_width = 4;
+    /// tab_width is the column width one indentation level counts as when a
+    /// single-line list is measured against max_inline. Indentation itself is
+    /// one tab per level; this constant only keeps the layout decisions
+    /// independent of how wide a viewer renders a tab.
+    const tab_width = 4;
     /// max_inline is the widest an array or tuple may be before it is broken
     /// onto one element per line, when it has no trailing comma.
     const max_inline = 160;
 
+    /// Indentation is one tab per level. Alignment padding inside a line
+    /// (labels, LUT keys) stays spaces: a tab is only ever leading whitespace.
     fn writeIndent(self: *Printer) anyerror!void {
         var i: usize = 0;
-        while (i < self.indent * indent_width) : (i += 1) try self.w.writeByte(' ');
+        while (i < self.indent) : (i += 1) try self.w.writeByte('\t');
     }
 
     /// writeContinuationIndent indents a wrapped S-expr argument one level
     /// deeper than the expression's own line.
     fn writeContinuationIndent(self: *Printer) anyerror!void {
-        const n = (self.indent + 1) * indent_width;
+        const n = self.indent + 1;
         var i: usize = 0;
-        while (i < n) : (i += 1) try self.w.writeByte(' ');
+        while (i < n) : (i += 1) try self.w.writeByte('\t');
     }
 
     /// writeBreaks emits `count` line breaks followed by the continuation
@@ -474,7 +480,7 @@ const Printer = struct {
         try mp.writeInlineList(open, close, children);
         const one_line = measure_buf.written();
         const fits = std.mem.indexOfScalar(u8, one_line, '\n') == null and
-            self.indent * indent_width + one_line.len <= max_inline;
+            self.indent * tab_width + one_line.len <= max_inline;
         if (fits) {
             try self.w.writeAll(one_line);
             return;
@@ -572,7 +578,7 @@ const Printer = struct {
         try mp.writeInlinePairs(rows);
         const one_line = measure_buf.written();
         const fits = std.mem.indexOfScalar(u8, one_line, '\n') == null and
-            self.indent * indent_width + one_line.len <= max_inline;
+            self.indent * tab_width + one_line.len <= max_inline;
         if (fits) {
             try self.w.writeAll(one_line);
             return;
@@ -1141,8 +1147,8 @@ test "lambda bodies and literals" {
             "\\(fs: FS) Init {{.memfd = fs}}\n",
         },
         .{
-            "\\(fs: FS) Init {\n    {.memfd = fs}\n}",
-            "\\(fs: FS) Init {\n    {.memfd = fs}\n}\n",
+            "\\(fs: FS) Init {\n\t{.memfd = fs}\n}",
+            "\\(fs: FS) Init {\n\t{.memfd = fs}\n}\n",
         },
         .{
             "(#Struct {.mode = B32})",
@@ -1150,7 +1156,7 @@ test "lambda bodies and literals" {
         },
         .{
             "(#Struct {.a = A .b = B})",
-            "(#Struct {\n    .a = A\n    .b = B\n})\n",
+            "(#Struct {\n\t.a = A\n\t.b = B\n})\n",
         },
     };
     for (cases) |case| {
@@ -1168,7 +1174,7 @@ test "quotes format and round trip" {
         .{ "x = '(#add 1 2)", "x = '(#add 1 2)\n" },
         .{ "x = '[1, 2]", "x = '[1, 2]\n" },
         // A quoted spore body keeps its block layout.
-        .{ "x = '{a = 1\na}", "x = '{\n    a = 1\n\n    a\n}\n" },
+        .{ "x = '{a = 1\na}", "x = '{\n\ta = 1\n\n\ta\n}\n" },
     };
     for (cases) |case| try expectFormat(allocator, case[0], case[1]);
 }
@@ -1179,10 +1185,10 @@ test "collections and comments" {
         .{ "[1, 2, 3]", "[1, 2, 3]\n" },
         .{ "{1, 2}", "{1, 2}\n" },
         .{ "{x: 1, y: 2}", "{x: 1, y: 2}\n" },
-        .{ "{x: 1, y: 2,}", "{\n    x: 1,\n    y: 2,\n}\n" },
-        .{ "{0: \"a\", 1: \"b\",}", "{\n    0: \"a\",\n    1: \"b\",\n}\n" },
-        .{ "[1, 2, 3,]", "[\n    1,\n    2,\n    3,\n]\n" },
-        .{ "{\"a\", \"b\",}", "{\n    \"a\",\n    \"b\",\n}\n" },
+        .{ "{x: 1, y: 2,}", "{\n\tx: 1,\n\ty: 2,\n}\n" },
+        .{ "{0: \"a\", 1: \"b\",}", "{\n\t0: \"a\",\n\t1: \"b\",\n}\n" },
+        .{ "[1, 2, 3,]", "[\n\t1,\n\t2,\n\t3,\n]\n" },
+        .{ "{\"a\", \"b\",}", "{\n\t\"a\",\n\t\"b\",\n}\n" },
         .{ "// hi\nx = 1", "// hi\nx = 1\n" },
         .{ "// a\n\n// b\nx = 1", "// a\n\n// b\nx = 1\n" },
         .{ "x = 1 // trailing", "x = 1 // trailing\n" },
@@ -1200,18 +1206,18 @@ test "lookup tables format with fat arrows" {
     const allocator = std.testing.allocator;
     const cases = [_][2][]const u8{
         .{ "{\"a\" => 1, \"b\" => 2}", "{\"a\" => 1, \"b\" => 2}\n" },
-        .{ "{\"a\" => 1, \"b\" => 2,}", "{\n    \"a\" => 1,\n    \"b\" => 2,\n}\n" },
-        .{ "{0 => \"a\", 1 => \"b\",}", "{\n    0 => \"a\",\n    1 => \"b\",\n}\n" },
+        .{ "{\"a\" => 1, \"b\" => 2,}", "{\n\t\"a\" => 1,\n\t\"b\" => 2,\n}\n" },
+        .{ "{0 => \"a\", 1 => \"b\",}", "{\n\t0 => \"a\",\n\t1 => \"b\",\n}\n" },
         // A comment case forces the vertical form and stays on its line.
         .{
             "x = {0 => 1, // c\n 1 => 2}",
-            "x = {\n    0 => 1, // c\n    1 => 2,\n}\n",
+            "x = {\n\t0 => 1, // c\n\t1 => 2,\n}\n",
         },
         // An empty literal case value must not strand the enclosing S-expr:
         // the LUT span is recovered past the `=>`.
         .{
-            "f = \\() Unit {\n    (#match (#eq code (B8 0)) {\n        0 => 1,\n        1 => {},\n    })\n}\n",
-            "f = \\() Unit {\n    (#match (#eq code (B8 0)) {\n        0 => 1,\n        1 => {},\n    })\n}\n",
+            "f = \\() Unit {\n\t(#match (#eq code (B8 0)) {\n\t\t0 => 1,\n\t\t1 => {},\n\t})\n}\n",
+            "f = \\() Unit {\n\t(#match (#eq code (B8 0)) {\n\t\t0 => 1,\n\t\t1 => {},\n\t})\n}\n",
         },
     };
     for (cases) |case| {
@@ -1226,8 +1232,8 @@ test "strings are emitted verbatim" {
     // not normalized, and a backtick string's newlines are contents.
     try expectFormat(allocator, "x = `a\\nb`", "x = `a\\nb`\n");
     try expectFormat(allocator, "x = `a\nb`", "x = `a\nb`\n");
-    try expectFormat(allocator, "[\"a\", `b\nc`, \"d\"]", "[\n    \"a\",\n    `b\nc`,\n    \"d\",\n]\n");
-    try expectFormat(allocator, "[\n    \"a\",\n    `b\nc`,\n    \"d\",\n]\n", "[\n    \"a\",\n    `b\nc`,\n    \"d\",\n]\n");
+    try expectFormat(allocator, "[\"a\", `b\nc`, \"d\"]", "[\n\t\"a\",\n\t`b\nc`,\n\t\"d\",\n]\n");
+    try expectFormat(allocator, "[\n\t\"a\",\n\t`b\nc`,\n\t\"d\",\n]\n", "[\n\t\"a\",\n\t`b\nc`,\n\t\"d\",\n]\n");
 }
 
 test "comments force vertical layouts and are preserved" {
@@ -1235,52 +1241,52 @@ test "comments force vertical layouts and are preserved" {
     const cases = [_][2][]const u8{
         // A comment in a body keeps its own line; the body goes vertical.
         .{
-            "x = \\(a: B32) B32 {\n    // note\n    (a)\n}",
-            "x = \\(a: B32) B32 {\n    // note\n\n    (a)\n}\n",
+            "x = \\(a: B32) B32 {\n\t// note\n\t(a)\n}",
+            "x = \\(a: B32) B32 {\n\t// note\n\n\t(a)\n}\n",
         },
         .{
-            "x = \\(a: B32) B32 {\n    y = a // trailing\n    (y)\n}",
-            "x = \\(a: B32) B32 {\n    y = a // trailing\n\n    (y)\n}\n",
+            "x = \\(a: B32) B32 {\n\ty = a // trailing\n\t(y)\n}",
+            "x = \\(a: B32) B32 {\n\ty = a // trailing\n\n\t(y)\n}\n",
         },
         // A body with only a comment (and no result) stays comment-only.
         .{
-            "x = \\(a: B32) B32 {\n    // only\n}",
-            "x = \\(a: B32) B32 {\n    // only\n}\n",
+            "x = \\(a: B32) B32 {\n\t// only\n}",
+            "x = \\(a: B32) B32 {\n\t// only\n}\n",
         },
         // A comment in a table forces it vertical even without a trailing
         // comma, and a trailing comment stays on its row's line.
         .{
             "x = {a: 1, // c\n  b: 2}",
-            "x = {\n    a: 1, // c\n    b: 2,\n}\n",
+            "x = {\n\ta: 1, // c\n\tb: 2,\n}\n",
         },
         .{
-            "x = {\n    // before\n    a: 1,\n    // after\n    b: 2,\n}",
-            "x = {\n    // before\n    a: 1,\n    // after\n    b: 2,\n}\n",
+            "x = {\n\t// before\n\ta: 1,\n\t// after\n\tb: 2,\n}",
+            "x = {\n\t// before\n\ta: 1,\n\t// after\n\tb: 2,\n}\n",
         },
         // A comment in an array without a trailing comma forces vertical.
         .{
-            "x = [\n    // c\n    1\n]",
-            "x = [\n    // c\n    1,\n]\n",
+            "x = [\n\t// c\n\t1\n]",
+            "x = [\n\t// c\n\t1,\n]\n",
         },
         .{
             "x = [1, // c\n  2]",
-            "x = [\n    1, // c\n    2,\n]\n",
+            "x = [\n\t1, // c\n\t2,\n]\n",
         },
         // A blank line between comment lines survives (as one blank line) and
         // stays blank: an indent between the newlines would break the run.
         .{
-            "x = [\n    // first\n\n    // second\n    1,\n]",
-            "x = [\n    // first\n\n    // second\n    1,\n]\n",
+            "x = [\n\t// first\n\n\t// second\n\t1,\n]",
+            "x = [\n\t// first\n\n\t// second\n\t1,\n]\n",
         },
         // A forced nested list breaks the enclosing list too.
         .{
             "x = [[1, // c\n 2], 3]",
-            "x = [\n    [\n        1, // c\n        2,\n    ],\n    3,\n]\n",
+            "x = [\n\t[\n\t\t1, // c\n\t\t2,\n\t],\n\t3,\n]\n",
         },
         // Comments in a struct type body (an S-expr argument block).
         .{
-            "x = (#Struct {\n    // field\n    .a = B32\n})",
-            "x = (#Struct {\n    // field\n    .a = B32\n})\n",
+            "x = (#Struct {\n\t// field\n\t.a = B32\n})",
+            "x = (#Struct {\n\t// field\n\t.a = B32\n})\n",
         },
     };
     for (cases) |case| {

@@ -28,16 +28,16 @@ url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-miniro
 /// archive is gzip-compressed, so download.tree is told to decompress it
 /// before unpacking the tar.
 .rootfs = \(jc: build.JobCtx) build.FS {
-    (build.downloadTree jc {
-        .urls        = [url]
-        .hash        = hash
-        .algo        = "sha256"
-        .format      = build.ArchiveFormat.tar
-        .compression = build.CompressionFormat.gzip
-    })
+	(build.downloadTree jc {
+		.urls        = [url]
+		.hash        = hash
+		.algo        = "sha256"
+		.format      = build.ArchiveFormat.tar
+		.compression = build.CompressionFormat.gzip
+	})
 }
 
 /// fileAt pulls a single file out of the minirootfs.
 .fileAt = \(jc: build.JobCtx, path: String) build.FS {
-    (build.fileAt jc (rootfs jc) path)
+	(build.fileAt jc (rootfs jc) path)
 }

@@ -14,10 +14,10 @@
 .Empty  = (#Sum)
 
 .Maybe  = (#fnr (elem) (#TaggedUnion {
-    .nothing = Unit
-    .just    = elem
+	.nothing = Unit
+	.just    = elem
 }))
 .Result = (#fnr (elem) (#TaggedUnion {
-    .ok    = elem
-    .error = AnyValue
+	.ok    = elem
+	.error = AnyValue
 }))

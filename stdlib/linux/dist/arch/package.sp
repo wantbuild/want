@@ -18,87 +18,87 @@ linux = (#import "linux")
 /// packages.  `files` is the payload tree rooted at `/`, built by the caller
 /// with build.place or picked from a build output.
 .Spec = (#Struct {
-    .name      = String
-    .version   = String
-    .arch      = String
-    .desc      = String
-    .builddate = String
-    .files     = build.FS
+	.name      = String
+	.version   = String
+	.arch      = String
+	.desc      = String
+	.builddate = String
+	.files     = build.FS
 })
 
 /// Meta is a fully-specified package: every .PKGINFO field the packager can
 /// emit.  Build one with `meta` and the `with*` functions, which fill the
 /// fields Spec leaves out.
 .Meta = (#Struct {
-    .name       = String
-    .base       = String
-    .version    = String
-    .arch       = String
-    .desc       = String
-    .url        = String
-    .builddate  = String
-    .packager   = String
-    .license    = (#List String)
-    .replaces   = (#List String)
-    .groups     = (#List String)
-    .conflicts  = (#List String)
-    .provides   = (#List String)
-    .backup     = (#List String)
-    .depends    = (#List String)
-    .optdepends = (#List String)
-    .install    = String
-    .files      = build.FS
+	.name       = String
+	.base       = String
+	.version    = String
+	.arch       = String
+	.desc       = String
+	.url        = String
+	.builddate  = String
+	.packager   = String
+	.license    = (#List String)
+	.replaces   = (#List String)
+	.groups     = (#List String)
+	.conflicts  = (#List String)
+	.provides   = (#List String)
+	.backup     = (#List String)
+	.depends    = (#List String)
+	.optdepends = (#List String)
+	.install    = String
+	.files      = build.FS
 })
 
 /// meta turns a Spec into a Meta, filling the optional fields with their
 /// defaults: pkgbase is the package name, the lists and the install scriptlet
 /// are empty, and the packager is "Unknown Packager" (makepkg's default).
 .meta = \(s: Spec) Meta {
-    {.name = s.name .base = s.name .version = s.version .arch = s.arch .desc = s.desc .url = "" .builddate = s.builddate .packager = "Unknown Packager" .license = [] .replaces = [] .groups = [] .conflicts = [] .provides = [] .backup = [] .depends = [] .optdepends = [] .install = "" .files = s.files}
+	{.name = s.name .base = s.name .version = s.version .arch = s.arch .desc = s.desc .url = "" .builddate = s.builddate .packager = "Unknown Packager" .license = [] .replaces = [] .groups = [] .conflicts = [] .provides = [] .backup = [] .depends = [] .optdepends = [] .install = "" .files = s.files}
 }
 
 .withUrl = \(m: Meta, url: String) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withPackager = \(m: Meta, packager: String) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withLicense = \(m: Meta, license: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withDepends = \(m: Meta, depends: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withOptdepends = \(m: Meta, optdepends: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = optdepends .install = m.install .files = m.files}
 }
 
 .withProvides = \(m: Meta, provides: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withConflicts = \(m: Meta, conflicts: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withReplaces = \(m: Meta, replaces: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withGroups = \(m: Meta, groups: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withBackup = \(m: Meta, backup: (#List String)) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = backup .depends = m.depends .optdepends = m.optdepends .install = m.install .files = m.files}
 }
 
 .withInstall = \(m: Meta, install: String) Meta {
-    {.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = install .files = m.files}
+	{.name = m.name .base = m.base .version = m.version .arch = m.arch .desc = m.desc .url = m.url .builddate = m.builddate .packager = m.packager .license = m.license .replaces = m.replaces .groups = m.groups .conflicts = m.conflicts .provides = m.provides .backup = m.backup .depends = m.depends .optdepends = m.optdepends .install = install .files = m.files}
 }
 
 /// nl is a newline.
@@ -106,51 +106,51 @@ nl = (String "\n")
 
 /// kv renders one "key = value" line.
 kv = \(key: String, val: String) String {
-    (#flatten (#list [key, " = ", val, nl]))
+	(#flatten (#list [key, " = ", val, nl]))
 }
 
 /// valLines renders one "key = value" line per element of `vals`.
 valLines = \(key: String, vals: (#List String)) String {
-    (#flatten (#map vals \(v: String) String {(kv key v)}))
+	(#flatten (#map vals \(v: String) String {(kv key v)}))
 }
 
 /// relations renders the repeatable .PKGINFO keys, in makepkg's field order.
 relations = \(m: Meta) String {
-    (#flatten (#list [
-        (valLines "license" m.license),
-        (valLines "replaces" m.replaces),
-        (valLines "group" m.groups),
-        (valLines "conflict" m.conflicts),
-        (valLines "provides" m.provides),
-        (valLines "backup" m.backup),
-        (valLines "depend" m.depends),
-        (valLines "optdepend" m.optdepends),
-    ]))
+	(#flatten (#list [
+		(valLines "license" m.license),
+		(valLines "replaces" m.replaces),
+		(valLines "group" m.groups),
+		(valLines "conflict" m.conflicts),
+		(valLines "provides" m.provides),
+		(valLines "backup" m.backup),
+		(valLines "depend" m.depends),
+		(valLines "optdepend" m.optdepends),
+	]))
 }
 
 /// pkginfo renders the package's .PKGINFO: the fields pacman reads, in the
 /// keys and layout makepkg writes.  The installed size is the one field only
 /// the packager container can compute, so the script appends it.
 .pkginfo = \(m: Meta) String {
-    (#flatten (#list [
-        (#concat "# Generated by want" nl),
-        (kv "pkgname" m.name),
-        (kv "pkgbase" m.base),
-        (kv "xdata" "pkgtype=pkg"),
-        (kv "pkgver" m.version),
-        (kv "pkgdesc" m.desc),
-        (kv "url" m.url),
-        (kv "builddate" m.builddate),
-        (kv "packager" m.packager),
-        (kv "arch" m.arch),
-        (relations m),
-    ]))
+	(#flatten (#list [
+		(#concat "# Generated by want" nl),
+		(kv "pkgname" m.name),
+		(kv "pkgbase" m.base),
+		(kv "xdata" "pkgtype=pkg"),
+		(kv "pkgver" m.version),
+		(kv "pkgdesc" m.desc),
+		(kv "url" m.url),
+		(kv "builddate" m.builddate),
+		(kv "packager" m.packager),
+		(kv "arch" m.arch),
+		(relations m),
+	]))
 }
 
 /// filename is the name of the package file the packager produces:
 /// name-version-arch.pkg.tar.zst, the same shape makepkg uses.
 .filename = \(m: Meta) String {
-    (#flatten (#list [m.name, "-", m.version, "-", m.arch, ".pkg.tar.zst"]))
+	(#flatten (#list [m.name, "-", m.version, "-", m.arch, ".pkg.tar.zst"]))
 }
 
 /// script assembles the package inside the container.  IFS= (empty) disables
@@ -181,32 +181,32 @@ find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | LANG=C bsdtar --no-fflags
 /// envFor is the packager container's environment: the metadata as WANT_PKG_*
 /// variables, so the script never re-encodes it.
 envFor = \(m: Meta, file: String) (#List String) {
-    [
-        "PATH=/usr/bin:/bin",
-        "HOME=/work",
-        "TMPDIR=/work/tmp",
-        "LANG=C",
-        (#flatten (#list ["WANT_PKG_INFO=", (pkginfo m)])),
-        (#flatten (#list ["WANT_PKG_INSTALL=", m.install])),
-        (#flatten (#list ["WANT_PKG_BUILDDATE=", m.builddate])),
-        (#flatten (#list ["WANT_PKG_FILE=", file])),
-    ]
+	[
+		"PATH=/usr/bin:/bin",
+		"HOME=/work",
+		"TMPDIR=/work/tmp",
+		"LANG=C",
+		(#flatten (#list ["WANT_PKG_INFO=", (pkginfo m)])),
+		(#flatten (#list ["WANT_PKG_INSTALL=", m.install])),
+		(#flatten (#list ["WANT_PKG_BUILDDATE=", m.builddate])),
+		(#flatten (#list ["WANT_PKG_FILE=", file])),
+	]
 }
 
 /// packageFailed faults with `av`.  It is only reached through an APPLY on a
 /// taken #match arm, so an unselected arm cannot panic.
 packageFailed = \(av: AnyValue) Unit {
-    (#panic av)
+	(#panic av)
 }
 
 /// checkExit faults unless `code` is zero, turning a failed packager (or any
 /// other container run over the rootfs) into a failed task instead of a
 /// silently accepted partial output.
 .checkExit = \(code: B8) Unit {
-    (#match (#eq code (B8 0)) {
-        0 => (#apply packageFailed (#anyValue (String "arch: package exited with a non-zero status"))),
-        1 => {},
-    })
+	(#match (#eq code (B8 0)) {
+		0 => (#apply packageFailed (#anyValue (String "arch: package exited with a non-zero status"))),
+		1 => {},
+	})
 }
 
 /// package builds the package described by `m` and returns the tree captured
@@ -215,30 +215,30 @@ packageFailed = \(av: AnyValue) Unit {
 /// mounted read-only at /in; staging and the archive live on a scratch drive,
 /// so the output tree holds only the package.
 .package = \(jc: build.JobCtx, m: Meta) build.FS {
-    file = (filename m)
-    res  = (linux.run jc {
-        .init    = (linux.initPath "/usr/bin/bash")
-        .args    = ["bash", "-c", script]
-        .env     = (envFor m file)
-        .wd      = "/"
-        .mounts  = [
-            // The image root is writable: the cached snapshot is the
-            // read-only lower and a small tmpfs upper takes its writes.
-            (linux.mount "/" (linux.overlay (linux.snapshot (rootfs jc)) (linux.tmpfs 16777216))),
-            (linux.mount "/in" (linux.snapshot m.files)),
-            (linux.mount "/work" (linux.drive 8589934592)),
-            (linux.mount "/out" (linux.output)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = []
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	file = (filename m)
+	res  = (linux.run jc {
+		.init    = (linux.initPath "/usr/bin/bash")
+		.args    = ["bash", "-c", script]
+		.env     = (envFor m file)
+		.wd      = "/"
+		.mounts  = [
+			// The image root is writable: the cached snapshot is the
+			// read-only lower and a small tmpfs upper takes its writes.
+			(linux.mount "/" (linux.overlay (linux.snapshot (rootfs jc)) (linux.tmpfs 16777216))),
+			(linux.mount "/in" (linux.snapshot m.files)),
+			(linux.mount "/work" (linux.drive 8589934592)),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 
-    (checkExit (res 0))
+	(checkExit (res 0))
 
-    ((res 1) 1)
+	((res 1) 1)
 }

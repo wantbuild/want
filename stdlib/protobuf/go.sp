@@ -27,19 +27,19 @@ debian = (#import "linux/dist/debian")
 /// fingerprint also depends on the Go toolchain pin and its fixed
 /// GOMODCACHE path; moving either faults with the new checksum to paste here.
 .GoPlugin = (#Struct {
-    .name    = String
-    .pkg     = String
-    .version = String
-    .hash    = B256
+	.name    = String
+	.pkg     = String
+	.version = String
+	.hash    = B256
 })
 
 /// ProtocGenGo pins google.golang.org/protobuf's protoc-gen-go, the Go
 /// message generator every generate call runs.
 .ProtocGenGo = (GoPlugin {
-    .name    = "protoc-gen-go"
-    .pkg     = "google.golang.org/protobuf/cmd/protoc-gen-go"
-    .version = "v1.36.12"
-    .hash    = @0ac571b25724650b04bbabc6f246b481bfa43653319f801fa638dbf398f5d01e
+	.name    = "protoc-gen-go"
+	.pkg     = "google.golang.org/protobuf/cmd/protoc-gen-go"
+	.version = "v1.36.12"
+	.hash    = @0ac571b25724650b04bbabc6f246b481bfa43653319f801fa638dbf398f5d01e
 })
 
 /// GoCtx is a Go protobuf environment: a protobuf.Ctx (protoc pin, job port,
@@ -53,32 +53,32 @@ debian = (#import "linux/dist/debian")
 /// go.withTarget) is not allowed: it would build the wrong binaries, which
 /// the pinned fingerprint rejects.
 .GoCtx = (#Struct {
-    .pb = Ctx
-    .go = go.Ctx
+	.pb = Ctx
+	.go = go.Ctx
 })
 
 /// newGo combines a protobuf.Ctx and a go.Ctx.
 .newGo = \(pb: Ctx, gctx: go.Ctx) GoCtx {
-    (GoCtx {
-        .pb = pb
-        .go = gctx
-    })
+	(GoCtx {
+		.pb = pb
+		.go = gctx
+	})
 }
 
 /// withCtx returns the context with its protobuf.Ctx rebound to `pb`.
 .withCtx = \(ctx: GoCtx, pb: Ctx) GoCtx {
-    (GoCtx {
-        .pb = pb
-        .go = ctx.go
-    })
+	(GoCtx {
+		.pb = pb
+		.go = ctx.go
+	})
 }
 
 /// withGo returns the context with its Go toolchain context rebound to `gctx`.
 .withGo = \(ctx: GoCtx, gctx: go.Ctx) GoCtx {
-    (GoCtx {
-        .pb = ctx.pb
-        .go = gctx
-    })
+	(GoCtx {
+		.pb = ctx.pb
+		.go = gctx
+	})
 }
 
 /// InstallPin is the download.checked input behind installPlugin: every input
@@ -88,16 +88,16 @@ debian = (#import "linux/dist/debian")
 /// captures, so these ride in the pin and fetchPlugin rebuilds its Ctx from
 /// the callback's job port.
 InstallPin = (#Struct {
-    .plugin   = GoPlugin
-    .platform = go.Platform
-    .version  = go.Version
-    .env      = (#List String)
+	.plugin   = GoPlugin
+	.platform = go.Platform
+	.version  = go.Version
+	.env      = (#List String)
 })
 
 /// pkgAt spells a plugin's `go install` argument: the main package path and
 /// its module version.
 pkgAt = \(p: GoPlugin) String {
-    (#flatten (#list [p.pkg, "@", p.version]))
+	(#flatten (#list [p.pkg, "@", p.version]))
 }
 
 /// installScript runs the plugin install. A Debian userland supplies `sh`;
@@ -108,10 +108,10 @@ pkgAt = \(p: GoPlugin) String {
 /// single quotes inside are literal shell quoting (the spore string is
 /// delimited by double quotes).
 installScript = \(p: GoPlugin) String {
-    (#flatten (#list [
-        "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; exec /usr/local/go/bin/go install ",
-        (pkgAt p),
-    ]))
+	(#flatten (#list [
+		"echo 'nameserver 1.1.1.1' > /etc/resolv.conf; exec /usr/local/go/bin/go install ",
+		(pkgAt p),
+	]))
 }
 
 /// fetchPlugin is the download.checked callback behind installPlugin: it
@@ -124,53 +124,53 @@ installScript = \(p: GoPlugin) String {
 /// (GOBIN) and returned. It is a capture-free Proc so the download executor
 /// can apply it directly.
 fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-    p     = (#unwrapAnyValue InstallPin pin)
-    jc    = dc.jobs
-    gctx  = (go.new jc (b.limits jc) p.platform p.version)
-    deb   = (debian.rootfs jc)
-    roots = (debian.caRoots jc)
-    tool  = (go.dist gctx)
-    res   = (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["/bin/sh", "-c", (installScript p.plugin)]
-        .env     = (#concat p.env ((#List String) [
-            "PATH=/usr/local/go/bin:/usr/bin:/bin",
-            "GOROOT=/usr/local/go",
-            "GOPATH=/state/gopath",
-            "GOMODCACHE=/state/gomodcache",
-            "GOCACHE=/state/gocache",
-            "GOBIN=/out",
-            "GOTOOLCHAIN=local",
-            "CGO_ENABLED=0",
-            "HOME=/tmp",
-            "TMPDIR=/tmp",
-        ]))
-        .wd      = "/tmp"
-        .mounts  = [
-            // The root is writable: the snapshot is the read-only lower and a
-            // small tmpfs upper takes the container's rootfs writes.
-            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-            (linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-            (linux.mount "/usr/local/go" (linux.snapshot tool)),
-            (linux.mount "/out" (linux.output)),
-            // The install caches stay per-run (a drive): the returned binary
-            // is content-pinned by download.checked, so a warm cache can only
-            // reject a tree it would otherwise reproduce.
-            (linux.mount "/state" (linux.drive 8589934592)),
-            (linux.mount "/tmp" (linux.drive 8589934592)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = [
-            (linux.net "eth0" (linux.internet dc.internet)),
-        ]
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	p     = (#unwrapAnyValue InstallPin pin)
+	jc    = dc.jobs
+	gctx  = (go.new jc (b.limits jc) p.platform p.version)
+	deb   = (debian.rootfs jc)
+	roots = (debian.caRoots jc)
+	tool  = (go.dist gctx)
+	res   = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["/bin/sh", "-c", (installScript p.plugin)]
+		.env     = (#concat p.env ((#List String) [
+			"PATH=/usr/local/go/bin:/usr/bin:/bin",
+			"GOROOT=/usr/local/go",
+			"GOPATH=/state/gopath",
+			"GOMODCACHE=/state/gomodcache",
+			"GOCACHE=/state/gocache",
+			"GOBIN=/out",
+			"GOTOOLCHAIN=local",
+			"CGO_ENABLED=0",
+			"HOME=/tmp",
+			"TMPDIR=/tmp",
+		]))
+		.wd      = "/tmp"
+		.mounts  = [
+			// The root is writable: the snapshot is the read-only lower and a
+			// small tmpfs upper takes the container's rootfs writes.
+			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
+			(linux.mount "/usr/local/go" (linux.snapshot tool)),
+			(linux.mount "/out" (linux.output)),
+			// The install caches stay per-run (a drive): the returned binary
+			// is content-pinned by download.checked, so a warm cache can only
+			// reject a tree it would otherwise reproduce.
+			(linux.mount "/state" (linux.drive 8589934592)),
+			(linux.mount "/tmp" (linux.drive 8589934592)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = [
+			(linux.net "eth0" (linux.internet dc.internet)),
+		]
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 
-    ((res 1) 1)
+	((res 1) 1)
 }
 
 /// installPlugin builds one pinned plugin with `go install pkg@version` under
@@ -179,18 +179,18 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// download.checked against p.hash; on a checksum mismatch the build faults
 /// with the actual fingerprint, which should be pasted back into the pin.
 .installPlugin = \(ctx: GoCtx, p: GoPlugin) b.FS {
-    pin = (InstallPin {
-        .plugin   = p
-        .platform = ctx.go.platform
-        .version  = ctx.go.version
-        .env      = ctx.go.env
-    })
+	pin = (InstallPin {
+		.plugin   = p
+		.platform = ctx.go.platform
+		.version  = ctx.go.version
+		.env      = ctx.go.env
+	})
 
-    (b.downloadChecked ctx.pb.jc {
-        .fs    = fetchPlugin
-        .input = (#anyValue pin)
-        .hash  = p.hash
-    })
+	(b.downloadChecked ctx.pb.jc {
+		.fs    = fetchPlugin
+		.input = (#anyValue pin)
+		.hash  = p.hash
+	})
 }
 
 /// pluginOf installs the pinned plugin `p` under the context's Go toolchain
@@ -198,13 +198,13 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// primitive behind the per-backend helpers (goPlugin, grpcPlugin,
 /// twirpPlugin) and the way to run a plugin the library does not pin.
 .pluginOf = \(ctx: GoCtx, p: GoPlugin) Plugin {
-    (plugin p.name (b.fileAt ctx.pb.jc (installPlugin ctx p) p.name))
+	(plugin p.name (b.fileAt ctx.pb.jc (installPlugin ctx p) p.name))
 }
 
 /// goPlugin installs the context's pinned protoc-gen-go (the message
 /// generator every generate call runs) and returns it as a protobuf.Plugin.
 .goPlugin = \(ctx: GoCtx) Plugin {
-    (pluginOf ctx ProtocGenGo)
+	(pluginOf ctx ProtocGenGo)
 }
 
 /// GoBackend is one Go codegen backend: a protoc plugin executable plus the
@@ -213,16 +213,16 @@ fetchPlugin = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// backend in its list in one protoc run, so combinations are values, not
 /// functions: [gRPC] and [gRPC, Twirp] are the same call.
 .GoBackend = (#Struct {
-    .plugin = Plugin
-    .args   = (#List String)
+	.plugin = Plugin
+	.args   = (#List String)
 })
 
 /// goArgs are the fixed protoc-gen-go output arguments: generate into the
 /// captured output mount, with each proto's .pb.go at its own source-relative
 /// path.
 goArgs = ((#List String) [
-    "--go_out=/out",
-    "--go_opt=paths=source_relative",
+	"--go_out=/out",
+	"--go_opt=paths=source_relative",
 ])
 
 /// generateGoWith generates Go messages plus one output per backend for
@@ -233,13 +233,13 @@ goArgs = ((#List String) [
 /// --plugin=<name>=/plugins/<name> by cmd) and its output arguments. A failed
 /// protoc run faults the build instead of returning a partial tree.
 .generateGoWith = \(ctx: GoCtx, src: b.FS, backends: (#List GoBackend), protos: (#List String)) b.FS {
-    plugins = (#concat ((#List Plugin) [(goPlugin ctx)])
-        (#map backends \(backend: GoBackend) Plugin {backend.plugin}))
-    extra   = (#flatten (#map backends \(backend: GoBackend) (#List String) {backend.args}))
-    res     = (cmd ctx.pb src plugins (#concat goArgs (#concat extra protos)))
-    _ = (checkExit (res 0))
+	plugins = (#concat ((#List Plugin) [(goPlugin ctx)])
+		(#map backends \(backend: GoBackend) Plugin {backend.plugin}))
+	extra   = (#flatten (#map backends \(backend: GoBackend) (#List String) {backend.args}))
+	res     = (cmd ctx.pb src plugins (#concat goArgs (#concat extra protos)))
+	_ = (checkExit (res 0))
 
-    ((res 1) 1)
+	((res 1) 1)
 }
 
 /// generateGo generates the Go messages for `protos` (paths relative to the
@@ -249,5 +249,5 @@ goArgs = ((#List String) [
 /// protobuf.cmd for options beyond the defaults. A failed protoc run faults
 /// the build instead of returning a partial tree.
 .generateGo = \(ctx: GoCtx, src: b.FS, protos: (#List String)) b.FS {
-    (generateGoWith ctx src [] protos)
+	(generateGoWith ctx src [] protos)
 }

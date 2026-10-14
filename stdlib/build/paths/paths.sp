@@ -7,21 +7,21 @@
 /// (`union(enum) { empty, all, unit, prefix, suffix }`), which the annotated
 /// descriptors compare; src/want/test.zig asserts the two stay in sync.
 .Set = (#TaggedUnion {
-    .empty  = Unit
-    .all    = Unit
-    .unit   = String
-    .prefix = String
-    .suffix = String
+	.empty  = Unit
+	.all    = Unit
+	.unit   = String
+	.prefix = String
+	.suffix = String
 })
 
 .unit = \(x: String) Set {
-    {.unit = x}
+	{.unit = x}
 }
 
 .prefix = \(x: String) Set {
-    {.prefix = x}
+	{.prefix = x}
 }
 
 .suffix = \(x: String) Set {
-    {.suffix = x}
+	{.suffix = x}
 }

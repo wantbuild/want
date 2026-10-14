@@ -21,23 +21,23 @@ digest = \() B256 {@5ae3c39ebd15e229dcedd5cee596b2497182493d41ff162e824ba13fc1b2
 /// image pulls the pinned Debian image through the download executor,
 /// returning it as a read-only OCI layout FS.
 image = \(jc: build.JobCtx) build.FS {
-    (docker.pull jc {
-        .url  = "https://ghcr.io/v2/"
-        .repo = "rblaine95/debian"
-        .algo = "sha256"
-        .hash = (digest)
-    })
+	(docker.pull jc {
+		.url  = "https://ghcr.io/v2/"
+		.repo = "rblaine95/debian"
+		.algo = "sha256"
+		.hash = (digest)
+	})
 }
 
 /// rootfs materializes the image's root filesystem as a wantfs tree by
 /// unpacking the OCI layout inside a throwaway container.
 .rootfs = \(jc: build.JobCtx) build.FS {
-    (docker.rootfs jc (image jc))
+	(docker.rootfs jc (image jc))
 }
 
 /// fileAt pulls a single file out of the image's rootfs.
 .fileAt = \(jc: build.JobCtx, path: String) build.FS {
-    (build.fileAt jc (rootfs jc) path)
+	(build.fileAt jc (rootfs jc) path)
 }
 
 /// caDebURL and caDebHash pin the Debian ca-certificates package whose Mozilla
@@ -61,13 +61,13 @@ caRootsDir = (String "usr/share/ca-certificates/mozilla")
 /// container to give TLS clients a trust store: Zig scans that directory and
 /// loads every certificate it finds.
 .caRoots = \(jc: build.JobCtx) build.FS {
-    pkg = (build.downloadTree jc {
-        .urls        = ((#List String) [caDebURL])
-        .hash        = caDebHash
-        .algo        = "sha256"
-        .format      = build.ArchiveFormat.deb
-        .compression = build.CompressionFormat.xz
-    })
+	pkg = (build.downloadTree jc {
+		.urls        = ((#List String) [caDebURL])
+		.hash        = caDebHash
+		.algo        = "sha256"
+		.format      = build.ArchiveFormat.deb
+		.compression = build.CompressionFormat.xz
+	})
 
-    (build.pickRoot jc pkg caRootsDir)
+	(build.pickRoot jc pkg caRootsDir)
 }

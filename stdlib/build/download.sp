@@ -5,8 +5,8 @@ ns = (#import "core:ns")
 /// capability port it may grant them. By convention the jobs port comes first,
 /// matching build.Ctx; the field order mirrors download.DownloadCtx.
 .DownloadCtx = (#Struct {
-    .jobs     = JobCtx
-    .internet = (#Port Unit Unit)
+	.jobs     = JobCtx
+	.internet = (#Port Unit Unit)
 })
 
 /// CheckedTask is the input to the download.checked operator: a callback Proc,
@@ -15,9 +15,9 @@ ns = (#import "core:ns")
 /// `(#Product DownloadCtx AnyValue)`; recover the opaque input with
 /// `#unwrapAnyValue`. The field order mirrors download.CheckedTask.
 .CheckedTask = (#Struct {
-    .fs    = (#Proc (#Product DownloadCtx AnyValue) FS)
-    .input = AnyValue
-    .hash  = B256
+	.fs    = (#Proc (#Product DownloadCtx AnyValue) FS)
+	.input = AnyValue
+	.hash  = B256
 })
 
 /// downloadChecked runs `task.fs` with a fresh internet capability in its
@@ -25,7 +25,7 @@ ns = (#import "core:ns")
 /// `task.hash`. On a checksum mismatch the job faults with a Failure naming
 /// the actual checksum, so the caller can update the pinned value.
 .downloadChecked = \(jc: JobCtx, task: CheckedTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.checked") (#anyValue task))))
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.checked") (#anyValue task))))
 }
 
 /// CompressionFormat names the compression applied to a downloaded payload.
@@ -40,17 +40,17 @@ ns = (#import "core:ns")
 /// the hash algorithm, and the compression the downloaded payload is in. The
 /// field order mirrors download.FileTask.
 .DownloadFileTask = (#Struct {
-    .urls        = (#List String)
-    .hash        = B256
-    .algo        = String
-    .compression = CompressionFormat
+	.urls        = (#List String)
+	.hash        = B256
+	.algo        = String
+	.compression = CompressionFormat
 })
 
 /// downloadFile fetches a file from one of `task.urls` (verified against
 /// `task.hash`) and returns it as an FS. The task is sent as an annotated
 /// Struct so the host can address its fields by name.
 .downloadFile = \(jc: JobCtx, task: DownloadFileTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.file") (#anyValue task))))
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.file") (#anyValue task))))
 }
 
 /// ArchiveFormat names the archive container download.tree expands. The names
@@ -66,15 +66,15 @@ ns = (#import "core:ns")
 /// archive payload (the outer archive for tar and zip, the data.tar member for
 /// deb). The field order mirrors download.TreeTask.
 .TreeTask = (#Struct {
-    .urls        = (#List String)
-    .hash        = B256
-    .algo        = String
-    .format      = ArchiveFormat
-    .compression = CompressionFormat
+	.urls        = (#List String)
+	.hash        = B256
+	.algo        = String
+	.format      = ArchiveFormat
+	.compression = CompressionFormat
 })
 
 /// downloadTree fetches an archive from one of the URLs (verified against
 /// the hash), expands it into a wantfs tree, and returns the resulting FS.
 .downloadTree = \(jc: JobCtx, task: TreeTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.tree") (#anyValue task))))
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.tree") (#anyValue task))))
 }

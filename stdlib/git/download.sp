@@ -6,8 +6,8 @@ b = (#import "build")
 /// trailing 12 bytes zero; a sha256 ID fills all 32. The field order mirrors
 /// download.GitCommitTreeTask.
 .DlCommitTreeTask = (#Struct {
-    .url    = String
-    .commit = B256
+	.url    = String
+	.commit = B256
 })
 
 /// dlCommitTree fetches `task.commit` from the repository at `task.url` (any
@@ -16,5 +16,5 @@ b = (#import "build")
 /// shallowly into a bare repository, so only the requested commit's objects
 /// are transferred.
 .dlCommitTree = \(jc: b.JobCtx, task: DlCommitTreeTask) b.FS {
-    (#unwrapAnyValue b.FS (b.await jc (b.spawn jc (b.limits jc) (b.SmallString "download.git_commit_tree") (#anyValue task))))
+	(#unwrapAnyValue b.FS (b.await jc (b.spawn jc (b.limits jc) (b.SmallString "download.git_commit_tree") (#anyValue task))))
 }

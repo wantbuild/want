@@ -7,8 +7,8 @@ sys = (#import "want:sys")
 /// terminal. The container's exit code is returned.
 
 \(ctx: sys.Ctx) AnyValue {
-    (#anyValue (zig.watch ctx
-        (sys.ctxPort ctx "stdin")
-        (sys.ctxPort ctx "stdout")
-        (sys.ctxPort ctx "stderr")))
+	(#anyValue (zig.watch ctx
+		(sys.ctxPort ctx "stdin")
+		(sys.ctxPort ctx "stdout")
+		(sys.ctxPort ctx "stderr")))
 }

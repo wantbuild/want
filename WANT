@@ -1,7 +1,7 @@
 paths = (#import "want:build/paths")
 
 .deps = [
-    {"want", \(_: Ctx) FS LATEST},
+	{"want", \(_: Ctx) FS LATEST},
 ]
 
 // The docs sink publishes to Cloudflare Pages, so build/doc.want may access
@@ -10,5 +10,5 @@ paths = (#import "want:build/paths")
 // and .CLOUDFLARE_API_TOKEN. Scoped to the one file so no other target's
 // publish requires it.
 .secrets = [
-    {(paths.unit "build/doc.want"), ["cloudflare"]},
+	{(paths.unit "build/doc.want"), ["cloudflare"]},
 ]

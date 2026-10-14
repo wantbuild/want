@@ -46,59 +46,59 @@ echo smoke ok >> $out
 .input = []
 
 .do = \(ctx: build.Ctx) build.FS {
-    jc = ctx.jobs
-    // The payload is the native build system format: a wantfs tree rooted at
-    // /, assembled from generated files.  33261 is 0o100755, 33188 is
-    // 0o100644, and 40960 is 0o120000 (a symlink whose contents are its
-    // target).
-    files = (build.place jc [
-        (build.ent "usr/bin/hello" (build.file jc helloScript 33261)),
-        (build.ent "usr/bin/hi" (build.file jc "hello" 40960)),
-        (build.ent "usr/share/doc/arch-smoke/README" (build.file jc "arch smoke fixture" 33188)),
-    ])
-    m     = (arch.meta {
-        .name      = "arch-smoke"
-        .version   = "1.0-1"
-        .arch      = "x86_64"
-        .desc      = "stdlib/linux/dist/arch smoke package"
-        .builddate = "1700000000"
-        .files     = files
-    })
-    m     = (arch.withLicense m ["MIT"])
-    m     = (arch.withPackager m "Want <want@example.com>")
-    m     = (arch.withDepends m ["glibc"])
-    m     = (arch.withBackup m ["usr/share/doc/arch-smoke/README"])
-    m     = (arch.withInstall m installScript)
-    // Build the package, then validate it with pacman in a second Arch
-    // container.  A failure in either container faults the target.
-    pkg = (arch.package jc m)
-    res = (linux.run jc {
-        .init    = (linux.initPath "/usr/bin/bash")
-        .args    = ["bash", "-c", smokeScript]
-        .env     = [
-            "PATH=/usr/bin:/bin",
-            "HOME=/tmp",
-            "TMPDIR=/tmp",
-            "LANG=C",
-            (#flatten (#list ["ARCH_SMOKE_FILE=", (arch.filename m)])),
-        ]
-        .wd      = "/"
-        .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot (arch.rootfs jc)) (linux.tmpfs 16777216))),
-            (linux.mount "/pkg" (linux.snapshot pkg)),
-            (linux.mount "/it" (linux.drive 1073741824)),
-            (linux.mount "/out" (linux.output)),
-            (linux.mount "/tmp" (linux.tmpfs 67108864)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.devnodes)),
-        ]
-        .network = []
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	jc = ctx.jobs
+	// The payload is the native build system format: a wantfs tree rooted at
+	// /, assembled from generated files.  33261 is 0o100755, 33188 is
+	// 0o100644, and 40960 is 0o120000 (a symlink whose contents are its
+	// target).
+	files = (build.place jc [
+		(build.ent "usr/bin/hello" (build.file jc helloScript 33261)),
+		(build.ent "usr/bin/hi" (build.file jc "hello" 40960)),
+		(build.ent "usr/share/doc/arch-smoke/README" (build.file jc "arch smoke fixture" 33188)),
+	])
+	m     = (arch.meta {
+		.name      = "arch-smoke"
+		.version   = "1.0-1"
+		.arch      = "x86_64"
+		.desc      = "stdlib/linux/dist/arch smoke package"
+		.builddate = "1700000000"
+		.files     = files
+	})
+	m     = (arch.withLicense m ["MIT"])
+	m     = (arch.withPackager m "Want <want@example.com>")
+	m     = (arch.withDepends m ["glibc"])
+	m     = (arch.withBackup m ["usr/share/doc/arch-smoke/README"])
+	m     = (arch.withInstall m installScript)
+	// Build the package, then validate it with pacman in a second Arch
+	// container.  A failure in either container faults the target.
+	pkg = (arch.package jc m)
+	res = (linux.run jc {
+		.init    = (linux.initPath "/usr/bin/bash")
+		.args    = ["bash", "-c", smokeScript]
+		.env     = [
+			"PATH=/usr/bin:/bin",
+			"HOME=/tmp",
+			"TMPDIR=/tmp",
+			"LANG=C",
+			(#flatten (#list ["ARCH_SMOKE_FILE=", (arch.filename m)])),
+		]
+		.wd      = "/"
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot (arch.rootfs jc)) (linux.tmpfs 16777216))),
+			(linux.mount "/pkg" (linux.snapshot pkg)),
+			(linux.mount "/it" (linux.drive 1073741824)),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/tmp" (linux.tmpfs 67108864)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.devnodes)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 
-    (arch.checkExit (res 0))
+	(arch.checkExit (res 0))
 
-    (build.fileAt jc ((res 1) 1) "report.txt")
+	(build.fileAt jc ((res 1) 1) "report.txt")
 }

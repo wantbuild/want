@@ -2,5 +2,5 @@
 // and a proc that produces the dependency's filesystem from a build context;
 // the "want" dep provides the compiled-in want standard library.
 .deps = [
-    {"want", \(_: Ctx) FS LATEST},
+	{"want", \(_: Ctx) FS LATEST},
 ]

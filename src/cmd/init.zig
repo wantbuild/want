@@ -6,13 +6,13 @@ const std = @import("std");
 /// DEFAULT_WANT is the module config `want init` writes. It declares the
 /// module's deps: the "want" dep registers the compiled-in want standard
 /// library under "want:", so planning files can import "want:build" and
-/// friends. The text is the formatter's canonical rendering.
+/// friends. The text is the formatter's canonical rendering: indentation is
+/// tabs, and a multiline literal cannot carry a tab byte, so this is written
+/// as an escaped string.
 pub const DEFAULT_WANT =
-    \\.deps = [
-    \\    {"want", \(_: Ctx) FS LATEST},
-    \\]
-    \\
-;
+    ".deps = [\n" ++
+    "\t{\"want\", \\(_: Ctx) FS LATEST},\n" ++
+    "]\n";
 
 /// DEFAULT_WANTIGNORE is the `.wantignore` `want init` writes when the
 /// directory has none: every dotfile (including .git and other VCS metadata)

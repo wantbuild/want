@@ -32,25 +32,25 @@ amd64Digest = \() B256 {@21ad5b3528312fb387a656e4446a2f7ecc5f2d39a973a6180ec8490
 /// script tags it `localhost/<name>:latest`, so a Dockerfile FROM must use that
 /// reference (or an unqualified `<name>` if it resolves locally).
 .NamedImage = (#Struct {
-    .name  = String
-    .image = Image
+	.name  = String
+	.image = Image
 })
 
 /// toolchain pulls the pinned podman image and materializes its rootfs. It is
 /// the container root podman runs in.
 .toolchain = \(jc: bld.JobCtx) bld.FS {
-    (docker.rootfs jc (docker.pull jc {
-        .url  = "https://quay.io/v2/"
-        .repo = "podman/stable"
-        .algo = "sha256"
-        .hash = (amd64Digest)
-    }))
+	(docker.rootfs jc (docker.pull jc {
+		.url  = "https://quay.io/v2/"
+		.repo = "podman/stable"
+		.algo = "sha256"
+		.hash = (amd64Digest)
+	}))
 }
 
 /// buildScript is the static build script; it reads $IMAGE, $BASE and
 /// $DOCKERFILE from the environment.
 buildScript = \() String {
-    `P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
+	`P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      r=$(tar -C $IMAGE -cf - . | $P load 2>&1 | sed -n 's/^Loaded image: //p' | tail -1); \
      $P tag $r localhost/$BASE:latest; \
      $P build --isolation=oci --network=host -t localhost/out:latest -f /context/$DOCKERFILE /context && $P save --format oci-dir -o /out localhost/out:latest; \
@@ -60,7 +60,7 @@ buildScript = \() String {
 /// runScript is the static run script; it reads $IMAGE, $BASE and $CMD from
 /// the environment.
 runScript = \() String {
-    `P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
+	`P='podman --storage-driver=vfs --storage-opt vfs.ignore_chown_errors=true --events-backend=file --cgroup-manager=cgroupfs'; \
      r=$(tar -C $IMAGE -cf - . | $P load 2>&1 | sed -n 's/^Loaded image: //p' | tail -1); \
      $P tag $r localhost/$BASE:latest; \
      $P run --rm --network=none --cgroups=disabled --tmpfs /dev/pts localhost/$BASE:latest $CMD`
@@ -70,90 +70,90 @@ runScript = \() String {
 /// /context, `dockerfile` is its path within the context, and `base` is the
 /// image the Dockerfile's FROM names.
 .BuildSpec = (#Struct {
-    .context    = bld.FS
-    .dockerfile = String
-    .base       = NamedImage
+	.context    = bld.FS
+	.dockerfile = String
+	.base       = NamedImage
 })
 
 /// buildImage runs `podman build` and returns the built image as an oci-dir.
 .buildImage = \(jc: bld.JobCtx, spec: BuildSpec) bld.FS {
-    tool = (toolchain jc)
-    res  = (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["/bin/sh", "-c", (buildScript)]
-        .env     = [
-            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-            "HOME=/root",
-            "IMAGE=/images/base",
-            (#flatten (#list ["BASE=", spec.base.name])),
-            (#flatten (#list ["DOCKERFILE=", spec.dockerfile])),
-        ]
-        .wd      = "/"
-        .network = []
-        .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.drive 2147483648))),
-            (linux.mount "/context" (linux.snapshot spec.context)),
-            (linux.mount "/images/base" (linux.snapshot spec.base.image)),
-            (linux.mount "/out" (linux.output)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/sys" (linux.sysfs)),
-            (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
-            (linux.mount "/dev" (linux.devnodes)),
-            (linux.mount "/dev/pts" (linux.devpts)),
-            (linux.mount "/dev/shm" (linux.tmpfs 268435456)),
-            (linux.mount "/run" (linux.emptyDir)),
-            (linux.mount "/tmp" (linux.drive 2147483648)),
-            (linux.mount "/var/tmp" (linux.drive 2147483648)),
-            (linux.mount "/var/lib/containers" (linux.drive 8589934592)),
-        ]
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	tool = (toolchain jc)
+	res  = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["/bin/sh", "-c", (buildScript)]
+		.env     = [
+			"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+			"HOME=/root",
+			"IMAGE=/images/base",
+			(#flatten (#list ["BASE=", spec.base.name])),
+			(#flatten (#list ["DOCKERFILE=", spec.dockerfile])),
+		]
+		.wd      = "/"
+		.network = []
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.drive 2147483648))),
+			(linux.mount "/context" (linux.snapshot spec.context)),
+			(linux.mount "/images/base" (linux.snapshot spec.base.image)),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/sys" (linux.sysfs)),
+			(linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
+			(linux.mount "/dev" (linux.devnodes)),
+			(linux.mount "/dev/pts" (linux.devpts)),
+			(linux.mount "/dev/shm" (linux.tmpfs 268435456)),
+			(linux.mount "/run" (linux.emptyDir)),
+			(linux.mount "/tmp" (linux.drive 2147483648)),
+			(linux.mount "/var/tmp" (linux.drive 2147483648)),
+			(linux.mount "/var/lib/containers" (linux.drive 8589934592)),
+		]
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 
-    ((res 1) 1)
+	((res 1) 1)
 }
 
 /// RunSpec is a container run: an image and the container command line. The
 /// container's output goes to the job log.
 .RunSpec = (#Struct {
-    .image = NamedImage
-    .cmd   = String
+	.image = NamedImage
+	.cmd   = String
 })
 
 /// run loads spec.image, runs it with spec.cmd, and returns the result with
 /// the container's exit code and the captured output root.
 .run = \(jc: bld.JobCtx, spec: RunSpec) linux.CSpawnResult {
-    tool = (toolchain jc)
+	tool = (toolchain jc)
 
-    (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["/bin/sh", "-c", (runScript)]
-        .env     = [
-            "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
-            "HOME=/root",
-            "IMAGE=/images/base",
-            (#flatten (#list ["BASE=", spec.image.name])),
-            (#flatten (#list ["CMD=", spec.cmd])),
-        ]
-        .wd      = "/"
-        .network = []
-        .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.drive 2147483648))),
-            (linux.mount "/images/base" (linux.snapshot spec.image.image)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/sys" (linux.sysfs)),
-            (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
-            (linux.mount "/dev" (linux.devnodes)),
-            (linux.mount "/dev/pts" (linux.devpts)),
-            (linux.mount "/dev/shm" (linux.tmpfs 268435456)),
-            (linux.mount "/run" (linux.emptyDir)),
-            (linux.mount "/tmp" (linux.drive 2147483648)),
-            (linux.mount "/var/tmp" (linux.drive 2147483648)),
-            (linux.mount "/var/lib/containers" (linux.drive 8589934592)),
-        ]
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	(linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["/bin/sh", "-c", (runScript)]
+		.env     = [
+			"PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+			"HOME=/root",
+			"IMAGE=/images/base",
+			(#flatten (#list ["BASE=", spec.image.name])),
+			(#flatten (#list ["CMD=", spec.cmd])),
+		]
+		.wd      = "/"
+		.network = []
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot tool) (linux.drive 2147483648))),
+			(linux.mount "/images/base" (linux.snapshot spec.image.image)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/sys" (linux.sysfs)),
+			(linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
+			(linux.mount "/dev" (linux.devnodes)),
+			(linux.mount "/dev/pts" (linux.devpts)),
+			(linux.mount "/dev/shm" (linux.tmpfs 268435456)),
+			(linux.mount "/run" (linux.emptyDir)),
+			(linux.mount "/tmp" (linux.drive 2147483648)),
+			(linux.mount "/var/tmp" (linux.drive 2147483648)),
+			(linux.mount "/var/lib/containers" (linux.drive 8589934592)),
+		]
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 }

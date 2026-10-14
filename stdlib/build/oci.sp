@@ -10,16 +10,16 @@
 /// registry base URL including its /v2/ API path; `repo` is the repository
 /// path. The field order mirrors download.OCIImageTask.
 .OCIImageTask = (#Struct {
-    .url  = String
-    .repo = String
-    .algo = String
-    .hash = B256
+	.url  = String
+	.repo = String
+	.algo = String
+	.hash = B256
 })
 
 /// downloadOciImage pulls the OCI image described by the task and returns it
 /// as a read-only OCI layout FS.
 .downloadOciImage = \(jc: JobCtx, task: OCIImageTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.oci_image") (#anyValue task))))
+	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.oci_image") (#anyValue task))))
 }
 
 /// PushOCIImageTask is the input to the io.push_oci_image operator: the
@@ -30,18 +30,18 @@
 /// downloadOciImage and docker.pull produce. The field order mirrors the
 /// host's push_oci_image.PushOCIImageTask, which unwraps it.
 .PushOCIImageTask = (#Struct {
-    .url     = String
-    .repo    = String
-    .tags    = (#List String)
-    .image   = FS
-    .secrets = (#Port Unit Unit)
+	.url     = String
+	.repo    = String
+	.tags    = (#List String)
+	.image   = FS
+	.secrets = (#Port Unit Unit)
 })
 
 /// PushedOCIImage is the push op's result: the digest of the pushed image
 /// (the layout's index.json) and the tags it was attached to.
 .PushedOCIImage = (#Struct {
-    .digest = String
-    .tags   = (#List String)
+	.digest = String
+	.tags   = (#List String)
 })
 
 /// pushOciImage pushes the OCI image layout `task.image` to the repository
@@ -52,7 +52,7 @@
 /// --secrets map carrying usernameKey and passwordKey; they never appear in a
 /// task.
 .pushOciImage = \(jc: JobCtx, task: PushOCIImageTask) PushedOCIImage {
-    (#unwrapAnyValue PushedOCIImage (await jc (spawn jc (limits jc) (SmallString "io.push_oci_image") (#anyValue task))))
+	(#unwrapAnyValue PushedOCIImage (await jc (spawn jc (limits jc) (SmallString "io.push_oci_image") (#anyValue task))))
 }
 
 /// usernameKey is the secrets-map key holding the registry username. A

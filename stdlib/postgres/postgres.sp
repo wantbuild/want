@@ -25,21 +25,21 @@ digest = \() B256 {@a85daf0dbd5e79586e850e3fe4b21b796799828ad015ce2166aeb98cc24d
 /// image pulls the pinned PostgreSQL image through the download executor,
 /// returning it as a read-only OCI layout FS.
 .image = \(jc: build.JobCtx) build.FS {
-    (docker.pull jc {
-        .url  = "https://ghcr.io/v2/"
-        .repo = "rblaine95/postgres"
-        .algo = "sha256"
-        .hash = (digest)
-    })
+	(docker.pull jc {
+		.url  = "https://ghcr.io/v2/"
+		.repo = "rblaine95/postgres"
+		.algo = "sha256"
+		.hash = (digest)
+	})
 }
 
 /// rootfs materializes the image's root filesystem as a wantfs tree by
 /// unpacking the OCI layout inside a throwaway container.
 .rootfs = \(jc: build.JobCtx) build.FS {
-    (docker.rootfs jc (image jc))
+	(docker.rootfs jc (image jc))
 }
 
 /// fileAt pulls a single file out of the image's rootfs.
 .fileAt = \(jc: build.JobCtx, path: String) build.FS {
-    (build.fileAt jc (rootfs jc) path)
+	(build.fileAt jc (rootfs jc) path)
 }

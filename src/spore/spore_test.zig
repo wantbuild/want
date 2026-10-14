@@ -55,7 +55,10 @@ test "JSONSource resolves stdlib packages" {
     // bits carries its source plus its _test.sp.
     try std.testing.expectEqual(@as(usize, 2), bits.len);
     try std.testing.expectEqualStrings("bits.sp", bits[0].name);
-    try std.testing.expectEqualStrings(
+    // The canonical source indents with tabs, which a multiline literal
+    // cannot carry (Zig rejects the byte), so the expected source is written
+    // with space indentation and each level rewritten to a tab.
+    const expected_spaced =
         \\.B8   = (#Array #Bit 8)
         \\.B16  = (#Array #Bit 16)
         \\.B32  = (#Array #Bit 32)
@@ -97,9 +100,9 @@ test "JSONSource resolves stdlib packages" {
         \\    (#zip a b OR)
         \\}
         \\
-    ,
-        bits[0].contents,
-    );
+    ;
+    const expected = try std.mem.replaceOwned(u8, allocator, expected_spaced, "\n    ", "\n\t");
+    try std.testing.expectEqualStrings(expected, bits[0].contents);
     try std.testing.expectEqualStrings("bits_test.sp", bits[1].name);
 }
 

@@ -12,8 +12,8 @@ b = (#import "build")
 /// uses, plus the build's job port. It performs no API call; build it once
 /// with `new`.
 .Ctx = (#Struct {
-    .jobs    = b.JobCtx
-    .secrets = (#Port Unit Unit)
+	.jobs    = b.JobCtx
+	.secrets = (#Port Unit Unit)
 })
 
 /// new binds the file's granted secrets port and job port into a Ctx.
@@ -21,7 +21,7 @@ b = (#import "build")
 /// --secrets map carrying the credentials. A --secret port holds raw bytes
 /// with nowhere to carry an account id, so Pages operations reject it.
 .new = \(jc: b.JobCtx, secrets: (#Port Unit Unit)) Ctx {
-    {.jobs = jc .secrets = secrets}
+	{.jobs = jc .secrets = secrets}
 }
 
 /// apiBase is the public Cloudflare API v4 base URL, including the client/v4

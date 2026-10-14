@@ -28,13 +28,13 @@ url = "https://github.com/rust-lang/mdBook/releases/download/v0.4.43/mdbook-v0.4
 /// tool downloads and expands the pinned mdbook distribution. The result is a
 /// tree whose root entry `mdbook` is the static musl binary.
 .tool = \(jc: b.JobCtx) b.FS {
-    (b.downloadTree jc {
-        .urls        = [url]
-        .hash        = hash
-        .algo        = "sha256"
-        .format      = b.ArchiveFormat.tar
-        .compression = b.CompressionFormat.gzip
-    })
+	(b.downloadTree jc {
+		.urls        = [url]
+		.hash        = hash
+		.algo        = "sha256"
+		.format      = b.ArchiveFormat.tar
+		.compression = b.CompressionFormat.gzip
+	})
 }
 
 /// script assembles the book and renders it. IFS= (empty) disables field
@@ -55,15 +55,15 @@ printf '%s' $BOOK_SUMMARY > /tmp/book/src/SUMMARY.md
 /// mdbookFailed faults with `av`. It is only reached through an APPLY on a
 /// taken #match arm, so an unselected arm cannot panic.
 mdbookFailed = \(av: AnyValue) Unit {
-    (#panic av)
+	(#panic av)
 }
 
 /// checkExit faults unless `code` is zero.
 checkExit = \(code: B8) Unit {
-    (#match (#eq code (B8 0)) {
-        0 => (#apply mdbookFailed (#anyValue (String "mdbook: exited with a non-zero status"))),
-        1 => {},
-    })
+	(#match (#eq code (B8 0)) {
+		0 => (#apply mdbookFailed (#anyValue (String "mdbook: exited with a non-zero status"))),
+		1 => {},
+	})
 }
 
 /// build renders the markdown in `src` into a static site and returns it.
@@ -72,31 +72,31 @@ checkExit = \(code: B8) Unit {
 /// constant snapshots; `src` is the only per-build snapshot. The build faults
 /// if mdbook exits non-zero or does not produce index.html.
 .build = \(jc: b.JobCtx, src: b.FS, book_toml: String, summary: String) b.FS {
-    rootfs = (alpine.rootfs jc)
-    toolfs = (tool jc)
-    res    = (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["sh", "-c", script]
-        .env     = ["PATH=/bin:/usr/bin", "HOME=/tmp", (#concat "BOOK_TOML=" book_toml), (#concat "BOOK_SUMMARY=" summary)]
-        .wd      = "/"
-        .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot rootfs) (linux.tmpfs 10000000))),
-            (linux.mount "/opt/mdbook" (linux.snapshot toolfs)),
-            (linux.mount "/src" (linux.snapshot src)),
-            (linux.mount "/output" (linux.output)),
-            (linux.mount "/tmp" (linux.tmpfs 4294967295)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = []
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
-    site   = ((res 1) 1)
-    _ = (checkExit (res 0))
-    _ = (b.fileAt jc site "index.html")
+	rootfs = (alpine.rootfs jc)
+	toolfs = (tool jc)
+	res    = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["sh", "-c", script]
+		.env     = ["PATH=/bin:/usr/bin", "HOME=/tmp", (#concat "BOOK_TOML=" book_toml), (#concat "BOOK_SUMMARY=" summary)]
+		.wd      = "/"
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/opt/mdbook" (linux.snapshot toolfs)),
+			(linux.mount "/src" (linux.snapshot src)),
+			(linux.mount "/output" (linux.output)),
+			(linux.mount "/tmp" (linux.tmpfs 4294967295)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
+	site   = ((res 1) 1)
+	_ = (checkExit (res 0))
+	_ = (b.fileAt jc site "index.html")
 
-    site
+	site
 }

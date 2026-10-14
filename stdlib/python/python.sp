@@ -15,13 +15,13 @@ debian = (#import "linux/dist/debian")
 /// of its own here (UV_PYTHON_DOWNLOADS=never), so a build either uses
 /// ctx.python or fails.
 .Ctx = (#Struct {
-    .jc       = b.JobCtx
-    .limits   = b.Limits
-    .platform = Platform
-    .uv       = UvVersion
-    .python   = PythonVersion
-    .venv     = b.FS
-    .env      = (#List String)
+	.jc       = b.JobCtx
+	.limits   = b.Limits
+	.platform = Platform
+	.uv       = UvVersion
+	.python   = PythonVersion
+	.venv     = b.FS
+	.env      = (#List String)
 })
 
 /// new creates a new Ctx. `platform` selects both toolchain distributions (see
@@ -31,15 +31,15 @@ debian = (#import "linux/dist/debian")
 /// a fetched environment with withVenv. `env` starts empty; fill it with
 /// withEnv.
 .new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, uv: UvVersion, python: PythonVersion) Ctx {
-    (Ctx {
-        .jc       = jc
-        .limits   = limits
-        .platform = platform
-        .uv       = uv
-        .python   = python
-        .venv     = (b.emptyDir jc)
-        .env      = []
-    })
+	(Ctx {
+		.jc       = jc
+		.limits   = limits
+		.platform = platform
+		.uv       = uv
+		.python   = python
+		.venv     = (b.emptyDir jc)
+		.env      = []
+	})
 }
 
 /// withVenv returns the context with its project environment rebound to
@@ -50,15 +50,15 @@ debian = (#import "linux/dist/debian")
 /// on /python and /venv; they do, because this module always mounts them
 /// there.
 .withVenv = \(ctx: Ctx, venv: b.FS) Ctx {
-    (Ctx {
-        .jc       = ctx.jc
-        .limits   = ctx.limits
-        .platform = ctx.platform
-        .uv       = ctx.uv
-        .python   = ctx.python
-        .venv     = venv
-        .env      = ctx.env
-    })
+	(Ctx {
+		.jc       = ctx.jc
+		.limits   = ctx.limits
+		.platform = ctx.platform
+		.uv       = ctx.uv
+		.python   = ctx.python
+		.venv     = venv
+		.env      = ctx.env
+	})
 }
 
 /// withEnv returns the context with its command-wide environment rebound to
@@ -67,15 +67,15 @@ debian = (#import "linux/dist/debian")
 /// value: pass e.g. ["UV_NO_DEV=1"] to make pkg skip dev dependencies, or
 /// ["UV_COMPILE_BYTECODE=1"] to compile bytecode while fetching.
 .withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
-    (Ctx {
-        .jc       = ctx.jc
-        .limits   = ctx.limits
-        .platform = ctx.platform
-        .uv       = ctx.uv
-        .python   = ctx.python
-        .venv     = ctx.venv
-        .env      = env
-    })
+	(Ctx {
+		.jc       = ctx.jc
+		.limits   = ctx.limits
+		.platform = ctx.platform
+		.uv       = ctx.uv
+		.python   = ctx.python
+		.venv     = ctx.venv
+		.env      = env
+	})
 }
 
 /// Pin is the download.checked input behind pkg: the project tree (the
@@ -86,11 +86,11 @@ debian = (#import "linux/dist/debian")
 /// callback must be a plain Proc with no captures, so these ride in the pin and
 /// fetchVenv rebuilds its Ctx from the callback's job port.
 .Pin = (#Struct {
-    .src      = b.FS
-    .env      = (#List String)
-    .platform = Platform
-    .uv       = UvVersion
-    .python   = PythonVersion
+	.src      = b.FS
+	.env      = (#List String)
+	.platform = Platform
+	.uv       = UvVersion
+	.python   = PythonVersion
 })
 
 /// fetchScript runs the dependency sync. A Debian userland supplies `sh` and
@@ -111,15 +111,15 @@ fetchScript = (String "echo 'nameserver 1.1.1.1' > /etc/resolv.conf; exec /uv/uv
 /// per-run drive (see fetchVenv), and UV_LINK_MODE=copy avoids hardlinks
 /// across mounts. HOME/TMPDIR live on scratch.
 fetchEnv = ((#List String) [
-    "PATH=/venv/bin:/python/bin:/uv:/usr/bin:/bin",
-    "UV_PROJECT_ENVIRONMENT=/venv",
-    "UV_PYTHON=/python/bin/python3",
-    "UV_PYTHON_DOWNLOADS=never",
-    "UV_CACHE_DIR=/cache/uv",
-    "UV_LINK_MODE=copy",
-    "UV_NO_PROGRESS=1",
-    "HOME=/tmp",
-    "TMPDIR=/tmp",
+	"PATH=/venv/bin:/python/bin:/uv:/usr/bin:/bin",
+	"UV_PROJECT_ENVIRONMENT=/venv",
+	"UV_PYTHON=/python/bin/python3",
+	"UV_PYTHON_DOWNLOADS=never",
+	"UV_CACHE_DIR=/cache/uv",
+	"UV_LINK_MODE=copy",
+	"UV_NO_PROGRESS=1",
+	"HOME=/tmp",
+	"TMPDIR=/tmp",
 ])
 
 /// fetchVenv is the download.checked callback behind pkg: it takes the
@@ -136,42 +136,42 @@ fetchEnv = ((#List String) [
 /// tree it would otherwise reproduce. It is a capture-free Proc so the download
 /// executor can apply it directly.
 fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
-    p      = (#unwrapAnyValue Pin pin)
-    jc     = dc.jobs
-    ctx    = (new jc (b.limits jc) p.platform p.uv p.python)
-    deb    = (debian.rootfs jc)
-    roots  = (debian.caRoots jc)
-    uvTool = (uvDist ctx)
-    pyTool = (pythonDist ctx)
-    res    = (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["/bin/sh", "-c", fetchScript]
-        .env     = (#concat p.env fetchEnv)
-        .wd      = "/src"
-        .mounts  = [
-            // The root is writable: the snapshot is the read-only lower and a
-            // small tmpfs upper takes the container's rootfs writes.
-            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-            (linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
-            (linux.mount "/uv" (linux.snapshot uvTool)),
-            (linux.mount "/python" (linux.snapshot pyTool)),
-            (linux.mount "/src" (linux.snapshot p.src)),
-            (linux.mount "/venv" (linux.output)),
-            (linux.mount "/cache" (linux.drive 8589934592)),
-            (linux.mount "/tmp" (linux.drive 8589934592)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = [
-            (linux.net "eth0" (linux.internet dc.internet)),
-        ]
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	p      = (#unwrapAnyValue Pin pin)
+	jc     = dc.jobs
+	ctx    = (new jc (b.limits jc) p.platform p.uv p.python)
+	deb    = (debian.rootfs jc)
+	roots  = (debian.caRoots jc)
+	uvTool = (uvDist ctx)
+	pyTool = (pythonDist ctx)
+	res    = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["/bin/sh", "-c", fetchScript]
+		.env     = (#concat p.env fetchEnv)
+		.wd      = "/src"
+		.mounts  = [
+			// The root is writable: the snapshot is the read-only lower and a
+			// small tmpfs upper takes the container's rootfs writes.
+			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
+			(linux.mount "/etc/ssl/certs" (linux.snapshot roots)),
+			(linux.mount "/uv" (linux.snapshot uvTool)),
+			(linux.mount "/python" (linux.snapshot pyTool)),
+			(linux.mount "/src" (linux.snapshot p.src)),
+			(linux.mount "/venv" (linux.output)),
+			(linux.mount "/cache" (linux.drive 8589934592)),
+			(linux.mount "/tmp" (linux.drive 8589934592)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = [
+			(linux.net "eth0" (linux.internet dc.internet)),
+		]
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 
-    ((res 1) 1)
+	((res 1) 1)
 }
 
 /// pkg fetches the project environment for the project tree `src`: it runs
@@ -190,19 +190,19 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// for a virtual project (a plain application or script tree) only the
 /// dependencies are installed.
 .pkg = \(ctx: Ctx, src: b.FS, hash: B256) b.FS {
-    pin = (Pin {
-        .src      = src
-        .env      = ctx.env
-        .platform = ctx.platform
-        .uv       = ctx.uv
-        .python   = ctx.python
-    })
+	pin = (Pin {
+		.src      = src
+		.env      = ctx.env
+		.platform = ctx.platform
+		.uv       = ctx.uv
+		.python   = ctx.python
+	})
 
-    (b.downloadChecked ctx.jc {
-        .fs    = fetchVenv
-        .input = (#anyValue pin)
-        .hash  = hash
-    })
+	(b.downloadChecked ctx.jc {
+		.fs    = fetchVenv
+		.input = (#anyValue pin)
+		.hash  = hash
+	})
 }
 
 /// cmdEnv is the fixed environment every command container starts with.
@@ -216,15 +216,15 @@ fetchVenv = \(dc: b.DownloadCtx, pin: AnyValue) b.FS {
 /// UV_CACHE_DIR lives on a named cache volume (see spawn). HOME/TMPDIR live on
 /// scratch.
 cmdEnv = ((#List String) [
-    "PATH=/venv/bin:/python/bin:/uv:/usr/bin:/bin",
-    "VIRTUAL_ENV=/venv",
-    "UV_PROJECT_ENVIRONMENT=/venv",
-    "UV_PYTHON_DOWNLOADS=never",
-    "UV_CACHE_DIR=/cache/uv",
-    "UV_LINK_MODE=copy",
-    "UV_NO_PROGRESS=1",
-    "HOME=/tmp",
-    "TMPDIR=/tmp",
+	"PATH=/venv/bin:/python/bin:/uv:/usr/bin:/bin",
+	"VIRTUAL_ENV=/venv",
+	"UV_PROJECT_ENVIRONMENT=/venv",
+	"UV_PYTHON_DOWNLOADS=never",
+	"UV_CACHE_DIR=/cache/uv",
+	"UV_LINK_MODE=copy",
+	"UV_NO_PROGRESS=1",
+	"HOME=/tmp",
+	"TMPDIR=/tmp",
 ])
 
 /// spawn is the shared container builder behind cmd, python, uv, and sh: a
@@ -243,48 +243,48 @@ cmdEnv = ((#List String) [
 /// for a variable wins, so callers can override the fixed values. stdout/stderr
 /// stream to the job log.
 spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CSpawnResult {
-    deb    = (debian.rootfs ctx.jc)
-    uvTool = (uvDist ctx)
-    pyTool = (pythonDist ctx)
+	deb    = (debian.rootfs ctx.jc)
+	uvTool = (uvDist ctx)
+	pyTool = (pythonDist ctx)
 
-    (linux.run ctx.jc {
-        .init    = (linux.initPath init_path)
-        .args    = args
-        .env     = (#concat ctx.env cmdEnv)
-        .wd      = "/src"
-        .mounts  = [
-            // The root is writable: the snapshot is the read-only lower and a
-            // small tmpfs upper takes the container's rootfs writes.
-            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-            (linux.mount "/uv" (linux.snapshot uvTool)),
-            (linux.mount "/python" (linux.snapshot pyTool)),
-            // The source is writable via a drive upper, so bytecode caches and
-            // test scratch are discarded instead of modifying the snapshot.
-            (linux.mount "/src" (linux.overlay (linux.snapshot cwd) (linux.drive 1073741824))),
-            // The environment is writable the same way: tools that take the
-            // venv's lock or write bytecode caches see a writable upper, and
-            // nothing outlives the command.
-            (linux.mount "/venv" (linux.overlay (linux.snapshot ctx.venv) (linux.drive 1073741824))),
-            (linux.mount "/out" (linux.output)),
-            // The uv cache is a named cache volume shared across runs. It is
-            // content-addressed, so reuse only skips work.
-            (linux.mount "/cache/uv" (linux.cache "python-uv")),
-            (linux.mount "/tmp" (linux.drive 8589934592)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/sys" (linux.sysfs)),
-            (linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
-            (linux.mount "/dev" (linux.devnodes)),
-            (linux.mount "/dev/pts" (linux.devpts)),
-            (linux.mount "/dev/shm" (linux.tmpfs 268435456)),
-            (linux.mount "/run" (linux.emptyDir)),
-        ]
-        .network = [
-            (linux.net "lo" (linux.loopback)),
-        ]
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	(linux.run ctx.jc {
+		.init    = (linux.initPath init_path)
+		.args    = args
+		.env     = (#concat ctx.env cmdEnv)
+		.wd      = "/src"
+		.mounts  = [
+			// The root is writable: the snapshot is the read-only lower and a
+			// small tmpfs upper takes the container's rootfs writes.
+			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
+			(linux.mount "/uv" (linux.snapshot uvTool)),
+			(linux.mount "/python" (linux.snapshot pyTool)),
+			// The source is writable via a drive upper, so bytecode caches and
+			// test scratch are discarded instead of modifying the snapshot.
+			(linux.mount "/src" (linux.overlay (linux.snapshot cwd) (linux.drive 1073741824))),
+			// The environment is writable the same way: tools that take the
+			// venv's lock or write bytecode caches see a writable upper, and
+			// nothing outlives the command.
+			(linux.mount "/venv" (linux.overlay (linux.snapshot ctx.venv) (linux.drive 1073741824))),
+			(linux.mount "/out" (linux.output)),
+			// The uv cache is a named cache volume shared across runs. It is
+			// content-addressed, so reuse only skips work.
+			(linux.mount "/cache/uv" (linux.cache "python-uv")),
+			(linux.mount "/tmp" (linux.drive 8589934592)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/sys" (linux.sysfs)),
+			(linux.mount "/sys/fs/cgroup" (linux.cgroup2fs)),
+			(linux.mount "/dev" (linux.devnodes)),
+			(linux.mount "/dev/pts" (linux.devpts)),
+			(linux.mount "/dev/shm" (linux.tmpfs 268435456)),
+			(linux.mount "/run" (linux.emptyDir)),
+		]
+		.network = [
+			(linux.net "lo" (linux.loopback)),
+		]
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 }
 
 /// cmd runs an arbitrary command over the source tree `cwd` in the spawn
@@ -299,7 +299,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 /// network; uv commands that would resolve or install must therefore take
 /// their no-network flags, for example `uv run --no-sync`.
 .cmd = \(ctx: Ctx, cwd: b.FS, argv: (#List String)) linux.CSpawnResult {
-    (spawn ctx cwd "/usr/bin/env" (#concat ((#List String) ["env"]) argv))
+	(spawn ctx cwd "/usr/bin/env" (#concat ((#List String) ["env"]) argv))
 }
 
 /// python runs the pinned CPython interpreter over `cwd` with `args`: it is
@@ -309,7 +309,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 /// ["-m", "pytest", ...] or ["-m", "unittest", ...] for test frameworks
 /// installed in the environment, or ["-c", script] for one-liners.
 .python = \(ctx: Ctx, cwd: b.FS, args: (#List String)) linux.CSpawnResult {
-    (cmd ctx cwd (#concat ((#List String) ["python3"]) args))
+	(cmd ctx cwd (#concat ((#List String) ["python3"]) args))
 }
 
 /// uv runs the pinned uv binary over `cwd` with `args`: it is cmd with "uv"
@@ -318,7 +318,7 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 /// without re-syncing, and `uv pip install` only works for wheels the
 /// environment already has.
 .uv = \(ctx: Ctx, cwd: b.FS, args: (#List String)) linux.CSpawnResult {
-    (cmd ctx cwd (#concat ((#List String) ["uv"]) args))
+	(cmd ctx cwd (#concat ((#List String) ["uv"]) args))
 }
 
 /// sh runs the shell `script` over the source tree `cwd` through spawn (the
@@ -328,21 +328,21 @@ spawn = \(ctx: Ctx, cwd: b.FS, init_path: String, args: (#List String)) linux.CS
 /// string; callers that need to pass data rather than code should use cmd,
 /// python, or uv.
 .sh = \(ctx: Ctx, cwd: b.FS, script: String) linux.CSpawnResult {
-    (spawn ctx cwd "/bin/sh" ((#List String) ["sh", "-c", script]))
+	(spawn ctx cwd "/bin/sh" ((#List String) ["sh", "-c", script]))
 }
 
 /// pythonFailed faults with `av`. It is only reached through an APPLY on a
 /// taken #match arm, so an unselected arm cannot panic.
 pythonFailed = \(av: AnyValue) Unit {
-    (#panic av)
+	(#panic av)
 }
 
 /// checkExit faults unless `code` is zero. It turns a non-zero python or uv
 /// exit (for example a failing test) into a failed task instead of a silently
 /// accepted partial output tree.
 .checkExit = \(code: B8) Unit {
-    (#match (#eq code (B8 0)) {
-        0 => (#apply pythonFailed (#anyValue (String "python: command exited with a non-zero status"))),
-        1 => {},
-    })
+	(#match (#eq code (B8 0)) {
+		0 => (#apply pythonFailed (#anyValue (String "python: command exited with a non-zero status"))),
+		1 => {},
+	})
 }

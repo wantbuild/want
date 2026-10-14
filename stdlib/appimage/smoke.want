@@ -26,49 +26,49 @@ grep -qx appimage-smoke-ok /tmp/report.txt
 .input = []
 
 .do = \(ctx: build.Ctx) build.FS {
-    jc    = ctx.jobs
-    img   = (appimage.make jc {
-        .file   = "smoke.AppImage"
-        .arch   = appimage.x86_64
-        .appdir = {
-            .binary   = (build.file jc apprunScript 33261)
-            .name     = "smoke"
-            .desktop  = (appimage.desktopEntry {
-                .name       = "Smoke"
-                .exec       = "smoke"
-                .icon       = "smoke"
-                .categories = "Utility;"
-                .comment    = "smoke test"
-            })
-            .icon     = (build.file jc (String "not-a-real-png") 33188)
-            .iconName = "smoke.png"
-        }
-    })
-    deb   = (debian.rootfs jc)
-    tools = (build.place jc ((#List build.PlaceEnt) [(build.ent "smoke.AppImage" img)]))
-    res   = (linux.run jc {
-        .init = (linux.initPath "/bin/sh")
-        .args = ["/bin/sh", "-c", runScript]
-        .env  = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
-        .wd   = "/"
-        // The Debian rootfs is mounted read-only, so an overlay with a tmpfs
-        // upper carries the /tools mount point (which the image does not
-        // have); writable scratch goes to the /tmp drive. appimage.make's
-        // extraction container composes the same root.
-        .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-            (linux.mount "/tools" (linux.snapshot tools)),
-            (linux.mount "/tmp" (linux.drive 268435456)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = []
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
-    _ = (appimage.checkExit (res 0))
+	jc    = ctx.jobs
+	img   = (appimage.make jc {
+		.file   = "smoke.AppImage"
+		.arch   = appimage.x86_64
+		.appdir = {
+			.binary   = (build.file jc apprunScript 33261)
+			.name     = "smoke"
+			.desktop  = (appimage.desktopEntry {
+				.name       = "Smoke"
+				.exec       = "smoke"
+				.icon       = "smoke"
+				.categories = "Utility;"
+				.comment    = "smoke test"
+			})
+			.icon     = (build.file jc (String "not-a-real-png") 33188)
+			.iconName = "smoke.png"
+		}
+	})
+	deb   = (debian.rootfs jc)
+	tools = (build.place jc ((#List build.PlaceEnt) [(build.ent "smoke.AppImage" img)]))
+	res   = (linux.run jc {
+		.init = (linux.initPath "/bin/sh")
+		.args = ["/bin/sh", "-c", runScript]
+		.env  = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
+		.wd   = "/"
+		// The Debian rootfs is mounted read-only, so an overlay with a tmpfs
+		// upper carries the /tools mount point (which the image does not
+		// have); writable scratch goes to the /tmp drive. appimage.make's
+		// extraction container composes the same root.
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
+			(linux.mount "/tools" (linux.snapshot tools)),
+			(linux.mount "/tmp" (linux.drive 268435456)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
+	_ = (appimage.checkExit (res 0))
 
-    img
+	img
 }

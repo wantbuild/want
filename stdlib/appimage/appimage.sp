@@ -42,38 +42,38 @@ cd /out
 /// later package call reuses it. The executable bit survives the extraction
 /// and the output capture, so the file is directly executable when mounted.
 .mksquashfs = \(jc: b.JobCtx) b.FS {
-    deb  = (debian.rootfs jc)
-    tool = (b.downloadFile jc {
-        .urls        = ((#List String) [appimagetoolURL])
-        .hash        = appimagetoolHash
-        .algo        = "sha256"
-        .compression = b.CompressionFormat.none
-    })
-    src  = (b.place jc ((#List b.PlaceEnt) [
-        (b.ent "appimagetool.AppImage" tool),
-    ]))
-    res  = (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["/bin/sh", "-c", extractionScript]
-        .env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
-        .wd      = "/"
-        .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-            (linux.mount "/src" (linux.snapshot src)),
-            (linux.mount "/out" (linux.output)),
-            (linux.mount "/tmp" (linux.drive 268435456)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = []
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
-    _ = (checkExit (res 0))
+	deb  = (debian.rootfs jc)
+	tool = (b.downloadFile jc {
+		.urls        = ((#List String) [appimagetoolURL])
+		.hash        = appimagetoolHash
+		.algo        = "sha256"
+		.compression = b.CompressionFormat.none
+	})
+	src  = (b.place jc ((#List b.PlaceEnt) [
+		(b.ent "appimagetool.AppImage" tool),
+	]))
+	res  = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["/bin/sh", "-c", extractionScript]
+		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
+		.wd      = "/"
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
+			(linux.mount "/src" (linux.snapshot src)),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/tmp" (linux.drive 268435456)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
+	_ = (checkExit (res 0))
 
-    (b.fileAt jc ((res 1) 1) "squashfs-root/usr/bin/mksquashfs")
+	(b.fileAt jc ((res 1) 1) "squashfs-root/usr/bin/mksquashfs")
 }
 
 /// PackageSpec is a complete AppDir to turn into an AppImage. `file` is the
@@ -84,9 +84,9 @@ cd /out
 /// whatever payload, .desktop entry, and icons the application needs;
 /// appDir builds the conventional layout, and make wraps both steps.
 .PackageSpec = (#Struct {
-    .appdir = b.FS
-    .file   = String
-    .arch   = Arch
+	.appdir = b.FS
+	.file   = String
+	.arch   = Arch
 })
 
 /// packageScript runs inside the packaging container; it reads $FILE from the
@@ -110,36 +110,36 @@ chmod 755 /out/$FILE
 /// placed into a /tools tree (a flat file cannot be mounted at a path
 /// directly). The task faults if AppRun is missing or the container fails.
 .package = \(jc: b.JobCtx, spec: PackageSpec) b.FS {
-    deb   = (debian.rootfs jc)
-    rt    = (runtime jc spec.arch)
-    mks   = (mksquashfs jc)
-    tools = (b.place jc ((#List b.PlaceEnt) [
-        (b.ent "runtime" rt),
-        (b.ent "mksquashfs" mks),
-    ]))
-    res   = (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["/bin/sh", "-c", packageScript]
-        .env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", (#concat "FILE=" spec.file)]
-        .wd      = "/"
-        .mounts  = [
-            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
-            (linux.mount "/appdir" (linux.snapshot spec.appdir)),
-            (linux.mount "/tools" (linux.snapshot tools)),
-            (linux.mount "/out" (linux.output)),
-            (linux.mount "/tmp" (linux.tmpfs 268435456)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = []
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
-    _ = (checkExit (res 0))
+	deb   = (debian.rootfs jc)
+	rt    = (runtime jc spec.arch)
+	mks   = (mksquashfs jc)
+	tools = (b.place jc ((#List b.PlaceEnt) [
+		(b.ent "runtime" rt),
+		(b.ent "mksquashfs" mks),
+	]))
+	res   = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["/bin/sh", "-c", packageScript]
+		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", (#concat "FILE=" spec.file)]
+		.wd      = "/"
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
+			(linux.mount "/appdir" (linux.snapshot spec.appdir)),
+			(linux.mount "/tools" (linux.snapshot tools)),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/tmp" (linux.tmpfs 268435456)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
+	_ = (checkExit (res 0))
 
-    (b.fileAt jc ((res 1) 1) spec.file)
+	(b.fileAt jc ((res 1) 1) spec.file)
 }
 
 /// DesktopEntry is the information a generated .desktop file carries. `exec`
@@ -148,37 +148,37 @@ chmod 755 /out/$FILE
 /// without its extension, so an icon shipped at the AppDir root as
 /// hello.png is named "hello" here.
 .DesktopEntry = (#Struct {
-    .name       = String
-    .exec       = String
-    .icon       = String
-    .categories = String
-    .comment    = String
+	.name       = String
+	.exec       = String
+	.icon       = String
+	.categories = String
+	.comment    = String
 })
 
 /// desktopEntry renders e as a .desktop file's bytes, for use as an
 /// AppDirSpec.desktop. The backtick strings are raw, so the newlines that
 /// separate the keys are literal.
 .desktopEntry = \(e: DesktopEntry) String {
-    (#flatten (#list [
-        `[Desktop Entry]
+	(#flatten (#list [
+		`[Desktop Entry]
 Type=Application
 Name=`,
-        e.name,
-        `
+		e.name,
+		`
 Exec=`,
-        e.exec,
-        `
+		e.exec,
+		`
 Icon=`,
-        e.icon,
-        `
+		e.icon,
+		`
 Categories=`,
-        e.categories,
-        `
+		e.categories,
+		`
 Comment=`,
-        e.comment,
-        `
+		e.comment,
+		`
 `,
-    ]))
+	]))
 }
 
 /// fileMode is 0o100644: a regular file, readable and writable by its owner.
@@ -196,64 +196,64 @@ symlinkMode = (B32 40960)
 /// and the icon is installed at the root. .DirIcon is generated as a symlink
 /// to the icon.
 .AppDirSpec = (#Struct {
-    .binary   = b.FS
-    .name     = String
-    .desktop  = String
-    .icon     = b.FS
-    .iconName = String
+	.binary   = b.FS
+	.name     = String
+	.desktop  = String
+	.icon     = b.FS
+	.iconName = String
 })
 
 /// appDir builds the AppDir described by spec through the want.place operator.
 /// Every entry is a single-file FS (the binary, the generated .desktop bytes,
 /// the icon), so placement is O(1) per entry: no payload tree is copied.
 .appDir = \(jc: b.JobCtx, spec: AppDirSpec) b.FS {
-    desktop     = (b.file jc spec.desktop fileMode)
-    diricon     = (b.file jc spec.iconName symlinkMode)
-    desktopPath = (#flatten (#list [spec.name, ".desktop"]))
-    binaryPath  = (#flatten (#list ["usr/bin/", spec.name]))
+	desktop     = (b.file jc spec.desktop fileMode)
+	diricon     = (b.file jc spec.iconName symlinkMode)
+	desktopPath = (#flatten (#list [spec.name, ".desktop"]))
+	binaryPath  = (#flatten (#list ["usr/bin/", spec.name]))
 
-    (b.place jc ((#List b.PlaceEnt) [
-        (b.ent ".DirIcon" diricon),
-        (b.ent "AppRun" spec.binary),
-        (b.ent desktopPath desktop),
-        (b.ent spec.iconName spec.icon),
-        (b.ent binaryPath spec.binary),
-        (b.ent (#flatten (#list ["usr/share/applications/", spec.name, ".desktop"])) desktop),
-    ]))
+	(b.place jc ((#List b.PlaceEnt) [
+		(b.ent ".DirIcon" diricon),
+		(b.ent "AppRun" spec.binary),
+		(b.ent desktopPath desktop),
+		(b.ent spec.iconName spec.icon),
+		(b.ent binaryPath spec.binary),
+		(b.ent (#flatten (#list ["usr/share/applications/", spec.name, ".desktop"])) desktop),
+	]))
 }
 
 /// MakeSpec is the one-call input: the conventional AppDir's pieces plus the
 /// output file name and the runtime architecture.
 .MakeSpec = (#Struct {
-    .appdir = AppDirSpec
-    .file   = String
-    .arch   = Arch
+	.appdir = AppDirSpec
+	.file   = String
+	.arch   = Arch
 })
 
 /// make builds the AppDir described by spec.appdir with appDir and packages it
 /// with package, returning the AppImage as a flat single-file FS.
 .make = \(jc: b.JobCtx, spec: MakeSpec) b.FS {
-    dir = (appDir jc spec.appdir)
+	dir = (appDir jc spec.appdir)
 
-    (package jc {
-        .appdir = dir
-        .file   = spec.file
-        .arch   = spec.arch
-    })
+	(package jc {
+		.appdir = dir
+		.file   = spec.file
+		.arch   = spec.arch
+	})
 }
 
 /// appimageFailed faults with `av`. It is only reached through an APPLY on a
 /// taken #match arm, so an unselected arm cannot panic.
 appimageFailed = \(av: AnyValue) Unit {
-    (#panic av)
+	(#panic av)
 }
 
 /// checkExit faults unless `code` is zero. It turns a failed container (for
 /// example a missing AppRun or a failed mksquashfs) into a failed task instead
 /// of a silently accepted output tree.
 .checkExit = \(code: B8) Unit {
-    (#match (#eq code (B8 0)) {
-        0 => (#apply appimageFailed (#anyValue (String "appimage: exited with a non-zero status"))),
-        1 => {},
-    })
+	(#match (#eq code (B8 0)) {
+		0 => (#apply appimageFailed (#anyValue (String "appimage: exited with a non-zero status"))),
+		1 => {},
+	})
 }

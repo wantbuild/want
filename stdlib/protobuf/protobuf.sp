@@ -20,37 +20,37 @@ linux = (#import "linux")
 /// once with new and hand it to every protobuf command; withEnv returns a
 /// copy with env rebound.
 .Ctx = (#Struct {
-    .jc       = b.JobCtx
-    .limits   = b.Limits
-    .platform = Platform
-    .version  = Version
-    .env      = (#List String)
+	.jc       = b.JobCtx
+	.limits   = b.Limits
+	.platform = Platform
+	.version  = Version
+	.env      = (#List String)
 })
 
 /// new creates a new Ctx. `platform` and `version` select the protoc
 /// distribution to fetch (see dist); `jc` and `limits` are the job resources
 /// commands run under. `env` starts empty; fill it with withEnv.
 .new = \(jc: b.JobCtx, limits: b.Limits, platform: Platform, version: Version) Ctx {
-    (Ctx {
-        .jc       = jc
-        .limits   = limits
-        .platform = platform
-        .version  = version
-        .env      = []
-    })
+	(Ctx {
+		.jc       = jc
+		.limits   = limits
+		.platform = platform
+		.version  = version
+		.env      = []
+	})
 }
 
 /// withEnv returns the context with its command-wide environment rebound to
 /// `env`. cmd prepends the entries to the fixed environment, and the first
 /// entry for a variable wins, so an entry here overrides the fixed value.
 .withEnv = \(ctx: Ctx, env: (#List String)) Ctx {
-    (Ctx {
-        .jc       = ctx.jc
-        .limits   = ctx.limits
-        .platform = ctx.platform
-        .version  = ctx.version
-        .env      = env
-    })
+	(Ctx {
+		.jc       = ctx.jc
+		.limits   = ctx.limits
+		.platform = ctx.platform
+		.version  = ctx.version
+		.env      = env
+	})
 }
 
 /// Plugin is a protoc plugin: the binary name protoc invokes it under and the
@@ -58,13 +58,13 @@ linux = (#import "linux")
 /// /plugins/<name> and passes --plugin=<name>=/plugins/<name>, so the
 /// caller's args only need the output flag (e.g. --go_out=/out).
 .Plugin = (#Struct {
-    .name = String
-    .exe  = b.FS
+	.name = String
+	.exe  = b.FS
 })
 
 /// plugin builds a Plugin from its name and executable file.
 .plugin = \(name: String, exe: b.FS) Plugin {
-    {.name = name .exe = exe}
+	{.name = name .exe = exe}
 }
 
 /// protocPath is the protoc executable's path within the distribution tree.
@@ -75,7 +75,7 @@ protocPath = (String "bin/protoc")
 /// not survive download.tree's zip expander, so protoc is exec'd from a
 /// memfd rather than from a path inside the mounted distribution.
 .protoc = \(ctx: Ctx) b.FS {
-    (b.fileAt ctx.jc (dist ctx) protocPath)
+	(b.fileAt ctx.jc (dist ctx) protocPath)
 }
 
 /// pluginMount mounts the plugin executables at /plugins/<name> through a
@@ -83,18 +83,18 @@ protocPath = (String "bin/protoc")
 /// build.fileAt); a flat file cannot be mounted at a path directly, so place
 /// gives each one its name inside a fresh tree, which is mounted whole.
 pluginMount = \(ctx: Ctx, plugins: (#List Plugin)) linux.Mount {
-    names = (#map plugins \(p: Plugin) b.PlaceEnt {
-        (b.ent p.name p.exe)
-    })
+	names = (#map plugins \(p: Plugin) b.PlaceEnt {
+		(b.ent p.name p.exe)
+	})
 
-    (linux.mount "/plugins" (linux.snapshot (b.place ctx.jc names)))
+	(linux.mount "/plugins" (linux.snapshot (b.place ctx.jc names)))
 }
 
 /// pluginFlags builds one --plugin=<name>=/plugins/<name> per plugin.
 pluginFlags = \(plugins: (#List Plugin)) (#List String) {
-    (#map plugins \(p: Plugin) String {
-        (#flatten (#list ["--plugin=", p.name, "=/plugins/", p.name]))
-    })
+	(#map plugins \(p: Plugin) String {
+		(#flatten (#list ["--plugin=", p.name, "=/plugins/", p.name]))
+	})
 }
 
 /// baseArgs are the fixed protoc arguments, starting with argv[0] (the memfd
@@ -114,36 +114,36 @@ baseArgs = ((#List String) ["protoc", "-I/src", "-I/protoc/include"])
 /// are statically linked, so the container root is empty apart from the
 /// mounts and has no network; ctx.env is prepended to a minimal environment.
 .cmd = \(ctx: Ctx, src: b.FS, plugins: (#List Plugin), args: (#List String)) linux.CSpawnResult {
-    (linux.run ctx.jc {
-        .init    = (linux.initMemfd (protoc ctx))
-        .args    = (#concat baseArgs (#concat (pluginFlags plugins) args))
-        .env     = (#concat ctx.env ((#List String) [
-            "HOME=/tmp",
-            "TMPDIR=/tmp",
-        ]))
-        .wd      = "/src"
-        .mounts  = [
-            (linux.mount "/protoc" (linux.snapshot (dist ctx))),
-            (linux.mount "/src" (linux.snapshot src)),
-            (pluginMount ctx plugins),
-            (linux.mount "/out" (linux.output)),
-            (linux.mount "/tmp" (linux.drive 1073741824)),
-            (linux.mount "/proc" (linux.procfs)),
-            (linux.mount "/dev" (linux.emptyDir)),
-            (linux.mount "/dev/null" (linux.devNull)),
-        ]
-        .network = []
-        .stdin   = (linux.stdinNull)
-        .stderr  = (linux.outputLog)
-        .stdout  = (linux.outputLog)
-    })
+	(linux.run ctx.jc {
+		.init    = (linux.initMemfd (protoc ctx))
+		.args    = (#concat baseArgs (#concat (pluginFlags plugins) args))
+		.env     = (#concat ctx.env ((#List String) [
+			"HOME=/tmp",
+			"TMPDIR=/tmp",
+		]))
+		.wd      = "/src"
+		.mounts  = [
+			(linux.mount "/protoc" (linux.snapshot (dist ctx))),
+			(linux.mount "/src" (linux.snapshot src)),
+			(pluginMount ctx plugins),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/tmp" (linux.drive 1073741824)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
 }
 
 /// run runs the pinned protoc over `src` with no plugins. It is cmd with an
 /// empty plugin list: protoc's built-in generators (--python_out, --java_out,
 /// --cpp_out, --descriptor_set_out, ...) need no plugin executable.
 .run = \(ctx: Ctx, src: b.FS, args: (#List String)) linux.CSpawnResult {
-    (cmd ctx src [] args)
+	(cmd ctx src [] args)
 }
 
 /// descriptorSet compiles `protos` (paths relative to the root of src) into
@@ -151,27 +151,27 @@ baseArgs = ((#List String) ["protoc", "-I/src", "-I/protoc/include"])
 /// file, and returns it as a flat single-file FS. A failed compile faults the
 /// build instead of returning a partial tree.
 .descriptorSet = \(ctx: Ctx, src: b.FS, protos: (#List String)) b.FS {
-    res = (run ctx src (#concat ((#List String) [
-        "--descriptor_set_out=/out/descriptor.pb",
-        "--include_imports",
-    ]) protos))
-    _ = (checkExit (res 0))
+	res = (run ctx src (#concat ((#List String) [
+		"--descriptor_set_out=/out/descriptor.pb",
+		"--include_imports",
+	]) protos))
+	_ = (checkExit (res 0))
 
-    ((res 1) 1)
+	((res 1) 1)
 }
 
 /// protobufFailed faults with `av`. It is only reached through an APPLY on a
 /// taken #match arm, so an unselected arm cannot panic.
 protobufFailed = \(av: AnyValue) Unit {
-    (#panic av)
+	(#panic av)
 }
 
 /// checkExit faults unless `code` is zero. It turns a non-zero protoc exit
 /// (for example a missing import) into a failed task instead of a silently
 /// accepted partial output tree.
 .checkExit = \(code: B8) Unit {
-    (#match (#eq code (B8 0)) {
-        0 => (#apply protobufFailed (#anyValue (String "protobuf: protoc exited with a non-zero status"))),
-        1 => {},
-    })
+	(#match (#eq code (B8 0)) {
+		0 => (#apply protobufFailed (#anyValue (String "protobuf: protoc exited with a non-zero status"))),
+		1 => {},
+	})
 }

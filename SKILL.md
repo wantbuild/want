@@ -675,7 +675,8 @@ Run them with `want sp test <path>` or `want sp test ./...`.
 - **Unused locals are compile errors.** Name a value, or bind it to `_` to
   discard it.
 - **Format everything.** `want fmt -w` (includes config files) or
-  `want sp fmt -w <dir>` before finishing.
+  `want sp fmt -w <dir>` before finishing. Canonical indentation is one tab
+  per level; alignment padding (`=`, `=>`) stays spaces.
 - **CI gate.** `./want.sh build` must pass before merging (see DEV.md).
 
 ---

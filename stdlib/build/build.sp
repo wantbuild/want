@@ -10,16 +10,16 @@ ns = (#import "core:ns")
 /// first, matching download.DownloadCtx. The jobs port and its operators live
 /// in this package's job module (build/job.sp).
 .Ctx = (#Struct {
-    .jobs     = JobCtx
-    .input    = FS
-    .secrets  = (#List (#Port Unit Unit))
-    .metadata = ns.NS
+	.jobs     = JobCtx
+	.input    = FS
+	.secrets  = (#List (#Port Unit Unit))
+	.metadata = ns.NS
 })
 
 /// withInput returns the context with its `input` field rebound to fs: the
 /// build's captured output tree becomes the next build's input tree.
 .withInput = \(ctx: Ctx, fs: FS) Ctx {
-    {.jobs = ctx.jobs .input = fs .secrets = ctx.secrets .metadata = ctx.metadata}
+	{.jobs = ctx.jobs .input = fs .secrets = ctx.secrets .metadata = ctx.metadata}
 }
 
 /// GitInfo describes the Git revision a `build-git` build was sourced from,
@@ -29,10 +29,10 @@ ns = (#import "core:ns")
 /// a sha256 ID fills all 32. initial_ref is the revision argument build-git
 /// was invoked with, after the default is applied ("HEAD" when omitted).
 .GitInfo = (#Struct {
-    .commit_id   = B256
-    .refs        = (#List String)
-    .tags        = (#List String)
-    .initial_ref = String
+	.commit_id   = B256
+	.refs        = (#List String)
+	.tags        = (#List String)
+	.initial_ref = String
 })
 
 /// SinkCtx is the context handed to a unit wantfile's .sink proc: the job port
@@ -41,9 +41,9 @@ ns = (#import "core:ns")
 /// granted to the unit file (empty unless the build publishes), and the
 /// build's metadata namespace. The field order mirrors build.SinkCtx.
 .SinkCtx = (#Struct {
-    .jobs     = JobCtx
-    .input    = FS
-    .internet = (#Port Unit Unit)
-    .secrets  = (#List (#Port Unit Unit))
-    .metadata = ns.NS
+	.jobs     = JobCtx
+	.input    = FS
+	.internet = (#Port Unit Unit)
+	.secrets  = (#List (#Port Unit Unit))
+	.metadata = ns.NS
 })
