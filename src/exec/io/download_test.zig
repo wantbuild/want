@@ -942,7 +942,12 @@ test "download.oci_image pulls a container image from a mock registry" {
     const res = try job.await();
     const got = switch (res) {
         .ok => |v| v.value,
-        .err => return error.Unexpected,
+        .err => |e| {
+            const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
+            const f = try exec_root.task_marshaller.unwrapAnyValue(PlainFailure, std.testing.io, std.testing.allocator, rw.ro(), e);
+            std.debug.print("download.oci_image failed: {s}: {s}\n", .{ f.code, f.message });
+            return error.Unexpected;
+        },
     };
     const root = try exec_root.task_marshaller.unwrapAnyValue(wantfs.Segment, std.testing.io, std.testing.allocator, rw.ro(), got);
 

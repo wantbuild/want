@@ -78,20 +78,3 @@ ns = (#import "core:ns")
 .downloadTree = \(jc: JobCtx, task: TreeTask) FS {
     (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.tree") (#anyValue task))))
 }
-
-/// OCIImageTask pulls a container image from a registry and writes it into a
-/// wantfs filesystem, returning the resulting root tree. `url` is the
-/// registry base URL including its /v2/ API path; `repo` is the repository
-/// path. The field order mirrors download.OCIImageTask.
-.OCIImageTask = (#Struct {
-    .url  = String
-    .repo = String
-    .algo = String
-    .hash = B256
-})
-
-/// downloadOciImage pulls the OCI image described by the task and returns it
-/// as a read-only OCI layout FS.
-.downloadOciImage = \(jc: JobCtx, task: OCIImageTask) FS {
-    (#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.oci_image") (#anyValue task))))
-}

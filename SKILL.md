@@ -390,10 +390,19 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | --- | --- |
 | `build.downloadFile` | Fetch a file by URLs, verified against a `B256` hash. |
 | `build.downloadTree` | Fetch + unpack a `.tar`/`.tar.xz`/`.tar.gz`/`.zip` into an FS. |
-| `build.downloadOciImage` | Pull an OCI image into an OCI-layout FS. |
-| `build.FileTask`, `build.TreeTask`, `build.OCIImageTask` | Task structs (`urls`, `hash`, `algo`; `compression` for files and trees, `format` for trees). |
+| `build.FileTask`, `build.TreeTask` | Task structs (`urls`, `hash`, `algo`; `compression` for files and trees, `format` for trees). |
 | `build.ArchiveFormat` | `#Enum 2 {zip, tar, deb}`. |
 | `build.CompressionFormat` | `#Enum 2 {none, gzip, xz, zstd}`. |
+
+### OCI — `build` (`oci.sp`)
+
+| Name | Description |
+| --- | --- |
+| `build.downloadOciImage` | Pull an OCI image into an OCI-layout FS (`url` includes the `/v2/` API path). |
+| `build.pushOciImage` | Push an OCI-layout FS to a registry repository, attaching tags; idempotent (blobs, manifests, and tags the registry already holds are skipped). |
+| `build.OCIImageTask` | Pull task (`url`, `repo`, `algo`, `hash`). |
+| `build.PushOCIImageTask` | Push task (`url`, `repo`, `tags`, `image`, `secrets`); credentials come from an `OCI_USERNAME`/`OCI_PASSWORD` `--secrets` map. |
+| `build.PushedOCIImage` | Push result (`digest`, `tags`). |
 
 ### Pathsets — `#import "want:build/paths"`
 

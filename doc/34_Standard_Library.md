@@ -79,10 +79,21 @@ The core of the build library (`stdlib/build`).
 - `downloadTree jc task -> FS`: fetch an archive (tar, zip, or deb) and expand
   it into a tree. `task.compression` names the archive payload's compression
   (gzip, xz, zstd, or none); decompression is explicit, never sniffed.
-- `downloadOciImage jc task -> FS`: pull an OCI/Docker image into an OCI layout.
 
-Importing `build` also gives you its `download` and `job` modules' exported
-functions, since a package is compiled from every immediate child `.sp` file.
+### OCI
+- `downloadOciImage jc task -> FS`: pull an OCI/Docker image into an OCI layout.
+- `pushOciImage jc task -> PushedOCIImage`: push an OCI layout to a registry
+  repository and attach the task's tags. The push is idempotent: blobs,
+  manifests, and tags the registry already holds are skipped. The registry
+  credentials come from `task.secrets`, a `--secrets` map whose exports
+  include `.OCI_USERNAME` and `.OCI_PASSWORD`.
+- `OCIImageTask` (`url`, `repo`, `algo`, `hash`), `PushOCIImageTask` (`url`,
+  `repo`, `tags`, `image`, `secrets`), and `PushedOCIImage` (`digest`,
+  `tags`): the OCI wire types.
+
+Importing `build` also gives you its `download`, `job`, and `oci` modules'
+exported functions, since a package is compiled from every immediate child
+`.sp` file.
 
 ## `build/paths`
 The PathSet constructors used in `.input` and `.output`:

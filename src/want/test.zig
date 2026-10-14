@@ -280,6 +280,35 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(releaseupload_at, host_releaseupload);
 
+    // oci's OCIImageTask: the task spore builds for download.oci_image (in
+    // build/oci.sp) and the host unwraps.
+    const ocitask_at = try resolveStdlibType(io, alloc, &session, "want:build", "OCIImageTask");
+    const host_ocitask = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.download.OCIImageTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(ocitask_at, host_ocitask);
+
+    // oci's PushOCIImageTask: the task spore builds for io.push_oci_image and
+    // the host unwraps.
+    const pushtask_at = try resolveStdlibType(io, alloc, &session, "want:build", "PushOCIImageTask");
+    const host_pushtask = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.push_oci_image.PushOCIImageTask),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(pushtask_at, host_pushtask);
+
+    // oci's PushedOCIImage: the push op's result, read back by spore.
+    const pushedimage_at = try resolveStdlibType(io, alloc, &session, "want:build", "PushedOCIImage");
+    const host_pushedimage = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.push_oci_image.PushedOCIImage),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(pushedimage_at, host_pushedimage);
+
     // build.Ctx: the Struct a target's do proc runs against, carrying the
     // typed jobs port, the input tree, and the secrets granted to the
     // planning file. The host marshals want_exec.BuildCtx as the mvm.apply

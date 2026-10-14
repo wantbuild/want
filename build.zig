@@ -261,12 +261,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "stdlib", .module = want_stdlib_mod },
         },
     });
-    // oci_mod interacts with OCI image registries
+    // oci_mod interacts with OCI image registries, in both directions: it
+    // pulls images by digest and pushes (uploads) OCI image layouts read from
+    // a wantfs tree.
     const oci_mod = b.addModule("oci", .{
         .root_source_file = b.path("src/oci/root.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "stores", .module = stores_mod },
+            .{ .name = "wantfs", .module = wantfs_mod },
         },
     });
 
@@ -605,7 +608,7 @@ pub fn build(b: *std.Build) void {
     });
     tui_tests.step.dependOn(&embedded_bins.step);
     const oci_tests = b.addTest(.{
-        .root_module = sys_mod,
+        .root_module = oci_mod,
     });
     // `sys` tests run the tests declared inside the sys library module itself
     // (src/sys/root.zig pulls in src/sys/test.zig -> sys_test.zig and

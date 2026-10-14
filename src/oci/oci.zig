@@ -1,12 +1,22 @@
 // oci.zig is a client for the Docker Distribution (OCI) registry HTTP API v2.
 //
-// Registry owns an HTTP client and exposes the registry's content-address
-// endpoints (manifests and blobs) as methods. Requests transparently handle
-// the bearer-token challenge (401 -> token -> retry), and every downloaded
-// body is verified against its expected digest before being returned.
+// Client owns an HTTP client and credentials and presents both directions of
+// the registry API as methods. Pulling fetches a manifest by image digest,
+// fetches a blob by its digest, and resolves a concrete image manifest out of
+// a possibly multi-arch document. Pushing probes and uploads content-
+// addressed blobs, uploads manifests, and attaches tags to the top document
+// of an OCI image layout read from a wantfs tree (Layout, pushLayout).
+//
+// Requests transparently handle the registry's auth challenge: a Basic
+// challenge is answered with the client's credentials, and a bearer challenge
+// is resolved through the advertised token endpoint (carrying the
+// credentials when there are any) and retried once. Every downloaded body is
+// verified against its expected digest before being returned.
 
 const std = @import("std");
 const stores = @import("stores");
+const wantfs = @import("wantfs");
+const layout_mod = @import("layout.zig");
 
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;
@@ -21,6 +31,23 @@ const manifest_accept =
     "application/vnd.oci.image.index.v1+json, " ++
     "application/vnd.docker.distribution.manifest.list.v2+json";
 
+/// Layout is the parsed OCI image layout a push reads (see layout.zig).
+pub const Layout = layout_mod.Layout;
+
+/// Credentials are the registry credentials a Client authenticates with.
+pub const Credentials = struct {
+    username: []const u8,
+    password: []const u8,
+};
+
+/// PushedImage is the result of a push: the digest of the tagged document
+/// (the layout's index.json) and the tags that now point at it. The strings
+/// are owned by the Client's allocator.
+pub const PushedImage = struct {
+    digest: []const u8,
+    tags: [][]const u8,
+};
+
 /// ResolvedImage is a single image manifest together with the content-address
 /// references for its config and layer blobs, ready to be downloaded.
 pub const ResolvedImage = struct {
@@ -29,21 +56,34 @@ pub const ResolvedImage = struct {
     layers: []const []const u8,
 };
 
-/// Registry is a client for one repository of a Docker/OCI registry. It owns
-/// the HTTP client and presents the registry API as methods: fetch a manifest
-/// by image digest, fetch a blob by its digest, and resolve an image manifest
-/// out of a possibly-multi-arch document.
-pub const Registry = struct {
+/// Client is a client for one repository of a Docker/OCI registry. It owns
+/// the HTTP client, the repository base URL, and the credentials, and works
+/// in both directions: pull methods return registry content, push methods
+/// upload layout content.
+pub const Client = struct {
     allocator: std.mem.Allocator,
-    client: std.http.Client,
+    io: std.Io,
+    /// http is the underlying HTTP client. Requests borrow it for their
+    /// lifetime; the connections are pooled across requests.
+    http: std.http.Client,
     /// base is the normalized repository base URL, e.g.
     /// "https://registry.example.com/v2/library/alpine".
     base: []const u8,
     /// algo is the digest algorithm used to verify downloaded content.
     algo: []const u8,
+    /// creds are the registry credentials. null means anonymous access.
+    creds: ?Credentials = null,
+    /// auth is the cached Authorization header value for the repository. It
+    /// is replaced when a request's challenge requires a fresh token.
+    auth: ?[]const u8 = null,
+    /// detail is the message from the most recent API failure. It is owned by
+    /// allocator and valid until the next call.
+    detail: ?[]const u8 = null,
 
     /// init parses `url` (the repository base URL) and opens an HTTP client.
-    pub fn init(allocator: std.mem.Allocator, io: std.Io, url: []const u8, algo: []const u8) !Registry {
+    /// `creds` may be null for anonymous access; pushLayout requires
+    /// credentials to be useful, but not to be present.
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, url: []const u8, algo: []const u8, creds: ?Credentials) !Client {
         const base_uri = std.Uri.parse(url) catch return error.InvalidUrl;
         if (!std.mem.eql(u8, base_uri.scheme, "http") and !std.mem.eql(u8, base_uri.scheme, "https")) return error.InvalidUrl;
 
@@ -60,14 +100,17 @@ pub const Registry = struct {
         });
         return .{
             .allocator = allocator,
-            .client = std.http.Client{ .allocator = allocator, .io = io },
+            .io = io,
+            .http = std.http.Client{ .allocator = allocator, .io = io },
             .base = try base_sink.toOwnedSlice(),
             .algo = algo,
+            .creds = creds,
         };
     }
 
-    pub fn deinit(self: *Registry) void {
-        self.client.deinit();
+    pub fn deinit(self: *Client) void {
+        if (self.auth) |auth| self.allocator.free(auth);
+        self.http.deinit();
         self.allocator.free(self.base);
         self.* = undefined;
     }
@@ -76,7 +119,7 @@ pub const Registry = struct {
     /// image id) and returns its verified bytes. The returned document may be a
     /// single image manifest or an index/manifest list; narrow it to a concrete
     /// image with resolveManifest.
-    pub fn manifest(self: *Registry, hash: stores.CID) ![]u8 {
+    pub fn manifest(self: *Client, hash: stores.CID) ![]u8 {
         var hex_ref: [64]u8 = undefined;
         const ref = cidToHex(hash, &hex_ref);
         const path = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}:{s}", .{ self.base, self.algo, ref });
@@ -86,7 +129,7 @@ pub const Registry = struct {
 
     /// blob fetches the blob referenced by `digest` ("<algo>:<hex>") and
     /// returns its verified bytes.
-    pub fn blob(self: *Registry, digest: []const u8) ![]u8 {
+    pub fn blob(self: *Client, digest: []const u8) ![]u8 {
         const expected = try digestToCid(self.algo, digest);
         const path = try std.fmt.allocPrint(self.allocator, "{s}/blobs/{s}", .{ self.base, digest });
         defer self.allocator.free(path);
@@ -96,7 +139,7 @@ pub const Registry = struct {
     /// resolveManifest narrows the document served for the image id (`index`)
     /// to a single image manifest, fetching it if `index` is an index or
     /// manifest list.
-    pub fn resolveManifest(self: *Registry, index: []const u8) !ResolvedImage {
+    pub fn resolveManifest(self: *Client, index: []const u8) !ResolvedImage {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, index, .{});
         defer parsed.deinit();
 
@@ -131,127 +174,411 @@ pub const Registry = struct {
         return parseImageManifest(self.allocator, try self.allocator.dupe(u8, index));
     }
 
-    // get fetches `url` accepting `accept`, transparently performing the
-    // bearer-token challenge dance (401 -> fetch token -> retry), and returns
-    // the owned body verified against `expected` under self.algo.
-    fn get(self: *Registry, url: []const u8, accept: []const u8, expected: stores.CID) ![]u8 {
-        const first = try fetchBody(self, url, accept, null);
-
-        if (first.status == .ok) {
-            if (!try algoMatches(first.body, expected, self.algo)) {
-                self.allocator.free(first.body);
-                return error.DigestMismatch;
-            }
-            // Ownership of first.body passes to the caller.
-            return first.body;
-        }
-
-        // Unauthorized: resolve the bearer challenge and retry once with a token.
-        self.allocator.free(first.body);
-        if (first.status != .unauthorized) return error.DownloadFailed;
-
-        const head = try fetchHead(self, url, accept, null);
-        defer self.allocator.free(head.head);
-        const challenge = parseAuthChallenge(head.head) orelse return error.DownloadFailed;
-
-        const token = try fetchToken(self, challenge);
-        defer self.allocator.free(token);
-        const bearer = try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
-        defer self.allocator.free(bearer);
-        const headers = [_]std.http.Header{
-            .{ .name = "accept", .value = accept },
-            .{ .name = "authorization", .value = bearer },
+    /// headBlob reports whether the repository already holds the blob
+    /// `digest` ("sha256:<hex>").
+    pub fn headBlob(self: *Client, digest: []const u8) !bool {
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/blobs/{s}", .{ self.base, digest });
+        defer self.allocator.free(url);
+        var reply = try self.request(.HEAD, url, "", null, null);
+        defer reply.deinit(self.allocator);
+        return switch (reply.status) {
+            .ok => true,
+            .not_found => false,
+            else => self.apiFail(&reply),
         };
+    }
 
-        const resp = try fetchBody(self, url, accept, &headers);
-        if (resp.status != .ok) {
-            self.allocator.free(resp.body);
-            return error.DownloadFailed;
+    /// headManifest returns the content digest (`Docker-Content-Digest`) that
+    /// the reference — a tag or a "sha256:<hex>" digest — resolves to, or
+    /// null when the repository does not know the reference. The returned
+    /// string is owned by the caller. An empty string means the registry
+    /// answered but did not report the digest.
+    pub fn headManifest(self: *Client, ref: []const u8) !?[]const u8 {
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}", .{ self.base, ref });
+        defer self.allocator.free(url);
+        var reply = try self.request(.HEAD, url, manifest_accept, null, null);
+        defer reply.deinit(self.allocator);
+        switch (reply.status) {
+            .ok => {
+                const digest = headerValue(reply.head, "docker-content-digest") orelse "";
+                return try self.allocator.dupe(u8, digest);
+            },
+            .not_found => return null,
+            else => return self.apiFail(&reply),
         }
-        if (!try algoMatches(resp.body, expected, self.algo)) {
-            self.allocator.free(resp.body);
-            return error.DigestMismatch;
+    }
+
+    /// uploadBlob uploads `data` as the blob `digest` ("sha256:<hex>")
+    /// through the registry's two-step upload: start an upload session, then
+    /// PUT the bytes to the location the session returned.
+    pub fn uploadBlob(self: *Client, digest: []const u8, data: []const u8) !void {
+        const start_url = try std.fmt.allocPrint(self.allocator, "{s}/blobs/uploads/", .{self.base});
+        defer self.allocator.free(start_url);
+        var start = try self.request(.POST, start_url, "", null, null);
+        defer start.deinit(self.allocator);
+        switch (start.status) {
+            .accepted => {},
+            else => return self.apiFail(&start),
         }
-        return resp.body;
+
+        const location = headerValue(start.head, "location") orelse {
+            self.detail = "blob upload response without a location";
+            return error.OciApi;
+        };
+        const resolved = try self.resolveUrl(start_url, location);
+        defer self.allocator.free(resolved);
+        const sep = if (std.mem.indexOfScalar(u8, resolved, '?') != null) "&" else "?";
+        const put_url = try std.fmt.allocPrint(self.allocator, "{s}{s}digest={s}", .{ resolved, sep, digest });
+        defer self.allocator.free(put_url);
+
+        var put = try self.request(.PUT, put_url, "", "application/octet-stream", data);
+        defer put.deinit(self.allocator);
+        switch (put.status) {
+            .created, .no_content => {},
+            else => return self.apiFail(&put),
+        }
+    }
+
+    /// putManifest uploads `data` as the manifest identified by `ref` (a tag
+    /// or a digest) under `media_type`. When the registry reports the stored
+    /// digest and it does not match `expected_digest`, the push failed.
+    pub fn putManifest(self: *Client, ref: []const u8, media_type: []const u8, data: []const u8, expected_digest: ?[]const u8) !void {
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/manifests/{s}", .{ self.base, ref });
+        defer self.allocator.free(url);
+        var reply = try self.request(.PUT, url, manifest_accept, media_type, data);
+        defer reply.deinit(self.allocator);
+        switch (reply.status) {
+            .created, .ok => {},
+            else => return self.apiFail(&reply),
+        }
+        if (expected_digest) |expected| {
+            if (headerValue(reply.head, "docker-content-digest")) |got| {
+                if (!std.mem.eql(u8, got, expected)) {
+                    self.detail = std.fmt.allocPrint(self.allocator, "registry stored digest {s}, expected {s}", .{ got, expected }) catch null;
+                    return error.OciApi;
+                }
+            }
+        }
+    }
+
+    /// pushLayout pushes the OCI image layout at `root` to the repository and
+    /// attaches `tags` to the layout's index document. The push is
+    /// idempotent: blobs and manifests the repository already holds are not
+    /// uploaded, and a tag already pointing at the document is not rewritten,
+    /// so pushing the same layout again performs only existence checks.
+    pub fn pushLayout(self: *Client, ro: stores.RO, root: wantfs.Segment, tags: []const []const u8) !PushedImage {
+        if (tags.len == 0) return error.NoTags;
+
+        // The layout's bytes are only needed for the duration of the push;
+        // the returned digest and tags are copied into the client's allocator.
+        var arena_state = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const layout = try Layout.load(self.io, arena, ro, root);
+
+        for (layout.blobs) |b| {
+            if (try self.headBlob(b.digest)) continue;
+            try self.uploadBlob(b.digest, b.data);
+        }
+        for (layout.manifests) |m| {
+            if (try self.headManifest(m.digest)) |existing| {
+                defer self.allocator.free(existing);
+                if (std.mem.eql(u8, existing, m.digest)) continue;
+            }
+            try self.putManifest(m.digest, m.media_type, m.data, m.digest);
+        }
+        for (tags) |tag| {
+            if (try self.headManifest(tag)) |existing| {
+                defer self.allocator.free(existing);
+                if (std.mem.eql(u8, existing, layout.top_digest)) continue;
+            }
+            try self.putManifest(tag, layout.top_media_type, layout.top, layout.top_digest);
+        }
+
+        const digest = try self.allocator.dupe(u8, layout.top_digest);
+        errdefer self.allocator.free(digest);
+        const tag_list = try self.allocator.alloc([]const u8, tags.len);
+        errdefer self.allocator.free(tag_list);
+        var copied: usize = 0;
+        errdefer for (tag_list[0..copied]) |t| self.allocator.free(t);
+        for (tags, 0..) |tag, i| {
+            tag_list[i] = try self.allocator.dupe(u8, tag);
+            copied += 1;
+        }
+        return .{ .digest = digest, .tags = tag_list };
+    }
+
+    /// Reply is one completed HTTP response: the status, the owned raw head
+    /// bytes (for header lookups), and the owned body.
+    pub const Reply = struct {
+        status: std.http.Status,
+        head: []u8,
+        body: []u8,
+
+        pub fn deinit(self: *Reply, alloc: std.mem.Allocator) void {
+            alloc.free(self.head);
+            alloc.free(self.body);
+            self.* = undefined;
+        }
+
+        /// takeBody transfers ownership of the body to the caller; the
+        /// Reply's deinit then frees only the head.
+        pub fn takeBody(self: *Reply) []u8 {
+            const body = self.body;
+            self.body = &.{};
+            return body;
+        }
+    };
+
+    // get fetches `url` accepting `accept`, and returns the owned body
+    // verified against `expected` under self.algo.
+    fn get(self: *Client, url: []const u8, accept: []const u8, expected: stores.CID) ![]u8 {
+        var reply = try self.request(.GET, url, accept, null, null);
+        defer reply.deinit(self.allocator);
+        if (reply.status != .ok) return error.DownloadFailed;
+        if (!try algoMatches(reply.body, expected, self.algo)) return error.DigestMismatch;
+        return reply.takeBody();
+    }
+
+    // request performs one HTTP request with the cached auth, resolving the
+    // registry's auth challenge (once) and following redirects manually so
+    // the Authorization header is only ever attached to same-origin hosts.
+    // The caller owns the returned Reply.
+    fn request(self: *Client, method_in: std.http.Method, url: []const u8, accept: []const u8, content_type_in: ?[]const u8, body_in: ?[]const u8) !Reply {
+        var owned_url: ?[]u8 = null;
+        defer if (owned_url) |u| self.allocator.free(u);
+        var current_url: []const u8 = url;
+        var method = method_in;
+        var content_type = content_type_in;
+        var body = body_in;
+        var auth: ?[]const u8 = self.auth;
+        var tried_auth = false;
+        var redirects: usize = 0;
+
+        while (true) {
+            var reply = try self.send(method, current_url, accept, content_type, body, auth);
+            errdefer reply.deinit(self.allocator);
+
+            // Unauthorized: derive the header the challenge asks for and
+            // retry once. Only same-origin requests are authenticated; a
+            // redirect to another service keeps its own credentials.
+            if (reply.status == .unauthorized and !tried_auth and sameOrigin(current_url, self.base)) {
+                tried_auth = true;
+                if (try self.authHeader(reply.head)) |header| {
+                    if (self.auth) |old| self.allocator.free(old);
+                    self.auth = header;
+                    auth = header;
+                    reply.deinit(self.allocator);
+                    continue;
+                }
+            }
+
+            // Follow redirects by hand: std's automatic handling cannot
+            // resend a request body, and the Authorization header must not
+            // travel to another origin (blob uploads redirect to storage).
+            if (reply.status.class() == .redirect and redirects < 5) {
+                const location = headerValue(reply.head, "location") orelse {
+                    self.detail = "redirect response without a location";
+                    reply.deinit(self.allocator);
+                    return error.OciApi;
+                };
+                const next = self.resolveUrl(current_url, location) catch |err| {
+                    self.detail = @errorName(err);
+                    reply.deinit(self.allocator);
+                    return error.OciApi;
+                };
+                if (owned_url) |u| self.allocator.free(u);
+                owned_url = next;
+                current_url = next;
+                redirects += 1;
+
+                // A 303 (and a 301/302 answering a POST) becomes a bodiless
+                // GET; 307/308 resend the method and body.
+                if (reply.status == .see_other or
+                    ((reply.status == .moved_permanently or reply.status == .found) and method == .POST))
+                {
+                    method = .GET;
+                    content_type = null;
+                    body = null;
+                }
+                if (!sameOrigin(current_url, self.base)) auth = null;
+                reply.deinit(self.allocator);
+                continue;
+            }
+
+            return reply;
+        }
+    }
+
+    // send performs one HTTP round trip with the given auth header. Redirects
+    // are never followed here; request interprets them.
+    fn send(self: *Client, method: std.http.Method, url: []const u8, accept: []const u8, content_type: ?[]const u8, body: ?[]const u8, auth: ?[]const u8) !Reply {
+        const uri = std.Uri.parse(url) catch return error.InvalidUrl;
+
+        // The Authorization header goes in extra_headers (this Zig's std does
+        // not emit privileged_headers at all); redirects are handled by
+        // request, which drops it before leaving the registry's origin.
+        var extra: [3]std.http.Header = undefined;
+        var extra_n: usize = 0;
+        if (accept.len > 0) {
+            extra[extra_n] = .{ .name = "accept", .value = accept };
+            extra_n += 1;
+        }
+        if (content_type) |ct| {
+            extra[extra_n] = .{ .name = "content-type", .value = ct };
+            extra_n += 1;
+        }
+        if (auth) |value| {
+            extra[extra_n] = .{ .name = "authorization", .value = value };
+            extra_n += 1;
+        }
+
+        var req = try self.http.request(method, uri, .{
+            .extra_headers = extra[0..extra_n],
+            .redirect_behavior = .unhandled,
+        });
+        defer req.deinit();
+
+        if (method.requestHasBody()) {
+            try req.sendBodyComplete(@constCast(body orelse ""));
+        } else {
+            try req.sendBodiless();
+        }
+
+        var redirect_buf: [8 * 1024]u8 = undefined;
+        var response = try req.receiveHead(&redirect_buf);
+
+        const head = try self.allocator.dupe(u8, response.head.bytes);
+        errdefer self.allocator.free(head);
+
+        var sink = std.Io.Writer.Allocating.init(self.allocator);
+        errdefer sink.deinit();
+
+        var transfer_buf: [8 * 1024]u8 = undefined;
+        const reader = response.reader(&transfer_buf);
+        _ = reader.streamRemaining(&sink.writer) catch |err| {
+            return response.bodyErr() orelse err;
+        };
+        return .{ .status = response.head.status, .head = head, .body = try sink.toOwnedSlice() };
+    }
+
+    // authHeader derives the Authorization header value the challenge in
+    // `head` requires, or null when this client cannot satisfy it. A bearer
+    // challenge is taken to its token endpoint, with the credentials when
+    // there are any (a public repository still gets an anonymous token).
+    fn authHeader(self: *Client, head: []const u8) !?[]const u8 {
+        const challenge = parseAuthChallenge(head) orelse return null;
+        switch (challenge) {
+            .basic => {
+                const creds = self.creds orelse return null;
+                return try basicAuth(self.allocator, creds);
+            },
+            .bearer => |bearer| {
+                const token = self.fetchToken(bearer) catch return null;
+                defer self.allocator.free(token);
+                return try std.fmt.allocPrint(self.allocator, "Bearer {s}", .{token});
+            },
+        }
+    }
+
+    // fetchToken requests a registry bearer token for `challenge`.
+    fn fetchToken(self: *Client, challenge: BearerChallenge) ![]const u8 {
+        const scope = challenge.scope orelse "";
+        const url = if (challenge.service) |service|
+            try std.fmt.allocPrint(self.allocator, "{s}?service={s}&scope={s}", .{ challenge.realm, service, scope })
+        else
+            try std.fmt.allocPrint(self.allocator, "{s}?scope={s}", .{ challenge.realm, scope });
+        defer self.allocator.free(url);
+
+        var auth: ?[]const u8 = null;
+        defer if (auth) |a| self.allocator.free(a);
+        if (self.creds) |creds| {
+            auth = try basicAuth(self.allocator, creds);
+        }
+
+        var reply = try self.send(.GET, url, "", null, null, auth);
+        defer reply.deinit(self.allocator);
+        if (reply.status != .ok) return error.TokenRequestFailed;
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.allocator, reply.body, .{});
+        defer parsed.deinit();
+
+        switch (parsed.value) {
+            .object => |obj| {
+                if (obj.get("token")) |v| return try self.allocator.dupe(u8, v.string);
+                if (obj.get("access_token")) |v| return try self.allocator.dupe(u8, v.string);
+            },
+            else => {},
+        }
+        return error.TokenRequestFailed;
+    }
+
+    // apiFail records the reply as the CLI's most recent API failure and
+    // returns error.OciApi.
+    fn apiFail(self: *Client, reply: *const Reply) anyerror {
+        const snippet = std.mem.trim(u8, reply.body[0..@min(reply.body.len, 200)], " \r\n\t");
+        self.detail = std.fmt.allocPrint(self.allocator, "HTTP {d}: {s}", .{ @backingInt(reply.status), snippet }) catch null;
+        return error.OciApi;
+    }
+
+    // resolveUrl resolves `location` (a Location or redirect header) against
+    // the URL that returned it, producing an owned absolute URL.
+    fn resolveUrl(self: *Client, from: []const u8, location: []const u8) ![]u8 {
+        const base_uri = std.Uri.parse(from) catch return error.InvalidUrl;
+        const buf = try self.allocator.alloc(u8, location.len);
+        defer self.allocator.free(buf);
+        @memcpy(buf, location);
+        var aux: []u8 = buf;
+        const resolved = std.Uri.resolveInPlace(base_uri, location.len, &aux) catch return error.InvalidUrl;
+
+        var out = std.Io.Writer.Allocating.init(self.allocator);
+        defer out.deinit();
+        try std.Uri.writeToStream(&resolved, &out.writer, .{
+            .scheme = true,
+            .authority = true,
+            .path = true,
+            .query = true,
+            .fragment = false,
+            .port = true,
+        });
+        return out.toOwnedSlice();
     }
 };
 
-// AuthChallenge is a registry bearer auth challenge, as advertised in a
-// WWW-Authenticate response header.
-const AuthChallenge = struct {
+/// BearerChallenge is a registry bearer auth challenge, as advertised in a
+/// WWW-Authenticate response header.
+pub const BearerChallenge = struct {
     realm: []const u8,
     service: ?[]const u8,
     scope: ?[]const u8,
 };
 
-// HttpHead is the status and raw head bytes of a GET response. Reading only the
-// head (without the body) lets callers inspect headers like WWW-Authenticate
-// without materializing the body.
-const HttpHead = struct {
-    status: std.http.Status,
-    head: []u8,
+/// AuthChallenge is the challenge a 401 response carries: a Basic credential
+/// request, or a bearer-token realm to fetch a token from.
+pub const AuthChallenge = union(enum) {
+    basic,
+    bearer: BearerChallenge,
 };
 
-// HttpBody is the status and owned (decompressed) response body of a GET.
-const HttpBody = struct {
-    status: std.http.Status,
-    body: []u8,
-};
-
-// fetchHead issues a single GET and returns only the status and raw head bytes.
-fn fetchHead(reg: *Registry, url: []const u8, accept: []const u8, extra: ?[]const std.http.Header) !HttpHead {
-    const uri = try std.Uri.parse(url);
-    const headers: []const std.http.Header = extra orelse &.{
-        .{ .name = "accept", .value = accept },
-    };
-
-    var req = try reg.client.request(.GET, uri, .{ .extra_headers = headers });
-    defer req.deinit();
-
-    try req.sendBodiless();
-    var redirect_buf: [8192]u8 = undefined;
-    const response = try req.receiveHead(&redirect_buf);
-
-    const head = try reg.allocator.dupe(u8, response.head.bytes);
-    return .{ .status = response.head.status, .head = head };
-}
-
-// fetchBody GETs `url` and returns the status and owned response body, using
-// std.http.Client.fetch whose body streaming is exercised by the existing
-// download.file/tree paths.
-fn fetchBody(reg: *Registry, url: []const u8, accept: []const u8, extra: ?[]const std.http.Header) !HttpBody {
-    const uri = try std.Uri.parse(url);
-    const headers: []const std.http.Header = extra orelse &.{
-        .{ .name = "accept", .value = accept },
-    };
-
-    var sink = std.Io.Writer.Allocating.init(reg.allocator);
-    defer sink.deinit();
-
-    const res = try reg.client.fetch(.{
-        .location = .{ .uri = uri },
-        .response_writer = &sink.writer,
-        .extra_headers = headers,
-    });
-    return .{ .status = res.status, .body = try sink.toOwnedSlice() };
-}
-
-// parseAuthChallenge extracts the WWW-Authenticate "Bearer" challenge info
-// (realm/service/scope) from a raw HTTP head.
-fn parseAuthChallenge(head: []const u8) ?AuthChallenge {
+/// parseAuthChallenge extracts the WWW-Authenticate challenge from a raw HTTP
+/// head. A head with no WWW-Authenticate header, or with an unsupported
+/// scheme, parses to null.
+pub fn parseAuthChallenge(head: []const u8) ?AuthChallenge {
     var it = std.mem.splitSequence(u8, head, "\r\n");
     while (it.next()) |line| {
         var line_it = std.mem.splitScalar(u8, line, ':');
         const name = std.mem.trim(u8, line_it.next().?, " \t");
         if (!std.ascii.eqlIgnoreCase(name, "www-authenticate")) continue;
         const value = std.mem.trim(u8, line_it.rest(), " \t");
-        if (!std.mem.startsWith(u8, value, "Bearer ") and !std.mem.eql(u8, value, "Bearer")) continue;
+        if (std.ascii.startsWithIgnoreCase(value, "basic")) return .basic;
+        if (!std.ascii.startsWithIgnoreCase(value, "bearer")) return null;
 
         var realm: ?[]const u8 = null;
         var service: ?[]const u8 = null;
         var scope: ?[]const u8 = null;
 
-        const rest = std.mem.trimStart(u8, value[6..], " \t");
+        const rest = std.mem.trimStart(u8, value["Bearer".len..], " \t");
         var pit = std.mem.splitScalar(u8, rest, ',');
         while (pit.next()) |param| {
             var kv = std.mem.splitScalar(u8, param, '=');
@@ -267,35 +594,47 @@ fn parseAuthChallenge(head: []const u8) ?AuthChallenge {
         }
 
         const r = realm orelse return null;
-        return .{ .realm = r, .service = service, .scope = scope };
+        return .{ .bearer = .{ .realm = r, .service = service, .scope = scope } };
     }
     return null;
 }
 
-// fetchToken requests a registry bearer token for `challenge`.
-fn fetchToken(reg: *Registry, challenge: AuthChallenge) ![]const u8 {
-    const scope = challenge.scope orelse "";
-    const url = if (challenge.service) |service|
-        try std.fmt.allocPrint(reg.allocator, "{s}?service={s}&scope={s}", .{ challenge.realm, service, scope })
-    else
-        try std.fmt.allocPrint(reg.allocator, "{s}?scope={s}", .{ challenge.realm, scope });
-    defer reg.allocator.free(url);
+// basicAuth renders the Basic Authorization header value for `creds`.
+fn basicAuth(allocator: std.mem.Allocator, creds: Credentials) ![]const u8 {
+    const raw = try std.fmt.allocPrint(allocator, "{s}:{s}", .{ creds.username, creds.password });
+    defer allocator.free(raw);
+    const size = std.base64.standard.Encoder.calcSize(raw.len);
+    const encoded = try allocator.alloc(u8, size);
+    defer allocator.free(encoded);
+    const b64 = std.base64.standard.Encoder.encode(encoded, raw);
+    return std.fmt.allocPrint(allocator, "Basic {s}", .{b64});
+}
 
-    const resp = try fetchBody(reg, url, "", null);
-    defer reg.allocator.free(resp.body);
-    if (resp.status != .ok) return error.TokenRequestFailed;
-
-    var parsed = try std.json.parseFromSlice(std.json.Value, reg.allocator, resp.body, .{});
-    defer parsed.deinit();
-
-    switch (parsed.value) {
-        .object => |obj| {
-            if (obj.get("token")) |v| return try reg.allocator.dupe(u8, v.string);
-            if (obj.get("access_token")) |v| return try reg.allocator.dupe(u8, v.string);
-        },
-        else => {},
+// headerValue reads a header out of a raw HTTP head, or null when the head
+// does not carry it.
+fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
+    var it = std.mem.splitSequence(u8, head, "\r\n");
+    while (it.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " \t");
+        if (!std.ascii.eqlIgnoreCase(key, name)) continue;
+        return std.mem.trim(u8, line[colon + 1 ..], " \t");
     }
-    return error.TokenRequestFailed;
+    return null;
+}
+
+// originOf returns the scheme://authority prefix of `url`, or the whole URL
+// when it has no path.
+fn originOf(url: []const u8) []const u8 {
+    const scheme_end = std.mem.indexOf(u8, url, "://") orelse return url;
+    const rest = url[scheme_end + 3 ..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return url;
+    return url[0 .. scheme_end + 3 + slash];
+}
+
+// sameOrigin reports whether two URLs share a scheme and authority.
+fn sameOrigin(a: []const u8, b: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(originOf(a), originOf(b));
 }
 
 // parseImageManifest reads config and layer digests out of a single image

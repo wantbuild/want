@@ -288,7 +288,7 @@ pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
     // including /v2/) with the repository path resolved into it.
     const base = try std.fmt.allocPrint(jc.allocator, "{s}{s}", .{ task.url, task.repo });
     defer jc.allocator.free(base);
-    var reg = try oci.Registry.init(jc.allocator, jc.io, base, task.algo);
+    var reg = try oci.Client.init(jc.allocator, jc.io, base, task.algo, null);
     defer reg.deinit();
 
     const index_body = try reg.manifest(task.hash);

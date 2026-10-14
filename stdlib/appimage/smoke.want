@@ -47,12 +47,16 @@ grep -qx appimage-smoke-ok /tmp/report.txt
     deb   = (debian.rootfs jc)
     tools = (build.place jc ((#List build.PlaceEnt) [(build.ent "smoke.AppImage" img)]))
     res   = (linux.run jc {
-        .init    = (linux.initPath "/bin/sh")
-        .args    = ["/bin/sh", "-c", runScript]
-        .env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
-        .wd      = "/"
+        .init = (linux.initPath "/bin/sh")
+        .args = ["/bin/sh", "-c", runScript]
+        .env  = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
+        .wd   = "/"
+        // The Debian rootfs is mounted read-only, so an overlay with a tmpfs
+        // upper carries the /tools mount point (which the image does not
+        // have); writable scratch goes to the /tmp drive. appimage.make's
+        // extraction container composes the same root.
         .mounts  = [
-            (linux.mount "/" (linux.snapshot deb)),
+            (linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
             (linux.mount "/tools" (linux.snapshot tools)),
             (linux.mount "/tmp" (linux.drive 268435456)),
             (linux.mount "/proc" (linux.procfs)),
