@@ -497,7 +497,7 @@ const Credentials = struct {
 // both keys. A raw `.secret` port is bytes with nowhere to carry an account,
 // so it is rejected.
 fn resolveCredentials(jc: *sys.Ctx, port: myc.Port(void, void)) !Credentials {
-    const cap = jc.system().get_port(port) orelse return error.UnknownSecretsPort;
+    const cap = jc.lookupPort(port) orelse return error.UnknownSecretsPort;
     return switch (cap) {
         .secrets => |map| blk: {
             const account = map.get(account_key) orelse return error.MissingCloudflareAccount;

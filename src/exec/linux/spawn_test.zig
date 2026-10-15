@@ -1182,13 +1182,14 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
 
     const result = try system.spawn(rw.ro(), task);
     const job = result[1];
+    const job_dir = try job.dir.unwrap(io);
 
     // The container's write must land in the job's host-backed scratch dir
     // (drive-0), proving the drive is a disk bind rather than tmpfs.
     var observed = false;
     for (0..250) |_| {
         var up_buf: [8]u8 = undefined;
-        if (job.dir.readFile(io, "drive-0/up.txt", &up_buf)) |data| {
+        if (job_dir.readFile(io, "drive-0/up.txt", &up_buf)) |data| {
             if (std.mem.eql(u8, data, "up\n")) {
                 observed = true;
                 break;
@@ -1204,15 +1205,15 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
 
     var cleaned = false;
     for (0..500) |_| {
-        if (dirGone(io, job.dir, "drive-0") and dirGone(io, job.dir, "drive-1")) {
+        if (dirGone(io, job_dir, "drive-0") and dirGone(io, job_dir, "drive-1")) {
             cleaned = true;
             break;
         }
         _ = std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
     }
     try std.testing.expect(cleaned);
-    try std.testing.expectError(error.FileNotFound, job.dir.openDir(io, "drive-0", .{}));
-    try std.testing.expectError(error.FileNotFound, job.dir.openDir(io, "drive-1", .{}));
+    try std.testing.expectError(error.FileNotFound, job_dir.openDir(io, "drive-0", .{}));
+    try std.testing.expectError(error.FileNotFound, job_dir.openDir(io, "drive-1", .{}));
 }
 
 test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
@@ -1273,7 +1274,7 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
 
     // The executor's cleanup ran before the job completed and must have removed
     // the whole drive, subuid-owned directory included.
-    try std.testing.expect(dirGone(io, job.dir, "drive-0"));
+    try std.testing.expect(dirGone(io, try job.dir.unwrap(io), "drive-0"));
 }
 
 /// runPayload spawns the embedded test payload through linux.cspawn with
@@ -1429,7 +1430,8 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
     if (cspawn_result.exit_code != 0) {
         var log_buf: [2048]u8 = undefined;
-        if (result[1].dir.readFile(io, "log/stderr", &log_buf)) |data| {
+        const job_dir = try result[1].dir.unwrap(io);
+        if (job_dir.readFile(io, "log/stderr", &log_buf)) |data| {
             std.debug.print("overlay container stderr:\n{s}\n", .{data});
         } else |_| {}
     }

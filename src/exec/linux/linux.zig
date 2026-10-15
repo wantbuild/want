@@ -83,6 +83,8 @@ pub const Executor = struct {
     fn cspawn(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, task: CSpawnTask) !sys.Result {
         const io = jc.io;
         const ro = jc.store.ro();
+        // The job's scratch dir is set up lazily; blocks until ready.
+        const job_dir = try jc.dir();
 
         // Claim the job's whole memory and CPU limit for the container's run.
         // The claim pulls from the root down, so the build never holds more
@@ -116,7 +118,7 @@ pub const Executor = struct {
         // directory. Files written by container ids mapped from subordinate
         // ids cannot be removed by this process; cleanupScratch falls back to
         // the shim's cleanup mode for those.
-        defer cleanupScratch(io, alloc, jc.dir(), drive_count);
+        defer cleanupScratch(io, alloc, job_dir, drive_count);
 
         // Resolve the main payload: the memfd variant reads the executable's
         // bytes out of the wantfs root (spawn copies them into a memfd); the
@@ -130,8 +132,8 @@ pub const Executor = struct {
         };
 
         // Create a rootfs directory within the job dir.
-        try jc.dir().createDirPath(io, "rootfs");
-        var rootfs_dir = try jc.dir().openDir(io, "rootfs", .{ .iterate = true });
+        try job_dir.createDirPath(io, "rootfs");
+        var rootfs_dir = try job_dir.openDir(io, "rootfs", .{ .iterate = true });
         defer rootfs_dir.close(io);
 
         // Convert mounts.
@@ -189,7 +191,7 @@ pub const Executor = struct {
                 // The shim never learns it was a drive: it is presented as
                 // host_rw, which is exactly what it is. `size` is advisory.
                 .drive => blk: {
-                    const dir = try createDriveDir(io, jc.dir(), drive_count);
+                    const dir = try createDriveDir(io, job_dir, drive_count);
                     defer dir.close(io);
                     drive_count += 1;
                     const abs_path = try realDirPath(io, alloc, dir);
@@ -235,7 +237,7 @@ pub const Executor = struct {
                     } } };
                 },
                 .output => blk: {
-                    const dir = try createStagingDir(io, alloc, jc.dir(), "sync-out", sync_out_count);
+                    const dir = try createStagingDir(io, alloc, job_dir, "sync-out", sync_out_count);
                     sync_out_count += 1;
                     output_dir = dir;
                     // abs_path is arena-allocated and lives for the duration of exec().
@@ -244,7 +246,7 @@ pub const Executor = struct {
                     break :blk .{ .dst = m.dst, .src = .{ .host_rw = abs_path } };
                 },
                 .port => |p| blk: {
-                    const port = jc.system().get_port(p) orelse return error.UnknownPort;
+                    const port = jc.lookupPort(p) orelse return error.UnknownPort;
                     break :blk switch (port) {
                         .host_ro => |path| .{ .dst = m.dst, .src = .{ .host_ro = path } },
                         .host_rw => |path| .{ .dst = m.dst, .src = .{ .host_rw = path } },
@@ -263,7 +265,7 @@ pub const Executor = struct {
                         // mapping and the payload holds no handle to the host
                         // staging dir.
                         .secrets => |map| secrets_blk: {
-                            const staged = try createSecretsStagingDir(io, alloc, jc.dir(), jc.fqid(), secrets_count);
+                            const staged = try createSecretsStagingDir(io, alloc, job_dir, secrets_count);
                             secrets_count += 1;
                             errdefer {
                                 staged.dir.close(io);
@@ -325,7 +327,7 @@ pub const Executor = struct {
                 },
                 .private => try setupTun(alloc, &networks, &tuns, n.name, false, -1),
                 .internet => |token| {
-                    const port = jc.system().get_port(token) orelse return error.UnknownPort;
+                    const port = jc.lookupPort(token) orelse return error.UnknownPort;
                     switch (port) {
                         .internet => {},
                         else => return error.InvalidInternetPort,
@@ -333,7 +335,7 @@ pub const Executor = struct {
                     try setupTun(alloc, &networks, &tuns, n.name, true, -1);
                 },
                 .log => |token| {
-                    const port = jc.system().get_port(token) orelse return error.UnknownPort;
+                    const port = jc.lookupPort(token) orelse return error.UnknownPort;
                     const file: std.Io.File = switch (port) {
                         .stdout => |w| fileOfWriter(w),
                         .stderr => |w| fileOfWriter(w),
@@ -353,14 +355,14 @@ pub const Executor = struct {
             .closed => .closed,
             .empty => .empty,
             .attach => |p| blk: {
-                const port = jc.system().get_port(p) orelse return error.UnknownPort;
+                const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stdin => |r| .{ .file = fileOfReader(r) },
                     else => return error.InvalidStdinPort,
                 };
             },
             .port => |p| blk: {
-                const port = jc.system().get_port(p) orelse return error.UnknownPort;
+                const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 switch (port) {
                     .stdin => |r| break :blk .{ .file = fileOfReader(r) },
                     else => return error.InvalidStdinPort,
@@ -373,7 +375,7 @@ pub const Executor = struct {
             .closed => .closed,
             .log => .{ .file = jc.openLog("stdout").file_writer.file },
             .port => |p| blk: {
-                const port = jc.system().get_port(p) orelse return error.UnknownPort;
+                const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stdout => |w| .{ .file = fileOfWriter(w) },
                     else => .{ .file = jc.openLog("stdout").file_writer.file },
@@ -386,7 +388,7 @@ pub const Executor = struct {
             .closed => .closed,
             .log => .{ .file = jc.openLog("stderr").file_writer.file },
             .port => |p| blk: {
-                const port = jc.system().get_port(p) orelse return error.UnknownPort;
+                const port = jc.lookupPort(p) orelse return error.UnknownPort;
                 break :blk switch (port) {
                     .stderr => |w| .{ .file = fileOfWriter(w) },
                     else => .{ .file = jc.openLog("stderr").file_writer.file },
@@ -651,9 +653,13 @@ const StagedSecrets = struct {
 /// mount. It prefers /dev/shm so the secret bytes never land on disk-backed
 /// storage, and falls back to the job scratch when no tmpfs is available
 /// there.
-fn createSecretsStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, fqid: sys.FQJobID, n: u32) !StagedSecrets {
-    const hex = fqid.toString();
-    const name = try std.fmt.allocPrint(alloc, "want-secrets-{s}-{d}", .{ hex[0..], n });
+fn createSecretsStagingDir(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, n: u32) !StagedSecrets {
+    // The staging name must not collide with a concurrent job's (the old name
+    // embedded the job id); carry a fresh random nonce instead.
+    var nonce_bytes: [8]u8 = undefined;
+    std.Io.random(io, &nonce_bytes);
+    const nonce = std.mem.readInt(u64, &nonce_bytes, .little);
+    const name = try std.fmt.allocPrint(alloc, "secrets-{x}-{d}", .{ nonce, n });
     defer alloc.free(name);
 
     // A stale dir from a crashed run would otherwise be reused; remove it
@@ -734,7 +740,7 @@ fn resolveLowerLayer(
             return dir;
         },
         .port => |p| {
-            const port = jc.system().get_port(p) orelse return error.UnknownPort;
+            const port = jc.lookupPort(p) orelse return error.UnknownPort;
             const path = switch (port) {
                 .host_ro => |path| path,
                 .host_rw => |path| path,
@@ -762,14 +768,14 @@ fn resolveUpperLayer(
 ) !config.OverlayUpper {
     switch (src) {
         .drive => {
-            const dir = try createDriveDir(io, jc.dir(), drive_count.*);
+            const dir = try createDriveDir(io, try jc.dir(), drive_count.*);
             drive_count.* += 1;
             try keep.append(alloc, dir);
             return .{ .dir = @intCast(dir.handle) };
         },
         .tmpfs => |max_size| return .{ .tmpfs = max_size },
         .port => |p| {
-            const port = jc.system().get_port(p) orelse return error.UnknownPort;
+            const port = jc.lookupPort(p) orelse return error.UnknownPort;
             const path = switch (port) {
                 .host_rw => |path| path,
                 else => return error.UnsupportedOverlayUpper,

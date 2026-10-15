@@ -75,7 +75,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, system: *sys.System, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -102,9 +102,9 @@ pub const Executor = struct {
             .file => |t| try download.execFile(jc, t),
             .tree => |t| try download.execTree(jc, t),
             .oci_image => |t| try download.execOciImage(jc, t),
-            .checked => |t| try download.execChecked(jc, t),
+            .checked => |t| try download.execChecked(system, jc, t),
             .git_commit_tree => |t| try download.execGitCommitTree(&self.git_import_cache, jc, t),
-            .git_set_ref => |t| try upload.execGitSetBranch(jc, self.linux, self.state_dir, t),
+            .git_set_ref => |t| try upload.execGitSetBranch(system, jc, self.linux, self.state_dir, t),
             .push_github_release => |t| try github.execReleaseUpload(jc, self.github_api_base, t),
             .push_oci_image => |t| try push_oci_image.execPushOCIImage(jc, t),
             .pages_deploy => |t| try cloudflare.execPagesDeploy(jc, self.pages_base, t),

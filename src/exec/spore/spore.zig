@@ -421,6 +421,10 @@ fn compileOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: CompileTask) !sys.Result
 /// spore.Session.runTests.
 const TestSpawner = struct {
     jc: *sys.Ctx,
+    /// do_not_cache records that a test's mvm.apply child result was marked
+    /// do_not_cache (the test read a cache mount). Tests run concurrently, so
+    /// the flag is atomic. See Result.Ok.do_not_cache.
+    do_not_cache: std.atomic.Value(bool) = .init(false),
 };
 
 /// TestSpawn is the opaque Spawned handle for one test: it holds the child's
@@ -429,7 +433,7 @@ const TestSpawner = struct {
 const TestSpawn = struct {
     jc: *sys.Ctx,
     alloc: std.mem.Allocator,
-    id: sys.Ctx.JobID,
+    id: sys.Ctx.JobHandle,
 };
 
 fn testSpawn(data: *anyopaque, alloc: std.mem.Allocator, io: std.Io, proc: myc.AnyValue) anyerror!spore.Session.Spawned {
@@ -462,11 +466,12 @@ fn testStart(data: *anyopaque, spawned: spore.Session.Spawned) anyerror!void {
 }
 
 fn testWait(data: *anyopaque, io: std.Io, spawned: spore.Session.Spawned) anyerror!spore.Session.WaitResult {
-    _ = data;
+    const ts: *TestSpawner = @ptrCast(@alignCast(data));
     const h: *TestSpawn = @ptrCast(@alignCast(spawned));
     const fut = try h.jc.future(h.id);
     const res = try fut.await(io);
     h.alloc.destroy(h);
+    if (res == .ok and res.ok.do_not_cache) ts.do_not_cache.store(true, .monotonic);
     return switch (res) {
         .ok => .{ .err = null },
         .err => |e| .{ .err = e },
@@ -506,7 +511,7 @@ fn runTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.Resu
         .wait = testWait,
     };
     const result = try spore.Session.runTests(alloc, io, ro, wo, mod, runner);
-    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Session.RunResult, io, wo, result) } };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Session.RunResult, io, wo, result), .do_not_cache = ts.do_not_cache.load(.monotonic) } };
 }
 
 /// ModuleRun bundles a module's path (fully prefixed) with the id of its
@@ -514,7 +519,7 @@ fn runTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunTestsTask) !sys.Resu
 /// since the parent's children array reallocates between spawns.
 const ModuleRun = struct {
     path: []const u8,
-    id: sys.Ctx.JobID,
+    id: sys.Ctx.JobHandle,
 };
 
 /// runAllTestsOp walks every source root of `t`, finds each module that has
@@ -558,9 +563,11 @@ fn runAllTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunAllTestsTask) !sy
     // Await each and marshal the aggregated groups.
     const groups = try alloc.alloc(spore.Session.ModuleResults, paths.len);
     defer alloc.free(groups);
+    var do_not_cache = false;
     for (paths, 0..) |_, i| {
         const fut = try jc.future(runs[i].id);
         const res = try fut.await(io);
+        if (res == .ok and res.ok.do_not_cache) do_not_cache = true;
         const module = try myc.String.init(io, wo, runs[i].path);
         groups[i] = switch (res) {
             .ok => |v| .{
@@ -574,7 +581,7 @@ fn runAllTestsOp(jc: *sys.Ctx, alloc: std.mem.Allocator, t: RunAllTestsTask) !sy
         };
     }
     const all = try zigcelium.marshal([]spore.Session.ModuleResults, io, wo, groups);
-    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Session.AllResults, io, wo, all) } };
+    return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(spore.Session.AllResults, io, wo, all), .do_not_cache = do_not_cache } };
 }
 
 /// collectTestModulePaths walks each source root and returns the prefixed

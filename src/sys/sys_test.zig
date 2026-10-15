@@ -37,8 +37,9 @@ fn testExecDeinit(userdata: *anyopaque) void {
     _ = userdata;
 }
 
-fn testExec(userdata: *anyopaque, ctx: *Ctx, task: Task) anyerror!Result {
+fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerror!Result {
     _ = userdata;
+    _ = system;
     // Copy the packed field out before slicing: a pointer into the packed
     // Task cannot coerce to a normal pointer in Zig 0.17.
     const op_name = task.op_name;
@@ -118,7 +119,7 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(job_mod.Job);
-    parent.* = try job_mod.Job.init(system, null, dir, rw.ro(), task, fqid, try systemLimit());
+    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try systemLimit());
     return .{ parent, task };
 }
 

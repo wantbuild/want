@@ -36,6 +36,9 @@ pub const Plan = models.Plan;
 const Self = @This();
 
 jc: sys.Ctx,
+/// system backs the planner's marshalling and its jobs/port setup; it
+/// outlives every job the planner spawns.
+system: *sys.System,
 /// cfgfs is a filtered version of the filesystem containing only what is
 /// relevant for the Plan.
 cfgfs: wantfs.Segment,
@@ -91,6 +94,10 @@ dep_roots: []*spore.WantFSSource = &.{},
 session: ?*spore.Session = null,
 
 // Begin Planning state
+/// do_not_cache is true when a dep proc's result was marked do_not_cache (it
+/// read a cache mount): the Plan, and the plan job's result, are do_not_cache
+/// then.
+do_not_cache: bool = false,
 /// modcfg is the module config parsed from the root WANT file; null until
 /// run parses it.
 modcfg: ?models.ModuleConfig = null,
@@ -115,7 +122,7 @@ diagnostics: std.array_list.Managed([]u8),
 /// carried into every dep proc's BuildCtx. The caller owns `submods`,
 /// `stdlib`, and `metadata`: the Planner and the Plan it returns borrow them,
 /// and must not outlive them.
-pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8, stdlib: wantfs.Segment, metadata: myccanon.NS) !Self {
+pub fn init(system: *sys.System, jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submods: []const []const u8, stdlib: wantfs.Segment, metadata: myccanon.NS) !Self {
     var i: usize = 1;
     while (i < submods.len) : (i += 1) {
         if (std.mem.order(u8, submods[i - 1], submods[i]) != .lt) return error.SubmodsNotSorted;
@@ -146,7 +153,7 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
     cfg_srcs[1] = stdlib_wf.source();
     cfg_srcs[1].prefix = "want:";
 
-    const prelude = try buildPrelude(alloc, jc, stdlib);
+    const prelude = try buildPrelude(alloc, system, jc, stdlib);
     errdefer alloc.free(prelude);
 
     // The sessions allocate churn (source slices, compiler and VM scratch,
@@ -169,6 +176,7 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
 
     return .{
         .jc = jc,
+        .system = system,
         .cfgfs = cfgfs,
         .submods = submods,
         .alloc = alloc,
@@ -187,7 +195,7 @@ pub fn init(jc: sys.Ctx, alloc: std.mem.Allocator, cfgfs: wantfs.Segment, submod
 /// seeded with. Ctx and FS name the build context and FS types, so a WANT can
 /// write `\(_: Ctx) FS LATEST` without imports; LATEST is the compiled-in want
 /// stdlib as an FS value, the filesystem the default "want" dep returns.
-fn buildPrelude(alloc: std.mem.Allocator, jc: sys.Ctx, stdlib: wantfs.Segment) ![]spore.Binding {
+fn buildPrelude(alloc: std.mem.Allocator, system: *sys.System, jc: sys.Ctx, stdlib: wantfs.Segment) ![]spore.Binding {
     const io = jc.io;
     const prelude = try alloc.alloc(spore.Binding, 3);
     errdefer alloc.free(prelude);
@@ -195,7 +203,7 @@ fn buildPrelude(alloc: std.mem.Allocator, jc: sys.Ctx, stdlib: wantfs.Segment) !
     prelude[1] = try anyTypeBinding(io, jc.store.wo(), "FS", models.MycFS);
     prelude[2] = .{
         .name = "LATEST",
-        .value = try jc.system().makeAnyValue(wantfs.Segment, io, stdlib),
+        .value = try system.makeAnyValue(wantfs.Segment, io, stdlib),
     };
     return prelude;
 }
@@ -639,7 +647,7 @@ fn resolveDeps(self: *Self) !void {
 
     // Spawn every dep first so they resolve concurrently; the ids are awaited
     // in declaration order below.
-    const ids = try alloc.alloc(sys.Ctx.JobID, deps.len);
+    const ids = try alloc.alloc(sys.Ctx.JobHandle, deps.len);
     defer alloc.free(ids);
     for (deps, 0..) |dep, i| ids[i] = try self.spawnDep(dep);
 
@@ -700,9 +708,9 @@ fn checkDepName(self: *Self, name: []const u8, prior: []const models.Dep) !void 
 /// the proc is applied to a BuildCtx carrying the plan job's sys (jobs) port,
 /// the module's cfgfs as its input, and the build's metadata namespace. The
 /// job's ok value is the dep's FS.
-fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
+fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobHandle {
     const io = self.jc.io;
-    const sys_port = try self.jc.system().add_port(.sys);
+    const sys_port = try self.system.add_port(.sys);
     const ctx = models.BuildCtx{
         .jobs = .{ .token = sys_port.token },
         .input = self.cfgfs,
@@ -710,9 +718,9 @@ fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
     };
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(exec.mvm.OP_APPLY),
-        .input = try self.jc.system().makeAnyValue(exec.mvm.ApplyTask, io, .{
-            .main = try self.jc.system().makeAnyValue(models.DepWork, io, dep.build),
-            .input = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
+        .input = try self.system.makeAnyValue(exec.mvm.ApplyTask, io, .{
+            .main = try self.system.makeAnyValue(models.DepWork, io, dep.build),
+            .input = try self.system.makeAnyValue(models.BuildCtx, io, ctx),
         }),
     };
     const id = try self.jc.spawn(task, self.jc.limits);
@@ -724,7 +732,7 @@ fn spawnDep(self: *Self, dep: models.Dep) !sys.Ctx.JobID {
 /// awaitDep waits for one dep job and unwraps its result as the dep's FS. A
 /// failed job (or an unreadable result) is reported into diagnostics and
 /// surfaces as error.InvalidDep.
-fn awaitDep(self: *Self, dep: models.Dep, id: sys.Ctx.JobID) !wantfs.Segment {
+fn awaitDep(self: *Self, dep: models.Dep, id: sys.Ctx.JobHandle) !wantfs.Segment {
     const io = self.jc.io;
     const alloc = self.alloc;
     const fut = self.jc.future(id) catch |err| {
@@ -740,7 +748,8 @@ fn awaitDep(self: *Self, dep: models.Dep, id: sys.Ctx.JobID) !wantfs.Segment {
     };
     switch (res) {
         .ok => |ok| {
-            return self.jc.system().unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
+            if (ok.do_not_cache) self.do_not_cache = true;
+            return self.system.unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
                 try self.report("plan: dep \"{s}\": result is not a filesystem: {s}", .{ dep.name, @errorName(err) });
                 return error.InvalidDep;
             };

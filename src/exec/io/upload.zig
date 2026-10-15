@@ -39,9 +39,9 @@ pub const op_names = [_][]const u8{OP_GIT_SET_REF};
 /// contents of `$HOME/.ssh`) is mounted at the container's `$HOME/.ssh` as
 /// a tmpfs the linux executor unpacks from a memfd, so git and ssh use the
 /// credential directly. Nothing secret enters the store or host disk.
-pub fn execGitSetBranch(ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: std.Io.Dir, task: GitSetRefTask) !sys.Result {
+pub fn execGitSetBranch(system: *sys.System, ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: std.Io.Dir, task: GitSetRefTask) !sys.Result {
     const io = ctx.io;
-    const system = ctx.system();
+    const job_dir = try ctx.dir();
 
     var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
     defer arena_state.deinit();
@@ -49,7 +49,7 @@ pub fn execGitSetBranch(ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: s
 
     // Validate the capability here so a non-secrets port fails as a clear
     // InvalidCredsPort rather than as a mount error.
-    const cap = system.get_port(task.creds) orelse return error.UnknownCredsPort;
+    const cap = ctx.lookupPort(task.creds) orelse return error.UnknownCredsPort;
     switch (cap) {
         .secrets => {},
         else => return error.InvalidCredsPort,
@@ -59,17 +59,17 @@ pub fn execGitSetBranch(ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: s
 
     // Learn the remote tip before committing: `git ls-remote` exits 0 with
     // empty output when the ref does not exist yet (the unborn case).
-    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
         .argv = &.{ "ls-remote", task.url, task.ref },
         .creds = task.creds,
         .capture = "ls-remote.txt",
     });
-    const ls_output = try ctx.dir().readFileAlloc(io, "ls-remote.txt", arena, .limited(1 << 20));
+    const ls_output = try job_dir.readFileAlloc(io, "ls-remote.txt", arena, .limited(1 << 20));
     const unborn = firstToken(ls_output) == null;
 
     // A fresh repository per op. `-b upload` points HEAD at the staging
     // branch, so the fetched tip and the new commit land on it.
-    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
         .argv = &.{ "init", "-b", upload_branch, work_path },
     });
 
@@ -77,18 +77,18 @@ pub fn execGitSetBranch(ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: s
     // staging branch at it; the commit below then has it as parent.
     if (!unborn) {
         const refspec = try std.fmt.allocPrint(arena, "{s}:{s}", .{ task.ref, local_branch });
-        _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+        _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
             .argv = &.{ git_dir_opt, "fetch", "--depth=1", "--no-tags", "--update-head-ok", task.url, refspec },
             .creds = task.creds,
         });
     }
 
     // Stage the commit tree and commit it.
-    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
         .argv = &.{ git_dir_opt, work_tree_opt, "add", "-A" },
         .tree = task.commit_tree,
     });
-    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
         .argv = &.{ git_dir_opt, work_tree_opt, "commit", "-m", task.commit_msg },
         .tree = task.commit_tree,
     });
@@ -96,7 +96,7 @@ pub fn execGitSetBranch(ctx: *sys.Ctx, linux: *linux_exec.Executor, state_dir: s
     // Push without force: git rejects the update when the remote moved,
     // which is the ff-only guarantee this op promises.
     const push_refspec = try std.fmt.allocPrint(arena, "HEAD:{s}", .{task.ref});
-    _ = try spawnGit(ctx, linux, state_dir, arena, env, .{
+    _ = try spawnGit(system, ctx, linux, state_dir, arena, env, .{
         .argv = &.{ git_dir_opt, "push", task.url, push_refspec },
         .creds = task.creds,
     });
@@ -177,6 +177,7 @@ const GitStep = struct {
 /// spawnGit runs one git command in a container. It returns the container's
 /// result and fails with error.GitCommandFailed on a nonzero exit.
 fn spawnGit(
+    system: *sys.System,
     ctx: *sys.Ctx,
     linux: *linux_exec.Executor,
     state_dir: std.Io.Dir,
@@ -185,8 +186,8 @@ fn spawnGit(
     step: GitStep,
 ) !linux_exec.CSpawnResult {
     const io = ctx.io;
-    const system = ctx.system();
     const wo = ctx.store.wo();
+    const job_dir = try ctx.dir();
 
     // Networking: every git step gets a TUN interface backed by an internet
     // capability, so ssh can reach real remotes. The capability is interned
@@ -207,8 +208,8 @@ fn spawnGit(
 
     // The work dir is a subdir of the job scratch (bound read-write at
     // work_path), so repository state is visible host-side while it exists.
-    try ctx.dir().createDirPath(io, "work");
-    const work_dir = try ctx.dir().openDir(io, "work", .{});
+    try job_dir.createDirPath(io, "work");
+    const work_dir = try job_dir.openDir(io, "work", .{});
     defer work_dir.close(io);
     var work_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const work_abs_len = try std.Io.Dir.realPath(work_dir, io, &work_abs_buf);
@@ -265,7 +266,7 @@ fn spawnGit(
     var stdout_port: ?sys.System.MycPort = null;
     defer if (stdout_port) |p| system.drop_port(p);
     if (step.capture) |name| {
-        const file = try ctx.dir().createFile(io, name, .{ .truncate = true });
+        const file = try job_dir.createFile(io, name, .{ .truncate = true });
         const writer = try alloc.create(std.Io.File.Writer);
         const writer_buf = try alloc.create([4096]u8);
         writer.* = std.Io.File.Writer.init(file, io, writer_buf);

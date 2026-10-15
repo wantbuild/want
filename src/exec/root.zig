@@ -331,12 +331,12 @@ pub const Executor = struct {
         self.state_dir.close(self.io);
     }
 
-    fn execImpl(userdata: *anyopaque, jc: *sys.Ctx, task: sys.Task) anyerror!sys.Result {
+    fn execImpl(userdata: *anyopaque, system: *sys.System, jc: *sys.Ctx, task: sys.Task) anyerror!sys.Result {
         const self: *Executor = @ptrCast(@alignCast(userdata));
-        return self.exec(jc, task);
+        return self.exec(system, jc, task);
     }
 
-    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, system: *sys.System, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         // Copy the packed field out before slicing: a pointer into the packed
         // Task cannot coerce to a normal pointer in Zig 0.17.
         const task_op_name = task.op_name;
@@ -346,10 +346,6 @@ pub const Executor = struct {
 
             const op = task_op_name.str();
             const uses_cache = taskUsesCache(jc, op, task);
-            // A task that reads a cache mount is non-hermetic; record it on the
-            // root job so no result derived from its subtree is cached (see
-            // shouldStore).
-            if (uses_cache) jc.system().markNonHermetic(jc.fqid());
             const cacheable = shouldCache(op) and !uses_cache;
 
             // First cache probe, deliberately outside the single-flight: a hit
@@ -389,21 +385,30 @@ pub const Executor = struct {
                 .linux => self.linux.exec(jc, task),
                 .wasm => self.wasm.exec(jc, task),
                 .mvm => self.mvm.exec(jc, task),
-                .io => self.io_exec.exec(jc, task),
+                .io => self.io_exec.exec(system, jc, task),
                 .spore => self.spore.exec(jc, task),
-                .want => self.want.exec(jc, task),
+                .want => self.want.exec(system, jc, task),
             };
-            const handled = catchSystemError(jc, result);
+            var handled = catchSystemError(jc, result);
+
+            // A task that reads a cache mount depends on state outside the
+            // store, so its result must never be cached. Mark the result
+            // (Result.Ok.do_not_cache) so executors that derive a result from
+            // it can carry the mark forward.
+            if (uses_cache) {
+                if (handled) |*h| {
+                    if (h.* == .ok) h.ok.do_not_cache = true;
+                } else |_| {}
+            }
 
             // Cache store: only successful results are cached (the Cache
-            // contract), only for ops matched by shouldCache, never when the
-            // result is marked do_not_cache (the op had side effects), and
-            // never when the root job's subtree touched non-hermetic state (a
-            // cache mount): a later run of the same task could observe
-            // different state, so reusing this result would be unsound.
+            // contract), only for ops matched by shouldCache, and never when
+            // the result is marked do_not_cache: the op had side effects, or
+            // it read a cache mount (a later run could observe different
+            // state), so reusing this result would be unsound.
             // Best-effort: a failed write does not fail the job.
             if (handled) |h| {
-                if (h == .ok and cacheable and !h.ok.do_not_cache and !jc.system().hasNonHermetic(jc.fqid())) {
+                if (h == .ok and cacheable and !h.ok.do_not_cache) {
                     self.cache.put(jc.io, task, jc.fqid(), h.ok.value) catch |err| {
                         logCacheError("put", err);
                     };

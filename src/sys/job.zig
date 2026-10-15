@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
+const Capability = @import("sys.zig").Capability;
 const resource = @import("resource.zig");
 const Resources = resource.Resources;
 const ResourceSet = resource.ResourceSet;
@@ -26,7 +27,10 @@ pub const Task = packed struct {
 // methods are system errors (cancelled, timeout, I/O, async, &c), distinct from
 // application errors which are carried in Result.err.
 pub const Result = union(enum) {
+    /// ok means the Job completed successfully.
     ok: Ok,
+    /// err is diagnostic information from the Task about why it failed.
+    /// err is never cached.
     err: myc.AnyValue,
 
     // Ok is a successful Result: the value the op produced, plus where the
@@ -36,7 +40,11 @@ pub const Result = union(enum) {
     //
     // do_not_cache marks a successful result the executor cache must not
     // store: the op had side effects, so running it again is the point
-    // (want.sink, a publish build). Errors are never cached anyway.
+    // (want.sink, a publish build), or it depended on state outside the
+    // content-addressed store (a cache mount), so a cached reuse could
+    // observe stale state. Executors that derive a result from a
+    // do_not_cache result must carry the mark forward (see Executor.exec in
+    // the exec root). Errors are never cached anyway.
     pub const Ok = struct {
         value: myc.AnyValue,
         computed_by: ?FQJobID = null,
@@ -61,79 +69,26 @@ pub const JobState = enum(u2) {
     done = 3,
 };
 
-// JobInfo is a sumary of all the Job information
-pub const JobInfo = struct {
-    task: Task,
-    /// op_name is the task's op name, carried inline.
-    op_name: myccanon.SmallString,
-    /// state is the job's lifecycle: spawned until the job is admitted,
-    /// queued while it waits for a worker, running once a worker has picked it
-    /// up, done once it has an outcome.
-    state: union(JobState) {
-        spawned: struct {
-            spawned_at: std.Io.Timestamp,
-        },
-        queued: struct {
-            spawned_at: std.Io.Timestamp,
-            queued_at: std.Io.Timestamp,
-        },
-        running: struct {
-            spawned_at: std.Io.Timestamp,
-            queued_at: std.Io.Timestamp,
-            running_at: std.Io.Timestamp,
-        },
-        done: Done,
-    },
+pub const JobID = Ctx.JobHandle;
 
-    // Done is information only available when the job is done.
-    pub const Done = struct {
-        spawned_at: std.Io.Timestamp,
-        queued_at: std.Io.Timestamp,
-        running_at: std.Io.Timestamp,
-        done_at: std.Io.Timestamp,
-
-        result: anyerror!Result,
-    };
-
-    pub fn opName(self: *const JobInfo) []const u8 {
-        return self.op_name.str();
-    }
-};
-
-pub const JobID = u32;
-
-/// JobDone is the recorded outcome of a finished job.
-pub const JobDone = JobInfo.Done;
-
-/// JobFuture is a handle to a started child job's result, awaited through the
-/// system's JobQueue. Unlike the runtime future it replaces, it may be awaited
-/// more than once: every await returns the recorded result.
-pub const JobFuture = struct {
-    job: *Job,
-
-    pub fn await(self: JobFuture, io: std.Io) anyerror!Result {
-        _ = io;
-        return self.job.await();
-    }
-};
-
+/// Job holds all of the state for a single Job.
 pub const Job = struct {
     system: *System,
-    task: Task,
-    input_store: stores.RO,
-    dir: std.Io.Dir,
-    fqid: FQJobID,
-
     /// parent is the job that spawned this one (null for a root job). Claims
     /// walk it up to the root.
     parent: ?*Job,
     /// limit is the ceiling set at spawn: neither this job nor its subtree may
     /// hold more than this.
     limit: Resources,
+    task: Task,
+    input_store: stores.RO,
+    dir: Lazy(std.Io.Dir),
+    fqid: FQJobID,
+
     /// budget is one semaphore per resource, capacity = limit, tracking how
     /// much this job's subtree currently holds.
     budget: ResourceSet,
-
+    taskfile_written: std.Io.Future(void) = .{ .any_future = null, .result = {} },
     children: std.ArrayList(*Job) = .empty,
     /// children_lock guards the in-memory `children` list. A Job may be
     /// spawned into from several threads at once (e.g. a spore Session that
@@ -150,7 +105,7 @@ pub const Job = struct {
     /// running is true while a worker or a helping thread runs runAsync.
     /// Guarded by System.jobs.mutex.
     running: bool = false,
-    done: ?JobInfo.Done = null,
+    done: ?Ctx.JobInfo.Done = null,
     /// spawned_at is when the job was created. queued_at and running_at are
     /// the admission and pickup times; they are null before the job reaches
     /// that state. All three are guarded by System.jobs.mutex, and are copied
@@ -173,8 +128,49 @@ pub const Job = struct {
     /// future cannot interrupt a waitpid, so the container must die first.
     kill_pgid: std.atomic.Value(i32) = .init(0),
 
-    pub fn init(system: *System, parent: ?*Job, dir: std.Io.Dir, ro: stores.RO, task: Task, fqid: FQJobID, limit: Resources) !Job {
-        try dir.writeFile(system.io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) });
+    fn setup(self: *Job) void {
+        if (self.taskfile_written.any_future != null) return;
+        const io = self.system.io;
+        self.taskfile_written = io.async(writeTaskFile, .{ io, &self.dir, self.task });
+    }
+
+    /// writeTaskFile writes the job's task record into its scratch dir. It
+    /// runs on a background task and unwrapping the dir is what triggers the
+    /// dir's delayed setup, so setup overlaps with the job's execution.
+    fn writeTaskFile(io: std.Io, job_dir: *Lazy(std.Io.Dir), task: Task) void {
+        const dir = job_dir.unwrap(io) catch |err| {
+            std.log.err("job task file: dir setup failed: {any}", .{err});
+            return;
+        };
+        dir.writeFile(io, .{ .sub_path = "task", .data = std.mem.asBytes(&task) }) catch |err| {
+            std.log.err("job task file: write failed: {any}", .{err});
+        };
+    }
+
+    /// setupDir is the delayed setup for Job.dir (see Lazy): it creates the
+    /// job's scratch directory under the state dir, opens it, and links it to
+    /// its parent. It runs on the background task started by setup.
+    pub fn setupDir(user: *anyopaque, io: std.Io) anyerror!std.Io.Dir {
+        const self: *Job = @ptrCast(@alignCast(user));
+        const hex_name = self.fqid.toString();
+        var job_path_buf: [4 + 32 + 1]u8 = undefined;
+        const job_path = try std.fmt.bufPrint(&job_path_buf, "job/{s}", .{hex_name[0..]});
+        try self.system.state_dir.createDirPath(io, job_path);
+        const dir = try self.system.state_dir.openDir(io, job_path, .{ .iterate = true });
+        errdefer dir.close(io);
+
+        if (self.parent) |p| {
+            const parent_dir = try p.dir.unwrap(io);
+            var parent_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const parent_path_len = try std.Io.Dir.realPath(parent_dir, io, &parent_path_buf);
+            var link_buf: [4 + 32 + 7 + 1]u8 = undefined;
+            const link = try std.fmt.bufPrint(&link_buf, "job/{s}/parent", .{hex_name[0..]});
+            try self.system.state_dir.symLink(io, parent_path_buf[0..parent_path_len], link, .{ .is_directory = true });
+        }
+        return dir;
+    }
+
+    pub fn init(system: *System, parent: ?*Job, dir: Lazy(std.Io.Dir), ro: stores.RO, task: Task, fqid: FQJobID, limit: Resources) !Job {
         return .{
             .fqid = fqid,
             .dir = dir,
@@ -237,7 +233,7 @@ pub const Job = struct {
         const spawned_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
         return .{
             .fqid = fqid,
-            .dir = dir,
+            .dir = .initReady(dir),
             .input_store = undefined,
             .parent = null,
             .limit = limit,
@@ -286,14 +282,19 @@ pub const Job = struct {
             self.system.alloc.destroy(child);
         }
         self.children.deinit(self.system.alloc);
-        self.dir.close(self.system.io);
+        // The background setup task writes the task file and may be setting
+        // the dir up; wait for it before the dir goes away.
+        self.taskfile_written.await(self.system.io);
+        if (self.dir.payload) |dir| dir.close(self.system.io);
     }
 
     /// start admits the job to the system's JobQueue: it runs as soon as a
     /// worker picks it up, and the queue's pool bounds how many jobs run at
     /// once. A second start of a queued or running job is rejected.
     pub fn start(self: *Job) !void {
-        return self.system.jobs.start(self);
+        try self.system.jobs.start(self);
+        // Set the scratch dir up in the background while the job runs.
+        self.setup();
     }
 
     /// await waits for the job's result. While it waits, the queue runs other
@@ -360,7 +361,7 @@ pub const Job = struct {
     }
 
     // info return info about the job
-    pub fn info(self: *Job) JobInfo {
+    pub fn info(self: *Job) Ctx.JobInfo {
         self.system.lock.lockSharedUncancelable(self.system.io);
         defer self.system.lock.unlockShared(self.system.io);
 
@@ -373,7 +374,7 @@ pub const Job = struct {
         if (state.done) |done| {
             return .{
                 .task = self.task,
-                .op_name = self.task.op_name,
+                .fqid = self.fqid,
                 .state = .{ .done = done },
             };
         }
@@ -381,7 +382,7 @@ pub const Job = struct {
         if (state.running) {
             return .{
                 .task = self.task,
-                .op_name = self.task.op_name,
+                .fqid = self.fqid,
                 .state = .{ .running = .{
                     .spawned_at = state.spawned_at,
                     .queued_at = state.queued_at orelse state.spawned_at,
@@ -393,7 +394,7 @@ pub const Job = struct {
         if (state.queued) {
             return .{
                 .task = self.task,
-                .op_name = self.task.op_name,
+                .fqid = self.fqid,
                 .state = .{ .queued = .{
                     .spawned_at = state.spawned_at,
                     .queued_at = state.queued_at orelse state.spawned_at,
@@ -403,7 +404,7 @@ pub const Job = struct {
 
         return .{
             .task = self.task,
-            .op_name = self.task.op_name,
+            .fqid = self.fqid,
             .state = .{ .spawned = .{ .spawned_at = state.spawned_at } },
         };
     }
@@ -411,7 +412,7 @@ pub const Job = struct {
     fn run(self: *Job) !Result {
         self.logStart();
         var jc = self.ctx();
-        const result = self.system.execs.exec(self.system.execs.userdata, &jc, self.task);
+        const result = self.system.execs.exec(self.system.execs.userdata, self.system, &jc, self.task);
         self.logEnd(result);
         return result;
     }
@@ -661,8 +662,12 @@ pub const Job = struct {
             return lw;
         }
 
+        const dir = self.dir.unwrap(io) catch |err| {
+            std.debug.panic("failed to set up job dir: {s}", .{@errorName(err)});
+        };
+
         if (!self.log_dir_created) {
-            self.dir.createDirPath(io, "log") catch {};
+            dir.createDirPath(io, "log") catch {};
             self.log_dir_created = true;
         }
 
@@ -672,7 +677,7 @@ pub const Job = struct {
         const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
         defer alloc.free(log_path);
 
-        const file = self.dir.createFile(io, log_path, .{}) catch @panic("failed to create log file");
+        const file = dir.createFile(io, log_path, .{}) catch @panic("failed to create log file");
         errdefer file.close(io);
 
         const buf = alloc.alloc(u8, 4096) catch @panic("OOM");
@@ -696,7 +701,8 @@ pub const Job = struct {
             names.deinit(alloc);
         }
 
-        var log_dir = self.dir.openDir(self.system.io, "log", .{ .iterate = true }) catch |err| {
+        const dir = try self.dir.unwrap(self.system.io);
+        var log_dir = dir.openDir(self.system.io, "log", .{ .iterate = true }) catch |err| {
             if (err == error.FileNotFound) return names.toOwnedSlice(alloc);
             return err;
         };
@@ -750,7 +756,8 @@ pub const Job = struct {
         const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
         defer alloc.free(log_path);
 
-        const file = self.dir.openFile(io, log_path, .{ .mode = .read_only }) catch {
+        const dir = self.dir.unwrap(io) catch return null;
+        const file = dir.openFile(io, log_path, .{ .mode = .read_only }) catch {
             // No log stream under this name: give back the dupe before
             // reporting the miss (return null is not an error path).
             alloc.free(name_dupe);
@@ -805,15 +812,16 @@ const job_Ctx_vtable = Ctx.VTable(Job){
     .future = CtxFuture,
     .inspect = CtxInspect,
     .await_any = CtxAwaitAny,
+
+    .info = Job.info,
     .output = CtxOutput,
+    .set_output = CtxSetOutput,
     .claim = Job.acquire,
-    .input_store = CtxInputStore,
+    .input = CtxInput,
     .open_log = Job.openLog,
     .dir = CtxDir,
-    .task = CtxTask,
-    .fqid = CtxFqid,
-    .system = CtxSystem,
     .kill_pgid = CtxKillPgid,
+    .lookup_port = CtxLookupPort,
 };
 
 /// job_Ctx_vtable_erased is job_Ctx_vtable with its receivers erased;
@@ -833,41 +841,39 @@ fn CtxCancel(self: *Job, jid: JobID) anyerror!void {
 }
 
 /// CtxFuture resolves the started child job `jid` to an awaitable handle.
-fn CtxFuture(self: *Job, jid: JobID) anyerror!JobFuture {
+fn CtxFuture(self: *Job, jid: JobID) anyerror!Ctx.Future {
     const child = try self.getChild(jid);
     if (!child.started()) return error.JobNotStarted;
     return .{ .job = child };
 }
 
 /// CtxInspect reports the state of the child job `jid`.
-fn CtxInspect(self: *Job, jid: JobID) anyerror!JobInfo {
+fn CtxInspect(self: *Job, jid: JobID) anyerror!Ctx.JobInfo {
     const child = try self.getChild(jid);
     return child.info();
 }
 
 /// CtxOutput returns the job's out-of-band result slot.
-fn CtxOutput(self: *Job) *?Result {
-    return &self.output;
+fn CtxOutput(self: *Job) ?Result {
+    return self.output;
 }
 
-/// CtxInputStore returns the store the job's task input was posted to.
-fn CtxInputStore(self: *Job) stores.RO {
-    return self.input_store;
+/// CtxSetOutput records a result in the job's out-of-band slot.
+fn CtxSetOutput(self: *Job, result: Result) void {
+    self.output = result;
 }
 
-/// CtxDir returns the job's private scratch directory.
-fn CtxDir(self: *Job) std.Io.Dir {
-    return self.dir;
+/// CtxDir returns the job's private scratch directory, blocking until its
+/// delayed setup completes.
+fn CtxDir(self: *Job) anyerror!std.Io.Dir {
+    return self.dir.unwrap(self.system.io);
 }
 
-/// CtxTask returns the job's task.
-fn CtxTask(self: *Job) Task {
-    return self.task;
-}
-
-/// CtxFqid returns the id of the root job this job belongs to.
-fn CtxFqid(self: *Job) FQJobID {
-    return self.fqid;
+fn CtxInput(self: *Job) Ctx.Input {
+    return .{
+        .task = self.task,
+        .store = self.input_store,
+    };
 }
 
 /// CtxSystem returns the System the job runs in.
@@ -879,6 +885,11 @@ fn CtxSystem(self: *Job) *System {
 /// the executor is waiting on (0 = none); see Job.kill_pgid.
 fn CtxKillPgid(self: *Job) *std.atomic.Value(i32) {
     return &self.kill_pgid;
+}
+
+/// CtxLookupPort resolves a port token against the job's System.
+fn CtxLookupPort(self: *Job, port: System.MycPort) ?Capability {
+    return self.system.get_port(port);
 }
 
 /// CtxAwaitAny blocks until at least one of the watched child jobs is done,
@@ -941,3 +952,64 @@ pub const LogReader = struct {
         return self.file.readPositional(io, &.{buf}, offset);
     }
 };
+
+/// Lazy wraps a resource whose setup should be delayed: a job starts setup on
+/// a background task while it runs, and a caller that needs the payload blocks
+/// in unwrap until setup finishes. A failed setup is recorded and reported to
+/// every later unwrap rather than retried.
+pub fn Lazy(comptime T: type) type {
+    return struct {
+        userdata: *anyopaque,
+        setup: *const SetupFn,
+        payload: ?T = null,
+        /// err records a failed setup: the payload will never materialize, so
+        /// unwrap reports the error instead of running setup again.
+        err: ?anyerror = null,
+        mu: std.Io.RwLock = .init,
+
+        pub const SetupFn = fn (user: *anyopaque, io: std.Io) anyerror!T;
+
+        /// init builds a Lazy whose payload is produced by `setup(userdata)`
+        /// on the first unwrap.
+        pub fn init(userdata: *anyopaque, setup: *const SetupFn) @This() {
+            return .{
+                .userdata = userdata,
+                .setup = setup,
+            };
+        }
+
+        /// initReady builds a Lazy whose payload already exists.
+        pub fn initReady(x: T) @This() {
+            return .{
+                .userdata = undefined,
+                .setup = nullSetup,
+                .payload = x,
+            };
+        }
+
+        fn nullSetup(_: *anyopaque, _: std.Io) anyerror!T {
+            return error.NullSetup;
+        }
+
+        /// unwrap returns the payload, running setup if it has not run yet.
+        /// Blocking here is the point: setup runs on a background task, so the
+        /// payload is usually ready before the caller needs it.
+        pub fn unwrap(self: *@This(), io: std.Io) !T {
+            {
+                try self.mu.lockShared(io);
+                defer self.mu.unlockShared(io);
+                if (self.payload) |payload| return payload;
+                if (self.err) |err| return err;
+            }
+            try self.mu.lock(io);
+            defer self.mu.unlock(io);
+            if (self.payload) |payload| return payload;
+            if (self.err) |err| return err;
+            self.payload = self.setup(self.userdata, io) catch |err| {
+                self.err = err;
+                return err;
+            };
+            return self.payload.?;
+        }
+    };
+}

@@ -532,7 +532,7 @@ fn nodeHeight(forrest: *const JobForrest, root_id: sys.FQJobID, job: *const sys.
     return total;
 }
 
-fn drawNodeRows(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize, job_id: ?sys.Ctx.JobID, show_children_section: bool) void {
+fn drawNodeRows(forrest: *JobForrest, io: std.Io, root_id: sys.FQJobID, job: *const sys.Job, ctx: framectx.FrameCtx, y: *f32, depth: usize, job_id: ?sys.Ctx.JobHandle, show_children_section: bool) void {
     const size = ctx.size();
     if (size.x <= 0 or size.y <= 0 or y.* >= size.y) return;
 

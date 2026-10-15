@@ -746,6 +746,9 @@ fn nestedRoot(nested: []const []const u8, path: []const u8) ?[]const u8 {
 pub const Build = struct {
     // Begin parameters
     jc: sys.Ctx,
+    /// system backs the build's marshalling and its jobs/port setup; it
+    /// outlives every job the build spawns.
+    system: *sys.System,
     /// state is where the Build's own long-lived host data comes from: the
     /// module map and its keys, the submodule list and its roots, the target
     /// states, the Output's result list, and the values it unwraps from job
@@ -781,6 +784,11 @@ pub const Build = struct {
     // End parameters
 
     // Begin Build state
+    /// do_not_cache records that a result this build consumed (the plan, a
+    /// target job, or a sub-build) was marked do_not_cache: something below
+    /// the build read a cache mount, so the build's own result must not be
+    /// cached. See Result.Ok.do_not_cache.
+    do_not_cache: bool = false,
     /// cfgfs is this module's planning tree: the module config, the .want/.wants
     /// files to evaluate, and the .sp sources their imports resolve against,
     /// filtered from the module's source tree (see planningPred). Set by
@@ -823,10 +831,11 @@ pub const Build = struct {
     direct: []const bool = &.{},
     // End Build state
 
-    pub fn init(jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: myccanon.NS) Build {
+    pub fn init(system: *sys.System, jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: myccanon.NS) Build {
         const modules = std.StringHashMap(wantfs.Segment).init(state);
         return .{
             .jc = jc,
+            .system = system,
             .state = state,
             .srcfs = srcfs,
             .query = query,
@@ -875,7 +884,7 @@ pub const Build = struct {
         // results) and runs its mvm.apply child job to completion. The futures
         // are all started before the first is awaited, so a target only ever
         // waits on its needs, not on unrelated targets.
-        var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.Ctx.JobID)).init(alloc);
+        var spawning = std.array_list.Managed(std.Io.Future(anyerror!sys.Ctx.JobHandle)).init(alloc);
         defer spawning.deinit();
         var selected_count: usize = 0;
         if (planned.len > 0) {
@@ -892,7 +901,7 @@ pub const Build = struct {
         // owns a child job and borrows this Build, so none may outlive run.
         // The first error is remembered and returned once the target phase has
         // wound down.
-        var target_jobs = std.array_list.Managed(sys.Ctx.JobID).init(alloc);
+        var target_jobs = std.array_list.Managed(sys.Ctx.JobHandle).init(alloc);
         defer target_jobs.deinit();
         var phase_err: ?anyerror = null;
         for (spawning.items) |*fut| {
@@ -923,7 +932,8 @@ pub const Build = struct {
             };
             switch (res) {
                 .ok => |ok| {
-                    const produced = self.jc.system().unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
+                    if (ok.do_not_cache) self.do_not_cache = true;
+                    const produced = self.system.unwrapAnyValue(wantfs.Segment, io, alloc, ok.value) catch |err| {
                         logErr("build: target job {d}: unreadable result: {s}", .{ id, @errorName(err) });
                         all_ok = false;
                         continue;
@@ -973,6 +983,7 @@ pub const Build = struct {
             .targets = self.targets orelse &.{},
             .results = try results.toOwnedSlice(),
             .all_ok = all_ok,
+            .do_not_cache = self.do_not_cache,
         };
     }
 
@@ -1001,7 +1012,7 @@ pub const Build = struct {
         // by the build query (a sink of a transitive need does not publish),
         // and produced a result to hand it. The target's file also supplies
         // the secret ports the sink receives.
-        var jobs = std.array_list.Managed(sys.Ctx.JobID).init(alloc);
+        var jobs = std.array_list.Managed(sys.Ctx.JobHandle).init(alloc);
         defer jobs.deinit();
         for (planned, 0..) |t, i| {
             if (!selected[i] or !self.direct[i]) continue;
@@ -1011,7 +1022,7 @@ pub const Build = struct {
             defer alloc.free(secrets);
             const task = sys.Task{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_SINK),
-                .input = try self.jc.system().makeAnyValue(exec.want_exec.SinkTask, io, .{
+                .input = try self.system.makeAnyValue(exec.want_exec.SinkTask, io, .{
                     .sink = work,
                     .input = raw,
                     .secrets = secrets,
@@ -1166,7 +1177,7 @@ pub const Build = struct {
             try self.modules.put(key, sub_srcfs);
             const task = sys.Task{
                 .op_name = try myccanon.SmallString.init(exec.want_exec.OP_BUILD),
-                .input = try self.jc.system().makeAnyValue(exec.want_exec.BuildTask, io, .{
+                .input = try self.system.makeAnyValue(exec.want_exec.BuildTask, io, .{
                     .srcfs = sub_srcfs,
                     .env = exec.want_exec.buildEnvID(io),
                     // A submodule has no query of its own, so every target in
@@ -1251,7 +1262,7 @@ pub const Build = struct {
 
         const task = sys.Task{
             .op_name = try myccanon.SmallString.init(exec.want_exec.OP_PLAN),
-            .input = try self.jc.system().makeAnyValue(exec.want_exec.PlanTask, io, .{
+            .input = try self.system.makeAnyValue(exec.want_exec.PlanTask, io, .{
                 .cfgfs = self.cfgfs,
                 .submods = try zigcelium.marshal([]const []const u8, io, self.jc.store.wo(), submods),
                 .stdlib = stdlib,
@@ -1269,9 +1280,10 @@ pub const Build = struct {
         };
         switch (res) {
             .ok => |ok| {
+                if (ok.do_not_cache) self.do_not_cache = true;
                 // The plan op returns this module's Plan; keep its config,
                 // targets, and sinks for run's target and sink phases.
-                const pl = try self.jc.system().unwrapAnyValue(Plan, io, self.state, ok.value);
+                const pl = try self.system.unwrapAnyValue(Plan, io, self.state, ok.value);
                 self.modcfg = pl.modcfg;
                 self.secret_grants = pl.secret_grants;
                 self.targets = pl.targets;
@@ -1298,6 +1310,7 @@ pub const Build = struct {
         for (self.submodules.items, 0..) |_, i| {
             try self.ensureSubmodule(@intCast(i));
             const sm = self.submodules.items[i];
+            if (sm.do_not_cache) self.do_not_cache = true;
             if (!sm.failed) continue;
             failed = true;
             if (sm.err) |val| {
@@ -1341,11 +1354,12 @@ pub const Build = struct {
 
         // A cancelled load must not strand waiters: record a failed result on
         // every path out.
-        errdefer self.finishSubmodule(index, null, true, null);
+        errdefer self.finishSubmodule(index, null, true, null, false);
 
         const root = self.submodules.items[index].root;
         var outfs: ?wantfs.Segment = null;
         var failed = false;
+        var do_not_cache = false;
         var err_val: ?myc.AnyValue = null;
         const res: ?sys.Result = if (self.jc.future(self.submodules.items[index].job)) |fut| fut.await(io) catch |err| blk: {
             logErr("build: submodule \"{s}\": job failed: {s}", .{ root, @errorName(err) });
@@ -1356,7 +1370,8 @@ pub const Build = struct {
         };
         if (res) |r| switch (r) {
             .ok => |ok| {
-                if (self.jc.system().unwrapAnyValue(Output, io, self.state, ok.value)) |out_const| {
+                if (ok.do_not_cache) do_not_cache = true;
+                if (self.system.unwrapAnyValue(Output, io, self.state, ok.value)) |out_const| {
                     var out = out_const;
                     out.modcfg.deinit(self.state);
                     outfs = shiftTree(io, alloc, self.jc.store, out.outfs, root) catch |err| blk: {
@@ -1374,12 +1389,12 @@ pub const Build = struct {
                 err_val = val;
             },
         } else failed = true;
-        self.finishSubmodule(index, outfs, failed, err_val);
+        self.finishSubmodule(index, outfs, failed, err_val, do_not_cache);
     }
 
     /// finishSubmodule records a loaded submodule's result and wakes its
     /// waiters.
-    fn finishSubmodule(self: *Build, index: u32, outfs: ?wantfs.Segment, failed: bool, err_val: ?myc.AnyValue) void {
+    fn finishSubmodule(self: *Build, index: u32, outfs: ?wantfs.Segment, failed: bool, err_val: ?myc.AnyValue, do_not_cache: bool) void {
         const io = self.jc.io;
         self.target_lock.lockUncancelable(io);
         defer self.target_lock.unlock(io);
@@ -1388,13 +1403,14 @@ pub const Build = struct {
         sm.done = true;
         sm.outfs = outfs;
         sm.failed = failed;
+        sm.do_not_cache = do_not_cache;
         sm.err = err_val;
         self.target_cond.broadcast(io);
     }
 
     /// logFailure logs a failed job's err payload: its marshalled Failure (a
     /// plain struct of three strings) when it unwraps.
-    fn logFailure(self: *Build, comptime what: []const u8, id: sys.Ctx.JobID, val: myc.AnyValue) void {
+    fn logFailure(self: *Build, comptime what: []const u8, id: sys.Ctx.JobHandle, val: myc.AnyValue) void {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
         const PlainFailure = struct { code: []const u8, message: []const u8, trace: []const u8 };
@@ -1519,7 +1535,7 @@ pub const Build = struct {
         /// root is the submodule's root, relative to this module's root.
         root: []const u8,
         /// job is the want.build child job spawned for it.
-        job: sys.Ctx.JobID,
+        job: sys.Ctx.JobHandle,
         /// loading is set while a waiter loads the job's result.
         loading: bool = false,
         /// done is set once the load has recorded its outcome.
@@ -1530,6 +1546,9 @@ pub const Build = struct {
         /// failed is true when the submodule's build failed; its dependents
         /// read no derived files from it.
         failed: bool = false,
+        /// do_not_cache is true when the sub-build's result was marked
+        /// do_not_cache: this build's result is then do_not_cache too.
+        do_not_cache: bool = false,
         /// err is the raw failure payload, for logging.
         err: ?myc.AnyValue = null,
     };
@@ -1591,7 +1610,7 @@ pub const Build = struct {
     /// The job's ok value is the FS the do proc produced; the target's placed
     /// result is also recorded in its TargetState for its dependents, and the
     /// caller can read the raw result from the returned id (see shapeResult).
-    fn makeTarget(self: *Build, index: u32, target: Target) anyerror!sys.Ctx.JobID {
+    fn makeTarget(self: *Build, index: u32, target: Target) anyerror!sys.Ctx.JobHandle {
         const io = self.jc.io;
         const alloc = self.jc.allocator;
 
@@ -1636,7 +1655,7 @@ pub const Build = struct {
         // the target's own mvm.apply job. Only a directly queried target of a
         // publish build receives secret ports; a target built as a need stays
         // hermetic.
-        const sys_port = try self.jc.system().add_port(.sys);
+        const sys_port = try self.system.add_port(.sys);
         const secrets = if (self.publish and self.direct[index])
             try self.secretPorts(alloc, target.defined_at.path)
         else
@@ -1651,12 +1670,12 @@ pub const Build = struct {
 
         const task = sys.Task{
             .op_name = try myccanon.SmallString.init(exec.mvm.OP_APPLY),
-            .input = try self.jc.system().makeAnyValue(exec.mvm.ApplyTask, io, .{
+            .input = try self.system.makeAnyValue(exec.mvm.ApplyTask, io, .{
                 // The do proc compiles against the permissive Work shape
                 // (Proc build.Ctx AnyValue), so flatten_anyvalue unwraps the
                 // result: the ok value is the produced FS itself.
-                .main = try self.jc.system().makeAnyValue(models.Work, io, target.work),
-                .input = try self.jc.system().makeAnyValue(models.BuildCtx, io, ctx),
+                .main = try self.system.makeAnyValue(models.Work, io, target.work),
+                .input = try self.system.makeAnyValue(models.BuildCtx, io, ctx),
                 .flatten_anyvalue = 1,
             }),
         };
@@ -1676,7 +1695,7 @@ pub const Build = struct {
                 // A successful target contributes its result, placed in
                 // module-frame paths, to the derived filesystem; the raw
                 // result is kept for the sink phase.
-                if (self.jc.system().unwrapAnyValue(wantfs.Segment, io, alloc, ok.value)) |raw| {
+                if (self.system.unwrapAnyValue(wantfs.Segment, io, alloc, ok.value)) |raw| {
                     raw_out = raw;
                     produced = placeResult(io, alloc, self.jc.store, target, raw) catch |err| blk: {
                         logErr("build: target {s}: unplaceable result: {s}", .{ target.defined_at.path, @errorName(err) });
@@ -1723,4 +1742,8 @@ pub const Output = struct {
     /// all_ok is true when every target succeeded; want_exec passes the
     /// Output as the job's err when it is false.
     all_ok: bool,
+    /// do_not_cache is true when the plan, a target, or a sub-build consumed
+    /// state outside the store (a cache mount): the build's own result is then
+    /// do_not_cache and must not be cached.
+    do_not_cache: bool,
 };

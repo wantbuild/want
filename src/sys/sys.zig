@@ -48,7 +48,7 @@ pub const Executor = struct {
     userdata: *anyopaque,
     init: *const fn (userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void,
     deinit: *const fn (userdata: *anyopaque) void,
-    exec: *const fn (userdata: *anyopaque, ctx: *Ctx, task: Task) anyerror!jobm.Result,
+    exec: *const fn (userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerror!jobm.Result,
 };
 
 /// Config tunes a System's behavior.
@@ -90,11 +90,6 @@ pub const System = struct {
     /// marshaled type's descriptor closure is derived and posted once per
     /// process instead of once per value (see zigcelium.Ctx).
     type_ctx: zigcelium.Ctx,
-    /// non_hermetic records root jobs (by FQJobID) whose subtree ran a task
-    /// that reads state outside the content-addressed store (a cache mount).
-    /// A build that did so must not have its result cached: a later run of the
-    /// same task could observe different state. Guarded by `lock`.
-    non_hermetic: std.AutoHashMapUnmanaged(FQJobID, void) = .{},
 
     root_job_cache: RootJobMap,
     ports: PortHM,
@@ -232,7 +227,6 @@ pub const System = struct {
         self.import_cache.deinit();
         self.git_import_cache.deinit();
         self.type_ctx.deinit();
-        self.non_hermetic.deinit(self.alloc);
     }
 
     // dirImporter builds an Importer rooted at `dir`, sharing the system's
@@ -268,23 +262,6 @@ pub const System = struct {
         return zigcelium.unwrapAnyValueCtx(&self.type_ctx, T, io, alloc, self.fsstore.rw().ro(), at);
     }
 
-    /// markNonHermetic records that the root job `fqid` ran a task whose
-    /// result depends on state outside the store (a cache mount), so a result
-    /// derived from its subtree must not be cached.
-    pub fn markNonHermetic(self: *System, fqid: FQJobID) void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        self.non_hermetic.put(self.alloc, fqid, {}) catch {};
-    }
-
-    /// hasNonHermetic reports whether the root job `fqid`'s subtree ran a
-    /// non-hermetic task.
-    pub fn hasNonHermetic(self: *System, fqid: FQJobID) bool {
-        self.lock.lockSharedUncancelable(self.io);
-        defer self.lock.unlockShared(self.io);
-        return self.non_hermetic.contains(fqid);
-    }
-
     // spawn spawns a root job under the system's default limits (System.limits)
     // and returns it.
     pub fn spawn(self: *System, ro: stores.RO, task: Task) !struct { FQJobID, *Job } {
@@ -314,27 +291,18 @@ pub const System = struct {
 
         const hex_name = fqid.toString();
 
-        var job_path_buf: [4 + 32 + 1]u8 = undefined;
-        const job_path = try std.fmt.bufPrint(&job_path_buf, "job/{s}", .{hex_name[0..]});
-        try self.state_dir.createDirPath(self.io, job_path);
-        const job_dir = try self.state_dir.openDir(self.io, job_path, .{ .iterate = true });
-        errdefer job_dir.close(self.io);
-
         if (parent) |p| {
-            var parent_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const parent_path_len = try std.Io.Dir.realPath(p.dir, self.io, &parent_path_buf);
-            const parent_path = parent_path_buf[0..parent_path_len];
-
-            var parent_link_buf: [4 + 32 + 7 + 1]u8 = undefined;
-            const parent_link = try std.fmt.bufPrint(&parent_link_buf, "job/{s}/parent", .{hex_name[0..]});
-            try self.state_dir.symLink(self.io, parent_path, parent_link, .{ .is_directory = true });
+            // The parent's dir is set up (or being set up) on its background
+            // setup task; block until it exists, then append this job to its
+            // children record.
+            const parent_dir = try p.dir.unwrap(self.io);
 
             var children_buf: [4096]u8 = undefined;
-            const existing = p.dir.readFile(self.io, "children", &children_buf) catch &.{};
+            const existing = parent_dir.readFile(self.io, "children", &children_buf) catch &.{};
             const offset = existing.len;
             const id_bytes = std.mem.asBytes(&fqid);
             @memcpy(children_buf[offset .. offset + id_bytes.len], id_bytes);
-            try p.dir.writeFile(self.io, .{ .sub_path = "children", .data = children_buf[0 .. offset + id_bytes.len] });
+            try parent_dir.writeFile(self.io, .{ .sub_path = "children", .data = children_buf[0 .. offset + id_bytes.len] });
         } else {
             var link_path_buf: [9 + 32 + 1]u8 = undefined;
             const link_path = try std.fmt.bufPrint(&link_path_buf, "root_job/{s}", .{hex_name[0..]});
@@ -344,7 +312,9 @@ pub const System = struct {
         }
 
         const root_job = try self.alloc.create(Job);
-        root_job.* = try Job.init(self, parent, job_dir, ro, task, fqid, limit);
+        // The scratch dir is set up lazily: Job.setupDir runs on the job's
+        // background setup task (see Job.start), not here.
+        root_job.* = try Job.init(self, parent, .init(root_job, Job.setupDir), ro, task, fqid, limit);
         errdefer root_job.deinit();
         if (parent == null) {
             try self.root_job_cache.put(fqid, root_job);

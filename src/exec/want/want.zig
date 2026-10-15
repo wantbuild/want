@@ -250,7 +250,7 @@ pub const Executor = struct {
         }
     }
 
-    pub fn exec(self: *Executor, jc: *sys.Ctx, task: sys.Task) !sys.Result {
+    pub fn exec(self: *Executor, system: *sys.System, jc: *sys.Ctx, task: sys.Task) !sys.Result {
         var arena = std.heap.ArenaAllocator.init(jc.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -274,15 +274,15 @@ pub const Executor = struct {
             task,
         );
         return switch (taskUnion) {
-            .pick => |t| try execPick(jc, alloc, t),
-            .place => |t| try execPlace(jc, alloc, t),
-            .plan => |t| try execPlan(jc, alloc, t),
-            .ls => |t| try execLs(jc, alloc, t),
-            .empty_dir => |t| try execEmptyDir(jc, alloc, t),
-            .filter_paths => |t| try execFilterPaths(jc, alloc, t),
-            .sink => |t| try self.execSink(jc, alloc, t),
-            .build => |t| try execBuild(jc, alloc, t),
-            .file => |t| try execFile(jc, alloc, t),
+            .pick => |t| try execPick(system, jc, alloc, t),
+            .place => |t| try execPlace(system, jc, alloc, t),
+            .plan => |t| try execPlan(system, jc, alloc, t),
+            .ls => |t| try execLs(system, jc, alloc, t),
+            .empty_dir => |t| try execEmptyDir(system, jc, alloc, t),
+            .filter_paths => |t| try execFilterPaths(system, jc, alloc, t),
+            .sink => |t| try self.execSink(system, jc, alloc, t),
+            .build => |t| try execBuild(system, jc, alloc, t),
+            .file => |t| try execFile(system, jc, alloc, t),
         };
     }
 
@@ -296,7 +296,7 @@ pub const Executor = struct {
     /// of `jc`. A publish build (publish=1) runs the plan's sinks, so its
     /// successful result is marked do_not_cache: the task cache must never
     /// serve a publish run, or a repeated publish would skip its sinks.
-    pub fn execBuild(jc: *sys.Ctx, alloc: std.mem.Allocator, task: BuildTask) !sys.Result {
+    pub fn execBuild(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: BuildTask) !sys.Result {
         _ = alloc;
         // The Build's state (module trees, target states, results, unwrapped
         // plans and outputs) lives in one arena, released when the job
@@ -305,11 +305,11 @@ pub const Executor = struct {
         // it is produced.
         var state = Arena.init(jc.io, jc.allocator);
         defer state.deinit();
-        var b = want.Build.init(jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.secrets, task.metadata);
+        var b = want.Build.init(system, jc.*, state.allocator(), task.srcfs, task.query, task.publish == 1, task.secrets, task.metadata);
         const out = try b.run();
-        const av = try jc.system().makeAnyValue(want.Output, jc.io, out);
+        const av = try system.makeAnyValue(want.Output, jc.io, out);
         if (!out.all_ok) return .{ .err = av };
-        return .{ .ok = .{ .value = av, .do_not_cache = task.publish == 1 } };
+        return .{ .ok = .{ .value = av, .do_not_cache = task.publish == 1 or out.do_not_cache } };
     }
 
     /// execSink runs one unit wantfile's sink: it interns this job's jobs
@@ -320,11 +320,10 @@ pub const Executor = struct {
     /// returns, so the capability cannot leak past this op. The successful
     /// result is marked do_not_cache: a sink has side effects, so the cache
     /// must never serve it.
-    pub fn execSink(self: *Executor, jc: *sys.Ctx, alloc: std.mem.Allocator, task: SinkTask) !sys.Result {
+    pub fn execSink(self: *Executor, system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: SinkTask) !sys.Result {
         _ = alloc;
         const io = jc.io;
         const wo = jc.store.wo();
-        const system = jc.system();
 
         const internet = try system.add_port(.{ .internet = {} });
         defer system.drop_port(internet);
@@ -352,17 +351,17 @@ pub const Executor = struct {
     /// the target prefix. Extent blobs are already content-addressed in the
     /// store, so their references are reused unchanged (no data is re-read or
     /// re-posted); only the entry paths are re-encoded.
-    pub fn execPick(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
+    pub fn execPick(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: PickTask) !sys.Result {
         const seg = try task.root.pick(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.path);
-        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
     /// execPlace mounts each entry's single-file Segment at its name.
     /// wantfs.Segment.place owns the fast-path/merge decision and the wire
     /// work; the op just marshals the result.
-    pub fn execPlace(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
+    pub fn execPlace(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlaceTask) !sys.Result {
         const seg = try wantfs.Segment.place(jc.io, alloc, jc.store.ro(), jc.store.wo(), task.ents);
-        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
     /// execPlan derives the build Plan from the module's planning tree through
@@ -371,7 +370,7 @@ pub const Executor = struct {
     /// and its run evaluates every planning file into the Plan returned here.
     /// A failed run carries its diagnostics (compile errors and rejected path
     /// specs) in the Planner, which become the Failure's message here.
-    pub fn execPlan(jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlanTask) !sys.Result {
+    pub fn execPlan(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: PlanTask) !sys.Result {
         // The Planner's host data (decoded submodule roots, parsed planning
         // files, the derived targets, the Session) lives in one arena,
         // released when the job finishes: the Plan is marshalled into the
@@ -381,7 +380,7 @@ pub const Executor = struct {
         defer state.deinit();
         const salloc = state.allocator();
         const submods = try zigcelium.unmarshal([]const []const u8, salloc, jc.io, jc.store.ro(), task.submods);
-        var planner = try want.Planner.init(jc.*, salloc, task.cfgfs, submods, task.stdlib, task.metadata);
+        var planner = try want.Planner.init(system, jc.*, salloc, task.cfgfs, submods, task.stdlib, task.metadata);
         defer planner.deinit();
         const plan = planner.run() catch |err| {
             // A failure that reported diagnostics is surfaced as the job's
@@ -389,7 +388,7 @@ pub const Executor = struct {
             if (planner.diagnostics.items.len == 0) return err;
             return .{ .err = try planFailure(jc, alloc, &planner, err) };
         };
-        return .{ .ok = .{ .value = try jc.system().makeAnyValue(want.Planner.Plan, jc.io, plan) } };
+        return .{ .ok = .{ .value = try system.makeAnyValue(want.Planner.Plan, jc.io, plan), .do_not_cache = planner.do_not_cache } };
     }
 
     /// planFailure marshals a failed want.plan into the Failure carried by a
@@ -419,7 +418,7 @@ pub const Executor = struct {
     /// be recorded as an explicit entry (a directory or a file) or be implied
     /// by entries strictly beneath it. A path naming a regular file, or one
     /// with no entry at all, is an application error.
-    pub fn execLs(jc: *sys.Ctx, alloc: std.mem.Allocator, task: LsTask) !sys.Result {
+    pub fn execLs(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: LsTask) !sys.Result {
         const io = jc.io;
         const path = std.mem.trim(u8, task.path, "/");
 
@@ -476,18 +475,18 @@ pub const Executor = struct {
         }
         names.shrinkRetainingCapacity(n);
 
-        return .{ .ok = .{ .value = try jc.system().makeAnyValue([][]const u8, jc.io, names.items) } };
+        return .{ .ok = .{ .value = try system.makeAnyValue([][]const u8, jc.io, names.items) } };
     }
 
     /// execEmptyDir takes a Unit-shaped task and returns a wantfs.Segment with no
     /// entries.
-    pub fn execEmptyDir(jc: *sys.Ctx, alloc: std.mem.Allocator, task: EmptyDirTask) !sys.Result {
+    pub fn execEmptyDir(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: EmptyDirTask) !sys.Result {
         _ = task;
         const io = jc.io;
         var w = wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         const seg = try w.flush(io);
-        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
     /// execFilterPaths keeps only the entries of `task.root` whose path the
@@ -495,7 +494,7 @@ pub const Executor = struct {
     /// are unchanged (the tree is filtered, not re-rooted), and extent blobs
     /// are content-addressed and shared by reference, so nothing is re-read or
     /// re-posted.
-    pub fn execFilterPaths(jc: *sys.Ctx, alloc: std.mem.Allocator, task: FilterPathsTask) !sys.Result {
+    pub fn execFilterPaths(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: FilterPathsTask) !sys.Result {
         const io = jc.io;
         var it = try wantfs.Iter.init(io, alloc, jc.store.ro(), task.root, .{});
         defer it.deinit();
@@ -508,7 +507,7 @@ pub const Executor = struct {
         }
 
         const seg = try w.flush(io);
-        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 
     /// execFile returns a single-file filesystem holding `task.data` with
@@ -516,12 +515,12 @@ pub const Executor = struct {
     /// flat single-file shape want.pick yields for a file and the shape a
     /// .want target's whole result takes. The data is posted as extents, so
     /// nothing is copied once it is in the store.
-    pub fn execFile(jc: *sys.Ctx, alloc: std.mem.Allocator, task: FileTask) !sys.Result {
+    pub fn execFile(system: *sys.System, jc: *sys.Ctx, alloc: std.mem.Allocator, task: FileTask) !sys.Result {
         var w = wantfs.Writer.init(alloc, jc.store.wo());
         defer w.deinit();
         try w.putFile(jc.io, "", task.mode, task.data);
         const seg = try w.flush(jc.io);
-        return .{ .ok = .{ .value = try jc.system().makeAnyValue(wantfs.Segment, jc.io, seg) } };
+        return .{ .ok = .{ .value = try system.makeAnyValue(wantfs.Segment, jc.io, seg) } };
     }
 };
 

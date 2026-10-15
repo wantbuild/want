@@ -341,7 +341,7 @@ pub fn execReleaseUpload(jc: *sys.Ctx, base: []const u8, task: ReleaseUploadTask
 // `.GITHUB_TOKEN`) carrying the token key. A raw `.secret` port is bytes with
 // nowhere to carry the key, so it is rejected.
 fn resolveToken(jc: *sys.Ctx, port: myc.Port(void, void)) ![]const u8 {
-    const cap = jc.system().get_port(port) orelse return error.UnknownSecretsPort;
+    const cap = jc.lookupPort(port) orelse return error.UnknownSecretsPort;
     return switch (cap) {
         .secrets => |map| blk: {
             const token = map.get(token_key) orelse return error.MissingGithubToken;

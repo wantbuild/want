@@ -64,21 +64,21 @@ pub const SpawnReq = struct {
 
 /// JobReq is the job port's motor: what a VM program asks the host to do.
 /// `spawn` carries a SpawnReq; `inspect` and `awaitAny` operate on the 32-bit
-/// child job index (`sys.Ctx.JobID`). `limits` takes no payload and asks for the
+/// child job index (`sys.Ctx.JobHandle`). `limits` takes no payload and asks for the
 /// requesting job's own spawn-time ceiling.
 pub const JobReq = union(enum) {
     spawn: SpawnReq,
-    inspect: sys.Ctx.JobID,
-    awaitAny: []const sys.Ctx.JobID,
+    inspect: sys.Ctx.JobHandle,
+    awaitAny: []const sys.Ctx.JobHandle,
     limits: void,
 };
 
 /// JobResp is the job port's sensor: the host's response. The active case
 /// mirrors the request that produced it.
 pub const JobResp = union(enum) {
-    spawned: sys.Ctx.JobID,
+    spawned: sys.Ctx.JobHandle,
     inspected: JobState,
-    awaited: sys.Ctx.JobID,
+    awaited: sys.Ctx.JobHandle,
     limits: sys.Resources,
 };
 
@@ -395,11 +395,14 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
     defer vm.deinit();
     try vm.setApply(myc.AnyValue, myc.AnyValue, adapter, input);
 
+    // If the program consumed a child result marked do_not_cache (it read a
+    // cache mount), this result is do_not_cache too.
+    var do_not_cache = false;
     const budget = mvm.Cost{ .steps = std.math.maxInt(u64) };
     while (true) {
         try vm.run(io, budget);
         if (vm.status != .IO) break;
-        try serveIO(&vm, jc);
+        try serveIO(&vm, jc, &do_not_cache);
     }
     // A PANIC stops the VM with its payload as the fault value; that payload
     // becomes the job's error (a failing sink hands its child's Failure up
@@ -414,7 +417,7 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
     if (flatten == 1 and out_at.type2.code == .ANY_VALUE) {
         result = try myc.load(myc.AnyValue, io, ro, .{ .cid = result.ref.cid });
     }
-    return .{ .ok = .{ .value = result } };
+    return .{ .ok = .{ .value = result, .do_not_cache = do_not_cache } };
 }
 
 /// sameType reports whether two AnyType descriptors name the same type, by
@@ -439,11 +442,13 @@ fn makeProcValueAt(io: std.Io, wo: stores.WO, in_at: myc.AnyType, out_at: myc.An
 /// serveIO services the VM's pending port request: the request token is
 /// resolved through the job's system to a capability, which selects the typed
 /// handler that receives the motor and produces the sensor.
-fn serveIO(vm: *mvm.VM, jc: *sys.Ctx) !void {
-    const system = jc.system();
-    const cap = system.get_port(.{ .token = vm.io_state.wait_on }) orelse return error.UnknownPort;
+fn serveIO(vm: *mvm.VM, jc: *sys.Ctx, do_not_cache: *bool) !void {
+    const cap = jc.lookupPort(.{ .token = vm.io_state.wait_on }) orelse return error.UnknownPort;
     switch (cap) {
-        .sys => try vm.serveIOTyped(MarshaledJobReq, MarshaledJobResp, .{ .userdata = jc, .ask = askSys }),
+        .sys => {
+            var sys_ctx = SysIOCtx{ .jc = jc, .do_not_cache = do_not_cache };
+            try vm.serveIOTyped(MarshaledJobReq, MarshaledJobResp, .{ .userdata = &sys_ctx, .ask = askSys });
+        },
         .stdout => |w| try serveWrite(vm, jc, w),
         .stderr => |w| try serveWrite(vm, jc, w),
         // stdin stays inert until a payload type is wired for it.
@@ -485,12 +490,21 @@ const WriteCtx = struct {
 fn askWrite(ctx: *anyopaque, value: myc.String) anyerror!myc.Unit {
     const wc: *WriteCtx = @ptrCast(@alignCast(ctx));
     var buf: [4096]u8 = undefined;
-    const n = try wc.jc.get(value.ref.cid, &buf);
+    const n = try wc.jc.store.get(wc.jc.io, value.ref.cid, &buf);
     if (n != value.len) return error.InvalidLoadSize;
     try wc.writer.writeAll(buf[0..n]);
     try wc.writer.flush();
     return .{ .data = .{} };
 }
+
+/// SysIOCtx is the per-apply context for the jobs port: the job's Ctx plus a
+/// slot that records whether any child result the program consumed was marked
+/// do_not_cache (see Result.Ok.do_not_cache), so the apply's own result can
+/// carry the mark.
+const SysIOCtx = struct {
+    jc: *sys.Ctx,
+    do_not_cache: *bool,
+};
 
 /// askSys is the typed JobCtx handler: recover the JobReq motor, run the
 /// requested job operation (spawn(Task) -> JobID, inspect(JobID) -> JobState,
@@ -498,7 +512,8 @@ fn askWrite(ctx: *anyopaque, value: myc.String) anyerror!myc.Unit {
 /// JobResp sensor. The request's value blobs were posted into the job store
 /// by the VM, so child jobs can read them directly.
 fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
-    const jc: *sys.Ctx = @ptrCast(@alignCast(ctx));
+    const self: *SysIOCtx = @ptrCast(@alignCast(ctx));
+    const jc = self.jc;
     const io = jc.io;
     var arena = std.heap.ArenaAllocator.init(jc.allocator);
     defer arena.deinit();
@@ -522,7 +537,10 @@ fn askSys(ctx: *anyopaque, motor: MarshaledJobReq) anyerror!MarshaledJobResp {
                 .done => |d| done_blk: {
                     const res = d.result catch |e| return e;
                     const result: JobResult = switch (res) {
-                        .ok => |ok| .{ .ok = ok.value },
+                        .ok => |ok| ok_blk: {
+                            if (ok.do_not_cache) self.do_not_cache.* = true;
+                            break :ok_blk .{ .ok = ok.value };
+                        },
                         .err => |v| .{ .err = v },
                     };
                     break :done_blk .{ .done = result };
@@ -646,7 +664,7 @@ fn testParent(system: *sys.System) !*sys.Job {
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(sys.Job);
-    parent.* = try sys.Job.init(system, null, dir, rw.ro(), task, fqid, try sys.systemLimit());
+    parent.* = try sys.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try sys.systemLimit());
     return parent;
 }
 
@@ -671,6 +689,8 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     const parent_limit = try sys.systemLimit();
 
     var jc = parent.ctx();
+    var do_not_cache = false;
+    var sys_ctx = SysIOCtx{ .jc = &jc, .do_not_cache = &do_not_cache };
 
     // The task the port spawns: mvm.identity returns its input (42).
     const child_task = sys.Task{
@@ -682,16 +702,16 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     // VM's ASK leaves them for the typed handler, and responses are unmarshaled
     // from the same store.
     const req_spawn = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .spawn = .{ .limits = try sys.systemLimit(), .task = child_task } });
-    const resp_spawn = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_spawn));
+    const resp_spawn = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_spawn));
     const id = switch (resp_spawn) {
         .spawned => |x| x,
         else => return error.Unexpected,
     };
 
     // awaitAny([JobID]) -> JobID
-    const ids = [_]sys.Ctx.JobID{id};
+    const ids = [_]sys.Ctx.JobHandle{id};
     const req_await = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .awaitAny = ids[0..] });
-    const resp_await = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_await));
+    const resp_await = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_await));
     const id2 = switch (resp_await) {
         .awaited => |x| x,
         else => return error.Unexpected,
@@ -700,7 +720,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
 
     // inspect(JobID) -> JobState.done(ok(42))
     const req_inspect = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .inspect = id2 });
-    const resp_inspect = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_inspect));
+    const resp_inspect = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_inspect));
     const state = switch (resp_inspect) {
         .inspected => |s| s,
         else => return error.Unexpected,
@@ -719,7 +739,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     // limits() -> Resources: the requesting job's own spawn-time ceiling, the
     // value a spore caller passes straight back to spawn to propagate it down.
     const req_limits = try exec_root.task_marshaller.marshal(JobReq, io, rw.wo(), .{ .limits = {} });
-    const resp_limits = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&jc), req_limits));
+    const resp_limits = try exec_root.task_marshaller.unmarshal(JobResp, alloc, io, rw.ro(), try askSys(@ptrCast(&sys_ctx), req_limits));
     const got_limits = switch (resp_limits) {
         .limits => |l| l,
         else => return error.Unexpected,
@@ -755,6 +775,7 @@ test "serveIO writes stdout strings and is inert on Unit ports" {
         .input = try zigcelium.makeAnyValue(u8, io, rw.wo(), @as(u8, 0)),
     };
     var jc = (try system.spawn(rw.ro(), parent_task))[1].ctx();
+    var do_not_cache = false;
 
     var domain = try mvm.Domain.init(io, alloc, rw);
     defer domain.deinit();
@@ -772,7 +793,7 @@ test "serveIO writes stdout strings and is inert on Unit ports" {
     try vm.push(slot);
     vm.status = .IO;
     vm.io_state = .{ .wait_on = stdout_port.token, .motor_bits = myc.LIST_BITS, .sensor_bits = 0 };
-    try serveIO(&vm, &jc);
+    try serveIO(&vm, &jc, &do_not_cache);
     try std.testing.expectEqual(mvm.Status.RUNNING, vm.status);
     _ = try vm.popT(myc.Unit);
 
@@ -781,14 +802,14 @@ test "serveIO writes stdout strings and is inert on Unit ports" {
     try vm.push(0);
     vm.status = .IO;
     vm.io_state = .{ .wait_on = stdout_port.token, .motor_bits = 0, .sensor_bits = 0 };
-    try serveIO(&vm, &jc);
+    try serveIO(&vm, &jc, &do_not_cache);
     try std.testing.expectEqual(mvm.Status.RUNNING, vm.status);
     _ = try vm.popT(myc.Unit);
 
     // An unknown token is rejected.
     vm.status = .IO;
     vm.io_state = .{ .wait_on = 0xdead, .motor_bits = 0, .sensor_bits = 0 };
-    try std.testing.expectError(error.UnknownPort, serveIO(&vm, &jc));
+    try std.testing.expectError(error.UnknownPort, serveIO(&vm, &jc, &do_not_cache));
     vm.status = .RESET;
 
     // The String was written through and flushed.

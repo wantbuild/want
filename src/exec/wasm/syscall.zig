@@ -83,7 +83,9 @@ fn hostPost(caller: *zwasm.Caller, data_ptr: u32, data_len: u32, out_cid_ptr: u3
     const mem = caller.memory() orelse return 1;
 
     const data_bytes = mem.sliceAt(data_ptr, data_len) catch return 1;
-    const cid = jc.post(data_bytes) catch return 1;
+    // REFS-POSSIBLE: the guest controls these raw bytes and they may contain
+    // Refs, so the 0 salt cannot be proven correct.
+    const cid = jc.store.post(jc.io, 0, data_bytes) catch return 1;
 
     const out_cid_bytes = mem.sliceAt(out_cid_ptr, @sizeOf(stores.CID)) catch return 1;
     @memcpy(out_cid_bytes, std.mem.asBytes(&cid));
@@ -99,9 +101,14 @@ fn hostGet(caller: *zwasm.Caller, cid_ptr: u32, out_buf_ptr: u32, out_buf_len: u
     @memcpy(std.mem.asBytes(&cid), cid_bytes);
 
     const out_buf = mem.sliceAt(out_buf_ptr, out_buf_len) catch return 1;
-    const len = jc.get(cid, out_buf) catch |err| {
-        std.debug.print("hostGet error: {any} for cid={x} out_buf_len={d}\n", .{ err, cid, out_buf_len });
-        return 1;
+    // A CID may live in the writable store (posted by the guest) or in the
+    // task's input store; serve writable-store misses from the input store.
+    const len = len_blk: {
+        if (jc.store.get(jc.io, cid, out_buf)) |n| break :len_blk n else |_| {}
+        break :len_blk jc.input().store.get(jc.io, cid, out_buf) catch |err| {
+            std.debug.print("hostGet error: {any} for cid={x} out_buf_len={d}\n", .{ err, cid, out_buf_len });
+            return 1;
+        };
     };
 
     mem.write(out_len_ptr, @as(u32, len)) catch return 1;
@@ -125,7 +132,8 @@ fn hostTask(caller: *zwasm.Caller, op_name_ptr: u32, max_op_name_len: u32, out_o
     const jc = caller.data(sys.Ctx);
     const mem = caller.memory() orelse return 1;
 
-    const task = jc.task();
+    const input = jc.input();
+    const task = input.task;
 
     // Copy the packed field out before slicing: a pointer into the packed
     // Task cannot coerce to a normal pointer in Zig 0.17.
@@ -147,7 +155,7 @@ fn hostTask(caller: *zwasm.Caller, op_name_ptr: u32, max_op_name_len: u32, out_o
         defer arena.deinit();
         const alloc = arena.allocator();
         const wasm_mod = @import("wasm.zig");
-        if (wasm_mod.Task.fromAnyValue(alloc, jc.io, jc.inputStore(), task.input)) |wt| {
+        if (wasm_mod.Task.fromAnyValue(alloc, jc.io, input.store, task.input)) |wt| {
             input_val = wt.input;
         } else |_| {}
 
@@ -171,6 +179,6 @@ fn hostOutput(caller: *zwasm.Caller, tag: u32, any_value_ptr: u32) u32 {
         1 => .{ .err = av },
         else => return 1,
     };
-    jc.output().* = res;
+    jc.setOutput(res);
     return 0;
 }

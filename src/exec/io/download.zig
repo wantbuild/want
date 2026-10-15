@@ -378,10 +378,9 @@ pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
 /// result is the FS AnyValue itself; a fingerprint mismatch returns a
 /// Failure whose message carries the actual checksum (so the caller can
 /// update the pinned value) rather than a bare error.
-pub fn execChecked(jc: *sys.Ctx, task: CheckedTask) !sys.Result {
+pub fn execChecked(system: *sys.System, jc: *sys.Ctx, task: CheckedTask) !sys.Result {
     const io = jc.io;
     const wo = jc.store.wo();
-    const system = jc.system();
 
     // Intern the internet capability. Drop it when the job returns (on
     // every path) so the token is deactivated rather than left in the
@@ -416,6 +415,8 @@ pub fn execChecked(jc: *sys.Ctx, task: CheckedTask) !sys.Result {
         .ok => |ok| ok.value,
         .err => return res,
     };
+    // The callback's apply ran as a child job; carry its cache mark.
+    const do_not_cache = res.ok.do_not_cache;
 
     // The apply result is already the callback's FS AnyValue; fingerprint
     // it in place and refuse to return anything that does not match. On a
@@ -440,7 +441,7 @@ pub fn execChecked(jc: *sys.Ctx, task: CheckedTask) !sys.Result {
         };
         return .{ .err = try exec_root.task_marshaller.makeAnyValue(exec_root.Failure, io, wo, f) };
     }
-    return .{ .ok = .{ .value = got } };
+    return .{ .ok = .{ .value = got, .do_not_cache = do_not_cache } };
 }
 
 /// execGitCommitTree fetches the commit `task.commit` from the repository
@@ -469,8 +470,9 @@ pub fn execGitCommitTree(cache: *wantfs.GitImporter.Cache, jc: *sys.Ctx, task: G
 // retry, so a reachable commit still imports without pulling full history.
 fn fetchCommit(jc: *sys.Ctx, alloc: std.mem.Allocator, url: []const u8, id: git.ID) !git.Repo {
     const io = jc.io;
-    try jc.dir().createDirPath(io, "repo");
-    var repo_dir = try jc.dir().openDir(io, "repo", .{});
+    const job_dir = try jc.dir();
+    try job_dir.createDirPath(io, "repo");
+    var repo_dir = try job_dir.openDir(io, "repo", .{});
     errdefer repo_dir.close(io);
 
     // The repository's object format must match the commit hash: a sha1
@@ -799,7 +801,8 @@ fn extractDeb(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat)
 // streamed (decompressing per `compression`) to a temporary file in the job
 // directory.
 fn extractZip(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat) !wantfs.Segment {
-    var out = try jc.dir().createFile(jc.io, "download.zip", .{});
+    const job_dir = try jc.dir();
+    var out = try job_dir.createFile(jc.io, "download.zip", .{});
     defer out.close(jc.io);
     var out_buf: [64 * 1024]u8 = undefined;
     var out_writer = std.Io.File.Writer.init(out, jc.io, &out_buf);
@@ -811,7 +814,7 @@ fn extractZip(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat)
     _ = try inflater.reader().streamRemaining(&out_writer.interface);
     try out_writer.interface.flush();
 
-    var file = try jc.dir().openFile(jc.io, "download.zip", .{});
+    var file = try job_dir.openFile(jc.io, "download.zip", .{});
     defer file.close(jc.io);
 
     var fr_buf: [64 * 1024]u8 = undefined;

@@ -10,6 +10,13 @@ const sys = @import("sys.zig");
 /// its method table. Construct one with Job.ctx; pass it around by value.
 const Ctx = @This();
 
+pub const Task = jobs.Task;
+pub const Resources = resource.Resources;
+pub const Result = jobs.Result;
+pub const Reservation = jobs.Reservation;
+pub const ClaimError = jobs.ClaimError;
+pub const LogWriter = jobs.LogWriter;
+
 userdata: *anyopaque,
 vtable: *const VTable(anyopaque),
 io: std.Io,
@@ -18,18 +25,73 @@ store: stores.RW,
 /// limits is the job's spawn-time resource ceiling.
 limits: Resources,
 
-pub const Task = jobs.Task;
-pub const Resources = resource.Resources;
-pub const JobID = jobs.JobID;
-pub const JobFuture = jobs.JobFuture;
-pub const Result = jobs.Result;
-pub const JobInfo = jobs.JobInfo;
-pub const Reservation = jobs.Reservation;
-pub const ClaimError = jobs.ClaimError;
-pub const LogWriter = jobs.LogWriter;
+/// Input is a task, paired with a store that can read from it.
+pub const Input = struct {
+    task: Task,
+    store: stores.RO,
+};
 
-/// FQJobID is the fully-qualified id of a root job (see sys.FQJobID).
-pub const FQJobID = sys.FQJobID;
+/// Future is a handle to a started child job's result, awaited through the
+/// system's JobQueue. It may be awaited more than once: every await returns
+/// the recorded result.
+pub const Future = struct {
+    job: *jobs.Job,
+
+    pub fn await(self: Future, io: std.Io) anyerror!Result {
+        _ = io;
+        return self.job.await();
+    }
+};
+
+/// JobHandle is used to refer to a child Job.
+pub const JobHandle = u32;
+
+// JobInfo is a sumary of all the Job information
+pub const JobInfo = struct {
+    task: Task,
+    /// fqid is the fully-qualified id of the root job this job belongs to.
+    fqid: sys.FQJobID,
+    /// state is the job's lifecycle: spawned until the job is admitted,
+    /// queued while it waits for a worker, running once a worker has picked it
+    /// up, done once it has an outcome.
+    state: union(jobs.JobState) {
+        spawned: Spawned,
+        queued: Queued,
+        running: Running,
+        done: Done,
+    },
+
+    pub const Spawned = struct {
+        spawned_at: std.Io.Timestamp,
+    };
+
+    pub const Queued = struct {
+        spawned_at: std.Io.Timestamp,
+        queued_at: std.Io.Timestamp,
+    };
+
+    pub const Running = struct {
+        spawned_at: std.Io.Timestamp,
+        queued_at: std.Io.Timestamp,
+        running_at: std.Io.Timestamp,
+    };
+
+    // Done is information only available when the job is done.
+    pub const Done = struct {
+        spawned_at: std.Io.Timestamp,
+        queued_at: std.Io.Timestamp,
+        running_at: std.Io.Timestamp,
+        done_at: std.Io.Timestamp,
+
+        result: anyerror!Result,
+    };
+
+    /// opName returns the task's op name. The name lives in the packed Task,
+    /// so the slice aliases `self` (see SmallString.str).
+    pub fn opName(self: *const JobInfo) []const u8 {
+        return std.mem.asBytes(&self.task)[0..self.task.op_name.len];
+    }
+};
 
 /// VTable is the method table an implementation of Ctx provides. The
 /// implementation's methods take a typed `*T` receiver; cast the table to
@@ -37,38 +99,41 @@ pub const FQJobID = sys.FQJobID;
 /// cast, and Job's job_ctx_vtable_erased).
 pub fn VTable(T: type) type {
     return struct {
-        pub const SpawnFn = *const fn (self: *T, task: Task, child_limit: Resources) anyerror!JobID;
-        pub const StartFn = *const fn (self: *T, jid: JobID) anyerror!void;
-        pub const CancelFn = *const fn (self: *T, jid: JobID) anyerror!void;
-        pub const FutureFn = *const fn (self: *T, jid: JobID) anyerror!JobFuture;
-        pub const InspectFn = *const fn (self: *T, jid: JobID) anyerror!JobInfo;
-        pub const AwaitAnyFn = *const fn (self: *T, watching: []const JobID) anyerror!JobID;
-
-        pub const OutputFn = *const fn (self: *T) *?jobs.Result;
+        pub const InfoFn = *const fn (self: *T) JobInfo;
+        pub const InputFn = *const fn (self: *T) Input;
+        pub const OutputFn = *const fn (self: *T) ?jobs.Result;
+        pub const SetOutputFn = *const fn (self: *T, result: jobs.Result) void;
         pub const ClaimFn = *const fn (self: *T, resources: Resources) jobs.ClaimError!jobs.Reservation;
-        pub const InputStoreFn = *const fn (self: *T) stores.RO;
         pub const OpenLogFn = *const fn (self: *T, name: []const u8) *jobs.LogWriter;
-        pub const DirFn = *const fn (self: *T) std.Io.Dir;
-        pub const TaskFn = *const fn (self: *T) Task;
-        pub const FQJobIDFn = *const fn (self: *T) sys.FQJobID;
-        pub const SystemFn = *const fn (self: *T) *sys.System;
+        pub const DirFn = *const fn (self: *T) anyerror!std.Io.Dir;
         pub const KillPgidFn = *const fn (self: *T) *std.atomic.Value(i32);
+        pub const LookupPortFn = *const fn (self: *T, port: sys.System.MycPort) ?sys.Capability;
 
+        pub const SpawnFn = *const fn (self: *T, task: Task, child_limit: Resources) anyerror!JobHandle;
+        pub const StartFn = *const fn (self: *T, jid: JobHandle) anyerror!void;
+        pub const CancelFn = *const fn (self: *T, jid: JobHandle) anyerror!void;
+        pub const FutureFn = *const fn (self: *T, jid: JobHandle) anyerror!Future;
+        pub const InspectFn = *const fn (self: *T, jid: JobHandle) anyerror!JobInfo;
+        pub const AwaitAnyFn = *const fn (self: *T, watching: []const JobHandle) anyerror!JobHandle;
+
+        // For this Job.
+        info: InfoFn,
+        input: InputFn,
+        output: OutputFn,
+        set_output: SetOutputFn,
+        claim: ClaimFn,
+        dir: DirFn,
+        open_log: OpenLogFn,
+        kill_pgid: KillPgidFn,
+        lookup_port: LookupPortFn,
+
+        // For child Jobs.
         spawn: SpawnFn,
         start: StartFn,
-        cancel: CancelFn,
         future: FutureFn,
+        cancel: CancelFn,
         inspect: InspectFn,
         await_any: AwaitAnyFn,
-        output: OutputFn,
-        claim: ClaimFn,
-        input_store: InputStoreFn,
-        open_log: OpenLogFn,
-        dir: DirFn,
-        task: TaskFn,
-        fqid: FQJobIDFn,
-        system: SystemFn,
-        kill_pgid: KillPgidFn,
 
         /// cast erases (or restores) the receiver type of every entry, so a
         /// VTable(Job) can be built into the *const VTable(anyopaque) a Ctx
@@ -81,27 +146,28 @@ pub fn VTable(T: type) type {
                 .future = @ptrCast(self.future),
                 .inspect = @ptrCast(self.inspect),
                 .await_any = @ptrCast(self.await_any),
+
+                .info = @ptrCast(self.info),
                 .output = @ptrCast(self.output),
+                .set_output = @ptrCast(self.set_output),
                 .claim = @ptrCast(self.claim),
-                .input_store = @ptrCast(self.input_store),
+                .input = @ptrCast(self.input),
                 .open_log = @ptrCast(self.open_log),
                 .dir = @ptrCast(self.dir),
-                .task = @ptrCast(self.task),
-                .fqid = @ptrCast(self.fqid),
-                .system = @ptrCast(self.system),
                 .kill_pgid = @ptrCast(self.kill_pgid),
+                .lookup_port = @ptrCast(self.lookup_port),
             };
         }
     };
 }
 
 /// spawn creates a child job but does not start it yet.
-pub fn spawn(self: Ctx, child_task: Task, child_limit: Resources) !JobID {
+pub fn spawn(self: Ctx, child_task: Task, child_limit: Resources) !JobHandle {
     return try self.vtable.spawn(self.userdata, child_task, child_limit);
 }
 
 /// start starts a child job.
-pub fn start(self: Ctx, child: JobID) !void {
+pub fn start(self: Ctx, child: JobHandle) !void {
     return try self.vtable.start(self.userdata, child);
 }
 
@@ -110,17 +176,8 @@ pub fn start(self: Ctx, child: JobID) !void {
 /// error.InvalidJobID; a child that was never started reports
 /// error.JobNotStarted. The handle may be awaited more than once:
 /// awaiting returns the recorded result.
-pub fn future(self: Ctx, child_id: JobID) !JobFuture {
+pub fn future(self: Ctx, child_id: JobHandle) !Future {
     return try self.vtable.future(self.userdata, child_id);
-}
-
-/// output returns the job's out-of-band result slot. An executor whose
-/// program hands its result back through a syscall (the wasm executor's
-/// `output`) writes the Result here; the executor returns it once the
-/// program finishes. The Job owns the slot, so a Ctx stays a plain
-/// by-value handle.
-pub fn output(self: Ctx) *?Result {
-    return self.vtable.output(self.userdata);
 }
 
 /// claim reserves resources on this job, pulling from the root down. The
@@ -129,11 +186,11 @@ pub fn claim(self: Ctx, resources: Resources) ClaimError!Reservation {
     return self.vtable.claim(self.userdata, resources);
 }
 
-pub fn inspect(self: Ctx, id: JobID) !JobInfo {
+pub fn inspect(self: Ctx, id: JobHandle) !JobInfo {
     return try self.vtable.inspect(self.userdata, id);
 }
 
-pub fn cancel(self: Ctx, id: JobID) !void {
+pub fn cancel(self: Ctx, id: JobHandle) !void {
     return try self.vtable.cancel(self.userdata, id);
 }
 
@@ -142,31 +199,45 @@ pub fn cancel(self: Ctx, id: JobID) !void {
 /// that is already done is returned immediately. While it waits it runs
 /// queued jobs on this thread, so a waiter never starves the pool its own
 /// children need.
-pub fn awaitAny(self: Ctx, watching: []const JobID) !JobID {
+pub fn awaitAny(self: Ctx, watching: []const JobHandle) !JobHandle {
     return try self.vtable.await_any(self.userdata, watching);
 }
 
-/// post stores `data` in the Ctx's writable store and returns its ref.
-pub fn post(self: Ctx, data: []const u8) !stores.CID {
-    // REFS-POSSIBLE: callers post guest-controlled raw bytes
-    // (exec/wasm/syscall.zig hostPost) that can contain Refs, so the 0 salt
-    // cannot be proven correct for every caller.
-    return try self.store.post(self.io, 0, data);
+/// info returns information about this job: its task, fqid, out-of-band
+/// output, and lifecycle state.
+pub fn info(self: Ctx) JobInfo {
+    return self.vtable.info(self.userdata);
 }
 
-/// get reads the value `cid` from the Ctx's store, falling back to the
-/// job's input store, into `buf`, returning the number of bytes read.
-pub fn get(self: Ctx, cid: stores.CID, buf: []u8) !u32 {
-    if (self.store.get(self.io, cid, buf)) |len| {
-        return len;
-    } else |_| {
-        return try self.inputStore().get(self.io, cid, buf);
-    }
+/// output returns the job's out-of-band result slot, recorded by setOutput.
+/// It is executor scratch, not the job's outcome: an executor whose program
+/// hands its result back through a syscall (the wasm executor's `output`)
+/// reads it here once the program finishes, and returns it as the job's
+/// result. The recorded outcome is info().state.done.result after completion.
+pub fn output(self: Ctx) ?Result {
+    return self.vtable.output(self.userdata);
 }
 
-/// inputStore returns the store the job's task input was posted to.
-pub fn inputStore(self: Ctx) stores.RO {
-    return self.vtable.input_store(self.userdata);
+/// fqid returns the fully-qualified id of the root job this job belongs to.
+pub fn fqid(self: Ctx) sys.FQJobID {
+    return self.info().fqid;
+}
+
+/// setOutput records `result` in the job's out-of-band result slot (see
+/// output). An executor whose program hands its result back through a syscall
+/// writes it here; the executor returns it once the program finishes.
+pub fn setOutput(self: Ctx, result: Result) void {
+    self.vtable.set_output(self.userdata, result);
+}
+
+/// input returns the job's task paired with the store its input was posted to.
+pub fn input(self: Ctx) Input {
+    return self.vtable.input(self.userdata);
+}
+
+/// lookupPort attempts to resolve a Port.
+pub fn lookupPort(self: Ctx, port: sys.System.MycPort) ?sys.Capability {
+    return self.vtable.lookup_port(self.userdata, port);
 }
 
 /// openLog opens a log stream and returns its LogWriter. Programs that only
@@ -177,24 +248,10 @@ pub fn openLog(self: Ctx, name: []const u8) *LogWriter {
     return self.vtable.open_log(self.userdata, name);
 }
 
-/// dir returns the job's private scratch directory.
-pub fn dir(self: Ctx) std.Io.Dir {
+/// dir returns the job's private scratch directory, blocking until its
+/// delayed setup completes.
+pub fn dir(self: Ctx) !std.Io.Dir {
     return self.vtable.dir(self.userdata);
-}
-
-/// task returns the job's task.
-pub fn task(self: Ctx) Task {
-    return self.vtable.task(self.userdata);
-}
-
-/// fqid returns the fully-qualified id of the root job this job belongs to.
-pub fn fqid(self: Ctx) FQJobID {
-    return self.vtable.fqid(self.userdata);
-}
-
-/// system returns the System the job runs in.
-pub fn system(self: Ctx) *sys.System {
-    return self.vtable.system(self.userdata);
 }
 
 /// kill_pgid is the process group of the long-running container this job's

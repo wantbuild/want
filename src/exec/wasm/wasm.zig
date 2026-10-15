@@ -47,7 +47,7 @@ pub const Executor = struct {
         defer arena.deinit();
         const alloc = arena.allocator();
 
-        const t = try Task.fromAnyValue(alloc, jc.io, jc.inputStore(), task.input);
+        const t = try Task.fromAnyValue(alloc, jc.io, jc.input().store, task.input);
 
         var eng = try zwasm.Engine.init(alloc, .{});
         defer eng.deinit();
@@ -66,7 +66,7 @@ pub const Executor = struct {
         const start = inst.typedFunc(fn () void, "_start");
         try start.call(.{});
 
-        if (jc.output().*) |out| {
+        if (jc.output()) |out| {
             return out;
         }
         return error.NotImplemented;
@@ -89,7 +89,7 @@ test "basic wasm execution" {
     const empty_task = sys.Task{ .op_name = std.mem.zeroes(myccanon.SmallString), .input = .{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = myc.Type2.Opaque } } };
     try tmp.dir.createDirPath(std.testing.io, "job");
     const job_dir = try tmp.dir.openDir(std.testing.io, "job", .{ .iterate = true });
-    var root_job = try sys.Job.init(&system, null, job_dir, mem_store.ro(), empty_task, .{ .created_at = 0, .random = 0 }, try sys.systemLimit());
+    var root_job = try sys.Job.init(&system, null, .initReady(job_dir), mem_store.ro(), empty_task, .{ .created_at = 0, .random = 0 }, try sys.systemLimit());
     defer root_job.deinit();
 
     var jc = root_job.ctx();
@@ -112,5 +112,5 @@ test "basic wasm execution" {
     // For WASI, there's usually a start function like _start
     const start = inst.typedFunc(fn () void, "_start");
     try start.call(.{});
-    try std.testing.expect(jc.output().* != null);
+    try std.testing.expect(jc.output() != null);
 }

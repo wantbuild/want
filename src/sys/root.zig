@@ -10,7 +10,7 @@ const jobs = @import("job.zig");
 pub const LogReader = jobs.LogReader;
 pub const Job = jobs.Job;
 pub const Task = jobs.Task;
-pub const JobInfo = jobs.JobInfo;
+pub const JobInfo = Ctx.JobInfo;
 pub const Result = jobs.Result;
 
 const rsc = @import("resource.zig");

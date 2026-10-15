@@ -108,7 +108,7 @@ const Credentials = struct {
 // carrying both keys. A raw `.secret` port is bytes with nowhere to carry a
 // name, so it is rejected.
 fn resolveCredentials(jc: *sys.Ctx, port: myc.Port(void, void)) !Credentials {
-    const cap = jc.system().get_port(port) orelse return error.UnknownSecretsPort;
+    const cap = jc.lookupPort(port) orelse return error.UnknownSecretsPort;
     return switch (cap) {
         .secrets => |map| blk: {
             const username = map.get(username_key) orelse return error.MissingOciUsername;

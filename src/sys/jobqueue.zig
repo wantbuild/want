@@ -28,7 +28,7 @@
 const std = @import("std");
 const job_mod = @import("job.zig");
 const Job = job_mod.Job;
-const JobDone = job_mod.JobDone;
+const JobDone = @import("ctx.zig").JobInfo.Done;
 const Result = job_mod.Result;
 
 pub const JobQueue = struct {
