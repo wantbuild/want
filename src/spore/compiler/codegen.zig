@@ -1138,7 +1138,7 @@ fn finishBodyProgram(io: std.Io, wo: stores.WO, gen: *Gen, diags: *Diagnostics, 
     // variable or a value bound after the result), re-emit it so it is the
     // final node.
     if (out) |code| {
-        if (code.node != gen.pb.n - 1) {
+        if (code.node != gen.pb.len() - 1) {
             _ = try gen.pb.identity(code.node);
         }
     }
@@ -3722,7 +3722,7 @@ pub fn compileLut(
         },
         else => {},
     }
-    if (result != pb.n - 1) {
+    if (result != pb.len() - 1) {
         _ = try pb.identity(result);
     }
 
@@ -4191,7 +4191,7 @@ fn buildRecurProc(io: std.Io, wo: stores.WO, outer: *Gen, in_at: myc.AnyType, ou
 
     const input_node = try pb.input();
     const body = try body_fn(&ng, io, wo, input_node, in_at, out_at);
-    if (body != pb.n - 1) {
+    if (body != pb.len() - 1) {
         _ = try pb.identity(body);
     }
 

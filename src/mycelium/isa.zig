@@ -7,7 +7,7 @@ pub const I0 = packed struct(u30) {
         SPECIAL = 0,
         BITARRAY_LITERAL = 1,
         SIZE_LITERAL = 2,
-        _,
+        BUNDLE = 3,
     };
 
     /// Special enumerates the zero-operand SPECIAL ops. Non-exhaustive for
@@ -31,6 +31,25 @@ pub const I0 = packed struct(u30) {
         _,
     };
 
+    /// Bundle is still *experimental*
+    /// Bundle is a grouping of nodes.
+    /// Bundles start with a begin node, which has type Empty.
+    /// Bundles end with an end node, which has the type of the Bundle as a whole.
+    /// Bundles must have corresponding begin and ends which each have the same length,
+    /// and are exactly len away from one another.
+    pub const Bundle = packed struct(u28) {
+        pub const Mode = enum(u1) {
+            ARRAY = 0,
+            PRODUCT = 1,
+        };
+        /// mode is how the Bundle will be assembled.
+        /// It is basically answering "are the types different?"
+        mode: Mode,
+        is_end: bool,
+        /// len is the number of nodes in the Bundle
+        len: u26,
+    };
+
     /// class discriminates the payload union
     class: Class,
     payload: packed union(u28) {
@@ -39,6 +58,7 @@ pub const I0 = packed struct(u30) {
         // size_literals are zero extended to a full 32 bits.
         // size_literal has the low number bits.
         size_literal: u28,
+        bundle: Bundle,
     },
 };
 
@@ -209,7 +229,7 @@ pub const I3 = packed struct(u30) {
         SET_SLOT = 3,
         // SET_SLOT(x: Product[... T ...], i: u32, val: T) => Product[... T ...]
         SET_FIELD = 4,
-        /// make_sum (ty: T, idx: B32, payload: elem(T, idx)) => T
+        /// make_sum (static T: Type2.Sum, static idx: B32, payload: elem(T, idx)) => T
         /// T is a statically-known Sum type carried by arg0; idx (a
         /// statically-known B32 index) names the case, and payload is a value
         /// of that case's type. The result is a T whose active case is idx:

@@ -11,10 +11,8 @@ const I3 = isa.I3;
 const Self = @This();
 
 arena: std.heap.ArenaAllocator,
-/// buf holds the emitted instruction slots; it is grown geometrically.
-buf: []u32 = &.{},
-/// n is the number of instructions emitted so far.
-n: u32 = 0,
+/// list holds the emitted instruction slots; it grows geometrically.
+list: std.ArrayList(u32) = .empty,
 _data: ?myc.AnyValue = null,
 
 pub fn init(alloc: std.mem.Allocator) Self {
@@ -22,6 +20,7 @@ pub fn init(alloc: std.mem.Allocator) Self {
 }
 
 pub fn deinit(self: *Self) void {
+    self.list.deinit(self.arena.allocator());
     self.arena.deinit();
 }
 
@@ -42,14 +41,14 @@ pub fn unsetData(self: *Self) void {
 pub fn flush(self: *@This(), io: std.Io, s: myc.WO) !myc.AnyProg {
     const prog_data = self._data;
     const av_size: usize = if (prog_data != null) myc.ANY_VALUE_BYTES else 0;
-    const n: usize = self.n;
+    const n: usize = self.list.items.len;
     const total = av_size + n * @sizeOf(u32);
     const buf = try self.arena.allocator().alloc(u8, total);
     if (prog_data) |d| {
         var dv = d;
         @memcpy(buf[0..av_size], std.mem.asBytes(&dv)[0..av_size]);
     }
-    @memcpy(buf[av_size..total], std.mem.sliceAsBytes(self.buf[0..n]));
+    @memcpy(buf[av_size..total], std.mem.sliceAsBytes(self.list.items));
     const values = @import("values.zig");
     const sk: myc.CID = if (prog_data != null)
         try values.AnyProg.progStoreKey(@intCast(n), io, s)
@@ -100,31 +99,31 @@ pub fn decode(x: u32) I {
 }
 
 fn emit(self: *@This(), ins: I) !void {
-    if (self.n == self.buf.len) {
-        const cap = if (self.buf.len == 0) 64 else self.buf.len * 2;
-        self.buf = try self.arena.allocator().realloc(self.buf, cap);
-    }
-    self.buf[self.n] = encode(ins);
-    self.n += 1;
+    try self.list.append(self.arena.allocator(), encode(ins));
+}
+
+/// len returns the number of instruction slots emitted so far.
+pub fn len(self: *const @This()) u32 {
+    return @intCast(self.list.items.len);
 }
 
 pub fn at(self: *@This(), idx: Node) !I {
-    if (self.n <= idx) {
+    if (idx >= self.len()) {
         return error.NodeDoesNotExist;
     }
-    return decode(self.buf[idx]);
+    return decode(self.list.items[idx]);
 }
 
 fn rel8(self: *@This(), abs: Node) !u8 {
     _ = try self.at(abs);
-    const curr = self.n;
+    const curr = self.len();
     const diff = curr - 1 - abs;
     return std.math.cast(u8, diff) orelse error.OffsetTooLarge;
 }
 
 fn rel24(self: *@This(), abs: Node) !u24 {
     _ = try self.at(abs);
-    const curr = self.n;
+    const curr = self.len();
     const diff = curr - 1 - abs;
     return std.math.cast(u24, diff) orelse error.OffsetTooLarge;
 }
@@ -139,8 +138,45 @@ fn rel24(self: *@This(), abs: Node) !u24 {
 /// bridging is semantics-preserving.
 /// TODO: add this to rel* above, remove from most methods calling it explicitly
 fn ensureNear(self: *@This(), abs: Node) !Node {
-    if (self.n - 1 - abs <= 255) return abs;
+    if (self.len() - 1 - abs <= 255) return abs;
     return self.identity(abs);
+}
+
+/// array builds a new array containing all of vals, which must
+/// have the same type.
+pub fn array(self: *@This(), vals: []const Node) !Node {
+    return self.bundle(.ARRAY, vals);
+}
+
+/// product builds a new product containing all of vals, which may have any type.
+pub fn product(self: *@This(), vals: []const Node) !Node {
+    return self.bundle(.PRODUCT, vals);
+}
+
+/// bundle creates a bundle node for `vals`: a begin node, an IDENTITY
+/// content node per value (each referencing its source node), and a
+/// matching end node. The end node is returned, since it carries the
+/// type of the bundle as a whole.
+fn bundle(self: *@This(), mode: I0.Bundle.Mode, vals: []const Node) !Node {
+    const n: u26 = @intCast(vals.len);
+    // begin
+    try self.emitBundle(.{ .is_end = false, .mode = mode, .len = n });
+    // contents
+    for (vals) |node| {
+        const arg = try self.rel24(node);
+        try self.emit(.{
+            .i1 = .{ .op = .IDENTITY, .arg0 = arg },
+        });
+    }
+    // end
+    try self.emitBundle(.{ .is_end = true, .mode = mode, .len = n });
+    return self.len() - 1;
+}
+
+fn emitBundle(self: *@This(), b: I0.Bundle) !void {
+    try self.emit(.{
+        .i0 = .{ .class = .BUNDLE, .payload = .{ .bundle = b } },
+    });
 }
 
 pub fn craft(self: *@This(), ty: u32, val: u32) !Node {
@@ -149,7 +185,7 @@ pub fn craft(self: *@This(), ty: u32, val: u32) !Node {
     const r_ty = try self.rel8(e_ty);
     const r_val = try self.rel8(e_val);
     try self.emit(I{ .i2 = I2{ .op = .CRAFT, .arg0 = r_ty, .arg1 = r_val } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 fn emitSpecial(self: *@This(), s: I0.Special) !void {
@@ -158,28 +194,28 @@ fn emitSpecial(self: *@This(), s: I0.Special) !void {
 
 pub fn input(self: *@This()) !Node {
     try self.emitSpecial(.INPUT);
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn data(self: *@This()) !Node {
     try self.emitSpecial(.DATA);
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn zero(self: *@This()) !Node {
     try self.emitSpecial(.ZERO);
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn one(self: *@This()) !Node {
     try self.emitSpecial(.ONE);
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn identity(self: *@This(), x: Node) !Node {
     const r_x = try self.rel24(x);
     try self.emit(I{ .i1 = I1{ .op = .IDENTITY, .arg0 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
@@ -188,7 +224,7 @@ pub fn apply(self: *@This(), proc: Node, input_arg: Node) !u32 {
     const r_proc = try self.rel8(e_proc);
     const r_input = try self.rel8(e_input);
     try self.emit(I{ .i2 = I2{ .op = .APPLY, .arg0 = r_proc, .arg1 = r_input } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// braceApply(proc, input) is apply with a panic boundary: a PANIC raised
@@ -201,7 +237,7 @@ pub fn braceApply(self: *@This(), proc: Node, input_arg: Node) !Node {
     const r_proc = try self.rel8(e_proc);
     const r_input = try self.rel8(e_input);
     try self.emit(I{ .i2 = I2{ .op = .BRACE_APPLY, .arg0 = r_proc, .arg1 = r_input } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// mapEnter(arr) begins a map scope over the Array `arr`: it evaluates to the
@@ -211,7 +247,7 @@ pub fn braceApply(self: *@This(), proc: Node, input_arg: Node) !Node {
 pub fn mapEnter(self: *@This(), arr: Node) !Node {
     const r_arr = try self.rel24(arr);
     try self.emit(I{ .i1 = I1{ .op = .MAP_ENTER, .arg0 = r_arr } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// mapExit(x) closes the innermost map scope of `x` and evaluates to the
@@ -220,13 +256,13 @@ pub fn mapEnter(self: *@This(), arr: Node) !Node {
 pub fn mapExit(self: *@This(), x: Node) !Node {
     const r_x = try self.rel24(x);
     try self.emit(I{ .i1 = I1{ .op = .MAP_EXIT, .arg0 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn eval(self: *@This(), lazy: Node) !Node {
     const r_lazy = try self.rel24(lazy);
     try self.emit(I{ .i1 = I1{ .op = .EVAL, .arg0 = r_lazy } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn eq(self: *@This(), a: Node, b: Node) !Node {
@@ -235,7 +271,7 @@ pub fn eq(self: *@This(), a: Node, b: Node) !Node {
     const r_a = try self.rel8(e_a);
     const r_b = try self.rel8(e_b);
     try self.emit(I{ .i2 = I2{ .op = .EQ, .arg0 = r_a, .arg1 = r_b } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn mux(self: *@This(), table: Node, sel: Node) !Node {
@@ -244,13 +280,13 @@ pub fn mux(self: *@This(), table: Node, sel: Node) !Node {
     const r_table = try self.rel8(e_table);
     const r_sel = try self.rel8(e_sel);
     try self.emit(I{ .i2 = I2{ .op = .MUX, .arg0 = r_table, .arg1 = r_sel } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn postRef(self: *@This(), x: Node) !Node {
     const r_x = try self.rel24(x);
     try self.emit(I{ .i1 = I1{ .op = .POST, .arg0 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// postRun(x) posts the packed element bits of an Array[T, n] and returns
@@ -258,13 +294,13 @@ pub fn postRef(self: *@This(), x: Node) !Node {
 pub fn postRun(self: *@This(), x: Node) !Node {
     const r_x = try self.rel24(x);
     try self.emit(I{ .i1 = I1{ .op = .POST_RUN, .arg0 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn loadRef(self: *@This(), ref: Node) !Node {
     const r_ref = try self.rel24(ref);
     try self.emit(I{ .i1 = I1{ .op = .LOAD, .arg0 = r_ref } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// anyValueUnwrap(ty, av) checks an AnyValue cell's descriptor against the
@@ -276,7 +312,7 @@ pub fn anyValueUnwrap(self: *@This(), ty: Node, av: Node) !Node {
     const r_ty = try self.rel8(e_ty);
     const r_av = try self.rel8(e_av);
     try self.emit(I{ .i2 = I2{ .op = .ANYVALUE_UNWRAP, .arg0 = r_ty, .arg1 = r_av } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// anyTypeUnwrap(ty, at) checks an AnyType box's Type2 against the
@@ -289,7 +325,7 @@ pub fn anyTypeUnwrap(self: *@This(), ty: Node, box: Node) !Node {
     const r_ty = try self.rel8(e_ty);
     const r_at = try self.rel8(e_at);
     try self.emit(I{ .i2 = I2{ .op = .ANYTYPE_UNWRAP, .arg0 = r_ty, .arg1 = r_at } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// makeAnyType(refT, t2) assembles an AnyType from a Ref to the type
@@ -300,7 +336,7 @@ pub fn makeAnyType(self: *@This(), ref_t: Node, t2: Node) !Node {
     const r_ref = try self.rel8(e_ref);
     const r_t2 = try self.rel8(e_t2);
     try self.emit(I{ .i2 = I2{ .op = .MAKE_ANYTYPE, .arg0 = r_ref, .arg1 = r_t2 } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// makeAnyValue(refV, refT, t2) assembles an AnyValue from a Ref to the
@@ -314,36 +350,36 @@ pub fn makeAnyValue(self: *@This(), ref_v: Node, ref_t: Node, t2: Node) !Node {
     const r_ref_t = try self.rel8(e_ref_t);
     const r_t2 = try self.rel8(e_t2);
     try self.emit(I{ .i3 = I3{ .op = .MAKE_ANYVALUE, .arg0 = r_ref_v, .arg1 = r_ref_t, .arg2 = r_t2 } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn root(self: *@This()) !Node {
     try self.emitSpecial(.ROOT);
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn selfNode(self: *@This()) !Node {
     try self.emitSpecial(.SELF);
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// sizeType emits a SIZE_TYPE node evaluating to the type of a Size:
 /// the ArrayType Array[Bit, 32] descriptor.
 pub fn sizeType(self: *@This()) !Node {
     try self.emitSpecial(.SIZE_TYPE);
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn uncraft(self: *@This(), x: Node) !Node {
     const r_x = try self.rel24(x);
     try self.emit(I{ .i1 = I1{ .op = .UNCRAFT, .arg0 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn panicOp(self: *@This(), x: Node) !Node {
     const r_x = try self.rel24(x);
     try self.emit(I{ .i1 = I1{ .op = .PANIC, .arg0 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn unite(self: *@This(), a: Node, b: Node) !Node {
@@ -352,7 +388,7 @@ pub fn unite(self: *@This(), a: Node, b: Node) !Node {
     const r_a = try self.rel8(e_a);
     const r_b = try self.rel8(e_b);
     try self.emit(I{ .i2 = I2{ .op = .UNITE, .arg0 = r_a, .arg1 = r_b } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn concat(self: *@This(), a: Node, b: Node) !Node {
@@ -361,7 +397,7 @@ pub fn concat(self: *@This(), a: Node, b: Node) !Node {
     const r_a = try self.rel8(e_a);
     const r_b = try self.rel8(e_b);
     try self.emit(I{ .i2 = I2{ .op = .CONCAT, .arg0 = r_a, .arg1 = r_b } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn slot(self: *@This(), arr: Node, idx: Node) !Node {
@@ -370,7 +406,7 @@ pub fn slot(self: *@This(), arr: Node, idx: Node) !Node {
     const r_arr = try self.rel8(e_arr);
     const r_idx = try self.rel8(e_idx);
     try self.emit(I{ .i2 = I2{ .op = .SLOT, .arg0 = r_arr, .arg1 = r_idx } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn field(self: *@This(), prod: Node, idx: Node) !Node {
@@ -379,7 +415,7 @@ pub fn field(self: *@This(), prod: Node, idx: Node) !Node {
     const r_prod = try self.rel8(e_prod);
     const r_idx = try self.rel8(e_idx);
     try self.emit(I{ .i2 = I2{ .op = .FIELD, .arg0 = r_prod, .arg1 = r_idx } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn cond(self: *@This(), gate: Node, x: Node) !Node {
@@ -388,7 +424,7 @@ pub fn cond(self: *@This(), gate: Node, x: Node) !Node {
     const r_gate = try self.rel8(e_gate);
     const r_x = try self.rel8(e_x);
     try self.emit(I{ .i2 = I2{ .op = .COND, .arg0 = r_gate, .arg1 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn condNot(self: *@This(), gate: Node, x: Node) !Node {
@@ -397,7 +433,7 @@ pub fn condNot(self: *@This(), gate: Node, x: Node) !Node {
     const r_gate = try self.rel8(e_gate);
     const r_x = try self.rel8(e_x);
     try self.emit(I{ .i2 = I2{ .op = .COND_NOT, .arg0 = r_gate, .arg1 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn listSlot(self: *@This(), l: Node, idx: Node) !Node {
@@ -406,7 +442,7 @@ pub fn listSlot(self: *@This(), l: Node, idx: Node) !Node {
     const r_l = try self.rel8(e_l);
     const r_idx = try self.rel8(e_idx);
     try self.emit(I{ .i2 = I2{ .op = .LIST_SLOT, .arg0 = r_l, .arg1 = r_idx } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn listAppend(self: *@This(), l: Node, x: Node) !Node {
@@ -415,14 +451,14 @@ pub fn listAppend(self: *@This(), l: Node, x: Node) !Node {
     const r_l = try self.rel8(e_l);
     const r_x = try self.rel8(e_x);
     try self.emit(I{ .i2 = I2{ .op = .LIST_APPEND, .arg0 = r_l, .arg1 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn listConcat(self: *@This(), ls: Node) !Node {
     const e_ls = try self.ensureNear(ls);
     const r_ls = try self.rel8(e_ls);
     try self.emit(I{ .i1 = I1{ .op = .LIST_CONCAT, .arg0 = r_ls } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// ask(port, value) sends `value` to the host on `port` and
@@ -433,7 +469,7 @@ pub fn ask(self: *@This(), port: Node, value: Node) !Node {
     const r_port = try self.rel8(e_port);
     const r_value = try self.rel8(e_value);
     try self.emit(I{ .i2 = I2{ .op = .ASK, .arg0 = r_port, .arg1 = r_value } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn procSep(self: *@This(), in_ty: Node, out_ty: Node, anyprog: Node) !Node {
@@ -444,7 +480,7 @@ pub fn procSep(self: *@This(), in_ty: Node, out_ty: Node, anyprog: Node) !Node {
     const r_out = try self.rel8(e_out);
     const r_prog = try self.rel8(e_prog);
     try self.emit(I{ .i3 = I3{ .op = .PROC, .arg0 = r_in, .arg1 = r_out, .arg2 = r_prog } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn section(self: *@This(), arr: Node, start: Node, end: Node) !Node {
@@ -455,7 +491,7 @@ pub fn section(self: *@This(), arr: Node, start: Node, end: Node) !Node {
     const r_start = try self.rel8(e_start);
     const r_end = try self.rel8(e_end);
     try self.emit(I{ .i3 = I3{ .op = .SECTION, .arg0 = r_arr, .arg1 = r_start, .arg2 = r_end } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn listSection(self: *@This(), l: Node, start: Node, end: Node) !Node {
@@ -466,7 +502,7 @@ pub fn listSection(self: *@This(), l: Node, start: Node, end: Node) !Node {
     const r_start = try self.rel8(e_start);
     const r_end = try self.rel8(e_end);
     try self.emit(I{ .i3 = I3{ .op = .LIST_SECTION, .arg0 = r_l, .arg1 = r_start, .arg2 = r_end } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// arraySlice returns a List containing elements a[beg..end] of an
@@ -479,7 +515,7 @@ pub fn arraySlice(self: *@This(), a: Node, beg: Node, end: Node) !Node {
     const r_beg = try self.rel8(e_beg);
     const r_end = try self.rel8(e_end);
     try self.emit(I{ .i3 = I3{ .op = .ARRAY_SLICE, .arg0 = r_a, .arg1 = r_beg, .arg2 = r_end } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// listSlice returns a List containing elements l[beg..end] of a List.
@@ -492,7 +528,7 @@ pub fn listSlice(self: *@This(), l: Node, beg: Node, end: Node) !Node {
     const r_beg = try self.rel8(e_beg);
     const r_end = try self.rel8(e_end);
     try self.emit(I{ .i3 = I3{ .op = .LIST_SLICE, .arg0 = r_l, .arg1 = r_beg, .arg2 = r_end } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn setSlot(self: *@This(), arr: Node, idx: Node, x: Node) !Node {
@@ -503,7 +539,7 @@ pub fn setSlot(self: *@This(), arr: Node, idx: Node, x: Node) !Node {
     const r_idx = try self.rel8(e_idx);
     const r_x = try self.rel8(e_x);
     try self.emit(I{ .i3 = I3{ .op = .SET_SLOT, .arg0 = r_arr, .arg1 = r_idx, .arg2 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 pub fn setField(self: *@This(), prod: Node, idx: Node, x: Node) !Node {
@@ -514,7 +550,7 @@ pub fn setField(self: *@This(), prod: Node, idx: Node, x: Node) !Node {
     const r_idx = try self.rel8(e_idx);
     const r_x = try self.rel8(e_x);
     try self.emit(I{ .i3 = I3{ .op = .SET_FIELD, .arg0 = r_prod, .arg1 = r_idx, .arg2 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// bitArray emits a BITARRAY_LITERAL node evaluating to an
@@ -527,12 +563,12 @@ pub fn bitArray(self: *@This(), n: u5, bits: u28) !Node {
     if (n == 28) {
         if (bits != 0) return error.ValueTooWide;
         try self.emit(I{ .i0 = I0{ .class = .BITARRAY_LITERAL, .payload = .{ .bitarray = 0 } } });
-        return self.n - 1;
+        return self.len() - 1;
     }
     if (bits >> n != 0) return error.ValueTooWide;
     const payload: u28 = (@as(u28, 1) << n) | bits;
     try self.emit(I{ .i0 = I0{ .class = .BITARRAY_LITERAL, .payload = .{ .bitarray = payload } } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// sizeConst emits a SIZE_LITERAL node evaluating to `v` as a Size
@@ -540,7 +576,7 @@ pub fn bitArray(self: *@This(), n: u5, bits: u28) !Node {
 /// first.
 pub fn sizeConst(self: *@This(), v: u28) !Node {
     try self.emit(I{ .i0 = I0{ .class = .SIZE_LITERAL, .payload = .{ .size_literal = v } } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// indexConst emits a node evaluating to the constant integer `v` as
@@ -573,7 +609,7 @@ pub fn indexConst(self: *@This(), v: u32) !Node {
 pub fn which(self: *@This(), x: Node) !Node {
     const r_x = try self.rel24(x);
     try self.emit(I{ .i1 = I1{ .op = .WHICH, .arg0 = r_x } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 /// makeSum builds a Sum value: `ty` is a node of the target (statically
@@ -588,7 +624,7 @@ pub fn makeSum(self: *@This(), ty: Node, idx: Node, payload: Node) !Node {
     const r_idx = try self.rel8(e_idx);
     const r_payload = try self.rel8(e_payload);
     try self.emit(I{ .i3 = I3{ .op = .MAKE_SUM, .arg0 = r_ty, .arg1 = r_idx, .arg2 = r_payload } });
-    return self.n - 1;
+    return self.len() - 1;
 }
 
 test "bitArrayLen and bitArrayData decode sentinel-packed literals" {
@@ -628,6 +664,38 @@ test "sizeConst encodes the payload verbatim" {
     try std.testing.expect(ins == .i0);
     try std.testing.expectEqual(I0.Class.SIZE_LITERAL, ins.i0.class);
     try std.testing.expectEqual(@as(u28, 0xABCDEF), ins.i0.payload.size_literal);
+}
+
+test "bundle brackets IDENTITY contents with matching begin and end" {
+    var buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var b = Self.init(fba.allocator());
+    defer b.deinit();
+    const one_node = try b.one();
+    const zero_node = try b.zero();
+    var vals = [_]Node{ one_node, zero_node };
+    const end = try b.bundle(.ARRAY, &vals);
+    // begin is vals.len + 1 slots before the end; both record the same mode
+    // and length.
+    const begin = try b.at(end - 3);
+    try std.testing.expect(begin == .i0);
+    try std.testing.expectEqual(I0.Class.BUNDLE, begin.i0.class);
+    try std.testing.expectEqual(I0.Bundle.Mode.ARRAY, begin.i0.payload.bundle.mode);
+    try std.testing.expect(!begin.i0.payload.bundle.is_end);
+    try std.testing.expectEqual(@as(u26, 2), begin.i0.payload.bundle.len);
+    const last = try b.at(end);
+    try std.testing.expect(last == .i0);
+    try std.testing.expectEqual(I0.Class.BUNDLE, last.i0.class);
+    try std.testing.expect(last.i0.payload.bundle.is_end);
+    try std.testing.expectEqual(@as(u26, 2), last.i0.payload.bundle.len);
+    // each content node is an IDENTITY referring to its source node.
+    const c0 = try b.at(end - 2);
+    try std.testing.expect(c0 == .i1);
+    try std.testing.expect(c0.i1.op == .IDENTITY);
+    try std.testing.expectEqual(one_node, end - 2 - 1 - c0.i1.arg0);
+    const c1 = try b.at(end - 1);
+    try std.testing.expect(c1.i1.op == .IDENTITY);
+    try std.testing.expectEqual(zero_node, end - 1 - 1 - c1.i1.arg0);
 }
 
 test "indexConst emits a single size literal below 2^28" {

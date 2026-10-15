@@ -347,7 +347,7 @@ fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allo
         const t2 = try consts.add(alloc, pb, at_bytes[myc.REF_BITS / 8 ..][0..4], t2_at);
         break :blk try pb.makeAnyValue(ref_v, ref_t, t2);
     };
-    if (body != pb.n - 1) _ = try pb.identity(body);
+    if (body != pb.len() - 1) _ = try pb.identity(body);
 
     pb.setData(try consts.finish(io, reads, wo, alloc));
     return pb.flushProc(myc.AnyValue, myc.AnyValue, io, wo);

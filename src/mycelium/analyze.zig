@@ -1186,7 +1186,7 @@ fn analyzeType(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ctx: ProgCtx, ma
             },
             .BITARRAY_LITERAL => myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = myc.bitArrayLen(inst.payload.bitarray) } },
             .SIZE_LITERAL => myc.DynType{ .array = .{ .elem = try bitElem(io, rw), .len = 32 } },
-            _ => return error.InvalidI0Class,
+            .BUNDLE => return error.BundleUnsupported,
         },
         .i1 => |inst| switch (inst.op) {
             .IDENTITY => try argType(infos, i, inst.arg0),
@@ -1768,7 +1768,7 @@ fn constIndexBits(io: std.Io, rw: stores.RW, maybe_data: ?myc.AnyValue, prog: []
                 .bits = myc.bitArrayLen(inst.payload.bitarray),
             },
             .SIZE_LITERAL => .{ .value = inst.payload.size_literal, .bits = 32 },
-            _ => null,
+            .BUNDLE => null,
         },
         .i1 => |inst| switch (inst.op) {
             .IDENTITY => constIndexBits(io, rw, maybe_data, prog, abs - 1 - inst.arg0),
@@ -1855,7 +1855,7 @@ fn constBits(io: std.Io, a: std.mem.Allocator, rw: stores.RW, maybe_data: ?myc.A
             },
             .BITARRAY_LITERAL => return smallBits(a, out_bits, myc.bitArrayLen(inst.payload.bitarray), myc.bitArrayData(inst.payload.bitarray)),
             .SIZE_LITERAL => return smallBits(a, out_bits, 32, inst.payload.size_literal),
-            _ => return null,
+            .BUNDLE => return null,
         },
         .i1 => |inst| switch (inst.op) {
             .IDENTITY => return constBits(io, a, rw, maybe_data, prog, abs - 1 - inst.arg0, out_bits),

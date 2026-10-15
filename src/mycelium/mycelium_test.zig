@@ -347,7 +347,7 @@ const analyze = @import("analyze.zig");
 
 /// decodeProg extracts the instruction slice a Builder emitted.
 fn decodeProg(a: std.mem.Allocator, b: anytype) ![]mycelium.I {
-    const prog = try a.alloc(mycelium.I, b.n);
+    const prog = try a.alloc(mycelium.I, b.len());
     for (prog, 0..) |*p, k| p.* = try b.at(@intCast(k));
     return prog;
 }
