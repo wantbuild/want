@@ -1415,7 +1415,7 @@ const Runner = struct {
 /// value bytes tagged with the value's real type descriptor). A concretely
 /// typed value is returned unchanged.
 fn unwrapErased(r: *Runner, result: myc.AnyValue) !myc.AnyValue {
-    if (result._type.type2.code == .ANY_VALUE) {
+    if (result._type.type2 == myc.Type2.AnyValue) {
         return try myc.load(myc.AnyValue, r.io(), r.ro(), result.ref.cast(myc.AnyValue));
     }
     return result;
@@ -3053,7 +3053,7 @@ test "deeply nested structural types resolve" {
     defer std.testing.allocator.free(text);
 
     const t = try r.compileSymbol(text, "T");
-    try std.testing.expectEqual(myc.TypeCode.ANY_TYPE, t._type.type2.code);
+    try std.testing.expectEqual(myc.Type2.AnyType, t._type.type2);
 }
 
 test "a function call with a B8 return type compiles" {
@@ -3787,7 +3787,7 @@ const any_type_bytes = (@bitSizeOf(myc.AnyType) + 7) / 8;
 /// carries (the same unwrap resolveTypeSym applies to cross-package aliases).
 fn typeDefAnyType(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, ns: myccanon.NS, name: []const u8) !?myc.AnyType {
     const v = (try myccanon.nsGet(io, alloc, ro, ns, name)) orelse return null;
-    if (v._type.type2.code != .ANY_TYPE or v.ref.cid == 0) return null;
+    if (v._type.type2 != myc.Type2.AnyType or v.ref.cid == 0) return null;
     var buf: [any_type_bytes]u8 = undefined;
     const n = try ro.get(io, v.ref.cid, &buf);
     if (n != any_type_bytes) return null;

@@ -6,17 +6,19 @@
 //! here via `pub usingnamespace`.
 
 pub const SIZE_BITS = 32;
-
 pub const TYPE2_BITS = 32;
-pub const BIT_BITS = 1;
 pub const REF_BITS = 256;
+pub const PORT_BITS = 256;
+pub const MAX_BITS = 1 << 24;
+
+pub const BIT_BITS = 1;
 pub const LIST_BITS = REF_BITS + SIZE_BITS;
 pub const LAZY_BITS = ANY_PROG_BITS;
 pub const PROC_BITS = ANY_PROG_BITS;
-pub const PORT_BITS = 256;
 pub const ANY_PROG_BITS = REF_BITS + SIZE_BITS;
 pub const ANY_TYPE_BITS = REF_BITS + SIZE_BITS;
 pub const ANY_VALUE_BITS = REF_BITS + ANY_TYPE_BITS;
+pub const ANY_LAZY_BITS = ANY_PROG_BITS + ANY_TYPE_BITS;
 
 pub const ANY_VALUE_BYTES = ANY_VALUE_BITS / 8;
 
@@ -36,9 +38,10 @@ pub const PROC_TYPE_BITS = 2 * ANY_TYPE_BITS;
 pub const PORT_TYPE_BITS = 2 * ANY_TYPE_BITS;
 pub const TREE_TYPE_BITS = ANY_TYPE_BITS;
 pub const DISTINCT_TYPE_BITS = ANY_VALUE_BITS + ANY_TYPE_BITS;
-pub const ANY_PROG_TYPE_BITS = 0;
-pub const ANY_TYPE_TYPE_BITS = 0;
 pub const ANY_VALUE_TYPE_BITS = 0;
+pub const ANY_TYPE_TYPE_BITS = 0;
+pub const ANY_LAZY_TYPE_BITS = 0;
+pub const ANY_PROG_TYPE_BITS = 0;
 
 const stores = @import("stores");
 pub const CID = stores.CID;
@@ -75,19 +78,11 @@ pub const Proc = values.Proc;
 pub const Port = values.Port;
 pub const Product = values.Product;
 pub const Distinct = values.Distinct;
+pub const AnyLazy = values.AnyLazy;
 pub const AnyProg = values.AnyProg;
 pub const AnyType = values.AnyType;
 pub const AnyValue = values.AnyValue;
 
-/// AnyLazy is the type-erased form of a Lazy value: the program to run and
-/// the descriptor of the value it produces. It sandwiches together an AnyProg
-/// and an AnyType; it is a Zig helper, not a mycelium value, and is never
-/// marshalled itself. A Lazy(T) maps to it as `.prog = lazy.prog, .out =
-/// <descriptor of T>`.
-pub const AnyLazy = struct {
-    prog: AnyProg,
-    out: AnyType,
-};
 pub const Self = values.Self;
 pub const post = values.post;
 pub const load = values.load;

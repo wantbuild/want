@@ -463,6 +463,7 @@ pub const IX = packed struct(u72) {
             .ANYPROG => return copyFixed(myc.AnyProg, vm.values.anyprogs.get(raw), buf),
             .ANYVALUE => return copyFixed(myc.AnyValue, vm.values.anyvalues.get(raw), buf),
             .ANYTYPE => return copyFixed(myc.AnyType, vm.values.anytypes.get(raw), buf),
+            .ANYLAZY => return copyFixed(myc.AnyLazy, vm.values.anylazys.get(raw), buf),
             else => return error.NotImplemented,
         }
     }
@@ -495,6 +496,7 @@ pub const IX = packed struct(u72) {
                 .ANYPROG => vm.values.incrRC(Pool.Index(.ANYPROG){ .data = w }, 1),
                 .ANYVALUE => vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = w }, 1),
                 .ANYTYPE => vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = w }, 1),
+                .ANYLAZY => vm.values.incrRC(Pool.Index(.ANYLAZY){ .data = w }, 1),
                 else => return error.NotImplemented,
             }
         }
@@ -569,6 +571,12 @@ pub const IX = packed struct(u72) {
                 errdefer vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = slot }, -1);
                 try vm.push(slot);
             },
+            .ANYLAZY => {
+                if (bytes.len != myc.ANY_LAZY_BITS / 8) return error.BadInstruction;
+                const slot = try vm.values.anylazys.create(vm.alloc, @bitCast(bytes[0 .. myc.ANY_LAZY_BITS / 8].*));
+                errdefer vm.values.incrRC(Pool.Index(.ANYLAZY){ .data = slot }, -1);
+                try vm.push(slot);
+            },
             // LIST needs a length; TYPE and COMPILED_PROC are not value
             // representations.
             else => return error.NotImplemented,
@@ -610,7 +618,7 @@ pub const IX = packed struct(u72) {
         // is dropped.
         defer dropValue(vm, in_code, raw);
         var word: [4]u8 = undefined;
-        var fixed: [myc.ANY_VALUE_BITS / 8]u8 = undefined;
+        var fixed: [myc.ANY_LAZY_BITS / 8]u8 = undefined;
         var src: []const u8 = undefined;
         switch (in_code) {
             .NO_POOL => {
@@ -633,6 +641,10 @@ pub const IX = packed struct(u72) {
             .ANYTYPE => {
                 _ = try copyFixed(myc.AnyType, vm.values.anytypes.get(raw), &fixed);
                 src = fixed[0 .. myc.ANY_TYPE_BITS / 8];
+            },
+            .ANYLAZY => {
+                _ = try copyFixed(myc.AnyLazy, vm.values.anylazys.get(raw), &fixed);
+                src = fixed[0 .. myc.ANY_LAZY_BITS / 8];
             },
             // LIST needs its element count; TYPE and COMPILED_PROC are not
             // value representations.
@@ -1646,6 +1658,7 @@ pub fn codeFor(ty: myc.DynType, bits: myc.Size) Pool.Code {
         .lazy, .proc => .ANYPROG,
         .any_value => .ANYVALUE,
         .any_type => .ANYTYPE,
+        .any_lazy => .ANYLAZY,
         else => .MISC,
     };
 }
@@ -1660,6 +1673,7 @@ pub fn dropRaw(vm: *VM, code: Pool.Code, raw: u32) void {
         .ANYPROG => vm.values.incrRC(Pool.Index(.ANYPROG){ .data = raw }, -1),
         .ANYVALUE => vm.values.incrRC(Pool.Index(.ANYVALUE){ .data = raw }, -1),
         .ANYTYPE => vm.values.incrRC(Pool.Index(.ANYTYPE){ .data = raw }, -1),
+        .ANYLAZY => vm.values.incrRC(Pool.Index(.ANYLAZY){ .data = raw }, -1),
         else => {},
     }
 }

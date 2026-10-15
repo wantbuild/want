@@ -9,7 +9,9 @@ pub const Opaque = packed struct {
     pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
         return dyn.Type{ .opaque_ = .{} };
     }
+
     pub fn isValue() isValuePrivate {}
+
     pub fn sync(_: @This(), _: std.Io, _: std.mem.Allocator, _: stores.RO, _: stores.WO) !void {
         return error.CannotSyncOpaque;
     }
@@ -489,6 +491,24 @@ pub fn Port(comptime _motor: type, comptime _sensor: type) type {
     };
 }
 
+pub const AnyLazy = packed struct {
+    prog: AnyProg,
+    out: AnyType,
+
+    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+        return .{ .any_lazy = .{} };
+    }
+
+    pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
+        try self.prog.sync(io, alloc, src, dst);
+        try self.out.sync(io, alloc, src, dst);
+    }
+
+    pub fn isValue() isValuePrivate {
+        return .{};
+    }
+};
+
 pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
     ref: Ref(Opaque),
     len: u31,
@@ -693,6 +713,7 @@ comptime {
     assertBitSize(AnyProg, (256 + 32));
     assertBitSize(AnyValue, 256 + 256 + 32);
     assertBitSize(AnyType, 256 + 32);
+    assertBitSize(AnyLazy, 256 + 32 + 256 + 32);
 }
 
 /// fingerprint returns the fingerprint of `x` by first placing it in the
@@ -899,6 +920,7 @@ fn type2Of(comptime T: type) types.Type2 {
                 .any_prog => types.Type2.AnyProg,
                 .any_type => types.Type2.AnyType,
                 .any_value => types.Type2.AnyValue,
+                .any_lazy => types.Type2.AnyLazy,
                 .opaque_ => types.Type2.Opaque,
             };
         }

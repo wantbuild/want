@@ -34,6 +34,7 @@ pub const List = struct {
 const AnyProg = myc.AnyProg;
 const AnyValue = myc.AnyValue;
 const AnyType = myc.AnyType;
+const AnyLazy = myc.AnyLazy;
 const CompiledProc = Translator.Compiled;
 
 /// Code
@@ -51,6 +52,7 @@ pub const Code = enum(u8) {
     ANYVALUE = 6,
     ANYTYPE = 7,
     COMPILED_PROC = 8,
+    ANYLAZY = 9,
 };
 
 pub fn Index(comptime code_: Code) type {
@@ -69,6 +71,7 @@ lists: TPool(List),
 anyprogs: TPool(AnyProg),
 anyvalues: TPool(AnyValue),
 anytypes: TPool(AnyType),
+anylazys: TPool(AnyLazy),
 compiledprocs: TPool(CompiledProc),
 /// misc is general purporse storage for values.
 misc: TPool([]const u8),
@@ -82,6 +85,7 @@ pub fn init(a: std.mem.Allocator) Self {
         .anyprogs = .{},
         .anyvalues = .{},
         .anytypes = .{},
+        .anylazys = .{},
         .compiledprocs = .{},
         .misc = .{},
     };
@@ -96,6 +100,7 @@ pub fn clear(self: *Self, a: std.mem.Allocator) void {
     self.anyprogs.clear(a);
     self.anyvalues.clear(a);
     self.anytypes.clear(a);
+    self.anylazys.clear(a);
     self.compiledprocs.clear(a);
     self.misc.clear(a);
 }
@@ -108,6 +113,7 @@ pub fn deinit(self: *Self, a: std.mem.Allocator) void {
     self.anyprogs.deinit(a);
     self.anyvalues.deinit(a);
     self.anytypes.deinit(a);
+    self.anylazys.deinit(a);
     self.compiledprocs.deinit(a);
     self.misc.deinit(a);
 }
@@ -127,6 +133,7 @@ pub fn incrRC(self: *Self, idx: anytype, delta: i32) void {
         .ANYPROG => self.anyprogs.incrRC(self.allocator, idx.data, delta),
         .ANYVALUE => self.anyvalues.incrRC(self.allocator, idx.data, delta),
         .ANYTYPE => self.anytypes.incrRC(self.allocator, idx.data, delta),
+        .ANYLAZY => self.anylazys.incrRC(self.allocator, idx.data, delta),
         .COMPILED_PROC => self.compiledprocs.incrRC(self.allocator, idx.data, delta),
     }
 }
@@ -197,6 +204,7 @@ pub fn addT(self: *Self, comptime T: type, x: T) !u32 {
         .ANYPROG => return self.anyprogs.create(self.allocator, anyProgOf(T, x)),
         .ANYVALUE => return self.anyvalues.create(self.allocator, x),
         .ANYTYPE => return self.anytypes.create(self.allocator, x),
+        .ANYLAZY => return self.anylazys.create(self.allocator, x),
         .COMPILED_PROC => return self.compiledprocs.create(self.allocator, x),
         .MISC => {
             var y = x;
@@ -218,6 +226,7 @@ pub fn getT(self: *Self, comptime T: type, raw: u32) !T {
         .ANYPROG => return anyProgTo(T, self.anyprogs.get(raw)),
         .ANYVALUE => return self.anyvalues.get(raw),
         .ANYTYPE => return self.anytypes.get(raw),
+        .ANYLAZY => return self.anylazys.get(raw),
         .COMPILED_PROC => return self.compiledprocs.get(raw),
         .MISC => {
             const bytes = self.misc.get(raw);
@@ -240,6 +249,7 @@ fn codeOfT(comptime T: type) Code {
     if (T == AnyValue) return .ANYVALUE;
     if (T == AnyType) return .ANYTYPE;
     if (T == AnyProg) return .ANYPROG;
+    if (T == AnyLazy) return .ANYLAZY;
     return switch (@typeInfo(T)) {
         .@"struct", .@"union" => blk: {
             if (@hasDecl(T, "is_ref")) break :blk .REF;

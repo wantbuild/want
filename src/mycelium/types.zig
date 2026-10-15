@@ -181,6 +181,12 @@ pub const Distinct = packed struct {
     pub fn isValue() isValuePrivate {}
 };
 
+pub const AnyLazy = packed struct {
+    pub const mtype: dyn.Type = .{ .type2 = Type2.AnyLazy };
+
+    pub fn isValue() isValuePrivate {}
+};
+
 pub const AnyProg = packed struct {
     pub const mtype: dyn.Type = .{ .type2 = Type2.AnyProg };
 

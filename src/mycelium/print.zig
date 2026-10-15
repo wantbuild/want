@@ -24,7 +24,9 @@ pub fn AnyValue(w: *std.Io.Writer, io: std.Io, alloc: std.mem.Allocator, s: stor
 /// AnyValueLog prints `av` in a compact single-line form for log messages:
 /// `AnyValue{@<value ref>, @<type ref>, <type2>}`. It needs no store access.
 pub fn AnyValueLog(w: *std.Io.Writer, av: values.AnyValue) !void {
-    try w.print("AnyValue{{@{x}, @{x}, {s}}}", .{ av.ref.cid, av._type.ref.cid, @tagName(av._type.type2.code) });
+    try w.print("AnyValue{{@{x}, @{x}, {s}", .{ av.ref.cid, av._type.ref.cid, @tagName(av._type.type2.code) });
+    if (av._type.type2.data != 0) try w.print(" {d}", .{av._type.type2.data});
+    try w.writeAll("}");
 }
 
 /// StringLog prints `s` as a double-quoted, escaped string.
@@ -68,6 +70,7 @@ pub const Printer = struct {
             .proc => try self.w.writeAll("<proc>"),
             .lazy => try self.w.writeAll("<lazy>"),
             .any_prog => try self.w.writeAll("<any-prog>"),
+            .any_lazy => try self.w.writeAll("<any-lazy>"),
             .port => try self.w.writeAll("<port>"),
             .tree => try self.w.writeAll("<tree>"),
             .opaque_ => try self.printHex(data),
@@ -186,7 +189,9 @@ pub const Printer = struct {
         var t2: types.Type2 = undefined;
         @memset(std.mem.asBytes(&t2), 0);
         @memcpy(std.mem.asBytes(&t2)[0..4], data[0..4]);
-        try self.w.print("<type {s}>", .{@tagName(t2.code)});
+        try self.w.print("<type {s}", .{@tagName(t2.code)});
+        if (t2.data != 0) try self.w.print(" {d}", .{t2.data});
+        try self.w.writeAll(">");
     }
 
     fn printType(self: *Printer, at: values.AnyType) anyerror!void {

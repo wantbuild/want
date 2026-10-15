@@ -211,12 +211,12 @@ fn apply(self: *Executor, jc: *sys.Ctx, t: ApplyTask) !sys.Result {
 
     // flatten_anyvalue is only meaningful for a Proc whose output is an
     // AnyValue; fail immediately otherwise.
-    if (t.flatten_anyvalue == 1 and out_at.type2.code != .ANY_VALUE) return error.FlattenRequiresAnyValueOutput;
+    if (t.flatten_anyvalue == 1 and out_at.type2 != myc.Type2.AnyValue) return error.FlattenRequiresAnyValueOutput;
 
     // The input's descriptor must match the Proc's declared input type. A Proc
     // whose input is an AnyValue accepts any marshalled value (it is used as
     // the argument directly).
-    if (in_at.type2.code != .ANY_VALUE and !sameType(t.input._type, in_at)) return error.InputTypeMismatch;
+    if (in_at.type2 != myc.Type2.AnyValue and !sameType(t.input._type, in_at)) return error.InputTypeMismatch;
 
     return runProc(self, jc, t.main, t.input, t.flatten_anyvalue);
 }
@@ -323,7 +323,7 @@ fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allo
     // it with staticType (an exemplar would be rejected as a value).
     const input_node = try pb.input();
     const any_type_at = try myc.AnyType.initDyn(io, wo, .{ .any_type = .{} });
-    const arg = if (in_at.type2.code == .ANY_VALUE) input_node else blk: {
+    const arg = if (in_at.type2 == myc.Type2.AnyValue) input_node else blk: {
         var in_box = in_at;
         const in_desc = try consts.add(alloc, pb, myc.asBytes(myc.AnyType, &in_box), any_type_at);
         break :blk try pb.loadRef(try pb.anyValueUnwrap(in_desc, input_node));
@@ -335,7 +335,7 @@ fn buildAdapter(io: std.Io, reads: stores.RO, wo: stores.WO, alloc: std.mem.Allo
     // mirroring anyValueCell: materializing the descriptor ref directly would
     // make the call-graph walker read a descriptor blob as a value.
     const applied = try pb.apply(proc_node, arg);
-    const body: myc.Builder.Node = if (out_at.type2.code == .ANY_VALUE) applied else blk: {
+    const body: myc.Builder.Node = if (out_at.type2 == myc.Type2.AnyValue) applied else blk: {
         const ref_v = try pb.postRef(applied);
         var at = out_at;
         const at_bytes = myc.asBytes(myc.AnyType, &at);
@@ -414,7 +414,7 @@ fn runProc(self: *Executor, jc: *sys.Ctx, proc: myc.AnyValue, input: myc.AnyValu
     // flatten (set by the caller for a Proc with an AnyValue output): an
     // erased AnyValue result is loaded once; a concretely typed body already
     // yields the cell the caller expects.
-    if (flatten == 1 and out_at.type2.code == .ANY_VALUE) {
+    if (flatten == 1 and out_at.type2 == myc.Type2.AnyValue) {
         result = try myc.load(myc.AnyValue, io, ro, .{ .cid = result.ref.cid });
     }
     return .{ .ok = .{ .value = result, .do_not_cache = do_not_cache } };

@@ -25,6 +25,7 @@ pub const Type = union(enum) {
     any_prog: types.AnyProg,
     any_type: types.AnyType,
     any_value: types.AnyValue,
+    any_lazy: types.AnyLazy,
     opaque_: types.Opaque,
 
     pub const Sum = []align(1) const values.AnyType;
@@ -48,7 +49,7 @@ pub const Type = union(enum) {
             .tree => |x| x.node == tb.tree.node,
             .port => |x| x.motor == tb.port.motor and x.sensor == tb.port.sensor,
             .distinct => |x| x.base == tb.distinct.base and x.mark == tb.distinct.mark,
-            .any_prog, .any_type, .any_value, .opaque_ => true,
+            .any_prog, .any_type, .any_value, .any_lazy, .opaque_ => true,
         };
     }
 
@@ -80,6 +81,7 @@ pub const Type = union(enum) {
             .any_prog => Type2.AnyProg,
             .any_type => Type2.AnyType,
             .any_value => Type2.AnyValue,
+            .any_lazy => Type2.AnyLazy,
             .opaque_ => Type2.Opaque,
         };
     }
@@ -156,7 +158,7 @@ pub const Type = union(enum) {
     /// sums/products/arrays recurse into their element types.
     pub fn containsRefs(self: Type, io: std.Io, alloc: std.mem.Allocator, s: stores.RO) anyerror!bool {
         return switch (self) {
-            .ref, .list, .lazy, .proc, .any_prog, .any_type, .any_value => true,
+            .ref, .list, .lazy, .proc, .any_prog, .any_type, .any_value, .any_lazy => true,
             .sum, .product => |elems| blk: {
                 for (elems) |e| {
                     var e_ty = try ManType.init(io, alloc, s, e);
@@ -242,6 +244,7 @@ pub const Type = union(enum) {
             .any_prog => myc.ANY_PROG_BITS,
             .any_type => myc.ANY_TYPE_BITS,
             .any_value => myc.ANY_VALUE_BITS,
+            .any_lazy => myc.ANY_LAZY_BITS,
             .opaque_ => 0,
         };
     }
@@ -267,6 +270,7 @@ pub const Value = struct {
         any_prog: values.AnyProg,
         any_type: values.AnyType,
         any_value: values.AnyValue,
+        any_lazy: values.AnyLazy,
         opaque_: void,
 
         type_: Type,
@@ -295,6 +299,7 @@ pub const Value = struct {
             .distinct, .tree => |inner| try inner.sync(io, alloc, src, dst),
             .any_type => |x| try x.sync(io, alloc, src, dst),
             .any_value => |x| try x.sync(io, alloc, src, dst),
+            .any_lazy => |x| try x.sync(io, alloc, src, dst),
             .type_ => |x| try x.sync(io, alloc, src, dst),
             .bit, .port, .type2, .opaque_ => {},
         }
@@ -401,7 +406,7 @@ pub const Value = struct {
         const tight = comptime (@bitSizeOf(values.AnyType) + 7) / 8;
         if (value.len * 8 < t2.sizeOf()) return;
         switch (t2.code) {
-            .BIT, .OPAQUE, .ANY_PROG, .ANY_TYPE, .ANY_VALUE, .TYPE2 => {},
+            .BIT, .OPAQUE, .ANY, .TYPE2 => {},
             .ARRAY, .REF, .RUN, .LIST, .LAZY, .TREE => try anyTypeFromBits(value, 0).sync(io, alloc, src, dst),
             .PROC, .PORT => {
                 try anyTypeFromBits(value, 0).sync(io, alloc, src, dst);
@@ -470,6 +475,12 @@ pub const Value = struct {
                 @memcpy(std.mem.asBytes(&x)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
                 try x.sync(io, alloc, src, dst);
             },
+            .any_lazy => {
+                const tight = comptime (@bitSizeOf(values.AnyLazy) + 7) / 8;
+                var x: values.AnyLazy = std.mem.zeroes(values.AnyLazy);
+                @memcpy(std.mem.asBytes(&x)[0..@min(tight, value.len)], value[0..@min(tight, value.len)]);
+                try x.sync(io, alloc, src, dst);
+            },
             else => {},
         }
     }
@@ -497,6 +508,10 @@ pub const Value = struct {
             },
             .any_value => |x| {
                 const ref = try values.post(values.AnyValue, io, dst, x);
+                return ref.cid;
+            },
+            .any_lazy => |x| {
+                const ref = try values.post(values.AnyLazy, io, dst, x);
                 return ref.cid;
             },
             .type_ => |x| return try x.post(io, dst),
@@ -543,11 +558,15 @@ pub const ManType = struct {
             .TREE => .{ .tree = try loadCID(types.Tree, io, s, at.ref.cid) },
             .PORT => .{ .port = try loadCID(types.Port, io, s, at.ref.cid) },
             .DISTINCT => .{ .distinct = try loadCID(types.Distinct, io, s, at.ref.cid) },
-            // below here are empty types
+            // below here are the empty Any family types
             // TODO: should validate that the ref is zero.
-            .ANY_PROG => .{ .any_prog = .{} },
-            .ANY_TYPE => .{ .any_type = .{} },
-            .ANY_VALUE => .{ .any_value = .{} },
+            .ANY => switch (at.type2.data) {
+                Type2.AnyValue.data => .{ .any_value = .{} },
+                Type2.AnyType.data => .{ .any_type = .{} },
+                Type2.AnyProg.data => .{ .any_prog = .{} },
+                Type2.AnyLazy.data => .{ .any_lazy = .{} },
+                else => return error.UnknownTypeCode,
+            },
             .OPAQUE => .{ .opaque_ = .{} },
         };
 
@@ -655,6 +674,7 @@ pub const ManValue = struct {
                 .any_prog => .{ .any_prog = try loadCID(values.AnyProg, io, s, cid) },
                 .any_type => .{ .any_type = try loadCID(values.AnyType, io, s, cid) },
                 .any_value => .{ .any_value = try loadCID(values.AnyValue, io, s, cid) },
+                .any_lazy => .{ .any_lazy = try loadCID(values.AnyLazy, io, s, cid) },
                 .type2 => .{ .type2 = try loadCID(types.Type2, io, s, cid) },
                 .opaque_ => .{ .opaque_ = {} },
             },

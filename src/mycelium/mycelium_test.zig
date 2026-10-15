@@ -1,6 +1,7 @@
 const std = @import("std");
 const mycelium = @import("mycelium.zig");
 const values = @import("values.zig");
+const dyn = @import("dyn.zig");
 const stores = @import("stores");
 
 const PackedPair = packed struct {
@@ -63,8 +64,9 @@ test "asBytes" {
         .{ .value = values.List(u1){ .ref = .{ .cid = 0 }, .len = 1 }, .bits = mycelium.LIST_BITS },
 
         .{ .value = values.AnyProg{ .ref = .{ .cid = 0 }, .len = 0, .has_data = true }, .bits = mycelium.ANY_PROG_BITS },
-        .{ .value = values.AnyType{ .ref = .{ .cid = 0 }, .type2 = .{ .code = .ANY_TYPE } }, .bits = mycelium.ANY_TYPE_BITS },
-        .{ .value = values.AnyValue{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = .{ .code = .ANY_VALUE } } }, .bits = mycelium.ANY_VALUE_BITS },
+        .{ .value = values.AnyType{ .ref = .{ .cid = 0 }, .type2 = mycelium.Type2.AnyType }, .bits = mycelium.ANY_TYPE_BITS },
+        .{ .value = values.AnyValue{ .ref = .{ .cid = 0 }, ._type = .{ .ref = .{ .cid = 0 }, .type2 = mycelium.Type2.AnyValue } }, .bits = mycelium.ANY_VALUE_BITS },
+        .{ .value = values.AnyLazy{ .prog = .{ .ref = .{ .cid = 0 }, .len = 0, .has_data = false }, .out = .{ .ref = .{ .cid = 0 }, .type2 = mycelium.Type2.AnyType } }, .bits = mycelium.ANY_LAZY_BITS },
     };
 
     inline for (cases, 0..) |c, i| {
@@ -122,6 +124,67 @@ test "AnyValue.unwrap checks the descriptor and loads the value" {
     proc._type.type2.data = 1;
     const got = try proc.unwrap(P, io, mem.ro());
     try std.testing.expectEqual(@as(u256, 0x1234), got.prog.ref.cid);
+}
+
+test "AnyLazy is a first-class Any family value" {
+    const allocator = std.testing.allocator;
+    var src = stores.Mem.init(allocator);
+    defer src.deinit();
+    var dst = stores.Mem.init(allocator);
+    defer dst.deinit();
+    const io = std.testing.io;
+
+    // The Type2 code is the Any family code with the AnyLazy discriminator.
+    try std.testing.expectEqual(mycelium.TypeCode.ANY, mycelium.Type2.AnyLazy.code);
+    try std.testing.expectEqual(@as(u24, 8), mycelium.Type2.AnyLazy.data);
+
+    const out = try mycelium.AnyType.init(mycelium.BitType, io, src.wo(), .{});
+    const prog = mycelium.AnyProg{ .ref = .{ .cid = try src.wo().post(io, 0, "lazy-bytes") }, .len = 0, .has_data = false };
+    const lazy = mycelium.AnyLazy{ .prog = prog, .out = out };
+
+    // It round-trips through the store as a value.
+    const ref = try mycelium.post(mycelium.AnyLazy, io, src.wo(), lazy);
+    try std.testing.expectEqual(lazy, try mycelium.load(mycelium.AnyLazy, io, src.ro(), ref));
+
+    // The descriptor decodes from the ANY code and sizes 288 + 288 bits.
+    const at = try mycelium.AnyType.initDyn(io, src.wo(), .{ .any_lazy = .{} });
+    var mt = try mycelium.ManagedType.init(io, allocator, src.ro(), at);
+    defer mt.deinit();
+    try std.testing.expectEqual(mycelium.ANY_LAZY_BITS, try mycelium.knownSize(io, allocator, src.rw(), mt.x));
+    try std.testing.expect(mycelium.isConcrete(io, allocator, src.rw(), mt.x));
+
+    // sync copies the program blob and the output descriptor's dependencies.
+    try mycelium.sync(mycelium.AnyLazy, io, allocator, src.ro(), dst.wo(), lazy);
+    try expectExists(dst.ro(), prog.ref.cid);
+    try expectExists(dst.ro(), out.ref.cid);
+
+    // Managed values materialize the pooled representation.
+    const av = try mycelium.AnyValue.init(mycelium.AnyLazy, io, src.wo(), lazy);
+    try std.testing.expectEqual(mycelium.Type2.AnyLazy, av._type.type2);
+    var mv = try mycelium.ManagedValue.init(io, allocator, src.ro(), av);
+    defer mv.deinit();
+    try std.testing.expectEqual(lazy, mv.x.payload.any_lazy);
+}
+
+test "Type2 ANY data decodes to the Any family types" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const io = std.testing.io;
+
+    const cases = .{
+        .{ .at = try mycelium.AnyType.initDyn(io, mem.wo(), .{ .any_value = .{} }), .tag = @as(std.meta.Tag(dyn.Type), .any_value) },
+        .{ .at = try mycelium.AnyType.initDyn(io, mem.wo(), .{ .any_type = .{} }), .tag = @as(std.meta.Tag(dyn.Type), .any_type) },
+        .{ .at = try mycelium.AnyType.initDyn(io, mem.wo(), .{ .any_prog = .{} }), .tag = @as(std.meta.Tag(dyn.Type), .any_prog) },
+        .{ .at = try mycelium.AnyType.initDyn(io, mem.wo(), .{ .any_lazy = .{} }), .tag = @as(std.meta.Tag(dyn.Type), .any_lazy) },
+    };
+    inline for (cases) |c| {
+        var mt = try mycelium.ManagedType.init(io, allocator, mem.ro(), c.at);
+        defer mt.deinit();
+        try std.testing.expectEqual(c.tag, std.meta.activeTag(mt.x));
+    }
+    // Unknown discriminators fall back to the max size, like Opaque.
+    try std.testing.expectEqual(mycelium.MAX_BITS, (mycelium.Type2{ .code = .ANY, .data = 3 }).sizeOf());
 }
 
 fn divCeil(x: u32, q: u32) u32 {

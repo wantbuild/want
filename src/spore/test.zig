@@ -179,7 +179,7 @@ fn isEmptyProduct(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, at: myc.A
 /// return annotation.
 fn isUnitLike(io: std.Io, alloc: std.mem.Allocator, ro: stores.RO, at: myc.AnyType) bool {
     if (isEmptyProduct(io, alloc, ro, at)) return true;
-    return at.type2.code == .ANY_VALUE;
+    return at.type2 == myc.Type2.AnyValue;
 }
 
 fn pass() TestOutcomeT {

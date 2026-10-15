@@ -566,6 +566,14 @@ fn walkCallees(io: std.Io, a: std.mem.Allocator, out_a: std.mem.Allocator, s: st
             _ = s.get(io, av.ref.cid, buf) catch return;
             try walkCallees(io, a, out_a, s, vt.x, buf, out, depth + 1);
         },
+        .any_lazy => {
+            // An AnyLazy is a Lazy whose output descriptor travels with the
+            // value: the AnyProg is followed by the AnyType of its output.
+            if (value.len * 8 < myc.ANY_LAZY_BITS) return;
+            const ap = anyProgFromBits(value, 0);
+            if (!plausibleProg(ap)) return;
+            try out.append(out_a, .{ .aprog = ap, .ctx = .{ .lazy = .{ .out = anyTypeAt(value, 36) } } });
+        },
         // A bare AnyProg carries no Proc/Lazy descriptor, so there is no
         // context to analyze it under; AnyType/leaf types reference no program.
         // A Run has no known size and no length, so it has no walkable body.
@@ -1014,9 +1022,9 @@ fn checkSizeIndex(io: std.Io, a: std.mem.Allocator, rw: stores.RW, infos: []cons
 ///
 /// The target must resolve statically (staticType) to a concrete type: an
 /// AnyValue/AnyType target is assembled by MAKE_ANYVALUE/MAKE_ANYTYPE, never
-/// crafted, and Refs/Runs are not bit-identical retypes. AnyValue and AnyType
-/// targets are rejected outright: allowing a craft would let a program forge
-/// self-describing bytes the MVM cannot verify.
+/// crafted, and Refs/Runs are not bit-identical retypes. AnyValue, AnyType,
+/// and AnyLazy targets are rejected outright: allowing a craft would let a
+/// program forge self-describing bytes the MVM cannot verify.
 ///
 /// CRAFT is a strict, bit-identical retype: the payload's static size must
 /// equal the target's static size, with no silent widening or narrowing. The
@@ -1031,6 +1039,7 @@ fn checkCraft(io: std.Io, a: std.mem.Allocator, rw: stores.RW, data: ?myc.AnyVal
 
     if (ty == .any_value) return error.CraftAnyValue;
     if (ty == .any_type) return error.CraftAnyType;
+    if (ty == .any_lazy) return error.CraftAnyLazy;
     if (ty == .ref) return error.CraftRef;
     if (ty == .run) return error.CraftRun;
     // The target must be processable by the MVM: no Opaque or Run component
@@ -1120,6 +1129,7 @@ pub fn knownSize(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTyp
         .any_prog => myc.ANY_PROG_BITS,
         .any_type => myc.ANY_TYPE_BITS,
         .any_value => myc.ANY_VALUE_BITS,
+        .any_lazy => myc.ANY_LAZY_BITS,
         .array => |x| blk: {
             const elem = try loadType(io, a, rw, x.elem);
             const es = try knownSize(io, a, rw, elem);
@@ -1975,9 +1985,13 @@ fn typeFromDescriptor(a: std.mem.Allocator, t2: myc.Type2, bits: []const u8, nbi
         },
         .BIT => return .{ .bit = .{} },
         .OPAQUE => return .{ .opaque_ = .{} },
-        .ANY_PROG => return .{ .any_prog = .{} },
-        .ANY_TYPE => return .{ .any_type = .{} },
-        .ANY_VALUE => return .{ .any_value = .{} },
+        .ANY => switch (t2.data) {
+            myc.Type2.AnyValue.data => return .{ .any_value = .{} },
+            myc.Type2.AnyType.data => return .{ .any_type = .{} },
+            myc.Type2.AnyProg.data => return .{ .any_prog = .{} },
+            myc.Type2.AnyLazy.data => return .{ .any_lazy = .{} },
+            else => return error.UnknownTypeCode,
+        },
         .ARRAY => return .{ .array = .{ .elem = anyTypeAt(bits, 0), .len = std.mem.readInt(u32, bits[36..40], .little) } },
         .REF => return .{ .ref = .{ .elem = anyTypeAt(bits, 0) } },
         .RUN => return .{ .run = .{ .elem = anyTypeAt(bits, 0) } },
@@ -2024,7 +2038,7 @@ pub fn isConcrete(io: std.Io, a: std.mem.Allocator, rw: stores.RW, ty: myc.DynTy
         // register. It is only meaningful behind a Ref (see assertNoRun).
         .run => false,
         .ref => true,
-        .bit, .type2, .list, .lazy, .proc, .port, .any_prog, .any_type, .any_value => true,
+        .bit, .type2, .list, .lazy, .proc, .port, .any_prog, .any_type, .any_value, .any_lazy => true,
         .array => |x| blk: {
             const e = loadType(io, a, rw, x.elem) catch break :blk false;
             break :blk isConcrete(io, a, rw, e);

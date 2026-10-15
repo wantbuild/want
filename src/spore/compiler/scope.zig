@@ -530,6 +530,7 @@ fn resolveTypeSymDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, 
     if (depth > max_type_alias_depth) return error.InvalidTypeExpr;
     if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
     if (std.mem.eql(u8, s, "AnyType")) return .{ .any_type = .{} };
+    if (std.mem.eql(u8, s, "AnyLazy")) return .{ .any_lazy = .{} };
     if (std.mem.eql(u8, s, "Bit")) return .{ .bit = .{} };
     if (std.mem.eql(u8, s, "Unit")) return .{ .product = &.{} };
     if (std.mem.eql(u8, s, "Empty")) return .{ .sum = &.{} };
@@ -550,7 +551,7 @@ fn resolveTypeSymDepth(allocator: std.mem.Allocator, io: std.Io, wo: stores.WO, 
     // imported module exports it as a value whose dynamic type is an AnyType,
     // wrapping the resolved descriptor. Unwrap that value to recover the type.
     if (file_scope.get(s)) |v| {
-        if (v._type.type2.code == .ANY_TYPE) {
+        if (v._type.type2 == myc.Type2.AnyType) {
             var buf: [anyTypeBytes]u8 = undefined;
             const n = try ro.get(io, v.ref.cid, &buf);
             if (n == anyTypeBytes) {
@@ -919,7 +920,7 @@ fn buildEnumTypeN(comptime n: comptime_int, io: std.Io, wo: stores.WO, layout: E
 /// `s` is absent or not an AnyType-carrying value.
 fn fileScopeAnyType(io: std.Io, ro: stores.RO, file_scope: *const FileScope, s: []const u8) !?myc.AnyType {
     const v = file_scope.get(s) orelse return null;
-    if (v._type.type2.code != .ANY_TYPE) return null;
+    if (v._type.type2 != myc.Type2.AnyType) return null;
     var buf: [anyTypeBytes]u8 = undefined;
     const n = try ro.get(io, v.ref.cid, &buf);
     if (n != anyTypeBytes) return null;
@@ -1264,6 +1265,7 @@ pub fn retExpected(io: std.Io, wo: stores.WO, ro: stores.RO, file_scope: *const 
         else => return null,
     };
     if (std.mem.eql(u8, s, "AnyValue")) return .{ .any_value = .{} };
+    if (std.mem.eql(u8, s, "AnyLazy")) return .{ .any_lazy = .{} };
     if (std.mem.eql(u8, s, "Unit")) return null;
     // Any `B<n>` bit string: Bit for n == 1, Array[Bit, n] otherwise.
     if (s.len >= 2 and s[0] == 'B' and isAllDigits(s[1..])) {

@@ -1,5 +1,5 @@
 pub const TypeCode = enum(u8) {
-    TYPE2 = 0,
+    OPAQUE = 0,
     BIT = 1,
     ARRAY = 2,
     RUN = 3,
@@ -9,14 +9,15 @@ pub const TypeCode = enum(u8) {
     LIST = 7,
     LAZY = 8,
     PROC = 9,
-    TREE = 10,
-    PORT = 11,
+    PORT = 10,
+    TREE = 11,
     DISTINCT = 12,
-    ANY_PROG = 13,
-    ANY_TYPE = 14,
-    ANY_VALUE = 15,
+    /// ANY is a family of types discriminated by Type2.data:
+    /// AnyValue = 0, AnyType = 1, AnyProg = 2, AnyLazy = 8 (see the
+    /// Type2.Any* constants below).
+    ANY = 13,
 
-    OPAQUE = 255,
+    TYPE2 = 255,
 };
 
 const dyn = @import("dyn.zig");
@@ -61,11 +62,13 @@ pub const Type2 = packed struct(u32) {
 
     pub const Port: Type2 = .{ .code = TypeCode.PORT };
 
-    pub const AnyProg: Type2 = .{ .code = TypeCode.ANY_PROG };
+    pub const AnyValue: Type2 = .{ .code = TypeCode.ANY, .data = 0 };
 
-    pub const AnyType: Type2 = .{ .code = TypeCode.ANY_TYPE };
+    pub const AnyType: Type2 = .{ .code = TypeCode.ANY, .data = 1 };
 
-    pub const AnyValue: Type2 = .{ .code = TypeCode.ANY_VALUE };
+    pub const AnyProg: Type2 = .{ .code = TypeCode.ANY, .data = 2 };
+
+    pub const AnyLazy: Type2 = .{ .code = TypeCode.ANY, .data = 8 };
 
     pub fn sizeOf(self: Type2) myc.Size {
         return switch (self.code) {
@@ -82,10 +85,14 @@ pub const Type2 = packed struct(u32) {
             TypeCode.PORT => myc.PORT_TYPE_BITS,
             TypeCode.DISTINCT => myc.DISTINCT_TYPE_BITS,
             TypeCode.TREE => myc.TREE_TYPE_BITS,
-            TypeCode.ANY_PROG => myc.ANY_PROG_TYPE_BITS,
-            TypeCode.ANY_TYPE => myc.ANY_TYPE_TYPE_BITS,
-            TypeCode.ANY_VALUE => myc.ANY_VALUE_TYPE_BITS,
-            TypeCode.OPAQUE => 0,
+            TypeCode.ANY => switch (self.data) {
+                0 => myc.ANY_VALUE_TYPE_BITS,
+                1 => myc.ANY_TYPE_TYPE_BITS,
+                2 => myc.ANY_PROG_TYPE_BITS,
+                8 => myc.ANY_LAZY_TYPE_BITS,
+                else => myc.MAX_BITS,
+            },
+            TypeCode.OPAQUE => myc.MAX_BITS,
         };
     }
 };

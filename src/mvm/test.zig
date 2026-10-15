@@ -78,6 +78,10 @@ test "apply" {
         .{ .ref = singles[1].ref.cast(myc.Run(myc.Opaque)), .len = singles[1].len },
     };
     const list_map: Apt = .{ .slots = @bitCast(single_cells) };
+    // An AnyLazy value: the erased form of a Lazy, exercising the ANYLAZY pool.
+    const lazy_prog = try buildLazy(u8, buildByte);
+    const lazy_out = (try myc.Lazy(u8).mtype(std.testing.io, test_store.wo())).lazy.out;
+    const lazy_expected = myc.AnyLazy{ .prog = lazy_prog.prog, .out = lazy_out };
 
     const tcs = .{
         try ApplyCase(u32, bool).init(true, 1, buildOne),
@@ -103,6 +107,7 @@ test "apply" {
         try ApplyCase(Sum2Ref, Sum2Ref).init(Sum2Ref.init(myc.Ref(u16), 0, try myc.Ref(u16).init(std.testing.io, test_store.wo(), 0xBEEF)), std.mem.zeroes(Sum2Ref), buildSumRef),
         try ApplyCase(myc.Unit, bool).init(true, std.mem.zeroes(myc.Unit), buildApplyData),
         try ApplyCase(myc.AnyValue, u16).init(0xBEEF, try myc.AnyValue.init(u16, std.testing.io, test_store.wo(), 0xBEEF), buildUnwrapInput),
+        try ApplyCase(myc.Unit, myc.AnyLazy).init(lazy_expected, std.mem.zeroes(myc.Unit), buildAnyLazyData),
         try ApplyCase(myc.Array(u4, 2), u4).init(0xB, std.mem.zeroes(myc.Array(u4, 2)), buildMuxNibble),
         try ApplyCase(u8, u8).init(0b100, 0, buildSetSlot),
         try ApplyCase(myc.Array(u32, 3), myc.Array(u32, 3)).init(.{ .slots = @as(u96, 0x0DEADBEE) << 32 }, std.mem.zeroes(myc.Array(u32, 3)), buildSetSlotWide),
@@ -513,6 +518,15 @@ fn buildApplyData(b: *myc.Builder, s: stores.WO) !void {
     b.setData(try myc.AnyValue.init(P, std.testing.io, s, v));
     const proc_node = try b.field(try b.data(), try b.sizeConst(0));
     _ = try b.apply(proc_node, try b.sizeConst(0));
+}
+
+/// buildAnyLazyData evaluates to the AnyLazy stored in the program's data.
+/// The 576-bit value loads out of the data section into the ANYLAZY pool.
+fn buildAnyLazyData(b: *myc.Builder, s: stores.WO) !void {
+    const lazy = try buildLazy(u8, buildByte);
+    const out = (try myc.Lazy(u8).mtype(std.testing.io, s)).lazy.out;
+    b.setData(try myc.AnyValue.init(myc.AnyLazy, std.testing.io, s, .{ .prog = lazy.prog, .out = out }));
+    _ = try b.data();
 }
 
 /// buildMapArray maps the input Array[u8, 3] to Array[u16, 3], concatenating
