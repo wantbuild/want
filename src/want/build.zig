@@ -736,6 +736,24 @@ fn nestedRoot(nested: []const []const u8, path: []const u8) ?[]const u8 {
     return null;
 }
 
+/// JobMetadata describes one direct child job of a running build. A build
+/// publishes it in its job's task state (see Ctx.hook), keyed by the child's
+/// JobID, so the job-tree renderer can label build steps with the planning
+/// file they came from and read the target's parsed input/output paths.
+pub const JobMetadata = struct {
+    /// job is the child's JobHandle: its index in the parent job's children
+    /// list (see Job.spawn and Ctx.getChild).
+    job: sys.Ctx.JobHandle,
+    /// wantfile is the planning file the child's work is defined in
+    /// (module-root-relative), e.g. "build/zig-pkg.want"; empty when the
+    /// child is not tied to a planning file.
+    wantfile: []const u8 = "",
+    /// target is the parsed target a target or sink job runs; null for jobs
+    /// not tied to a target (e.g. a submodule build). Its input/output specs
+    /// and Work describe the parsed spore module.
+    target: ?*const Target = null,
+};
+
 /// Build is state of a running Build: one module and its submodules. The
 /// spore compilation service and Session live in the Planner
 /// (src/want/planner.zig), which runs the planning pass inside the module's
@@ -829,6 +847,15 @@ pub const Build = struct {
     /// names, before needs propagation. Sinks run only for direct targets,
     /// and only their planning files receive secret ports. Set by run.
     direct: []const bool = &.{},
+    /// job_meta[jid] describes the build's direct child job `jid` (JobIDs
+    /// are positions in the job's children list, see Job.spawn). Entries are
+    /// registered as jobs spawn, under meta_lock, so a reader inside
+    /// jobMetadata cannot see a torn table. Read through jobMetadata.
+    job_meta: std.ArrayListUnmanaged(?JobMetadata) = .empty,
+    /// meta_lock guards job_meta. It is a separate lock from the job's
+    /// task-state lock: the latter only pins the Build while a viewer reads,
+    /// this one serializes the child table itself.
+    meta_lock: std.Io.Mutex = .init,
     // End Build state
 
     pub fn init(system: *sys.System, jc: sys.Ctx, state: std.mem.Allocator, srcfs: wantfs.Segment, query: []const pathset.PathSet, publish: bool, secrets: []const exec.want_exec.NamedSecret, metadata: myccanon.NS) Build {
@@ -854,6 +881,13 @@ pub const Build = struct {
 
         try self.scanModules();
         try self.plan();
+
+        // Publish this build's child-job metadata for the job-tree renderer:
+        // the plan is known, the sub-build entries are already registered, and
+        // target/sink entries register under meta_lock as they spawn. The
+        // hook clears when run returns, before the Build's memory is.
+        self.jc.hook(@ptrCast(self));
+        defer self.jc.unhook();
 
         // Select the targets the build query asks for: the targets whose
         // outputs could produce a query path, plus every target they need
@@ -987,6 +1021,40 @@ pub const Build = struct {
         };
     }
 
+    /// jobMetadata returns this build's direct child job `jid`'s metadata, or
+    /// null when `jid` is not a build child (or has not been registered yet:
+    /// a target job registers as it spawns). It takes meta_lock, so it is
+    /// safe to call while a viewer holds the job's task-state read lock; the
+    /// returned slices and target borrow this Build. The cast is the reader's
+    /// shared lock: a `*const Build` view still needs the mutex to be mutable.
+    pub fn jobMetadata(self: *const Build, jid: sys.Ctx.JobHandle) ?JobMetadata {
+        const lock: *std.Io.Mutex = @constCast(&self.meta_lock);
+        lock.lockUncancelable(self.jc.io);
+        defer lock.unlock(self.jc.io);
+        if (jid >= self.job_meta.items.len) return null;
+        return self.job_meta.items[jid];
+    }
+
+    /// publishJobMeta records `meta` for the child job it names, under
+    /// meta_lock so a concurrent reader cannot see a torn entry.
+    fn publishJobMeta(self: *Build, meta: JobMetadata) void {
+        self.meta_lock.lockUncancelable(self.jc.io);
+        defer self.meta_lock.unlock(self.jc.io);
+        self.setJobMeta(meta);
+    }
+
+    /// setJobMeta stores `meta` at its job id, growing the table (with null
+    /// entries) when jobs registered out of order left gaps.
+    fn setJobMeta(self: *Build, meta: JobMetadata) void {
+        const index: usize = meta.job;
+        if (index >= self.job_meta.items.len) {
+            const old = self.job_meta.items.len;
+            self.job_meta.resize(self.state, index + 1) catch return;
+            @memset(self.job_meta.items[old..], null);
+        }
+        self.job_meta.items[index] = meta;
+    }
+
     /// runSinks is the build's publish phase: it runs every selected unit
     /// target's sink. Each sink is a want.sink child job carrying the target's
     /// do result, so the sink proc receives its SinkCtx (jobs port, input,
@@ -1039,6 +1107,12 @@ pub const Build = struct {
                 all_ok.* = false;
                 continue;
             };
+            // Label the sink job with its target's planning file and target.
+            self.publishJobMeta(.{
+                .job = child,
+                .wantfile = t.defined_at.path,
+                .target = &planned[i],
+            });
             try jobs.append(child);
         }
         if (jobs.items.len > 0) std.log.info("build: module: {d} sink(s) running", .{jobs.items.len});
@@ -1195,6 +1269,9 @@ pub const Build = struct {
             try self.jc.start(child);
             // The submodule list owns its root; the map owns the key.
             try self.submodules.append(.{ .root = try self.state.dupe(u8, root), .job = child });
+            // The sub-build's job reads as the module's WANT file.
+            const wantfile = try std.fmt.allocPrint(self.state, "{s}/{s}", .{ root, MODULE_CONFIG_PATH });
+            self.publishJobMeta(.{ .job = child, .wantfile = wantfile });
             std.log.info("build: module \"{s}\": spawned sub-build job {d}", .{ root, child });
         }
 
@@ -1681,6 +1758,16 @@ pub const Build = struct {
         };
         const child = try self.jc.spawn(task, self.jc.limits);
         try self.jc.start(child);
+        // The renderer can label this mvm.apply job with the planning file
+        // that defined it, plus the target's parsed input/output specs.
+        const planned = self.targets orelse &.{};
+        if (index < planned.len) {
+            self.publishJobMeta(.{
+                .job = child,
+                .wantfile = target.defined_at.path,
+                .target = &planned[index],
+            });
+        }
         std.log.info("build: target {s}: spawned mvm.apply job {d}", .{ target.defined_at.path, child });
 
         // Wait for the target itself: its dependents start only once it has

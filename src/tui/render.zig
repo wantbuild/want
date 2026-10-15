@@ -337,6 +337,10 @@ fn appendNodeLine(
     defer rest.deinit();
 
     try rest.writer.writeAll(node.op);
+    if (node.transfer) |transfer| {
+        try rest.writer.writeAll("  ");
+        try writeTransfer(&rest.writer, transfer, now_ms);
+    }
     if (node.label.len > 0 and !std.mem.eql(u8, node.label, node.op)) {
         try rest.writer.print("  {s}", .{node.label});
     }
@@ -347,7 +351,7 @@ fn appendNodeLine(
         var rbuf: [64]u8 = undefined;
         try rest.writer.print("  out={s}", .{formatRef(&rbuf, cid)});
     }
-    if (node.label.len > 0 and !std.mem.eql(u8, node.label, node.op)) {
+    if (node.is_target) {
         // A target root: describe what the plan says it writes and reads.
         try rest.writer.print("  [{s}]", .{if (node.target_unit) "unit" else "multi"});
         if (node.target_root.len > 0) try rest.writer.print("  root \"{s}\"", .{node.target_root});
@@ -413,6 +417,39 @@ fn appendNodeLine(
     try line.appendSlice(alloc, rest_trunc);
 
     try appendLine(out, alloc, line.items);
+}
+
+/// writeTransfer renders a download job's live progress: the bytes received
+/// so far (and the expected total, when known), plus the average rate since
+/// the transfer started. The rate is omitted until there is progress to
+/// average.
+fn writeTransfer(w: *std.Io.Writer, transfer: model.Transfer, now_ms: i128) !void {
+    var done_buf: [24]u8 = undefined;
+    const done = formatBytes(&done_buf, transfer.done);
+    if (transfer.total > 0) {
+        var total_buf: [24]u8 = undefined;
+        const total = formatBytes(&total_buf, transfer.total);
+        try w.print("{s}/{s}", .{ done, total });
+    } else {
+        try w.writeAll(done);
+    }
+    if (transfer.done == 0 or transfer.started_ms <= 0 or now_ms <= transfer.started_ms) return;
+    const elapsed_ms: u64 = @intCast(now_ms - transfer.started_ms);
+    if (elapsed_ms == 0) return;
+    var rate_buf: [24]u8 = undefined;
+    const rate = formatBytes(&rate_buf, transfer.done * std.time.ms_per_s / elapsed_ms);
+    try w.print("  {s}/s", .{rate});
+}
+
+/// formatBytes renders a byte count in binary units: whole bytes below 1 KiB,
+/// one decimal from KiB up ("812 B", "1.5 MiB", "2.0 GiB").
+fn formatBytes(buf: []u8, n: u64) []const u8 {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB", "PiB" };
+    if (n < 1024) return std.fmt.bufPrint(buf, "{d} B", .{n}) catch "?";
+    var value: f64 = @floatFromInt(n);
+    var unit: usize = 0;
+    while (value >= 1024 and unit + 1 < units.len) : (unit += 1) value /= 1024;
+    return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ value, units[unit] }) catch "?";
 }
 
 fn appendLine(out: *std.ArrayListUnmanaged(u8), alloc: std.mem.Allocator, line: []const u8) !void {
@@ -692,6 +729,75 @@ test "render truncates lines to the requested width" {
             }
         }
     }
+}
+
+test "render shows a build step's planning file and target specs" {
+    var roots = [_]model.Node{testLeaf(.running, "mvm.apply")};
+    roots[0].label = "build/zig-pkg.want";
+    roots[0].is_target = true;
+    roots[0].target_unit = true;
+    roots[0].target_root = "build";
+    roots[0].target_out = "unit \"zig-pkg\"";
+    roots[0].target_in = "prefix \"src\"";
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    try testing.expect(std.mem.indexOf(u8, text, "mvm.apply  build/zig-pkg.want") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "[unit]") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "root \"build\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "writes unit \"zig-pkg\"") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "reads prefix \"src\"") != null);
+}
+
+test "render shows a labelled non-target without target specs" {
+    // A sub-build job carries a label (its module's WANT) but runs no target:
+    // it must not grow a "[multi]" tail.
+    var roots = [_]model.Node{testLeaf(.running, "want.build")};
+    roots[0].label = "vendor/foo/WANT";
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 2000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    try testing.expect(std.mem.indexOf(u8, text, "want.build  vendor/foo/WANT") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "[multi]") == null);
+    try testing.expect(std.mem.indexOf(u8, text, "[unit]") == null);
+}
+
+test "render shows download progress and its average rate" {
+    var roots = [_]model.Node{testLeaf(.running, "download.file")};
+    roots[0].transfer = .{ .total = 2 * 1024 * 1024, .done = 1024 * 1024, .started_ms = 1000 };
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 3000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // 1 MiB in 2s averages 512 KiB/s.
+    try testing.expect(std.mem.indexOf(u8, text, "download.file  1.0 MiB/2.0 MiB  512.0 KiB/s") != null);
+}
+
+test "render shows received bytes when the total is unknown" {
+    var roots = [_]model.Node{testLeaf(.running, "download.tree")};
+    roots[0].transfer = .{ .total = 0, .done = 812, .started_ms = 0 };
+    const snap = model.Snapshot{ .started_ms = 0, .now_ms = 3000, .roots = &roots };
+
+    const text = try render(testing.allocator, &snap, .{ .width = 200, .max_lines = 10 });
+    defer testing.allocator.free(text);
+
+    // No total and no start time: just the bytes received.
+    try testing.expect(std.mem.indexOf(u8, text, "download.tree  812 B") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "/s") == null);
+}
+
+test "formatBytes renders binary units" {
+    var buf: [24]u8 = undefined;
+    try testing.expectEqualStrings("0 B", formatBytes(&buf, 0));
+    try testing.expectEqualStrings("812 B", formatBytes(&buf, 812));
+    try testing.expectEqualStrings("1.0 KiB", formatBytes(&buf, 1024));
+    try testing.expectEqualStrings("1.5 MiB", formatBytes(&buf, 1024 * 1024 * 3 / 2));
+    try testing.expectEqualStrings("2.0 GiB", formatBytes(&buf, 2 * 1024 * 1024 * 1024));
 }
 
 test "render omits ANSI codes when color is disabled" {

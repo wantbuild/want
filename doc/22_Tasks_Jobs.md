@@ -45,9 +45,8 @@ create a new root Job; that Job may spawn additional child Jobs.
 Child Jobs give a computation access to additional compute, since children run
 concurrently, and they are each an opportunity for caching.
 
-### The job port
-A build computation is not given access to the host; instead it is handed a
-*jobs port*, a capability it uses to spawn and await child Jobs.  In Spore this
+### The Job System Port
+A build computation is not given access to the host; instead it is handed a *jobs port*, a capability it uses to spawn and await child Jobs.  In Spore this
 port has the type `build.JobCtx`, and a Task's `do` proc receives it on
 `ctx.jobs`.
 
@@ -63,6 +62,6 @@ Through the port a computation can:
 - `inspect jc id`: check a child's state without blocking.
 - `awaitAny jc ids`: block until any one of a set of children finishes.
 
-A Job cannot spawn root or sibling Jobs; it can only spawn its immediate
-children.  This keeps runaway computations from escaping their parent, and
+A Job cannot spawn root or sibling Jobs; it can only spawn its immediate children.
+This keeps runaway computations from escaping their parent, and
 gives every Job an audit trail back to the user who asked for the result.

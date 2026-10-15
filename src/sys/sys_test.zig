@@ -51,7 +51,25 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
         std.Io.sleep(ctx.io, std.Io.Duration.fromSeconds(60), .awake) catch {};
         return error.Canceled;
     }
+    if (std.mem.eql(u8, op, "test.hook")) {
+        // Deliberately never unhooks: the Job must clear a leftover state
+        // when the body returns (see Job.runAsync).
+        ctx.hook(@ptrCast(&test_hook_state));
+        return .{ .ok = .{ .value = task.input } };
+    }
     return error.UnknownOp;
+}
+
+/// TestState is the state shape the task-state tests hook and view.
+const TestState = struct { n: u32 = 0, label: []const u8 = "" };
+
+/// test_hook_state is the global "test.hook" hooks; the test reads it back
+/// through Job.viewTaskState.
+var test_hook_state: TestState = .{ .n = 7 };
+
+/// readTestState is a Job.viewTaskState callback: it copies the state out.
+fn readTestState(out: *TestState, state: *const TestState) anyerror!void {
+    out.* = state.*;
 }
 
 /// initSystem builds a System for the sys module's tests, backed by
@@ -423,4 +441,64 @@ test "add_port interns a secrets map" {
     // reports a leak if any of them is missed.
     system.drop_port(token);
     try std.testing.expect(system.get_port(token) == null);
+}
+
+test "task state hooks, views, replaces, and unhooks" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const started = try startParentJob(&system, "mvm.identity");
+    const job = started[0];
+    defer {
+        job.deinit();
+        system.alloc.destroy(job);
+    }
+
+    const jc = job.ctx();
+    var got: TestState = .{};
+
+    // Nothing hooked yet: the view reports no state.
+    try std.testing.expect(!try job.viewTaskState(TestState, &got, readTestState));
+
+    var state = TestState{ .n = 41, .label = "hello" };
+    jc.hook(@ptrCast(&state));
+    try std.testing.expect(try job.viewTaskState(TestState, &got, readTestState));
+    try std.testing.expectEqual(@as(u32, 41), got.n);
+    try std.testing.expectEqualStrings("hello", got.label);
+
+    // Re-hooking replaces the state.
+    var other = TestState{ .n = 7, .label = "other" };
+    jc.hook(@ptrCast(&other));
+    try std.testing.expect(try job.viewTaskState(TestState, &got, readTestState));
+    try std.testing.expectEqual(@as(u32, 7), got.n);
+    try std.testing.expectEqualStrings("other", got.label);
+
+    jc.unhook();
+    try std.testing.expect(!try job.viewTaskState(TestState, &got, readTestState));
+}
+
+test "a finished job clears state its body left hooked" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const op_list = try myccanon.SmallString.init("test.hook");
+    const input = try zmyc.makeAnyValue([]const u8, std.testing.io, rw.wo(), @as([]const u8, ""));
+    const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
+    const job = result[1];
+
+    switch (try job.await()) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+    // test.hook deliberately left the state hooked; the job clears it when
+    // the body returns, so a viewer never sees state for a done job.
+    var got: TestState = .{};
+    try std.testing.expect(!try job.viewTaskState(TestState, &got, readTestState));
 }

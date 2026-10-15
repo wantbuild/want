@@ -9,6 +9,7 @@ pub const PathSet = pathset.PathSet;
 
 const buildm = @import("build.zig");
 pub const Build = buildm.Build;
+pub const JobMetadata = buildm.JobMetadata;
 pub const Output = buildm.Output;
 pub const validatePlan = buildm.validatePlan;
 pub const shapeResult = buildm.shapeResult;

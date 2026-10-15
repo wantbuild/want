@@ -361,14 +361,17 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // `tui` is the CLI's terminal job-tree renderer. It depends on `sys` and
-    // `want` but not on `ui`/raylib, so the static CLI can link it.
+    // `tui` is the CLI's terminal job-tree renderer. It depends on `sys`,
+    // `want` (for the build metadata the renderer displays), and `exec` (for
+    // the executor task states it recognizes), but not on `ui`/raylib, so the
+    // static CLI can link it.
     const tui_mod = b.addModule("tui", .{
         .root_source_file = b.path("src/tui/root.zig"),
         .target = target,
         .imports = &.{
             .{ .name = "sys", .module = sys_mod },
             .{ .name = "want", .module = want_mod },
+            .{ .name = "exec", .module = exec_mod },
         },
     });
 

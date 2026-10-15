@@ -1,11 +1,11 @@
 # Concepts
 
-This section provides a conceptual overview of Want.
-If something doesn't make sense or you want to learn more about Want's model, this is a good section to read.
+This section provides a conceptual overview of WBS.
+If something doesn't make sense or you want to learn more about WBS's architecture, this is a good section to read.
 
 ## TLDR
 Want represents all build inputs and outputs as values in a content-addressed data model called *Mycelium*.
-Every value has a cryptographic hash, and equal values have equal hashes, so Want can tell whether two trees, files, or computations are identical without comparing their bytes.
+Every value has a cryptographic hash, and equal values have equal hashes, so Want can easily tell whether two trees, files, or computations are identical.
 
 A build is a transformation from an input filesystem (a Module, plus the outputs of its dependencies) to an output filesystem.
 Everything a computation reads is named explicitly, and the only way to reach outside the module is through the small set of executors, so a computation can always be cached and replayed.

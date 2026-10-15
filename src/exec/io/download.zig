@@ -204,6 +204,109 @@ pub const OP_GIT_COMMIT_TREE = "download.git_commit_tree";
 // op_names is the download op family, advertised by the io executor.
 pub const op_names = [_][]const u8{ OP_FILE, OP_TREE, OP_OCI_IMAGE, OP_CHECKED, OP_GIT_COMMIT_TREE };
 
+/// TransferState is the progress state a download job hooks: the bytes
+/// received and kept so far, the expected total (0 when the server did not
+/// report one), and when the transfer started. The counters are atomic, so
+/// the job's own thread can update them while the renderer reads them under
+/// the job's task-state read lock. Bytes from aborted or hash-mismatched
+/// attempts are discarded, so they never count: the code counting an attempt
+/// subtracts them again when the attempt is abandoned.
+pub const TransferState = struct {
+    total: std.atomic.Value(u64) = .init(0),
+    done: std.atomic.Value(u64) = .init(0),
+    /// started_ms is written before the state is hooked and never changes.
+    started_ms: i128 = 0,
+
+    fn add(self: *TransferState, n: u64) void {
+        _ = self.done.fetchAdd(n, .monotonic);
+    }
+
+    /// sub removes `n` bytes of an attempt whose bytes were discarded. The
+    /// caller never subtracts more than it added for the attempt.
+    fn sub(self: *TransferState, n: u64) void {
+        _ = self.done.fetchSub(n, .monotonic);
+    }
+
+    fn setTotal(self: *TransferState, total: u64) void {
+        self.total.store(total, .monotonic);
+    }
+};
+
+/// Counted is a Reader middleware that reports the bytes it passes to the
+/// transfer state while accumulating them in `counted`, so the caller can
+/// subtract them when the attempt is discarded. Only the bytes this attempt
+/// reads pass through it, matching the hasher it wraps.
+const Counted = struct {
+    in: *std.Io.Reader,
+    prog: *TransferState,
+    counted: *u64,
+    reader: std.Io.Reader,
+
+    fn init(in: *std.Io.Reader, prog: *TransferState, counted: *u64, buffer: []u8) Counted {
+        return .{
+            .in = in,
+            .prog = prog,
+            .counted = counted,
+            .reader = .{
+                .vtable = &.{
+                    .stream = stream,
+                    .readVec = readVec,
+                    .discard = discard,
+                },
+                .buffer = buffer,
+                .end = 0,
+                .seek = 0,
+            },
+        };
+    }
+
+    fn add(self: *Counted, n: usize) void {
+        self.counted.* += n;
+        self.prog.add(n);
+    }
+
+    fn stream(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const self: *Counted = @alignCast(@fieldParentPtr("reader", r));
+        const data = limit.slice(try w.writableSliceGreedy(1));
+        var vec: [1][]u8 = .{data};
+        const n = try self.in.readVec(&vec);
+        self.add(n);
+        w.advance(n);
+        return n;
+    }
+
+    fn readVec(r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const self: *Counted = @alignCast(@fieldParentPtr("reader", r));
+        // Like std's Hashed middleware: route writes through the reader's
+        // own buffer when a destination slice is empty, so a caller that
+        // reads into the buffered form makes progress.
+        var vecs: [8][]u8 = undefined; // Arbitrarily chosen amount.
+        const dest_n, const data_size = try r.writableVector(&vecs, data);
+        const dest = vecs[0..dest_n];
+        const n = try self.in.readVec(dest);
+        self.add(n);
+        if (n > data_size) {
+            r.end += n - data_size;
+            return data_size;
+        }
+        return n;
+    }
+
+    fn discard(r: *std.Io.Reader, limit: std.Io.Limit) std.Io.Reader.Error!usize {
+        const self: *Counted = @alignCast(@fieldParentPtr("reader", r));
+        const n = try self.in.discard(limit);
+        self.add(n);
+        return n;
+    }
+};
+
+/// hookTransfer publishes a fresh TransferState on the download job: the
+/// caller defers jc.unhook() for the duration of the transfer.
+fn hookTransfer(jc: *sys.Ctx, state: *TransferState) void {
+    state.* = .{ .started_ms = std.Io.Timestamp.now(jc.io, .real).toMilliseconds() };
+    jc.hook(@ptrCast(state));
+}
+
 /// execFile downloads from the URLs in order until one of them matches
 /// task.hash. The matching content is streamed into wantfs and its root is
 /// returned marshalled as an AnyValue. If no URL matches, an error is
@@ -215,7 +318,11 @@ pub const op_names = [_][]const u8{ OP_FILE, OP_TREE, OP_OCI_IMAGE, OP_CHECKED, 
 /// compressed payload is never buffered whole (it takes the full-body GET
 /// path even with several URLs).
 pub fn execFile(jc: *sys.Ctx, task: FileTask) !sys.Result {
-    const root = try downloadMatching(jc, task.urls, task.hash, task.algo, task.compression);
+    var progress: TransferState = undefined;
+    hookTransfer(jc, &progress);
+    defer jc.unhook();
+
+    const root = try downloadMatching(jc, &progress, task.urls, task.hash, task.algo, task.compression);
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
 
@@ -228,20 +335,27 @@ pub fn execFile(jc: *sys.Ctx, task: FileTask) !sys.Result {
 /// matches task.hash. The verified archive is decompressed per
 /// task.compression before task.format is expanded.
 pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
+    var progress: TransferState = undefined;
+    hookTransfer(jc, &progress);
+    defer jc.unhook();
+
     const order = try randomOrder(jc, task.urls.len);
     defer jc.allocator.free(order);
 
     if (task.urls.len > 1) {
         const archive: ?[]u8 = if (std.mem.eql(u8, task.algo, "blake3"))
-            try parallelBytes(Blake3, jc, task.urls, order, task.hash, .{ .key = blake3_salt })
+            try parallelBytes(Blake3, jc, &progress, task.urls, order, task.hash, .{ .key = blake3_salt })
         else if (std.mem.eql(u8, task.algo, "sha256"))
-            try parallelBytes(sha2.Sha256, jc, task.urls, order, task.hash, .{})
+            try parallelBytes(sha2.Sha256, jc, &progress, task.urls, order, task.hash, .{})
         else
             return error.UnsupportedAlgorithm;
         if (archive) |bytes| {
             defer jc.allocator.free(bytes);
             return try treeResult(jc, bytes, task.format, task.compression);
         }
+        // The parallel attempt was discarded; its bytes are already removed
+        // from the count and the fallback's total is unknown.
+        progress.setTotal(0);
     }
 
     var client = std.http.Client{
@@ -260,7 +374,11 @@ pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
         };
         defer jc.allocator.free(archive);
 
+        // A whole-body fetch reports its bytes once the body has arrived; a
+        // mismatch discards them again.
+        progress.add(archive.len);
         if (!try oci.algoMatches(archive, task.hash, task.algo)) {
+            progress.sub(archive.len);
             warn("download.tree: {s}: hash mismatch", .{url});
             continue;
         }
@@ -924,6 +1042,7 @@ fn randomOrder(jc: *sys.Ctx, n: usize) ![]usize {
 // parallel path, whose raw chunk sink cannot feed a streaming decompressor.
 fn downloadMatching(
     jc: *sys.Ctx,
+    prog: *TransferState,
     urls: [][]const u8,
     expected: stores.CID,
     algo: []const u8,
@@ -934,12 +1053,15 @@ fn downloadMatching(
 
     if (compression == .none and urls.len > 1) {
         const parallel: ?wantfs.Segment = if (std.mem.eql(u8, algo, "blake3"))
-            try parallelFile(Blake3, jc, urls, order, expected, .{ .key = blake3_salt })
+            try parallelFile(Blake3, jc, prog, urls, order, expected, .{ .key = blake3_salt })
         else if (std.mem.eql(u8, algo, "sha256"))
-            try parallelFile(sha2.Sha256, jc, urls, order, expected, .{})
+            try parallelFile(sha2.Sha256, jc, prog, urls, order, expected, .{})
         else
             return error.UnsupportedAlgorithm;
         if (parallel) |root| return root;
+        // The parallel attempt was discarded: its bytes are already removed
+        // from the count, and the full-body path learns its own total.
+        prog.setTotal(0);
     }
 
     var client = std.http.Client{
@@ -957,9 +1079,9 @@ fn downloadMatching(
         const url = urls[i];
 
         const attempt = if (std.mem.eql(u8, algo, "blake3"))
-            streamMatching(Blake3, jc, &client, url, expected, .{ .key = blake3_salt }, compression)
+            streamMatching(Blake3, jc, prog, &client, url, expected, .{ .key = blake3_salt }, compression)
         else if (std.mem.eql(u8, algo, "sha256"))
-            streamMatching(sha2.Sha256, jc, &client, url, expected, .{}, compression)
+            streamMatching(sha2.Sha256, jc, prog, &client, url, expected, .{}, compression)
         else
             return error.UnsupportedAlgorithm;
 
@@ -981,6 +1103,7 @@ fn downloadMatching(
 fn streamMatching(
     comptime H: type,
     jc: *sys.Ctx,
+    prog: *TransferState,
     client: *std.http.Client,
     url: []const u8,
     expected: stores.CID,
@@ -988,7 +1111,7 @@ fn streamMatching(
     compression: CompressionFormat,
 ) !?wantfs.Segment {
     const uri = std.Uri.parse(url) catch return null;
-    return streamFile(H, jc, client, uri, expected, init_opts, compression);
+    return streamFile(H, jc, prog, client, uri, expected, init_opts, compression);
 }
 
 // Chunk is one byte range of a file together with the first URL (as a
@@ -1242,6 +1365,7 @@ fn contentRangeMatches(head_bytes: []const u8, start: u64, end: u64) bool {
 // shared per-URL flag set that chunk tasks clear.
 fn runChunks(
     jc: *sys.Ctx,
+    prog: *TransferState,
     io: std.Io,
     client: *std.http.Client,
     urls: [][]const u8,
@@ -1250,14 +1374,17 @@ fn runChunks(
     chunks: []const Chunk,
     workers: usize,
     sink: ChunkConsumer,
-) !void {
+) !u64 {
     var futures: [max_chunk_workers]std.Io.Future(anyerror![]u8) = undefined;
     var submitted: usize = 0;
     var consumed: usize = 0;
+    var counted: u64 = 0;
 
     // On any failure (including one from the sink), cancel the requests that
-    // are still in flight and free any that had already completed.
+    // are still in flight, free any that had already completed, and remove
+    // the discarded attempt's bytes from the job's progress.
     errdefer {
+        prog.sub(counted);
         var i = consumed;
         while (i < submitted) : (i += 1) {
             if (futures[i % workers].cancel(io)) |data| {
@@ -1295,7 +1422,11 @@ fn runChunks(
         consumed += 1;
         defer jc.allocator.free(data);
         try sink.consume(sink.ctx, data);
+        // Only bytes the sink accepted count; a later failure removes them.
+        counted += data.len;
+        prog.add(data.len);
     }
+    return counted;
 }
 
 // parallelAttempt tries to download the whole file as concurrent range
@@ -1308,6 +1439,7 @@ fn runChunks(
 fn parallelAttempt(
     comptime H: type,
     jc: *sys.Ctx,
+    prog: *TransferState,
     urls: [][]const u8,
     order: []const usize,
     expected: stores.CID,
@@ -1341,6 +1473,7 @@ fn parallelAttempt(
 
     const chunk_count: usize = @intCast((total + chunk_size - 1) / chunk_size);
     std.log.info("download: {d} bytes from {d} urls in {d} chunks", .{ total, urls.len, chunk_count });
+    prog.setTotal(total);
 
     // live marks the URLs that can still serve ranges. A chunk that finds its
     // URL ignoring Range clears the flag and retries the next one, so one bad
@@ -1368,7 +1501,7 @@ fn parallelAttempt(
 
     var hasher = H.init(init_opts);
     var hashed = HashedConsumer(H){ .hasher = &hasher, .inner = sink };
-    runChunks(jc, tio, &client, urls, order, live, chunks, chunkWorkers(chunks.len), .{
+    const consumed = runChunks(jc, prog, tio, &client, urls, order, live, chunks, chunkWorkers(chunks.len), .{
         .ctx = &hashed,
         .consume = HashedConsumer(H).consume,
     }) catch |err| switch (err) {
@@ -1379,7 +1512,11 @@ fn parallelAttempt(
         },
     };
 
-    return @as(stores.CID, @bitCast(finalDigest(H, &hasher))) == expected;
+    if (@as(stores.CID, @bitCast(finalDigest(H, &hasher))) == expected) return true;
+    // The stitched bytes are not the payload: discard the attempt's count
+    // before the caller falls back to the full-body path.
+    prog.sub(consumed);
+    return false;
 }
 
 // parallelFile attempts the multi-URL chunked download of one file, streaming
@@ -1388,6 +1525,7 @@ fn parallelAttempt(
 fn parallelFile(
     comptime H: type,
     jc: *sys.Ctx,
+    prog: *TransferState,
     urls: [][]const u8,
     order: []const usize,
     expected: stores.CID,
@@ -1407,7 +1545,7 @@ fn parallelFile(
         }
     };
     var sink = Sink{ .writer = &w, .jc = jc };
-    if (!try parallelAttempt(H, jc, urls, order, expected, init_opts, .{
+    if (!try parallelAttempt(H, jc, prog, urls, order, expected, init_opts, .{
         .ctx = &sink,
         .consume = Sink.consume,
     })) return null;
@@ -1420,6 +1558,7 @@ fn parallelFile(
 fn parallelBytes(
     comptime H: type,
     jc: *sys.Ctx,
+    prog: *TransferState,
     urls: [][]const u8,
     order: []const usize,
     expected: stores.CID,
@@ -1437,7 +1576,7 @@ fn parallelBytes(
         }
     };
     var sink = Sink{ .writer = &out.writer };
-    if (!try parallelAttempt(H, jc, urls, order, expected, init_opts, .{
+    if (!try parallelAttempt(H, jc, prog, urls, order, expected, init_opts, .{
         .ctx = &sink,
         .consume = Sink.consume,
     })) return null;
@@ -1452,6 +1591,7 @@ fn parallelBytes(
 fn streamFile(
     comptime H: type,
     jc: *sys.Ctx,
+    prog: *TransferState,
     client: *std.http.Client,
     uri: std.Uri,
     expected: stores.CID,
@@ -1465,6 +1605,10 @@ fn streamFile(
     var redirect_buf: [8192]u8 = undefined;
     var response = try req.receiveHead(&redirect_buf);
     if (response.head.status != .ok) return null;
+    // The count tracks the body this attempt reads; a compressed transfer's
+    // content-length describes different bytes, so only an identity encoding
+    // can name the total.
+    prog.setTotal(if (response.head.content_encoding == .identity) response.head.content_length orelse 0 else 0);
 
     var transfer_buf: [8192]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
@@ -1478,9 +1622,16 @@ fn streamFile(
 
     const body = response.readerDecompressing(&transfer_buf, &decompress, decompress_buf);
 
+    // Count the body this attempt reads, so a discarded attempt (a hash
+    // mismatch, a read failure) can remove its bytes again.
+    var counted: u64 = 0;
+    var count_buf: [8192]u8 = undefined;
+    var counted_body = Counted.init(body, prog, &counted, &count_buf);
+    errdefer prog.sub(counted);
+
     const hstate = H.init(init_opts);
     var hash_buf: [8192]u8 = undefined;
-    var hashed = std.Io.Reader.hashed(body, hstate, &hash_buf);
+    var hashed = std.Io.Reader.hashed(&counted_body.reader, hstate, &hash_buf);
 
     var inflater: Inflater = undefined;
     try inflater.start(jc.allocator, &hashed.reader, compression);
@@ -1497,7 +1648,11 @@ fn streamFile(
         else => |e| return e,
     };
 
-    if (@as(stores.CID, @bitCast(finalDigest(H, &hashed.hasher))) != expected) return null;
+    if (@as(stores.CID, @bitCast(finalDigest(H, &hashed.hasher))) != expected) {
+        // The bytes were received but are not the payload: they do not count.
+        prog.sub(counted);
+        return null;
+    }
     return root;
 }
 

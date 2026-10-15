@@ -118,6 +118,15 @@ pub const Job = struct {
     /// and the executor returns it once the program finishes.
     output: ?Result = null,
 
+    /// task_state is the running task's progress state: an opaque pointer the
+    /// task hooked through its Ctx (see Ctx.hook). The task owns the memory
+    /// and frees it only after unhooking; viewers read it through
+    /// viewTaskState. Guarded by task_state_lock: hook (set or clear) takes
+    /// it exclusively, views take it shared.
+    task_state: ?*anyopaque = null,
+    /// task_state_lock guards task_state.
+    task_state_lock: std.Io.RwLock = .init,
+
     log_writers: ?std.StringHashMapUnmanaged(*LogWriter) = null,
     log_readers: ?std.StringHashMapUnmanaged(*LogReader) = null,
     log_dir_created: bool = false,
@@ -255,6 +264,8 @@ pub const Job = struct {
     // do not call this method, the System will call it on the root.
     pub fn deinit(self: *Job) void {
         self.cancel();
+        // The state is the task's to free; clearing only drops the pointer.
+        self.hookTaskState(null);
         if (self.log_writers) |*log_writers| {
             var it = log_writers.iterator();
             while (it.next()) |entry| {
@@ -431,6 +442,34 @@ pub const Job = struct {
         };
     }
 
+    /// hookTaskState stores the job's task state (see Ctx.hook): a pointer to
+    /// the running task's progress data, or null to clear it. It takes the
+    /// write lock, so it waits for any view callback in flight.
+    fn hookTaskState(self: *Job, state: ?*anyopaque) void {
+        self.task_state_lock.lockUncancelable(self.system.io);
+        defer self.task_state_lock.unlock(self.system.io);
+        self.task_state = state;
+    }
+
+    /// viewTaskState calls `view` with the job's hooked state, cast to `*S`,
+    /// while holding the task-state read lock, so the state cannot be
+    /// unhooked (and freed) during the call. It returns false when no state
+    /// is hooked. `S` is the caller's comptime claim about the state: a
+    /// caller that does not recognize the job's task has no type to ask for
+    /// and should not call this.
+    pub fn viewTaskState(
+        self: *Job,
+        comptime S: type,
+        view_ctx: anytype,
+        view: fn (@TypeOf(view_ctx), *const S) anyerror!void,
+    ) anyerror!bool {
+        self.task_state_lock.lockSharedUncancelable(self.system.io);
+        defer self.task_state_lock.unlockShared(self.system.io);
+        const state = self.task_state orelse return false;
+        try view(view_ctx, @ptrCast(@alignCast(state)));
+        return true;
+    }
+
     fn logStart(self: *Job) void {
         // Per-job start logging is routine diagnostics; skip it in test builds
         // so expected job failures in tests don't flood the harness stderr
@@ -491,7 +530,12 @@ pub const Job = struct {
     pub fn runAsync(self: *Job) anyerror!Result {
         // finish records the outcome and wakes waiters; a cancellation that
         // arrived while the body ran keeps its error.Canceled.
-        return self.system.jobs.finish(self, self.finishSubtree(self.runWithTimeout()));
+        const result = self.finishSubtree(self.runWithTimeout());
+        // The task state belonged to the body: no hook may outlive it, even
+        // when an executor forgot to unhook. The body's own defer normally
+        // clears it before this point.
+        self.hookTaskState(null);
+        return self.system.jobs.finish(self, result);
     }
 
     /// finishSubtree enforces the job subtree rule once the task has exited:
@@ -822,6 +866,7 @@ const job_Ctx_vtable = Ctx.VTable(Job){
     .dir = CtxDir,
     .kill_pgid = CtxKillPgid,
     .lookup_port = CtxLookupPort,
+    .hook = Job.hookTaskState,
 };
 
 /// job_Ctx_vtable_erased is job_Ctx_vtable with its receivers erased;

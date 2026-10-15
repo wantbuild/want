@@ -116,6 +116,8 @@ pub fn VTable(T: type) type {
         pub const InspectFn = *const fn (self: *T, jid: JobHandle) anyerror!JobInfo;
         pub const AwaitAnyFn = *const fn (self: *T, watching: []const JobHandle) anyerror!JobHandle;
 
+        pub const HookFn = *const fn (self: *T, state: ?*anyopaque) void;
+
         // For this Job.
         info: InfoFn,
         input: InputFn,
@@ -126,6 +128,7 @@ pub fn VTable(T: type) type {
         open_log: OpenLogFn,
         kill_pgid: KillPgidFn,
         lookup_port: LookupPortFn,
+        hook: HookFn,
 
         // For child Jobs.
         spawn: SpawnFn,
@@ -156,6 +159,7 @@ pub fn VTable(T: type) type {
                 .dir = @ptrCast(self.dir),
                 .kill_pgid = @ptrCast(self.kill_pgid),
                 .lookup_port = @ptrCast(self.lookup_port),
+                .hook = @ptrCast(self.hook),
             };
         }
     };
@@ -259,4 +263,20 @@ pub fn dir(self: Ctx) !std.Io.Dir {
 /// around a blocking wait so cancellation can kill the container first.
 pub fn kill_pgid(self: Ctx) *std.atomic.Value(i32) {
     return self.vtable.kill_pgid(self.userdata);
+}
+
+/// hook associates `state` with this job: the running task publishes
+/// executor-private data for readers (the job-tree renderer). The state's
+/// memory is the caller's: it must stay valid until unhook is called, and
+/// must not be freed before unhook returns. Hooking replaces any previously
+/// hooked state.
+pub fn hook(self: Ctx, state: *anyopaque) void {
+    self.vtable.hook(self.userdata, state);
+}
+
+/// unhook clears this job's task state. It takes the backend's write lock, so
+/// it cannot return while a viewer is inside a read callback; the caller may
+/// free the state's memory once it has returned.
+pub fn unhook(self: Ctx) void {
+    self.vtable.hook(self.userdata, null);
 }

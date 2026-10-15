@@ -6,9 +6,20 @@
 const std = @import("std");
 const sys = @import("sys");
 const want = @import("want");
+const exec = @import("exec");
 
 /// State is a job's outcome, reduced to what the tree displays.
 pub const State = enum { spawned, queued, running, ok, failed };
+
+/// Transfer is a download job's live progress: bytes received and kept so
+/// far, the expected total (0 when the server did not report one), and when
+/// the transfer started. The renderer derives the rate from done and
+/// started_ms.
+pub const Transfer = struct {
+    total: u64,
+    done: u64,
+    started_ms: i128,
+};
 
 /// Node is one job, flattened to plain data so rendering is independent of the
 /// job system. All slices are owned by the allocator `buildSnapshot` was given
@@ -33,9 +44,17 @@ pub const Node = struct {
     /// was served from the task cache; null when this job computed it. The
     /// renderer uses it to tell a cache hit from real work.
     computed_by: ?sys.FQJobID = null,
-    /// label is the planning file a root job came from ("" for descendants and
-    /// non-target roots); it is what makes a target's mvm.apply job readable.
+    /// label is the planning file the job's work is defined in, published by
+    /// the parent build ("" when the parent publishes none, e.g. for
+    /// descendants of a target).
     label: []const u8 = "",
+    /// transfer is the job's live download progress, when the job hooks a
+    /// transfer state (the transfer-capable download.* ops). Null for every
+    /// other job and until the task hooks its state.
+    transfer: ?Transfer = null,
+    /// is_target marks a job that runs a planned target; only then do the
+    /// target_* fields below describe it.
+    is_target: bool = false,
     /// target_root is the target's plan root ("" at the module root); valid
     /// only when the job is a target root.
     target_root: []const u8 = "",
@@ -119,7 +138,7 @@ pub fn buildSnapshot(
 
     const nodes = try alloc.alloc(Node, roots.len);
     for (roots, 0..) |job, i| {
-        nodes[i] = try nodeFromJob(alloc, system, job, job.fqid, "", null, 0);
+        nodes[i] = try nodeFromJob(alloc, system, job, job.fqid, .{}, 0);
     }
     return .{ .started_ms = started_ms, .now_ms = now_ms, .roots = nodes };
 }
@@ -128,21 +147,34 @@ pub fn buildSnapshot(
 /// stack; real build trees are only a few levels deep.
 const max_depth = 64;
 
+/// ChildMeta is the display metadata a parent build publishes for one of its
+/// direct children (see want.Build.jobMetadata). It is copied into the
+/// snapshot arena while the build's task-state read lock is held, so no
+/// slice borrows the build's memory afterwards.
+const ChildMeta = struct {
+    label: []const u8 = "",
+    is_target: bool = false,
+    target_root: []const u8 = "",
+    target_unit: bool = false,
+    target_in: []const u8 = "",
+    target_out: []const u8 = "",
+};
+
 fn nodeFromJob(
     alloc: std.mem.Allocator,
     system: *sys.System,
     job: *sys.Job,
     id: sys.FQJobID,
-    label: []const u8,
-    target: ?*const want.Target,
+    meta: ChildMeta,
     depth: usize,
 ) !Node {
     const info = job.info();
+    const op = info.opName();
 
     var node: Node = .{
         .created_at = id.created_at,
         .random = id.random,
-        .op = try alloc.dupe(u8, info.opName()),
+        .op = try alloc.dupe(u8, op),
         .state = stateOf(info.state),
         .created_ms = switch (info.state) {
             .spawned => |s| s.spawned_at.toMilliseconds(),
@@ -157,29 +189,95 @@ fn nodeFromJob(
         .input_cid = info.task.input.ref.cid,
         .result_cid = resultCid(info),
         .computed_by = computedBy(info.state),
-        .label = if (label.len > 0) try alloc.dupe(u8, label) else "",
+        .label = meta.label,
+        .transfer = try transferOf(job, op),
+        .is_target = meta.is_target,
+        .target_root = meta.target_root,
+        .target_unit = meta.target_unit,
+        .target_in = meta.target_in,
+        .target_out = meta.target_out,
     };
-    if (target) |t| {
-        // A target's frame — the directory its output specs live in — is the
-        // directory of its planning file.
-        const frame = fileDir(t.defined_at.path);
-        node.target_root = if (frame.len > 0) try alloc.dupe(u8, frame) else "";
-        node.target_unit = t.unit == 1;
-        node.target_in = try specsText(alloc, t.input);
-        node.target_out = try specsText(alloc, t.output);
-    }
 
     if (depth < max_depth) {
         const kids = try childrenOf(alloc, system, job);
         if (kids.len > 0) {
+            const child_meta = try childMetaOf(alloc, job, op, kids.len);
             const child_nodes = try alloc.alloc(Node, kids.len);
             for (kids, 0..) |kid, i| {
-                child_nodes[i] = try nodeFromJob(alloc, system, kid, kid.fqid, "", null, depth + 1);
+                child_nodes[i] = try nodeFromJob(alloc, system, kid, kid.fqid, child_meta[i], depth + 1);
             }
             node.children = child_nodes;
         }
     }
     return node;
+}
+
+/// childMetaOf copies the display metadata a build publishes for its direct
+/// children: a `want.build` job hooks a Build task state whose jobMetadata
+/// names each child's planning file and, for target jobs, the parsed target.
+/// The render only asks for the Build state on jobs whose task it recognizes
+/// (`want.build`); a wrong-type cast would be the caller's mistake, and the
+/// callback holds the job's task-state read lock, so every string is copied
+/// into `alloc` before the Build can finish and free.
+fn childMetaOf(alloc: std.mem.Allocator, job: *sys.Job, op: []const u8, count: usize) ![]ChildMeta {
+    const metas = try alloc.alloc(ChildMeta, count);
+    for (metas) |*meta| meta.* = .{};
+    if (!std.mem.eql(u8, op, exec.want_exec.OP_BUILD)) return metas;
+    _ = try job.viewTaskState(want.Build, &BuildView{ .alloc = alloc, .metas = metas }, BuildView.read);
+    return metas;
+}
+
+/// BuildView is the childMetaOf callback's context: it fills `metas` from the
+/// Build while the job's task-state read lock is held.
+const BuildView = struct {
+    alloc: std.mem.Allocator,
+    metas: []ChildMeta,
+
+    fn read(self: *const BuildView, build: *const want.Build) anyerror!void {
+        for (self.metas, 0..) |*meta, i| {
+            const child = build.jobMetadata(@intCast(i)) orelse continue;
+            if (child.wantfile.len > 0) meta.label = try self.alloc.dupe(u8, child.wantfile);
+            if (child.target) |t| {
+                meta.is_target = true;
+                const frame = fileDir(t.defined_at.path);
+                if (frame.len > 0) meta.target_root = try self.alloc.dupe(u8, frame);
+                meta.target_unit = t.unit == 1;
+                meta.target_in = try specsText(self.alloc, t.input);
+                meta.target_out = try specsText(self.alloc, t.output);
+            }
+        }
+    }
+};
+
+/// transferOf reads a job's download progress, when its op hooks one. The
+/// state is copied under the job's task-state read lock; a job that has not
+/// hooked (queued, not a download op, finished) reports none.
+fn transferOf(job: *sys.Job, op: []const u8) !?Transfer {
+    if (!isTransferOp(op)) return null;
+    var out: Transfer = undefined;
+    const got = try job.viewTaskState(exec.io_exec.download.TransferState, &TransferView{ .out = &out }, TransferView.read);
+    return if (got) out else null;
+}
+
+/// TransferView is the transferOf callback's context: it copies the atomic
+/// counters and the immutable start time out of the hooked state.
+const TransferView = struct {
+    out: *Transfer,
+
+    fn read(self: *const TransferView, state: *const exec.io_exec.download.TransferState) anyerror!void {
+        self.out.* = .{
+            .total = state.total.load(.monotonic),
+            .done = state.done.load(.monotonic),
+            .started_ms = state.started_ms,
+        };
+    }
+};
+
+/// isTransferOp reports whether `op` is a download op whose executor hooks a
+/// transfer state.
+fn isTransferOp(op: []const u8) bool {
+    return std.mem.eql(u8, op, exec.io_exec.download.OP_FILE) or
+        std.mem.eql(u8, op, exec.io_exec.download.OP_TREE);
 }
 
 /// childrenOf copies a job's child pointers under the children lock (the list
@@ -316,6 +414,19 @@ test "elapsedMs stops at done_ms and tracks now while running" {
 
     const running = testNode(.running, "mvm.apply", &.{});
     try testing.expectEqual(@as(u64, 4000), running.elapsedMs(5000));
+}
+
+test "isTransferOp recognizes only the hooked download ops" {
+    const download = exec.io_exec.download;
+    try testing.expect(isTransferOp(download.OP_FILE));
+    try testing.expect(isTransferOp(download.OP_TREE));
+    // The other downloads do not hook a transfer state (yet), and no other
+    // op does.
+    try testing.expect(!isTransferOp(download.OP_OCI_IMAGE));
+    try testing.expect(!isTransferOp(download.OP_GIT_COMMIT_TREE));
+    try testing.expect(!isTransferOp(download.OP_CHECKED));
+    try testing.expect(!isTransferOp("mvm.apply"));
+    try testing.expect(!isTransferOp("want.build"));
 }
 
 test "stateOf classifies spawned, queued, running, ok, application errors, and faults" {

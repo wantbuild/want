@@ -9,7 +9,7 @@
 //! jobs stay rendered with a red x, along with the branch that led to them.
 //!
 //! The module is deliberately free of raylib (and of the `ui` module) so the
-//! static CLI can link it; it depends only on `sys` and `want`.
+//! static CLI can link it; it depends only on `sys`, `want`, and `exec`.
 
 pub const Reporter = @import("reporter.zig").Reporter;
 pub const Finish = @import("reporter.zig").Finish;
