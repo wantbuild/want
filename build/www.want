@@ -1,0 +1,63 @@
+// The wantbuild.io site: the page sources under www/ plus the examples built
+// by the example/ submodule, assembled into a self-contained static site by
+// www/gen.zig under the pinned Zig toolchain. The unit output lands at
+// build/www/ (index.html, style.css, app.js), which is what gets published to
+// Cloudflare Pages on `want build --publish`.
+//
+// The input span pulls in this module's www/ sources and the example module's
+// files (its sources and its built outputs): reaching into example/ makes the
+// planner wait for that submodule's build, so the site is only assembled once
+// every example has built. gen.zig reads the example sources (skipping the
+// build outputs) and inlines them into the page, so the site can never
+// advertise an example that does not compile here.
+build      = (#import "want:build")
+cloudflare = (#import "want:cloudflare")
+paths      = (#import "want:build/paths")
+zig        = (#import "want:zig")
+
+// The Cloudflare Pages project serving the site and the branch to deploy to.
+// An empty branch deploys to the project's production branch; a non-empty
+// branch would create a preview instead. The account id and API token come
+// from the "cloudflare" secrets map the WANT grants to this file.
+pages_project = "www-wantbuild"
+pages_branch  = ""
+
+.input = [
+	(paths.prefix "www/"),
+	(paths.prefix "example/"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc = ctx.jobs
+	// gen.zig reads the mounted input (/src/www and /src/example) and writes
+	// the finished site into the /out output capture. The Zig local cache is
+	// a named cache volume, so the generator is recompiled only when its
+	// source or the toolchain changes.
+	zigctx = (zig.new jc (build.limits jc) zig.x86_64_linux zig.LATEST)
+	res    = (zig.cmd zigctx ctx.input [
+		"/zig/zig",
+		"run",
+		"--cache-dir",
+		"/cache/local",
+		"www/gen.zig",
+		"--",
+		"/src/www",
+		"/src/example",
+		"/out",
+	])
+	_ = (#check (res 0) (B8 0))
+
+	((res 1) 1)
+}
+
+// The sink publishes the built site through the Pages Direct Upload API, so
+// every `want build --publish` deploys the current site.
+.sink = \(ctx: build.SinkCtx) Unit {
+	cf = (cloudflare.new ctx.jobs (#listslot ctx.secrets 0))
+
+	(cloudflare.deployPreview cf (cloudflare.DeployOpts {
+		.project        = pages_project
+		.branch         = pages_branch
+		.commit_message = "want build --publish"
+	}) ctx.input)
+}

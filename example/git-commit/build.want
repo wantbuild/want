@@ -1,0 +1,27 @@
+// Import a source tree straight out of git. dlCommitTree shallow-fetches the
+// pinned commit with the pinned static git binary and imports its tree as a
+// filesystem, so a build can consume a dependency at an exact revision
+// without a clone step or a working tree on the host.
+//
+// The target's output is the fetched repository's README (the derived output
+// name "build", so the result lands at example/git-commit/build).
+build = (#import "want:build")
+git   = (#import "want:git")
+
+// The pinned repository and commit. A sha1 object id occupies the leading 20
+// bytes of the B256 with the trailing 12 zero, so this is 40 hex digits of
+// commit followed by 24 zeros. Moving the pin is an edit to this file.
+url    = "https://github.com/octocat/Hello-World"
+commit = (B256 @7fd1a60b01f91b314f59955a4e4d4e80d8edf11d000000000000000000000000)
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc   = ctx.jobs
+	tree = (git.dlCommitTree jc {
+		.url    = url
+		.commit = commit
+	})
+
+	(build.fileAt jc tree "README")
+}

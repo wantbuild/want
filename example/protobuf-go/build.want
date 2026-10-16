@@ -1,0 +1,60 @@
+// Generate Go code from a .proto file, then compile it. protobuf.newGo pairs
+// the pinned protoc with a pinned Go toolchain that builds the plugins;
+// protoc generates the message types plus gRPC and Twirp service stubs, and
+// go.pkg + go.build then compile the assembled module against a fetched
+// module cache.
+//
+// The target's output is the compiled binary (the derived output name
+// "build", so the result lands at example/protobuf-go/build).
+build    = (#import "want:build")
+paths    = (#import "want:build/paths")
+go       = (#import "want:go")
+protobuf = (#import "want:protobuf")
+
+// pkgHash pins the fingerprint of the module cache go.pkg fetches for the
+// assembled module's go.mod/go.sum (the protobuf, grpc, and twirp runtimes).
+// On a mismatch the target faults with the actual checksum, which should be
+// pasted back here.
+pkgHash = (B256 @e758694b3e8dd4c20467fb34c5033439f5881082dc784871c3df53a08d994eff)
+
+.input = [
+	(paths.unit "./hellopb/hello.proto"),
+	(paths.unit "./go.mod"),
+	(paths.unit "./go.sum"),
+	(paths.unit "./main.go"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc = ctx.jobs
+	// Input paths are module-root-relative (protobuf-go/...), so re-root the
+	// example directory before handing it to the tools (it becomes /src in
+	// the container).
+	src = (build.pickRoot jc ctx.input "protobuf-go")
+	// One context per tool: protobuf.new selects protoc, go.new selects the
+	// toolchain that builds the plugins, and newGo combines them.
+	pb   = (protobuf.new jc (build.limits jc) protobuf.linux_amd64 protobuf.LATEST)
+	gtx  = (go.new jc (build.limits jc) go.linux_amd64 go.LATEST)
+	gctx = (protobuf.newGo pb gtx)
+	// Generate messages plus both service backends in one protoc run; the
+	// generated files keep their source-relative paths.
+	gen = (protobuf.generateGoWith gctx src [
+		(protobuf.grpcBackend gctx),
+		(protobuf.twirpBackend gctx),
+	] ["hellopb/hello.proto"])
+	// Assemble the module: the hand-written sources plus the generated stubs.
+	mod = (build.place jc [
+		(build.ent "go.mod" (build.pick jc src "go.mod")),
+		(build.ent "go.sum" (build.pick jc src "go.sum")),
+		(build.ent "main.go" (build.pick jc src "main.go")),
+		(build.ent "hellopb/hello.pb.go" (build.pick jc gen "hellopb/hello.pb.go")),
+		(build.ent "hellopb/hello_grpc.pb.go" (build.pick jc gen "hellopb/hello_grpc.pb.go")),
+		(build.ent "hellopb/hello.twirp.go" (build.pick jc gen "hellopb/hello.twirp.go")),
+	])
+	// Fetch the module cache and compile the module; a failed build faults
+	// the target.
+	mods = (go.pkg gtx mod pkgHash)
+	gtx  = (go.withModcache gtx mods)
+	exe  = (go.build gtx mod "./.")
+
+	(build.fileAt jc exe "app")
+}

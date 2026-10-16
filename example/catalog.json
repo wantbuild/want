@@ -1,0 +1,38 @@
+[
+  {
+    "name": "hello-go",
+    "title": "Go binary + tests",
+    "summary": "Fetch the module cache for a small Go module, run its tests, then build the binary. The same context does all three, with no network once the cache is pinned.",
+    "tags": ["go", "test", "binary"]
+  },
+  {
+    "name": "hello-python",
+    "title": "Python app + locked venv",
+    "summary": "Materialize a virtual environment from uv.lock and run the project's script and unittest suite inside a hermetic container.",
+    "tags": ["python", "uv", "test"]
+  },
+  {
+    "name": "protobuf-go",
+    "title": "Protobuf → Go gRPC codegen",
+    "summary": "Generate Go messages plus gRPC and Twirp stubs from a .proto file with the pinned protoc plugins, then compile the module against a fetched module cache.",
+    "tags": ["protobuf", "go", "codegen"]
+  },
+  {
+    "name": "download-tarball",
+    "title": "Download + verify a tarball",
+    "summary": "Fetch a pinned tarball through the download executor, verify its sha256, and unpack it into a filesystem the build can pick files from.",
+    "tags": ["download", "sha256", "tar"]
+  },
+  {
+    "name": "git-commit",
+    "title": "Git commit tree",
+    "summary": "Shallow-fetch one pinned commit with the static git binary and import its tree as a filesystem, with no clone step.",
+    "tags": ["git", "fetch"]
+  },
+  {
+    "name": "docker-run",
+    "title": "Docker image → run",
+    "summary": "Pull a container image by manifest digest, unpack it into a root filesystem, and run a command inside it. The container's output is captured back into the build.",
+    "tags": ["docker", "oci", "container"]
+  }
+]

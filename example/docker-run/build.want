@@ -1,0 +1,56 @@
+// Pull a container image and run a command inside it. docker.pull fetches the
+// image by manifest digest through the download executor, docker.rootfs
+// unpacks it into a root filesystem, and linux.run executes its shell with
+// that rootfs as /. The container has no network; its output is captured back
+// into the build.
+//
+// The target's output is the captured release file (the derived output name
+// "build", so the result lands at example/docker-run/build).
+build  = (#import "want:build")
+docker = (#import "want:docker")
+linux  = (#import "want:linux")
+
+// The pinned image: the amd64 manifest digest of docker.io/library/alpine
+// 3.23. docker.pull does not filter a multi-arch index by architecture, so
+// pin the per-arch manifest digest rather than the tag's index digest. Moving
+// the pin is an edit to this file.
+digest = (B256 @1f3591b8a02ea153f41c5bba878ad477f63ab3d19349762cb77504db02a23e15)
+
+// script runs inside the container's rootfs, whose / is the unpacked image,
+// and writes the evidence the build keeps to the output mount.
+script = "set -e; cat /etc/alpine-release > /out/release.txt; echo 'hello from a container' >> /out/release.txt"
+
+.input = []
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc     = ctx.jobs
+	img    = (docker.pull jc {
+		.url  = "https://registry-1.docker.io/v2/"
+		.repo = "library/alpine"
+		.algo = "sha256"
+		.hash = digest
+	})
+	rootfs = (docker.rootfs jc img)
+	// The unpacked rootfs is /: a read-only lower layer, with a small tmpfs
+	// taking its writes; /out captures the files the script produces.
+	res = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["sh", "-c", script]
+		.env     = ["PATH=/bin:/usr/bin"]
+		.wd      = "/"
+		.mounts  = [
+			(linux.mount "/" (linux.overlay (linux.snapshot rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
+	_ = (#check (res 0) (B8 0))
+
+	(build.fileAt jc ((res 1) 1) "release.txt")
+}

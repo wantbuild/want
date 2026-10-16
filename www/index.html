@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>want — the build system for all software projects</title>
+<meta name="description" content="Want is a hermetic, content-addressed build system: Go, Python, protobuf, containers, and anything else you throw at it, built from pinned inputs with no ambient state.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23ffcd00'/%3E%3Cpath d='M6 7C6.6 15.2 8.8 20.8 12.4 24.4C13.5 22.4 14.8 20.2 16 18.3C17.2 20.2 18.5 22.4 19.6 24.4C23.2 20.8 25.4 15.2 26 7' fill='none' stroke='%230b0b0d' stroke-width='3.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="theme-site">
+
+<div class="hazard hazard-top" aria-hidden="true"></div>
+
+<header class="site-header">
+  <a class="brand" href="#top">
+    <svg class="brand-icon" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <rect width="32" height="32" fill="#ffcd00"/>
+      <path d="M6 7C6.6 15.2 8.8 20.8 12.4 24.4C13.5 22.4 14.8 20.2 16 18.3C17.2 20.2 18.5 22.4 19.6 24.4C23.2 20.8 25.4 15.2 26 7"
+            fill="none" stroke="#0b0b0d" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span class="brand-name">want</span>
+    <span class="brand-suffix">build system</span>
+  </a>
+  <nav class="site-nav">
+    <a href="#examples">Examples</a>
+    <a href="https://github.com/wantbuild/want/releases/latest">Download</a>
+    <a href="https://doc.wantbuild.io">Docs</a>
+  </nav>
+</header>
+
+<main id="top">
+
+  <section class="hero">
+    <h1>
+      The build system for<br>
+      <!-- Taglines: edit this list. app.js scrolls through the entries. -->
+      <span class="taglines">
+        <span class="tagline-track" id="taglines">
+          <span>any project</span>
+          <span>CI</span>
+          <span>teams, big and small</span>
+          <span>mono-repo</span>
+          <span>multi-repo</span>
+          <span>agents</span>
+          <span>slop containment</span>
+          <span>the security-conscious</span>
+          <span>people who hate waiting</span>
+          <span>multi-language</span>
+          <span>containing complexity</span>
+          <span>people who hate YAML</span>
+          <span>microservices</span>
+          <span>monoliths</span>
+          <span>infrastructure</span>
+          <span>operating systems</span>
+        </span>
+      </span>
+    </h1>
+    <p class="lede">
+      Want runs build tasks in isolation. Whenever you need something
+      generated, downloaded, or otherwise derived from source, add a wantfile
+      to capture the workflow, and reproduce it exactly every time.
+    </p>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="#examples">Browse the examples</a>
+      <a class="btn" href="https://github.com/wantbuild/want/releases/latest">Download</a>
+      <a class="btn" href="https://doc.wantbuild.io">Read the docs</a>
+    </div>
+
+    <div class="quickstart">
+      <div class="quickstart-bar">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="quickstart-title">Hello World</span>
+      </div>
+<pre><code><span class="prompt">~/demo $</span> want init
+<span class="prompt">~/demo $</span> cat hello.txt.want
+build = (#import "want:build")
+
+.input = []
+.do = \(ctx: build.Ctx) build.FS {
+	(build.file ctx.jobs "hello, world\n" 33188)
+}
+<span class="prompt">~/demo $</span> want cat hello.txt
+hello, world</code></pre>
+    </div>
+  </section>
+
+  <section id="examples" class="examples">
+    <div class="section-head">
+      <h2><span class="h2-mark" aria-hidden="true"></span>Examples</h2>
+      <p class="section-note">
+        Every example below is built for real by this repository — the same
+        <code>want build</code> that ships the docs compiles all of them.
+      </p>
+    </div>
+
+    <div class="search-row">
+      <span class="search-icon" aria-hidden="true">⌕</span>
+      <input
+        id="search"
+        type="search"
+        placeholder="Search examples: try “go”, “venv”, “docker”, “sha256”…"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="Search examples">
+      <span id="count" class="count" aria-live="polite"></span>
+    </div>
+
+    <div id="tags" class="tag-row"></div>
+
+    <div id="list" class="example-list"></div>
+
+    <p id="empty" class="empty" hidden>
+      Nothing matches that. <button id="clear" type="button" class="linklike">Clear the search.</button>
+    </p>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="hazard hazard-bottom" aria-hidden="true"></div>
+  <p class="footer-tag">want — always be building.</p>
+  <p class="footer-links">
+    <a href="https://doc.wantbuild.io">Documentation</a>
+    <span aria-hidden="true">·</span>
+    <a href="#examples">Examples</a>
+    <span aria-hidden="true">·</span>
+    <a href="#top">Back to top</a>
+  </p>
+</footer>
+
+<!--WANT:EXAMPLES-->
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+// Module config: `deps` lists the module's dependencies. Each dep is a name
+// and a proc that produces the dependency's filesystem from a build context;
+// the "want" dep provides the compiled-in want standard library.
+//
+// The directories next to this file are the examples shown on wantbuild.io:
+// one self-contained project each, built by the planning files inside them.
+// The website's build reads this module's files (see build/www.want), so the
+// pages always match what actually builds here.
+.deps = [
+	{"want", \(_: Ctx) FS LATEST},
+]

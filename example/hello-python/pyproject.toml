@@ -1,0 +1,6 @@
+[project]
+name = "hello"
+version = "0.1.0"
+description = "stdlib/python smoke fixture"
+requires-python = ">=3.11"
+dependencies = ["six==1.17.0"]
