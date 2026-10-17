@@ -9,6 +9,7 @@ const wantfs = @import("wantfs");
 const zigcelium = @import("zigcelium");
 const oci = @import("oci");
 const git = @import("git");
+const connect_timeout = @import("connect_timeout.zig");
 
 const sha2 = std.crypto.hash.sha2;
 const Blake3 = std.crypto.hash.Blake3;
@@ -358,9 +359,10 @@ pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
         progress.setTotal(0);
     }
 
+    var connect_io = connect_timeout.wrap(jc.io);
     var client = std.http.Client{
         .allocator = jc.allocator,
-        .io = jc.io,
+        .io = connect_io.io(),
     };
     defer client.deinit();
 
@@ -406,7 +408,8 @@ pub fn execOciImage(jc: *sys.Ctx, task: OCIImageTask) !sys.Result {
     // including /v2/) with the repository path resolved into it.
     const base = try std.fmt.allocPrint(jc.allocator, "{s}{s}", .{ task.url, task.repo });
     defer jc.allocator.free(base);
-    var reg = try oci.Client.init(jc.allocator, jc.io, base, task.algo, null);
+    var connect_io = connect_timeout.wrap(jc.io);
+    var reg = try oci.Client.init(jc.allocator, connect_io.io(), base, task.algo, null);
     defer reg.deinit();
 
     const index_body = try reg.manifest(task.hash);
@@ -1064,9 +1067,10 @@ fn downloadMatching(
         prog.setTotal(0);
     }
 
+    var connect_io = connect_timeout.wrap(jc.io);
     var client = std.http.Client{
         .allocator = jc.allocator,
-        .io = jc.io,
+        .io = connect_io.io(),
     };
     defer client.deinit();
 
@@ -1457,7 +1461,10 @@ fn parallelAttempt(
     defer threaded.deinit();
     const tio = threaded.io();
 
-    var client = std.http.Client{ .allocator = jc.allocator, .io = tio };
+    // The chunk and probe requests run on the timeout io, but the select and
+    // its tasks stay on the base tio.
+    var connect_io = connect_timeout.wrap(tio);
+    var client = std.http.Client{ .allocator = jc.allocator, .io = connect_io.io() };
     defer client.deinit();
 
     const total = probeContentLength(jc, tio, &client, urls, order) catch |err| switch (err) {

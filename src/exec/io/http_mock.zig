@@ -166,3 +166,58 @@ fn rangeOf(request: *std.http.Server.Request) ?struct { start: usize, end: usize
     }
     return null;
 }
+
+/// Blackhole is a mirror that cannot be connected to: a loopback listener
+/// with `kernel_backlog = 0` whose single accept-queue slot is already taken
+/// by `filler`, so every later connect SYN is dropped and the handshake never
+/// completes. It lets the download timeout tests exercise a dead mirror
+/// hermetically, without a routable address that silently drops traffic.
+///
+/// This leans on Linux dropping SYNs for a full accept queue; other kernels
+/// may complete the handshake anyway, so tests using it gate on
+/// `builtin.os.tag == .linux`.
+pub const Blackhole = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    server: net.Server,
+    /// address is the bound loopback address (port included): connecting here
+    /// hangs, which the tests can use directly instead of parsing base_host.
+    address: net.IpAddress,
+    /// filler is the completed connection occupying the accept queue; it is
+    /// never accepted, and stays open so the queue stays full.
+    filler: net.Stream,
+    /// base_host is "http://127.0.0.1:<port>"; nothing ever answers there.
+    base_host: []const u8,
+
+    /// init binds an ephemeral loopback listener on `host` and fills its
+    /// accept queue. A connect to the returned base_host hangs until its own
+    /// timeout.
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, host: []const u8) !Blackhole {
+        var addr = try net.IpAddress.parse(host, 0);
+        var server = try addr.listen(io, .{ .kernel_backlog = 0, .reuse_address = true });
+        errdefer server.deinit(io);
+
+        const address = server.socket.address;
+        const base_host = try std.fmt.allocPrint(allocator, "http://{s}:{d}", .{ host, address.getPort() });
+        errdefer allocator.free(base_host);
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .server = server,
+            .address = address,
+            // The first connect completes; it is the queue slot everything
+            // after it piles up behind.
+            .filler = try address.connect(io, .{ .mode = .stream }),
+            .base_host = base_host,
+        };
+    }
+
+    pub fn deinit(self: *Blackhole) void {
+        var filler = self.filler;
+        filler.close(self.io);
+        self.server.deinit(self.io);
+        self.allocator.free(self.base_host);
+        self.* = undefined;
+    }
+};

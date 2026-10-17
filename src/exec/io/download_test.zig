@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const exec_root = @import("../root.zig");
 const stores = @import("stores");
@@ -11,6 +12,7 @@ const oci_mock = oci.oci_mock;
 const http_mock = @import("http_mock.zig");
 const git = @import("git");
 const download = @import("download.zig");
+const connect_timeout = @import("connect_timeout.zig");
 
 // Set to `true` to run the download tests that fetch from remote servers
 // (raw.githubusercontent.com / github.com). They are skipped by default so
@@ -583,6 +585,122 @@ test "download.file proceeds past an unreachable URL" {
     try std.testing.expectEqualSlices(u8, content.data, got);
     try std.testing.expect(server.range_count.load(.acquire) >= 1);
     try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
+}
+
+test "connect timeout passes a live connect through" {
+    const io = std.testing.io;
+
+    var addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try addr.listen(io, .{ .kernel_backlog = 8, .reuse_address = true });
+    defer server.deinit(io);
+
+    var connect_io = connect_timeout.wrap(io);
+    const sock = try server.socket.address.connect(connect_io.io(), .{ .mode = .stream });
+    var client_side = sock;
+    defer client_side.close(io);
+
+    const accepted = try server.accept(io);
+    var server_side = accepted;
+    defer server_side.close(io);
+}
+
+test "connect timeout abandons a connect that never completes" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+
+    var blackhole = try http_mock.Blackhole.init(std.testing.allocator, io, "127.0.0.1");
+    defer blackhole.deinit();
+
+    // Shorten the 5-second default so the blackhole connect is cheap.
+    const old_deadline = connect_timeout.connect_deadline;
+    connect_timeout.connect_deadline = .fromMilliseconds(100);
+    defer connect_timeout.connect_deadline = old_deadline;
+
+    var connect_io = connect_timeout.wrap(io);
+    const start = std.Io.Timestamp.now(io, .awake);
+    const got = blackhole.address.connect(connect_io.io(), .{ .mode = .stream });
+    const elapsed = start.untilNow(io, .awake);
+
+    try std.testing.expectError(error.Timeout, got);
+    try std.testing.expect(elapsed.nanoseconds >= 100 * std.time.ns_per_ms);
+    try std.testing.expect(elapsed.nanoseconds < 5 * std.time.ns_per_s);
+}
+
+test "download.file skips a mirror whose connect times out" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    // More than one chunk, so the bad mirror is assigned at least one range
+    // request in every URL order.
+    const content = try testContent(std.testing.allocator, 2 * (1 << 20) + 17);
+    defer std.testing.allocator.free(content.data);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", content.data);
+    defer server.deinit();
+    try server.start();
+
+    var blackhole = try http_mock.Blackhole.init(std.testing.allocator, std.testing.io, "127.0.0.1");
+    defer blackhole.deinit();
+
+    const good = try std.fmt.allocPrint(std.testing.allocator, "{s}/a", .{server.base_host});
+    defer std.testing.allocator.free(good);
+
+    const old_deadline = connect_timeout.connect_deadline;
+    connect_timeout.connect_deadline = .fromMilliseconds(100);
+    defer connect_timeout.connect_deadline = old_deadline;
+
+    // The blackhole answers neither a HEAD nor a range: its connects time
+    // out, the URL is dropped from the attempt, and the live mirror serves
+    // every chunk. No full-body GET fallback is needed.
+    var urls = [_][]const u8{ blackhole.base_host, good };
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualSlices(u8, content.data, got);
+
+    try std.testing.expect(server.head_count.load(.acquire) >= 1);
+    try std.testing.expect(server.range_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
+}
+
+test "download.file times out a sole mirror that never connects" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    var blackhole = try http_mock.Blackhole.init(std.testing.allocator, std.testing.io, "127.0.0.1");
+    defer blackhole.deinit();
+
+    const old_deadline = connect_timeout.connect_deadline;
+    connect_timeout.connect_deadline = .fromMilliseconds(100);
+    defer connect_timeout.connect_deadline = old_deadline;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    defer system.deinit();
+
+    const rw = system.fsstore.rw();
+    const wo = rw.wo();
+
+    // A zero hash can never match; the point is the connect, which must be
+    // abandoned with error.Timeout before any bytes are read.
+    var urls = [_][]const u8{blackhole.base_host};
+    const file_task = download.FileTask{
+        .urls = urls[0..],
+        .hash = @as(stores.CID, 0),
+        .algo = "blake3",
+    };
+
+    const op_list = try myccanon.SmallString.init("download.file");
+    const input = try exec_root.task_marshaller.makeAnyValue(download.FileTask, std.testing.io, wo, file_task);
+    const task = sys.Task{ .op_name = op_list, .input = input };
+
+    const result = try system.spawn(rw.ro(), task);
+    const start = std.Io.Timestamp.now(std.testing.io, .awake);
+    const got = result[1].await();
+    const elapsed = start.untilNow(std.testing.io, .awake);
+
+    try std.testing.expectError(error.Timeout, got);
+    try std.testing.expect(elapsed.nanoseconds >= 100 * std.time.ns_per_ms);
+    try std.testing.expect(elapsed.nanoseconds < 5 * std.time.ns_per_s);
 }
 
 // gzipPayload is `gzip -n -9` of gzipPayloadPlain, so the mock server can
