@@ -401,7 +401,7 @@ pub const System = struct {
         const root_job = try self.alloc.create(Job);
         // The scratch dir is set up lazily: Job.setupDir runs on the job's
         // background setup task (see Job.start), not here.
-        root_job.* = try Job.init(self, parent, .init(self.io, root_job, Job.setupDir), ro, task, fqid, limit);
+        root_job.* = try Job.init(self, parent, .init(root_job, Job.setupDir), ro, task, fqid, limit);
         errdefer root_job.deinit();
         if (parent == null) {
             try self.root_job_cache.put(fqid, root_job);

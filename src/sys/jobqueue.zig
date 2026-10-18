@@ -210,10 +210,13 @@ pub const JobQueue = struct {
     }
 
     /// cancel records a cancellation, unlinks a queued job so it is never
-    /// admitted, cancels a running job's task, and wakes every waiter.
-    pub fn cancel(self: *JobQueue, j: *Job) void {
+    /// admitted, cancels a running job's task, and wakes every waiter. It
+    /// returns whether the body was running: a running body still owns the
+    /// job's scratch-dir handle until runAsync finishes.
+    pub fn cancel(self: *JobQueue, j: *Job) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        const body_running = j.running;
         if (j.queued) {
             self.ready.remove(&j.queue_node);
             j.queued = false;
@@ -239,6 +242,7 @@ pub const JobQueue = struct {
             }
         }
         self.progress.broadcast(self.io);
+        return body_running;
     }
 
     /// drainLocked admits every queued job whose declared request fits right

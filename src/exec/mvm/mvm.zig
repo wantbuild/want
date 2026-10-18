@@ -664,7 +664,7 @@ fn testParent(system: *sys.System) !*sys.Job {
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(sys.Job);
-    parent.* = try sys.Job.init(system, null, .initReady(system.io, dir), rw.ro(), task, fqid, try sys.systemLimit());
+    parent.* = try sys.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try sys.systemLimit());
     return parent;
 }
 

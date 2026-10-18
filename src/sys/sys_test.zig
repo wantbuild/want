@@ -69,6 +69,20 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
         std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(50), .awake) catch return error.Canceled;
         return .{ .ok = .{ .value = task.input } };
     }
+    if (std.mem.eql(u8, op, "test.hold")) {
+        // Sleep until the job is cancelled; its reservation is held the whole
+        // time, so a sibling requesting the same ceiling stays queued.
+        std.Io.sleep(ctx.io, std.Io.Duration.fromSeconds(60), .awake) catch {};
+        return error.Canceled;
+    }
+    if (std.mem.eql(u8, op, "test.log")) {
+        // Write a log while the body runs, so a test can read it back after
+        // the job finishes and its scratch-dir handle is released.
+        const lw = ctx.openLog("stderr");
+        lw.file_writer.interface.writeAll("job log\n") catch {};
+        lw.file_writer.flush() catch {};
+        return .{ .ok = .{ .value = task.input } };
+    }
     return error.UnknownOp;
 }
 
@@ -93,7 +107,7 @@ fn testResourcesFor(userdata: *anyopaque, task: Task, limit: Resources) Resource
     // Copy the packed field out before slicing; a pointer into the packed
     // Task cannot coerce to a normal pointer in Zig 0.17.
     const op_name = task.op_name;
-    if (std.mem.eql(u8, op_name.str(), "test.heavy")) return limit;
+    if (std.mem.eql(u8, op_name.str(), "test.heavy") or std.mem.eql(u8, op_name.str(), "test.hold")) return limit;
     return .{};
 }
 
@@ -165,8 +179,138 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(job_mod.Job);
-    parent.* = try job_mod.Job.init(system, null, .initReady(system.io, dir), rw.ro(), task, fqid, try systemLimit());
+    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try systemLimit());
     return .{ parent, task };
+}
+
+/// lazyDouble is a Lazy(u32) setup proc: it doubles the counter it points at.
+fn lazyDouble(user: *anyopaque, _: std.Io) anyerror!u32 {
+    const n: *u32 = @ptrCast(@alignCast(user));
+    n.* *= 2;
+    return n.*;
+}
+
+/// lazyFail is a Lazy(u32) setup proc that always fails.
+fn lazyFail(_: *anyopaque, _: std.Io) anyerror!u32 {
+    return error.LazySetupFailed;
+}
+
+test "Lazy.hasRun reports whether setup ran" {
+    var n: u32 = 21;
+    var lazy = job_mod.Lazy(u32).init(&n, lazyDouble);
+    try std.testing.expect(!lazy.hasRun(std.testing.io));
+
+    try std.testing.expectEqual(@as(u32, 42), try lazy.unwrap(std.testing.io));
+    try std.testing.expect(lazy.hasRun(std.testing.io));
+    // The payload is cached: a second unwrap does not run setup again.
+    try std.testing.expectEqual(@as(u32, 42), try lazy.unwrap(std.testing.io));
+    try std.testing.expectEqual(@as(u32, 42), n);
+
+    // take releases the payload; setup runs again on the next unwrap.
+    try std.testing.expectEqual(@as(u32, 42), lazy.take(std.testing.io).?);
+    try std.testing.expect(!lazy.hasRun(std.testing.io));
+    try std.testing.expectEqual(@as(u32, 84), try lazy.unwrap(std.testing.io));
+    try std.testing.expectEqual(@as(u32, 84), n);
+
+    // A failed setup counts as run: the error is recorded, not retried.
+    var failed = job_mod.Lazy(u32).init(undefined, lazyFail);
+    try std.testing.expect(!failed.hasRun(std.testing.io));
+    try std.testing.expectError(error.LazySetupFailed, failed.unwrap(std.testing.io));
+    try std.testing.expect(failed.hasRun(std.testing.io));
+    try std.testing.expectError(error.LazySetupFailed, failed.unwrap(std.testing.io));
+
+    // initReady is the already-set-up case.
+    var ready = job_mod.Lazy(u32).initReady(7);
+    try std.testing.expect(ready.hasRun(std.testing.io));
+    try std.testing.expectEqual(@as(u32, 7), try ready.unwrap(std.testing.io));
+}
+
+test "a finished job releases its scratch-dir handle" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const io = system.io;
+    const rw = system.fsstore.rw();
+    const op_list = try myccanon.SmallString.init("test.log");
+    const input = try zmyc.makeAnyValue([]const u8, io, rw.wo(), @as([]const u8, ""));
+    const result = try system.spawn(rw.ro(), Task{ .op_name = op_list, .input = input });
+    const job = result[1];
+
+    switch (try job.await()) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+
+    // The body set the dir up and wrote a log; finishing released the handle
+    // before the outcome was published. (hasRun is the Lazy's query for
+    // "does it still hold a payload"; take clears it on the release.)
+    try std.testing.expect(!job.dir.hasRun(io));
+
+    // The log is still readable after the release: the reader opens the dir
+    // for the read and does not take a lasting handle.
+    const lr = job.openLogReader("stderr") orelse return error.NoLogReader;
+    var buf: [64]u8 = undefined;
+    const n = try lr.readPositional(io, &buf, 0);
+    try std.testing.expectEqualStrings("job log\n", buf[0..n]);
+
+    // The tree itself stays on disk.
+    const hex = result[0].toString();
+    var path_buf: [4 + 32 + 1]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "job/{s}", .{hex[0..]});
+    var dir = try system.state_dir.openDir(io, path, .{});
+    dir.close(io);
+}
+
+test "cancelling a queued job releases its scratch-dir handle" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    // A parent that stays alive while its children run: its budget is what
+    // the children's claims pull from.
+    const started = try startParentJob(&system, "test.sleep");
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+    try parent.start();
+
+    // The holder claims the parent's whole ceiling and keeps it until it is
+    // cancelled, so the victim stays queued instead of being admitted.
+    const limit = try systemLimit();
+    const hold = Task{ .op_name = try myccanon.SmallString.init("test.hold"), .input = started[1].input };
+    const holder_id = try parent.spawn(hold, limit);
+    const holder = try parent.getChild(holder_id);
+    try holder.start();
+    const victim_id = try parent.spawn(hold, limit);
+    const victim = try parent.getChild(victim_id);
+    try victim.start();
+
+    switch (victim.info().state) {
+        .queued => {},
+        .spawned, .running, .done => return error.JobNotQueued,
+    }
+
+    // Force the delayed setup so the handle exists when cancel runs. The
+    // job's Ctx is the public way to reach its scratch dir.
+    const io = system.io;
+    const victim_ctx = victim.ctx();
+    _ = try victim_ctx.dir();
+    try std.testing.expect(victim.dir.hasRun(io));
+
+    // A queued body never runs, so cancel releases the handle itself.
+    victim.cancel();
+    try std.testing.expect(!victim.dir.hasRun(io));
+    try std.testing.expectError(error.Canceled, victim.await());
+
+    parent.cancel();
+    try std.testing.expectError(error.Canceled, parent.await());
 }
 
 test "a successful job with a running child fails ChildrenStillRunning" {

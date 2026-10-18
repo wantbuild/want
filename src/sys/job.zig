@@ -175,7 +175,8 @@ pub const Job = struct {
 
     /// setupDir is the delayed setup for Job.dir (see Lazy): it creates the
     /// job's scratch directory under the state dir, opens it, and links it to
-    /// its parent. It runs on the background task started by setup.
+    /// its parent. It runs on the background task started by setup, and again
+    /// on the first unwrap after closeDir released a done job's handle.
     pub fn setupDir(user: *anyopaque, io: std.Io) anyerror!std.Io.Dir {
         const self: *Job = @ptrCast(@alignCast(user));
         const hex_name = self.fqid.toString();
@@ -186,14 +187,48 @@ pub const Job = struct {
         errdefer dir.close(io);
 
         if (self.parent) |p| {
-            const parent_dir = try p.dir.unwrap(io);
-            var parent_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const parent_path_len = try std.Io.Dir.realPath(parent_dir, io, &parent_path_buf);
+            // Link to the parent by path, not through the parent's own handle:
+            // the parent may already be done (its handle closed), and a
+            // child's setup must not force it open again.
+            const parent_hex = p.fqid.toString();
+            var base_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const base_len = try std.Io.Dir.realPath(self.system.state_dir, io, &base_buf);
+            var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const target = try std.fmt.bufPrint(&target_buf, "{s}/job/{s}", .{ base_buf[0..base_len], parent_hex[0..] });
             var link_buf: [4 + 32 + 7 + 1]u8 = undefined;
             const link = try std.fmt.bufPrint(&link_buf, "job/{s}/parent", .{hex_name[0..]});
-            try self.system.state_dir.symLink(io, parent_path_buf[0..parent_path_len], link, .{ .is_directory = true });
+            // Re-setup after a close finds the link already in place.
+            self.system.state_dir.symLink(io, target, link, .{ .is_directory = true }) catch |err| switch (err) {
+                error.PathAlreadyExists => {},
+                else => return err,
+            };
         }
         return dir;
+    }
+
+    /// openDir opens a fresh handle on the job's scratch directory. It is for
+    /// callers outside the job body (log readers and writers of a finished
+    /// job), so they never hold a descriptor on a job that is done.
+    fn openDir(self: *Job) !std.Io.Dir {
+        const hex_name = self.fqid.toString();
+        var job_path_buf: [4 + 32 + 1]u8 = undefined;
+        const job_path = try std.fmt.bufPrint(&job_path_buf, "job/{s}", .{hex_name[0..]});
+        return self.system.state_dir.openDir(self.system.io, job_path, .{ .iterate = true });
+    }
+
+    /// closeDir releases the handle on the job's scratch directory once the
+    /// job is done: nothing in the body uses it after, and post-done readers
+    /// reopen it from the state dir (openDir). The directory stays on disk.
+    /// A ready (initReady) payload is left alone: setup cannot reproduce it.
+    fn closeDir(self: *Job) void {
+        if (!self.dir.closable) return;
+        const io = self.system.io;
+        // The background setup task owns the handle until it completes.
+        self.joinSetup();
+        // hasRun is false when setup never produced a payload or a payload
+        // was already taken; either way there is no handle to release.
+        if (!self.dir.hasRun(io)) return;
+        if (self.dir.take(io)) |dir| dir.close(io);
     }
 
     pub fn init(system: *System, parent: ?*Job, dir: Lazy(std.Io.Dir), ro: stores.RO, task: Task, fqid: FQJobID, limit: Resources) !Job {
@@ -259,7 +294,7 @@ pub const Job = struct {
         const spawned_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
         return .{
             .fqid = fqid,
-            .dir = .initReady(system.io, dir),
+            .dir = .initReady(dir),
             .input_store = undefined,
             .parent = null,
             .limit = limit,
@@ -317,9 +352,10 @@ pub const Job = struct {
         }
         self.children.deinit(self.system.alloc);
         // The background setup task writes the task file and may be setting
-        // the dir up; wait for it before the dir goes away.
+        // the dir up; wait for it before the dir goes away. take releases the
+        // handle whether it is still open or was already closed on done.
         self.joinSetup();
-        if (self.dir.payload) |dir| dir.close(self.system.io);
+        if (self.dir.take(self.system.io)) |dir| dir.close(self.system.io);
     }
 
     /// joinTask waits for this job's runtime task to exit, if it was admitted.
@@ -344,9 +380,12 @@ pub const Job = struct {
     /// resource request fits, it runs as a runtime task (see jobqueue.zig). A
     /// second start of a queued or running job is rejected.
     pub fn start(self: *Job) !void {
-        try self.system.jobs.start(self);
-        // Set the scratch dir up in the background while the job runs.
+        // Kick the scratch-dir setup off before admission: the admitted body
+        // can finish and release the dir handle (closeDir) before start
+        // returns, and a setup that ran only after that would leave the
+        // handle open until deinit.
         self.setup();
+        try self.system.jobs.start(self);
     }
 
     /// await waits for the job's result. While it waits, the queue runs other
@@ -377,7 +416,10 @@ pub const Job = struct {
         self.killContainer();
         // Record the outcome and unlink the job from the queue. A running
         // body keeps running, but its result is discarded by finish.
-        self.system.jobs.cancel(self);
+        const body_running = self.system.jobs.cancel(self);
+        // A body that never ran will not finish through runAsync, so release
+        // the scratch-dir handle here; a running body keeps it until then.
+        if (!body_running) self.closeDir();
     }
 
     /// cancelChildren cancels every child, recursively. The children list may
@@ -576,6 +618,11 @@ pub const Job = struct {
         // when an executor forgot to unhook. The body's own defer normally
         // clears it before this point.
         self.hookTaskState(null);
+        // The body is over: release the scratch-dir handle before the outcome
+        // is published, so a waiter that sees done cannot race the release.
+        // Readers of a finished job's logs reopen the dir on demand
+        // (openLogReader, logNames).
+        self.closeDir();
         return self.system.jobs.finish(self, result);
     }
 
@@ -770,9 +817,16 @@ pub const Job = struct {
             return lw;
         }
 
-        const dir = self.dir.unwrap(io) catch |err| {
+        // Prefer a local handle: the job may be done (its handle released by
+        // closeDir), and a local handle cannot race the release. Only a job
+        // whose dir has not been created yet (setup still in flight) falls
+        // back to the job's own handle.
+        const local = self.openDir() catch null;
+        defer if (local) |dir| dir.close(io);
+
+        const dir = local orelse (self.dir.unwrap(io) catch |err| {
             std.debug.panic("failed to set up job dir: {s}", .{@errorName(err)});
-        };
+        });
 
         if (!self.log_dir_created) {
             dir.createDirPath(io, "log") catch {};
@@ -809,15 +863,22 @@ pub const Job = struct {
             names.deinit(alloc);
         }
 
-        const dir = try self.dir.unwrap(self.system.io);
-        var log_dir = dir.openDir(self.system.io, "log", .{ .iterate = true }) catch |err| {
+        const io = self.system.io;
+        // Open the dir for this call only: a finished job's handle is closed,
+        // and readers must not force it back open.
+        const dir = self.openDir() catch |err| switch (err) {
+            error.FileNotFound => return names.toOwnedSlice(alloc),
+            else => return err,
+        };
+        defer dir.close(io);
+        var log_dir = dir.openDir(io, "log", .{ .iterate = true }) catch |err| {
             if (err == error.FileNotFound) return names.toOwnedSlice(alloc);
             return err;
         };
-        defer log_dir.close(self.system.io);
+        defer log_dir.close(io);
 
         var it = log_dir.iterate();
-        while (try it.next(self.system.io)) |entry| {
+        while (try it.next(io)) |entry| {
             if (entry.kind == .directory or entry.kind == .sym_link) continue;
             const name = try alloc.dupe(u8, entry.name);
             errdefer alloc.free(name);
@@ -864,7 +925,16 @@ pub const Job = struct {
         const log_path = std.fmt.allocPrint(alloc, "log/{s}", .{name_dupe}) catch @panic("OOM");
         defer alloc.free(log_path);
 
-        const dir = self.dir.unwrap(io) catch return null;
+        // A finished job released its dir handle: open the dir from the state
+        // dir for this read only, so a reader never holds a descriptor on a
+        // done job.
+        const dir = self.openDir() catch {
+            // No scratch dir (or no log under this name): give back the dupe
+            // before reporting the miss (return null is not an error path).
+            alloc.free(name_dupe);
+            return null;
+        };
+        defer dir.close(io);
         const file = dir.openFile(io, log_path, .{ .mode = .read_only }) catch {
             // No log stream under this name: give back the dupe before
             // reporting the miss (return null is not an error path).
@@ -1066,43 +1136,43 @@ pub const LogReader = struct {
 /// a background task while it runs, and a caller that needs the payload blocks
 /// in unwrap until setup finishes. A failed setup is recorded and reported to
 /// every later unwrap rather than retried.
+///
+/// Every locking entry point takes the io to wait with; it must be the io the
+/// lazy's callers and setup run under (the owning System's io). A lock whose
+/// waits park in one io's futex domain and whose wakes signal another's loses
+/// the wake.
 pub fn Lazy(comptime T: type) type {
     return struct {
         userdata: *anyopaque,
         setup: *const SetupFn,
-        /// lock_io guards `mu` and must be the owning System's io: the
-        /// payload's setup usually runs on a system task, while external
-        /// callers (tests, the CLI) may hold a different io handle. A lock
-        /// whose waits park in one io's futex domain and whose wakes signal
-        /// another's loses the wake, so the lock must not follow the caller's
-        /// io. The io argument to unwrap is only used for the setup's own
-        /// operations.
-        lock_io: std.Io,
         payload: ?T = null,
         /// err records a failed setup: the payload will never materialize, so
         /// unwrap reports the error instead of running setup again.
         err: ?anyerror = null,
+        /// closable records whether a taken payload can be produced again by
+        /// setup. A ready payload (initReady) has no setup to re-run, so it
+        /// must not be closed while its owner may still need it.
+        closable: bool = true,
         mu: std.Io.RwLock = .init,
 
         pub const SetupFn = fn (user: *anyopaque, io: std.Io) anyerror!T;
 
         /// init builds a Lazy whose payload is produced by `setup(userdata)`
-        /// on the first unwrap. lock_io guards its payload (see lock_io).
-        pub fn init(lock_io: std.Io, userdata: *anyopaque, setup: *const SetupFn) @This() {
+        /// on the first unwrap.
+        pub fn init(userdata: *anyopaque, setup: *const SetupFn) @This() {
             return .{
-                .lock_io = lock_io,
                 .userdata = userdata,
                 .setup = setup,
             };
         }
 
         /// initReady builds a Lazy whose payload already exists.
-        pub fn initReady(lock_io: std.Io, x: T) @This() {
+        pub fn initReady(x: T) @This() {
             return .{
-                .lock_io = lock_io,
                 .userdata = undefined,
                 .setup = nullSetup,
                 .payload = x,
+                .closable = false,
             };
         }
 
@@ -1112,16 +1182,18 @@ pub fn Lazy(comptime T: type) type {
 
         /// unwrap returns the payload, running setup if it has not run yet.
         /// Blocking here is the point: setup runs on a background task, so the
-        /// payload is usually ready before the caller needs it.
+        /// payload is usually ready before the caller needs it. `io` guards
+        /// the payload lock and is the io setup's own operations run on: it
+        /// must be the owning System's io (see the type docs).
         pub fn unwrap(self: *@This(), io: std.Io) !T {
             {
-                try self.mu.lockShared(self.lock_io);
-                defer self.mu.unlockShared(self.lock_io);
+                try self.mu.lockShared(io);
+                defer self.mu.unlockShared(io);
                 if (self.payload) |payload| return payload;
                 if (self.err) |err| return err;
             }
-            try self.mu.lock(self.lock_io);
-            defer self.mu.unlock(self.lock_io);
+            try self.mu.lock(io);
+            defer self.mu.unlock(io);
             if (self.payload) |payload| return payload;
             if (self.err) |err| return err;
             self.payload = self.setup(self.userdata, io) catch |err| {
@@ -1129,6 +1201,30 @@ pub fn Lazy(comptime T: type) type {
                 return err;
             };
             return self.payload.?;
+        }
+
+        /// hasRun reports whether setup has run to a result the lazy still
+        /// holds: true while a payload (initReady, or a completed unwrap) or
+        /// a recorded setup error is present. It is false before setup runs
+        /// and again after take released the payload, so a cleanup path can
+        /// tell whether there is a resource to release. Like unwrap, `io`
+        /// must be the lazy's owning io (see the type docs).
+        pub fn hasRun(self: *@This(), io: std.Io) bool {
+            self.mu.lockSharedUncancelable(io);
+            defer self.mu.unlockShared(io);
+            return self.payload != null or self.err != null;
+        }
+
+        /// take removes and returns the payload so the caller can release it,
+        /// leaving the Lazy to run setup again on the next unwrap. It returns
+        /// null when nothing is set up (or setup failed). Like unwrap, `io`
+        /// must be the lazy's owning io (see the type docs).
+        pub fn take(self: *@This(), io: std.Io) ?T {
+            self.mu.lockUncancelable(io);
+            defer self.mu.unlock(io);
+            const payload = self.payload;
+            self.payload = null;
+            return payload;
         }
     };
 }

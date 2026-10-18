@@ -1182,7 +1182,10 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
 
     const result = try system.spawn(rw.ro(), task);
     const job = result[1];
-    const job_dir = try job.dir.unwrap(io);
+    // Reach the scratch dir through the job's public Ctx, not Job internals;
+    // dir() blocks until the delayed setup completes.
+    const jc = job.ctx();
+    const job_dir = try jc.dir();
 
     // The container's write must land in the job's host-backed scratch dir
     // (drive-0), proving the drive is a disk bind rather than tmpfs.
@@ -1200,12 +1203,20 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     try std.testing.expect(observed);
 
     // End the container deterministically; the executor's cleanup then removes
-    // both numbered drive dirs.
+    // both numbered drive dirs. The job releases its own dir handle when it
+    // finishes, so the wait reopens the job's dir from the state dir each
+    // round instead of holding the job's handle.
     job.cancel();
+
+    const hex = job.fqid.toString();
+    var path_buf: [4 + 32 + 1]u8 = undefined;
+    const job_path = try std.fmt.bufPrint(&path_buf, "job/{s}", .{hex[0..]});
 
     var cleaned = false;
     for (0..500) |_| {
-        if (dirGone(io, job_dir, "drive-0") and dirGone(io, job_dir, "drive-1")) {
+        const dir = try system.state_dir.openDir(io, job_path, .{});
+        defer dir.close(io);
+        if (dirGone(io, dir, "drive-0") and dirGone(io, dir, "drive-1")) {
             cleaned = true;
             break;
         }
@@ -1214,19 +1225,29 @@ test "linux.cspawn drive mounts are host-backed and cleaned up" {
     if (!cleaned) {
         // Name what survived: a drive dir that stays behind is either still
         // mounted (the container was not fully killed) or held by a file the
-        // host cannot remove (a mapped subordinate id wrote it).
-        std.debug.print("drive cleanup timed out: drive-0 gone={} drive-1 gone={}\n", .{
-            dirGone(io, job_dir, "drive-0"),
-            dirGone(io, job_dir, "drive-1"),
-        });
-        var it = job_dir.iterate();
-        while (it.next(io) catch null) |entry| {
-            std.debug.print("  left behind: {s} ({s})\n", .{ entry.name, @tagName(entry.kind) });
+        // host cannot remove (a mapped subordinate id wrote it). Open the job
+        // dir fresh: the job released its own handle when it finished.
+        const left = system.state_dir.openDir(io, job_path, .{}) catch null;
+        if (left) |dir| {
+            defer dir.close(io);
+            std.debug.print("drive cleanup timed out: drive-0 gone={} drive-1 gone={}\n", .{
+                dirGone(io, dir, "drive-0"),
+                dirGone(io, dir, "drive-1"),
+            });
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                std.debug.print("  left behind: {s} ({s})\n", .{ entry.name, @tagName(entry.kind) });
+            }
         }
     }
     try std.testing.expect(cleaned);
-    try std.testing.expectError(error.FileNotFound, job_dir.openDir(io, "drive-0", .{}));
-    try std.testing.expectError(error.FileNotFound, job_dir.openDir(io, "drive-1", .{}));
+
+    // The final check opens the job dir again: the job's own handle was
+    // released when it finished.
+    const check_dir = try system.state_dir.openDir(io, job_path, .{});
+    defer check_dir.close(io);
+    try std.testing.expectError(error.FileNotFound, check_dir.openDir(io, "drive-0", .{}));
+    try std.testing.expectError(error.FileNotFound, check_dir.openDir(io, "drive-1", .{}));
 }
 
 test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
@@ -1286,8 +1307,11 @@ test "linux.cspawn removes subuid-owned scratch through the cleanup shim" {
     try std.testing.expectEqual(@as(u8, 0), cspawn_result.exit_code);
 
     // The executor's cleanup ran before the job completed and must have removed
-    // the whole drive, subuid-owned directory included.
-    try std.testing.expect(dirGone(io, try job.dir.unwrap(io), "drive-0"));
+    // the whole drive, subuid-owned directory included. The job released its
+    // own handle when it finished, so dir() reopens the tree for the check.
+    const jc = job.ctx();
+    const job_dir = try jc.dir();
+    try std.testing.expect(dirGone(io, job_dir, "drive-0"));
 }
 
 /// runPayload spawns the embedded test payload through linux.cspawn with
@@ -1443,7 +1467,10 @@ test "linux.cspawn overlay serves a snapshot lower with a tmpfs upper" {
     const cspawn_result = try exec_root.task_marshaller.unwrapAnyValue(linux.CSpawnResult, io, alloc, rw.ro(), got);
     if (cspawn_result.exit_code != 0) {
         var log_buf: [2048]u8 = undefined;
-        const job_dir = try result[1].dir.unwrap(io);
+        // The job released its own handle when it finished; dir() reopens the
+        // tree for the diagnostic read.
+        const jc = result[1].ctx();
+        const job_dir = try jc.dir();
         if (job_dir.readFile(io, "log/stderr", &log_buf)) |data| {
             std.debug.print("overlay container stderr:\n{s}\n", .{data});
         } else |_| {}
