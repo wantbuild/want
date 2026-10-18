@@ -616,7 +616,7 @@ test "mvm.eval runs a type-erased lazy and boxes the result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -664,7 +664,7 @@ fn testParent(system: *sys.System) !*sys.Job {
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(sys.Job);
-    parent.* = try sys.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try sys.systemLimit());
+    parent.* = try sys.Job.init(system, null, .initReady(system.io, dir), rw.ro(), task, fqid, try sys.systemLimit());
     return parent;
 }
 
@@ -672,7 +672,7 @@ test "JobCtx port: spawn, awaitAny, inspect, limits" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -756,7 +756,7 @@ test "serveIO writes stdout strings and is inert on Unit ports" {
     var out_file = try tmp.dir.createFile(std.testing.io, "out.txt", .{ .truncate = true });
     defer out_file.close(std.testing.io);
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

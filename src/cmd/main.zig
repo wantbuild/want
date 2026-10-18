@@ -4,6 +4,7 @@ const exec = @import("exec");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const zigcelium = @import("zigcelium");
+const zio = @import("zio");
 
 const spore_cmd = @import("spore.zig");
 const fmt_cmd = @import("fmt.zig");
@@ -30,8 +31,15 @@ var log_level: std.log.Level = .err;
 /// parameter of its own: main sets them (before anything logs) so every
 /// std.log line can be stamped with the seconds elapsed since startup. They
 /// are written once before any threads spawn and read-only afterwards.
-var program_io: std.Io = undefined;
-var program_start: std.Io.Timestamp = undefined;
+/// program_io starts at the debug io so that a log emitted before the runtime
+/// exists (or by the runtime while it initializes) can still take a
+/// timestamp; main replaces it with the runtime io as soon as it is up.
+var program_io: std.Io = null_io;
+var program_start: std.Io.Timestamp = .zero;
+
+/// null_io is a stand-in used until main installs the runtime io. It is only
+/// ever asked for timestamps, which must work during early startup.
+const null_io: std.Io = std.Options.debug_io;
 
 pub const std_options: std.Options = .{
     .logFn = timedLogFn,
@@ -40,6 +48,10 @@ pub const std_options: std.Options = .{
     // applies the runtime filter.
     .log_level = .debug,
 };
+
+/// zio_options is zio's compile-time configuration, read from the root module.
+/// Work-stealing keeps every executor busy on an uneven job graph.
+pub const zio_options: zio.Options = .{ .scheduling = .work_stealing };
 
 /// LogLevelSetting is parseLogLevel's result: the level to use, and the
 /// unrecognized WANT_LOG_LEVEL value (if any) so main can report it.
@@ -136,34 +148,37 @@ pub fn main(init: std.process.Init) !void {
     const log_setting = parseLogLevel(init.environ_map.get("WANT_LOG_LEVEL"));
     log_level = log_setting.level;
 
-    // Io.Evented (io_uring) has no networking yet (netLookup/netConnectIp/
-    // net_send/net_write are stubs returning error.NetworkDown / panicking in
-    // lib/std/Io/Uring.zig), so we run on Io.Threaded until Evented gains real
-    // DNS + TCP/UDP support. When it does, switch back by uncommenting the
-    // evented.init(...) block below and deleting the threaded block.
-    //var evented: std.Io.Evented = undefined;
-    //try evented.init(init.gpa, .{
-    //    .backing_allocator_needs_mutex = true,
-    //    .log2_ring_entries = 8,
-    //});
-    //defer evented.deinit();
-    //const io = evented.io();
-
-    var threaded: std.Io.Threaded = undefined;
-    // A generous async_limit keeps outbound connects from falling into
-    // Threaded's eager/inline fallback (threaded.zig groupAsync) when the
-    // worker pool saturates. With the default (CPU-count - 1) and a hostname
-    // that resolves to many addresses (e.g. 8 A + 8 AAAA), the concurrent
-    // happy-eyeballs connects in HostName.connectMany can exhaust the pool and
-    // run one address inline, blocking the loop on a dead address family.
-    threaded = std.Io.Threaded.init(init.gpa, .{ .async_limit = .limited(64) });
-    defer threaded.deinit();
-    const io = threaded.io();
+    // zio is the process-wide io: an async runtime (io_uring on Linux) whose
+    // std.Io implementation includes the networking the old Threaded backend
+    // provided. The CLI body runs as one runtime task, so any future created
+    // with the runtime's regular io can be awaited; only the signal handler
+    // stays on the plain main thread.
+    //
+    // enable_main_executor is off deliberately: with the main thread acting as
+    // executor 0, a blocking-mode file op issued from main deadlocks while any
+    // long-lived blocking task runs on zio's thread pool (repro: Runtime with
+    // enable_main_executor = true, `blockingIo().async(idleLoop)`, then
+    // `blockingIo().symLink(...)` from main never returns). Keeping main a
+    // plain thread also keeps the signal handler off the runtime's threads.
+    var rt = try zio.Runtime.init(init.gpa, sys.runtime_options);
+    defer rt.deinit();
 
     // Stamp the clock before anything logs, so log lines carry the seconds
-    // since program start (see timedLogFn).
-    program_io = io;
-    program_start = std.Io.Timestamp.now(io, .awake);
+    // since program start (see timedLogFn). This runs on the plain main
+    // thread, before any task exists, so early logs (including zio's own) are
+    // safe.
+    program_io = rt.io();
+    program_start = std.Io.Timestamp.now(program_io, .awake);
+
+    var handle = try rt.spawn(runCommand, .{ rt, init, alloc, log_setting });
+    try handle.join();
+}
+
+/// runCommand is the CLI body, running as one runtime task so every io handle
+/// it creates (reporter loops, pipeline workers, job tasks) can await within
+/// the runtime. It owns nothing the main thread needs after the join.
+fn runCommand(rt: *zio.Runtime, init: std.process.Init, alloc: std.mem.Allocator, log_setting: LogLevelSetting) !void {
+    const io = rt.io();
 
     // Report an unrecognized WANT_LOG_LEVEL directly (not through std.log, so
     // it is visible even though the fallback level is errors only).
@@ -233,7 +248,7 @@ pub fn main(init: std.process.Init) !void {
     var state_dir = try std.Io.Dir.openDirAbsolute(io, state_path, .{ .iterate = true });
     defer state_dir.close(io);
 
-    var system = try sys.System.init(alloc, io, state_dir, try exec.Executor.create(io, alloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.init(alloc, io, rt, state_dir, try exec.Executor.create(io, alloc), .{ .limits = try sys.systemLimit() });
     defer system.deinit();
 
     // Ctrl-C: kill the active container (if any) and unwind; without a
@@ -455,7 +470,7 @@ test "assembleCtx interns the well-known run-context ports" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(std.testing.io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -567,7 +582,7 @@ test "secrets.load reads a raw secret and rejects duplicate names" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const token_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, "token.txt", &path_buf)];
 
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const specs = [_]secrets_cmd.Spec{.{ .name = "TOKEN", .path = token_path, .map = false }};
@@ -595,7 +610,7 @@ test "secrets.load compiles a spore map" {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const map_path = path_buf[0..try std.Io.Dir.realPathFile(tmp.dir, io, "cloudflare.sp", &path_buf)];
 
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const specs = [_]secrets_cmd.Spec{.{ .name = "cloudflare", .path = map_path, .map = true }};
@@ -627,7 +642,7 @@ test "secrets.load resolves @ paths in the config secret directory" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const specs = [_]secrets_cmd.Spec{

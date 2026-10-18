@@ -29,6 +29,10 @@
         .lmdb = .{
             .path = "vendor/lmdb",
         },
+        .zio = .{
+            .url = "git+https://github.com/lalinsky/zio#714f644d1f0c5820c84b58e7b6f811ec907f32c3",
+            .hash = "zio-0.19.0-xHbVVGyfLADixywCvig4DnuueTSGVzZMUbeI5DMdNvhw",
+        },
     },
     .paths = .{
         "build.zig",

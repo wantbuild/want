@@ -75,7 +75,7 @@ test "upload.git_set_ref pushes an ff-only commit over ssh" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     // The fake ssh keeps its bare "remote" in the io executor's state dir,

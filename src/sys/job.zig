@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const zio = @import("zio");
 const System = @import("sys.zig").System;
 const FQJobID = @import("sys.zig").FQJobID;
 const Capability = @import("sys.zig").Capability;
@@ -88,7 +89,22 @@ pub const Job = struct {
     /// budget is one semaphore per resource, capacity = limit, tracking how
     /// much this job's subtree currently holds.
     budget: ResourceSet,
-    taskfile_written: std.Io.Future(void) = .{ .any_future = null, .result = {} },
+    /// handle is the runtime task running this job's body, set by the queue
+    /// when the job is admitted. The queue joins it at shutdown; Job.deinit
+    /// joins it before freeing the job (joining a finished task is a no-op).
+    handle: ?zio.JoinHandle(void) = null,
+    /// admission is the resource reservation the queue acquired before
+    /// admitting this job. It is released when the job finishes, which is also
+    /// when queued jobs waiting on the same limits get another chance to be
+    /// admitted.
+    admission: ?Reservation = null,
+    /// setup_handle is the background task writing the job's task file, so
+    /// setup overlaps with the job's execution. Reaped by runJobTask (or by
+    /// deinit if the job never ran).
+    setup_handle: ?zio.JoinHandle(void) = null,
+    /// run_node links this job into the queue's `running` list while it is
+    /// admitted and not finished. Guarded by System.jobs.mutex.
+    run_node: std.DoublyLinkedList.Node = .{},
     children: std.ArrayList(*Job) = .empty,
     /// children_lock guards the in-memory `children` list. A Job may be
     /// spawned into from several threads at once (e.g. a spore Session that
@@ -138,9 +154,10 @@ pub const Job = struct {
     kill_pgid: std.atomic.Value(i32) = .init(0),
 
     fn setup(self: *Job) void {
-        if (self.taskfile_written.any_future != null) return;
-        const io = self.system.io;
-        self.taskfile_written = io.async(writeTaskFile, .{ io, &self.dir, self.task });
+        if (self.setup_handle != null) return;
+        self.setup_handle = self.system.runtime.spawn(writeTaskFile, .{
+            self.system.io, &self.dir, self.task,
+        }) catch null;
     }
 
     /// writeTaskFile writes the job's task record into its scratch dir. It
@@ -242,7 +259,7 @@ pub const Job = struct {
         const spawned_at = std.Io.Timestamp.fromNanoseconds(@as(i96, @intCast(fqid.created_at)) * std.time.ns_per_ms);
         return .{
             .fqid = fqid,
-            .dir = .initReady(dir),
+            .dir = .initReady(system.io, dir),
             .input_store = undefined,
             .parent = null,
             .limit = limit,
@@ -264,6 +281,12 @@ pub const Job = struct {
     // do not call this method, the System will call it on the root.
     pub fn deinit(self: *Job) void {
         self.cancel();
+        // Wait for this job's body to exit before touching anything it can
+        // observe. A task records its outcome (and so becomes awaitable) at the
+        // end of runAsync, but keeps running for a few instructions after
+        // that; freeing children while it is still inside finishSubtree would
+        // be a use-after-free.
+        self.joinTask();
         // The state is the task's to free; clearing only drops the pointer.
         self.hookTaskState(null);
         if (self.log_writers) |*log_writers| {
@@ -295,13 +318,31 @@ pub const Job = struct {
         self.children.deinit(self.system.alloc);
         // The background setup task writes the task file and may be setting
         // the dir up; wait for it before the dir goes away.
-        self.taskfile_written.await(self.system.io);
+        self.joinSetup();
         if (self.dir.payload) |dir| dir.close(self.system.io);
     }
 
-    /// start admits the job to the system's JobQueue: it runs as soon as a
-    /// worker picks it up, and the queue's pool bounds how many jobs run at
-    /// once. A second start of a queued or running job is rejected.
+    /// joinTask waits for this job's runtime task to exit, if it was admitted.
+    /// Joining an already-finished task is instant; the queue also joins at
+    /// shutdown, so this is only the last-owner cleanup.
+    pub fn joinTask(self: *Job) void {
+        if (self.handle) |*h| {
+            h.join();
+            self.handle = null;
+        }
+    }
+
+    /// joinSetup waits for the background task-file setup, if one was started.
+    pub fn joinSetup(self: *Job) void {
+        if (self.setup_handle) |*h| {
+            h.join();
+            self.setup_handle = null;
+        }
+    }
+
+    /// start admits the job to the system's JobQueue: once its declared
+    /// resource request fits, it runs as a runtime task (see jobqueue.zig). A
+    /// second start of a queued or running job is rejected.
     pub fn start(self: *Job) !void {
         try self.system.jobs.start(self);
         // Set the scratch dir up in the background while the job runs.
@@ -649,6 +690,29 @@ pub const Job = struct {
         if (resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
         try self.acquireUp(resources);
         return .{ .job = self, .resources = resources };
+    }
+
+    /// tryAcquire is acquire without blocking: it reserves `resources` across
+    /// the parent chain, or returns null and reserves nothing when any level
+    /// lacks capacity. The queue uses it to hold a job back until its declared
+    /// request would not exhaust a limit.
+    pub fn tryAcquire(self: *Job, resources: Resources) ClaimError!?Reservation {
+        if (resources.memory > self.limit.memory) return error.ResourceLimitExceeded;
+        if (resources.cpu > self.limit.cpu) return error.ResourceLimitExceeded;
+        if (!self.tryAcquireUp(resources)) return null;
+        return .{ .job = self, .resources = resources };
+    }
+
+    fn tryAcquireUp(self: *Job, resources: Resources) bool {
+        if (self.parent) |parent| {
+            if (!parent.tryAcquireUp(resources)) return false;
+            if (!self.budget.tryAcquire(resources)) {
+                parent.releaseUp(resources);
+                return false;
+            }
+            return true;
+        }
+        return self.budget.tryAcquire(resources);
     }
 
     fn acquireUp(self: *Job, resources: Resources) std.Io.Cancelable!void {
@@ -1006,6 +1070,14 @@ pub fn Lazy(comptime T: type) type {
     return struct {
         userdata: *anyopaque,
         setup: *const SetupFn,
+        /// lock_io guards `mu` and must be the owning System's io: the
+        /// payload's setup usually runs on a system task, while external
+        /// callers (tests, the CLI) may hold a different io handle. A lock
+        /// whose waits park in one io's futex domain and whose wakes signal
+        /// another's loses the wake, so the lock must not follow the caller's
+        /// io. The io argument to unwrap is only used for the setup's own
+        /// operations.
+        lock_io: std.Io,
         payload: ?T = null,
         /// err records a failed setup: the payload will never materialize, so
         /// unwrap reports the error instead of running setup again.
@@ -1015,17 +1087,19 @@ pub fn Lazy(comptime T: type) type {
         pub const SetupFn = fn (user: *anyopaque, io: std.Io) anyerror!T;
 
         /// init builds a Lazy whose payload is produced by `setup(userdata)`
-        /// on the first unwrap.
-        pub fn init(userdata: *anyopaque, setup: *const SetupFn) @This() {
+        /// on the first unwrap. lock_io guards its payload (see lock_io).
+        pub fn init(lock_io: std.Io, userdata: *anyopaque, setup: *const SetupFn) @This() {
             return .{
+                .lock_io = lock_io,
                 .userdata = userdata,
                 .setup = setup,
             };
         }
 
         /// initReady builds a Lazy whose payload already exists.
-        pub fn initReady(x: T) @This() {
+        pub fn initReady(lock_io: std.Io, x: T) @This() {
             return .{
+                .lock_io = lock_io,
                 .userdata = undefined,
                 .setup = nullSetup,
                 .payload = x,
@@ -1041,13 +1115,13 @@ pub fn Lazy(comptime T: type) type {
         /// payload is usually ready before the caller needs it.
         pub fn unwrap(self: *@This(), io: std.Io) !T {
             {
-                try self.mu.lockShared(io);
-                defer self.mu.unlockShared(io);
+                try self.mu.lockShared(self.lock_io);
+                defer self.mu.unlockShared(self.lock_io);
                 if (self.payload) |payload| return payload;
                 if (self.err) |err| return err;
             }
-            try self.mu.lock(io);
-            defer self.mu.unlock(io);
+            try self.mu.lock(self.lock_io);
+            defer self.mu.unlock(self.lock_io);
             if (self.payload) |payload| return payload;
             if (self.err) |err| return err;
             self.payload = self.setup(self.userdata, io) catch |err| {

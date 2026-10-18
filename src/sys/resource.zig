@@ -90,6 +90,19 @@ pub const Semaphore = struct {
         self.used += want;
     }
 
+    /// tryAcquire reserves `amount` if it fits, without blocking. It reports
+    /// whether the reservation succeeded; a false return leaves `used`
+    /// unchanged. The queue uses it to admit a job only when its declared
+    /// request would not exhaust the limit.
+    pub fn tryAcquire(self: *Semaphore, amount: u64) bool {
+        const want = self.clamp(amount);
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.used + want > self.capacity) return false;
+        self.used += want;
+        return true;
+    }
+
     /// release returns `amount` to the pool and wakes waiters. It locks
     /// uncancelably so a reservation is never leaked while the releasing Job is
     /// itself being cancelled.
@@ -131,6 +144,18 @@ pub const ResourceSet = struct {
         try self.memory.acquire(amount.memory);
         errdefer self.memory.release(amount.memory);
         try self.cpu.acquire(amount.cpu);
+    }
+
+    /// tryAcquire reserves `amount` from every pool without blocking. It
+    /// reports whether the whole amount was reserved; a false return leaves
+    /// every pool unchanged.
+    pub fn tryAcquire(self: *ResourceSet, amount: Resources) bool {
+        if (!self.memory.tryAcquire(amount.memory)) return false;
+        if (!self.cpu.tryAcquire(amount.cpu)) {
+            self.memory.release(amount.memory);
+            return false;
+        }
+        return true;
     }
 
     pub fn release(self: *ResourceSet, amount: Resources) void {

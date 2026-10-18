@@ -183,7 +183,7 @@ test "pipeline init/deinit workflow" {
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "root.txt", .data = "ok" });
 
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const wt = try WorkTree.createOn(&system, tmp.dir);

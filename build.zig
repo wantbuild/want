@@ -81,6 +81,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const lmdb_module = lmdb_dep.module("lmdb");
+    // zio is the async I/O runtime (a full std.Io implementation with
+    // networking); see DEV.md. It is a declared remote dependency fetched and
+    // hash-checked by `zig build` / build/zig-pkg.want, not vendored.
+    const zio_dep = b.dependency("zio", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const zio_module = zio_dep.module("zio");
     // END outside dependencies
 
     const stores_mod = b.addModule("stores", .{
@@ -239,6 +247,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "wantfs", .module = wantfs_mod },
             .{ .name = "wantignore", .module = wantignore_mod },
             .{ .name = "lmdb", .module = lmdb_module },
+            .{ .name = "zio", .module = zio_module },
         },
         .error_tracing = is_native,
     });
@@ -395,6 +404,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "pipeline", .module = pipeline_mod },
             .{ .name = "tui", .module = tui_mod },
             .{ .name = "exec", .module = exec_mod },
+            .{ .name = "zio", .module = zio_module },
         },
         .error_tracing = is_native,
     });
@@ -411,6 +421,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "git", .module = git_mod },
             .{ .name = "ui", .module = ui_mod },
             .{ .name = "exec", .module = exec_mod },
+            .{ .name = "zio", .module = zio_module },
         },
         .error_tracing = is_native,
     });
@@ -613,6 +624,20 @@ pub fn build(b: *std.Build) void {
     const oci_tests = b.addTest(.{
         .root_module = oci_mod,
     });
+    // `zio` tests exercise the async runtime dependency itself (task
+    // scheduling, the blocking path for plain threads, child processes, and
+    // loopback HTTP). The artifact is self-contained: it imports only zio, so
+    // it does not depend on any want module.
+    const zio_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/zio_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "zio", .module = zio_module },
+            },
+        }),
+    });
     // `sys` tests run the tests declared inside the sys library module itself
     // (src/sys/root.zig pulls in src/sys/test.zig -> sys_test.zig and
     // resource.zig). sys sits at the bottom of the dependency graph, so its
@@ -760,6 +785,9 @@ pub fn build(b: *std.Build) void {
     const oci_step = b.step("oci", "build and test the oci module");
     oci_step.dependOn(&b.addRunArtifact(oci_tests).step);
 
+    const zio_step = b.step("zio", "Build and test the zio runtime dependency");
+    zio_step.dependOn(&b.addRunArtifact(zio_tests).step);
+
     const mycelium_step = b.step("mycelium", "Build and test the mycelium module");
     mycelium_step.dependOn(&b.addRunArtifact(mycelium_tests).step);
 
@@ -827,6 +855,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(exec_step);
     test_step.dependOn(pipeline_step);
     test_step.dependOn(want_step);
+    test_step.dependOn(zio_step);
 
     // The suites exercise the embedded standard libraries: `spore`/`mvm` embed
     // the spore stdlib (src/spore/stdlib) and `want`/`cmd` embed the want stdlib
@@ -853,6 +882,7 @@ pub fn build(b: *std.Build) void {
     test_fast_step.dependOn(wantignore_step);
     test_fast_step.dependOn(tui_step);
     test_fast_step.dependOn(oci_step);
+    test_fast_step.dependOn(zio_step);
 
     // `check` is the step ZLS's build-on-save runs (`zig build check`). It
     // compiles every first-party module, test, and executable but never

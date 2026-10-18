@@ -111,7 +111,7 @@ test "push_oci_image pushes a layout, then skips everything the registry holds" 
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -174,7 +174,7 @@ test "push_oci_image requires the credentials map" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -255,7 +255,7 @@ test "push_oci_image surfaces API failures" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

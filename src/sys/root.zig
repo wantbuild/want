@@ -2,6 +2,7 @@ pub const Ctx = @import("ctx.zig");
 
 const sys = @import("sys.zig");
 pub const System = sys.System;
+pub const Config = sys.Config;
 pub const Executor = sys.Executor;
 pub const Capability = sys.Capability;
 pub const FQJobID = sys.FQJobID;
@@ -20,6 +21,12 @@ pub const ResourceSet = rsc.ResourceSet;
 pub const systemLimit = rsc.systemLimit;
 pub const cpu_per_core = rsc.cpu_per_core;
 pub const roundCpuQuota = rsc.roundCpuQuota;
+
+pub const runtime_options = sys.runtime_options;
+pub const testIo = sys.testIo;
+pub const testRuntime = sys.testRuntime;
+pub const beginShield = sys.beginShield;
+pub const endShield = sys.endShield;
 
 const std = @import("std");
 const myc = @import("mycelium");

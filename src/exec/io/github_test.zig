@@ -63,7 +63,7 @@ test "github release upload uploads every file as an asset" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.github_api_base = mock.base();
 
@@ -192,7 +192,7 @@ test "github release upload rejects nested files and empty directories" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -239,7 +239,7 @@ test "github release upload requires the GITHUB_TOKEN map" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -302,7 +302,7 @@ test "github release upload surfaces API errors" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.github_api_base = mock.base();
 
@@ -342,7 +342,7 @@ test "github release upload surfaces asset list API errors" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.github_api_base = mock.base();
 

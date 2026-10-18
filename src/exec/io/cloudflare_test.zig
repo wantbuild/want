@@ -89,7 +89,7 @@ test "cloudflare pages deploy uploads assets and creates a preview deployment" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.pages_base = mock.base();
 
@@ -183,7 +183,7 @@ test "cloudflare pages deploy with an empty branch deploys production" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.pages_base = mock.base();
 
@@ -229,7 +229,7 @@ test "cloudflare pages deploy requires the account and token map" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -302,7 +302,7 @@ test "cloudflare pages deploy rejects function files" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     // Pages Functions files are out of scope for this static-only op.
@@ -342,7 +342,7 @@ test "cloudflare pages deploy surfaces API errors" {
 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
     exec_root.Executor.concrete(system.execs).io_exec.pages_base = mock.base();
 

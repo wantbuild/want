@@ -137,7 +137,7 @@ test "want.pick shifts a file to the root" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -160,7 +160,7 @@ test "want.pick shifts a directory subtree to the root" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -183,7 +183,7 @@ test "want.pick skips a sibling that extends the target name" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -215,7 +215,7 @@ test "want.pick keeps a directory entry with its children past a sibling" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.init(std.testing.allocator, std.testing.io, tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -250,7 +250,7 @@ test "want.pick reports FileNotFound for a missing path" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -288,7 +288,7 @@ test "want.place mounts files at names, in name order" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -396,7 +396,7 @@ test "want.plan parses a target per planning file" {
     // testing allocator's leaks.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -443,7 +443,7 @@ test "want.plan parses a target's needs specs" {
     // testing allocator's leaks.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -509,7 +509,7 @@ test "want.plan derives a .wants file's targets" {
     // testing allocator's leaks.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -575,7 +575,7 @@ test "want.plan makes ./ inputs relative to the planning file" {
     // testing allocator's leaks.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -613,7 +613,7 @@ test "want.plan rejects an absolute input path" {
     // testing allocator's leaks.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -672,7 +672,7 @@ test "want.plan rejects a .. input path" {
     // testing allocator's leaks.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -728,7 +728,7 @@ test "want.plan reports a planning file's compile diagnostics" {
     // testing allocator's leaks.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -811,7 +811,7 @@ test "want.ls lists the immediate children of the root" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -835,7 +835,7 @@ test "want.ls lists a subdirectory and an empty directory" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -859,7 +859,7 @@ test "want.ls reports NotADirectory for a file path" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -883,7 +883,7 @@ test "want.emptyDir returns a root with no entries" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -908,7 +908,7 @@ test "want.file makes a single-file FS from bytes and mode" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const io = std.testing.io;
@@ -966,7 +966,7 @@ test "want.filterPaths keeps only the path a unit spec names" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -987,7 +987,7 @@ test "want.filterPaths keeps every file under a prefix" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1009,7 +1009,7 @@ test "want.filterPaths keeps every file ending in a suffix" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1028,7 +1028,7 @@ test "want.filterPaths drops directory entries a prefix does not name" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1060,7 +1060,7 @@ test "want.filterPaths yields an empty tree when nothing matches" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
@@ -1079,7 +1079,7 @@ test "want.plan rejects unsorted submodule paths" {
     // allocations are not released by the machinery yet.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(std.testing.io, arena.allocator()));
+    var system = try sys.System.initTest(tmp.dir, try exec_root.Executor.create(sys.testIo(), arena.allocator()));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

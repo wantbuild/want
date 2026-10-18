@@ -6,7 +6,7 @@
 //!     const Case = struct { name: []const u8, … };
 //!     const cases = [_]Case{ … };
 //!     fn runCase(io: std.Io, alloc: std.mem.Allocator, c: Case) anyerror!void { … }
-//!     test "…" { try test_table.run(std.testing.io, std.testing.allocator, &cases, runCase, 4); }
+//!     test "…" { try test_table.run(sys.testIo(), std.testing.allocator, &cases, runCase, 4); }
 //!
 //! Rows run through `io` in batches of at most `max_in_flight`, so a heavy
 //! row that owns a whole System cannot multiply memory use without bound;
@@ -14,6 +14,10 @@
 //! Failures are collected by row name after every row in a batch has
 //! finished, so one bad row neither cancels the others nor hides which one
 //! failed.
+//!
+//! Pass sys.testIo(), not std.testing.io, whenever a row touches a System:
+//! the test thread is the zio runtime's main executor, so a Threaded row
+//! waiting on a job while the main executor waits on Threaded work deadlocks.
 
 const std = @import("std");
 

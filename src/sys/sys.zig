@@ -1,4 +1,5 @@
 const std = @import("std");
+const zio = @import("zio");
 const ordered = @import("ordered");
 const stores = @import("stores");
 const wantfs = @import("wantfs");
@@ -19,36 +20,47 @@ const systemLimit = @import("resource.zig").systemLimit;
 const cpu_per_core = @import("resource.zig").cpu_per_core;
 const CachedFS = @import("cachedfs.zig").CachedFS;
 
-/// workerCount is the job pool's ceiling: one worker per core of the system's
-/// CPU budget, clamped so a small budget still makes progress and a large one
-/// does not reserve a stack per core for idle workers. The caller sets the
-/// budget as Config.limits at init.
-fn workerCount(limits: Resources) usize {
-    const cores: usize = @intCast(limits.cpu / cpu_per_core);
-    return std.math.clamp(cores, 2, 32);
-}
-
-test "workerCount sizes the pool from the cpu budget" {
-    // No budget still gets the floor of two workers; each core adds one.
-    try std.testing.expectEqual(@as(usize, 2), workerCount(.{}));
-    try std.testing.expectEqual(@as(usize, 2), workerCount(.{ .cpu = 2 * cpu_per_core }));
-    try std.testing.expectEqual(@as(usize, 8), workerCount(.{ .cpu = 8 * cpu_per_core }));
-    // A huge budget is capped: idle workers cost a stack each.
-    try std.testing.expectEqual(@as(usize, 32), workerCount(.{ .cpu = 64 * cpu_per_core }));
-}
-
 const btree_branching_factor = 8;
 
 const Ctx = @import("ctx.zig");
+
+/// runtime_options is the zio configuration every want process shares: the
+/// executors and main-thread policy, plus the coroutine stack ceiling.
+/// maximum_size covers want's deepest paths (spore compilation and module
+/// loading recurse far); the previous raw-thread pool gave jobs 16 MiB stacks,
+/// and stack_pool starts small and grows on demand, so the larger ceiling
+/// costs address space, not resident memory. enable_main_executor stays off:
+/// with the main thread acting as executor 0, a blocking-mode file op issued
+/// from main deadlocks while a long-lived blocking task runs on zio's thread
+/// pool (repro in src/cmd/main.zig).
+pub const runtime_options: zio.RuntimeOptions = .{
+    .executors = .auto,
+    .enable_main_executor = false,
+    .stack_pool = .{
+        .maximum_size = 32 * 1024 * 1024,
+        .committed_size = 256 * 1024,
+    },
+};
 
 /// Executor is the vtable System drives: how a System opens its executor
 /// state, closes it, and runs tasks. `userdata` names the implementation's
 /// state; the built-in implementation is exec.Executor (see its create).
 pub const Executor = struct {
     userdata: *anyopaque,
+    /// io is the io the executor was created with. It must equal the System's
+    /// io: jobs run as tasks on the runtime behind that io, and executors hold
+    /// Io primitives (mutexes, events) that waiting jobs park on. Waiting with
+    /// one io while another wakes silently loses the wake, because zio waits
+    /// park in zio's own futex buckets, not in the kernel futex.
+    io: std.Io,
     init: *const fn (userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void,
     deinit: *const fn (userdata: *anyopaque) void,
     exec: *const fn (userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerror!jobm.Result,
+    /// resources_for reports the resources `task` would claim if it ran under
+    /// `limit`. The admission queue reserves the amount before starting the
+    /// job, so an op that would block on a claim is queued instead. Returning
+    /// zero means the task has no admission-time needs and starts immediately.
+    resources_for: *const fn (userdata: *anyopaque, task: Task, limit: Resources) Resources,
 };
 
 /// Config tunes a System's behavior.
@@ -66,6 +78,10 @@ pub const Config = struct {
 // System manages all the jobs running in the build system.
 pub const System = struct {
     io: std.Io = undefined,
+    /// runtime is the zio runtime every job's task is spawned on. io is one of
+    /// its handles: production and tests pass rt.io() (the test runtime makes
+    /// the test thread executor 0 so its waits work).
+    runtime: *zio.Runtime = undefined,
     alloc: std.mem.Allocator = undefined,
     state_dir: std.Io.Dir,
     execs: Executor,
@@ -100,22 +116,91 @@ pub const System = struct {
     /// initTest initializes a System for tests: unlike `init`, LMDB commits
     /// are not fsynced (cfg.db_sync false). Tests create many short-lived
     /// Systems whose cache writes need not survive a crash, so the per-commit
-    /// fsync is pure overhead. The allocator and io are the test runner's, and
-    /// the limits default to the host's systemLimit; a test that needs a
-    /// tighter ceiling spawns with spawnWithLimit.
-    pub inline fn initTest(state_dir: std.Io.Dir, execs: Executor) !System {
-        const allocator = std.testing.allocator;
-        const io = std.testing.io;
-        return init(allocator, io, state_dir, execs, .{ .db_sync = false, .limits = try systemLimit() });
+    /// fsync is pure overhead. The limits default to the host's systemLimit; a
+    /// test that needs a tighter ceiling spawns with spawnWithLimit.
+    ///
+    /// The System gets the shared test runtime's regular io, the same handle
+    /// production uses; the test thread is executor 0 (see testingRuntime), so
+    /// it can await tasks and groups directly.
+    pub fn initTest(state_dir: std.Io.Dir, execs: Executor) !System {
+        const rt = try testingRuntime();
+        return init(std.testing.allocator, rt.io(), rt, state_dir, execs, .{
+            .db_sync = false,
+            .limits = try systemLimit(),
+        });
     }
 
-    pub fn init(
+    /// initTestWith is initTest with the caller's allocator and config: tests
+    /// that need an arena-owned (or otherwise explicit) allocator still share
+    /// the process-wide test runtime and its io handle.
+    pub fn initTestWith(
         allocator: std.mem.Allocator,
-        io: std.Io,
         state_dir: std.Io.Dir,
         execs: Executor,
         cfg: Config,
     ) !System {
+        const rt = try testingRuntime();
+        return init(allocator, rt.io(), rt, state_dir, execs, cfg);
+    }
+
+    /// testingRuntime is the process-wide zio runtime shared by every test
+    /// System in a test binary. It is never deinited: the process exits when
+    /// the suite finishes, and one runtime per System would spawn an executor
+    /// set per test. Its allocator is the page allocator rather than
+    /// std.testing.allocator so a shutdown leak check does not flag it.
+    var testing_runtime: ?*zio.Runtime = null;
+    fn testingRuntime() !*zio.Runtime {
+        if (testing_runtime) |rt| return rt;
+        // The test thread becomes executor 0 (enable_main_executor), so it can
+        // wait on tasks and groups created with the runtime's regular io the
+        // way production code does. A test System is never given the blocking
+        // handle: zio's blocking path has foreign-thread rough edges (a
+        // canceled blocking task's group wait can panic in zio's group.cancel),
+        // and the regular path is what ships.
+        const rt = try zio.Runtime.init(std.heap.page_allocator, .{
+            .executors = .exact(4),
+            .enable_main_executor = true,
+            .stack_pool = runtime_options.stack_pool,
+            // Tests only ever resolve literal loopback addresses. Disable
+            // zio's built-in resolver so a lookup never reads /etc/hosts or
+            // /etc/resolv.conf: on machines where those are missing or slow
+            // (containers, sandboxes) the file load and the resolver's global
+            // lock turn every name lookup into an environment dependency the
+            // suite must not have. The platform resolver answers a literal
+            // address without touching the network.
+            .dns = .{ .custom_resolver = false },
+        });
+        testing_runtime = rt;
+        return rt;
+    }
+
+    /// testRuntime returns the shared test runtime, for tests that need to
+    /// spawn tasks of their own on it.
+    pub fn testRuntime() !*zio.Runtime {
+        return testingRuntime();
+    }
+
+    /// testIo returns the shared test runtime's regular io. Tests that mix
+    /// their own async work with a System's jobs must use this io rather than
+    /// std.testing.io: a Threaded task waiting on a zio condition while the
+    /// zio main executor waits on Threaded work is a deadlock, and the test
+    /// thread is that main executor.
+    pub fn testIo() std.Io {
+        return (testingRuntime() catch unreachable).io();
+    }
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        rt: *zio.Runtime,
+        state_dir: std.Io.Dir,
+        execs: Executor,
+        cfg: Config,
+    ) !System {
+        // Jobs run as tasks on the runtime behind `io`, and the executor
+        // itself holds Io primitives (single-flight events, mutexes) that jobs
+        // park on. A mismatch would lose wakes (zio parks in its own futex
+        // buckets), so an executor built with another io is a bug.
+        std.debug.assert(execs.io.vtable == io.vtable and execs.io.userdata == io.userdata);
         try state_dir.createDirPath(io, "blob");
         const blob_dir = try state_dir.openDir(io, "blob", .{});
 
@@ -152,10 +237,11 @@ pub const System = struct {
         const import_cache = try wantfs.Importer.Cache.init(lmdb_env);
         const git_import_cache = try wantfs.GitImporter.Cache.init(lmdb_env);
         const type_ctx = zigcelium.Ctx.init(allocator, fsstore.rw().wo());
-        var jobs = try JobQueue.init(io, allocator, workerCount(cfg.limits));
+        var jobs = JobQueue.init(io, rt, execs.resources_for, execs.userdata);
         errdefer jobs.deinit();
         var self = System{
             .io = io,
+            .runtime = rt,
             .alloc = allocator,
             .execs = execs,
             .limits = cfg.limits,
@@ -175,8 +261,9 @@ pub const System = struct {
     }
 
     pub fn deinit(self: *System) void {
-        // Cancel every root job's subtree, then stop the pool: a worker must
-        // not pop, run, or finish a job after the job is destroyed.
+        // Cancel every root job's subtree, then stop the queue and join its
+        // tasks: no body may run, finish, or be admitted after the job is
+        // destroyed.
         self.lock.lockUncancelable(self.io);
         self.cancelRootJobsLocked();
         self.lock.unlock(self.io);
@@ -314,7 +401,7 @@ pub const System = struct {
         const root_job = try self.alloc.create(Job);
         // The scratch dir is set up lazily: Job.setupDir runs on the job's
         // background setup task (see Job.start), not here.
-        root_job.* = try Job.init(self, parent, .init(root_job, Job.setupDir), ro, task, fqid, limit);
+        root_job.* = try Job.init(self, parent, .init(self.io, root_job, Job.setupDir), ro, task, fqid, limit);
         errdefer root_job.deinit();
         if (parent == null) {
             try self.root_job_cache.put(fqid, root_job);
@@ -534,3 +621,33 @@ fn compareFQJobIDs(a: FQJobID, b: FQJobID) std.math.Order {
 }
 
 const RootJobMap = ordered.BTreeMap(FQJobID, *Job, compareFQJobIDs, btree_branching_factor);
+
+/// testRuntime returns the shared test runtime, for tests that need to spawn
+/// tasks of their own on it.
+pub fn testRuntime() !*zio.Runtime {
+    return System.testRuntime();
+}
+
+/// testIo returns the shared test runtime's regular io. Tests that mix their
+/// own async work with a System's jobs must use this io rather than
+/// std.testing.io: a Threaded task waiting on a zio condition while the zio
+/// main executor waits on Threaded work is a deadlock, and the test thread is
+/// that main executor.
+pub fn testIo() std.Io {
+    return (testRuntime() catch unreachable).io();
+}
+
+/// beginShield delays delivery of the calling task's cancellation until the
+/// matching endShield, so a cleanup that must run to completion (removing a
+/// container's scratch, releasing a reservation) is not aborted mid-way by a
+/// cancel request. It is a no-op outside a runtime task: plain threads are
+/// never canceled.
+pub fn beginShield() void {
+    zio.beginShield();
+}
+
+/// endShield ends the shield begun by beginShield. A cancellation that
+/// arrived while shielded is delivered at the next cancellation point.
+pub fn endShield() void {
+    zio.endShield();
+}

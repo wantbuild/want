@@ -11,7 +11,9 @@ const lmdb = @import("lmdb");
 const myc = @import("mycelium");
 const myccanon = @import("myccanon");
 const zmyc = @import("zigcelium");
-const systemLimit = @import("resource.zig").systemLimit;
+const resource = @import("resource.zig");
+const systemLimit = resource.systemLimit;
+const Resources = resource.Resources;
 
 /// test_exec_state is the dummy userdata of the test executor (never read).
 var test_exec_state: u8 = 0;
@@ -22,9 +24,13 @@ var test_exec_state: u8 = 0;
 /// the job is cancelled); every other op is unknown.
 const test_executor = Executor{
     .userdata = &test_exec_state,
+    // io is filled in by initSystem: it must be the System's io (the shared
+    // test runtime's), so patch a copy rather than bake one into the const.
+    .io = undefined,
     .init = testExecInit,
     .deinit = testExecDeinit,
     .exec = testExec,
+    .resources_for = testResourcesFor,
 };
 
 fn testExecInit(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
@@ -57,6 +63,12 @@ fn testExec(userdata: *anyopaque, system: *System, ctx: *Ctx, task: Task) anyerr
         ctx.hook(@ptrCast(&test_hook_state));
         return .{ .ok = .{ .value = task.input } };
     }
+    if (std.mem.eql(u8, op, "test.heavy")) {
+        // Long enough that a second job requesting the same ceiling finds it
+        // held; short enough to keep tests quick.
+        std.Io.sleep(ctx.io, std.Io.Duration.fromMilliseconds(50), .awake) catch return error.Canceled;
+        return .{ .ok = .{ .value = task.input } };
+    }
     return error.UnknownOp;
 }
 
@@ -72,10 +84,26 @@ fn readTestState(out: *TestState, state: *const TestState) anyerror!void {
     out.* = state.*;
 }
 
+/// testResourcesFor makes test.heavy claim the job's whole ceiling, so the
+/// admission queue holds a second heavy job queued until the first one
+/// finishes and releases its reservation. Every other test op starts
+/// immediately.
+fn testResourcesFor(userdata: *anyopaque, task: Task, limit: Resources) Resources {
+    _ = userdata;
+    // Copy the packed field out before slicing; a pointer into the packed
+    // Task cannot coerce to a normal pointer in Zig 0.17.
+    const op_name = task.op_name;
+    if (std.mem.eql(u8, op_name.str(), "test.heavy")) return limit;
+    return .{};
+}
+
 /// initSystem builds a System for the sys module's tests, backed by
-/// test_executor.
+/// test_executor. The executor is a copy with io patched to the shared test
+/// runtime's io, matching the System's.
 fn initSystem(state_dir: std.Io.Dir) !System {
-    return System.initTest(state_dir, test_executor);
+    var execs = test_executor;
+    execs.io = System.testIo();
+    return System.initTest(state_dir, execs);
 }
 
 test "system spawns mvm.identity task and awaits result" {
@@ -137,7 +165,7 @@ fn startParentJob(system: *System, op_name: []const u8) !struct { *job_mod.Job, 
     try system.state_dir.createDirPath(io, path);
     const dir = try system.state_dir.openDir(io, path, .{ .iterate = true });
     const parent = try system.alloc.create(job_mod.Job);
-    parent.* = try job_mod.Job.init(system, null, .initReady(dir), rw.ro(), task, fqid, try systemLimit());
+    parent.* = try job_mod.Job.init(system, null, .initReady(system.io, dir), rw.ro(), task, fqid, try systemLimit());
     return .{ parent, task };
 }
 
@@ -189,89 +217,92 @@ test "an unstarted job reports spawned" {
     }
 }
 
-test "a job reports queued until a worker pops it" {
-    const io = std.testing.io;
-
+test "admission queues a job whose request does not fit" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     var system = try initSystem(tmp.dir);
     defer system.deinit();
 
-    const started = try startParentJob(&system, "mvm.identity");
-    const job = started[0];
-    defer {
-        job.deinit();
-        system.alloc.destroy(job);
-    }
-
-    // Enqueue the job without waking the pool: linking the node by hand leaves
-    // it queued, because no worker thread exists to pop it.
-    system.jobs.mutex.lockUncancelable(io);
-    system.jobs.ready.append(&job.queue_node);
-    job.queued = true;
-    system.jobs.waiting += 1;
-    system.jobs.mutex.unlock(io);
-
-    const info = job.info();
-    switch (info.state) {
-        .queued => {},
-        .spawned, .running, .done => return error.JobNotQueued,
-    }
-
-    // Unlink before deinit: cancel must not walk a node that is not listed.
-    system.jobs.mutex.lockUncancelable(io);
-    system.jobs.ready.remove(&job.queue_node);
-    job.queued = false;
-    system.jobs.waiting -= 1;
-    system.jobs.mutex.unlock(io);
-}
-
-/// enqueueWithoutWaking links `job` into the ready list by hand, without
-/// waking the pool: no worker thread exists to pop it, so only a helping wait
-/// can run it. Mirrors the setup in "a job reports queued until a worker pops
-/// it" for tests that need a queued job they can deterministically run
-/// themselves.
-fn enqueueWithoutWaking(system: *System, job: *job_mod.Job) void {
-    const io = system.io;
-    system.jobs.mutex.lockUncancelable(io);
-    system.jobs.ready.append(&job.queue_node);
-    job.queued = true;
-    system.jobs.waiting += 1;
-    system.jobs.mutex.unlock(io);
-}
-
-test "awaitAny runs queued work on the waiting thread" {
-    var tmp = std.testing.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-
-    var system = try initSystem(tmp.dir);
-    defer system.deinit();
-
-    const started = try startParentJob(&system, "mvm.identity");
+    // A parent that stays alive while its children run: its budget is what
+    // the children's claims pull from.
+    const started = try startParentJob(&system, "test.sleep");
     const parent = started[0];
     defer {
         parent.deinit();
         system.alloc.destroy(parent);
     }
+    try parent.start();
 
-    const child_id = try parent.spawn(started[1], try systemLimit());
-    const child = try parent.getChild(child_id);
-    enqueueWithoutWaking(&system, child);
+    // Each heavy child requests the parent's whole ceiling, so the first is
+    // admitted and the second stays queued instead of blocking in a claim.
+    const limit = try systemLimit();
+    const heavy = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = started[1].input };
+    const first_id = try parent.spawn(heavy, limit);
+    const first = try parent.getChild(first_id);
+    try first.start();
+    const second_id = try parent.spawn(heavy, limit);
+    const second = try parent.getChild(second_id);
+    try second.start();
 
-    const jc = parent.ctx();
+    switch (second.info().state) {
+        .queued => {},
+        .spawned, .running, .done => return error.JobNotQueued,
+    }
 
-    // Nothing but this thread can run the child, so awaitAny must drain the
-    // ready list itself before it can observe the child's outcome.
-    const got = try jc.awaitAny(&.{child_id});
-    try std.testing.expectEqual(child_id, got);
-
-    // The wait ran the child on this thread, so its result is recorded.
-    const res = try child.await();
-    switch (res) {
+    // The first child's finish releases the reservation; the queue admits the
+    // second, which then runs to completion too.
+    switch (try first.await()) {
         .ok => {},
         .err => return error.Unexpected,
     }
+    switch (try second.await()) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+
+    parent.cancel();
+    try std.testing.expectError(error.Canceled, parent.await());
+}
+
+test "awaitAny returns a started job's outcome" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var system = try initSystem(tmp.dir);
+    defer system.deinit();
+
+    const started = try startParentJob(&system, "test.sleep");
+    const parent = started[0];
+    defer {
+        parent.deinit();
+        system.alloc.destroy(parent);
+    }
+    try parent.start();
+
+    const identity = Task{ .op_name = try myccanon.SmallString.init("mvm.identity"), .input = started[1].input };
+    const id_a = try parent.spawn(identity, try systemLimit());
+    const a = try parent.getChild(id_a);
+    try a.start();
+    const id_b = try parent.spawn(identity, try systemLimit());
+    const b = try parent.getChild(id_b);
+    try b.start();
+
+    const jc = parent.ctx();
+    const got = try jc.awaitAny(&.{ id_a, id_b });
+    try std.testing.expect(got == id_a or got == id_b);
+
+    switch (try a.await()) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+    switch (try b.await()) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+
+    parent.cancel();
+    try std.testing.expectError(error.Canceled, parent.await());
 }
 
 test "awaitAny returns an already-done watched job" {
@@ -281,15 +312,17 @@ test "awaitAny returns an already-done watched job" {
     var system = try initSystem(tmp.dir);
     defer system.deinit();
 
-    const started = try startParentJob(&system, "mvm.identity");
+    const started = try startParentJob(&system, "test.sleep");
     const parent = started[0];
     defer {
         parent.deinit();
         system.alloc.destroy(parent);
     }
+    try parent.start();
 
     // One child has already finished...
-    const done_id = try parent.spawn(started[1], try systemLimit());
+    const identity = Task{ .op_name = try myccanon.SmallString.init("mvm.identity"), .input = started[1].input };
+    const done_id = try parent.spawn(identity, try systemLimit());
     const done_child = try parent.getChild(done_id);
     try done_child.start();
     switch (try done_child.await()) {
@@ -297,16 +330,22 @@ test "awaitAny returns an already-done watched job" {
         .err => return error.Unexpected,
     }
 
-    // ...while a second is queued and can only run on this thread. awaitAny
-    // returns the finished job immediately, without running the queued one.
-    const queued_id = try parent.spawn(started[1], try systemLimit());
-    const queued_child = try parent.getChild(queued_id);
-    enqueueWithoutWaking(&system, queued_child);
+    // ...while a second is still sleeping when awaitAny runs.
+    const slow = Task{ .op_name = try myccanon.SmallString.init("test.heavy"), .input = started[1].input };
+    const slow_id = try parent.spawn(slow, try systemLimit());
+    const slow_child = try parent.getChild(slow_id);
+    try slow_child.start();
 
     const jc = parent.ctx();
-    const got = try jc.awaitAny(&.{ queued_id, done_id });
+    const got = try jc.awaitAny(&.{ slow_id, done_id });
     try std.testing.expectEqual(done_id, got);
-    try std.testing.expect(!queued_child.finished());
+
+    switch (try slow_child.await()) {
+        .ok => {},
+        .err => return error.Unexpected,
+    }
+    parent.cancel();
+    try std.testing.expectError(error.Canceled, parent.await());
 }
 
 test "a failed job keeps its error and cancels its children" {

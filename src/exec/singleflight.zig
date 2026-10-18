@@ -34,7 +34,6 @@ pub const Outcome = union(enum) {
 /// independent; they contend only for the brief global map lock, never for the
 /// duration of a computation.
 pub const SingleFlight = struct {
-    io: std.Io,
     alloc: std.mem.Allocator,
     // mutex guards `inflight` and every Call.refs. It is held only across O(1)
     // map/refcount operations, never while a leader computes.
@@ -94,19 +93,19 @@ pub const SingleFlight = struct {
 
         /// publish records the leader's outcome and wakes all followers. Must
         /// be called exactly once, by the leader only, before release.
-        pub fn publish(self: Entry, outcome: Outcome) void {
+        pub fn publish(self: Entry, io: std.Io, outcome: Outcome) void {
             self.call.outcome = outcome;
-            self.call.event.set(self.call.flight.io);
+            self.call.event.set(io);
         }
 
         /// release drops this caller's reference. The last reference removes
         /// the Call from the map and frees it. Any holder may release in any
         /// order: a follower that wakes first can remove the entry, and the
         /// leader's later release then just drops the final reference.
-        pub fn release(self: Entry) void {
+        pub fn release(self: Entry, io: std.Io) void {
             const flight = self.call.flight;
-            flight.mutex.lockUncancelable(flight.io);
-            defer flight.mutex.unlock(flight.io);
+            flight.mutex.lockUncancelable(io);
+            defer flight.mutex.unlock(io);
 
             if (flight.inflight.get(self.call.key)) |c| {
                 if (c == self.call) _ = flight.inflight.remove(self.call.key);
@@ -116,8 +115,8 @@ pub const SingleFlight = struct {
         }
     };
 
-    pub fn init(alloc: std.mem.Allocator, io: std.Io) SingleFlight {
-        return .{ .io = io, .alloc = alloc };
+    pub fn init(alloc: std.mem.Allocator) SingleFlight {
+        return .{ .alloc = alloc };
     }
 
     /// deinit frees the map. All in-flight calls must have completed (every
@@ -131,9 +130,9 @@ pub const SingleFlight = struct {
     /// begin joins the in-flight computation for `key`, or starts one. The
     /// returned Entry is a leader when it created the computation and a
     /// follower when it joined an existing one.
-    pub fn begin(self: *SingleFlight, key: sys.Task) !Entry {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+    pub fn begin(self: *SingleFlight, io: std.Io, key: sys.Task) !Entry {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
 
         if (self.inflight.get(key)) |call| {
             call.refs += 1;
@@ -163,39 +162,39 @@ fn testOk() Outcome {
 
 test "leader publishes; follower receives the same outcome" {
     const io = std.testing.io;
-    var sf = SingleFlight.init(std.testing.allocator, io);
+    var sf = SingleFlight.init(std.testing.allocator);
     defer sf.deinit();
 
     const key = testTask(1);
 
-    const leader = try sf.begin(key);
+    const leader = try sf.begin(io, key);
     try std.testing.expect(leader.leader);
 
-    const follower = try sf.begin(key);
+    const follower = try sf.begin(io, key);
     try std.testing.expect(!follower.leader);
 
     // The leader may release before the follower wakes; the follower still
     // holds a reference so the Call stays alive.
-    leader.publish(testOk());
-    leader.release();
+    leader.publish(io, testOk());
+    leader.release(io);
 
     const out = try follower.wait(io);
     switch (out) {
         .result => {},
         .failure => return error.UnexpectedFailure,
     }
-    follower.release();
+    follower.release(io);
 }
 
 test "distinct keys are independent leaders" {
     const io = std.testing.io;
-    var sf = SingleFlight.init(std.testing.allocator, io);
+    var sf = SingleFlight.init(std.testing.allocator);
     defer sf.deinit();
 
-    const a = try sf.begin(testTask(1));
-    const b = try sf.begin(testTask(2));
-    defer a.release();
-    defer b.release();
+    const a = try sf.begin(io, testTask(1));
+    const b = try sf.begin(io, testTask(2));
+    defer a.release(io);
+    defer b.release(io);
 
     try std.testing.expect(a.leader);
     try std.testing.expect(b.leader);
@@ -203,34 +202,34 @@ test "distinct keys are independent leaders" {
 
 test "a later begin after completion starts a new leader" {
     const io = std.testing.io;
-    var sf = SingleFlight.init(std.testing.allocator, io);
+    var sf = SingleFlight.init(std.testing.allocator);
     defer sf.deinit();
 
     const key = testTask(7);
 
-    const first = try sf.begin(key);
+    const first = try sf.begin(io, key);
     try std.testing.expect(first.leader);
-    first.publish(testOk());
-    first.release();
+    first.publish(io, testOk());
+    first.release(io);
 
-    const second = try sf.begin(key);
+    const second = try sf.begin(io, key);
     try std.testing.expect(second.leader);
-    second.publish(testOk());
-    second.release();
+    second.publish(io, testOk());
+    second.release(io);
 }
 
 test "leader failure is shared with followers" {
     const io = std.testing.io;
-    var sf = SingleFlight.init(std.testing.allocator, io);
+    var sf = SingleFlight.init(std.testing.allocator);
     defer sf.deinit();
 
     const key = testTask(9);
-    const leader = try sf.begin(key);
-    const follower = try sf.begin(key);
-    defer follower.release();
+    const leader = try sf.begin(io, key);
+    const follower = try sf.begin(io, key);
+    defer follower.release(io);
 
-    leader.publish(.{ .failure = error.Canceled });
-    leader.release();
+    leader.publish(io, .{ .failure = error.Canceled });
+    leader.release(io);
 
     const out = try follower.wait(io);
     switch (out) {
@@ -252,8 +251,8 @@ const WorkerCtx = struct {
     total: u32,
 
     fn run(ctx: WorkerCtx) anyerror!void {
-        const entry = try ctx.sf.begin(ctx.key);
-        defer entry.release();
+        const entry = try ctx.sf.begin(ctx.io, ctx.key);
+        defer entry.release(ctx.io);
 
         if (!entry.leader) {
             const n = ctx.joined.fetchAdd(1, .acq_rel) + 1;
@@ -264,13 +263,13 @@ const WorkerCtx = struct {
 
         _ = ctx.runs.fetchAdd(1, .acq_rel);
         try ctx.gate.wait(ctx.io);
-        entry.publish(testOk());
+        entry.publish(ctx.io, testOk());
     }
 };
 
 test "concurrent callers of one key compute once" {
     const io = std.testing.io;
-    var sf = SingleFlight.init(std.testing.allocator, io);
+    var sf = SingleFlight.init(std.testing.allocator);
     defer sf.deinit();
 
     const total = 8;

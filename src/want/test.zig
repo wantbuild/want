@@ -885,7 +885,7 @@ const PlanFixture = struct {
         self.submods = &.{};
         self.tmp = std.testing.tmpDir(.{ .iterate = true });
         errdefer self.tmp.cleanup();
-        self.system = try sys.System.initTest(self.tmp.dir, try exec.Executor.create(std.testing.io, alloc));
+        self.system = try sys.System.initTest(self.tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
         errdefer self.system.deinit();
 
         const io = std.testing.io;
@@ -1925,7 +1925,7 @@ test "Build caches the root task and keys it by build environment" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{
         .limits = try sys.systemLimit(),
         .db_sync = false,
     });
@@ -2260,7 +2260,7 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
     defer arena.deinit();
     const aalloc = arena.allocator();
 
-    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
     defer system.deinit();
 
     // Get the case's tree into this system's store, then build it.
@@ -2277,7 +2277,10 @@ fn runBuildCase(io: std.Io, alloc: std.mem.Allocator, case: BuildCase) anyerror!
 
 test "Build" {
     const alloc = std.testing.allocator;
-    const io = std.testing.io;
+    // The table rows spawn tasks that await System jobs, so the io must be
+    // the System's (zio) io; see sys.testIo. std.testing.io (Threaded) rows
+    // would deadlock against the zio main executor.
+    const io = sys.testIo();
 
     // The table's trees are built against one fixture store; each case's tree
     // is copied into its own System store before its build runs. Segments are
@@ -2723,7 +2726,7 @@ test "publish checks and attaches secret grants" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.systemLimit() });
     defer system.deinit();
 
     var fixtures = stores.Mem.init(alloc);
@@ -2799,7 +2802,7 @@ test "a failing sink reports its child's failure, not the panic mechanism" {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const aalloc = arena.allocator();
-    var system = try sys.System.init(aalloc, io, tmp.dir, try exec.Executor.create(io, aalloc), .{ .limits = try sys.systemLimit() });
+    var system = try sys.System.initTestWith(aalloc, tmp.dir, try exec.Executor.create(sys.testIo(), aalloc), .{ .limits = try sys.systemLimit() });
     defer system.deinit();
 
     var fixtures = stores.Mem.init(alloc);

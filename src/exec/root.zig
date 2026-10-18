@@ -275,7 +275,25 @@ pub const Executor = struct {
             .init = initImpl,
             .deinit = deinitImpl,
             .exec = execImpl,
+            .resources_for = resourcesForImpl,
+            .io = self.io,
         };
+    }
+
+    fn resourcesForImpl(userdata: *anyopaque, task: sys.Task, limit: sys.Resources) sys.Resources {
+        _ = userdata;
+        // linux.cspawn claims the job's whole memory and CPU ceiling for the
+        // container's run (the same values become the container's cgroup
+        // caps). The admission queue reserves that amount before the job
+        // starts, so an occupied ceiling queues the job instead of blocking
+        // inside cspawn. Every other op has no admission-time needs and starts
+        // immediately.
+        // Copy the packed field out before slicing; a pointer into the packed
+        // Task cannot coerce to a normal pointer in Zig 0.17.
+        const op_name = task.op_name;
+        const name = op_name.str();
+        if (std.mem.eql(u8, name, Linux.Executor.OP_CSPAWN)) return limit;
+        return .{};
     }
 
     fn initImpl(userdata: *anyopaque, dir: std.Io.Dir, lmdb_env: lmdb.Environment) anyerror!void {
@@ -307,7 +325,7 @@ pub const Executor = struct {
         errdefer self.spore.state_dir.close(io);
         self.want = want_exec.Executor.init(try subStateDir(io, state_dir, "want"), &self.mvm);
         errdefer self.want.state_dir.close(io);
-        self.flight = SingleFlight.init(alloc, io);
+        self.flight = SingleFlight.init(alloc);
         self.initialized = true;
     }
 
@@ -359,8 +377,12 @@ pub const Executor = struct {
             // Collapse concurrent computations of this Task. Tasks under
             // different keys proceed independently; only the brief map lock is
             // shared.
-            const entry = try self.flight.begin(task);
-            defer entry.release();
+            // The flight's io must be the System's io, never the executor's
+            // create-time io: jobs wait on Call.Event with jc.io, so waking
+            // with any other io would lose the wake (zio waits park in its
+            // own futex buckets; a kernel futex wake never finds them).
+            const entry = try self.flight.begin(jc.io, task);
+            defer entry.release(jc.io);
 
             if (!entry.leader) {
                 // A follower blocks until the leader publishes, then returns
@@ -376,7 +398,7 @@ pub const Executor = struct {
             if (cacheable) {
                 if (self.cacheLookup(op, jc.io, task)) |hit| {
                     const cached: sys.Result = .{ .ok = .{ .value = hit.result, .computed_by = hit.fqid } };
-                    entry.publish(.{ .result = cached });
+                    entry.publish(jc.io, .{ .result = cached });
                     return cached;
                 }
             }
@@ -417,7 +439,7 @@ pub const Executor = struct {
 
             // Publish unconditionally, including the system-error branch, so
             // followers never wait forever.
-            entry.publish(Outcome.from(handled));
+            entry.publish(jc.io, Outcome.from(handled));
             return handled;
         }
         return error.UnknownOp;
@@ -486,7 +508,7 @@ test "executor returns a pre-seeded cached download result" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try Executor.create(std.testing.io, std.testing.allocator));
+    var system = try sys.System.initTest(tmp.dir, try Executor.create(sys.testIo(), std.testing.allocator));
     defer system.deinit();
 
     const rw = system.fsstore.rw();

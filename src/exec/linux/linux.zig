@@ -49,9 +49,12 @@ pub const Executor = struct {
         return .{ .state_dir = state_dir };
     }
 
-    pub const op_names = [_][]const u8{
-        "linux.cspawn", // cspawn runs a container.
-    };
+    pub const op_names = [_][]const u8{OP_CSPAWN};
+
+    /// OP_CSPAWN is the cspawn op name. The admission queue recognizes it to
+    /// reserve the job's whole resource ceiling before the job starts (see
+    /// Executor.resourcesFor).
+    pub const OP_CSPAWN = "linux.cspawn";
 
     /// ops writes all the supported operations to out
     pub fn ops(io: std.Io, s: stores.WO, out: *std.array_list.Managed(myccanon.SmallString)) !void {
@@ -86,12 +89,12 @@ pub const Executor = struct {
         // The job's scratch dir is set up lazily; blocks until ready.
         const job_dir = try jc.dir();
 
-        // Claim the job's whole memory and CPU limit for the container's run.
-        // The claim pulls from the root down, so the build never holds more
-        // than its limit; the same values become the container's cgroup caps.
+        // The job's whole memory and CPU limit is claimed for the container's
+        // run; the same values become the container's cgroup caps. The
+        // admission queue reserves that amount before starting this job (see
+        // Executor.resourcesFor), so the body must not claim it again: the
+        // reservation is held until the job finishes.
         const limits = jc.limits;
-        const claim = try jc.claim(limits);
-        defer claim.release();
 
         // A cspawn may declare at most one output mount. Count before any
         // staging, snapshotting, or forking so the error is observable without
@@ -809,6 +812,14 @@ fn createDriveDir(io: std.Io, job_dir: std.Io.Dir, n: u32) !std.Io.Dir {
 // failure is reported and leaves the path in place rather than failing the
 // job.
 fn cleanupScratch(io: std.Io, alloc: std.mem.Allocator, job_dir: std.Io.Dir, drive_count: u32) void {
+    // The caller is usually unwinding from a canceled job, and the first io
+    // call here would otherwise take the delivery of that cancellation and
+    // abort the cleanup, leaving the scratch behind. A shielded region defers
+    // the delivery until the scratch is gone; a directory the container wrote
+    // through a mapped subordinate id cannot be removed by anyone else.
+    sys.beginShield();
+    defer sys.endShield();
+
     // The cleanup shim resolves the paths itself, after entering the user
     // namespace, so build absolute paths rather than passing dir handles.
     const job_path = realDirPath(io, alloc, job_dir) catch |err| {

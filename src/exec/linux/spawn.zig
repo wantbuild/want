@@ -66,14 +66,21 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
     };
 
     // Pick the main payload slot: the lowest n >= 3 whose container entry is
-    // .closed (or beyond fds.len). std.process.spawn only ever dup2/close's
-    // slots 0/1/2, so main must avoid those. We never reuse a non-closed slot
-    // claimed by the caller so the positional fd-table contract holds.
+    // free (or beyond fds.len) and whose host fd number is unused. The host
+    // check matters: the fds table says what the *container* sees, but the
+    // payload memfd is moved onto this host fd before the fork, and the host
+    // process has fds of its own (the io runtime's rings, LMDB, log files)
+    // that the container contract says nothing about. Moving the payload onto
+    // one of those closes it for the whole spawn window: a runtime ring
+    // replaced by a memfd fails io_uring_enter with EOPNOTSUPP, and a
+    // completion submitted in that window is lost. We never reuse a
+    // non-closed slot claimed by the caller so the positional fd-table
+    // contract holds.
     const main_slot = blk: {
         var n: usize = 3;
         while (true) : (n += 1) {
-            if (n >= cfg.fds.len) break :blk n;
-            if (cfg.fds[n] == .closed) break :blk n;
+            const declared_free = n >= cfg.fds.len or cfg.fds[n] == .closed;
+            if (declared_free and hostFdFree(@intCast(n))) break :blk n;
         }
     };
     const main_fd: i32 = @intCast(main_slot);
@@ -192,8 +199,19 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
         .memfd => |bytes| blk: {
             const payload_fd = try createExecutableMemfd("want-payload", bytes);
             errdefer closeFd(payload_fd);
-            payload_restore = try replaceFd(payload_fd, main_fd);
-            break :blk .{ .memfd = main_fd };
+            // Move the payload onto a host-free slot. The candidate check and
+            // the move cannot be atomic: another thread can open the candidate
+            // fd in between, and dup3 reports that race as EBUSY (Linux), so
+            // advance to the next candidate and retry.
+            var n: usize = main_slot;
+            while (true) : (n += 1) {
+                if (!hostFdFree(@intCast(n))) continue;
+                payload_restore = replaceFd(payload_fd, @intCast(n)) catch |err| switch (err) {
+                    error.ResourceBusy => continue,
+                    else => |e| return e,
+                };
+                break :blk .{ .memfd = @intCast(n) };
+            }
         },
         .path => |p| .{ .path = p },
     };
@@ -217,7 +235,7 @@ pub fn spawn(io: std.Io, alloc: std.mem.Allocator, cfg: SpawnConfig) !std.proces
 
     for (container_cfg.fds) |fd_num| {
         const flags = linux.fcntl(fd_num, linux.F.GETFD, 0);
-        if (std.posix.errno(flags) == .SUCCESS) {
+        if (syscallErrno(flags) == .SUCCESS) {
             _ = linux.fcntl(fd_num, linux.F.SETFD, flags & ~@as(usize, linux.FD_CLOEXEC));
         }
     }
@@ -312,6 +330,15 @@ const FdRestore = struct {
     }
 };
 
+/// hostFdFree reports whether the host process has no file descriptor open at
+/// `fd`. The container's fd table contract describes only the fds the shim
+/// manages; the payload move must also avoid the host's own fds (the io
+/// runtime's rings, LMDB, log files), which it would otherwise close for the
+/// duration of the spawn.
+fn hostFdFree(fd: i32) bool {
+    return syscallErrno(linux.fcntl(fd, linux.F.GETFD, 0)) == .BADF;
+}
+
 fn replaceFd(payload_fd: i32, target_fd: i32) !FdRestore {
     if (payload_fd == target_fd) {
         return .{ .had_old = false, .backup_fd = -1, .target_fd = target_fd };
@@ -319,7 +346,7 @@ fn replaceFd(payload_fd: i32, target_fd: i32) !FdRestore {
 
     const backup_fd: i32 = backup: {
         const rc = linux.dup(target_fd);
-        switch (std.posix.errno(rc)) {
+        switch (syscallErrno(rc)) {
             .SUCCESS => break :backup @intCast(rc),
             .BADF => break :backup -1,
             else => |err| return errnoToError(err),
@@ -356,7 +383,7 @@ fn writeAll(fd: i32, bytes: []const u8) !void {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const rc = linux.write(fd, bytes[offset..].ptr, bytes.len - offset);
-        const err = std.posix.errno(rc);
+        const err = syscallErrno(rc);
         switch (err) {
             .SUCCESS => {
                 const n: usize = @intCast(rc);
@@ -379,8 +406,18 @@ fn dupFd(fd: i32) !i32 {
     return @intCast(rc);
 }
 
+/// syscallErrno decodes the errno of a raw linux syscall return. Do not use
+/// std.posix.errno for these: with libc linked it only recognizes -1 and
+/// reports .SUCCESS for the kernel's raw -errno encodings, so a failed syscall
+/// would look like a success (verified: -EBADF -> .SUCCESS under -lc).
+fn syscallErrno(rc: usize) std.posix.E {
+    if (rc <= std.math.maxInt(usize) - 4095) return .SUCCESS;
+    const e: u16 = @intCast(-@as(isize, @bitCast(rc)));
+    return @enumFromInt(e);
+}
+
 fn checkSyscall(rc: usize) !void {
-    const err = std.posix.errno(rc);
+    const err = syscallErrno(rc);
     if (err == .SUCCESS) return;
     return errnoToError(err);
 }

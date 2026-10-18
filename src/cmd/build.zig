@@ -736,7 +736,7 @@ test "build-git imports a revision's tree and builds it" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     // The git-imported tree is the build source, and the resolved GitInfo is
@@ -785,7 +785,7 @@ test "gitSource rejects a directory that is not a git repository" {
 
     var state_tmp = std.testing.tmpDir(.{ .iterate = true });
     defer state_tmp.cleanup();
-    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(state_tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     try std.testing.expectError(error.NotAGitRepository, gitSource(io, alloc, plain_tmp.dir, &system, "HEAD"));
@@ -831,7 +831,7 @@ test "dumpFailedLogs prints a failed job's log streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     // An unknown op finishes the job as a system-error failure; no executor
@@ -863,7 +863,7 @@ test "dumpFailedLogs prints a failed job's successful child's logs" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     // The parent fails while its child succeeds -- the shape of a failed
@@ -903,7 +903,7 @@ test "dumpFailedLogs skips successful jobs and empty streams" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(io, alloc));
+    var system = try sys.System.initTest(tmp.dir, try exec.Executor.create(sys.testIo(), alloc));
     defer system.deinit();
 
     const rw = system.fsstore.rw();
