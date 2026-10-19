@@ -96,8 +96,8 @@ url = \(platform: Platform, ver: Version) String {
 	(b.downloadTree ctx.jc {
 		.urls        = [(url ctx.platform ctx.version)]
 		.hash        = ctx.version.hash
-		.algo        = "sha256"
-		.format      = b.ArchiveFormat.zip
-		.compression = b.CompressionFormat.none
+		.algo        = b.HashAlgo.SHA256
+		.format      = b.ArchiveFormat.ZIP
+		.compression = b.CompressionFormat.NONE
 	})
 }

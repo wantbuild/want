@@ -12,6 +12,7 @@ const git = @import("git");
 const connect_timeout = @import("connect_timeout.zig");
 
 const sha2 = std.crypto.hash.sha2;
+const Sha1 = std.crypto.hash.Sha1;
 const Blake3 = std.crypto.hash.Blake3;
 
 const blake3_salt: [32]u8 = @splat(0);
@@ -51,31 +52,50 @@ pub const FileTask = struct {
     /// downloaded bytes. A spore program expresses it as a `@<64 hex>` CID
     /// literal, which marshals as an Array[Bit, 256] (stores.CID).
     hash: stores.CID,
-    /// algo is the hash algorithm, sha256 and blake3 are supported.
-    algo: []const u8,
+    /// algo is the hash algorithm the downloaded bytes are verified with.
+    /// SHA1, SHA256, and BLAKE3 are supported.
+    algo: HashAlgo,
     /// compression is the compression the downloaded payload is in. The
     /// payload is verified against `hash` as downloaded, then decompressed;
     /// the returned file holds the decompressed bytes.
-    compression: CompressionFormat = .none,
+    compression: CompressionFormat = .NONE,
 };
 
-/// ArchiveFormat is the archive container used by a tree payload. `deb` is a
+/// HashAlgo names the hash algorithm a task's content-address is computed
+/// with. A SHA1 digest occupies the leading 20 bytes of the 32-byte hash with
+/// a zero trailing 12 (see looksLikeSHA1).
+///
+/// The variant names are part of the enum's content-addressed mark, so they
+/// must match the Spore stdlib's build.HashAlgo spellings exactly.
+pub const HashAlgo = enum {
+    SHA1,
+    SHA256,
+    BLAKE3,
+};
+
+/// ArchiveFormat is the archive container used by a tree payload. `DEB` is a
 /// Debian binary package: an ar archive wrapping a `data.tar.*` member.
+///
+/// The variant names are part of the enum's content-addressed mark, so they
+/// must match the Spore stdlib's build.ArchiveFormat spellings exactly.
 pub const ArchiveFormat = enum {
-    zip,
-    tar,
-    deb,
+    ZIP,
+    TAR,
+    DEB,
 };
 
 /// CompressionFormat is the compression applied to a downloaded payload.
-/// `none` is an uncompressed payload; gzip, xz, and zstd are supported. It is
+/// `NONE` is an uncompressed payload; GZIP, XZ, and ZSTD are supported. It is
 /// always declared by the task, so the bytes are never sniffed for a
 /// compression magic.
+///
+/// The variant names are part of the enum's content-addressed mark, so they
+/// must match the Spore stdlib's build.CompressionFormat spellings exactly.
 pub const CompressionFormat = enum {
-    none,
-    gzip,
-    xz,
-    zstd,
+    NONE,
+    GZIP,
+    XZ,
+    ZSTD,
 };
 
 /// TreeTask downloads an archive and expands it into a wantfs filesystem,
@@ -87,14 +107,15 @@ pub const TreeTask = struct {
     urls: [][]const u8,
     /// hash is the hash of url
     hash: stores.CID,
-    /// algo is the hash algorithm, sha256 and blake3 are supported
-    algo: []const u8,
+    /// algo is the hash algorithm the downloaded bytes are verified with.
+    /// SHA1, SHA256, and BLAKE3 are supported.
+    algo: HashAlgo,
     /// format is the archive format the downloaded content is in.
     format: ArchiveFormat,
     /// compression is the compression applied to the archive payload: the
-    /// outer archive for tar and zip, or the data.tar member for deb (the ar
-    /// container itself is never compressed). `none` is uncompressed.
-    compression: CompressionFormat = .none,
+    /// outer archive for TAR and ZIP, or the data.tar member for DEB (the ar
+    /// container itself is never compressed). `NONE` is uncompressed.
+    compression: CompressionFormat = .NONE,
 };
 
 /// OCIImageTask pulls a container image from a Docker/OCI registry and
@@ -344,12 +365,11 @@ pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
     defer jc.allocator.free(order);
 
     if (task.urls.len > 1) {
-        const archive: ?[]u8 = if (std.mem.eql(u8, task.algo, "blake3"))
-            try parallelBytes(Blake3, jc, &progress, task.urls, order, task.hash, .{ .key = blake3_salt })
-        else if (std.mem.eql(u8, task.algo, "sha256"))
-            try parallelBytes(sha2.Sha256, jc, &progress, task.urls, order, task.hash, .{})
-        else
-            return error.UnsupportedAlgorithm;
+        const archive: ?[]u8 = switch (task.algo) {
+            .SHA1 => try parallelBytes(Sha1, jc, &progress, task.urls, order, task.hash, .{}),
+            .SHA256 => try parallelBytes(sha2.Sha256, jc, &progress, task.urls, order, task.hash, .{}),
+            .BLAKE3 => try parallelBytes(Blake3, jc, &progress, task.urls, order, task.hash, .{ .key = blake3_salt }),
+        };
         if (archive) |bytes| {
             defer jc.allocator.free(bytes);
             return try treeResult(jc, bytes, task.format, task.compression);
@@ -379,7 +399,7 @@ pub fn execTree(jc: *sys.Ctx, task: TreeTask) !sys.Result {
         // A whole-body fetch reports its bytes once the body has arrived; a
         // mismatch discards them again.
         progress.add(archive.len);
-        if (!try oci.algoMatches(archive, task.hash, task.algo)) {
+        if (!digestMatches(task.algo, archive, task.hash)) {
             progress.sub(archive.len);
             warn("download.tree: {s}: hash mismatch", .{url});
             continue;
@@ -681,9 +701,9 @@ fn downloadBytes(jc: *sys.Ctx, client: *std.http.Client, uri: std.Uri) ![]u8 {
 // resulting root as the op's AnyValue result.
 fn treeResult(jc: *sys.Ctx, archive: []const u8, format: ArchiveFormat, compression: CompressionFormat) !sys.Result {
     const root = switch (format) {
-        .tar => try extractTar(jc, archive, compression),
-        .zip => try extractZip(jc, archive, compression),
-        .deb => try extractDeb(jc, archive, compression),
+        .TAR => try extractTar(jc, archive, compression),
+        .ZIP => try extractZip(jc, archive, compression),
+        .DEB => try extractDeb(jc, archive, compression),
     };
     return .{ .ok = .{ .value = try exec_root.task_marshaller.makeAnyValue(wantfs.Segment, jc.io, jc.store.wo(), root) } };
 }
@@ -759,16 +779,16 @@ const Inflater = struct {
     gzip_buf: [64 * 1024]u8 = undefined,
     zstd_buf: ?[]u8 = null,
 
-    // start selects the decompressor for `format` over `input`; `none` leaves
+    // start selects the decompressor for `format` over `input`; `NONE` leaves
     // the input uncompressed.
     fn start(self: *Inflater, alloc: std.mem.Allocator, input: *std.Io.Reader, format: CompressionFormat) !void {
         self.format = format;
         self.input = input;
         self.alloc = alloc;
         switch (format) {
-            .none => {},
-            .gzip => self.gzip = std.compress.flate.Decompress.init(input, .gzip, &self.gzip_buf),
-            .xz => {
+            .NONE => {},
+            .GZIP => self.gzip = std.compress.flate.Decompress.init(input, .gzip, &self.gzip_buf),
+            .XZ => {
                 const buf = try alloc.alloc(u8, 64 * 1024);
                 self.xz = std.compress.xz.Decompress.init(input, alloc, buf) catch |err| {
                     // init only takes ownership of the buffer on success.
@@ -776,7 +796,7 @@ const Inflater = struct {
                     return err;
                 };
             },
-            .zstd => {
+            .ZSTD => {
                 // Reader-based zstd decompression needs the sliding window
                 // buffered between the input and the decompressed reader; the
                 // frame header is probed first so a frame with a window
@@ -789,28 +809,28 @@ const Inflater = struct {
         }
     }
 
-    // reader is the stream of decompressed bytes (the input itself for none).
+    // reader is the stream of decompressed bytes (the input itself for NONE).
     fn reader(self: *Inflater) *std.Io.Reader {
         return switch (self.format) {
-            .none => self.input,
-            .gzip => &self.gzip.reader,
-            .xz => &self.xz.reader,
-            .zstd => &self.zstd.reader,
+            .NONE => self.input,
+            .GZIP => &self.gzip.reader,
+            .XZ => &self.xz.reader,
+            .ZSTD => &self.zstd.reader,
         };
     }
 
     fn deinit(self: *Inflater) void {
         switch (self.format) {
-            .xz => self.xz.deinit(),
-            .zstd => if (self.zstd_buf) |buf| self.alloc.free(buf),
+            .XZ => self.xz.deinit(),
+            .ZSTD => if (self.zstd_buf) |buf| self.alloc.free(buf),
             else => {},
         }
     }
 };
 
 // extractTar expands a tar archive into a wantfs writer, returning the
-// resulting Segment. `compression` names the tar payload's compression: gzip
-// (.tar.gz), xz (.tar.xz), zstd (.tar.zst), or none (plain tar). The payload
+// resulting Segment. `compression` names the tar payload's compression: GZIP
+// (.tar.gz), XZ (.tar.xz), ZSTD (.tar.zst), or NONE (plain tar). The payload
 // streams through the decompressor; it is never buffered whole.
 pub fn extractTar(jc: *sys.Ctx, archive: []const u8, compression: CompressionFormat) !wantfs.Segment {
     var in = std.Io.Reader.fixed(archive);
@@ -1048,19 +1068,18 @@ fn downloadMatching(
     prog: *TransferState,
     urls: [][]const u8,
     expected: stores.CID,
-    algo: []const u8,
+    algo: HashAlgo,
     compression: CompressionFormat,
 ) !wantfs.Segment {
     const order = try randomOrder(jc, urls.len);
     defer jc.allocator.free(order);
 
-    if (compression == .none and urls.len > 1) {
-        const parallel: ?wantfs.Segment = if (std.mem.eql(u8, algo, "blake3"))
-            try parallelFile(Blake3, jc, prog, urls, order, expected, .{ .key = blake3_salt })
-        else if (std.mem.eql(u8, algo, "sha256"))
-            try parallelFile(sha2.Sha256, jc, prog, urls, order, expected, .{})
-        else
-            return error.UnsupportedAlgorithm;
+    if (compression == .NONE and urls.len > 1) {
+        const parallel: ?wantfs.Segment = switch (algo) {
+            .SHA1 => try parallelFile(Sha1, jc, prog, urls, order, expected, .{}),
+            .SHA256 => try parallelFile(sha2.Sha256, jc, prog, urls, order, expected, .{}),
+            .BLAKE3 => try parallelFile(Blake3, jc, prog, urls, order, expected, .{ .key = blake3_salt }),
+        };
         if (parallel) |root| return root;
         // The parallel attempt was discarded: its bytes are already removed
         // from the count, and the full-body path learns its own total.
@@ -1082,12 +1101,11 @@ fn downloadMatching(
     for (order) |i| {
         const url = urls[i];
 
-        const attempt = if (std.mem.eql(u8, algo, "blake3"))
-            streamMatching(Blake3, jc, prog, &client, url, expected, .{ .key = blake3_salt }, compression)
-        else if (std.mem.eql(u8, algo, "sha256"))
-            streamMatching(sha2.Sha256, jc, prog, &client, url, expected, .{}, compression)
-        else
-            return error.UnsupportedAlgorithm;
+        const attempt = switch (algo) {
+            .SHA1 => streamMatching(Sha1, jc, prog, &client, url, expected, .{}, compression),
+            .SHA256 => streamMatching(sha2.Sha256, jc, prog, &client, url, expected, .{}, compression),
+            .BLAKE3 => streamMatching(Blake3, jc, prog, &client, url, expected, .{ .key = blake3_salt }, compression),
+        };
 
         const root = attempt catch |err| switch (err) {
             error.Canceled, error.OutOfMemory => return err,
@@ -1649,7 +1667,7 @@ fn streamFile(
     // A decompressor stops at the end of its compressed stream, which may
     // leave trailing bytes (stream padding, a further frame); drain them
     // through the hasher so the digest covers the whole downloaded payload.
-    // For `none` the import consumed the body, so this is a no-op.
+    // For `NONE` the import consumed the body, so this is a no-op.
     _ = hashed.reader.discardRemaining() catch |err| switch (err) {
         error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
         else => |e| return e,
@@ -1663,8 +1681,29 @@ fn streamFile(
     return root;
 }
 
+// digestMatches reports whether `data` hashes to `expected` under `algo`.
+fn digestMatches(algo: HashAlgo, data: []const u8, expected: stores.CID) bool {
+    return switch (algo) {
+        .SHA1 => hashMatches(Sha1, .{}, data, expected),
+        .SHA256 => hashMatches(sha2.Sha256, .{}, data, expected),
+        .BLAKE3 => hashMatches(Blake3, .{ .key = blake3_salt }, data, expected),
+    };
+}
+
+// hashMatches hashes `data` with H and compares the digest to `expected`.
+fn hashMatches(comptime H: type, init_opts: H.Options, data: []const u8, expected: stores.CID) bool {
+    var hasher = H.init(init_opts);
+    hasher.update(data);
+    return @as(stores.CID, @bitCast(finalDigest(H, &hasher))) == expected;
+}
+
+// finalDigest returns the 32-byte content-address of a finished hash: the
+// digest in the leading bytes, zero-padded when the algorithm is narrower
+// (SHA1's 20 bytes fill the front, the shape looksLikeSHA1 recognizes).
 fn finalDigest(comptime H: type, hasher: *H) [32]u8 {
-    var out: [32]u8 = undefined;
-    hasher.final(&out);
+    var digest: [H.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    var out: [32]u8 = @splat(0);
+    @memcpy(out[0..H.digest_length], &digest);
     return out;
 }

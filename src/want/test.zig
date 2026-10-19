@@ -110,8 +110,10 @@ test "want stdlib packages compile cleanly" {
     // one namespace, so pages.sp reads `Ctx` without an import; likewise
     // linux/dist/arch merges arch.sp and package.sp, so package.sp reads
     // `rootfs` without an import. github merges github.sp and release.sp the
-    // same way, exercising the release upload wrapper.
-    for ([_][]const u8{ "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:github", "want:linux/dist/arch" }) |pkg| {
+    // same way, exercising the release upload wrapper. The list covers every
+    // package the build's planning files reach, so a package that only a
+    // planning file imports cannot rot unseen.
+    for ([_][]const u8{ "want:build", "want:build/paths", "want:sys", "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:github", "want:appimage", "want:mdbook", "want:postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -202,8 +204,17 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     );
     try expectSameAnyType(compression_at, host_compression);
 
-    // download.TreeTask now carries the ArchiveFormat and CompressionFormat
-    // enums.
+    // download.HashAlgo, an Enum Distinct over a 2-bit base.
+    const hash_algo_at = try resolveStdlibType(io, alloc, &session, "want:build", "HashAlgo");
+    const host_hash_algo = try zigcelium.deriveAnyType(
+        exec.task_marshaller.typeOfMarshal(io_exec.download.HashAlgo),
+        io,
+        stores.Null.wo(),
+    );
+    try expectSameAnyType(hash_algo_at, host_hash_algo);
+
+    // download.TreeTask now carries the HashAlgo, ArchiveFormat, and
+    // CompressionFormat enums.
     const tree_at = try resolveStdlibType(io, alloc, &session, "want:build", "TreeTask");
     const host_tree = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(io_exec.download.TreeTask),
@@ -1627,6 +1638,53 @@ test "plan compiles the git metadata smoke wantfile" {
     try std.testing.expectEqual(@as(usize, 1), plan.targets[0].output.len);
     try std.testing.expectEqualStrings("metadata", plan.targets[0].output[0].unit);
     try std.testing.expect(plan.targets[0].work.prog.has_data);
+}
+
+test "the example build wantfiles plan against the want stdlib" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const io = std.testing.io;
+
+    // example/ is its own module: copy every live file -- the wantfiles and
+    // the inputs they declare -- into the fixture and plan it. Planning
+    // compiles each build.want against the stdlib, so a stale API use (an
+    // enum spelling, a task field type) fails here instead of only in a
+    // fresh-cache `want build`.
+    //
+    // The containerized test target's input tree does not carry example/ (see
+    // build/test.want); the module's own build gates those files there, so
+    // skip when the sources are absent.
+    var dir = std.Io.Dir.cwd().openDir(io, "example", .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    var files: std.ArrayList(FixtureFile) = .empty;
+    defer files.deinit(alloc);
+    var walker = try dir.walk(alloc);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const data = try dir.readFileAlloc(io, entry.path, alloc, .unlimited);
+        try files.append(alloc, .{ .path = try alloc.dupe(u8, entry.path), .data = data });
+    }
+    // wantfs.Writer takes paths in strictly ascending byte order, and readdir
+    // order is filesystem-dependent, so sort the walked files.
+    std.mem.sort(FixtureFile, files.items, {}, struct {
+        fn lessThan(_: void, a: FixtureFile, b: FixtureFile) bool {
+            return wantfs.comparePaths(a.path, b.path) == .lt;
+        }
+    }.lessThan);
+
+    var f = try PlanFixture.init(alloc, files.items);
+    defer f.deinit();
+
+    const plan = try f.plan(alloc);
+    // One unit target per example project: docker-run, download-tarball,
+    // git-commit, hello-go, hello-python, and protobuf-go.
+    try std.testing.expectEqual(@as(usize, 6), plan.targets.len);
 }
 
 test "build wantfiles read the package directory from build/zig-pkg" {

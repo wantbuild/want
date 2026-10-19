@@ -31,9 +31,9 @@ url = "https://github.com/rust-lang/mdBook/releases/download/v0.4.43/mdbook-v0.4
 	(b.downloadTree jc {
 		.urls        = [url]
 		.hash        = hash
-		.algo        = "sha256"
-		.format      = b.ArchiveFormat.tar
-		.compression = b.CompressionFormat.gzip
+		.algo        = b.HashAlgo.SHA256
+		.format      = b.ArchiveFormat.TAR
+		.compression = b.CompressionFormat.GZIP
 	})
 }
 

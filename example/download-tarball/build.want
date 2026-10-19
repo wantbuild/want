@@ -20,9 +20,9 @@ hash = (B256 @17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c)
 	tree = (build.downloadTree jc {
 		.urls        = [url]
 		.hash        = hash
-		.algo        = "sha256"
-		.format      = build.ArchiveFormat.tar
-		.compression = build.CompressionFormat.gzip
+		.algo        = build.HashAlgo.SHA256
+		.format      = build.ArchiveFormat.TAR
+		.compression = build.CompressionFormat.GZIP
 	})
 	// A GitHub source archive has one top-level directory; pick the README
 	// out of it as the target's output.

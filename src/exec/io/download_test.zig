@@ -367,15 +367,15 @@ test "tree task round-trips" {
     const tree_task = download.TreeTask{
         .urls = urls[0..],
         .hash = @as(stores.CID, 0),
-        .algo = "blake3",
-        .format = .tar,
-        .compression = .xz,
+        .algo = .BLAKE3,
+        .format = .TAR,
+        .compression = .XZ,
     };
 
     const av = try exec_root.task_marshaller.makeAnyValue(download.TreeTask, std.testing.io, store.wo(), tree_task);
     const got = try exec_root.task_marshaller.unwrapAnyValue(download.TreeTask, std.testing.io, aalloc, store.ro(), av);
-    try std.testing.expectEqual(download.ArchiveFormat.tar, got.format);
-    try std.testing.expectEqual(download.CompressionFormat.xz, got.compression);
+    try std.testing.expectEqual(download.ArchiveFormat.TAR, got.format);
+    try std.testing.expectEqual(download.CompressionFormat.XZ, got.compression);
 }
 
 test "system spawns download.file root job" {
@@ -396,7 +396,7 @@ test "system spawns download.file root job" {
     const file_task = download.FileTask{
         .urls = urls[0..],
         .hash = @as(stores.CID, 0),
-        .algo = "blake3",
+        .algo = .BLAKE3,
     };
 
     const op_list = try myccanon.SmallString.init("download.file");
@@ -445,6 +445,7 @@ fn downloadFileBytes(
     alloc: std.mem.Allocator,
     urls: [][]const u8,
     expected: stores.CID,
+    algo: download.HashAlgo,
     compression: download.CompressionFormat,
 ) ![]u8 {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -459,7 +460,7 @@ fn downloadFileBytes(
     const file_task = download.FileTask{
         .urls = urls,
         .hash = expected,
-        .algo = "blake3",
+        .algo = algo,
         .compression = compression,
     };
 
@@ -503,7 +504,7 @@ test "download.file stitches chunked downloads from multiple URLs" {
         std.testing.allocator.free(urls[1]);
     }
 
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .BLAKE3, .NONE);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
 
@@ -512,6 +513,33 @@ test "download.file stitches chunked downloads from multiple URLs" {
     try std.testing.expect(server.head_count.load(.acquire) >= 1);
     try std.testing.expectEqual(@as(usize, 4), server.range_count.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), server.full_count.load(.acquire));
+}
+
+test "download.file verifies a sha1 content address" {
+    const content = try testContent(std.testing.allocator, 4096);
+    defer std.testing.allocator.free(content.data);
+
+    var server = try http_mock.MockServer.init(std.testing.allocator, std.testing.io, "127.0.0.1", content.data);
+    defer server.deinit();
+    try server.start();
+
+    var urls = try mockUrls(std.testing.allocator, server.base_host);
+    defer {
+        std.testing.allocator.free(urls[0]);
+        std.testing.allocator.free(urls[1]);
+    }
+
+    const expected = sha1Cid(content.data);
+
+    // One URL takes the full-body GET path, two the parallel chunked path;
+    // both compare the padded 20-byte digest.
+    const got_one = try downloadFileBytes(std.testing.allocator, urls[0..1], expected, .SHA1, .NONE);
+    defer std.testing.allocator.free(got_one);
+    try std.testing.expectEqualSlices(u8, content.data, got_one);
+
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], expected, .SHA1, .NONE);
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualSlices(u8, content.data, got);
 }
 
 test "download.file falls back to a full GET when HEAD is rejected" {
@@ -529,7 +557,7 @@ test "download.file falls back to a full GET when HEAD is rejected" {
         std.testing.allocator.free(urls[1]);
     }
 
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .BLAKE3, .NONE);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
 
@@ -554,7 +582,7 @@ test "download.file falls back to a full GET when the server ignores ranges" {
         std.testing.allocator.free(urls[1]);
     }
 
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .BLAKE3, .NONE);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
 
@@ -580,7 +608,7 @@ test "download.file proceeds past an unreachable URL" {
     // it is then dropped and every chunk is served by range from the live
     // URL, with no fallback to a full-body GET.
     var urls = [_][]const u8{ "http://127.0.0.1:9/", url };
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .BLAKE3, .NONE);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
     try std.testing.expect(server.range_count.load(.acquire) >= 1);
@@ -652,7 +680,7 @@ test "download.file skips a mirror whose connect times out" {
     // out, the URL is dropped from the attempt, and the live mirror serves
     // every chunk. No full-body GET fallback is needed.
     var urls = [_][]const u8{ blackhole.base_host, good };
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .none);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], content.cid, .BLAKE3, .NONE);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, content.data, got);
 
@@ -686,7 +714,7 @@ test "download.file times out a sole mirror that never connects" {
     const file_task = download.FileTask{
         .urls = urls[0..],
         .hash = @as(stores.CID, 0),
-        .algo = "blake3",
+        .algo = .BLAKE3,
     };
 
     const op_list = try myccanon.SmallString.init("download.file");
@@ -704,7 +732,7 @@ test "download.file times out a sole mirror that never connects" {
 }
 
 // gzipPayload is `gzip -n -9` of gzipPayloadPlain, so the mock server can
-// serve a payload the task declares with `compression = .gzip`.
+// serve a payload the task declares with `compression = .GZIP`.
 const gzipPayloadPlain = "download.file decompressed payload\n";
 const gzipPayload = [_]u8{
     0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03, 0x4b, 0xc9, 0x2f, 0xcf, 0xcb, 0xc9, 0x4f, 0x4c, 0xd1, 0x4b, 0xcb, 0xcc, 0x49, 0x55, 0x48, 0x49, 0x4d, 0xce, 0xcf, 0x2d, 0x28, 0x4a, 0x2d, 0x2e, 0x4e, 0x4d, 0x51, 0x28, 0x48, 0xac, 0x04, 0xc9, 0x70, 0x01, 0x00, 0x04, 0x86, 0x74, 0x6e, 0x23, 0x00, 0x00, 0x00,
@@ -729,14 +757,14 @@ test "download.file decompresses an explicitly compressed payload" {
 
     // Two URLs, but a compressed payload takes the full-body GET path: the
     // parallel chunk sink cannot feed the streaming decompressor.
-    const got = try downloadFileBytes(std.testing.allocator, urls[0..], expected, .gzip);
+    const got = try downloadFileBytes(std.testing.allocator, urls[0..], expected, .BLAKE3, .GZIP);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualStrings(gzipPayloadPlain, got);
     try std.testing.expectEqual(@as(usize, 0), server.range_count.load(.acquire));
     try std.testing.expect(server.full_count.load(.acquire) >= 1);
 
     // One URL also takes the whole-body GET fallback path.
-    const got_one = try downloadFileBytes(std.testing.allocator, urls[0..1], expected, .gzip);
+    const got_one = try downloadFileBytes(std.testing.allocator, urls[0..1], expected, .BLAKE3, .GZIP);
     defer std.testing.allocator.free(got_one);
     try std.testing.expectEqualStrings(gzipPayloadPlain, got_one);
     try std.testing.expect(server.full_count.load(.acquire) >= 2);
@@ -773,9 +801,9 @@ test "download.tree stitches chunks from multiple URLs" {
     const tree_task = download.TreeTask{
         .urls = urls[0..],
         .hash = expected,
-        .algo = "blake3",
-        .format = .tar,
-        .compression = .xz,
+        .algo = .BLAKE3,
+        .format = .TAR,
+        .compression = .XZ,
     };
 
     const op_list = try myccanon.SmallString.init("download.tree");
@@ -852,9 +880,9 @@ test "download.tree expands a deb with an explicitly compressed data member" {
     const tree_task = download.TreeTask{
         .urls = urls[0..],
         .hash = expected,
-        .algo = "blake3",
-        .format = .deb,
-        .compression = .xz,
+        .algo = .BLAKE3,
+        .format = .DEB,
+        .compression = .XZ,
     };
 
     const op_list = try myccanon.SmallString.init("download.tree");
@@ -899,7 +927,7 @@ test "download.file fetches go.mod from the pinned blobcache commit" {
     const file_task = download.FileTask{
         .urls = urls[0..],
         .hash = expected_cid,
-        .algo = "blake3",
+        .algo = .BLAKE3,
     };
 
     const op_list = try myccanon.SmallString.init("download.file");
@@ -961,14 +989,14 @@ test "download.tree expands tar.gz and zip archives through the system" {
     }{
         .{
             .url = "https://github.com/blobcache/blobcache/archive/refs/tags/v0.8.0.zip",
-            .format = .zip,
-            .compression = .none,
+            .format = .ZIP,
+            .compression = .NONE,
             .cid = cidFromHex("74bd14ec8f445e17f04f4eaca467e71eeac24ac3d6a12807b046262f73738f0e"),
         },
         .{
             .url = "https://github.com/blobcache/blobcache/archive/refs/tags/v0.8.0.tar.gz",
-            .format = .tar,
-            .compression = .gzip,
+            .format = .TAR,
+            .compression = .GZIP,
             .cid = cidFromHex("c51acaaf4a87f9c64acec333cfbf227f8dba18f931ba9b8088b26e5915f155d7"),
         },
     };
@@ -987,7 +1015,7 @@ test "download.tree expands tar.gz and zip archives through the system" {
         const tree_task = download.TreeTask{
             .urls = urls[0..],
             .hash = blob.cid,
-            .algo = "blake3",
+            .algo = .BLAKE3,
             .format = blob.format,
             .compression = blob.compression,
         };
@@ -1214,6 +1242,16 @@ fn cidFromSha1Hex(hex: []const u8) stores.CID {
     return @bitCast(out);
 }
 
+// sha1Cid returns the CID of `data`'s SHA-1 digest: the 20 digest bytes in
+// the leading bytes with a zero tail.
+fn sha1Cid(data: []const u8) stores.CID {
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(data, &digest, .{});
+    var out: [32]u8 = @splat(0);
+    @memcpy(out[0..20], &digest);
+    return @bitCast(out);
+}
+
 // runGit runs one git subcommand in `dir`, failing the test on a nonzero exit.
 fn runGit(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, args: []const []const u8) !void {
     var argv: [16][]const u8 = undefined;
@@ -1262,8 +1300,8 @@ test "extractTar expands xz and zstd compressed archives" {
         archive: []const u8,
         compression: download.CompressionFormat,
     }{
-        .{ .archive = &xzTar, .compression = .xz },
-        .{ .archive = &zstdTar, .compression = .zstd },
+        .{ .archive = &xzTar, .compression = .XZ },
+        .{ .archive = &zstdTar, .compression = .ZSTD },
     };
 
     for (cases) |case| {

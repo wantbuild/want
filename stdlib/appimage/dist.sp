@@ -54,7 +54,7 @@ b = (#import "build")
 	(b.downloadFile jc {
 		.urls        = ((#List String) [arch.url])
 		.hash        = arch.hash
-		.algo        = "sha256"
-		.compression = b.CompressionFormat.none
+		.algo        = b.HashAlgo.SHA256
+		.compression = b.CompressionFormat.NONE
 	})
 }

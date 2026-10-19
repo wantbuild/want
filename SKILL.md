@@ -395,8 +395,9 @@ Recover the job port from a `sys.Ctx` (for `want run` programs) with
 | `build.downloadFile` | Fetch a file by URLs, verified against a `B256` hash. |
 | `build.downloadTree` | Fetch + unpack a `.tar`/`.tar.xz`/`.tar.gz`/`.zip` into an FS. |
 | `build.FileTask`, `build.TreeTask` | Task structs (`urls`, `hash`, `algo`; `compression` for files and trees, `format` for trees). |
-| `build.ArchiveFormat` | `#Enum 2 {zip, tar, deb}`. |
-| `build.CompressionFormat` | `#Enum 2 {none, gzip, xz, zstd}`. |
+| `build.HashAlgo` | `#Enum 2 {SHA1, SHA256, BLAKE3}`. |
+| `build.ArchiveFormat` | `#Enum 2 {ZIP, TAR, DEB}`. |
+| `build.CompressionFormat` | `#Enum 2 {NONE, GZIP, XZ, ZSTD}`. |
 
 ### OCI — `build` (`oci.sp`)
 
@@ -478,7 +479,7 @@ shape.circle         // active case of a tagged union
 // Type member access (`.` on a type, not a value)
 S.field                       // AnyType of the struct field
 U.case                        // AnyType of the tagged-union case
-E.variant                     // the enum value named variant
+E.VARIANT                     // the enum value named VARIANT
 
 // LUTs: key => value cases; a table compiles to a proc
 {0 => "zero", 1 => "one"}    // match / lookup (keys are constant values)
@@ -538,7 +539,7 @@ Built-in / prelude:
 | `(#List T)` | List (immutable, ref-backed). |
 | `(#Struct {.f = T ...})` | Named-field struct. Values are bodies of `.f = v`. |
 | `(#TaggedUnion {.c = T ...})` | Named union; a value exports exactly one case. |
-| `(#Enum nbits {a, b: 3, ...})` | Enum; a variant value is accessed as `E.name` on the enum type. |
+| `(#Enum nbits {A, B: 3, ...})` | Enum; a variant value is accessed as `E.VARIANT` on the enum type (variant names are capitalized by convention). |
 | `(#Distinct T)` | Newtype over a representation. |
 | `(#Port Req Resp)` | Capability port (used with `#interact`). |
 | `(#Proc In Out)`, `(#Closure In Out Ctx)`, `(#Lazy T)`, `(#Ref T)` | Procedures, closures, delayed values, references. |
@@ -672,8 +673,9 @@ Run them with `want sp test <path>` or `want sp test ./...`.
   and the tarball/image names together.
 - **Struct values are bodies of exports**, not colon pairs: `{.jobs = ... .input = ...}`.
   Tagged-union values export exactly one case: `{.just = v}`.
-- **Enum values come from the enum type**: `E.variant` (imported: `pkg.E.variant`).
-  A bare variant name is an undefined symbol.
+- **Enum values come from the enum type**: `E.VARIANT` (imported:
+  `pkg.E.VARIANT`). Enum variant names are capitalized by convention. A bare
+  variant name is an undefined symbol.
 - **Lists vs arrays.** Arrays are fixed-size and same-typed (`[1,2,3]`); lists
   are `(#list [...])` or `((#List T) [...])`. `#concat` concatenates lists of
   the same element type.

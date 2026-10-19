@@ -154,8 +154,9 @@ plain numeral is that Sum's value: `0: payload` selects case 0.
 
 On a type, `.` accesses members: `S.field` for a `#Struct` and `U.case` for
 a `#TaggedUnion` evaluate to an AnyType of the member's type, usable in type
-expressions; `E.name` for a `#Enum` is that variant's value. This also works
-through imports (`pkg.Type.member`).
+expressions; `E.VARIANT` for a `#Enum` is that variant's value (enum variant
+names are capitalized by convention). This also works through imports
+(`pkg.Type.member`).
 
 ### LUT
 A LUT (look-up table) is a comma separated list of Cases, where a Case joins
@@ -398,7 +399,8 @@ active case. Bare expressions are not allowed in these bodies.
 Products are constructed from tuples `{a, b, c}` and colon pairs `a: b`. A
 bare Sum value is a colon pair with a numeral key naming the active case:
 `0: "abc"` or `1: "abc"`. Enum values are named through their type:
-`E.variant`.
+`E.VARIANT`, with variant names capitalized by convention (e.g. `ZIP`,
+`GZIP`).
 
 ## Natural Types
 Every expression has a *natural type*: the type it is given when no expected type constrains it.

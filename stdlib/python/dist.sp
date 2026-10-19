@@ -147,9 +147,9 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
 	archive = (b.downloadTree ctx.jc {
 		.urls        = [(uvUrl ctx.platform ctx.uv)]
 		.hash        = ctx.uv.hash
-		.algo        = "sha256"
-		.format      = b.ArchiveFormat.tar
-		.compression = b.CompressionFormat.gzip
+		.algo        = b.HashAlgo.SHA256
+		.format      = b.ArchiveFormat.TAR
+		.compression = b.CompressionFormat.GZIP
 	})
 
 	(b.pickRoot ctx.jc archive (uvTopDir ctx.platform))
@@ -166,9 +166,9 @@ pythonUrl = \(platform: Platform, ver: PythonVersion) String {
 	archive = (b.downloadTree ctx.jc {
 		.urls        = [(pythonUrl ctx.platform ctx.python)]
 		.hash        = ctx.python.hash
-		.algo        = "sha256"
-		.format      = b.ArchiveFormat.tar
-		.compression = b.CompressionFormat.gzip
+		.algo        = b.HashAlgo.SHA256
+		.format      = b.ArchiveFormat.TAR
+		.compression = b.CompressionFormat.GZIP
 	})
 
 	(b.pickRoot ctx.jc archive pythonTopDir)

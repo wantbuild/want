@@ -64,9 +64,9 @@ caRootsDir = (String "usr/share/ca-certificates/mozilla")
 	pkg = (build.downloadTree jc {
 		.urls        = ((#List String) [caDebURL])
 		.hash        = caDebHash
-		.algo        = "sha256"
-		.format      = build.ArchiveFormat.deb
-		.compression = build.CompressionFormat.xz
+		.algo        = build.HashAlgo.SHA256
+		.format      = build.ArchiveFormat.DEB
+		.compression = build.CompressionFormat.XZ
 	})
 
 	(build.pickRoot jc pkg caRootsDir)

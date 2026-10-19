@@ -31,9 +31,9 @@ url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-miniro
 	(build.downloadTree jc {
 		.urls        = [url]
 		.hash        = hash
-		.algo        = "sha256"
-		.format      = build.ArchiveFormat.tar
-		.compression = build.CompressionFormat.gzip
+		.algo        = build.HashAlgo.SHA256
+		.format      = build.ArchiveFormat.TAR
+		.compression = build.CompressionFormat.GZIP
 	})
 }
 

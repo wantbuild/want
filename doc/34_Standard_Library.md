@@ -74,11 +74,13 @@ The core of the build library (`stdlib/build`).
 
 ### Downloads
 - `downloadFile jc task -> FS`: fetch a file from one of `task.urls`, verified
-  against `task.hash`; a non-`none` `task.compression` decompresses the
-  verified payload into the returned file.
+  against `task.hash` under `task.algo` (`SHA1`, `SHA256`, or `BLAKE3`); a
+  non-`NONE` `task.compression` decompresses the verified payload into the
+  returned file.
 - `downloadTree jc task -> FS`: fetch an archive (tar, zip, or deb) and expand
-  it into a tree. `task.compression` names the archive payload's compression
-  (gzip, xz, zstd, or none); decompression is explicit, never sniffed.
+  it into a tree. `task.algo` names the archive's hash algorithm and
+  `task.compression` the archive payload's compression (GZIP, XZ, ZSTD, or
+  NONE); decompression is explicit, never sniffed.
 
 ### OCI
 - `downloadOciImage jc task -> FS`: pull an OCI/Docker image into an OCI layout.

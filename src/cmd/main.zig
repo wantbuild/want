@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const sys = @import("sys");
 const exec = @import("exec");
 const myc = @import("mycelium");
@@ -78,6 +79,20 @@ fn logEnabled(level: std.log.Level) bool {
     return @backingInt(level) <= @backingInt(log_level);
 }
 
+/// raiseOpenFileLimit lifts the soft RLIMIT_NOFILE to the hard limit. The
+/// limit is per process, and a build keeps one directory open per job for its
+/// lifetime, so a cold build's job tree (hundreds of jobs) exceeds the common
+/// 1024 soft default (login shells, desktop sessions) and dies with
+/// ProcessFdQuotaExceeded. Growing to the hard limit -- which the user or
+/// service manager chose -- keeps the build within what the system allows;
+/// any failure leaves the inherited limits untouched.
+fn raiseOpenFileLimit() void {
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const limits = std.posix.getrlimit(.NOFILE) catch return;
+    if (limits.cur >= limits.max) return;
+    std.posix.setrlimit(.NOFILE, .{ .cur = limits.max, .max = limits.max }) catch return;
+}
+
 /// timedLogFn is std.log's default terminal formatter with the elapsed
 /// seconds since program start prepended to each line: a dim timestamp, then
 /// the colored level (and scope, when set), then the message. Messages above
@@ -147,6 +162,11 @@ pub fn main(init: std.process.Init) !void {
     // Parse it before any thread exists; timedLogFn reads the global.
     const log_setting = parseLogLevel(init.environ_map.get("WANT_LOG_LEVEL"));
     log_level = log_setting.level;
+
+    // Raise the soft open-file limit before any build runs (see
+    // raiseOpenFileLimit): the common 1024 soft default is below what a cold
+    // build's job tree uses.
+    raiseOpenFileLimit();
 
     // zio is the process-wide io: an async runtime (io_uring on Linux) whose
     // std.Io implementation includes the networking the old Threaded backend

@@ -46,8 +46,8 @@ cd /out
 	tool = (b.downloadFile jc {
 		.urls        = ((#List String) [appimagetoolURL])
 		.hash        = appimagetoolHash
-		.algo        = "sha256"
-		.compression = b.CompressionFormat.none
+		.algo        = b.HashAlgo.SHA256
+		.compression = b.CompressionFormat.NONE
 	})
 	src  = (b.place jc ((#List b.PlaceEnt) [
 		(b.ent "appimagetool.AppImage" tool),

@@ -29,20 +29,30 @@ ns = (#import "core:ns")
 }
 
 /// CompressionFormat names the compression applied to a downloaded payload.
-/// The names mirror the host's download.CompressionFormat enum (none = 0,
-/// gzip = 1, xz = 2, zstd = 3); values are their positional indices, and
-/// `none` is an uncompressed payload. An Enum serializes as its base value in
-/// the declared width, so it is two bits here.
-.CompressionFormat = (#Enum 2 {none, gzip, xz, zstd})
+/// It mirrors the host's download.CompressionFormat enum: the same names in
+/// the same positions (NONE = 0, GZIP = 1, XZ = 2, ZSTD = 3), with NONE an
+/// uncompressed payload. The names are part of the enum's content-addressed
+/// mark, so the Spore and host spellings must match exactly. An Enum
+/// serializes as its base value in the declared width, so it is two bits
+/// here.
+.CompressionFormat = (#Enum 2 {NONE, GZIP, XZ, ZSTD})
+
+/// HashAlgo names the hash algorithm a task's content-address is computed
+/// with. It mirrors the host's download.HashAlgo enum: the same names in the
+/// same positions (SHA1 = 0, SHA256 = 1, BLAKE3 = 2). A SHA1 digest occupies
+/// the leading 20 bytes of the 32-byte hash with a zero trailing 12. The
+/// names are part of the enum's content-addressed mark, so the Spore and host
+/// spellings must match exactly.
+.HashAlgo = (#Enum 2 {SHA1, SHA256, BLAKE3})
 
 /// DownloadFileTask is the input to the download.file operator: a set of URLs
 /// to try in order, the content-address hash the downloaded bytes must match,
-/// the hash algorithm, and the compression the downloaded payload is in. The
-/// field order mirrors download.FileTask.
+/// the hash algorithm the hash is computed with, and the compression the
+/// downloaded payload is in. The field order mirrors download.FileTask.
 .DownloadFileTask = (#Struct {
 	.urls        = (#List String)
 	.hash        = B256
-	.algo        = String
+	.algo        = HashAlgo
 	.compression = CompressionFormat
 })
 
@@ -53,22 +63,25 @@ ns = (#import "core:ns")
 	(#unwrapAnyValue FS (await jc (spawn jc (limits jc) (SmallString "download.file") (#anyValue task))))
 }
 
-/// ArchiveFormat names the archive container download.tree expands. The names
-/// mirror the host's download.ArchiveFormat enum (zip = 0, tar = 1, deb = 2);
-/// values are their positional indices. A deb is a Debian binary package (an
-/// ar archive around data.tar.*). An Enum serializes as its base value in the
-/// declared width, so it is two bits here.
-.ArchiveFormat = (#Enum 2 {zip, tar, deb})
+/// ArchiveFormat names the archive container download.tree expands. It
+/// mirrors the host's download.ArchiveFormat enum: the same names in the
+/// same positions (ZIP = 0, TAR = 1, DEB = 2). A DEB is a Debian binary
+/// package (an ar archive around data.tar.*). The names are part of the
+/// enum's content-addressed mark, so the Spore and host spellings must match
+/// exactly. An Enum serializes as its base value in the declared width, so it
+/// is two bits here.
+.ArchiveFormat = (#Enum 2 {ZIP, TAR, DEB})
 
 /// TreeTask is the input to the download.tree operator: a set of URLs to try
 /// in order, the content-address hash the downloaded bytes must match, the
-/// hash algorithm, the archive format, and the compression applied to the
-/// archive payload (the outer archive for tar and zip, the data.tar member for
-/// deb). The field order mirrors download.TreeTask.
+/// hash algorithm the hash is computed with, the archive format, and the
+/// compression applied to the archive payload (the outer archive for TAR and
+/// ZIP, the data.tar member for DEB). The field order mirrors
+/// download.TreeTask.
 .TreeTask = (#Struct {
 	.urls        = (#List String)
 	.hash        = B256
-	.algo        = String
+	.algo        = HashAlgo
 	.format      = ArchiveFormat
 	.compression = CompressionFormat
 })

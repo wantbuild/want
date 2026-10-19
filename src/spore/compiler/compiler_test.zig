@@ -932,9 +932,9 @@ test "enum tuple values name variants by index" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 2 {a, b, c})\n" ++
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 2 {A, B, C})\n" ++
         ".S = (#Struct {.f = F})\n" ++
-        ".g = \\() S {{.f = F.c}}\n");
+        ".g = \\() S {{.f = F.C}}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 3), output.ns.len);
 }
@@ -943,8 +943,8 @@ test "enum table values are explicit" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 3 {a: 0, b: 5})\n" ++
-        ".g = \\() F {F.b}\n");
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 3 {A: 0, B: 5})\n" ++
+        ".g = \\() F {F.B}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
@@ -953,8 +953,8 @@ test "enum single-symbol tuple names a variant" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {only})\n" ++
-        ".g = \\() F {F.only}\n");
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {ONLY})\n" ++
+        ".g = \\() F {F.ONLY}\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
     try std.testing.expectEqual(@as(usize, 2), output.ns.len);
 }
@@ -963,8 +963,8 @@ test "enum literal with an unknown name records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {a, b})\n" ++
-        ".g = \\() F {F.c}\n");
+    const output = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {A, B})\n" ++
+        ".g = \\() F {F.C}\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
     try std.testing.expectEqualStrings("not an allowed enum value", d.diags.items.items[0].msg);
     _ = output;
@@ -974,7 +974,7 @@ test "enum value out of range records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum 2 {a: 4, b: 0})\n");
+    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum 2 {A: 4, B: 0})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -982,7 +982,7 @@ test "enum with more variants than the width allows records a diag" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {a, b, c})\n");
+    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum 1 {A, B, C})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -990,7 +990,7 @@ test "enum width must be a number" {
     var d = fresh();
     defer d.store.deinit();
     defer d.diags.deinit();
-    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum x {a})\n");
+    _ = try compileSource(&d.store, &d.diags, ".F = (#Enum x {A})\n");
     try std.testing.expectEqual(@as(usize, 1), d.diags.count());
 }
 
@@ -1006,7 +1006,7 @@ test "enum value compiles to its base bits" {
     var r = Runner.init();
     defer r.deinit();
 
-    const proc_value = try r.compileSymbol(".F = (#Enum 2 {a, b, c})\n.f = \\() F {F.c}\n", "f");
+    const proc_value = try r.compileSymbol(".F = (#Enum 2 {A, B, C})\n.f = \\() F {F.C}\n", "f");
     const args = try myc.AnyValue.init(myc.Product(&.{}), r.io(), r.wo(), .{ .data = .{} });
     const result = try r.runProcSync(proc_value, args);
 
@@ -2951,7 +2951,7 @@ test "a type member access resolves through an import" {
 
     // Module "leaf" exports an enum; a.sp imports it and names a variant
     // through the imported type.
-    const mod_leaf = try compileSource(&d.store, &d.diags, ".E = (#Enum 2 {red, green, blue})\n");
+    const mod_leaf = try compileSource(&d.store, &d.diags, ".E = (#Enum 2 {RED, GREEN, BLUE})\n");
     try std.testing.expectEqual(@as(usize, 0), d.diags.count());
 
     var imports = compiler_mod.ImportMap.init(std.testing.allocator);
@@ -2961,7 +2961,7 @@ test "a type member access resolves through an import" {
     var compiler = compiler_mod.Compiler.init(std.testing.allocator, compiler_mod.preamble, imports, testMvm());
     defer compiler.deinit();
     const files = [_]spore.File{
-        .{ .name = "a.sp", .contents = "leaf = (#import \"leaf\")\n.f = \\() leaf.E {leaf.E.green}\n" },
+        .{ .name = "a.sp", .contents = "leaf = (#import \"leaf\")\n.f = \\() leaf.E {leaf.E.GREEN}\n" },
     };
     var diags = spore.Diagnostics.init(std.heap.ArenaAllocator.init(std.testing.allocator));
     defer diags.deinit();
