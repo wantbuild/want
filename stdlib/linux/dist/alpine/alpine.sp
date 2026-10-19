@@ -1,4 +1,5 @@
 build = (#import "build")
+linux = (#import "linux")
 
 /// alpine.sp pins the Alpine minirootfs the build containers run on and
 /// encapsulates expanding it into a wantfs tree, so callers never spell out
@@ -40,4 +41,57 @@ url = "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/x86_64/alpine-miniro
 /// fileAt pulls a single file out of the minirootfs.
 .fileAt = \(jc: build.JobCtx, path: String) build.FS {
 	(build.fileAt jc (rootfs jc) path)
+}
+
+/// libgccURL and libgccHash pin the Alpine libgcc package whose
+/// libgcc_s.so.1 the rust toolchain links against and loads at run time. The
+/// package version tracks the Alpine release pinned above; move them together.
+libgccURL  = (String "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/libgcc-15.2.0-r2.apk")
+libgccHash = (B256 @4279d14cbf43311312d3a7d43619f4c15ede2e46d5608ba421ed157ded57c700)
+
+/// libgccApk downloads the pinned libgcc package as a flat single-file FS: the
+/// .apk bytes as served. The download streams through the verifier, so the
+/// package never sits in memory whole.
+libgccApk = \(jc: build.JobCtx) build.FS {
+	(build.downloadFile jc {
+		.urls        = [libgccURL]
+		.hash        = libgccHash
+		.algo        = build.HashAlgo.SHA256
+		.compression = build.CompressionFormat.NONE
+	})
+}
+
+/// libgcc expands the pinned libgcc package: the minirootfs ships no C
+/// runtime, so dynamically linked tools (e.g. the musl-hosted rust
+/// distribution, whose binaries need libgcc_s.so.1) mount this tree to get
+/// one. The .apk is a gzip-compressed tar whose per-entry PAX headers the
+/// in-process tar reader does not handle, so a container's busybox tar
+/// unpacks it; libgcc_s.so.1 lands at usr/lib/libgcc_s.so.1. The extraction
+/// is a job like any other, so the result is cached.
+.libgcc = \(jc: build.JobCtx) build.FS {
+	rootfs = (rootfs jc)
+	in     = (build.place jc [(build.ent "libgcc.apk" (libgccApk jc))])
+	res    = (linux.run jc {
+		.init    = (linux.initPath "/bin/sh")
+		.args    = ["/bin/sh", "-c", "set -e; mkdir -p /out; tar -xzf /in/libgcc.apk -C /out"]
+		.env     = ["PATH=/usr/bin:/bin", "HOME=/tmp", "TMPDIR=/tmp"]
+		.wd      = "/"
+		.mounts  = [
+			// The root is writable: the snapshot is the read-only lower and a
+			// small tmpfs upper takes the container's rootfs writes.
+			(linux.mount "/" (linux.overlay (linux.snapshot rootfs) (linux.tmpfs 10000000))),
+			(linux.mount "/in" (linux.snapshot in)),
+			(linux.mount "/out" (linux.output)),
+			(linux.mount "/tmp" (linux.drive 8589934592)),
+			(linux.mount "/proc" (linux.procfs)),
+			(linux.mount "/dev" (linux.emptyDir)),
+			(linux.mount "/dev/null" (linux.devNull)),
+		]
+		.network = []
+		.stdin   = (linux.stdinNull)
+		.stderr  = (linux.outputLog)
+		.stdout  = (linux.outputLog)
+	})
+
+	((res 1) 1)
 }

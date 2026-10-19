@@ -132,6 +132,9 @@ A pinned Alpine minirootfs: a small musl userland with the busybox shell.
 
 - `rootfs jc -> FS`: expand the pinned minirootfs tarball into a tree.
 - `fileAt jc path -> FS`: pull a single file out of it.
+- `libgcc jc -> FS`: expand the pinned Alpine libgcc package
+  (`usr/lib/libgcc_s.so.1`), for tools whose dynamic binaries need the gcc
+  runtime; the minirootfs ships none.
 - `version`, `arch`: the pinned release.
 
 ## `linux/dist/debian`
@@ -301,6 +304,57 @@ The uv and CPython release pins and the asset URLs used to fetch them
 (`stdlib/python/dist.sp`, part of the `python` package): `UvVersion`,
 `PythonVersion`, `UV_LATEST`, `PYTHON_LATEST`, `PYTHON_3_13`, `Platform`,
 `x86_64_linux`, `uvUrl`, `pythonUrl`, `uvDist`, and `pythonDist`.
+
+## `rust`
+The pinned Rust toolchain (`stdlib/rust`).  The distribution is musl-hosted:
+the containers run the pinned Alpine minirootfs, and rustc links static musl
+binaries with its bundled rust-lld, so no C toolchain is needed.
+
+- `Ctx`: the rust environment (`(#Struct {.jc = JobCtx .limits = Limits
+  .platform = Platform .version = Version .vendor = FS .env = (#List
+  String)})`).  Every command takes it as its first argument.
+- `new jc limits platform version -> Ctx`: set up the environment once, then
+  hand it to every command.  `platform` and `version` select the toolchain
+  distribution to fetch; any `Version` value works, so a caller can force a
+  newer rust than `LATEST` tracks without editing the stdlib.  `jc` and
+  `limits` are the job resources commands run under.  The vendor directory
+  starts empty.
+- `withVendor ctx vendor -> Ctx`: rebind the vendor directory to the tree
+  returned by `pkg`; commands mount it at /vendor and use it as CARGO_HOME,
+  so cargo reads the captured source-replacement config there.
+- `withEnv ctx env -> Ctx`: rebind the command-wide environment.  Entries are
+  prepended to the fixed environment and the first entry for a variable wins,
+  so they override it (for example `RUSTFLAGS` or `CARGO_*`).
+- `LATEST`, `v1_99_1`: the pinned `Version` values; `x86_64_linux` is the
+  pinned `Platform`.
+- `rustcDist ctx -> FS`: the compiler component (rustc, rustdoc, and the
+  bundled rust-lld), to mount at /rust.
+- `cargoDist ctx -> FS`: cargo, to mount at /cargo.
+- `stdDist ctx -> FS`: the precompiled standard library plus the
+  self-contained musl libraries, to mount inside the compiler tree at
+  `/rust/lib/rustlib/<triple>/lib`.
+- `pkg ctx src hash -> FS`: run `cargo vendor --locked` for the project tree
+  `src` (which must contain Cargo.toml and a committed Cargo.lock) in a
+  network-enabled container and return the vendored crates plus cargo's
+  source-replacement config, audited against `hash`.  Mount the result on the
+  context with withVendor before running commands.
+- `cmd ctx cwd argv -> CSpawnResult`: run the pinned cargo over the tree `cwd`
+  in the hermetic container; `argv` is the full argv, e.g. `["cargo",
+  "build", "--release"]`.  Every dependency resolves from the vendor tree and
+  the network is off.
+- `build ctx src bin -> FS`: compile the binary target `bin` in release mode
+  and return it as "app" at the root of a wantfs tree.
+- `test ctx src -> CSpawnResult`: run `cargo test --locked`; its stdout and
+  stderr are captured as `/stdout` and `/stderr` in the output tree.
+- `sh ctx src script -> CSpawnResult`: run a shell script in the same
+  container, for pipelines and redirects.
+- `checkExit code -> Unit`: fault the build unless `code` is zero.
+
+## `rust/dist`
+The Rust release pins and the component picks used to fetch them
+(`stdlib/rust/dist.sp` and `stdlib/rust/versions.sp`, part of the `rust`
+package): `Version`, `LATEST`, `v1_99_1`, `Platform`, `x86_64_linux`,
+`tarballName`, `topDir`, `url`, `rustcDist`, `cargoDist`, and `stdDist`.
 
 ## `zig`
 The pinned Zig toolchain.

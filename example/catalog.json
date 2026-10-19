@@ -12,6 +12,12 @@
     "tags": ["python", "uv", "test"]
   },
   {
+    "name": "hello-rust",
+    "title": "Rust binary + tests",
+    "summary": "Vendor a crate's locked dependency graph, run its tests, then build a static musl binary with the pinned Rust toolchain; no network once the vendor tree is pinned.",
+    "tags": ["rust", "test", "binary"]
+  },
+  {
     "name": "protobuf-go",
     "title": "Protobuf → Go gRPC codegen",
     "summary": "Generate Go messages plus gRPC and Twirp stubs from a .proto file with the pinned protoc plugins, then compile the module against a fetched module cache.",

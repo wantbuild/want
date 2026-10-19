@@ -1,0 +1,43 @@
+// Build a Rust crate and run its tests, hermetically. rust.pkg vendors the
+// dependency graph once (pinned by pkgHash below); the same context then runs
+// `cargo test` and `cargo build --release` against it with the network
+// disabled, so the binary is only produced when the tests pass.
+//
+// The target's output is the compiled binary (the derived output name
+// "build", so the result lands at example/hello-rust/build).
+build = (#import "want:build")
+paths = (#import "want:build/paths")
+rust  = (#import "want:rust")
+
+// pkgHash pins the fingerprint of the vendored dependency tree rust.pkg
+// fetches for Cargo.toml/Cargo.lock. On a mismatch the target faults with the
+// actual checksum, which should be pasted back here.
+pkgHash = (B256 @3c134703f52dcc247a6a29c1188c32ce3304ddc199208607885257d79515271d)
+
+.input = [
+	(paths.unit "./Cargo.toml"),
+	(paths.unit "./Cargo.lock"),
+	(paths.unit "./src/main.rs"),
+	(paths.unit "./tests/hello.rs"),
+]
+
+.do = \(ctx: build.Ctx) build.FS {
+	jc = ctx.jobs
+	// Input paths are module-root-relative (hello-rust/...), so re-root the
+	// example directory before handing it to the rust commands (it becomes
+	// /src in the container).
+	src = (build.pickRoot jc ctx.input "hello-rust")
+	// One Ctx for the whole pipeline: new selects the toolchain and starts
+	// with an empty vendor directory; pkg replaces it with the fetched one.
+	rctx   = (rust.new jc (build.limits jc) rust.x86_64_linux rust.LATEST)
+	vendor = (rust.pkg rctx src pkgHash)
+	rctx   = (rust.withVendor rctx vendor)
+	// Tests first: the binary is only built when they pass.
+	res = (rust.test rctx src)
+	_ = (rust.checkExit (res 0))
+	exe = (rust.build rctx src "hello-rust")
+	// Return the binary as a flat single-file FS: the unit output is then the
+	// executable itself.
+
+	(build.fileAt jc exe "app")
+}
