@@ -4,7 +4,7 @@ linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 ns     = (#import "core:ns")
 paths  = (#import "build/paths")
-sys    = (#import "sys")
+host    = (#import "host")
 
 /// Ctx defines a zig environment: the job port commands spawn through, the
 /// resource ceiling they run under, the platform and version of the toolchain
@@ -318,7 +318,7 @@ zigFailed = \(av: AnyValue) Unit {
 /// run spawns the zig compiler inside a minimal container whose root is the
 /// unpacked distribution, wiring stdio to the host and forwarding `args` to
 /// the `zig` binary. The container's exit code is returned.
-.run = \(ctx: sys.Ctx, args: (#List String)) AnyValue {
+.run = \(ctx: host.Ctx, args: (#List String)) AnyValue {
 	jc   = (b.jobctx ctx)
 	zctx = (new jc (b.limits jc) x86_64_linux LATEST)
 	tool = (dist zctx)
@@ -359,7 +359,7 @@ StdIO = (#Port Unit Unit)
 /// platform), which links no display or GL system libraries and lets the
 /// project's UI compile. Change that argument to build a displayable binary in
 /// a container that has the matching Wayland libraries installed.
-.watch = \(ctx: sys.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
+.watch = \(ctx: host.Ctx, stdin: StdIO, stdout: StdIO, stderr: StdIO) B8 {
 	jc   = (b.jobctx ctx)
 	zctx = (new jc (b.limits jc) x86_64_linux LATEST)
 	deb  = (debian.rootfs jc)
@@ -380,10 +380,10 @@ StdIO = (#Port Unit Unit)
 			// small tmpfs upper takes the container's rootfs writes.
 			(linux.mount "/" (linux.overlay (linux.snapshot deb) (linux.tmpfs 10000000))),
 			(linux.mount "/zig" (linux.snapshot tool)),
-			(linux.mountPort "/workspace" (sys.ctxPort ctx "cwd")),
+			(linux.mountPort "/workspace" (host.ctxPort ctx "cwd")),
 			(linux.mount "/proc" (linux.procfs)),
 			(linux.mount "/dev" (linux.emptyDir)),
-			(linux.mountPort "/dev/null" (sys.ctxPort ctx "devnull")),
+			(linux.mountPort "/dev/null" (host.ctxPort ctx "devnull")),
 			(linux.mount "/tmp" (linux.emptyDir)),
 		]
 		.network = []

@@ -50,7 +50,7 @@ test "want stdlib is embedded and every .sp package parses" {
             .string => |s| s,
             else => continue,
         };
-        var nodes: std.ArrayList(spore.ast.Node) = .empty;
+        var nodes: std.ArrayList(spore.ast.Node) = try .initCapacity(alloc, 1024);
         defer nodes.deinit(alloc);
         var diags: std.ArrayList(spore.Diagnostic) = .empty;
         defer diags.deinit(alloc);
@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:build/paths", "want:sys", "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:github", "want:appimage", "want:mdbook", "want:postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:build/paths", "want:host", "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:github", "want:appimage", "want:mdbook", "want:postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -480,8 +480,8 @@ test "want stdlib ctxPort extracts the Maybe payload" {
     // context arrives as an AnyValue cell (the VM has no raw List input) and
     // is unwrapped to sys.Ctx (= core:ns's NS) in the program.
     const src =
-        \\sys = (#import "want:sys")
-        \\\(ctx: AnyValue) (#Port Unit Unit) { (sys.ctxPort (#unwrapAnyValue sys.Ctx ctx) "stdout") }
+        \\host = (#import "want:host")
+        \\\(ctx: AnyValue) (#Port Unit Unit) { (host.ctxPort (#unwrapAnyValue host.Ctx ctx) "stdout") }
     ;
     var json: std.Io.Writer.Allocating = .init(alloc);
     defer json.deinit();

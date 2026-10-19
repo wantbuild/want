@@ -1,6 +1,6 @@
 build = (#import "build")
 ns    = (#import "core:ns")
-sys   = (#import "sys")
+host   = (#import "host")
 
 /// Overlay is the payload of an overlay mount: the read-only lower layer and
 /// the writable upper layer, each itself a mount source. They are carried as
@@ -17,7 +17,7 @@ sys   = (#import "sys")
 .MountSrc = (#TaggedUnion {
 	.snapshot  = build.FS
 	.output    = Unit
-	.port      = sys.FSPort
+	.port      = host.FSPort
 	.empty_dir = Unit
 	.procfs    = Unit
 	.sysfs     = Unit
@@ -40,39 +40,39 @@ sys   = (#import "sys")
 })
 
 /// NetworkConfig brings up one interface in the container's network
-/// namespace. `name` is its interface name; `backend` (see sys.NetBackend)
+/// namespace. `name` is its interface name; `backend` (see host.NetBackend)
 /// selects what it is connected to.
 .NetworkConfig = (#Struct {
 	.name    = String
-	.backend = sys.NetBackend
+	.backend = host.NetBackend
 })
 
 /// net builds the network config for the interface `name` with `backend`.
-.net = \(name: String, backend: sys.NetBackend) NetworkConfig {
+.net = \(name: String, backend: host.NetBackend) NetworkConfig {
 	{.name = name .backend = backend}
 }
 
 /// loopback brings up the container's loopback interface. The interface must
 /// be named "lo"; no capability port is needed.
-.loopback = \() sys.NetBackend {
+.loopback = \() host.NetBackend {
 	{.loopback = {}}
 }
 
 /// private creates an isolated interface that forwards nothing. No capability
 /// port is needed.
-.private = \() sys.NetBackend {
+.private = \() host.NetBackend {
 	{.private = {}}
 }
 
 /// internet connects the interface to the host network through an internet
 /// capability port.
-.internet = \(cap: (#Port Unit Unit)) sys.NetBackend {
+.internet = \(cap: (#Port Unit Unit)) host.NetBackend {
 	{.internet = cap}
 }
 
 /// netLogged connects the interface to a stream that receives a summary line
 /// per packet, forwarding nothing.
-.netLogged = \(sink: (#Port Unit Unit)) sys.NetBackend {
+.netLogged = \(sink: (#Port Unit Unit)) host.NetBackend {
 	{.log = sink}
 }
 
@@ -276,18 +276,18 @@ sys   = (#import "sys")
 
 /// stdin attaches a process's stdin to the system context's stdin port,
 /// so the container inherits the host terminal's stdin.
-.stdin = \(ctx: sys.Ctx) Input {
-	{.attach = (sys.ctxPort ctx "stdin")}
+.stdin = \(ctx: host.Ctx) Input {
+	{.attach = (host.ctxPort ctx "stdin")}
 }
 
 /// stdout connects a process's stdout to the system context's stdout port.
-.stdout = \(ctx: sys.Ctx) Output {
-	{.port = (sys.ctxPort ctx "stdout")}
+.stdout = \(ctx: host.Ctx) Output {
+	{.port = (host.ctxPort ctx "stdout")}
 }
 
 /// stderr connects a process's stderr to the system context's stderr port.
-.stderr = \(ctx: sys.Ctx) Output {
-	{.port = (sys.ctxPort ctx "stderr")}
+.stderr = \(ctx: host.Ctx) Output {
+	{.port = (host.ctxPort ctx "stderr")}
 }
 
 /// run spawns the container described by cspec through the linux executor,
