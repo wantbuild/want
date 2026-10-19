@@ -99,7 +99,7 @@ test "domain installs each canonical proc as an accelerator" {
 /// producer emits via `mvm.Accels` is what the VM accelerates.
 fn expectDecl(comptime A: type, io: std.Io, set: *const accels.Set) !void {
     const wo = stores.Null.wo();
-    const proc_ty = try A.ProcType.mtype(io, wo);
+    const proc_ty = try A.ProcType.mtype();
     const prog = try A.build(io, wo);
     const acc = set.get(A.kind);
     try std.testing.expectEqual(acc.prog.ref.cid, prog.ref.cid);

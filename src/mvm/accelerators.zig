@@ -135,7 +135,7 @@ pub const Set = struct {
     /// entry materializes one accelerator declaration: its canonical program
     /// and its proc's declared type descriptors.
     fn entry(comptime A: type, io: std.Io, wo: stores.WO) !Accel {
-        const proc_ty = try A.ProcType.mtype(io, wo);
+        const proc_ty = try A.ProcType.syncMType(io, wo);
         return .{
             .kind = A.kind,
             .prog = try A.build(io, wo),

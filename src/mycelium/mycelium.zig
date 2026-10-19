@@ -159,8 +159,6 @@ pub fn readString(io: std.Io, ro: stores.RO, list: String, buf: []u8) !u32 {
 // undefined io handle, which store posts never dereference, so make must not
 // itself touch io.
 pub fn Once(comptime T: type, comptime make: fn (io: std.Io, s: stores.WO) anyerror!T) type {
-    values.checkIsValue(T);
-
     return struct {
         value: ?T = null,
         mu: std.atomic.Mutex = .unlocked,

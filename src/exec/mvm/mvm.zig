@@ -630,7 +630,7 @@ test "mvm.eval runs a type-erased lazy and boxes the result" {
     const prog = try b.flush(io, rw.wo());
 
     // The lazy's output descriptor, as a caller-compiled Lazy would carry it.
-    const out = (try myc.Lazy(u8).mtype(io, rw.wo())).lazy.out;
+    const out = (try myc.Lazy(u8).syncMType(io, rw.wo())).lazy.out;
     const task = sys.Task{
         .op_name = try myccanon.SmallString.init(OP_EVAL),
         .input = try exec_root.task_marshaller.makeAnyValue(EvalTask, io, rw.wo(), .{ .prog = prog, .output_type = out }),

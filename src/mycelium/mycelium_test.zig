@@ -126,6 +126,29 @@ test "AnyValue.unwrap checks the descriptor and loads the value" {
     try std.testing.expectEqual(@as(u256, 0x1234), got.prog.ref.cid);
 }
 
+test "mtype caches the canonical type and is store-independent" {
+    const allocator = std.testing.allocator;
+    var mem = stores.Mem.init(allocator);
+    defer mem.deinit();
+    const io = std.testing.io;
+
+    // A container kind whose descriptor carries child descriptors, posted to
+    // a real store by the store-aware path.
+    const T = mycelium.Product(&.{ u8, mycelium.Ref(u32) });
+    const v: T = .{ .data = .{ .@"0" = 7, .@"1" = .{ .cid = 9 } } };
+    const av = try mycelium.AnyValue.init(T, io, mem.wo(), v);
+
+    // mtype() computes against a Null store (hash-only), so the cached type
+    // is identical to the descriptor the real store received.
+    const mt = try T.mtype();
+    const at = try mt.toAnyType(io, stores.Null.wo());
+    try std.testing.expectEqual(av._type.ref.cid, at.ref.cid);
+    try std.testing.expectEqual(av._type.type2, at.type2);
+
+    // A second call returns the cached type.
+    try std.testing.expect(mt.eql(try T.mtype()));
+}
+
 test "AnyLazy is a first-class Any family value" {
     const allocator = std.testing.allocator;
     var src = stores.Mem.init(allocator);

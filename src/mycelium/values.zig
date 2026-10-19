@@ -1,12 +1,21 @@
 const types = @import("types.zig");
 const Builder = @import("Builder.zig");
 const isa = @import("isa.zig");
+const myc = @import("mycelium.zig");
 const std = @import("std");
 
 pub const CID = @import("stores").CID;
 
 pub const Opaque = packed struct {
-    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+    var once: myc.Once(dyn.Type, syncMType) = .{};
+
+    /// mtype computes the mycelium type
+    pub fn mtype() !dyn.Type {
+        return once.get();
+    }
+
+    /// syncMType writes the type to s.
+    pub fn syncMType(_: std.Io, _: stores.WO) !dyn.Type {
         return dyn.Type{ .opaque_ = .{} };
     }
 
@@ -34,8 +43,15 @@ pub fn Array(comptime T: type, n: comptime_int) type {
         pub const len: u32 = n;
         pub const hasRefs: bool = elem.hasRefs;
 
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
         /// mtype computes the mycelium type
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             const at = try anyTypeOf(T, io, s);
             return .{ .array = types.Array{ .elem = at, .len = @intCast(n) } };
         }
@@ -86,7 +102,15 @@ pub fn Run(comptime T: type) type {
 
         items: []align(1) const T,
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        pub fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .run = types.Run{ .elem = try anyTypeOf(T, io, s) } };
         }
 
@@ -110,7 +134,15 @@ pub fn Ref(comptime T: type) type {
         pub const elem = T;
         pub const is_ref = true;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .ref = types.Ref{ .elem = try anyTypeOf(T, io, s) } };
         }
 
@@ -159,7 +191,15 @@ pub fn Sum(comptime _fields: []const type) type {
 
         pub const fields = _fields;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .sum = try childAnyTypes(_fields, io, s) };
         }
 
@@ -226,7 +266,15 @@ pub fn Product(comptime _fields: []const type) type {
 
         pub const fields = _fields;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .product = try childAnyTypes(_fields, io, s) };
         }
 
@@ -257,7 +305,15 @@ pub fn Distinct(comptime base: type, comptime mark_fn: *const fn (std.Io, stores
         pub const mark = mark_fn;
         pub const base_elem = base;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .distinct = types.Distinct{
                 .base = try anyTypeOf(base, io, s),
                 .mark = try mark_fn(io, s),
@@ -286,14 +342,22 @@ pub fn List(comptime T: type) type {
 
         pub const elem = T;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .list = types.List{ .elem = try anyTypeOf(T, io, s) } };
         }
 
         pub fn sync(self: @This(), io: std.Io, alloc: std.mem.Allocator, src: stores.RO, dst: stores.WO) anyerror!void {
             var scratch = stores.Mem.init(alloc);
             defer scratch.deinit();
-            const mt = try mtype(io, scratch.wo());
+            const mt = try syncMType(io, scratch.wo());
             const chain = [_]stores.RO{ src, scratch.ro() };
             const ro = stores.unionRO(&chain[0..]);
             // Sync the list descriptor closure (the List and its element
@@ -431,7 +495,15 @@ pub fn Lazy(comptime T: type) type {
 
         pub const elem = T;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        pub fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .lazy = types.Lazy{ .out = try anyTypeOf(T, io, s) } };
         }
 
@@ -452,7 +524,15 @@ pub fn Proc(comptime _in: type, comptime _out: type) type {
         pub const in = _in;
         pub const out = _out;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        pub fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .proc = types.Proc{
                 .in = try anyTypeOf(_in, io, s),
                 .out = try anyTypeOf(_out, io, s),
@@ -476,7 +556,15 @@ pub fn Port(comptime _motor: type, comptime _sensor: type) type {
         const motor = _motor;
         const sensor = _sensor;
 
-        pub fn mtype(io: std.Io, s: stores.WO) !dyn.Type {
+        var once: myc.Once(dyn.Type, syncMType) = .{};
+
+        /// mtype computes the mycelium type
+        pub fn mtype() !dyn.Type {
+            return once.get();
+        }
+
+        /// syncMType writes the type to s.
+        fn syncMType(io: std.Io, s: stores.WO) !dyn.Type {
             return .{ .port = types.Port{
                 .motor = try anyTypeOf(_motor, io, s),
                 .sensor = try anyTypeOf(_sensor, io, s),
@@ -495,7 +583,15 @@ pub const AnyLazy = packed struct {
     prog: AnyProg,
     out: AnyType,
 
-    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+    var once: myc.Once(dyn.Type, syncMType) = .{};
+
+    /// mtype computes the mycelium type
+    pub fn mtype() !dyn.Type {
+        return once.get();
+    }
+
+    /// syncMType writes the type to s.
+    pub fn syncMType(_: std.Io, _: stores.WO) !dyn.Type {
         return .{ .any_lazy = .{} };
     }
 
@@ -545,7 +641,15 @@ pub const AnyProg = packed struct(@Int(.unsigned, 256 + 32)) {
         };
     }
 
-    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+    var once: myc.Once(dyn.Type, syncMType) = .{};
+
+    /// mtype computes the mycelium type
+    pub fn mtype() !dyn.Type {
+        return once.get();
+    }
+
+    /// syncMType writes the type to s.
+    pub fn syncMType(_: std.Io, _: stores.WO) !dyn.Type {
         return .{ .any_prog = types.AnyProg{} };
     }
 
@@ -605,7 +709,15 @@ pub const AnyType = packed struct {
         return .{ .ref = .{ .cid = cid }, .type2 = dt.mtype() };
     }
 
-    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+    var once: myc.Once(dyn.Type, syncMType) = .{};
+
+    /// mtype computes the mycelium type
+    pub fn mtype() !dyn.Type {
+        return once.get();
+    }
+
+    /// syncMType writes the type to s.
+    pub fn syncMType(_: std.Io, _: stores.WO) !dyn.Type {
         return .{ .any_type = types.AnyType{} };
     }
 
@@ -651,7 +763,15 @@ pub const AnyValue = packed struct {
     ref: Ref(Opaque),
     _type: AnyType,
 
-    pub fn mtype(_: std.Io, _: stores.WO) !dyn.Type {
+    var once: myc.Once(dyn.Type, syncMType) = .{};
+
+    /// mtype computes the mycelium type
+    pub fn mtype() !dyn.Type {
+        return once.get();
+    }
+
+    /// syncMType writes the type to s.
+    pub fn syncMType(_: std.Io, _: stores.WO) !dyn.Type {
         return .{ .any_value = types.AnyValue{} };
     }
 
@@ -900,8 +1020,8 @@ const dyn = @import("dyn.zig");
 fn type2Of(comptime T: type) types.Type2 {
     if (T == anyopaque) return types.Type2.Opaque;
     if (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") {
-        // mtype must be a constant (a method mtype needs io/s and is
-        // handled by dynTypeOf instead).
+        // mtype must be a constant: an mtype method (handled by dynTypeOf)
+        // is not a types.zig descriptor.
         if (@hasDecl(T, "mtype") and @typeInfo(@TypeOf(T.mtype)) != .@"fn") {
             return switch (T.mtype) {
                 .type2 => |t2| t2,
@@ -984,8 +1104,11 @@ fn packAnyTypes(comptime n: u32, comptime fields: []align(1) const AnyType) Arra
 fn dynTypeOf(comptime T: type, io: std.Io, s: stores.WO) !dyn.Type {
     if (@typeInfo(T) == .@"struct" or @typeInfo(T) == .@"union") {
         if (@hasDecl(T, "mtype")) {
-            // method mtypes compute (and post) their type
-            if (@typeInfo(@TypeOf(T.mtype)) == .@"fn") return T.mtype(io, s);
+            // method mtypes compute (and post) their type. Call the store-aware
+            // implementation rather than the cached `mtype`: callers pass a
+            // real store when the descriptor closure must be posted into it
+            // (see anyTypeOf).
+            if (@typeInfo(@TypeOf(T.mtype)) == .@"fn") return T.syncMType(io, s);
             // constant mtypes describe a mycelium type (a types.zig descriptor)
             return T.mtype;
         }

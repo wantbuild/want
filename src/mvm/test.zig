@@ -80,7 +80,7 @@ test "apply" {
     const list_map: Apt = .{ .slots = @bitCast(single_cells) };
     // An AnyLazy value: the erased form of a Lazy, exercising the ANYLAZY pool.
     const lazy_prog = try buildLazy(u8, buildByte);
-    const lazy_out = (try myc.Lazy(u8).mtype(std.testing.io, test_store.wo())).lazy.out;
+    const lazy_out = (try myc.Lazy(u8).syncMType(std.testing.io, test_store.wo())).lazy.out;
     const lazy_expected = myc.AnyLazy{ .prog = lazy_prog.prog, .out = lazy_out };
 
     const tcs = .{
@@ -230,7 +230,7 @@ test "doEvalAny evaluates a type-erased lazy" {
 
     inline for (cases) |c| {
         const Out = @TypeOf(c[0]).elem;
-        const out = (try myc.Lazy(Out).mtype(std.testing.io, test_store.wo())).lazy.out;
+        const out = (try myc.Lazy(Out).syncMType(std.testing.io, test_store.wo())).lazy.out;
         const lazy = myc.AnyLazy{ .prog = c[0].prog, .out = out };
         const got = try vmmod.doEvalAny(std.testing.io, std.testing.allocator, test_store.ro(), test_store.wo(), lazy);
         // The result is boxed under the lazy's output descriptor.
@@ -518,7 +518,7 @@ fn buildApplyData(b: *myc.Builder, s: stores.WO) !void {
 /// The 576-bit value loads out of the data section into the ANYLAZY pool.
 fn buildAnyLazyData(b: *myc.Builder, s: stores.WO) !void {
     const lazy = try buildLazy(u8, buildByte);
-    const out = (try myc.Lazy(u8).mtype(std.testing.io, s)).lazy.out;
+    const out = (try myc.Lazy(u8).syncMType(std.testing.io, s)).lazy.out;
     b.setData(try myc.AnyValue.init(myc.AnyLazy, std.testing.io, s, .{ .prog = lazy.prog, .out = out }));
     _ = try b.data();
 }

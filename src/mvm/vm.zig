@@ -272,7 +272,7 @@ pub const VM = struct {
     pub fn setApply(vm: *VM, comptime In: type, comptime Out: type, proc: myc.Proc(In, Out), input: In) !void {
         if (vm.status != .RESET) return error.NotReset;
         const io = vm.domain.translator.io;
-        const proc_ty = try myc.Proc(In, Out).mtype(io, vm.store.wo());
+        const proc_ty = try myc.Proc(In, Out).syncMType(io, vm.store.wo());
         // The descriptor already carries the resolved in/out AnyTypes, so
         // compile against them directly instead of re-resolving DynTypes.
         const compiled = try vm.domain.translator.compileProcAny(proc_ty.proc.in, proc_ty.proc.out, proc.prog);
@@ -292,7 +292,7 @@ pub const VM = struct {
     pub fn setEval(vm: *VM, comptime Out: type, lazy: myc.Lazy(Out)) !void {
         if (vm.status != .RESET) return error.NotReset;
         const io = vm.domain.translator.io;
-        const lazy_ty = try myc.Lazy(Out).mtype(io, vm.store.wo());
+        const lazy_ty = try myc.Lazy(Out).syncMType(io, vm.store.wo());
         const compiled = try vm.domain.translator.compileLazyAny(lazy_ty.lazy.out, lazy.prog);
         const handle = try vm.values.addT(Translator.Compiled, compiled);
         vm.next = .{ .stf = compiled.stf, .userdata = compiled.userdata, .pc = 0, .base = 0, .handle = handle };

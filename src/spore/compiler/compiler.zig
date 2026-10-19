@@ -1108,7 +1108,7 @@ pub const Compiler = struct {
                 // small-string Product (31 bytes, 5-bit length, 3 pad bits).
                 // Any other string-typed target keeps the natural String
                 // encoding: its descriptor is carried by the value itself.
-                if (ty.eql(try myccanon.MycSmallString.mtype(io, wo))) {
+                if (ty.eql(try myccanon.MycSmallString.mtype())) {
                     const s = try self.treeView().stringValue(self.allocator, v_node);
                     defer self.allocator.free(s);
                     const small = myccanon.SmallString.init(s) catch return error.SmallStringTooLong;

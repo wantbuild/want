@@ -654,10 +654,13 @@ fn deriveValueType(comptime T: type, io: std.Io, wo: stores.WO) anyerror!myc.Any
     }
     // Leaf kinds (AnyValue, AnyType, AnyProg, Prog, Port, ...): their mtype
     // (method or constant) gives the canonical dyn.Type, which we post via
-    // initDyn.
+    // initDyn. Call syncMType when it exists so the descriptor closure is
+    // posted to `wo` (Run and Lazy also reach this fallback).
     if (comptime !@hasDecl(T, "mtype")) return error.UnknownType;
-    const dt: myc.DynType = if (comptime @typeInfo(@TypeOf(T.mtype)) == .@"fn")
-        try T.mtype(io, wo)
+    const dt: myc.DynType = if (comptime @hasDecl(T, "syncMType"))
+        try T.syncMType(io, wo)
+    else if (@typeInfo(@TypeOf(T.mtype)) == .@"fn")
+        try T.mtype()
     else
         @as(myc.dyn.Type, T.mtype);
     return myc.AnyType.initDyn(io, wo, dt);

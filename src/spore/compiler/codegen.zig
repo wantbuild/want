@@ -2845,7 +2845,7 @@ fn compileTypeApp(io: std.Io, wo: stores.WO, gen: *Gen, scope: *Scope, diags: *D
     // A SmallString product applied to a String literal packs the bytes inline
     // at compile time: `(SmallString "want.pick")`. The literal's escapes are
     // decoded first, so the packed bytes are the string's value.
-    if (ty.eql(try myccanon.MycSmallString.mtype(io, wo))) {
+    if (ty.eql(try myccanon.MycSmallString.mtype())) {
         if (children[1].tag != .String) return error.UnsupportedExpr;
         const s = try tree.stringValue(gen.alloc, children[1]);
         defer gen.alloc.free(s);
