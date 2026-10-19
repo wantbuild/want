@@ -7,7 +7,7 @@
 // the result lands at example/hello-python/build).
 build  = (#import "want:build")
 paths  = (#import "want:build/paths")
-python = (#import "want:python")
+python = (#import "want:lang/python")
 
 // pkgHash pins the fingerprint of the venv python.pkg fetches from the
 // project's lock. On a mismatch the target faults with the actual checksum,

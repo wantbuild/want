@@ -7,7 +7,7 @@
 // "build", so the result lands at example/hello-go/build).
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-go    = (#import "want:go")
+go    = (#import "want:lang/go")
 
 // pkgHash pins the fingerprint of the module cache go.pkg fetches for
 // go.mod/go.sum. On a mismatch the target faults with the actual checksum,

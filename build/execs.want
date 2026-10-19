@@ -2,7 +2,7 @@
 // CLI per release platform, published under its platform name.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-zig   = (#import "want:zig")
+zig   = (#import "want:lang/zig")
 
 /// Target is one release platform. `triple` is the Zig target the CLI is
 /// cross-compiled for; `os` and `arch` name the published binary

@@ -37,10 +37,11 @@ cd /out
 
 /// mksquashfs returns the static mksquashfs bundled in the pinned appimagetool
 /// AppImage as a flat single-file FS (the shape a placed tree mount wants; see
-/// pluginMount in protobuf.sp for the same pattern). It is extracted once in a
-/// throwaway Debian container and the result is cached by content, so every
-/// later package call reuses it. The executable bit survives the extraction
-/// and the output capture, so the file is directly executable when mounted.
+/// pluginMount in codec/protobuf/protobuf.sp for the same pattern). It is
+/// extracted once in a throwaway Debian container and the result is cached by
+/// content, so every later package call reuses it. The executable bit survives
+/// the extraction and the output capture, so the file is directly executable
+/// when mounted.
 .mksquashfs = \(jc: b.JobCtx) b.FS {
 	deb  = (debian.rootfs jc)
 	tool = (b.downloadFile jc {

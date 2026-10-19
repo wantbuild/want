@@ -1,13 +1,13 @@
-// Exercises stdlib/python in a real build, so CI gates on the whole toolchain
-// path: python.pkg fetches the fixture project's locked environment (the
-// pinned CPython interpreter plus the six dependency) with uv, and python.sh
-// then runs the fixture's script, its unittest suite, and uv itself in a
-// hermetic container with that environment mounted. The unit output is the
-// captured report (the derived output name "smoke"), so
-// `want cat stdlib/python/smoke` materializes it.
+// Exercises stdlib/lang/python in a real build, so CI gates on the whole
+// toolchain path: python.pkg fetches the fixture project's locked environment
+// (the pinned CPython interpreter plus the six dependency) with uv, and
+// python.sh then runs the fixture's script, its unittest suite, and uv itself
+// in a hermetic container with that environment mounted. The unit output is
+// the captured report (the derived output name "smoke"), so
+// `want cat stdlib/lang/python/smoke` materializes it.
 build  = (#import "want:build")
 paths  = (#import "want:build/paths")
-python = (#import "want:python")
+python = (#import "want:lang/python")
 
 // pkgHash pins the fingerprint of the venv python.pkg fetches from the
 // fixture's lock. On a mismatch the target faults with the actual checksum,
@@ -31,10 +31,10 @@ smokeScript = (String "set -e; python3 hello.py > /out/report.txt; python3 -m un
 .do = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
 	// ctx.input keeps module-root-relative paths (this file lives in the
-	// stdlib submodule, so that is python/testdata/hello), so re-root the
+	// stdlib submodule, so that is lang/python/testdata/hello), so re-root the
 	// fixture before handing it to the python commands (it becomes /src in the
 	// container).
-	src = (build.pickRoot jc ctx.input "python/testdata/hello")
+	src = (build.pickRoot jc ctx.input "lang/python/testdata/hello")
 	// One Ctx for the whole pipeline: new selects both toolchains and starts
 	// with an empty environment; pkg replaces it with the fetched venv.
 	pctx = (python.new jc (build.limits jc) python.x86_64_linux python.UV_LATEST python.PYTHON_LATEST)

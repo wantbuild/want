@@ -1,13 +1,13 @@
-// Exercises stdlib/protobuf in a real build, so CI gates on the whole codegen
-// path: go install builds the pinned protoc plugins under the pinned Go
-// toolchain, protoc generates the fixture's messages and gRPC stubs, and the
-// go library fetches the runtime module cache and compiles the generated code
-// against it. The unit output is the built binary (the derived output name
-// "smoke"), so `want cat stdlib/protobuf/smoke` materializes it.
+// Exercises stdlib/codec/protobuf in a real build, so CI gates on the whole
+// codegen path: go install builds the pinned protoc plugins under the pinned
+// Go toolchain, protoc generates the fixture's messages and gRPC stubs, and
+// the go library fetches the runtime module cache and compiles the generated
+// code against it. The unit output is the built binary (the derived output
+// name "smoke"), so `want cat stdlib/codec/protobuf/smoke` materializes it.
 build    = (#import "want:build")
 paths    = (#import "want:build/paths")
-go       = (#import "want:go")
-protobuf = (#import "want:protobuf")
+go       = (#import "want:lang/go")
+protobuf = (#import "want:codec/protobuf")
 
 // pkgHash pins the fingerprint of the module cache go.pkg fetches from the
 // fixture's dependency graph (the protobuf and grpc runtimes). On a mismatch
@@ -25,10 +25,10 @@ pkgHash = (B256 @e758694b3e8dd4c20467fb34c5033439f5881082dc784871c3df53a08d994ef
 .do = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
 	// ctx.input keeps module-root-relative paths (this file lives in the
-	// stdlib submodule, so that is protobuf/testdata/hello), so re-root the
-	// fixture before handing it to protobuf (it becomes /src in the
+	// stdlib submodule, so that is codec/protobuf/testdata/hello), so re-root
+	// the fixture before handing it to protobuf (it becomes /src in the
 	// container).
-	src = (build.pickRoot jc ctx.input "protobuf/testdata/hello")
+	src = (build.pickRoot jc ctx.input "codec/protobuf/testdata/hello")
 	// One context per tool: protobuf.new selects protoc, go.new selects the
 	// toolchain that builds the plugins, and newGo combines them.
 	pb   = (protobuf.new jc (build.limits jc) protobuf.linux_amd64 protobuf.LATEST)

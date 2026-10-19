@@ -8,8 +8,8 @@
 // "build", so the result lands at example/protobuf-go/build).
 build    = (#import "want:build")
 paths    = (#import "want:build/paths")
-go       = (#import "want:go")
-protobuf = (#import "want:protobuf")
+go       = (#import "want:lang/go")
+protobuf = (#import "want:codec/protobuf")
 
 // pkgHash pins the fingerprint of the module cache go.pkg fetches for the
 // assembled module's go.mod/go.sum (the protobuf, grpc, and twirp runtimes).

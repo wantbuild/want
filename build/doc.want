@@ -1,5 +1,5 @@
 build      = (#import "want:build")
-cloudflare = (#import "want:cloudflare")
+cloudflare = (#import "want:com/cloudflare")
 mdbook     = (#import "want:mdbook")
 paths      = (#import "want:build/paths")
 

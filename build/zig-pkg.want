@@ -6,7 +6,7 @@
 // and mount it at /src/zig-pkg for their builds.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-zig   = (#import "want:zig")
+zig   = (#import "want:lang/zig")
 
 // pkgHash pins the checksum of the zig-pkg directory: the fingerprint of the
 // package tree `zig build --fetch` downloads from the dependencies in

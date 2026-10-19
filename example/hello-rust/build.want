@@ -7,7 +7,7 @@
 // "build", so the result lands at example/hello-rust/build).
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-rust  = (#import "want:rust")
+rust  = (#import "want:lang/rust")
 
 // pkgHash pins the fingerprint of the vendored dependency tree rust.pkg
 // fetches for Cargo.toml/Cargo.lock. On a mismatch the target faults with the

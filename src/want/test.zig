@@ -38,7 +38,7 @@ test "want stdlib is embedded and every .sp package parses" {
     try std.testing.expect(obj.contains("build/fs.sp"));
     try std.testing.expect(obj.contains("linux/linux.sp"));
     try std.testing.expect(obj.contains("docker/docker.sp"));
-    try std.testing.expect(obj.contains("zig/zig.sp"));
+    try std.testing.expect(obj.contains("lang/zig/zig.sp"));
 
     // Every embedded .sp package must parse cleanly. Non-.sp files (future
     // Go/helper sources) are allowed in the embedded object.
@@ -113,7 +113,7 @@ test "want stdlib packages compile cleanly" {
     // same way, exercising the release upload wrapper. The list covers every
     // package the build's planning files reach, so a package that only a
     // planning file imports cannot rot unseen.
-    for ([_][]const u8{ "want:build", "want:build/paths", "want:host", "want:docker", "want:linux", "want:zig", "want:podman", "want:go", "want:protobuf", "want:python", "want:git", "want:cloudflare", "want:github", "want:appimage", "want:mdbook", "want:postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian" }) |pkg| {
+    for ([_][]const u8{ "want:build", "want:build/paths", "want:host", "want:docker", "want:linux", "want:lang/zig", "want:podman", "want:lang/go", "want:codec/protobuf", "want:lang/python", "want:git", "want:com/cloudflare", "want:com/github", "want:appimage", "want:mdbook", "want:db/postgres", "want:linux/dist/arch", "want:linux/dist/alpine", "want:linux/dist/debian" }) |pkg| {
         const mod = session.build(std.testing.io, pkg, &diags) catch |err| {
             if (diags.count() > 0) {
                 const rendered = try diags.render(alloc);
@@ -255,7 +255,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // cloudflare's DeployTask: the task spore builds for the
     // upload.cloudflare_pages_deploy op and the host unwraps.
-    const deploytask_at = try resolveStdlibType(io, alloc, &session, "want:cloudflare", "DeployTask");
+    const deploytask_at = try resolveStdlibType(io, alloc, &session, "want:com/cloudflare", "DeployTask");
     const host_deploytask = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(io_exec.cloudflare.PagesDeployTask),
         io,
@@ -264,7 +264,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(deploytask_at, host_deploytask);
 
     // cloudflare's Deployment: the op's result, read back by spore.
-    const deployment_at = try resolveStdlibType(io, alloc, &session, "want:cloudflare", "Deployment");
+    const deployment_at = try resolveStdlibType(io, alloc, &session, "want:com/cloudflare", "Deployment");
     const host_deployment = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(io_exec.cloudflare.PagesDeployment),
         io,
@@ -274,7 +274,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
 
     // github's UploadTask: the task spore builds for the
     // io.push_github_release op and the host unwraps.
-    const uploadtask_at = try resolveStdlibType(io, alloc, &session, "want:github", "UploadTask");
+    const uploadtask_at = try resolveStdlibType(io, alloc, &session, "want:com/github", "UploadTask");
     const host_uploadtask = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(io_exec.github.ReleaseUploadTask),
         io,
@@ -283,7 +283,7 @@ test "want stdlib Struct/TaggedUnion types match the annotated host types" {
     try expectSameAnyType(uploadtask_at, host_uploadtask);
 
     // github's ReleaseUpload: the op's result, read back by spore.
-    const releaseupload_at = try resolveStdlibType(io, alloc, &session, "want:github", "ReleaseUpload");
+    const releaseupload_at = try resolveStdlibType(io, alloc, &session, "want:com/github", "ReleaseUpload");
     const host_releaseupload = try zigcelium.deriveAnyType(
         exec.task_marshaller.typeOfMarshal(io_exec.github.ReleaseUpload),
         io,

@@ -1,4 +1,4 @@
-zig = (#import "want:zig")
+zig  = (#import "want:lang/zig")
 host = (#import "want:host")
 
 /// main runs `zig build --watch` on the current working directory inside a

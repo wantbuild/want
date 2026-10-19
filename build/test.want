@@ -4,7 +4,7 @@
 // fails; its output tree is the install prefix captured from the container.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-zig   = (#import "want:zig")
+zig   = (#import "want:lang/zig")
 
 // The source `zig build test` reads. `tool/` and `build/` are included because
 // the test suite reads those files (tool scripts and planning files); the

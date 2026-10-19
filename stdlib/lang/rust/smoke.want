@@ -1,12 +1,12 @@
-// Exercises stdlib/rust in a real build, so CI gates on the whole toolchain
-// path: rust.pkg vendors the dependency graph for the fixture crate under
-// testdata/hello (audited against pkgHash), rust.test runs the crate's tests,
-// and rust.build produces the hello binary. The unit output is the binary
-// itself (the derived output name "smoke"), so `want cat stdlib/rust/smoke`
-// materializes it.
+// Exercises stdlib/lang/rust in a real build, so CI gates on the whole
+// toolchain path: rust.pkg vendors the dependency graph for the fixture crate
+// under testdata/hello (audited against pkgHash), rust.test runs the crate's
+// tests, and rust.build produces the hello binary. The unit output is the
+// binary itself (the derived output name "smoke"), so
+// `want cat stdlib/lang/rust/smoke` materializes it.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-rust  = (#import "want:rust")
+rust  = (#import "want:lang/rust")
 
 // pkgHash pins the fingerprint of the vendored dependency tree rust.pkg
 // fetches from Cargo.lock. On a mismatch the target faults with the actual
@@ -24,10 +24,10 @@ pkgHash = (B256 @30b7d442412b15ad53c3a0628de2a48232de818c4d89e6838c8df6bf833ff3d
 .do = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
 	// ctx.input keeps module-root-relative paths (this file lives in the
-	// stdlib submodule, so that is rust/testdata/hello), so re-root the
+	// stdlib submodule, so that is lang/rust/testdata/hello), so re-root the
 	// fixture before handing it to the rust commands (it becomes /src in the
 	// container).
-	src = (build.pickRoot jc ctx.input "rust/testdata/hello")
+	src = (build.pickRoot jc ctx.input "lang/rust/testdata/hello")
 	// One Ctx for the whole pipeline: new selects the toolchain and starts
 	// with an empty vendor directory; pkg replaces it with the fetched one.
 	rctx   = (rust.new jc (build.limits jc) rust.x86_64_linux rust.LATEST)

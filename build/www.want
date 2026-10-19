@@ -11,9 +11,9 @@
 // build outputs) and inlines them into the page, so the site can never
 // advertise an example that does not compile here.
 build      = (#import "want:build")
-cloudflare = (#import "want:cloudflare")
+cloudflare = (#import "want:com/cloudflare")
 paths      = (#import "want:build/paths")
-zig        = (#import "want:zig")
+zig        = (#import "want:lang/zig")
 
 // The Cloudflare Pages project serving the site and the branch to deploy to.
 // An empty branch deploys to the project's production branch; a non-empty

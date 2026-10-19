@@ -9,7 +9,7 @@
 // container.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-zig   = (#import "want:zig")
+zig   = (#import "want:lang/zig")
 
 // The source `zig build check` reads: the build files, the first-party
 // modules under src/ (which embed the stdlib trees), and the vendored path

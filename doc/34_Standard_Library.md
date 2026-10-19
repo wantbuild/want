@@ -198,7 +198,7 @@ git binary with no package manager or network.
   `PATH` (e.g. at `/git`) and set `GIT_TEMPLATE_DIR` to an existing directory.
 
 ## `github`
-Upload release assets to an existing GitHub release (`stdlib/github`).
+Upload release assets to an existing GitHub release (`stdlib/com/github`).
 Credentials come from a `--secrets` map whose only required export is
 `.GITHUB_TOKEN`, a token with write access to the repository's releases
 (contents: write).  The preferred setup is a spore file:
@@ -225,7 +225,7 @@ want build --publish --secrets github:~/.config/want/github.sp
   the same name is replaced.
 
 ## `go`
-The pinned Go toolchain (`stdlib/go`).
+The pinned Go toolchain (`stdlib/lang/go`).
 
 - `Ctx`: the go environment (`(#Struct {.jc = JobCtx .limits = Limits
   .platform = Platform .version = Version .modcache = FS .env = (#List
@@ -260,14 +260,14 @@ The pinned Go toolchain (`stdlib/go`).
 - `checkExit code -> Unit`: fault the build unless `code` is zero.
 
 ## `go/dist`
-The Go release pins and the mirror URLs used to fetch them (`stdlib/go/dist.sp`,
+The Go release pins and the mirror URLs used to fetch them (`stdlib/lang/go/dist.sp`,
 part of the `go` package): `Version`, `LATEST`, `v1_27_1`, `Platform`,
 `linux_amd64`, `tarballName`, `topDir`, `dist`, and `mkurls`.
 
 ## `python`
 The pinned Python toolchains: CPython (the interpreter, from
 python-build-standalone) and uv (the package manager), each fetched from its
-own release artifacts (`stdlib/python`).
+own release artifacts (`stdlib/lang/python`).
 
 - `Ctx`: the python environment (`(#Struct {.jc = JobCtx .limits = Limits
   .platform = Platform .uv = UvVersion .python = PythonVersion .venv = FS .env
@@ -301,12 +301,12 @@ own release artifacts (`stdlib/python`).
 
 ## `python/dist`
 The uv and CPython release pins and the asset URLs used to fetch them
-(`stdlib/python/dist.sp`, part of the `python` package): `UvVersion`,
+(`stdlib/lang/python/dist.sp`, part of the `python` package): `UvVersion`,
 `PythonVersion`, `UV_LATEST`, `PYTHON_LATEST`, `PYTHON_3_13`, `Platform`,
 `x86_64_linux`, `uvUrl`, `pythonUrl`, `uvDist`, and `pythonDist`.
 
 ## `rust`
-The pinned Rust toolchain (`stdlib/rust`).  The distribution is musl-hosted:
+The pinned Rust toolchain (`stdlib/lang/rust`).  The distribution is musl-hosted:
 the containers run the pinned Alpine minirootfs, and rustc links static musl
 binaries with its bundled rust-lld, so no C toolchain is needed.
 
@@ -352,7 +352,7 @@ binaries with its bundled rust-lld, so no C toolchain is needed.
 
 ## `rust/dist`
 The Rust release pins and the component picks used to fetch them
-(`stdlib/rust/dist.sp` and `stdlib/rust/versions.sp`, part of the `rust`
+(`stdlib/lang/rust/dist.sp` and `stdlib/lang/rust/versions.sp`, part of the `rust`
 package): `Version`, `LATEST`, `v1_99_1`, `Platform`, `x86_64_linux`,
 `tarballName`, `topDir`, `url`, `rustcDist`, `cargoDist`, and `stdDist`.
 
@@ -391,7 +391,7 @@ The pinned Zig toolchain.
 - `watch ctx stdin stdout stderr -> B8`: run `zig build --watch` on the build context's working directory, with stdio wired to the given ports; returns the container's exit code.
 
 ## `zig/dist`
-The Zig release pins and the mirror URLs used to fetch them (`stdlib/zig/dist.sp`,
+The Zig release pins and the mirror URLs used to fetch them (`stdlib/lang/zig/dist.sp`,
 part of the `zig` package): `Version`, `LATEST`, `STABLE`, `v0_16_0`, `Platform`,
 `x86_64_linux`, `tarballName`, `topDir`, `dist`, and `mkurls`.
 

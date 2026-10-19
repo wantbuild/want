@@ -1,5 +1,5 @@
 b      = (#import "build")
-go     = (#import "go")
+go     = (#import "lang/go")
 linux  = (#import "linux")
 debian = (#import "linux/dist/debian")
 

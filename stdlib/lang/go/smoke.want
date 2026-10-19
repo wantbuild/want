@@ -1,12 +1,12 @@
-// Exercises stdlib/go in a real build, so CI gates on the whole toolchain
+// Exercises stdlib/lang/go in a real build, so CI gates on the whole toolchain
 // path: go.pkg fetches the module cache for the fixture module under
 // testdata/hello (audited against pkgHash), go.test runs the module's tests,
 // and go.build produces the hello binary. The unit output is the binary
-// itself (the derived output name "smoke"), so `want cat stdlib/go/smoke`
+// itself (the derived output name "smoke"), so `want cat stdlib/lang/go/smoke`
 // materializes it.
 build = (#import "want:build")
 paths = (#import "want:build/paths")
-go    = (#import "want:go")
+go    = (#import "want:lang/go")
 
 // pkgHash pins the fingerprint of the module cache go.pkg fetches from the
 // fixture's dependency graph. On a mismatch the target faults with the actual
@@ -23,9 +23,10 @@ pkgHash = (B256 @319864d4c174d1d72a919ae6a2737793de6f9f6fc20ab0470e280ffebf3285a
 .do = \(ctx: build.Ctx) build.FS {
 	jc = ctx.jobs
 	// ctx.input keeps module-root-relative paths (this file lives in the
-	// stdlib submodule, so that is go/testdata/hello), so re-root the fixture
-	// before handing it to the go commands (it becomes /src in the container).
-	src = (build.pickRoot jc ctx.input "go/testdata/hello")
+	// stdlib submodule, so that is lang/go/testdata/hello), so re-root the
+	// fixture before handing it to the go commands (it becomes /src in the
+	// container).
+	src = (build.pickRoot jc ctx.input "lang/go/testdata/hello")
 	// One Ctx for the whole pipeline: new selects the toolchain and starts
 	// with an empty module cache; pkg replaces it with the fetched one.
 	gctx = (go.new jc (build.limits jc) go.linux_amd64 go.LATEST)
