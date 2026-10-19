@@ -207,10 +207,20 @@ pub const AnyValue = packed struct {
     pub fn isValue() isValuePrivate {}
 };
 
-/// Opaques are values of unknown size.
+/// Opaques are values of unknown structure, and possibly unknown size.
 /// Opaque values cannot be synced, or operated on, they can only be used in a Ref
 /// This is the type of an opaque value, which takes up no bits, similar to AnyProg, AnyValue, and AnyType.
 pub const Opaque = struct {
+    bits: u32 = 0,
+
+    pub fn init(bitlen: ?u32) Opaque {
+        return .{ .bits = if (bitlen) |l| l else 0 };
+    }
+
+    pub fn size(self: Opaque) !u32 {
+        return if (self.bits == 0) null else self.bits;
+    }
+
     pub const mtype: dyn.Type = .{ .type2 = Type2.Opaque };
 };
 
