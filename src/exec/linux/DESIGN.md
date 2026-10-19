@@ -83,15 +83,6 @@ overlay's superblock; see `applyOverlayMounts`. The executor translates a
 `drive` into an ordinary `host_rw` bind before the shim runs, so the shim has no
 drive-specific code.
 
-Snapshot materializations are cached under
-`{WANT_STATE_DIR}/exec/linux/snapshots/v2/<content-hash>`. The generation suffix
-is part of the on-disk format: an entry materialized by an older
-`wantfs.materialize` can be wrong even when keyed by the right hash (for
-example, missing symlinks or whole subtrees), and a published entry is never
-re-materialized. A materialization semantics change therefore bumps the
-generation, which makes every caller ignore the old directory. Old generations
-are left in place; delete them by hand to reclaim the space.
-
 Mount destinations are created before their mount is placed, so a destination
 that does not already exist must be creatable. A read-only `snapshot` therefore
 only accepts nested mounts whose paths already exist in the snapshot (e.g. a

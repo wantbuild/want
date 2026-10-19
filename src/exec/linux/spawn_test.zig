@@ -772,7 +772,7 @@ test "linux.cspawn snapshot mount materializes wantfs root into container" {
     // The snapshot is materialized once into a content-hash-keyed directory
     // under the executor's state dir, so later cspawns reuse it as an overlay
     // lower layer instead of re-materializing.
-    var cache_dir = try tmp.dir.openDir(io, "exec/linux/snapshots/v2", .{ .iterate = true });
+    var cache_dir = try tmp.dir.openDir(io, "exec/linux/snapshot", .{ .iterate = true });
     defer cache_dir.close(io);
     var cache_it = cache_dir.iterate();
     var cache_entries: usize = 0;
